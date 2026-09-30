@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # PreToolUse guard: never commit/push to main from a dev session. Use a branch + MR.
 set -euo pipefail
-python3 - <<'PY'
+input="$(cat)"
+python3 - "$input" <<'PY'
 import sys, json, re, subprocess
-raw = sys.stdin.read()
 try:
-    data = json.loads(raw)
+    data = json.loads(sys.argv[1])
 except Exception:
     sys.exit(0)
 if data.get('tool_name') != 'Bash':
