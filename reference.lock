@@ -1,7 +1,7 @@
 {
   "reference_repo": "/media/data/fun-noSync/tools/claude-local",
-  "commit": "5100e9d43d565ff1888fbd5e89256b81754611cb",
-  "pinned_at": "2026-09-30T11:15:33Z",
+  "commit": "a0e912ac700eb07ab18261efa39f559af19d8a84",
+  "pinned_at": "2026-09-30T14:54:23Z",
   "policy": "behavioral-oracle",
   "note": "Fixtures under conformance/fixtures/ are captured against THIS commit. Jack is graded against it. If claude-local advances, re-capture the fixtures before grading. Sessions RUN this reference and OBSERVE its behavior; they must not READ its source."
 }
