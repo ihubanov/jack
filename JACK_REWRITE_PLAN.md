@@ -1,0 +1,480 @@
+# Jack — clean-room Rust rewrite of claude-local
+
+**Status:** plan of record, 2026-09-30. Supersedes the `feat/rebrand-jack` WIP branch
+(rebrand-in-place was considered and dropped as insufficient — see §1).
+**Audience:** a fresh session that has never seen this work. Read this top to bottom,
+then start at §8.
+
+---
+
+## 0. TL;DR / start here
+
+We are replacing the current fork — a de-minified bundle of Anthropic's proprietary
+Claude Code CLI ("claude-local", ~2192 TS/TSX files) — with a **clean-room Rust
+implementation** called **Jack**, so the result can be genuinely open-sourced without
+IP encumbrance, while gaining startup speed, a single static binary, native sandboxing,
+and a provider-agnostic core.
+
+**Decisions already made (do not relitigate):**
+
+| Decision | Value |
+|---|---|
+| Path | Clean-room rewrite (not in-place rebrand, not building on another OSS base) |
+| Language | **Rust** |
+| Primary drivers | (1) legal / open-source freedom, (2) speed, (3) functionality & extensibility |
+| Config dir | `.jack` / `~/.jack`, **with legacy read-through** of `.claude-local` / `.claude` |
+| Env vars | `JACK_*` adopted, old `CLAUDE_*` / `ANTHROPIC_*` kept as fallbacks |
+| Attribution | Keep upstream LICENSE/NOTICE; user-facing text may say "a fork of Claude Code" |
+| Naming | product "Jack", binary `jack`, package `@jack-ai-friend/cli` (per prior WIP) |
+
+**The first four tasks (see §8 for detail):**
+1. Create the `dreamteam/jack` repo and stand up the **GitLab board** with the M0…M8
+   milestones and labels (§10).
+2. Run **M0 / Phase 0** (§7): produce the functional spec + golden wire fixtures.
+3. Build the **walking skeleton** (§7 M1): a `jack` binary that completes one streamed
+   turn against the local vLLM gateway through `ANTHROPIC_BASE_URL`, with one tool, and
+   stand up the conformance harness (§6.4).
+4. **Fire the dev team** (§11) — Architect first, then the other four — once the board is
+   seeded.
+
+---
+
+## 1. Why this, and why not the rebrand
+
+The current tree is derived from Anthropic's proprietary CLI. In this fork it is a
+**de-minified bundle**, not upstream source. Consequences:
+
+- It cannot be honestly open-sourced — the derivation is the problem, not the strings.
+- The rebrand branch (`feat/rebrand-jack`, one WIP commit `f40429e`) renamed strings and
+  added `src/constants/product.ts`, but the code underneath is unchanged and still
+  derived. It buys a *name*, not freedom or speed.
+- Maintaining a decompiled bundle is expensive; every upstream-shaped bug is fought in
+  minified-adjacent code.
+
+The three drivers decide the rest:
+
+- **Legal / open-source freedom** → clean-room. Reimplementation must be *behavior-derived*
+  from specs and captured traffic, never translated from the bundle (§2).
+- **Speed** → Rust, single static binary, tokio async, native sandbox instead of shell-outs.
+- **Functionality & extensibility** → provider-agnostic core, MCP-native tools, a
+  first-class provider-quirk layer (we already know vLLM streaming drops tool calls —
+  that class of bug must be a supported adapter, not a hack), better subagent/team model.
+
+**Non-goals (for now):** hunting the model-quality frontier; replacing SAGE's own
+substrate; building a GUI app (the web/herdr UIs stay as thin consumers of the core).
+
+---
+
+## 2. Clean-room discipline (read this twice)
+
+This is the whole point. Getting it wrong means the rewrite is as encumbered as the fork.
+
+**Rules:**
+
+1. **Spec, don't translate.** Reference material for implementers is *prose specifications,
+   CLI help text, and captured wire/socket traffic* — never the fork's TS source. Do not
+   read `src/` while writing Rust. If a behavior is unclear, probe the running binary and
+   write down what it does; do not open the implementation.
+2. **Two roles, separated.** "Spec writers" may run and observe the current CLI; they
+   produce only behavioral documents and fixtures. "Implementers" write Rust from those
+   documents and never read the fork source. Ideally different sessions/people; at minimum,
+   strict separation and a provenance log.
+3. **Black-box capture is the source of truth.** Drive the current claude-local against a
+   local gateway and record: the exact HTTP request/response bytes (streaming SSE frames
+   included), CLI `--help` output and exit codes, config files it writes, and unix-socket
+   protocol traffic. These become the **golden fixtures** that the Rust build must satisfy.
+4. **Provenance log.** `docs/provenance.md`: for each behavior, cite the *observation*
+   that established it (a fixture, a help-text capture, a doc) — never a source file.
+5. **Keep upstream attribution.** Retain the upstream LICENSE/NOTICE and a NOTICE line
+   stating that Jack is a clean-room reimplementation of observed behavior of Anthropic's
+   Claude Code CLI, containing no Anthropic source.
+
+> Legal caution, stated plainly: this is engineering guidance, not legal advice. If the
+> project's release posture matters commercially, have counsel review the provenance
+> process *before* publishing.
+
+---
+
+## 3. What claude-local does today (the surface to reproduce)
+
+This is a **seed map** — Phase 0 (§7) produces the exhaustive, verified version.
+
+**Subsystems, and whether they are table-stakes or "crown jewels":**
+
+| Subsystem | What it is | Class |
+|---|---|---|
+| TUI | Interactive terminal UI (React+Ink today) — input, streaming render, diffs, dialogs | Table-stakes, high-effort |
+| Agent loop | Prompt → model stream → tool calls → results → repeat; stop conditions | Table-stakes |
+| Tool runtime | Bash, Read, Write, Edit, Grep, Glob, WebFetch, Task/subagent, Todo, etc. | Table-stakes |
+| Permissions & sandbox | allow/deny/ask, workspace trust, dangerous-pattern detection, sandboxed exec | Table-stakes |
+| Model client | Streaming client speaking the **Anthropic Messages** wire format to a local gateway | Table-stakes |
+| MCP client | stdio/SSE/HTTP transports; tool + resource discovery | Table-stakes |
+| Config & env | `CLAUDE_CONFIG_DIR`-style resolution, settings layers, `.env` profiles | Table-stakes |
+| Sessions | Transcript persistence (JSONL), resume/continue, history | Table-stakes |
+| Hooks | Lifecycle event hooks (command/prompt/agent/http) — used heavily by beast/beast-sage | Important |
+| Skills | Markdown-defined, progressive-disclosure capabilities | Important |
+| Subagents / teams | Spawned agents, teammate bus, SendMessage | Important |
+| Peering | Cross-session messaging over unix domain sockets | **Crown jewel** |
+| herdr | Pane-socket UI stream (`herdr-agent-stream/1`) → web chat | **Crown jewel** |
+| beast / beast-sage | Behavioral harness + SAGE-backed learning layer (recall, fitness, curator) | **Crown jewel** |
+| Bridges | Vision (image→caption) and document (PDF→text) bridges for text-only models | **Crown jewel** |
+| Egress guard | Local-only guard blocking anthropic.com/statsig/sentry | Crown jewel (keep) |
+
+**The crown jewels are Jack's reason to exist** — reproduce them faithfully and early in
+the plan. The table-stakes are large but well-trodden; do not over-invest in parity before
+the crown jewels have a home.
+
+**Known behavioral landmines to encode as requirements (not bugs to rediscover):**
+- vLLM streaming can return `end_turn` + text with **no tool_use**, while non-streaming
+  returns the tool call for a byte-identical request (worst on empty-`{}`-arg tools).
+  Jack needs a **provider-quirk adapter layer** and a `--no-stream` escape hatch.
+- The model sometimes **narrates an action and stops** without calling the tool — needs a
+  Stop-gate check, not a second model call.
+- Underscore-prefixed shell functions are dropped in some snapshot paths (bash tool).
+
+---
+
+## 4. Fixed contracts (cannot change)
+
+Any implementation must honor these or it stops being a drop-in replacement:
+
+1. **Anthropic Messages wire format.** Local gateways (vLLM/OpenAI-compat shims) expose this
+   shape; that's why `ANTHROPIC_BASE_URL` works today. Jack must speak it *and* offer a
+   native provider layer beneath it (§5).
+2. **MCP** as the extension boundary for tools/resources (so existing servers keep working).
+3. **Unix-socket protocols**: the peering frame format and the `herdr-agent-stream/1` pane
+   protocol — so existing peers and the herdr-web renderer interoperate.
+4. **Config & environment surface**: `JACK_*` with `CLAUDE_CONFIG_DIR` / `CLAUDE_*` /
+   `ANTHROPIC_*` fallbacks; config dir `.jack` with read-through of `.claude-local`/`.claude`.
+5. **CLI UX expectations**: `jack` with the familiar flags (`-p/--print`,
+   `--output-format stream-json`, `--resume`, `--settings`, `--mcp-config`, `--append-system-prompt-file`, …).
+
+---
+
+## 5. Target architecture (Rust)
+
+A Cargo **workspace**; one binary, no runtime dependency.
+
+```
+jack/
+  crates/
+    jack-cli        # arg parsing, wiring, entrypoint -> `jack`
+    jack-core       # agent loop, turn engine, stop conditions, context assembly
+    jack-provider   # Provider trait + adapters (anthropic-wire, openai-compat) + quirks
+    jack-tools      # Tool trait + built-ins (bash, fs, grep, glob, webfetch, task…)
+    jack-perm       # permission model, workspace trust, dangerous patterns
+    jack-sandbox    # native sandbox (Linux namespaces + landlock + seccomp)
+    jack-mcp        # MCP client (stdio/sse/http), discovery, tool/resource bridge
+    jack-config     # config-dir/env resolution, layered settings, .env profiles
+    jack-session    # transcripts (JSONL), resume, history, project store
+    jack-hooks      # hook bus (command/prompt/agent/http)
+    jack-skills     # markdown skill loader, progressive disclosure
+    jack-agents     # subagents, teams, teammate bus, SendMessage
+    jack-peer       # unix-socket peering protocol (wire-compatible)
+    jack-herdr      # pane socket protocol + web stream
+    jack-bridge     # vision + document bridges
+    jack-beast      # behavioral harness + SAGE client (crown jewels)
+    jack-tui        # ratatui UI (a consumer of jack-core, not its owner)
+  docs/spec/        # Phase 0 output: behavioral specs
+  conformance/      # golden fixtures + the harness that replays them
+```
+
+**Core abstractions (the seams that make extensibility real):**
+
+- `trait Provider` — `stream(request) -> impl Stream<Item = Event>`; adapters normalize
+  wire formats; a `Quirks` descriptor per adapter (e.g. `no_stream_toolcalls`).
+- `trait Tool` — name, schema, `call(input, ctx) -> Outcome`; every built-in *and* every
+  MCP tool is the same shape, so subagents/MCP/built-ins compose uniformly.
+- `HookBus` — typed events; fail-open; the beast layer plugs in here.
+- `SessionStore` — append-only transcripts; resume by id; the project/session dir layout.
+- `Ui` trait — jack-tui implements it; so could a headless or herdr renderer, without
+  jack-core knowing which.
+
+**Non-functional targets (measurable, from driver #2):**
+- cold start < 20 ms to first prompt (vs Node's hundreds of ms);
+- idle RSS < 30 MB;
+- tool spawn latency dominated by the tool, not the harness;
+- single ~10–20 MB static binary, no interpreter on the host.
+
+---
+
+## 6. Technology choices
+
+### 6.1 Core crates
+| Need | Choice | Note |
+|---|---|---|
+| Async runtime | `tokio` | streaming, processes, sockets |
+| TUI | `ratatui` + `crossterm` | mature; different dev model from Ink |
+| JSON | `serde` / `serde_json` (with `json5` for configs) | |
+| HTTP + SSE | `reqwest` + `rustls` + `eventsource-stream` | streaming tool-call frames |
+| CLI args | `clap` (derive) | parity with expected flags |
+| Logging | `tracing` + `tracing-subscriber` | structured, spans for turns |
+| Unix sockets | `tokio::net::UnixListener` (+ `interprocess` if cross-platform) | peering/herdr |
+| PTY | `portable-pty` / `nix::pty` | bash tool, herdr panes |
+| Sandbox | `nix` (namespaces) + `landlock` + `seccompiler` | unprivileged file+syscall restriction |
+| Search | `grep`-family crates (`grep`, `ignore`, `globset`) | **ripgrep's own libs — native, no vendored binary** |
+| Diff/patch | `similar` / `diffy` | Edit tool semantics |
+| File watch | `notify` | skills/config hot-reload |
+| MCP | `rmcp` (official Rust SDK) | see risk below |
+| Build stamp | `build.rs` | version/`+g<sha>` stamping parity |
+
+### 6.2 Distribution
+`cargo build --release` → static binary; `cargo-dist` (or `cargo-binstall`) for
+installers; keep the existing GitLab-CI artifact flow (generic package `jack-<tag>-linux-x64.tar.gz`).
+
+### 6.3 Rust-specific risks (mitigations baked into the plan)
+- **TUI parity** is the single biggest effort. Mitigate: a `Ui` trait + a headless mode so
+  core/tools/testability never wait on TUI; build the real TUI incrementally behind the trait.
+- **MCP Rust SDK maturity** (`rmcp` is young). Mitigate: pin a version, keep the MCP client
+  behind `jack-mcp`'s own trait so we can swap to a hand-rolled client if it stalls.
+- **Sandbox portability**: Landlock/seccomp are Linux-only. Target Linux first (the current
+  deployment is Linux); abstract the sandbox trait for future macOS/Windows backends.
+- **Scope**: a harness this size is months. Mitigate by the milestone ordering in §7 —
+  crown jewels and a runnable skeleton land early; parity polish lands late.
+
+### 6.4 Conformance harness (build in M1, use forever)
+A `conformance/` runner that replays captured fixtures against the Rust binary:
+- HTTP: recorded gateway request/response streams → assert byte/shape equivalence.
+- CLI: recorded `--help`/flags/exit codes → assert parity.
+- Sockets: recorded peering/herdr frames → assert wire compatibility.
+- Tool: recorded tool invocations + expected effects → assert behavior.
+This is *also* the clean-room evidence trail (§2 rule 4).
+
+---
+
+## 7. Phased plan
+
+Each milestone: **Goal → Deliverable → Acceptance**. Do not start a milestone before the
+previous one's acceptance passes (except where marked parallelizable).
+
+### M0 — Phase 0: functional spec + fixtures
+- **Goal:** the clean-room reference material exists and is honest.
+- **Deliverable:** `docs/spec/*.md` covering commands/flags, tools + schemas, permission
+  model, config/env resolution, session layout, hook events, socket protocols, crown-jewel
+  behaviors; plus `conformance/fixtures/*` captured from the running current CLI.
+- **Acceptance:** a spec writer and an implementer independently agree a fixture means the
+  same thing; every §3 row has either a spec page or an explicit "not reproduced" decision.
+
+### M1 — Walking skeleton (the "hello, Jack" moment)
+- **Goal:** prove the whole spine end-to-end, thin.
+- **Deliverable:** `jack` binary → clap args → `jack-provider` streams one turn from the
+  local gateway (`ANTHROPIC_BASE_URL`) → one `Bash` tool → a minimal ratatui prompt loop.
+- **Acceptance:** `jack -p "!echo hi"`-style single turn completes against the real local
+  endpoint; the conformance HTTP fixture replays faithfully; cold start < 20 ms.
+- **Parallelizable:** sandbox spike and config/env resolution can proceed alongside.
+
+### M2 — Tool runtime + permissions
+- **Deliverable:** `jack-tools` built-ins (Read/Write/Edit/Grep/Glob/WebFetch/Bash/Todo)
+  behind the `Tool` trait; `jack-perm` (allow/deny/ask, workspace trust, dangerous patterns);
+  `jack-sandbox` v1.
+- **Acceptance:** tool fixtures pass; a denied action is denied with the same user-visible
+  outcome as today; sandboxed bash cannot escape its declared roots.
+
+### M3 — MCP client + config/env
+- **Deliverable:** `jack-mcp` (stdio first, then SSE/HTTP); MCP tools/resources as `Tool`s;
+  `jack-config` with `.jack`/`~/.jack` + legacy read-through and `JACK_*`/`CLAUDE_*`/`ANTHROPIC_*`
+  precedence.
+- **Acceptance:** an existing MCP server (e.g. `claude-code-explorer`) works unmodified;
+  a legacy `~/.claude-local/settings.json` is read correctly.
+
+### M4 — Sessions, hooks, skills, subagents
+- **Deliverable:** `jack-session` (JSONL transcripts, `--resume`, project store),
+  `jack-hooks` bus, `jack-skills` loader, `jack-agents` (subagent spawn + team bus).
+- **Acceptance:** resume a captured session transcript; a hook fires on the same event with
+  the same payload today's beast layer expects; a skill loads with progressive disclosure.
+
+### M5 — TUI parity
+- **Deliverable:** `jack-tui` — streaming render, diffs, permission dialogs, model picker,
+  status line, the familiar keybindings.
+- **Acceptance:** side-by-side usability pass against current claude-local on a scripted
+  session; no core feature requires the old binary.
+
+### M6 — Peering, teams, herdr
+- **Deliverable:** `jack-peer` (wire-compatible unix-socket messaging), team addressing,
+  `jack-herdr` pane protocol + web stream.
+- **Acceptance:** a Jack session and a current claude-local session exchange peer messages;
+  herdr-web renders a Jack pane over the stream.
+
+### M7 — Crown jewels: beast / beast-sage / bridges
+- **Deliverable:** `jack-beast` (behavioral harness + SAGE client: recall/record, fitness,
+  curator) and `jack-bridge` (vision/document bridges) wired through `jack-hooks`.
+- **Acceptance:** SAGE recall/record works against the live node; the vision bridge strips
+  images at the send site for text-only models; the egress guard blocks anthropic.com etc.
+
+### M8 — Packaging, release, open-source hygiene
+- **Deliverable:** static binary + installers; GitLab artifact pipeline; a fresh public repo
+  with LICENSE (MIT/Apache-2.0 dual), NOTICE, provenance log, CONTRIBUTING.
+- **Acceptance:** a clean machine installs and runs Jack from one artifact; a license/IP
+  review of `docs/provenance.md` passes.
+
+---
+
+## 8. First three tasks (what a fresh session does, in order)
+
+1. **Read** this file and `CLAUDE.md`. Then confirm with the user whether the rewrite repo
+   is a **new repository** (`jack`) or a subtree of this one (see §9, open decision #1).
+2. **Execute M0.** Systematically capture the current system's behavior into `docs/spec/`
+   and `conformance/fixtures/`. Probe the *running* binary — never read `src/` to write the
+   spec (see §2). Deliver the spec pages + fixtures and a list of anything that cannot be
+   reproduced.
+3. **Build the M1 walking skeleton** against the local gateway, and stand up the conformance
+   runner. Report the cold-start and RSS numbers against the §5 targets.
+
+---
+
+## 9. Open decisions (need the user before/at M0)
+
+1. ~~**Home for the new code:**~~ **RESOLVED — a new repo `dreamteam/jack` on the existing
+   dreamteam GitLab** (see §10). Keeps the clean-room tree's history separate from the fork.
+2. **License** for the published project: dual MIT/Apache-2.0 (Rust convention) is my
+   default — confirm.
+3. **How much of SAGE/beast is in scope for v1** vs deferred: the crown jewels are
+   high-value but heavy; a v1 that ships core CLI + MCP + peering + TUI, with beast/SAGE in
+   v2, may reach an open-source release far sooner.
+4. **Platform scope:** Linux-only for v1 (matches today's deployment), or invest in macOS/
+   Windows sandbox backends now?
+5. **Who are the "two roles"** in practice — one model, two sessions? a human reviewer?
+   This affects how strictly clean-room separation can be enforced.
+
+---
+
+## 10. Execution model — GitLab is the source of truth
+
+The work is executed by a fleet of claude-local sessions (see §11). Their coordination
+surface is **the existing dreamteam GitLab** — not this repo, not chat.
+
+**Repo:** a **new** repo, `dreamteam/jack`, on the existing GitLab instance (this resolves
+§9 decision 1). The claude-local repo stays as reference material only; the clean-room tree
+never shares history with the fork's provenance.
+
+**CE constraints (the instance is GitLab CE):** no **Epics** (Premium-only). So the plan
+lives in **Milestones + labels + issue boards**:
+
+- **Milestones = the plan phases** — one per `M0 … M8`.
+- **Labels** (prefix schema, grouped by colour family):
+  - `type::` — `spec` · `feature` · `infra` · `spike` · `test` · `docs` · `release`
+  - `area::` — `core` · `provider` · `tools` · `perm` · `sandbox` · `mcp` · `config` ·
+    `session` · `hooks` · `skills` · `agents` · `peer` · `herdr` · `bridge` · `beast` · `tui` · `ci`
+  - `state::` — `needs-spec` · `ready` · `in-progress` · `in-review` · `blocked` · `done`
+  - `clean-room::ok` — **required before any implementation issue may start.** It means the
+    issue cites *only* a spec page + a fixture, never fork source.
+- **Board columns** (GitLab issue board, one board, milestone-filtered):
+  `Triage → Needs-spec → Ready → In-progress → In-review → Done`, plus a persistent **Blocked** lane.
+
+**Definition of Ready** (an issue leaves `needs-spec` only when): acceptance criteria are
+written; the `docs/spec/` page and `conformance/fixtures/…` it must satisfy are linked; an
+owning role is assigned.
+**Definition of Done**: acceptance met; conformance suite green in CI; MR reviewed by ≥1
+other role; a provenance line appended to `docs/provenance.md`; the issue is closed **by the
+Architect only** (never self-closed).
+
+**Issue template** (every `type::feature` / `type::infra`):
+
+```markdown
+## Goal
+## Deliverable (crates / files)
+## Acceptance criteria
+## Spec page:   docs/spec/…
+## Fixture:     conformance/fixtures/…
+## Blocked by:  #…
+## Role:        role/<name>
+```
+
+**CI / MR flow:** each session works in its **own git worktree**, pushes a branch, and opens
+an MR. The existing `claude-local-runner` executes the conformance suite + `cargo test` +
+lint. (The GitLab PAT has no repo-files API scope — push branches; do not commit to `main`
+directly.)
+
+---
+
+## 11. The dev team — sessions, roles, and how they talk
+
+**Eight roles. Launch five now; phase in three at the marked milestones.** Each role is a
+**separate claude-local session**: its own process, its own git worktree, its own SAGE identity.
+
+| # | Role | Owns (crates / areas) | Fires |
+|---|---|---|---|
+| 0 | **Architect / Coordinator** | plan, board, repo skeleton, CI, integration, reviews, milestone gates | **now** |
+| 1 | **Spec & Conformance** | `docs/spec/`, `conformance/` fixtures + runner, `docs/provenance.md` | **now** (drives M0) |
+| 2 | **Core & Provider** | `jack-core`, `jack-provider`, provider-quirk adapters | **now** |
+| 3 | **Tools · Permissions · Sandbox** | `jack-tools`, `jack-perm`, `jack-sandbox` | **now** |
+| 4 | **TUI** | `jack-tui` | **now** |
+| 5 | **MCP · Config · Sessions** | `jack-mcp`, `jack-config`, `jack-session`, `jack-hooks` | M2 |
+| 6 | **QA · Parity · Integration** | side-by-side parity, bug triage, release smoke | M5 |
+| 7 | **Crown Jewels** | `jack-peer`, `jack-herdr`, `jack-beast`, `jack-bridge` | M6 |
+
+**Per-role charter (owns → delivers → definition of done):**
+
+- **Architect** — the only role that *assigns* work and *closes* issues/milestones. Owns the
+  repo, CI, and the board's honesty. → reviews every MR; keeps the board current. **DoD:**
+  the milestone's acceptance criteria are green and verified, not claimed.
+- **Spec & Conformance** — probes the **running** current CLI (never reads `src/`) and turns
+  behavior into `docs/spec/` pages + golden fixtures; owns the conformance runner and the
+  provenance log. → the M0 deliverable. **DoD:** every §3 subsystem has a spec page or an
+  explicit "not reproduced" decision.
+- **Core & Provider** — the agent loop, streaming, and the provider-quirk layer (vLLM
+  no-tool-use-in-stream, narrate-and-stop, etc.). → M1 skeleton. **DoD:** one turn streams
+  against the local gateway; the conformance HTTP fixture replays faithfully.
+- **Tools · Permissions · Sandbox** — the `Tool` trait + built-ins, the permission model,
+  the native Linux sandbox. → M2. **DoD:** tool fixtures pass; a denied action is denied with
+  the same user-visible outcome as today; a sandbox-escape test fails to escape.
+- **TUI** — ratatui behind the `Ui` trait; **headless mode first** so the core is never
+  blocked on the UI. → M1 shell, M5 parity. **DoD:** side-by-side usability pass vs current.
+- **MCP · Config · Sessions** — MCP client, config/env resolution with legacy read-through,
+  JSONL sessions/resume, hook bus. → M3–M4. **DoD:** an existing MCP server runs unmodified;
+  a legacy `~/.claude-local/settings.json` is read correctly.
+- **QA · Parity · Integration** — adversarial testing against the current binary, bug triage,
+  release smoke. → M5–M8. **DoD:** the parity matrix is green; no P0 open at a release gate.
+- **Crown Jewels** — wire-compatible peering, herdr stream, beast/SAGE, bridges. → M6–M7.
+  **DoD:** a Jack session and a claude-local session exchange peer messages; herdr-web renders
+  a Jack pane.
+
+**How they talk — the SAGE message bus:**
+
+- Each session registers its **own SAGE principal**; the bus is the auditable
+  inbox/outbox/pipe. Enable with `BEAST_SAGE_MSG_BUS=1`.
+- **Topics:** `jack.plan` (Architect broadcasts — new spec pages, priority shifts),
+  `jack.review` (review requests), `jack.blocked` (escalations), `jack.integration`
+  (cross-crate breakage), plus direct role→role messages.
+- **Message types:** `claim` (issue #N), `handoff`, `review-request`, `blocked`, `question`,
+  `done` (with the evidence link).
+- **Working agreements:** one issue = one owner; **claim on the bus before starting**; PR-only
+  merges; every PR links its spec page + fixture; **implementers never read `src/`**;
+  blocked >30 min → post to `jack.blocked`; only the Architect closes.
+- **Known caveat (real):** per-agent SAGE identities are subject to the **operator approval
+  gate** (app-v23 `pending_review`, an operator/dashboard action). Until an identity is
+  approved, delivery **falls through to local** (peering / `SendMessage`). So step 0 of the
+  launch is: register every identity and request approval; treat the local peering bus as the
+  fallback transport meanwhile.
+
+**How they're fired:** each session = `run.sh --beast-sage` in its **own worktree**, with
+`BEAST_SAGE_MSG_BUS=1` and its identity env set. Start the **Architect first** — it opens the
+board and seeds the M0 issues — then fire the other four.
+
+---
+
+## Appendix A — current-system surface inventory
+
+> Seed map only. Phase 0 (M0) replaces this with verified, file-cited specs. The inventories
+> produced during planning (branding strings, config/env resolution, launcher/build surface,
+> docs + isolation guard) are the raw material and should be folded in as `docs/spec/` pages.
+
+Key surfaces confirmed during planning:
+- **Launchers:** `run.sh` / `run.ps1` / `run.bat` source `.env.profile` (or `--profile NAME`
+  → `.env.NAME`), then exec `node dist/cli.mjs`. A bare `.env` is deliberately avoided
+  (bun auto-load poisons plugin workers).
+- **Config home:** `CLAUDE_CONFIG_DIR` → default `~/.claude-local`; project config in
+  `.claude-local/`; upstream `.claude/` is a foreign dir and there is a **write-guard** that
+  redirects project `.claude/**` writes to `.claude-local/**`.
+- **Build:** `scripts/build-bundle.ts` (esbuild) + `vendor-ripgrep.ts`; version stamped
+  `+g<sha>.<date>`; output `dist/cli.mjs`.
+- **Tests of record:** the `conformance/` fixtures captured in M0.
+
+## Appendix B — glossary
+
+- **claude-local** — the current fork (this repo).
+- **Jack** — the target clean-room Rust implementation.
+- **beast / beast-sage** — claude-local's behavioral harness and SAGE-backed learning layer.
+- **SAGE** — the persistent-memory substrate (separate project, `l33tdawg/sage`).
+- **herdr** — an alternative pane-based WebUI that receives message-level chat over the pane's unix socket (`herdr-agent-stream/1`).
+- **peering** — cross-session messaging over unix domain sockets.
