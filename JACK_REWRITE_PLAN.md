@@ -560,6 +560,9 @@ the docker executor (image `rust:1-bookworm`). Facts learned the hard way — ke
 - **Register against the internal URL `http://gitlab/`** (the docker-network name), **not** the
   public `gl-dcnf-rwn.infosec-consult.com`. The public hostname resolves to Cloudflare, and the
   runner host cannot egress to it (`dial tcp …:443: i/o timeout`).
+- **Also set `clone_url = "http://gitlab/"`** in `config.toml`. Without it the job's `git clone`
+  uses the public URL and fails identically — the runner is online but every job dies at
+  `get_sources`.
 - **`helper_image` must be the Docker Hub image** `gitlab/gitlab-runner-helper:x86_64-v19.0.1`.
   The default `registry.gitlab.com/...` helper fails behind the authenticating proxy.
 - `pull_policy = ["if-not-present"]`; `rust:1-bookworm` and the helper are pre-pulled on the host.
