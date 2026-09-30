@@ -48,3 +48,13 @@ build:
   artifacts:
     paths: [target/release/]
     expire_in: 1 week
+
+# Always-on smoke job: proves the runner (jack-group-runner) actually executes
+# jobs end-to-end, independent of whether the Rust workspace exists yet.
+bootstrap-check:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - rustc --version
+    - cargo --version
+    - echo "runner OK on $(hostname)"
