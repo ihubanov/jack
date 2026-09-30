@@ -554,12 +554,19 @@ packaging all run on **GitLab runners**. Developers run at most `cargo check` / 
 for fast feedback; anything *authoritative* is CI. Slow, CPU-heavy work never lands on a local
 machine, and "green" means something verifiable.
 
-**Runner.** Reuse the existing GitLab runner infrastructure (a container runner on the GitLab
-host, with the ci-egress proxy `172.30.40.254:3128` in `before_script`) — but it needs a
-**Rust toolchain**, or a Docker executor using the official `rust:1` image. Register it for
-`dreamteam/jack` (or at group/instance level with a tag) so the new repo has capacity.
-*TODO at M0: pick the executor / install rust in the runner image; confirm crates.io reachability
-through the proxy.*
+**Runner (provisioned).** A **group runner** `jack-group-runner` (id 4) is registered on the
+GitLab host `kai-v2` and runs as the container `jack-runner` on the `services_web` network, with
+the docker executor (image `rust:1-bookworm`). Facts learned the hard way — keep them:
+- **Register against the internal URL `http://gitlab/`** (the docker-network name), **not** the
+  public `gl-dcnf-rwn.infosec-consult.com`. The public hostname resolves to Cloudflare, and the
+  runner host cannot egress to it (`dial tcp …:443: i/o timeout`).
+- **`helper_image` must be the Docker Hub image** `gitlab/gitlab-runner-helper:x86_64-v19.0.1`.
+  The default `registry.gitlab.com/...` helper fails behind the authenticating proxy.
+- `pull_policy = ["if-not-present"]`; `rust:1-bookworm` and the helper are pre-pulled on the host.
+- **`run_untagged=false` with `tag_list=[rust,jack]`** — so **jack CI jobs must declare
+  `tags: [rust]`**, and the runner will not steal other group projects' untagged jobs.
+- crates.io egress goes through the existing ci-egress proxy (`172.30.40.254:3128`) in
+  `before_script`, as claude-local CI already does.
 
 **Pipeline** (`.gitlab-ci.yml`) — stages:
 
