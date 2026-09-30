@@ -37,3 +37,16 @@ Fidelity to today's claude-local comes from **observing it, not reading it**. Th
 reading the reference tree but **allows running the reference CLI** — use `tasks/probe-reference.sh`
 to run the pinned revision and capture behavior as fixtures. The exact revision is pinned in
 `reference.lock`; if claude-local advances, re-capture before grading. See plan §2.6.
+
+## Verified (2026-09-30)
+- **`--plugin-dir <plugin>` loads it** — `plugin list` shows `jack-dev@inline` → ✔ loaded.
+  `run-jack-session.sh` and `start-team.sh` always pass `--plugin-dir`, so team sessions are
+  guaranteed to get the plugin. **This is the reliable path.**
+- **The `.claude-local/settings.json` marketplace route is not picked up** in a non-interactive
+  `plugin list` (tried relative *and* absolute paths — no change). Project-scope settings look
+  trust-gated. Treat that route as best-effort; rely on `--plugin-dir`.
+- **Hook scripts verified**: `clean-room-guard.sh` denies Read/Grep/`cat` of the reference tree
+  and allows running the reference CLI. Output schema matches claude-local
+  (`hookSpecificOutput.permissionDecision` + `permissionDecisionReason`).
+  (Note: the first version was an accidental no-op — a `python3 - <<'PY'` heredoc consumed the
+  hook JSON from stdin. Fixed and retested.)
