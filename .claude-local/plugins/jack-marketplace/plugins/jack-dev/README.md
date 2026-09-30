@@ -40,7 +40,7 @@ to run the pinned revision and capture behavior as fixtures. The exact revision 
 
 ## Verified (2026-09-30)
 - **`--plugin-dir <plugin>` loads it** — `plugin list` shows `jack-dev@inline` → ✔ loaded.
-  `run-jack-session.sh` and `start-team.sh` always pass `--plugin-dir`, so team sessions are
+  `run-jack-session.sh` always passes `--plugin-dir`, so team sessions are
   guaranteed to get the plugin. **This is the reliable path.**
 - **The `.claude-local/settings.json` marketplace route is not picked up** in a non-interactive
   `plugin list` (tried relative *and* absolute paths — no change). Project-scope settings look
