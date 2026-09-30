@@ -90,6 +90,16 @@ This is the whole point. Getting it wrong means the rewrite is as encumbered as 
 5. **Keep upstream attribution.** Retain the upstream LICENSE/NOTICE and a NOTICE line
    stating that Jack is a clean-room reimplementation of observed behavior of Anthropic's
    Claude Code CLI, containing no Anthropic source.
+6. **The reference is a behavioral oracle, not a codebase.** Sessions **may RUN the pinned
+   claude-local and observe/diff its behavior**; they must **not READ its files**. The
+   `clean-room-guard` hook enforces exactly that split — it blocks reads of the reference tree
+   (Read/Grep/Glob and source-reading shell commands) but **allows executing** the reference
+   CLI (`run.sh`, `dist/cli.mjs`). The exact revision under test is pinned in
+   **`reference.lock`**; fixtures are captured against that commit, and if claude-local
+   advances, the fixtures must be **re-captured** before Jack is graded against it — that is
+   what "stick to our current version, end to end" means concretely.
+   *Why:* running a program and learning its behavior is free; reading its source and deriving
+   from it is what would make Jack a derivative of Anthropic's code. Observe, don't read.
 
 > Legal caution, stated plainly: this is engineering guidance, not legal advice. If the
 > project's release posture matters commercially, have counsel review the provenance

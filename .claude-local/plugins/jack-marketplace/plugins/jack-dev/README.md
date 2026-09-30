@@ -31,3 +31,9 @@ session loads this plugin, and fix here if they differ:
 ## Clean-room
 The `clean-room-guard` hook enforces the plan's §2 by machine: a session in this repo cannot
 read the reference fork's source. Implement from `docs/spec/` + `conformance/fixtures/` only.
+
+## Behavioral oracle (read-blocked, run-allowed)
+Fidelity to today's claude-local comes from **observing it, not reading it**. The guard blocks
+reading the reference tree but **allows running the reference CLI** — use `tasks/probe-reference.sh`
+to run the pinned revision and capture behavior as fixtures. The exact revision is pinned in
+`reference.lock`; if claude-local advances, re-capture before grading. See plan §2.6.
