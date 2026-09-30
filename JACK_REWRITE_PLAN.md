@@ -27,15 +27,17 @@ and a provider-agnostic core.
 | Attribution | Keep upstream LICENSE/NOTICE; user-facing text may say "a fork of Claude Code" |
 | Naming | product "Jack", binary `jack`, package `@jack-ai-friend/cli` (per prior WIP) |
 
-**The first four tasks (see §8 for detail):**
+**The first five tasks (see §8 for detail):**
 1. Create the `dreamteam/jack` repo and stand up the **GitLab board** with the M0…M8
    milestones and labels (§10).
 2. Run **M0 / Phase 0** (§7): produce the functional spec + golden wire fixtures.
 3. Build the **walking skeleton** (§7 M1): a `jack` binary that completes one streamed
    turn against the local vLLM gateway through `ANTHROPIC_BASE_URL`, with one tool, and
    stand up the conformance harness (§6.4).
-4. **Fire the dev team** (§11) — Architect first, then the other four — once the board is
-   seeded.
+4. Stand up **GitLab CI** (§13) and install the **project plugin** (§12) — the plugin is what
+   turns five sessions into a team that picks up its own work instead of being driven by hand.
+5. **Fire the dev team** (§11) — Architect first, then the other four — once the board, CI,
+   and plugin are in place.
 
 ---
 
@@ -251,7 +253,8 @@ previous one's acceptance passes (except where marked parallelizable).
 - **Goal:** the clean-room reference material exists and is honest.
 - **Deliverable:** `docs/spec/*.md` covering commands/flags, tools + schemas, permission
   model, config/env resolution, session layout, hook events, socket protocols, crown-jewel
-  behaviors; plus `conformance/fixtures/*` captured from the running current CLI.
+  behaviors; plus `conformance/fixtures/*` captured from the running current CLI; plus the
+  **project-plugin skeleton** wired project-wide (§12) and a **green GitLab pipeline** (§13).
 - **Acceptance:** a spec writer and an implementer independently agree a fixture means the
   same thing; every §3 row has either a spec page or an explicit "not reproduced" decision.
 
@@ -449,7 +452,110 @@ directly.)
 
 **How they're fired:** each session = `run.sh --beast-sage` in its **own worktree**, with
 `BEAST_SAGE_MSG_BUS=1` and its identity env set. Start the **Architect first** — it opens the
-board and seeds the M0 issues — then fire the other four.
+board and seeds the M0 issues — then fire the other four. All of them get their roles,
+workflows, and guards from the **project plugin** (§12).
+
+---
+
+## 12. The project plugin — the autonomy harness
+
+Every team session runs *inside the jack repo*, so a **project-scoped claude-local plugin**
+equips all of them at once with the roles, workflows, and machine-enforced guards that let the
+plan run end-to-end with minimal human input. This is the difference between "five sessions I
+have to babysit" and "a team that picks up its own work."
+
+**Install — project-wide.** It lives under `.claude-local/` (claude-local loads project config
+from `.claude-local/`, never `.claude/`) and is enabled in `.claude-local/settings.json`, so
+**any** session started in the repo gets it automatically — no per-session setup.
+
+```
+.claude-local/
+  settings.json                     # enables the jack-dev plugin project-wide
+  plugins/jack-dev/
+    .claude-plugin/plugin.json      # manifest
+    agents/                         # the §11 roles, one file each (tool allowlists baked in)
+      architect.md  spec-writer.md  core-dev.md  tools-dev.md
+      tui-dev.md    mcp-dev.md      qa.md        crown-jewels.md
+    commands/    next.md  claim.md  work-issue.md  standup.md  gate.md
+    skills/
+      next/SKILL.md              # pick the top Ready issue in your area and begin
+      work-issue/SKILL.md        # claim -> spec -> implement -> conformance -> MR
+      write-spec/SKILL.md        # probe the RUNNING reference CLI -> docs/spec page
+      capture-fixture/SKILL.md   # record wire / CLI / socket behavior -> conformance/fixtures
+      clean-room-check/SKILL.md  # audit a diff for source-citation + provenance violations
+      milestone-gate/SKILL.md    # run acceptance, close the milestone (architect only)
+    hooks/
+      hooks.json
+      clean-room-guard.sh        # PreToolUse (Read/Grep/Glob/Bash): deny the reference tree
+      main-protect.sh            # PreToolUse (Bash): block commit/push to main
+      pr-citation.sh             # verify spec + fixture cited before an MR
+      claim-check.sh             # block work on an issue not claimed on the bus
+      provenance-remind.sh       # PostToolUse: nudge the provenance log
+    tasks/                       # scheduled (cron) helpers
+      board-sync.sh  ci-watch.sh  standup.sh
+```
+
+**The "tricks" — what makes it autonomous:**
+
+- **`clean-room-guard`** — a PreToolUse hook that *denies* read access to the claude-local
+  source tree from any session in the jack repo. This turns §2 from discipline into a
+  machine guarantee: implementers physically cannot read the fork source. The running
+  reference **binary** stays allowed (spec writers probe it).
+- **`/next`** — a worker session's first move: read the board for the top `state::ready` issue
+  in its `area::`, claim it on the SAGE bus, load its spec + fixture, begin.
+- **Board↔bus bridge** — hooks keep GitLab and the SAGE bus in sync (`claim` -> label
+  `state::in-progress`; MR opened -> `state::in-review`; merged -> `state::done`).
+- **Scheduled tasks** — `standup` and `ci-watch` post a roll-up to `jack.plan` and surface red
+  CI, so the Architect never has to poll the board by hand.
+- **`/gate`** — the Architect's milestone gate: run acceptance (conformance green), then close.
+  The only path to `state::done`.
+
+**Built as work, not before it:** the plugin *skeleton* (manifest, settings wiring, the
+`clean-room-guard` + `main-protect` hooks, `/next` and `/work-issue`) is an **M0/M1
+deliverable** — it's what makes the team autonomous, so it ships early. Each role's agent file
+and its role-specific skills are added as that role fires (MCP-dev's skills at M2, crown-jewels'
+at M6, and so on).
+
+---
+
+## 13. CI/CD — build on GitLab, not the laptop
+
+**Principle: the laptop is a thin client.** Compiles, tests, conformance, release builds, and
+packaging all run on **GitLab runners**. Developers run at most `cargo check` / `cargo clippy`
+for fast feedback; anything *authoritative* is CI. Slow, CPU-heavy work never lands on a local
+machine, and "green" means something verifiable.
+
+**Runner.** Reuse the existing GitLab runner infrastructure (a container runner on the GitLab
+host, with the ci-egress proxy `172.30.40.254:3128` in `before_script`) — but it needs a
+**Rust toolchain**, or a Docker executor using the official `rust:1` image. Register it for
+`dreamteam/jack` (or at group/instance level with a tag) so the new repo has capacity.
+*TODO at M0: pick the executor / install rust in the runner image; confirm crates.io reachability
+through the proxy.*
+
+**Pipeline** (`.gitlab-ci.yml`) — stages:
+
+| Stage | Job | What it does |
+|---|---|---|
+| `lint` | `fmt`, `clippy` | `cargo fmt --check`; `cargo clippy --workspace -- -D warnings` |
+| `test` | `unit` | `cargo test --workspace` |
+| `conformance` | `conformance` | replay `conformance/fixtures` against the built binary (the §6.4 suite) — a **required gate** |
+| `build` | `build-linux-x64` | `cargo build --release` → static binary artifact |
+| `package` | `release` (tags only) | `jack-$CI_COMMIT_TAG-linux-x64.tar.gz` → GitLab generic package + Release |
+
+**Caching** (Rust builds are heavy — make CI fast): cache `$CARGO_HOME/registry` and `target/`
+keyed on `Cargo.lock`; use `sccache` for a shared compilation cache across jobs; set
+`CARGO_INCREMENTAL=0`.
+
+**Egress / offline:** crates.io must be reachable through the proxy (as the current claude-local
+CI does) **or** dependencies are vendored (`cargo vendor`) and committed — the latter also suits
+the future offline/air-gapped story. Decide at M0.
+
+**Gates & hygiene:** `main` is protected — an MR cannot merge unless `lint + test + conformance`
+are green; tags produce release artifacts; the **runner**, never a laptop, produces a shippable
+binary.
+
+**Flow:** sessions work in git worktrees, push branches, open MRs; CI runs on the runner. No
+session builds the release artifact locally.
 
 ---
 
