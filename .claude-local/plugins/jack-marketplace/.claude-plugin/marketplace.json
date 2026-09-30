@@ -1,0 +1,11 @@
+{
+  "name": "jack-local",
+  "owner": { "name": "DreamTeam" },
+  "plugins": [
+    {
+      "name": "jack-dev",
+      "source": "./plugins/jack-dev",
+      "description": "Autonomy harness for the Jack clean-room rewrite: role agents, work-loop skills, and clean-room + main-protect hooks."
+    }
+  ]
+}

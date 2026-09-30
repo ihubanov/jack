@@ -1,0 +1,6 @@
+{
+  "name": "jack-dev",
+  "version": "0.1.0",
+  "description": "Autonomy harness for the Jack clean-room Rust rewrite. Ships the team roles as agents, the work loop as skills, and machine-enforced clean-room + main-protection hooks. Loaded project-wide by every session in this repo.",
+  "author": { "name": "DreamTeam" }
+}

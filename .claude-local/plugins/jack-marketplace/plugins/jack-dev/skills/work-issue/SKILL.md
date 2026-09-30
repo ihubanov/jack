@@ -1,0 +1,15 @@
+---
+name: work-issue
+description: The full work loop for a claimed issue — implement in Rust from the spec and fixture only, run the conformance suite, open an MR, and request review. Use after /next, or when told to work a specific issue.
+---
+# /work-issue — the loop
+
+1. **Implement from `docs/spec/` + `conformance/fixtures/` only.** Never read the reference
+   source tree (the clean-room guard will block you anyway).
+2. Write Rust in the crate(s) the issue names. `cargo check` / `cargo clippy` locally for fast
+   feedback; the authoritative build+test is **CI** (§13) — do not produce artifacts locally.
+3. Run the conformance suite locally if available; if not, let CI run it.
+4. Commit on your feature branch; push; **open an MR** (never commit to `main`).
+5. In the MR description link the **issue**, its **spec page**, and its **fixture**.
+6. Post a `review-request` on `jack.review` naming the owning role of the changed crate.
+7. When CI is green and review is approved, the **Architect** merges and closes the issue.

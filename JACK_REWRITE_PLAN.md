@@ -395,16 +395,45 @@ directly.)
 **Eight roles. Launch five now; phase in three at the marked milestones.** Each role is a
 **separate claude-local session**: its own process, its own git worktree, its own SAGE identity.
 
-| # | Role | Owns (crates / areas) | Fires |
-|---|---|---|---|
-| 0 | **Architect / Coordinator** | plan, board, repo skeleton, CI, integration, reviews, milestone gates | **now** |
-| 1 | **Spec & Conformance** | `docs/spec/`, `conformance/` fixtures + runner, `docs/provenance.md` | **now** (drives M0) |
-| 2 | **Core & Provider** | `jack-core`, `jack-provider`, provider-quirk adapters | **now** |
-| 3 | **Tools · Permissions · Sandbox** | `jack-tools`, `jack-perm`, `jack-sandbox` | **now** |
-| 4 | **TUI** | `jack-tui` | **now** |
-| 5 | **MCP · Config · Sessions** | `jack-mcp`, `jack-config`, `jack-session`, `jack-hooks` | M2 |
-| 6 | **QA · Parity · Integration** | side-by-side parity, bug triage, release smoke | M5 |
-| 7 | **Crown Jewels** | `jack-peer`, `jack-herdr`, `jack-beast`, `jack-bridge` | M6 |
+| # | Session name | Role | Owns (crates / areas) | Fires |
+|---|---|---|---|---|
+| 0 | `jack-architect` | **Architect / Coordinator** | plan, board, repo skeleton, CI, integration, reviews, milestone gates | **now** |
+| 1 | `jack-spec` | **Spec & Conformance** | `docs/spec/`, `conformance/` fixtures + runner, `docs/provenance.md` | **now** (drives M0) |
+| 2 | `jack-core` | **Core & Provider** | `jack-core`, `jack-provider`, provider-quirk adapters | **now** |
+| 3 | `jack-tools` | **Tools · Permissions · Sandbox** | `jack-tools`, `jack-perm`, `jack-sandbox` | **now** |
+| 4 | `jack-tui` | **TUI** | `jack-tui` | **now** |
+| 5 | `jack-mcp` | **MCP · Config · Sessions** | `jack-mcp`, `jack-config`, `jack-session`, `jack-hooks` | M2 |
+| 6 | `jack-qa` | **QA · Parity · Integration** | side-by-side parity, bug triage, release smoke | M5 |
+| 7 | `jack-crown` | **Crown Jewels** | `jack-peer`, `jack-herdr`, `jack-beast`, `jack-bridge` | M6 |
+
+**Naming rules:** each name is a lowercase kebab slug `jack-<role>` and is used **everywhere
+it must be unambiguous** — the SAGE principal slug (bus identity), the peer address on the
+local socket, the git worktree directory (`/worktrees/jack-architect`), and the branch prefix
+(`jack-core/123-…`). Because the plugin's role-agents (§12) carry the **same names**, a
+subagent a session spawns shares its session's identity — so `who is who` is never ambiguous
+on the bus. A session signs every bus message with its principal, and the Architect broadcasts
+a roster on `jack.plan` at launch.
+
+**Bus topics ↔ sessions:** everyone subscribes to `jack.plan` and `jack.integration`; the
+Architect owns `jack.blocked` triage; review requests go to `jack.review` and are picked up by
+the role that owns the crate under review.
+
+**Parallelism — never serialize on a non-blocking task.** The team runs *concurrently*, and the
+default failure mode is sessions waiting on each other. Rules (also shipped as the plugin's
+`/parallel-work` skill):
+- **Contract-first.** Before dependent crates are built in parallel, the owning role publishes
+  the trait/interface (`Provider`, `Tool`, `Ui`, `SessionStore`) as a small PR; everyone codes
+  against it.
+- **Stub over wait.** Need a function another crate hasn't written? Code against the trait with
+  a local stub — never idle.
+- **`Blocked by:` means truly blocked** (a dependency that does not exist yet). "That session is
+  busy" is **not** a blocker.
+- **The bus is async, not RPC.** Post to `jack.plan` / `jack.review` / `jack.blocked` and *keep
+  working*; never send-and-block.
+- **Worktree isolation** means zero file-level contention; the Architect resolves merges.
+- **`/next` pulls only `state::ready`** issues — things startable *now*.
+- **M0 (spec) goes wide first** so many crates can start behind interfaces at once; the
+  Architect serializes only what genuinely must be serial.
 
 **Per-role charter (owns → delivers → definition of done):**
 
