@@ -1,5 +1,5 @@
 # Jack CI — runs on the group runner `jack-group-runner` (tags: rust, docker executor).
-# Jobs are guarded by `exists: Cargo.toml` so the pipeline is inert until the Rust
+# Rust jobs are guarded by `exists: Cargo.toml` so the pipeline stays inert until the
 # workspace lands (M1) and never blocks early board/plugin commits.
 stages: [lint, test, conformance, build]
 
@@ -13,44 +13,7 @@ default:
       files: [Cargo.lock]
     paths: [.cargo/registry/, target/]
 
-cargo-job:
-  image: rust:1-bookworm
-  rules:
-    - exists: [Cargo.toml]
-
-fmt-clippy:
-  extends: cargo-job
-  stage: lint
-  script:
-    - rustup component add rustfmt clippy
-    - cargo fmt --all --check
-    - cargo clippy --workspace --all-targets -- -D warnings
-
-test:
-  extends: cargo-job
-  stage: test
-  script:
-    - cargo test --workspace
-
-conformance:
-  extends: cargo-job
-  stage: conformance
-  rules:
-    - exists: [conformance/]
-  script:
-    - bash conformance/run.sh
-
-build:
-  extends: cargo-job
-  stage: build
-  script:
-    - cargo build --release --workspace
-  artifacts:
-    paths: [target/release/]
-    expire_in: 1 week
-
-# Always-on smoke job: proves the runner (jack-group-runner) actually executes
-# jobs end-to-end, independent of whether the Rust workspace exists yet.
+# Always-on smoke job: proves the runner executes jobs end-to-end.
 bootstrap-check:
   image: rust:1-bookworm
   stage: lint
@@ -58,3 +21,39 @@ bootstrap-check:
     - rustc --version
     - cargo --version
     - echo "runner OK on $(hostname)"
+
+.cargo-job:
+  image: rust:1-bookworm
+  rules:
+    - exists: [Cargo.toml]
+
+fmt-clippy:
+  extends: .cargo-job
+  stage: lint
+  script:
+    - rustup component add rustfmt clippy
+    - cargo fmt --all --check
+    - cargo clippy --workspace --all-targets -- -D warnings
+
+test:
+  extends: .cargo-job
+  stage: test
+  script:
+    - cargo test --workspace
+
+conformance:
+  extends: .cargo-job
+  stage: conformance
+  rules:
+    - exists: [conformance/]
+  script:
+    - bash conformance/run.sh
+
+build:
+  extends: .cargo-job
+  stage: build
+  script:
+    - cargo build --release --workspace
+  artifacts:
+    paths: [target/release/]
+    expire_in: 1 week
