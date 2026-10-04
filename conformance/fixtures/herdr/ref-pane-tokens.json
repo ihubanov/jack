@@ -1,0 +1,32 @@
+# Reference pane metadata tokens — captured live from herdr 0.8.2 (protocol 20)
+# Command: "$HERDR_BIN_PATH" pane get <pane-id>   ->   .result.pane.tokens
+# Date: 2026-10-05.  Reference build in these panes: 1.0.0-local+g1e0b65ffb.dirty.20261002
+
+## w1:p2H
+{
+  "pane_id": "w1:p2H",
+  "agent": "claude",
+  "agent_status": "done",
+  "tokens": {
+    "attr_fmt": "json1",
+    "pane_session": "4b1a8214-5092-4050-aaf5-6e487ef959e5",
+    "pane_tui": "1",
+    "stream_build": "1.0.0-local+g1e0b65ffb.dirty.20261002"
+  },
+  "_no_stream_tokens": true
+}
+
+## w1:p15
+{
+  "pane_id": "w1:p15",
+  "agent": "claude",
+  "agent_status": "idle",
+  "tokens": {
+    "attr_fmt": "json1",
+    "pane_session": "aa90f6fa-4e40-4646-a00d-63384fb70a02",
+    "pane_tui": "1",
+    "stream_build": "1.0.0-local+g1e0b65ffb.dirty.20261002"
+  },
+  "_no_stream_tokens": true
+}
+
