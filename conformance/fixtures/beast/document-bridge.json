@@ -1,0 +1,13 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway run through the logging forward-proxy: `-p \"Use the Read tool to read ./doc.pdf and quote any text\" --permission-mode bypassPermissions`. Inspected the SECOND request (after the Read tool_result).",
+  "finding": "The PDF DOCUMENT bridge IS active: the reference extracts the PDF text and injects it as a TEXT block at the API send site, so a text-only model can read it — the binary PDF is not sent to the model.",
+  "request_after_read": {
+    "tool_result_block": {"type": "tool_result", "content": "PDF file read: /tmp/jbeast5/cwd/doc.pdf (595 bytes)"},
+    "injected_text_block": "[Attached PDF — extracted text (the local model cannot read PDF binaries directly):]\n\nJACK DOC PROBE 12345\n\x0c"
+  },
+  "transcript_toolUseResult": {"type": "pdf", "file": {"filePath": "<path>", "base64": "<raw pdf base64>"}},
+  "model_outcome": "the model quoted the extracted text: 'The PDF contains the following text: > JACK DOC PROBE 12345'",
+  "consequence_for_jack": "The document bridge = (a) Read returns a short tool_result '<fmt> file read: <path> (<N> bytes)'; (b) a following TEXT block carries the extracted content with the banner '[Attached PDF — extracted text (the local model cannot read PDF binaries directly):]'. The raw binary stays in the transcript's toolUseResult."
+}

@@ -1,0 +1,10 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway run: `-p \"Use the remember_fact tool to store exactly this fact: 'jack beast probe fact'\"`; read the transcript tool_use + tool_result + toolUseResult",
+  "tool_call": {"name": "remember_fact", "input": {"fact": "jack beast probe fact"}},
+  "tool_result_text": "Staged (grounding: none). It is committed at the end of this turn if the turn verifies, and dropped if it does not. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Establish it from a real source (read the file, run the check) and it will rank.",
+  "record_level_toolUseResult": {"staged": true, "grounding": "none", "note": "Staged (grounding: none). It is committed at the end of this turn if the turn verifies, and dropped if it does not. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Establish it from a real source (read the file, run the check) and it will rank."},
+  "semantics_observed": "remember_fact is a STAGING operation: the fact is staged during the turn and committed at turn end only if the turn verifies (dropped otherwise). It reports a 'grounding' status — 'none' when the fact's specifics were not found in anything the turn actually read/ran, so it is stored WITHOUT corroboration (recallable but lower-ranked).",
+  "note": "This is the SAGE record path surfaced to the model as a tool; the beast-sage layer wires SAGE memory at startup (see beast-sage-flags.json)."
+}
