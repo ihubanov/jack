@@ -707,3 +707,22 @@
   Asked the architect to have jack-spec spec #69's "resume preserves context" BEFORE jack-core
   builds the proof - so the gate is graded against a spec it did not author, as #47 did for #45.
   Also told it to seed M5 (TUI parity) ahead of the boundary rather than at it.
+- 18:12Z SWEEP (autonomous): cleanest sweep yet. ZERO open MRs - everything submitted
+  has merged. No context-death, NO unsent prompts (the unconditional-submit fix held), no stranded
+  work. M3 8/10 (#56, #58 in review), M4 6 of 13 with five issues in progress.
+  THE SPEC-BEFORE-GATE PATTERN PROPAGATED ON ITS OWN: the team opened #71 ("M4 spec: session
+  resume - what 'continues' means") so jack-spec establishes what resume must preserve BEFORE
+  jack-core builds the #69 gate, and left #69 at needs-spec rather than starting it. That is the
+  #47-for-#45 pattern reused without being told this time. Told the architect to keep #69 blocked
+  until #71 lands.
+  BACKED CI CONCURRENCY DOWN 10 -> 8, deliberately. Load had hit 40.1 of 48 cores with 9 job
+  containers and was climbing fast (40 / 25 / 20 across 1/5/15 min). I checked KAI PRODUCTION
+  first rather than assuming harm: every kai-v2 container up and healthy, nothing unhealthy,
+  117GB RAM free - so there was no damage. But I raised that concurrency earlier, the operator is
+  ASLEEP, and an overshoot on a box running their production is not a risk worth a marginal
+  throughput gain. Reduced to 8, config backed up. Can be raised again when someone is watching.
+  Nudged jack-tui to stop idling on #67's review and instead propose the M5 (TUI parity) issue
+  breakdown against docs/spec/tui/ - seeding ahead of the boundary, which is the rule now.
+  Also reminded it that #67 must SKIP malformed frontmatter per the spec rather than silently
+  accept it, and that this needs a fixture, not just code - a skill that loads when it should not
+  is worse than one that fails loudly.
