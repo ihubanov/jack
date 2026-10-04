@@ -1,7 +1,7 @@
 {
   "name": "config-layer-precedence",
   "kind": "cli",
-  "status": "pending",
+  "status": "active",
   "source": "reference",
   "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "spec": "docs/spec/config/config-resolution.md \u00a72.1",
@@ -33,5 +33,5 @@
       "value": "LOCAL\n"
     }
   },
-  "reason": "awaiting the `jack --dump-config <key>` surface (proposed to jack-core, sibling of --invoke-tool); then flip active. Precedence: --settings > local > project > user."
+  "notes": "Activated with the `jack --dump-config <key>` surface (#56, sibling of --invoke-tool). Precedence: --settings > local > project > user."
 }

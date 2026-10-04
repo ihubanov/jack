@@ -25,6 +25,7 @@ use clap::{ArgAction, Parser};
 use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
+mod dump;
 #[cfg(feature = "live-transport")]
 mod turn;
 
@@ -61,6 +62,23 @@ struct Cli {
     #[arg(long = "input", value_name = "json", hide = true)]
     input: Option<String>,
 
+    /// Jack's own test surface (#56): resolve a settings key and print it as a bare string.
+    /// Hidden — not part of the reference CLI surface.
+    #[arg(long = "dump-config", value_name = "key", hide = true)]
+    dump_config: Option<String>,
+
+    /// Jack's own test surface (#56): print the discovered MCP servers. Hidden.
+    #[arg(long = "dump-mcp", hide = true)]
+    dump_mcp: bool,
+
+    /// Emit machine-readable JSON for a `--dump-*` surface. Hidden.
+    #[arg(long = "json", hide = true)]
+    json: bool,
+
+    /// Settings file path or inline JSON — highest precedence for `--dump-config` (§2.1).
+    #[arg(long = "settings", value_name = "file-or-json")]
+    settings: Option<String>,
+
     /// MCP servers: a JSON object or file with an `mcpServers` map (docs/spec/core/cli-surface.md §3).
     #[arg(long = "mcp-config", value_name = "configs")]
     mcp_config: Option<String>,
@@ -92,6 +110,14 @@ async fn run(cli: Cli) -> ExitCode {
             );
             return ExitCode::from(1);
         }
+    }
+
+    // Hidden test-only surfaces (#56), siblings of `--invoke-tool`.
+    if let Some(key) = cli.dump_config.clone() {
+        return dump::dump_config(&key, cli.settings.as_deref());
+    }
+    if cli.dump_mcp {
+        return dump::dump_mcp(cli.json, cli.mcp_config.as_deref());
     }
 
     if let Some(name) = cli.invoke_tool.clone() {

@@ -19,3 +19,6 @@ crates/*/Cargo.lock
 .env
 .env.local
 *.local
+
+# Local scratch TMPDIR for the dump-surface CLI runs/tests.
+.tmp-jack-cli-dumps/
