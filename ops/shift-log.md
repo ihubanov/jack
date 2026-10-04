@@ -1171,3 +1171,38 @@ real screen or fail loudly, instead of scoring 23 vacuous PARITY rows.
 seeding and started the **license/IP review as a dry run now**, assigned to jack-spec by nature of the
 work: walk the per-issue provenance fragments and flag any row whose basis is the reference *source*
 rather than an observation. That is the check that actually gates open-sourcing.
+
+## 04:20 — the IP review came back CLEAN; the LICENSE decision is now the real blocker
+
+**M8 is properly seeded** — 6 issues with both acceptance halves gated: #97 (clean-container
+install), #98 (license/IP review), #99 (static binary + installers), #100 (release artifact
+pipeline), #101 (public-repo scaffolding).
+
+**jack-spec's license/IP dry run is the most important result of the night, and it is clean.**
+Walked **169 rows across 24 per-issue fragments and 14 areas**: **0 rows cite the reference source
+tree.** The 4 source-pattern matches and 8 high-risk-token matches were each examined and explained
+— Jack's own in-crate tests, jack-cli's own `dump.rs`, the separate `herdr-web-jack` consumer, and
+"no reference source read" attestations — rather than waved through. `docs/spec/` itself: 0 citations.
+Residual items it names honestly: recon-inventory containment, a secret/redaction scan of the
+fixtures, third-party material in fixtures.
+
+I asked for one hardening before it becomes the #98 gate: **plant a bad row in a scratch copy and
+prove the scan fails on it.** A clean result from a scan nobody has seen fire is indistinguishable
+from a scan that matches nothing — the same defect class as the M5 gate's 23 vacuous PARITY rows.
+Told jack-tools the same about #90's precondition: run it against an empty SAGE store on purpose and
+prove it exits non-zero.
+
+**Notified the operator.** #101 is explicitly blocked on the §9.2 LICENSE decision, which is on the
+reserved list, and M8 is now in flight — so the decision is genuinely needed rather than theoretical.
+jack-spec is drafting **both** variants in full with NOTICE and CONTRIBUTING complete either way, so
+the answer is one word and no drafting waits. The clean IP result went with it, since that is what
+makes the decision real.
+
+**CI after the raise:** 12 running against 10 pending, max queue 782 s — the full 12 slots are in use
+and the backlog is draining rather than growing. Host load 22–25 of 48 with 118 G free, so I left
+concurrency at 12 rather than pushing toward 16 and eating KAI production's margin.
+
+**M5 has been one issue from done for five sweeps.** !108 (startup frame) merged, but
+`jack-screen.txt` is still 0 bytes on main and jack-tui was idle holding 2 uncommitted files on
+`jack-tui/78-tui-startup-frame` — the re-run evidence, unpushed. Told it to push even if the capture
+is still empty: the scorer now calls a blank capture INVALID, so a loud failure is a real result.
