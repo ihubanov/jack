@@ -104,6 +104,25 @@ feature-live-transport:
         echo "live-transport feature not declared yet — skipping"
       fi
 
+# Feature-gated remote MCP transports (#89): jack-mcp's SSE/HTTP transports are the only
+# consumers of reqwest, whose tree (url -> idna -> idna_adapter -> icu_* 2.3.x) needs rustc
+# >= 1.88. They are therefore off by default (feature `remote-transport`), which keeps the
+# DEFAULT 1.87 whole-workspace build green; this job builds+tests them on CI's 1.98 so the
+# gated transport tests still EXECUTE. Same self-guard (skips while undeclared).
+feature-mcp-remote:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes: ["crates/jack-mcp/**/*", Cargo.toml, Cargo.lock]
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"remote-transport"'; then
+        echo "remote-transport feature present — building + testing it"
+        cargo test -p jack-mcp --features remote-transport
+      else
+        echo "remote-transport feature not declared yet — skipping"
+      fi
+
 # Feature-gated sandbox (#44): the native Linux backend pulls landlock+seccompiler, kept
 # behind `linux-sandbox` so the default workspace build stays dep-light. This job builds +
 # tests that feature (and, once #45 lands, the adversarial escape suite) so the SECURITY

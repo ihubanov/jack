@@ -35,10 +35,15 @@ use jack_tools::{Outcome, Tool, ToolContext};
 
 pub mod client;
 pub mod stdio;
+// The remote (SSE/HTTP) transports are the only reqwest users; gated off by default so a plain
+// build does not pull reqwest's rustc-≥1.88 tree (icu_*), keeping the DEFAULT 1.87 workspace
+// build green (#89). See the `remote-transport` feature in Cargo.toml.
+#[cfg(feature = "remote-transport")]
 pub mod transports;
 
 pub use client::{connect, ServerSession};
 pub use stdio::StdioTransport;
+#[cfg(feature = "remote-transport")]
 pub use transports::{transport_from_config, HttpTransport, SseTransport};
 
 /// The MCP protocol version the client advertises (`docs/spec/mcp/mcp-client.md` §2).

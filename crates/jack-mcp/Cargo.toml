@@ -11,6 +11,14 @@ license.workspace = true
 publish.workspace = true
 description = "Jack's MCP client seam: the transport contract (stdio first, then SSE/HTTP) and the bridge that makes an MCP tool satisfy the same Tool trait as a built-in."
 
+[features]
+default = []
+# The remote MCP transports (#52: classic SSE + streamable HTTP) — the only consumer of reqwest.
+# Off by default: reqwest's tree (url -> idna -> idna_adapter -> icu_* 2.3.x) raises the build
+# MSRV to 1.88, so an unconditional dep turned the fleet's DEFAULT rustc 1.87 whole-workspace
+# build red (#89). Enabled by jack-cli's `live-transport` and by CI's `--all-features` on 1.98.
+remote-transport = ["dep:reqwest"]
+
 [dependencies]
 jack-tools.workspace = true
 async-trait.workspace = true
@@ -19,5 +27,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 # The stdio transport spawns a real child process and speaks async JSON-RPC over its pipes.
 tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "macros"] }
-# The SSE/HTTP transports speak JSON-RPC over HTTP (rustls, no OpenSSL host dep).
-reqwest = { workspace = true }
+# The SSE/HTTP transports speak JSON-RPC over HTTP (rustls, no OpenSSL host dep). Optional so
+# the default (stdio-only) build stays off reqwest's rustc-≥1.88 tree — see `remote-transport`.
+reqwest = { workspace = true, optional = true }
