@@ -1043,3 +1043,34 @@ Open load is now 4 / 4 / 2 / 2 across tools / tui / core / spec.
 **#78 is still `in-review` and is the only thing holding M5 at 8/10** — the harness and runner both
 merged, but the gate is the RUN. Told jack-tui to do it before #88. Both jack-tools (2 files) and
 jack-tui (8 files) were idle holding uncommitted work again.
+
+## 02:20 — the default build is RED locally while CI is green; corrected my own spec sequencing
+
+**#89 is real and I verified it by running it.** `cargo build` at the workspace root fails:
+`error: rustc 1.87.0 is not supported by the following packages`. CI is green only because its image
+is `rust:1-bookworm`, newer than the local toolchain — so **the default build is broken for anyone
+building locally while CI reports everything fine.** That is an M8 blocker: a release cannot ship a
+workspace whose default build works only on the CI image. Told jack-core to fix it so both sides
+agree — pin the offending dependencies back to the declared MSRV, or declare the real MSRV in
+`rust-toolchain.toml` *and* CI so the failure surfaces in CI rather than only on a developer machine
+— and to name the rustc versions actually built with.
+
+**Corrected my own steer on spec sequencing.** Last sweep I told jack-spec to start with #92, and
+answered its dialog the same way, before checking the dependency graph. The graph disagrees: #93
+(`jack-beast`, jack-core) is `state::blocked` with the explicit reason *blocked by #91*, so #91 is
+the only spec gating another session, while #92 gates #94 — and jack-tui already has #78 and #88 in
+hand. Redirected jack-spec to #91 first. jack-core was the session with nothing to do.
+
+**Two sessions were blocked on dialogs, not working.** jack-spec sat on its own
+`AskUserQuestion` ("which M7 issue should I take next?") — answered. The architect's
+`.claude-local/plugins` confirmation from last sweep is now merged as `a48ec32`, the auto-regen hook,
+and `main` is **drift-free** on its own check for the first time tonight.
+
+**Duplicate-work seam found.** !97 (jack-tui, "relay jack-spec's #84 pins") rewrites
+`docs/spec/herdr/pane-protocol.md` with +77/-53 on top of `c013d55`, where **jack-spec already landed
+that exact contract** — which is why it conflicts there and in `docs/provenance/herdr.md`. Told
+jack-tui to rebase and reduce !97 to whatever `c013d55` does not already cover, closing it if that is
+nothing: jack-spec owns spec pages, consumers report gaps rather than relaying.
+
+**M5 is 9/10** — only #78 remains, with the author run in !99 (armed). M6 3/8, M7 0/6, M8 seeded with
+#89. Armed auto-merge on !98 and !99, which had been left unarmed.
