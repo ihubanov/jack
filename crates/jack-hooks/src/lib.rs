@@ -17,9 +17,10 @@
 //! ## What is deliberately NOT here
 //!
 //! - **Hook output / control decisions** — `{"decision":"block","reason":…}` **blocks**
-//!   ([`HookOutcome::Blocked`], §8) and `{"decision":"approve"}` **runs** ([`HookOutcome::Approved`],
-//!   §8.1). The **ask/modify** decisions and the **PostToolUse add-context** output are **not**
-//!   established (§7 / jack-spec #70) and are **not** parsed (an unknown stdout → [`HookOutcome::Ok`]).
+//!   ([`HookOutcome::Blocked`], §8); `{"decision":"approve"}` **runs** ([`HookOutcome::Approved`],
+//!   §8.1); `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":…}}` **adds
+//!   context** ([`HookOutcome::ContextAdded`], §8.2 — surfaced to the model, tool result unchanged).
+//!   The **ask/modify** decision is **not** established (§7 / jack-spec #70) and is not parsed.
 //! - **Matcher semantics** apply as a **tool-name filter** (§8.1): a hook in a `{"matcher":"Read"}`
 //!   container fires only for `Read`. The grammar beyond an exact tool name (wildcards/regex) is
 //!   not established.
@@ -130,6 +131,13 @@ pub enum HookOutcome {
     /// A **PreToolUse** hook **approved** the tool call: its stdout was `{"decision":"approve"}`
     /// (§8.1) — the tool **runs** (no block).
     Approved,
+    /// A **PostToolUse** hook **added context**: its stdout was `{"hookSpecificOutput":
+    /// {"hookEventName":"PostToolUse","additionalContext":…}}` (§8.2). The text reaches the model
+    /// as a **hook-context message**; the tool result is **unchanged** (not appended).
+    ContextAdded {
+        /// The `additionalContext` text.
+        text: String,
+    },
     /// The hook was **skipped** (not a command, or no command) — warn, do not block.
     Skipped {
         /// Why it was skipped.
@@ -173,10 +181,13 @@ pub fn run_command_hooks(
     out
 }
 
-/// Interpret a command hook's stdout against the **established** control decisions
-/// (`hook-events.md` §8/§8.1): `{"decision":"block","reason":…}` blocks the call; `{"decision":
-/// "approve"}` runs it. The **ask/modify** decisions and PostToolUse **add-context** are **not**
-/// established (§7 / jack-spec #70) and are not parsed here (an unknown stdout → `None`).
+/// Interpret a command hook's stdout against the **established** control forms
+/// (`hook-events.md` §8/§8.1/§8.2):
+/// - `{"decision":"block","reason":…}` blocks a call; `{"decision":"approve"}` runs it;
+/// - `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":…}}` adds context.
+///
+/// The **ask/modify** decision is **not** established (§7 / jack-spec #70) and is not parsed
+/// (an unrecognized stdout → `None`).
 #[must_use]
 pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
     let value: Value = serde_json::from_str(stdout.trim()).ok()?;
@@ -189,7 +200,18 @@ pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
                 .to_string(),
         }),
         Some("approve") => Some(HookOutcome::Approved),
-        _ => None,
+        _ => {
+            // §8.2: PostToolUse add-context — the NESTED `hookSpecificOutput.additionalContext`
+            // form. A bare top-level `additionalContext` delivers nothing and is NOT parsed.
+            value
+                .get("hookSpecificOutput")
+                .and_then(|o| o.get("additionalContext"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(|text| HookOutcome::ContextAdded {
+                    text: text.to_string(),
+                })
+        }
     }
 }
 
@@ -448,6 +470,23 @@ mod tests {
         // a Read call matches → it fires.
         let read = run_command_hooks(&matchers, &json!({"tool_name": "Read"}), &dir);
         assert_eq!(read.len(), 1);
+    }
+
+    #[test]
+    fn posttooluse_add_context_nested_form() {
+        // §8.2: the NESTED `hookSpecificOutput.additionalContext` form adds context.
+        let nested = r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"ctx-here"}}"#;
+        assert_eq!(
+            interpret_control(nested),
+            Some(HookOutcome::ContextAdded {
+                text: "ctx-here".into()
+            })
+        );
+        // a BARE top-level `additionalContext` delivers nothing → NOT parsed.
+        assert_eq!(
+            interpret_control(r#"{"additionalContext":"ctx-here"}"#),
+            None
+        );
     }
 
     #[test]
