@@ -1,0 +1,39 @@
+{
+  "name": "dump-hooks-via-config",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (surface smoke)",
+  "spec": "docs/spec/hooks/hook-events.md \u00a71 (config schema) via the --dump-config surface",
+  "setup": {
+    "config_home": {
+      "settings.json": {
+        "hooks": {
+          "PreToolUse": [
+            {
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "echo hook"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "runner": {
+    "args": [
+      "--dump-config",
+      "hooks"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "PreToolUse"
+    }
+  }
+}
