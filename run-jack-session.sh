@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
-# Launch a Jack dev session: project plugin forced on, bus identity set, and — crucially —
-# an EXPLICIT session name so /peers and /resume show the role (jack-architect, jack-spec, …)
-# instead of claude-local's auto-generated name (jack-kn, jack-dm, …).
-# Usage: ./run-jack-session.sh <session-name>      e.g. ./run-jack-session.sh jack-core
+# Launch a Jack dev session.
+#  - names it (CLAUDE_CODE_SESSION_NAME + --name) so /peers and herdr show the role
+#  - gives it its OWN SAGE principal via BEAST_SAGE_ROLE. Without this every session in this
+#    folder signs as the default 'orchestrator' (recipeClientFromAppState.ts:72), so all five
+#    share ONE signing lane and contend on the fence ("Signing key temporarily held").
+#  - attaches to the already-running shared SAGE node instead of booting its own
+#    (BEAST_SAGE_AUTOSTART=0) when JACK_SHARED_SAGE=1 and a node is up.
+# Usage: ./run-jack-session.sh <session-name>   e.g. ./run-jack-session.sh jack-core
 set -euo pipefail
 NAME="${1:?usage: ./run-jack-session.sh <session-name>   (e.g. jack-architect, jack-core)}"; shift || true
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_LOCAL_RUN="${CLAUDE_LOCAL_RUN:-$ROOT/../claude-local/run.sh}"
 
-# claude-local reads the peer-visible name from CLAUDE_CODE_SESSION_NAME (concurrentSessions),
-# and the display/title name from --name. Set both.
 export CLAUDE_CODE_SESSION_NAME="$NAME"
-export JACK_SESSION="$NAME"                 # our own marker (also used by plugin skills)
+export BEAST_SAGE_ROLE="$NAME"          # distinct SAGE principal => own signing lane
+export JACK_SESSION="$NAME"
 export BEAST_SAGE_MSG_BUS=1
 export JACK_REFERENCE_TREE="${JACK_REFERENCE_TREE:-$ROOT/../claude-local}"
+
+# Attach to a shared node if one is already listening (avoids 5x `sage serve`).
+if [[ "${JACK_SHARED_SAGE:-1}" == "1" ]] && curl -sf -m 2 http://127.0.0.1:8099/health >/dev/null 2>&1; then
+  export BEAST_SAGE_AUTOSTART=0
+fi
 
 exec "$CLAUDE_LOCAL_RUN" --beast-sage \
   --plugin-dir "$ROOT/.claude-local/plugins/jack-marketplace/plugins/jack-dev" \
