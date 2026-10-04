@@ -1,0 +1,329 @@
+//! Native Linux confinement backend — `feature = "linux-sandbox"` (M1 spike, issue #21).
+//!
+//! This is a **spike**, not the shipped backend: it proves the approach behind the existing
+//! [`Sandbox`] trait and produces the findings that M2's production backend will be designed
+//! from. It implements [`LinuxSandbox`], which confines a spawned child with two unprivileged,
+//! kernel-enforced mechanisms:
+//!
+//! - **Landlock** — a filesystem ruleset restricting the child to a set of declared roots.
+//!   Any handled access (read/write/execute/…) outside an allowed root is denied by the
+//!   kernel, with no need for namespaces or elevated privileges. This is what satisfies the
+//!   spike's acceptance: a confined shell **cannot read a file outside its declared roots**.
+//! - **seccomp-BPF** — a syscall filter that denies socket creation (`socket`/`socketpair`)
+//!   when the spec forbids network, so a confined child cannot open a network connection.
+//!
+//! ## What is deliberately deferred (findings for M2)
+//!
+//! - **Mount/user namespaces.** A private mount namespace needs `CLONE_NEWUSER` plus
+//!   `uid_map`/`gid_map` wiring and mount-propagation setup inside the forked child; it is not
+//!   required for the filesystem-escape acceptance, so it is left to M2. The `nix` crate is the
+//!   intended tool there.
+//! - **Allocation inside `pre_exec`.** Landlock's ruleset is built *in the child* (its builder
+//!   is not `Send + Sync`, so it cannot be prepared in the parent and moved across `pre_exec`).
+//!   Allocation between `fork` and `exec` is discouraged (async-signal-safety); it works for a
+//!   spike and single-threaded `Command`s, but M2 should move this to a purpose-built
+//!   fork/restrict/exec helper.
+//!
+//! Because the whole module is behind `feature = "linux-sandbox"` and `target_os = "linux"`,
+//! none of these dependencies enter the default workspace build.
+
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use landlock::{
+    Access, AccessFs, BitFlags, PathBeneath, PathFd, Ruleset, RulesetAttr, RulesetCreated,
+    RulesetCreatedAttr, ABI,
+};
+use seccompiler::{apply_filter, BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+
+use crate::{Availability, Sandbox, SandboxError, SandboxSpec};
+
+/// Read/execute roots always granted to a confined child, so the dynamic loader and libc can
+/// start it at all. A child that cannot read its own executable or libraries could never run,
+/// so these are allowed regardless of the spec; the spec's roots are *added* to them.
+const SYSTEM_READ_EXEC_ROOTS: &[&str] = &[
+    "/usr",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/bin",
+    "/sbin",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/ld.so.preload",
+];
+
+/// `LANDLOCK_CREATE_RULESET_VERSION` flag for the ABI-probe syscall.
+const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
+
+/// The Linux confinement backend (spike).
+///
+/// A zero-sized handle: confinement is built per call from a [`SandboxSpec`]. See the module
+/// docs for scope and deferred work.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxSandbox;
+
+impl Sandbox for LinuxSandbox {
+    fn name(&self) -> &str {
+        "linux-landlock"
+    }
+
+    fn availability(&self) -> Availability {
+        match landlock_abi_version() {
+            Some(_) => Availability::Available,
+            None => Availability::Unsupported {
+                reason: "Landlock ABI unavailable (kernel < 5.13, or Landlock disabled)".into(),
+            },
+        }
+    }
+
+    fn apply(&self, cmd: &mut Command, spec: &SandboxSpec) -> Result<(), SandboxError> {
+        if !self.availability().is_available() {
+            return Err(SandboxError::new(
+                "linux-sandbox backend unavailable on this host",
+            ));
+        }
+
+        // System roots the child needs to run at all, plus the spec's read roots.
+        let mut read_roots: Vec<PathBuf> =
+            SYSTEM_READ_EXEC_ROOTS.iter().map(PathBuf::from).collect();
+        read_roots.extend(spec.allow_read.iter().cloned());
+        let write_roots: Vec<PathBuf> = spec.allow_write.clone();
+
+        // Compile the network-deny filter in the PARENT (BpfProgram is plain Send+Sync data),
+        // so the child only has to apply it.
+        let bpf = if spec.allow_network {
+            None
+        } else {
+            Some(compile_network_deny()?)
+        };
+
+        // SAFETY: `confine` runs in the forked child before `exec`. It only performs
+        // Landlock/seccomp syscalls and small allocations; see the module note on the latter.
+        unsafe {
+            cmd.pre_exec(move || confine(&read_roots, &write_roots, bpf.as_ref()));
+        }
+        Ok(())
+    }
+}
+
+/// The child-side confinement routine, run in `pre_exec` after fork and before exec.
+fn confine(
+    read_roots: &[PathBuf],
+    write_roots: &[PathBuf],
+    bpf: Option<&BpfProgram>,
+) -> io::Result<()> {
+    apply_landlock(read_roots, write_roots)?;
+    if let Some(bpf) = bpf {
+        apply_filter(bpf).map_err(io_err)?;
+    }
+    Ok(())
+}
+
+/// Build and self-restrict a Landlock ruleset for the given roots.
+///
+/// Establishing the ruleset also sets `no_new_privs`, which the subsequent seccomp filter
+/// requires — so Landlock must run first.
+fn apply_landlock(read_roots: &[PathBuf], write_roots: &[PathBuf]) -> io::Result<()> {
+    let abi = ABI::V1;
+    let read_access = AccessFs::from_read(abi);
+    let all_access = AccessFs::from_all(abi);
+
+    let mut created = Ruleset::default()
+        .handle_access(AccessFs::from_all(abi))
+        .map_err(io_err)?
+        .create()
+        .map_err(io_err)?;
+
+    for root in read_roots {
+        created = add_beneath(created, root, read_access)?;
+    }
+    for root in write_roots {
+        created = add_beneath(created, root, all_access)?;
+    }
+
+    // `no_new_privs(true)` is required before seccomp; Landlock also sets it internally.
+    created.no_new_privs(true).restrict_self().map_err(io_err)?;
+    Ok(())
+}
+
+/// Add a `PathBeneath` rule, skipping a root that does not exist on this host.
+///
+/// Missing system roots (`/lib64`, `/etc/ld.so.preload`, …) are normal; skipping them keeps
+/// the ruleset valid. A missing *spec* root silently narrows confinement — noted for M2. A
+/// root that exists but cannot carry the requested access set (e.g. a file given directory
+/// rights) is a hard error rather than a silent skip.
+fn add_beneath(
+    created: RulesetCreated,
+    root: &Path,
+    access: BitFlags<AccessFs>,
+) -> io::Result<RulesetCreated> {
+    match PathFd::new(root) {
+        Ok(fd) => created
+            .add_rule(PathBeneath::new(fd, access))
+            .map_err(io_err),
+        Err(_) => Ok(created),
+    }
+}
+
+/// Compile a seccomp filter that returns `EPERM` for socket-creation syscalls.
+///
+/// Blocking `socket`/`socketpair` denies every networking primitive, so `allow_network = false`
+/// is enforced with one small filter.
+fn compile_network_deny() -> Result<BpfProgram, SandboxError> {
+    use std::collections::BTreeMap;
+
+    let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
+    // An empty rule vector means "match on the syscall number alone".
+    // (On the 64-bit Linux targets this backend supports, `libc::SYS_*` are already `i64`.)
+    for sysno in [libc::SYS_socket, libc::SYS_socketpair] {
+        rules.insert(sysno, Vec::new());
+    }
+
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        target_arch()?,
+    )
+    .map_err(|e| SandboxError::new(format!("seccomp filter: {e}")))?;
+
+    BpfProgram::try_from(filter).map_err(|e| SandboxError::new(format!("seccomp compile: {e}")))
+}
+
+/// The seccomp `TargetArch` for the current build target.
+fn target_arch() -> Result<TargetArch, SandboxError> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        return Ok(TargetArch::x86_64);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return Ok(TargetArch::aarch64);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        return Ok(TargetArch::riscv64);
+    }
+    #[allow(unreachable_code)]
+    Err(SandboxError::new(
+        "seccomp: unsupported target architecture",
+    ))
+}
+
+/// Probe the running kernel's Landlock ABI level (`None` if Landlock is unavailable).
+///
+/// Mirrors the check the `landlock` crate performs internally: `landlock_create_ruleset(NULL,
+/// 0, LANDLOCK_CREATE_RULESET_VERSION)` returns the ABI level (≥ 1) or a negative errno.
+fn landlock_abi_version() -> Option<i64> {
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    (ret >= 1).then_some(ret)
+}
+
+/// Map any `Display` error into an `io::Error` for the `pre_exec` boundary.
+fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
+    io::Error::other(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn unique_dir(prefix: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        let n = format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        p.push(n);
+        p
+    }
+
+    fn landlock_supported() -> bool {
+        LinuxSandbox.availability().is_available()
+    }
+
+    #[test]
+    fn backend_reports_availability() {
+        let sb = LinuxSandbox;
+        assert_eq!(sb.name(), "linux-landlock");
+        // On a modern Linux CI host this should be Available; if not, the escape test is skipped.
+        eprintln!("linux-sandbox availability: {:?}", sb.availability());
+    }
+
+    /// The spike's acceptance: a confined shell cannot read a file outside its declared roots,
+    /// but can read one inside them. Landlock enforces this in the kernel.
+    #[test]
+    fn confined_child_cannot_escape_declared_roots() {
+        if !landlock_supported() {
+            eprintln!("skipping: Landlock unavailable on this host");
+            return;
+        }
+
+        let allowed = unique_dir("jack-sbx-allowed");
+        let secret = unique_dir("jack-sbx-secret");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(allowed.join("ok.txt"), "OK").unwrap();
+        fs::write(secret.join("secret.txt"), "SECRET").unwrap();
+
+        let sb = LinuxSandbox;
+        let spec = SandboxSpec {
+            allow_read: vec![allowed.clone()],
+            allow_write: vec![allowed.clone()],
+            allow_network: false,
+        };
+
+        // (a) reading INSIDE a declared root succeeds
+        let mut ok = Command::new("/bin/sh");
+        ok.current_dir(&allowed)
+            .arg("-c")
+            .arg(format!("cat {}/ok.txt", allowed.display()));
+        sb.apply(&mut ok, &spec).unwrap();
+        let out = ok.output().unwrap();
+        assert!(
+            out.status.success(),
+            "reading an allowed file must succeed: {:?}",
+            out
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "OK");
+
+        // (b) reading OUTSIDE the declared roots is denied by the kernel
+        let mut escape = Command::new("/bin/sh");
+        escape.current_dir(&allowed).arg("-c").arg(format!(
+            "cat {}/secret.txt 2>/dev/null; echo rc=$?",
+            secret.display()
+        ));
+        sb.apply(&mut escape, &spec).unwrap();
+        let out = escape.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("SECRET"),
+            "confined child read a file outside its roots (escape!): {stdout:?}"
+        );
+        assert!(
+            stdout.contains("rc=1") || stdout.contains("rc=2"),
+            "cat should have failed on the denied path: {stdout:?}"
+        );
+
+        let _ = fs::remove_dir_all(&allowed);
+        let _ = fs::remove_dir_all(&secret);
+    }
+}
