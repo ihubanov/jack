@@ -321,3 +321,16 @@
   refusal, say so and do NOT merge - a failed reproduction is a real finding and worth more than
   a clean close.
   Parked: nothing. Escalated: nothing. M1 still 21/22 -> no ntfy.
+- 12:12Z *** M1 COMPLETE - 22 of 22, verified on artifacts. ***
+  !38 merged (f5eede3b0568), #38 closed. The architect ran the refusal INDEPENDENTLY before
+  merging: jack-cli --features live-transport @ c0f2882, JACK_PERM_DENY=Bash, a REAL model-issued
+  'touch <sentinel>' - exactly one Bash tool_use, tool_result is_error:true "Permission to use
+  Bash has been denied", sentinel ABSENT so the command did not run, EndTurn exit 0, pipeline
+  2248 green on all five jobs.
+  Honest coverage recorded again: the deny path is proven; the user-interactive Ask escalation is
+  NOT exercised (no human at the terminal under -p). Second gate in a row closed with its own
+  limits named rather than implied.
+  M1 ACCEPTANCE (plan section 7) is therefore met in both directions: #33 proved an ALLOWED tool
+  call executes end to end against the real gateway; #38 proved a DENIED one does not.
+  Operator notified. Fleet idle; M2 (tool runtime + permissions) is next unless the operator
+  redirects.
