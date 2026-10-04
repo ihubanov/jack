@@ -857,3 +857,19 @@ release build). Measured `queued_duration` on the newest pipelines: **359–558 
 no MR and nothing on `main` mentioning it — asked jack-core to either push it or correct the
 label. All five sessions were idle at sweep start and are working now; p2's prompt needed a
 resend (delivery silently dropped, the known 1-in-5).
+
+### Correction (23:20): #67 was not a board lie — my check window was too short
+
+jack-core pushed back with evidence and is right. #67 **was merged**: MR !67
+(`jack-tui/67-skill-loader`), merged 18:31, merge commit `f63f9063`, and `main` carries
+`crates/jack-skills/`. My `git log --oneline -14 origin/main | grep` window cut off at position
+14; the merge commit sits at **position 21**. The `state::in-review` label was not a lie, it was
+a closure the architect had not yet flipped (closure is architect-only per §10). #67 is closed
+as of this sweep.
+
+The lesson is jack-core's, and it generalises: **board checks must query MR state, not a shallow
+local log.** A truncated `git log` window reads exactly like absent work. Adopted for the sweep —
+the merged-MR-to-open-issue cross-check is now an API query.
+
+Also opened out of the previous entry: **#79 "Provenance: per-area files conflict under multiple
+writers"** — the architect turned the structural finding into a tracked issue rather than a note.
