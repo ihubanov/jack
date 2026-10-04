@@ -29,11 +29,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-KINDS = {"cli", "http", "socket", "tool"}
+KINDS = {"cli", "cli-cases", "http", "socket", "tool"}
 STATUSES = {"active", "pending"}
 SOURCES = {"reference", "jack-internal"}
 COMPARES = {"exact", "contains", "regex", "nonempty", "json_subset"}
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+# A `cli-cases` (multi-case) manifest points at a captured `cases` payload and activates
+# individual cases. Each per-case entry may set `status` (active|pending),
+# `expected_exit_code` (defaults to the captured case's `exit`), and `stdout_file`/`stderr_file`
+# to resolve the captured `<see file>` indirection.
+CASE_STATUSES = {"active", "pending"}
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -81,6 +87,11 @@ def validate_meta(meta: dict) -> list[str]:
     elif source == "reference" and not SHA_RE.match(cac):
         errs.append("`captured_against_commit` must be a hex commit sha when source=reference")
 
+    # `cli-cases` has its own shape (a payload + per-case activation), so it validates
+    # separately and does not use the single-case `runner`/`expect` block.
+    if meta.get("kind") == "cli-cases":
+        return _validate_cli_cases(meta, errs)
+
     if meta.get("status") == "active":
         if "runner" not in meta:
             errs.append("active case requires `runner`")
@@ -111,6 +122,100 @@ def validate_meta(meta: dict) -> list[str]:
             errs.append("pending case requires a `reason`")
 
     return errs
+
+
+def load_cases(meta: dict, meta_path: Path) -> dict[str, dict]:
+    """Load a `cli-cases` payload's `cases` array, keyed by case name."""
+    payload = meta_path.parent / meta["payload"]
+    try:
+        data = json.loads(payload.read_text())
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"cannot read payload {meta['payload']}: {exc}") from exc
+    cases = data.get("cases") if isinstance(data, dict) else data
+    if not isinstance(cases, list):
+        raise ValueError(f"payload {meta['payload']} has no `cases` array")
+    out: dict[str, dict] = {}
+    for case in cases:
+        if isinstance(case, dict) and isinstance(case.get("name"), str):
+            out[case["name"]] = case
+    return out
+
+
+def _validate_cli_cases(meta: dict, errs: list[str]) -> list[str]:
+    if not meta.get("payload"):
+        errs.append("cli-cases requires `payload`")
+    cases = meta.get("cases")
+    if not isinstance(cases, dict) or not cases:
+        errs.append("cli-cases requires a non-empty `cases` map")
+        return errs
+    for name, entry in cases.items():
+        if not isinstance(entry, dict):
+            errs.append(f"`cases.{name}` must be an object")
+            continue
+        status = entry.get("status")
+        if status not in CASE_STATUSES:
+            errs.append(f"`cases.{name}.status` must be one of {sorted(CASE_STATUSES)}")
+        elif status == "pending" and not entry.get("reason"):
+            errs.append(f"`cases.{name}` pending requires a `reason`")
+    return errs
+
+
+def evaluate_cli_cases(meta: dict, meta_path: Path, bin_path: str) -> tuple[list[str], int, list[str]]:
+    """Replay each activated case of a `cli-cases` payload.
+
+    Returns (failures, passed_count, pending_lines).
+    """
+    try:
+        cases = load_cases(meta, meta_path)
+    except ValueError as exc:
+        return ([f"{_rel(meta_path, meta_path.parent)}: {exc}"], 0, [])
+
+    activation = meta["cases"]
+    failures: list[str] = []
+    pending_lines: list[str] = []
+    passed = 0
+
+    for name, case in cases.items():
+        entry = activation.get(name, {"status": "pending", "reason": "not activated"})
+        if entry.get("status") != "active":
+            pending_lines.append(f"  PENDING  {meta['name']}:{name}  — {entry.get('reason', '')[:70]}")
+            continue
+
+        argv = [bin_path, *[str(a) for a in case.get("args", [])]]
+        try:
+            proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=dict(os.environ))
+        except FileNotFoundError:
+            failures.append(f"{meta['name']}:{name}: binary not found: {bin_path}")
+            continue
+        out = proc.stdout.decode("utf-8", "replace")
+        err = proc.stderr.decode("utf-8", "replace")
+
+        problems: list[str] = []
+        want_exit = entry.get("expected_exit_code", case.get("exit"))
+        if want_exit is not None and proc.returncode != want_exit:
+            problems.append(f"exit_code: expected {want_exit}, got {proc.returncode}")
+        for stream, want_raw, actual in (("stdout", case.get("stdout"), out), ("stderr", case.get("stderr"), err)):
+            if want_raw is None:
+                continue
+            if want_raw == "<see file>":
+                fname = entry.get(f"{stream}_file")
+                if not fname:
+                    problems.append(f"{stream}: case uses `<see file>` but `cases.{name}.{stream}_file` is unset")
+                    continue
+                want = (meta_path.parent / fname).read_text()
+            else:
+                want = want_raw
+            if actual != want:
+                diff = "\n".join(difflib.unified_diff(want.splitlines(), actual.splitlines(),
+                                                      "expected", "actual", lineterm=""))
+                problems.append(f"{stream}: exact mismatch:\n    " + diff.replace("\n", "\n    "))
+        if problems:
+            failures.append(f"{_rel(meta_path, meta_path.parent)} [{meta['name']}:{name}]:\n    " + "\n    ".join(problems))
+        else:
+            passed += 1
+
+    return (failures, passed, pending_lines)
 
 
 # ----------------------------------------------------------------------- compare
@@ -211,6 +316,7 @@ def suite(fixtures_dir: Path, bin_path: str | None, root: Path) -> tuple[bool, l
     failures: list[str] = []
     passed = pending = 0
     need_bin: list[tuple[dict, Path]] = []
+    need_cases: list[tuple[dict, Path]] = []
 
     metas = discover(fixtures_dir)
     if not metas:
@@ -227,13 +333,19 @@ def suite(fixtures_dir: Path, bin_path: str | None, root: Path) -> tuple[bool, l
         if errs:
             failures.append(f"{rel}: " + "; ".join(errs))
             continue
-        if meta["status"] == "active":
+        if meta.get("kind") == "cli-cases":
+            if meta.get("status") == "active":
+                need_cases.append((meta, meta_path))
+            else:
+                pending += 1
+                lines.append(f"  PENDING  {meta['name']}  — {meta.get('reason', '')[:80]}")
+        elif meta["status"] == "active":
             need_bin.append((meta, meta_path))
         else:
             pending += 1
             lines.append(f"  PENDING  {meta['name']}  — {meta.get('reason', '')[:80]}")
 
-    if need_bin and bin_path is None:
+    if (need_bin or need_cases) and bin_path is None:
         failures.append(
             "active cases present but no `jack` binary available and none could be built "
             "(set JACK_BIN, or build the workspace)"
@@ -247,6 +359,15 @@ def suite(fixtures_dir: Path, bin_path: str | None, root: Path) -> tuple[bool, l
                 lines.append(f"  ok       {meta['name']}")
             else:
                 failures.append(f"{_rel(meta_path, root)} [{meta['name']}]:\n    " + "\n    ".join(problems))
+        for meta, meta_path in need_cases:
+            case_failures, case_passed, case_pending = evaluate_cli_cases(meta, meta_path, bin_path)
+            failures.extend(case_failures)
+            passed += case_passed
+            pending += len(case_pending)
+            lines.extend(case_pending)
+            if not case_failures:
+                lines.append(f"  ok       {meta['name']}  ({case_passed} cases)")
+
 
     lines.append(
         f"  — {passed} active passed, {pending} pending, {len(failures)} failing"
