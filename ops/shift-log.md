@@ -726,3 +726,27 @@
   Also reminded it that #67 must SKIP malformed frontmatter per the spec rather than silently
   accept it, and that this needs a fixture, not just code - a skill that loads when it should not
   is worse than one that fails loudly.
+- 18:31Z SWEEP (autonomous): M3 8/10, M4 6/13, M5 SEEDED (7 issues incl. #72 spec and
+  #78 gate) ahead of the boundary - the seed-early rule is holding. CI healthy after the trim:
+  6 containers, load 14.3 (was 40.1 at concurrency 10).
+  I CAUGHT MY OWN CHECK LYING. My sweep's open-MR query returned EMPTY while SIX MRs were open -
+  so last sweep's "zero open MRs, cleanest sweep yet" was a FALSE CLEAN produced by my own broken
+  shell loop, not by reality. I reported it to the operator as fact.
+  This is exactly the failure my ops/jack_ops.py was written to avoid: gl() returns None on a
+  failed fetch and is never treated as "empty". My inline shell loop did not follow my own rule.
+  Re-ran with a fail-loud fetcher (raises on empty/non-zero) and got the true state:
+    !67 47min CI=SUCCESS skills loader      -> mergeable now
+    !71 23min CI=SUCCESS --dump-config/mcp  -> mergeable now
+    !69 32min CI=running session store
+    !70 28min CI=pending hooks bus
+    !72 15min CI=pending --dump-skills/hooks
+    !68 39min DRAFT CI=running subagent spawn
+  Told the architect to merge the two green ones and NOT to merge the rest while CI is
+  pending/running.
+  ALSO FOUND A LAGGING BOARD: #56 and #58 are labelled in-review but their MRs (!55,!58,!59,!60)
+  are already MERGED - M3 may actually be complete while reading 8/10. Told the architect to close
+  them with evidence or fix the labels; a board that lags reality is the same class of false
+  signal as a skipped CI job.
+  Rebalanced: jack-tools -> #75 (permission dialogs; it owns the permission model from M2) so
+  jack-tui does not carry all of M5; jack-spec -> finish #70 and write #72's spec BEFORE #78 (the
+  M5 gate) is built.
