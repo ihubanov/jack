@@ -1,0 +1,11 @@
+{
+  "name": "stream-json-session-hooks",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "stream-json-session-hooks.jsonl",
+  "spec": "docs/spec/tui/stream-json.md §5",
+  "reason": "Demonstrates that the stream-json prelude is configuration-dependent: with SessionStart hooks registered, three `system/hook_started` + three `system/hook_response` events precede `system/init`. Jack does not emit stream-json yet, so this is not replayable.",
+  "notes": "Same command as `stream-json` but WITHOUT `--bare`, in a repo that installs a SessionStart hook. 9 JSONL lines. The stable invariant across both captures is the tail `assistant -> result/success`."
+}

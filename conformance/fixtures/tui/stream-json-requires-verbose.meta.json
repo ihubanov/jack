@@ -1,0 +1,11 @@
+{
+  "name": "stream-json-requires-verbose",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "stream-json-requires-verbose.txt",
+  "spec": "docs/spec/tui/stream-json.md §1",
+  "reason": "Jack's `--output-format` surface (#16 clap skeleton) does not yet enforce the `stream-json <=> --print, --verbose` coupling. The reference diagnostic is the grading target.",
+  "notes": "Byte-exact stderr from the reference entrypoint: `node dist/cli.mjs --print --output-format stream-json \"hi\"`. Via the launcher (run.sh) this same invocation is invisible (empty stdout, non-zero exit) because the launcher suppresses the CLI's stderr — see core/cli-surface.md §7. The reference's exact exit code for this path was not captured (probe cut by a local timeout) — see spec §7."
+}

@@ -1,0 +1,11 @@
+{
+  "name": "stream-json",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "stream-json.jsonl",
+  "spec": "docs/spec/tui/stream-json.md §2, §3, §4",
+  "reason": "Jack does not emit `--output-format stream-json` yet. `HeadlessUi::OutputFormat::StreamJson` currently serialises Jack's own `UiEvent` shapes (turn_started/assistant_text_delta/…), not the reference vocabulary (system/assistant/result). The capture is retained as the grading target for the M1+ parity work.",
+  "notes": "Captured with `--print --verbose --bare --output-format stream-json`. Exactly 3 JSONL lines: system/init -> assistant -> result/success. Per-run values (uuid, session_id, timings, cost, token counts, cwd) are not asserted."
+}
