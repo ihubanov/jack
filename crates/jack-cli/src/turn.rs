@@ -8,9 +8,11 @@
 //! Compiled only under the `live-transport` feature (it needs `reqwest`); the fleet's
 //! rustc-1.87 default build stays green without it.
 
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
@@ -22,6 +24,8 @@ use jack_mcp::{
 use jack_perm::{Decision, PermissionEngine, PermissionRule, RulesEngine, Ruleset, WorkspaceTrust};
 use jack_provider::{AnthropicWire, ContentBlock, Message, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
+use jack_tui::stream_json::{AssistantEvent, ResultEvent, SessionInit};
+use jack_tui::{stream_json, RunUsage, StopReason};
 use serde_json::Value;
 
 /// Run one turn against the live gateway, printing its transcript.
@@ -40,13 +44,201 @@ pub async fn run_turn(
     mcp_config: Option<&str>,
     plan: &SessionPlan,
 ) -> ExitCode {
-    let provider = match AnthropicWire::live_from_env() {
-        Ok(provider) => provider,
-        Err(err) => {
-            eprintln!("error: {err}");
+    let mut prep = match prepare(model, mcp_config, plan).await {
+        Ok(prep) => prep,
+        Err(code) => return code,
+    };
+
+    let history = match prep.session.as_ref() {
+        Some(session) => match session.history() {
+            Ok(history) => history,
+            Err(err) => {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let mut messages = history;
+    messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: prompt.to_string(),
+        }],
+    });
+    let initial_len = messages.len();
+
+    if let Some(session) = prep.session.as_mut() {
+        if let Err(err) = session.record_prompt(prompt) {
+            eprintln!("error: session: {err}");
             return ExitCode::from(1);
         }
+    }
+
+    match prep.agent.run(messages).await {
+        Ok(result) => {
+            if let Some(session) = prep.session.as_mut() {
+                for message in &result.messages[initial_len..] {
+                    if let Err(err) = session.record_message(message) {
+                        eprintln!("error: session: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+                if let Err(err) = session.record_last_prompt(prompt) {
+                    eprintln!("error: session: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            emit(&result, format, &prep.session_id);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: provider: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Run a **held session** (#96): read newline-delimited `stream-json` user turns from stdin,
+/// run each as a turn, emit the reference `stream-json` events on stdout, and stay alive until
+/// stdin reaches EOF.
+///
+/// The per-turn frame group reproduces what was observed from the reference
+/// (`docs/spec/core/cli-surface.md` §3, `docs/spec/tui/stream-json.md`): one `system`/`init`,
+/// one `assistant`, one terminal `result` per turn; the session id is stable across turns.
+/// The observed stdin frame is
+/// `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"…"}]}}`.
+pub async fn run_held(
+    format: &str,
+    model: Option<&str>,
+    mcp_config: Option<&str>,
+    permission_mode: Option<&str>,
+    plan: &SessionPlan,
+) -> ExitCode {
+    // Held framing is only reached with `--output-format stream-json` (validated in `main`).
+    let _ = format;
+    let mut prep = match prepare(model, mcp_config, plan).await {
+        Ok(prep) => prep,
+        Err(code) => return code,
     };
+
+    let mut messages = match prep.session.as_ref() {
+        Some(session) => match session.history() {
+            Ok(history) => history,
+            Err(err) => {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let permission = permission_mode.unwrap_or("default").to_string();
+    let stdin = std::io::stdin();
+    let mut seq: u64 = 0;
+
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                eprintln!("error: stdin: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!(
+                    "error: --input-format stream-json expects one JSON object per line: {err}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+        let text = match user_text(&value) {
+            Some(text) => text,
+            None => {
+                eprintln!(
+                    "error: --input-format stream-json expects a user frame: \
+                     {{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\
+                     [{{\"type\":\"text\",\"text\":\"…\"}}]}}}}"
+                );
+                return ExitCode::from(1);
+            }
+        };
+
+        let initial_len = messages.len();
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.clone() }],
+        });
+        if let Some(session) = prep.session.as_mut() {
+            if let Err(err) = session.record_prompt(&text) {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        }
+
+        let started = Instant::now();
+        match prep.agent.run(messages).await {
+            Ok(result) => {
+                if let Some(session) = prep.session.as_mut() {
+                    for message in &result.messages[initial_len..] {
+                        if let Err(err) = session.record_message(message) {
+                            eprintln!("error: session: {err}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                    if let Err(err) = session.record_last_prompt(&text) {
+                        eprintln!("error: session: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+                let final_text = final_text(&result.messages);
+                emit_turn(
+                    &prep,
+                    &result,
+                    &final_text,
+                    &permission,
+                    started.elapsed().as_millis() as u64,
+                    &mut seq,
+                );
+                messages = result.messages;
+            }
+            Err(err) => {
+                eprintln!("error: provider: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+/// Everything a session needs, wired once and reused across its turns.
+struct Prepared {
+    agent: Agent,
+    session: Option<Session>,
+    cwd: PathBuf,
+    model: String,
+    session_id: String,
+    tool_names: Vec<String>,
+}
+
+/// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
+/// held session so both wire identically.
+async fn prepare(
+    model: Option<&str>,
+    mcp_config: Option<&str>,
+    plan: &SessionPlan,
+) -> Result<Prepared, ExitCode> {
+    let provider = AnthropicWire::live_from_env().map_err(|err| {
+        eprintln!("error: {err}");
+        ExitCode::from(1)
+    })?;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -71,15 +263,13 @@ pub async fn run_turn(
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
     let (mcp_tools, mcp_defs) = match mcp_config {
         None => (Vec::new(), Vec::new()),
-        Some(cfg) => match connect_mcp_servers(cfg).await {
-            Ok(pair) => pair,
-            Err(msg) => {
-                eprintln!("error: --mcp-config: {msg}");
-                return ExitCode::from(1);
-            }
-        },
+        Some(cfg) => connect_mcp_servers(cfg).await.map_err(|msg| {
+            eprintln!("error: --mcp-config: {msg}");
+            ExitCode::from(1)
+        })?,
     };
     tools.extend(mcp_defs);
+    let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
 
     let runner = McpRunner {
         permitted,
@@ -93,7 +283,7 @@ pub async fn run_turn(
     let agent = Agent::new(
         Box::new(provider),
         AgentConfig {
-            model,
+            model: model.clone(),
             max_turns: 8,
             ..Default::default()
         },
@@ -104,71 +294,126 @@ pub async fn run_turn(
     // disk even if this process is killed mid-turn (§5, §6).
     let store = SessionStore::from_env(cwd.clone())
         .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
-    let mut session: Option<Session> = if plan.persist {
+    let session: Option<Session> = if plan.persist {
         let opened = match &plan.resume_from {
             Some(parent) if plan.fork => store.fork(parent, &plan.id),
             Some(parent) => store.resume(parent),
             None => store.create(&plan.id),
         };
-        match opened {
-            Ok(session) => Some(session),
-            Err(err) => {
-                eprintln!("error: session: {err}");
-                return ExitCode::from(1);
-            }
-        }
+        Some(opened.map_err(|err| {
+            eprintln!("error: session: {err}");
+            ExitCode::from(1)
+        })?)
     } else {
         None
     };
 
-    let history = match session.as_ref() {
-        Some(session) => match session.history() {
-            Ok(history) => history,
-            Err(err) => {
-                eprintln!("error: session: {err}");
-                return ExitCode::from(1);
+    Ok(Prepared {
+        agent,
+        session,
+        cwd,
+        model,
+        session_id: plan.id.clone(),
+        tool_names,
+    })
+}
+
+/// The final assistant text of a transcript (the run's answer).
+fn final_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| {
+            if message.role != Role::Assistant {
+                return None;
             }
-        },
-        None => Vec::new(),
-    };
+            let joined: String = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            (!joined.is_empty()).then_some(joined)
+        })
+        .unwrap_or_default()
+}
 
-    let mut messages = history;
-    messages.push(Message {
-        role: Role::User,
-        content: vec![ContentBlock::Text {
-            text: prompt.to_string(),
-        }],
-    });
-    let initial_len = messages.len();
-
-    if let Some(session) = session.as_mut() {
-        if let Err(err) = session.record_prompt(prompt) {
-            eprintln!("error: session: {err}");
-            return ExitCode::from(1);
+/// Extract the user text from one observed `stream-json` input frame:
+/// `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"…"}]}}`.
+fn user_text(value: &Value) -> Option<String> {
+    if value.get("type").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let blocks = value.get("message")?.get("content")?.as_array()?;
+    let mut out = String::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            out.push_str(block.get("text").and_then(Value::as_str)?);
         }
     }
+    (!out.is_empty()).then_some(out)
+}
 
-    match agent.run(messages).await {
-        Ok(result) => {
-            if let Some(session) = session.as_mut() {
-                for message in &result.messages[initial_len..] {
-                    if let Err(err) = session.record_message(message) {
-                        eprintln!("error: session: {err}");
-                        return ExitCode::from(1);
-                    }
-                }
-                if let Err(err) = session.record_last_prompt(prompt) {
-                    eprintln!("error: session: {err}");
-                    return ExitCode::from(1);
-                }
-            }
-            emit(&result, format, &plan.id);
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("error: provider: {err}");
-            ExitCode::from(1)
-        }
+/// A monotonic per-event id, so a consumer can distinguish frames (deterministic, like the
+/// renderer's).
+fn next_event_id(seq: &mut u64) -> String {
+    *seq += 1;
+    format!("jack-{:08x}", *seq)
+}
+
+/// Emit one held-session turn's `stream-json` frame group: `system`/`init`, `assistant`, `result`
+/// (the observed reference order; the `system`/`init` preamble leads every turn).
+fn emit_turn(
+    prep: &Prepared,
+    result: &RunResult,
+    final_text: &str,
+    permission_mode: &str,
+    duration_ms: u64,
+    seq: &mut u64,
+) {
+    let mut init = SessionInit::new(
+        prep.cwd.display().to_string(),
+        prep.session_id.clone(),
+        prep.model.clone(),
+    );
+    init.tools = prep.tool_names.clone();
+    init.permission_mode = permission_mode.to_string();
+    init.uuid = next_event_id(seq);
+    if let Ok(line) = stream_json::system_init(&init) {
+        println!("{line}");
+    }
+
+    let assistant = AssistantEvent::text(
+        final_text.to_string(),
+        prep.model.clone(),
+        prep.session_id.clone(),
+        next_event_id(seq),
+    );
+    if let Ok(line) = serde_json::to_string(&assistant) {
+        println!("{line}");
+    }
+
+    let stop_reason = match result.outcome {
+        TurnOutcome::EndTurn => StopReason::EndTurn,
+        TurnOutcome::Aborted => StopReason::Interrupted,
+        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) => StopReason::Error,
+    };
+    let terminal = ResultEvent::from_run(
+        prep.session_id.clone(),
+        final_text.to_string(),
+        stop_reason,
+        result.turns,
+        duration_ms,
+        RunUsage {
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+        next_event_id(seq),
+    );
+    if let Ok(line) = serde_json::to_string(&terminal) {
+        println!("{line}");
     }
 }
 
@@ -298,26 +543,7 @@ fn emit(result: &RunResult, format: &str, session_id: &str) {
         return;
     }
     // text: the final assistant text.
-    let text = result
-        .messages
-        .iter()
-        .rev()
-        .find_map(|message| {
-            if message.role != Role::Assistant {
-                return None;
-            }
-            let joined: String = message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            (!joined.is_empty()).then_some(joined)
-        })
-        .unwrap_or_default();
-    println!("{text}");
+    println!("{}", final_text(&result.messages));
 }
 
 /// A `jack-core` [`ToolRunner`] over jack-tools' permission-gated runtime.

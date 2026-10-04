@@ -49,6 +49,20 @@ struct Cli {
     #[arg(long = "output-format", value_name = "format")]
     output_format: Option<String>,
 
+    /// Input format: `text` (default) or `stream-json` (realtime streaming input; held session).
+    #[arg(long = "input-format", value_name = "format")]
+    input_format: Option<String>,
+
+    /// Re-emit user messages read from stdin back onto stdout (only with
+    /// `--input-format=stream-json` + `--output-format=stream-json`).
+    #[arg(long = "replay-user-messages", action = ArgAction::SetTrue)]
+    replay_user_messages: bool,
+
+    /// Override verbose mode from config. Accepted, and required by the reference's stream-json
+    /// output; Jack does not gate its own output on it.
+    #[arg(long, action = ArgAction::SetTrue)]
+    verbose: bool,
+
     /// Model alias (`sonnet`, `opus`) or full name.
     #[arg(long, value_name = "model")]
     model: Option<String>,
@@ -153,6 +167,21 @@ async fn run(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    if let Some(format) = &cli.input_format {
+        if !matches!(format.as_str(), "text" | "stream-json") {
+            eprintln!(
+                "error: option '--input-format <format>' argument '{format}' is invalid. \
+                 Allowed choices are text, stream-json."
+            );
+            return ExitCode::from(1);
+        }
+        // Observed reference contract (entrypoint, stdin closed): `stream-json` input requires
+        // `stream-json` output regardless of `--print` — adapted, not invented.
+        if format == "stream-json" && cli.output_format.as_deref() != Some("stream-json") {
+            eprintln!("Error: --input-format=stream-json requires output-format=stream-json.");
+            return ExitCode::from(1);
+        }
+    }
     if let Some(mode) = &cli.permission_mode {
         if !matches!(
             mode.as_str(),
@@ -202,6 +231,34 @@ async fn run(cli: Cli) -> ExitCode {
     let model = cli.model.clone();
     let mcp_config = cli.mcp_config.clone();
     let permission_mode = cli.permission_mode.clone();
+
+    // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
+    // stdin and stays alive across them, emitting stream-json events on stdout. No positional
+    // prompt is needed; a supplied one is ignored in this mode.
+    if cli.input_format.as_deref() == Some("stream-json") {
+        let _ = &cli.prompt;
+        #[cfg(feature = "live-transport")]
+        {
+            let _ = (cli.print, cli.verbose, cli.replay_user_messages);
+            return turn::run_held(
+                &format,
+                model.as_deref(),
+                mcp_config.as_deref(),
+                permission_mode.as_deref(),
+                &plan,
+            )
+            .await;
+        }
+        #[cfg(not(feature = "live-transport"))]
+        {
+            let _ = (format, model, mcp_config, permission_mode, plan);
+            eprintln!(
+                "error: this build was compiled without the live provider transport; \
+                 rebuild with `--features live-transport`"
+            );
+            return ExitCode::from(1);
+        }
+    }
 
     let Some(prompt) = cli.prompt else {
         // No prompt: start the interactive session (spec cli-surface §1). jack-cli owns the
@@ -384,6 +441,7 @@ fn render_option(flag: &str) -> String {
     match flag {
         "--model" => "--model <model>".into(),
         "--output-format" => "--output-format <format>".into(),
+        "--input-format" => "--input-format <format>".into(),
         other => other.to_string(),
     }
 }
