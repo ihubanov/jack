@@ -37,6 +37,12 @@ impl Scratch {
         self
     }
 
+    /// Create a directory (relative to the scratch root) — e.g. a skill dir or project store.
+    fn mkdir(&self, rel: &str) -> &Self {
+        std::fs::create_dir_all(self.root.join(rel)).unwrap();
+        self
+    }
+
     fn jack(&self, args: &[&str]) -> (Option<i32>, String, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_jack"))
             .args(args)
@@ -118,4 +124,61 @@ fn dump_mcp_json_discovers_a_project_mcp_file() {
     assert_eq!(servers[0]["name"], "probe");
     assert_eq!(servers[0]["command"], "python3");
     assert_eq!(servers[0]["args"][0], "server.py");
+}
+
+#[test]
+fn dump_skills_accounts_project_and_user_layers() {
+    let s = Scratch::new("skills");
+    s.mkdir("cwd/.claude-local/skills/proj-skill");
+    s.mkdir("cfg/skills/user-skill");
+
+    let (code, stdout, stderr) = s.jack(&["--dump-skills", "--json"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["project"], serde_json::json!(["proj-skill"]));
+    assert_eq!(parsed["user"], serde_json::json!(["user-skill"]));
+    assert_eq!(parsed["counts"]["project"], 1);
+    assert_eq!(parsed["counts"]["user"], 1);
+}
+
+#[test]
+fn dump_hooks_flattens_events_with_matcher_and_command() {
+    let s = Scratch::new("hooks");
+    s.write(
+        ".claude-local/settings.json",
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo hi"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"echo start"}]}]}}"#,
+    );
+
+    let (code, stdout, stderr) = s.jack(&["--dump-hooks", "--json"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["PreToolUse"][0]["matcher"], "Bash");
+    assert_eq!(parsed["PreToolUse"][0]["command"], "echo hi");
+    assert_eq!(parsed["SessionStart"][0]["command"], "echo start");
+}
+
+#[test]
+fn dump_session_resolves_slug_and_newest_transcript() {
+    let s = Scratch::new("session");
+    // The layout: <config-home>/projects/<cwd-with-slashes-as-dashes>/<id>.jsonl
+    let cwd = s.root.join("cwd");
+    let slug = cwd.to_string_lossy().replace('/', "-");
+    let store = s.root.join("cfg").join("projects").join(&slug);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("11111111-1111-1111-1111-111111111111.jsonl"),
+        "{}\n",
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = s.jack(&["--dump-session", "--json"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["session_id"], "11111111-1111-1111-1111-111111111111");
+    assert_eq!(parsed["project_slug"], slug);
+    assert!(parsed["transcript_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("11111111-1111-1111-1111-111111111111.jsonl"));
+    assert_eq!(parsed["cwd"], cwd.to_string_lossy().as_ref());
 }
