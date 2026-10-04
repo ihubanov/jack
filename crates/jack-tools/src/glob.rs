@@ -82,7 +82,7 @@ impl Tool for Glob {
         }
         // Sorted by modification time, newest first (the observed capture listed the
         // later-written file first).
-        matched.sort_by(|a, b| b.1.cmp(&a.1));
+        matched.sort_by_key(|entry| std::cmp::Reverse(entry.1));
 
         let filenames: Vec<String> = matched
             .iter()
@@ -93,7 +93,12 @@ impl Tool for Glob {
                     .into_owned()
             })
             .collect();
-        let content = filenames.join("\n");
+        // §2.2: no match is the literal string `No files found`.
+        let content = if filenames.is_empty() {
+            "No files found".to_string()
+        } else {
+            filenames.join("\n")
+        };
         let num_files = filenames.len();
 
         Outcome::Ok {
@@ -157,7 +162,7 @@ mod tests {
             .await;
         match out {
             Outcome::Ok { content, data } => {
-                assert_eq!(content, "");
+                assert_eq!(content, "No files found");
                 assert_eq!(data.unwrap()["numFiles"], 0);
             }
             other => panic!("expected Ok, got {other:?}"),
