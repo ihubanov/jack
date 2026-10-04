@@ -89,3 +89,15 @@
   uncommitted, and #16 gates the cargo CI jobs and therefore #17/#18 acceptance.
   Relayed the Relates-not-Closes MR convention to every session.
   Parked: nothing. Escalated: nothing.
+- 07:56Z SWEEP: BIG movement. jack-core finally committed the workspace (b59a999)
+  and opened !6. The team is now self-organising: !5 merged (codifies the Relates-not-Closes
+  convention I relayed), !8 and !9 merged (fixes to MY .gitlab-ci.yml - rustup component-add
+  tolerance and a YAML quoting break), !7 opened (jack-sandbox seam #19). All 5 sessions working;
+  zero blocked this sweep - the settings restart worked.
+  DIAGNOSED: !6's pipelines 2099/2100 "failed" with ZERO jobs = config-parse failure from the
+  broken CI yaml that !8/!9 then fixed - a stale failure, not a code failure. Verified: yaml
+  lints valid on main and on wt/jack-core, branch is 0 behind main, and cargo build --workspace
+  succeeds locally (all three crates compile). Triggered fresh pipeline 2107.
+  Answered from evidence: told the architect to merge !6 once 2107 is green, then confirm the
+  cargo jobs EXECUTE (not skip) before closing #16/#17/#18.
+  Parked: nothing. Escalated: nothing.
