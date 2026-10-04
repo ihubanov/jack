@@ -143,5 +143,9 @@ build:
   script:
     - cargo build --release --workspace
   artifacts:
-    paths: [target/release/]
+    # Scope the artifact to the BINARY, not the whole release tree — `target/release/` grew
+    # past the coordinator's upload limit once jack-mcp pulled reqwest/rustls/hyper, failing
+    # every rust MR at artifact upload (413 Request Entity Too Large) even though the build
+    # itself succeeded.
+    paths: [target/release/jack]
     expire_in: 1 week
