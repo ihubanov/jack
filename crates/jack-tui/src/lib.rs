@@ -39,8 +39,10 @@
 #![deny(missing_docs)]
 
 pub mod headless;
+pub mod stream_json;
 
 pub use headless::{HeadlessUi, OutputFormat};
+pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -69,6 +71,19 @@ pub enum StopReason {
     Interrupted,
     /// The turn ended in an error.
     Error,
+}
+
+/// Token usage for a run, from the provider's terminal usage report.
+///
+/// Deliberately minimal: only the counts the provider actually reports. The reference
+/// `result` frame's richer usage (cache tiers, `server_tool_use`, …) is not fabricated here —
+/// absent buckets are emitted as `null`/zero and documented as an M1 gap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunUsage {
+    /// Prompt tokens.
+    pub input_tokens: u64,
+    /// Completion tokens.
+    pub output_tokens: u64,
 }
 
 /// Severity for [`UiEvent::Notice`].
@@ -173,6 +188,24 @@ pub enum UiEvent {
         turn: TurnId,
         /// Why.
         stop_reason: StopReason,
+    },
+    /// The run's terminal result — emitted **once**, at the end of a non-interactive (`-p`)
+    /// run, alongside the per-turn [`UiEvent::TurnFinished`]. Carries the summary the reference
+    /// `result` frame needs (`docs/spec/tui/stream-json.md` §4.3). A streaming renderer emits
+    /// it as the final `result` line; an interactive renderer may ignore it.
+    RunResult {
+        /// Session id (uuid).
+        session_id: String,
+        /// The final assistant text (echoed as the frame's `result`).
+        result: String,
+        /// Why the run stopped.
+        stop_reason: StopReason,
+        /// Number of turns taken.
+        num_turns: u32,
+        /// Wall-clock duration of the run.
+        duration_ms: u64,
+        /// Token usage.
+        usage: RunUsage,
     },
 }
 
