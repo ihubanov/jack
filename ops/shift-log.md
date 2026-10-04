@@ -133,3 +133,14 @@
   the order: merge !6 -> re-run main CI -> confirm the 4 jobs EXECUTE -> then close #16/#17/#18.
   Re-tasked the four idle sessions onto ready work rather than letting them wait on review.
   Parked: nothing. Escalated: nothing. M0: 1 of 13 spec issues closed (#1).
+- 08:34Z SWEEP: MAJOR movement. !6 MERGED - root Cargo.toml is on main, so the
+  exists:-guard is lifted and main CI now runs 5 jobs (bootstrap-check, fmt-clippy, test, build,
+  conformance). Also merged since last sweep: !4 (config/env + tool set + session + permission
+  specs), !7 (sandbox seam), !10 (wire-neutral turn assembler), !11 (union-merge driver for
+  docs/provenance - fixes the conflict magnet I hit by hand), !12 (conformance CI gate never
+  matched). !13 and !14 open for review.
+  M0: 9 of 16 closed. Still open: #8 and #20 in-progress; #9, #10, #11, #12, #13 ready.
+  Assigned from the board: jack-tools -> #13 (conformance harness), jack-tui -> #10 (herdr pane
+  protocol, with the instruction to write 'not reproduced' rather than infer if it cannot be
+  observed from here). Architect asked to review !13/!14 and assign #9/#11/#12.
+  Parked: nothing. Escalated: nothing. M0 NOT complete, so no operator notification.
