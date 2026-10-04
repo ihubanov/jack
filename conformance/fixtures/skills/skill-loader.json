@@ -1,0 +1,13 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "reference entrypoint --debug, controlled CLAUDE_CONFIG_DIR; skill accounting in <config-home>/debug/latest. Spec: docs/spec/skills/skill-loader.md",
+  "probe": "<config-home>/skills/{good,nofm,unterm}/SKILL.md \u2014 valid / no-frontmatter / unterminated-frontmatter",
+  "observed": "Loaded 3 unique skills (3 unconditional, 0 conditional, managed: 0, user: 3, project: 0, additional: 0, legacy commands: 0); getSkills returning: 3 skill dir commands, ...; no malformed/skip/warning line in --debug",
+  "key_finding": "the reference does NOT skip malformed frontmatter \u2014 all 3 loaded (tolerant); 'skip+warn' is a divergence, not parity",
+  "not_established": [
+    "name source on conflict (frontmatter vs dir)",
+    "any malformed case that IS skipped (invalid YAML syntax / non-key:value not probed)",
+    "same-name conflict across layers"
+  ]
+}
