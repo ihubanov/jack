@@ -22,6 +22,7 @@
 
 mod agent;
 mod stop;
+pub mod testing;
 
-pub use agent::{Agent, AgentConfig};
-pub use stop::TurnOutcome;
+pub use agent::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner};
+pub use stop::{StopCondition, TurnOutcome};

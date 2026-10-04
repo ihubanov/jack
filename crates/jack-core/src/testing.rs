@@ -1,0 +1,90 @@
+//! Test doubles for driving the agent loop without a real wire adapter.
+//!
+//! Contract-first means the loop is developed and tested against the [`Provider`] and
+//! [`ToolRunner`] seams, not a live model. [`StubProvider`] replays scripted event frames
+//! turn by turn; [`StubToolRunner`] returns a canned tool result. Both are `pub` so other
+//! crates' tests can reuse them.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use jack_provider::{Event, EventStream, Provider, ProviderError, Quirks, Request};
+use serde_json::Value;
+
+use crate::agent::{ToolOutput, ToolRunner};
+
+/// A [`Provider`] that replays scripted turns, one [`Provider::stream`] call per script.
+#[derive(Debug)]
+pub struct StubProvider {
+    name: String,
+    quirks: Quirks,
+    scripts: Mutex<VecDeque<Vec<Result<Event, ProviderError>>>>,
+}
+
+impl StubProvider {
+    /// A stub reporting `quirks`.
+    pub fn new(quirks: Quirks) -> Self {
+        Self {
+            name: "stub".into(),
+            quirks,
+            scripts: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Queue one turn from a list of events (each delivered as `Ok`).
+    pub fn with_script(mut self, events: Vec<Event>) -> Self {
+        self.push_frames(events.into_iter().map(Ok).collect());
+        self
+    }
+
+    /// Queue one turn of raw stream frames, including any `Err` items.
+    pub fn with_frames(mut self, frames: Vec<Result<Event, ProviderError>>) -> Self {
+        self.push_frames(frames);
+        self
+    }
+
+    fn push_frames(&mut self, frames: Vec<Result<Event, ProviderError>>) {
+        self.scripts.lock().unwrap().push_back(frames);
+    }
+}
+
+impl Provider for StubProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn quirks(&self) -> Quirks {
+        self.quirks
+    }
+
+    fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+        let frames = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+        Ok(Box::pin(futures_util::stream::iter(frames)))
+    }
+}
+
+/// A [`ToolRunner`] that returns the same result for every call.
+#[derive(Debug)]
+pub struct StubToolRunner {
+    output: ToolOutput,
+}
+
+impl StubToolRunner {
+    /// A runner that reports `content` as a successful result for any tool.
+    pub fn returning(content: impl Into<String>) -> Self {
+        Self {
+            output: ToolOutput {
+                content: content.into(),
+                is_error: false,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl ToolRunner for StubToolRunner {
+    async fn run(&self, _tool: &str, _input: &Value) -> ToolOutput {
+        self.output.clone()
+    }
+}
