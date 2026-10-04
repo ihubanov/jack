@@ -29,6 +29,16 @@ grep = "0.3"
 ignore = "0.4"
 # Glob → matcher for Grep's `glob` filter.
 globset = "0.4"
+# WebFetch (#42): real HTTP fetch of non-denylisted hosts. **Optional**, behind the `webfetch`
+# feature (off by default): reqwest's tree needs rustc >= 1.88, so the default workspace build
+# stays 1.87-clean (same pattern as jack-provider's `live-transport`). With the feature off,
+# WebFetch still enforces the denylist but cannot fetch.
+reqwest = { workspace = true, optional = true }
+
+[features]
+default = []
+# Enables WebFetch's HTTP fetch (non-denylisted hosts). See the note above.
+webfetch = ["dep:reqwest"]
 
 [dev-dependencies]
 # Only so the async `Tool::call` path can be exercised in tests.

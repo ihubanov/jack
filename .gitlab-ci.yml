@@ -98,6 +98,33 @@ feature-linux-sandbox:
         echo "linux-sandbox feature not declared yet — skipping"
       fi
 
+# Feature-gated tools (jack-tools): non-1.87-compatible deps kept behind features so the
+# default workspace build stays local-1.87-clean; these build+test the features on CI's 1.98.
+# Same self-guard (skips while undeclared). Block scalars — no `: ` YAML trap.
+feature-webfetch:
+  extends: .cargo-job
+  stage: test
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"webfetch"'; then
+        echo "webfetch feature present — building + testing it"
+        cargo test -p jack-tools --features webfetch
+      else
+        echo "webfetch feature not declared yet — skipping"
+      fi
+
+feature-grep-tool:
+  extends: .cargo-job
+  stage: test
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"grep-tool"'; then
+        echo "grep-tool feature present — building + testing it"
+        cargo test -p jack-tools --features grep-tool
+      else
+        echo "grep-tool feature not declared yet — skipping"
+      fi
+
 # The conformance gate (§13, required): replay the golden fixtures. Kept independent of
 # `.cargo-job` so its rule is not entangled with the Cargo.toml guard, and matched with a
 # file glob — a bare `conformance/` directory pattern does not match, which silently
