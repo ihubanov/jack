@@ -1,35 +1,104 @@
-//! The agent loop and its configuration.
+//! The agent loop: prompt → provider stream → tool calls → results → repeat.
 //!
-//! Skeleton: this pins the shape the core will grow into. The `run` entry point — which
-//! will assemble context, stream a turn through [`Provider`], execute any requested
-//! tools, and consult [`crate::TurnOutcome`] — lands with the M1 walking skeleton, once
-//! the tool and permission seams are wired.
+//! [`Agent::run`] drives [`Provider::stream`] one turn at a time, folds each turn's frames
+//! through [`jack_provider::TurnAssembler`], executes any requested tool calls, feeds their
+//! results back, and repeats until a stop condition holds (plan §5). It is contract-first:
+//! it talks only to the `Provider` trait and a [`ToolRunner`], so it is exercised here with
+//! stub implementations and never needs a real wire adapter.
+//!
+//! Tool execution is a seam of its own ([`ToolRunner`]) rather than a dependency on the
+//! tool crate: the loop needs "given a name and parsed input, produce a result", and that
+//! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
-use jack_provider::Provider;
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use jack_provider::{
+    ContentBlock, EventStream, Message, Provider, ProviderError, Request, Role, StopReason,
+    StreamPlan, ToolDefinition, TurnAssembler,
+};
+use serde_json::Value;
+
+use crate::stop::{StopCondition, TurnOutcome};
 
 /// Static configuration for an [`Agent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
     /// Model id, passed through to the provider.
     pub model: String,
+    /// Optional system prompt.
+    pub system: Option<String>,
     /// Hard cap on turns (model round-trips) before the loop stops.
     pub max_turns: u32,
-    /// Whether to request the streaming path. When the provider's
-    /// [`jack_provider::Quirks::no_stream_toolcalls`] is set, the loop may force this
-    /// off for tool turns to recover dropped calls.
+    /// Output token cap passed to the provider.
+    pub max_tokens: u32,
+    /// Whether the caller wants the streaming path. The loop may still fall back to
+    /// non-streaming per the provider's [`jack_provider::Quirks::stream_plan`].
     pub stream: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            system: None,
+            max_turns: 16,
+            max_tokens: 4096,
+            stream: true,
+        }
+    }
+}
+
+/// The outcome of one tool invocation, as the loop needs to feed it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutput {
+    /// The result payload sent back to the model.
+    pub content: String,
+    /// Whether the tool reported failure.
+    pub is_error: bool,
+}
+
+/// Executes a tool call for the loop: name + parsed input → [`ToolOutput`].
+#[async_trait]
+pub trait ToolRunner: Send + Sync {
+    /// Run the named tool with the given parsed input.
+    async fn run(&self, tool: &str, input: &Value) -> ToolOutput;
+}
+
+/// The terminal state of a [`Agent::run`] call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunResult {
+    /// The full transcript, initial messages included.
+    pub messages: Vec<Message>,
+    /// Why the loop stopped.
+    pub outcome: TurnOutcome,
+    /// How many provider round-trips the loop made.
+    pub turns: u32,
 }
 
 /// The agent loop, over a provider (plan §5).
 pub struct Agent {
     provider: Box<dyn Provider>,
     config: AgentConfig,
+    tools: Vec<ToolDefinition>,
+    runner: Box<dyn ToolRunner>,
 }
 
 impl Agent {
-    /// Build an agent over a provider and configuration.
+    /// Build an agent over a provider and configuration, with no tools.
     pub fn new(provider: Box<dyn Provider>, config: AgentConfig) -> Self {
-        Self { provider, config }
+        Self {
+            provider,
+            config,
+            tools: Vec::new(),
+            runner: Box::new(NoToolRunner),
+        }
+    }
+
+    /// Advertise `tools` to the model and run them through `runner`.
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>, runner: Box<dyn ToolRunner>) -> Self {
+        self.tools = tools;
+        self.runner = runner;
+        self
     }
 
     /// The provider this agent streams through.
@@ -40,5 +109,330 @@ impl Agent {
     /// The active configuration.
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    /// Run the loop to a stop, starting from `messages`.
+    ///
+    /// Each iteration: assemble a [`Request`] (choosing stream vs. non-stream via the
+    /// provider's quirks), stream one turn, append the assistant message, execute any tool
+    /// calls and append their results, then repeat. When a turn requests no tools, the
+    /// stop-gate decides why the loop ends.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ProviderError`] from starting a stream; a mid-stream error surfaces as
+    /// an `Err` frame and is propagated the same way.
+    pub async fn run(&self, messages: Vec<Message>) -> Result<RunResult, ProviderError> {
+        let mut messages = messages;
+        let mut turns = 0u32;
+
+        loop {
+            if turns >= self.config.max_turns {
+                return Ok(RunResult {
+                    messages,
+                    outcome: TurnOutcome::MaxTurns,
+                    turns,
+                });
+            }
+
+            let quirks = self.provider.quirks();
+            let streamed = matches!(
+                quirks.stream_plan(self.config.stream, !self.tools.is_empty()),
+                StreamPlan::Stream
+            );
+
+            let request = Request {
+                model: self.config.model.clone(),
+                system: self.config.system.clone(),
+                messages: messages.clone(),
+                tools: self.tools.clone(),
+                max_tokens: self.config.max_tokens,
+                stream: streamed,
+            };
+
+            let turn = drive(self.provider.stream(request)?).await?;
+            turns += 1;
+
+            messages.push(Message {
+                role: Role::Assistant,
+                content: turn.blocks.clone(),
+            });
+
+            let calls = tool_calls(&turn.blocks);
+            if !calls.is_empty() {
+                let mut results = Vec::with_capacity(calls.len());
+                for (id, name, input) in calls {
+                    let out = self.runner.run(&name, &input).await;
+                    results.push(ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: out.content,
+                        is_error: out.is_error,
+                    });
+                }
+                messages.push(Message {
+                    role: Role::User,
+                    content: results,
+                });
+                continue;
+            }
+
+            let outcome = self.stop_gate(&turn, streamed);
+            return Ok(RunResult {
+                messages,
+                outcome,
+                turns,
+            });
+        }
+    }
+
+    /// Decide why a tool-free turn ends the loop (plan §3).
+    fn stop_gate(&self, turn: &jack_provider::AssistantTurn, streamed: bool) -> TurnOutcome {
+        // A tool-use stop that carried no tool call: the streaming path dropped it.
+        if streamed && turn.stop_reason == Some(StopReason::ToolUse) {
+            return TurnOutcome::StopCondition(StopCondition::StreamedToolCallLost);
+        }
+        // Narrate-and-stop: the quirk is declared and the tool-free turn's text names a tool.
+        if self.provider.quirks().narrates_instead_of_calling
+            && turn.stop_reason == Some(StopReason::EndTurn)
+            && narration_names_a_tool(turn, &self.tools)
+        {
+            return TurnOutcome::StopCondition(StopCondition::NarratedToolCall);
+        }
+        TurnOutcome::EndTurn
+    }
+}
+
+/// A runner used when no tools were configured: every call fails cleanly.
+struct NoToolRunner;
+
+#[async_trait]
+impl ToolRunner for NoToolRunner {
+    async fn run(&self, tool: &str, _input: &Value) -> ToolOutput {
+        ToolOutput {
+            content: format!("no tool runner configured; cannot run `{tool}`"),
+            is_error: true,
+        }
+    }
+}
+
+/// Drain a turn's event stream into an assembled turn, surfacing any mid-stream error.
+async fn drive(mut stream: EventStream) -> Result<jack_provider::AssistantTurn, ProviderError> {
+    let mut assembler = TurnAssembler::new();
+    while let Some(frame) = stream.next().await {
+        match frame {
+            Ok(event) => assembler.push(&event),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(assembler.finish())
+}
+
+/// Extract `(id, name, input)` for every tool call in the turn, in order.
+fn tool_calls(blocks: &[ContentBlock]) -> Vec<(String, String, Value)> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, input } => {
+                Some((id.clone(), name.clone(), input.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether any text block names one of the advertised tools — the narrate-and-stop signal.
+fn narration_names_a_tool(turn: &jack_provider::AssistantTurn, tools: &[ToolDefinition]) -> bool {
+    tools.iter().any(|def| {
+        turn.blocks
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { text } if text.contains(&def.name)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{StubProvider, StubToolRunner};
+    use jack_provider::{
+        ContentBlock, Event, Message, ProviderError, Quirks, Role, ToolDefinition,
+    };
+
+    fn read_file_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    fn agent(provider: StubProvider) -> Agent {
+        Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+    }
+
+    #[tokio::test]
+    async fn scripted_turn_completes_deterministically() {
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::MessageStart {
+                    id: "m1".into(),
+                    role: Role::Assistant,
+                },
+                Event::TextDelta {
+                    text: "Let me read the file.".into(),
+                },
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{\"path\":\"a.rs\"}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "It has one line.".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+
+        let result = agent(provider)
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "read a.rs".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(result.turns, 2);
+        // user → assistant(tool_use) → user(tool_result) → assistant(text)
+        assert_eq!(result.messages.len(), 4);
+        assert_eq!(result.messages[1].role, Role::Assistant);
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_use_id, "c1");
+                assert_eq!(content, "line 1");
+                assert!(!is_error);
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        match &result.messages[3].content[0] {
+            ContentBlock::Text { text } => assert_eq!(text, "It has one line."),
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_tool_call_lost_hits_gate() {
+        // The stream signals ToolUse but never emits a tool call — the vLLM shape.
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "Calling the tool now.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]);
+
+        let result = agent(provider).run(vec![]).await.unwrap();
+
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::StopCondition(StopCondition::StreamedToolCallLost)
+        );
+        assert_eq!(result.turns, 1);
+    }
+
+    #[tokio::test]
+    async fn narrate_and_stop_hits_gate() {
+        let quirks = Quirks {
+            no_stream_toolcalls: false,
+            narrates_instead_of_calling: true,
+        };
+        // Text names a tool but no tool call is emitted; the turn just ends.
+        let provider = StubProvider::new(quirks).with_script(vec![
+            Event::TextDelta {
+                text: "I'll use read_file to open it.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+
+        let result = agent(provider).run(vec![]).await.unwrap();
+
+        assert_eq!(
+            result.outcome,
+            TurnOutcome::StopCondition(StopCondition::NarratedToolCall)
+        );
+        assert_eq!(result.turns, 1);
+    }
+
+    #[tokio::test]
+    async fn mid_stream_error_propagates() {
+        let provider = StubProvider::new(Quirks::VANILLA).with_frames(vec![
+            Ok(Event::TextDelta { text: "x".into() }),
+            Err(ProviderError::Transport("down".into())),
+        ]);
+        let agent = Agent::new(Box::new(provider), AgentConfig::default());
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        assert!(matches!(err, ProviderError::Transport(_)));
+    }
+
+    #[tokio::test]
+    async fn max_turns_bounds_the_loop() {
+        fn tool_turn() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        // Every turn requests a tool, so only the cap can end the loop.
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn())
+            .with_script(tool_turn());
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                max_turns: 2,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("x")),
+        );
+
+        let result = agent.run(vec![]).await.unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::MaxTurns);
+        assert_eq!(result.turns, 2);
     }
 }

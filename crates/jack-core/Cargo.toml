@@ -9,3 +9,10 @@ description = "Jack's agent core: the turn engine, stop conditions, and context 
 
 [dependencies]
 jack-provider.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# Drives the async agent loop in tests; the lib itself stays runtime-agnostic.
+tokio = { version = "1", features = ["macros", "rt"] }
