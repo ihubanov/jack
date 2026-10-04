@@ -1,10 +1,7 @@
 # Append-only shared logs: auto-combine concurrent appends instead of conflicting.
 #
-# docs/provenance.md is edited by every spec MR (each adding disjoint rows). Because it
-# is a single append-log, branches collide on the insertion point — every spec/impl MR
-# had to rebase past the last merger (!3, !4, !7 all hit this). The built-in git "union"
-# merge driver keeps BOTH sides' added lines, so the collision disappears.
-#
-# If provenance is later split per-area (docs/provenance/<area>.md + a thin index), this
-# rule can be narrowed to the index or dropped.
+# docs/provenance.md is now a thin INDEX over the per-area logs in docs/provenance/<area>.md.
+# The per-area files are edited by disjoint areas, so concurrent spec MRs no longer collide —
+# no merge driver is needed on them. The union driver is retained ONLY on the index (which is
+# still a shared, occasionally-appended file) as a belt-and-braces stopgap.
 docs/provenance.md merge=union
