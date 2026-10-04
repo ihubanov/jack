@@ -1,0 +1,50 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs (entrypoint executed directly), controlled CLAUDE_CONFIG_DIR + cwd, --output-format json",
+  "note": "How the CLI-level and settings-level tool controls change what the model may run. Each row is an executed turn; the 'observed' column is the outcome for an explicit `Use the Bash tool to run …` prompt.",
+  "controls": [
+    {
+      "control": "--disallowedTools Bash",
+      "extra_args": ["--disallowedTools", "Bash"],
+      "permission_mode": "bypassPermissions",
+      "observed": "Bash call → tool_result is_error '<tool_use_error>Error: No such tool available: Bash</tool_use_error>'; the model reports the tool is unavailable",
+      "semantics": "removes / disables the named tool(s) for the session"
+    },
+    {
+      "control": "--settings '{\"permissions\":{\"deny\":[\"Bash\"]}}'",
+      "extra_args": ["--settings", "{\"permissions\":{\"deny\":[\"Bash\"]}}"],
+      "permission_mode": "default",
+      "observed": "same observable as --disallowedTools (tool unavailable)",
+      "semantics": "settings-level deny rule; a bare tool name behaves like disallow"
+    },
+    {
+      "control": "--allowedTools Read",
+      "extra_args": ["--allowedTools", "Read"],
+      "permission_mode": "default",
+      "observed": "Bash STILL RAN (printed 'allow-probe')",
+      "semantics": "an ALLOW (pre-approval) list, NOT a whitelist — tools not named are not removed"
+    },
+    {
+      "control": "baseline (no control)",
+      "extra_args": [],
+      "permission_mode": "default",
+      "observed": "Bash RAN (printed 'perm-test'), permission_denials []",
+      "semantics": "in --print mode with default permission mode, a safe Bash command runs without an interactive prompt (the trust dialog is skipped in --print)"
+    },
+    {
+      "control": "--permission-mode dontAsk",
+      "extra_args": [],
+      "permission_mode": "dontAsk",
+      "observed": "Bash RAN (printed 'dontask-probe')",
+      "semantics": "no interactive ask; proceeds per default allow"
+    }
+  ],
+  "permission_mode_choices": ["acceptEdits", "bypassPermissions", "default", "dontAsk", "plan"],
+  "settings_permissions_schema_observed": {
+    "top_level_key": "permissions",
+    "observed_subkeys": ["deny"],
+    "deny_entry_forms_observed": ["Bash  (bare tool name → tool unavailable)"],
+    "note": "The `permissions` object is accepted via --settings as a JSON string. Only the bare-name deny form is pinned here; allow/ask and scoped-pattern forms (e.g. Bash(cmd:*)) are probed separately (see permission-model.md)."
+  }
+}

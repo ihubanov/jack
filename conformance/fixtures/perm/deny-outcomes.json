@@ -1,0 +1,44 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs (entrypoint executed directly), controlled CLAUDE_CONFIG_DIR + cwd, --output-format json",
+  "note": "What a DENIED tool call looks like. Two distinct denial producers were observed: (1) the tool is unavailable to the session, (2) the working-directory containment check. Both surface as a tool_result with is_error=true plus a record-level toolUseResult; a call blocked by policy also appears in the result JSON's permission_denials array.",
+  "denials": {
+    "tool-unavailable": {
+      "trigger": "--disallowedTools Bash, OR --settings '{\"permissions\":{\"deny\":[\"Bash\"]}}' — then the model calls Bash",
+      "tool_result_block": {"type": "tool_result", "content": "<tool_use_error>Error: No such tool available: Bash</tool_use_error>", "is_error": true, "tool_use_id": "<id>"},
+      "record_level_toolUseResult": "Error: No such tool available: Bash",
+      "toolUseResult_type": "string",
+      "permission_denials_entry": null,
+      "note": "Neither --disallowedTools nor a bare-name permissions.deny adds an entry to permission_denials — the call fails as 'No such tool available', the same shape as calling an unknown tool."
+    },
+    "scoped-rule-denied": {
+      "trigger": "--settings '{\"permissions\":{\"deny\":[\"Bash(echo:*)\"]}}' — then the model calls Bash with `echo deny-scoped`",
+      "tool_result_block_content": "Permission to use Bash with command echo deny-scoped has been denied.",
+      "tool_result_is_error": true,
+      "record_level_toolUseResult": "Error: Permission to use Bash with command echo deny-scoped has been denied.",
+      "toolUseResult_type": "string",
+      "permission_denials_entry": {"tool_name": "Bash", "tool_use_id": "chatcmpl-tool-a5be8d593a995f8f", "tool_input": {"command": "echo deny-scoped", "description": "Echo deny-scoped"}},
+      "note": "A SCOPED deny rule keeps the tool available but blocks the matching invocation at call time — distinct from a bare-name deny (which makes the whole tool 'No such tool available'). The model's own summary: 'The command `echo deny-scoped` was denied by a permission rule'."
+    },
+    "working-directory-containment": {
+      "trigger": "Bash command that lists/inspects a path outside the session working directories (here: `ls -la /tmp/jperm/danger-target` while cwd=/tmp/jperm/cwd)",
+      "tool_result_block_content": "ls in '/tmp/jperm/danger-target' was blocked. For security, Claude Code may only list files in the allowed working directories for this session: '/tmp/jperm/cwd'.",
+      "tool_result_is_error": true,
+      "record_level_toolUseResult": "Error: ls in '/tmp/jperm/danger-target' was blocked. For security, Claude Code may only list files in the allowed working directories for this session: '/tmp/jperm/cwd'.",
+      "toolUseResult_type": "string",
+      "permission_denials_entry": {
+        "tool_name": "Bash",
+        "tool_use_id": "chatcmpl-tool-9852f808fbba1d9c",
+        "tool_input": {"command": "ls -la /tmp/jperm/danger-target 2>&1; echo \"---\"; du -sh /tmp/jperm/danger-target 2>&1", "description": "Inspect the target directory contents"}
+      },
+      "note": "This is the observed DENY outcome: the call is refused, recorded in the JSON result's permission_denials as {tool_name, tool_use_id, tool_input}, and the tool_result carries an is_error message."
+    }
+  },
+  "permission_denials_shape": {
+    "type": "array, on the top-level result JSON (--output-format json)",
+    "element_keys": ["tool_name", "tool_use_id", "tool_input"],
+    "empty_when_nothing_denied": true
+  },
+  "assistant_record_extra": "assistant message.content may also carry {type:'thinking','thinking':<text>,'signature':<hex>} blocks alongside text/tool_use — observed in the same transcripts and recorded here because denial transcripts contain them."
+}

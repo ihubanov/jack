@@ -51,6 +51,14 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | `sessions/` holds a live registry `<pid>.json` (+ legacy `<uuid>` `pid=…\nstarted=…`), not transcripts | read-only listing of an established home | §8 | `session/live-registry.json` |
 | 2026-10-04 | `history.jsonl` = interactive prompt history (keys `display`/`pastedContents`/`timestamp`/`project`/`sessionId`); NOT written by `-p` runs | established home tail (read-only) + fresh-home negative (S1–S6) | §7 | `session/session-layout.json` |
 | 2026-10-04 | Per-session stores: `file-history/<sid>/<hash>@vN`, `projects/<slug>/<sid>/tool-results/*.txt`, `projects/<slug>/memory/` | listings of scratch + established homes | §9 | `session/session-layout.json` |
+| 2026-10-04 | `--disallowedTools <name>` / settings `permissions.deny ["Bash"]` → tool call fails as unknown tool (`<tool_use_error>Error: No such tool available: Bash</tool_use_error>`, no `permission_denials` entry) | executed with/without the flag, read transcript+result | `docs/spec/perm/permission-model.md` §3.1 | `perm/deny-outcomes.json`, `perm/tool-surface-controls.json` |
+| 2026-10-04 | Scoped settings deny `permissions.deny ["Bash(echo:*)"]` → tool stays, matching call refused (`Permission to use Bash with command echo deny-scoped has been denied.`) + `permission_denials` entry | executed, read transcript+result | §3.2 | `perm/deny-outcomes.json` |
+| 2026-10-04 | Bash reaching outside the session working dirs is blocked (`… was blocked. For security, Claude Code may only list files in the allowed working directories for this session: '<cwd>'.`) + `permission_denials` entry | executed `ls -la <path-outside-cwd>` | §3.3 | `perm/deny-outcomes.json` |
+| 2026-10-04 | `--allowedTools Read` does NOT restrict other tools (Bash still runs) — allow list, not whitelist | executed, read result | §2 | `perm/tool-surface-controls.json` |
+| 2026-10-04 | `permission_denials` result field = array of `{tool_name, tool_use_id, tool_input}`; empty when nothing denied | result JSON of P3–P8 | §4 | `perm/deny-outcomes.json` |
+| 2026-10-04 | `toolUseResult` is an object on success (`{stdout,stderr,interrupted,isImage,noOutputExpected}`) and a **string** `"Error: "+content` on error/deny | read transcripts of success + deny runs | §5 | `perm/deny-outcomes.json` |
+| 2026-10-04 | Workspace trust + persistent per-project allow list live in `.claude.json` `projects["<cwd>"]`: `hasTrustDialogAccepted` (bool), `allowedTools` (array) | read-only inspection of established `.claude.json` | §6 | `perm/README.md` |
+| 2026-10-04 | Safe Bash runs under `default`/`bypassPermissions`/`dontAsk`/`plan`/`acceptEdits` in `--print`; trust dialog skipped with `--print` | executed each mode; `--help` text | §1 | `perm/tool-surface-controls.json` |
 
 ## Attribution
 
