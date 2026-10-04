@@ -17,7 +17,5 @@ async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-# Drive the async `Tool::call` bridge in tests.
-tokio = { version = "1", features = ["macros", "rt"] }
+# The stdio transport spawns a real child process and speaks async JSON-RPC over its pipes.
+tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "macros"] }
