@@ -44,28 +44,33 @@ SAGE_HEALTH=http://127.0.0.1:8099/health \
   conformance/gates/m7-crown-jewels/run.sh
 ```
 
-## Self-test — the precondition must be SEEN to fire
+## Self-test — positive AND negative samples (run by CI)
 
-A precondition nobody has watched fire is not evidence (that's how the M5 gate shipped 23 vacuous
-PARITY rows). So the gate ships a self-test that **makes the gate fail on purpose**:
+A precondition nobody has watched fire is not evidence (that's how the M5 gate shipped vacuous
+PARITY rows on a zero-byte capture). Mirroring `ops/m6-peer-gate.sh`, the gate ships a
+`--self-test` that CI **executes** (job `m7-crown-jewels-selftest`), exercising the assertion
+engine against **positive and negative** samples with no gateway, no SAGE, and no jack:
 
 ```sh
-conformance/gates/m7-crown-jewels/run.sh --self-test
+bash conformance/gates/m7-crown-jewels/run.sh --self-test
 ```
 
-It runs the gate against a **stub `jack` that prints an empty transcript** and an unreachable SAGE,
-then asserts the gate reports **`INVALID`** and exits **non-zero**. Expected output:
-
 ```
-INVALID 1 egress — empty transcript (cannot judge)
-INVALID 2 recall/record — SAGE node unreachable …; cannot judge
-INVALID 4 interaction — SAGE node unreachable; cannot judge
-== summary: PASS=0 FAIL=0 BLOCKED=0 INVALID=4 ==
-SELF-TEST PASS: gate refuses to pass on an empty SAGE/transcript
+  ok   positive: byte-exact refusal accepted
+  ok   positive: non-empty transcript accepted
+  ok   positive: staged record accepted
+  ok   positive: recall round-trip accepted
+  ok   negative: drifted refusal string rejected
+  ok   negative: empty transcript => not judgeable
+  ok   negative: empty recall does NOT satisfy the probe (no agreement-on-absence)
+  ok   negative: absent staging rejected
+== self-test: ok=8 fail=0 ==
+SELF-TEST PASS: the gate cannot pass vacuously (negatives rejected)
 ```
 
-Exit `0` means the precondition fired. If the self-test ever returns `SELF-TEST FAIL`, the gate has
-regressed toward agreement-on-absence.
+Exit `0` means every negative was rejected — the gate **cannot** pass vacuously. A `SELF-TEST FAIL`
+means it accepted a negative (e.g. a mutated refusal string, or an empty store agreeing with an
+empty recall) and has regressed toward agreement-on-absence.
 
 ## Dependencies (honest flags — checked at run time)
 

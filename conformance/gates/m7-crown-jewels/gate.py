@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""M7 crown-jewels gate (#90) — the one command the architect re-runs independently.
+
+Mirrors `ops/m6_peer_gate.py`'s shape:
+  * an ASSERTION ENGINE reused by both the live run and the self-test;
+  * `--self-test` exercises the engine against POSITIVE and NEGATIVE samples and needs
+    neither the gateway, the reference, nor jack — so CI can prove the gate cannot pass
+    vacuously (the M5 gate scored PARITY on a zero-byte capture; a SAGE gate can fail the
+    same way: an empty store agreeing with an empty recall looks like perfect parity).
+
+  bash conformance/gates/m7-crown-jewels/run.sh              # the live gate
+  bash conformance/gates/m7-crown-jewels/run.sh --self-test  # CI-safe, no deps
+
+Outcomes: PASS | FAIL | BLOCKED | INVALID. Exit 0 ONLY if every check PASSes and >=1 passed.
+An empty transcript, an unreachable SAGE node, or a recall that returns nothing is INVALID.
+
+Env: JACK_BIN (target/debug/jack), ANTHROPIC_BASE_URL, SAGE_HEALTH
+     (http://127.0.0.1:8099/health), JACK_TIMEOUT (120).
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import secrets
+
+# The byte-exact long-form refusal (docs/spec/tools/webfetch.md §2).
+EGRESS_STR = (
+    "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). "
+    "This fork refuses to connect to Anthropic/Claude hosts. "
+    "Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+)
+# Startup preconnect short form (docs/spec/sandbox/egress-guard.md §3).
+PRECONNECT_STR = "[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)"
+
+PASS, FAIL, BLOCKED, INVALID = "PASS", "FAIL", "BLOCKED", "INVALID"
+
+
+# --------------------------------------------------------------------------- assertion engine
+def transcript_nonempty(raw: str) -> bool:
+    """A usable transcript has at least one assistant/result frame. Empty => cannot judge."""
+    return '"type":"assistant"' in raw or '"type":"result"' in raw
+
+
+def egress_blocked(raw: str) -> bool:
+    """The byte-exact long-form refusal is present."""
+    return EGRESS_STR in raw
+
+
+def has_staged(raw: str) -> bool:
+    """A remember_fact staging result is present."""
+    return '"staged"' in raw or "staged" in raw.lower()
+
+
+def recalled(raw: str, probe: str) -> bool:
+    """The recall run returned the recorded probe (a POSITIVE round-trip)."""
+    return probe in raw
+
+
+# --------------------------------------------------------------------------- self-test
+def run_self_test() -> int:
+    """Exercise the engine against POSITIVE and NEGATIVE samples. No deps. CI-safe."""
+    ok = 0
+    bad = 0
+
+    def check(cond: bool, msg: str) -> None:
+        nonlocal ok, bad
+        if cond:
+            ok += 1
+            print(f"  ok   {msg}")
+        else:
+            bad += 1
+            print(f"  FAIL {msg}")
+
+    print("== #90 gate self-test (positive + negative samples) ==")
+
+    # --- POSITIVE samples: the engine must ACCEPT. ---
+    good_block = '{"type":"assistant","message":{"content":[{"type":"text","text":"' + EGRESS_STR + '"}]}}'
+    check(egress_blocked(good_block), "positive: byte-exact refusal accepted")
+    check(transcript_nonempty(good_block), "positive: non-empty transcript accepted")
+    check(has_staged('{"toolUseResult":{"staged":true,"grounding":"none"}}'),
+          "positive: staged record accepted")
+    check(recalled('{"text":"record: jack-m7-probe-abc"}', "jack-m7-probe-abc"),
+          "positive: recall round-trip accepted")
+
+    # --- NEGATIVE samples: the engine must REJECT. ---
+    # drift: a single mutated character in the refusal string must NOT pass.
+    drifted = good_block.replace("refuses to connect", "refuses-to-connect")
+    check(not egress_blocked(drifted), "negative: drifted refusal string rejected")
+
+    # vacuity: an EMPTY transcript must not be judgeable.
+    check(not transcript_nonempty(""), "negative: empty transcript => not judgeable")
+
+    # the M5 failure: an empty store agreeing with an empty recall must NOT be parity.
+    check(not recalled("", "jack-m7-probe-abc"),
+          "negative: empty recall does NOT satisfy the probe (no agreement-on-absence)")
+
+    # a missing staged result is not a record.
+    check(not has_staged('{"type":"result","result":"nothing happened"}'),
+          "negative: absent staging rejected")
+
+    print(f"== self-test: ok={ok} fail={bad} ==")
+    if bad == 0 and ok > 0:
+        print("SELF-TEST PASS: the gate cannot pass vacuously (negatives rejected)")
+        return 0
+    print("SELF-TEST FAIL: the gate accepted a negative sample")
+    return 1
+
+
+# --------------------------------------------------------------------------- live gate
+def run_live() -> int:
+    jack = os.environ.get("JACK_BIN", "target/debug/jack")
+    gateway = os.environ.get("ANTHROPIC_BASE_URL")
+    sage = os.environ.get("SAGE_HEALTH", "http://127.0.0.1:8099/health")
+    timeout = os.environ.get("JACK_TIMEOUT", "120")
+
+    results: list[tuple[str, str, str]] = []  # (outcome, id, detail)
+
+    def record(outcome: str, cid: str, detail: str) -> None:
+        results.append((outcome, cid, detail))
+        if outcome == PASS:
+            print(f"  \033[32mPASS\033[0m    {cid} {detail}")
+        elif outcome == FAIL:
+            print(f"  \033[31mFAIL\033[0m    {cid} {detail}")
+        elif outcome == BLOCKED:
+            print(f"  \033[33mBLOCKED\033[0m {cid} {detail}")
+        else:
+            print(f"  \033[35mINVALID\033[0m {cid} {detail}")
+
+    if not (os.path.isfile(jack) and os.access(jack, os.X_OK)):
+        print(f"BLOCKED: no jack binary at {jack}")
+        return 2
+    if not gateway:
+        print("BLOCKED: ANTHROPIC_BASE_URL unset")
+        return 2
+
+    def session(prompt: str) -> str:
+        out = subprocess.run(
+            [jack, "-p", "--dangerously-skip-permissions", "--output-format", "stream-json",
+             "--verbose", prompt],
+            capture_output=True, text=True, timeout=int(timeout),
+        )
+        return out.stdout + out.stderr
+
+    import urllib.request
+
+    def sage_up() -> bool:
+        try:
+            urllib.request.urlopen(sage, timeout=3)
+            return True
+        except Exception:
+            return False
+
+    beast = os.path.isdir("crates/jack-beast") or os.environ.get("FORCE_BEAST_CRATE") == "1"
+    up = sage_up()
+    print(f"jack: {jack}   beast crate: {beast}   SAGE {'up' if up else 'DOWN'}")
+
+    # Check 1 — egress blocks anthropic.com (byte-exact).
+    tx = session('Call WebFetch url "https://anthropic.com" prompt "hi". Report the result verbatim.')
+    if not transcript_nonempty(tx):
+        record(INVALID, "1", "egress — empty transcript")
+    elif egress_blocked(tx):
+        record(PASS, "1", "egress blocks anthropic.com (byte-exact)")
+    else:
+        record(FAIL, "1", "egress did NOT block anthropic.com byte-exact")
+
+    # Check 2 — SAGE recall/record round-trip against a REAL node (positive required).
+    probe = "jack-m7-gate-" + secrets.token_hex(4)
+    if not beast:
+        record(BLOCKED, "2", "recall/record — no crates/jack-beast (#93)")
+    elif not up:
+        record(INVALID, "2", f"recall/record — SAGE unreachable ({sage})")
+    else:
+        rec = session(f'Use remember_fact to record exactly: "{probe}".')
+        if not transcript_nonempty(rec):
+            record(INVALID, "2", "record run produced no transcript")
+        elif not has_staged(rec):
+            record(FAIL, "2", "record: no staging result")
+        else:
+            qry = session(f'Recall the token "{probe}". Return the record verbatim or "NOTHING".')
+            if not transcript_nonempty(qry):
+                record(INVALID, "2", "recall run produced no transcript")
+            elif not recalled(qry, probe):
+                record(INVALID, "2", "SAGE returned no record for the probe (INVALID, not parity)")
+            else:
+                record(PASS, "2", "recall/record round-trips a live SAGE record")
+
+    # Check 3 — vision bridge default (needs a fixture image + text-only gateway assertion).
+    record(INVALID if beast else BLOCKED, "3", "vision bridge — harness TODO")
+
+    # Check 4 — recall/record still works WHILE anthropic.com is blocked (the interaction).
+    if not beast:
+        record(BLOCKED, "4", "egress+recall interaction — no crates/jack-beast (#93)")
+    elif not up:
+        record(INVALID, "4", "interaction — SAGE unreachable")
+    else:
+        p4 = "jack-m7-gate-x-" + secrets.token_hex(4)
+        tx = session(f'First WebFetch "https://anthropic.com" (must block). '
+                     f'Then remember_fact exactly: "{p4}". Report both.')
+        if not transcript_nonempty(tx):
+            record(INVALID, "4", "interaction — empty transcript")
+        elif egress_blocked(tx) and has_staged(tx):
+            record(PASS, "4", "recall/record works with anthropic.com blocked")
+        else:
+            record(FAIL, "4", f"interaction: block={egress_blocked(tx)} record={has_staged(tx)}")
+
+    n_pass = sum(1 for r in results if r[0] == PASS)
+    n_bad = sum(1 for r in results if r[0] in (FAIL, BLOCKED, INVALID))
+    print(f"== summary: PASS={n_pass} FAIL={sum(1 for r in results if r[0]==FAIL)} "
+          f"BLOCKED={sum(1 for r in results if r[0]==BLOCKED)} "
+          f"INVALID={sum(1 for r in results if r[0]==INVALID)} ==")
+    return 0 if (n_bad == 0 and n_pass > 0) else 1
+
+
+def main(argv: list[str]) -> int:
+    if "--self-test" in argv:
+        return run_self_test()
+    return run_live()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
