@@ -97,20 +97,22 @@ impl PermissionDialog {
             body.push(format!("   {description}"));
         }
 
-        // The allow-always option names the command path's parent directory (verified
-        // path-derived: with cwd `/tmp/x` and command `touch /var/tmp/f`, the label shows
-        // `tmp/` — the path's parent — not the cwd). Falls back to "." when no absolute path.
+        // The allow-always option is rendered **per command shape** (§5.2). The `<dir>` is the
+        // command path's parent directory (verified path-derived: with cwd `/tmp/x` and command
+        // `touch /var/tmp/f`, the label shows `tmp/` — the path's parent — not the cwd).
         let dir = first_absolute_path_parent(&command).unwrap_or_else(|| ".".to_string());
+        let option2 = match command.split_once(" && ") {
+            // Compound (§5.2): `… allow access to <dir>/ and <first-subcommand> commands`.
+            Some((first, _)) => format!("2. Yes, and allow access to {dir}/ and {first} commands"),
+            // Single (§5.1): `… always allow access to <dir>/ from this project`.
+            None => format!("2. Yes, and always allow access to {dir}/ from this project"),
+        };
         Self {
             header: format!("● Bash({command})"),
             title: "Bash command".to_string(),
             body,
             question: "Do you want to proceed?".to_string(),
-            options: vec![
-                "1. Yes".to_string(),
-                format!("2. Yes, and always allow access to {dir}/ from this project"),
-                "3. No".to_string(),
-            ],
+            options: vec!["1. Yes".to_string(), option2, "3. No".to_string()],
             footer: "Esc to cancel · Tab to amend · ctrl+e to explain".to_string(),
         }
     }
@@ -280,6 +282,22 @@ mod tests {
         assert_eq!(
             d.options[1],
             "2. Yes, and always allow access to tmp/ from this project"
+        );
+    }
+
+    #[test]
+    fn bash_compound_command_uses_the_allow_and_commands_form() {
+        // §5.2: a compound command renders a distinct option 2.
+        let req = PermissionRequest {
+            call_id: "c5".into(),
+            tool: "Bash".into(),
+            input: json!({"command": "touch /var/tmp/jack-perm-probe-var && ls -la /var/tmp/jack-perm-probe-var"}),
+            reason: "not auto-approved".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert_eq!(
+            d.options[1],
+            "2. Yes, and allow access to tmp/ and touch /var/tmp/jack-perm-probe-var commands"
         );
     }
 
