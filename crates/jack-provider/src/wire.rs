@@ -399,6 +399,20 @@ impl AnthropicWire {
         self.quirks = quirks;
         self
     }
+
+    /// The **startup preconnect** call site of the client-level egress guard (issue #102).
+    ///
+    /// Returns the observed short-form refusal `[local-only] Blocked egress <url>
+    /// (apiPreconnect:HEAD)` when [`Self::base_url`] is denylisted, or `None` when it is allowed.
+    /// The guard decides before any socket is opened, so Jack's preconnect does not connect.
+    ///
+    /// The live constructor [`AnthropicWire::live_from_env`](crate::AnthropicWire::live_from_env)
+    /// emits this line at startup, matching the reference's ordering (preconnect, then the
+    /// inference refusal from [`Self::stream`]).
+    #[must_use]
+    pub fn preconnect(&self) -> Option<String> {
+        crate::egress::preconnect_notice(&self.base_url)
+    }
 }
 
 impl Provider for AnthropicWire {
@@ -411,6 +425,10 @@ impl Provider for AnthropicWire {
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        // The client-level egress guard on the model/inference path (#102): refuse the denylist
+        // with the observed sentence, tagged `inference:anthropic-sdk-client`, before encoding or
+        // sending anything. An allowed host falls through to the transport (fetch-otherwise).
+        crate::egress::check_inference(&self.base_url)?;
         let wire = encode_request(&self.base_url, &request);
         let body = self.transport.send(&wire)?;
         Ok(Box::pin(SseStream::new(body)))
@@ -544,5 +562,93 @@ mod tests {
             asm.finish().blocks,
             vec![ContentBlock::Text { text: "ok".into() }]
         );
+    }
+
+    // ---- Client-level egress guard on the provider HTTP path (#102) --------------------------
+    //
+    // Contract: `docs/spec/sandbox/egress-guard.md` §1/§3; fixtures
+    // `conformance/fixtures/egress/provider-denylisted.log` / `guard.json`. The guard refuses the
+    // denylist before touching the transport; an allowed host falls through (fetch-otherwise).
+
+    /// A [`Transport`] that panics if reached — proving a guard refusal happens *before* any send.
+    struct PanicTransport;
+
+    impl Transport for PanicTransport {
+        fn send(&self, _request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+            panic!("transport must not be reached: the egress guard should have refused first");
+        }
+    }
+
+    fn probe_request() -> Request {
+        Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+        }
+    }
+
+    #[test]
+    fn inference_guard_refuses_a_denylisted_base_url_with_the_observed_sentence() {
+        // Captured: egress/provider-denylisted.log — the model/inference long form.
+        let wire = AnthropicWire::with_transport("https://anthropic.com", Box::new(PanicTransport));
+        let err = match wire.stream(probe_request()) {
+            Ok(_) => panic!("denylisted base URL must be refused, not streamed"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.to_string(),
+            "[local-only] Blocked outbound call to https://anthropic.com \
+             (purpose: inference:anthropic-sdk-client). This fork refuses to connect to \
+             Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+        );
+        assert!(
+            matches!(err, ProviderError::Egress(_)),
+            "tagged as Egress, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn inference_guard_refuses_a_denylisted_subdomain() {
+        let wire =
+            AnthropicWire::with_transport("https://api.anthropic.com", Box::new(PanicTransport));
+        let err = match wire.stream(probe_request()) {
+            Ok(_) => panic!("denylisted subdomain must be refused"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ProviderError::Egress(_)), "got {err:?}");
+        assert!(err.to_string().contains("inference:anthropic-sdk-client"));
+    }
+
+    #[test]
+    fn preconnect_emits_the_short_form_for_a_denylisted_url_and_nothing_when_allowed() {
+        // Captured: egress/provider-denylisted.log — the startup preconnect short form.
+        let blocked =
+            AnthropicWire::with_transport("https://anthropic.com", Box::new(PanicTransport));
+        assert_eq!(
+            blocked.preconnect().as_deref(),
+            Some("[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)")
+        );
+        // Captured: egress/provider-allowed.log — an allowed host is not refused (no line emitted).
+        let allowed =
+            AnthropicWire::with_transport("https://example.com", Box::new(PanicTransport));
+        assert_eq!(allowed.preconnect(), None);
+    }
+
+    #[tokio::test]
+    async fn allowed_base_url_falls_through_to_the_transport_fetch_otherwise() {
+        // The guard is a denylist, not a wall: example.com must reach the transport and stream.
+        let wire = AnthropicWire::with_transport(
+            "https://example.com",
+            Box::new(ReplayTransport(TEXT_TURN.into())),
+        );
+        let mut stream = wire.stream(probe_request()).unwrap();
+        let mut asm = TurnAssembler::new();
+        while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+            asm.push(&frame.unwrap());
+        }
+        assert_eq!(asm.finish().stop_reason, Some(StopReason::EndTurn));
     }
 }
