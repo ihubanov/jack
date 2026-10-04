@@ -15,11 +15,11 @@
 //! ## Where permission lives
 //!
 //! The tool does **not** decide whether it is allowed to run. Permission is a separate
-//! concern owned by `jack-perm`; the **tool runtime** (in `jack-core`) evaluates policy
-//! *before* calling [`Tool::call`], and turns a `jack-perm` denial into
-//! [`Outcome::Denied`]. So `jack-tools` depends on neither `jack-perm` nor `jack-core`:
-//! it is a leaf, and the mapping `jack-perm::Decision → Outcome::Denied` happens at the
-//! call site.
+//! concern owned by `jack-perm`; [`ToolRuntime`] consults its engine *before* calling
+//! [`Tool::call`] and turns a denial into [`Outcome::Denied`]. `jack-tools` therefore
+//! depends on `jack-perm` (a leaf) but **not** on `jack-core`: the mapping
+//! `jack-perm::Decision → Outcome` lives here (the call site), so `jack-core`'s
+//! `ToolRunner` seam stays free of a permission dependency.
 //!
 //! ## Clean-room note
 //!
@@ -219,6 +219,23 @@ impl ToolSet {
             })
             .collect()
     }
+}
+
+mod bash;
+mod runtime;
+
+pub use bash::Bash;
+pub use runtime::ToolRuntime;
+
+/// The default built-in tool set for M1: just [`Bash`] — the one tool the walking skeleton needs.
+///
+/// The remaining built-ins (Read/Write/Edit/Grep/Glob/WebFetch/…) land at M2 behind the same
+/// [`Tool`] trait.
+#[must_use]
+pub fn default_set() -> ToolSet {
+    let mut set = ToolSet::new();
+    set.register(Arc::new(Bash::new()));
+    set
 }
 
 #[cfg(test)]
