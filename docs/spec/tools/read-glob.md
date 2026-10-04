@@ -100,3 +100,7 @@ Input (from `tools.json`): `pattern` (required), `path`.
 - **Read** of a directory, a binary, a **symlink**, and a file > some size (line/token truncation).
 - **Read** `numLines`/`totalLines` off-by-one on a file **without** a trailing newline.
 - **Glob** `path` param, `**` and brace patterns, `truncated:true` threshold.
+- **`Read` relative `file_path` — not reproduced.** The reference was probed only with **absolute**
+  paths (the model normalizes `./x` → absolute). Whether the reference accepts a relative
+  `file_path` is **not established**; Jack currently **requires an absolute path**. (The #46 tool
+  driver absolutizes a relative `file_path` before invoking, so the gate is cwd-independent.)

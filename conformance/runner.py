@@ -259,7 +259,7 @@ def check_stream(match: dict, actual: str, meta_path: Path) -> tuple[bool, str]:
         )
         return (False, "exact mismatch:\n" + diff)
     if compare == "contains":
-        return (expected in actual, f"expected to contain {expected!r}")
+        return (expected in actual, f"expected to contain {expected!r}; got {actual[:200]!r}")
     if compare == "regex":
         return (re.search(expected, actual) is not None, f"expected match for /{expected}/")
     if compare == "json_subset":
@@ -280,7 +280,13 @@ def evaluate_tool(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, lis
     model-facing string, via a `match`) and optionally `data` (the `toolUseResult` record).
     """
     inv = meta["invoke"]
-    argv = [bin_path, "--invoke-tool", str(inv["tool"]), "--input", json.dumps(inv.get("input", {}))]
+    inp = dict(inv.get("input", {}))
+    # `Read` requires an ABSOLUTE `file_path`; absolutize a relative one so the fixture is portable
+    # across machines/cwds. (The model always sends absolute paths — the reference normalizes `./x`.)
+    fp = inp.get("file_path")
+    if isinstance(fp, str) and not os.path.isabs(fp):
+        inp["file_path"] = os.path.abspath(fp)
+    argv = [bin_path, "--invoke-tool", str(inv["tool"]), "--input", json.dumps(inp)]
     try:
         proc = subprocess.run(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
