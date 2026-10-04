@@ -30,6 +30,9 @@ jack-mcp = { path = "crates/jack-mcp" }
 jack-perm = { path = "crates/jack-perm" }
 jack-provider = { path = "crates/jack-provider" }
 jack-tools = { path = "crates/jack-tools" }
+# The `Ui` seam + ratatui renderer. `jack-cli` constructs `TuiUi` (via the `tui` feature) to
+# launch the interactive session; the trait itself is dep-light and always available.
+jack-tui = { path = "crates/jack-tui" }
 
 # Third-party pins, shared so members agree on versions (plan §6.1).
 async-trait = "0.1"
@@ -39,6 +42,10 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
+# Terminal input for the interactive launch (`jack-cli`'s `tui` feature): reads keys for the
+# composer. Behind the feature so the default workspace build stays lean (same gate as
+# `jack-tui/tui`, which owns the ratatui side).
+crossterm = "0.28"
 # HTTP client for the live provider transport (#27) and the MCP SSE/HTTP transports (#52);
 # rustls avoids an OpenSSL host dep, `json` lets callers post JSON bodies directly.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
