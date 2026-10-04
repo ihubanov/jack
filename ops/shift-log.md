@@ -460,3 +460,24 @@
   to resume draining without arming another poll. Told jack-spec its watch returned, to resume
   #46, and that #47 BLOCKS the #45 gate so it should land first if close.
   Parked: nothing. Escalated: nothing.
+- 14:12Z SWEEP (M2): 6 of 10 closed; MR queue 4 -> 3. CI concurrency raise worked -
+  pipelines are running rather than queueing (2323/2324/2325 running, one pending).
+  *** M2 SECURITY GATE (#45) CLOSED, AND TO THE FULL STANDARD. ***
+  The architect closed the CI gap I flagged last sweep: the escape suite now RUNS IN CI as
+  feature-linux-sandbox ("test adversarial_escape_suite ... ok") - an enforced property, not a
+  one-time local assertion. Verified independently on main's pipeline 2311: feature-linux-sandbox
+  = success alongside build/conformance/test/fmt-clippy/live-transport.
+  Its closure note did three things right that are worth preserving:
+   1. probed and STATED namespaces_supported=false rather than implying full confinement
+      (Landlock+seccomp only on this host; #48 tracks engaging the third layer);
+   2. 12 attacks / 12 DENIED / 0 ALLOWED with the MECHANISM named per attack;
+   3. printed an explicit classes-NOT-attempted list - kernel 0-day and side-channels, io_uring,
+      DMA, TOCTOU-on-ruleset, macOS/Windows, and namespace isolation.
+  Its own summary is the right framing for a security gate: "This proves a NEGATIVE, not a single
+  incident - and names its own gaps."
+  Remaining M2: #40 and #42 close on !47/!42; #46 (conformance-as-enforcement) in progress;
+  #47 (threat model) in review.
+  All five sessions were idle again - nudged architect (drain the 3 MRs), jack-spec (finish #46),
+  jack-tools (take ready work or start M3 contract-first rather than idle). Delivery verified on
+  each.
+  Parked: nothing. Escalated: nothing.
