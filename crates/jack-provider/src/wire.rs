@@ -1,0 +1,548 @@
+//! The **anthropic-wire** adapter: encode a [`Request`] to the Anthropic Messages request,
+//! and decode the response **SSE** stream into wire-neutral [`Event`] frames.
+//!
+//! The wire format is pinned by `docs/spec/provider/wire-format.md` (#8) and its captured
+//! fixtures (`conformance/fixtures/provider/`). This module speaks that format: the endpoint
+//! and headers (§1), the request body (§2, `system` as a list of text blocks), and the SSE
+//! event/block shapes (§3–§4). Nothing here reads the reference source — the behavior is
+//! reproduced from the observed fixtures.
+//!
+//! The HTTP transport itself is a seam ([`Transport`]): [`AnthropicWire`] encodes the request
+//! and decodes whatever body the transport returns, so the decoder is exercised offline by
+//! replaying the captured `.sse` fixtures, and a live transport drops in behind the trait.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::BufRead;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use futures_core::Stream;
+use serde_json::{json, Value};
+
+use crate::event::{ContentBlock, Event, Message, Request, Role, StopReason, ToolDefinition};
+use crate::{EventStream, Provider, ProviderError, Quirks};
+
+/// The Messages endpoint path, as observed (§1).
+pub const MESSAGES_PATH: &str = "/v1/messages?beta=true";
+/// The `anthropic-version` header value (§1).
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// The `anthropic-beta` header value (§1).
+pub const ANTHROPIC_BETA: &str =
+    "interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24";
+
+/// Resolve the gateway base URL from `ANTHROPIC_BASE_URL` — never a hardcoded host.
+///
+/// # Errors
+///
+/// [`ProviderError::Unsupported`] if the variable is unset or empty.
+pub fn base_url_from_env() -> Result<String, ProviderError> {
+    match std::env::var("ANTHROPIC_BASE_URL") {
+        Ok(v) if !v.trim().is_empty() => Ok(v.trim_end_matches('/').to_string()),
+        _ => Err(ProviderError::Unsupported(
+            "ANTHROPIC_BASE_URL is not set".into(),
+        )),
+    }
+}
+
+/// A fully-encoded HTTP request for the Messages endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireRequest {
+    /// HTTP method (always `POST`).
+    pub method: &'static str,
+    /// Absolute URL (`base_url` + [`MESSAGES_PATH`]).
+    pub url: String,
+    /// Request headers, in the order the reference sends them (§1).
+    pub headers: Vec<(String, String)>,
+    /// JSON request body (§2).
+    pub body: String,
+}
+
+/// Encode a wire-neutral [`Request`] as an Anthropic Messages HTTP request.
+///
+/// `system` is emitted as a **list of text blocks**, not a bare string (§2). The
+/// reference-only gateway knobs (`thinking`, `context_management`, `reasoning_effort`,
+/// `chat_template_kwargs`, `output_config`, `metadata`) are not part of Jack's neutral
+/// request model and are not emitted.
+pub fn encode_request(base_url: &str, request: &Request) -> WireRequest {
+    let mut body = serde_json::Map::new();
+    body.insert("model".into(), json!(request.model));
+    if let Some(system) = &request.system {
+        body.insert("system".into(), json!([{ "type": "text", "text": system }]));
+    }
+    body.insert(
+        "messages".into(),
+        Value::Array(request.messages.iter().map(message_json).collect()),
+    );
+    body.insert(
+        "tools".into(),
+        Value::Array(request.tools.iter().map(tool_json).collect()),
+    );
+    body.insert("max_tokens".into(), json!(request.max_tokens));
+    body.insert("stream".into(), json!(request.stream));
+
+    let mut headers = vec![
+        ("content-type".into(), "application/json".into()),
+        ("anthropic-version".into(), ANTHROPIC_VERSION.into()),
+        ("anthropic-beta".into(), ANTHROPIC_BETA.into()),
+        ("x-app".into(), "cli".into()),
+        (
+            "user-agent".into(),
+            concat!("jack/", env!("CARGO_PKG_VERSION")).into(),
+        ),
+    ];
+    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+        if !key.trim().is_empty() {
+            headers.push(("x-api-key".into(), key));
+        }
+    }
+
+    WireRequest {
+        method: "POST",
+        url: format!("{base_url}{MESSAGES_PATH}"),
+        headers,
+        body: Value::Object(body).to_string(),
+    }
+}
+
+fn role_str(role: Role) -> &'static str {
+    match role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
+}
+
+fn message_json(message: &Message) -> Value {
+    json!({
+        "role": role_str(message.role),
+        "content": message.content.iter().map(block_json).collect::<Vec<_>>(),
+    })
+}
+
+fn block_json(block: &ContentBlock) -> Value {
+    match block {
+        ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+        ContentBlock::ToolUse { id, name, input } => {
+            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => json!({
+            "type": "tool_result",
+            "tool_use_id": tool_use_id,
+            "content": content,
+            "is_error": is_error,
+        }),
+    }
+}
+
+fn tool_json(def: &ToolDefinition) -> Value {
+    json!({
+        "name": def.name,
+        "description": def.description,
+        "input_schema": def.input_schema,
+    })
+}
+
+/// Map an Anthropic `stop_reason` string to the neutral [`StopReason`].
+fn stop_reason(raw: &str) -> StopReason {
+    match raw {
+        "end_turn" => StopReason::EndTurn,
+        "max_tokens" => StopReason::MaxTokens,
+        "stop_sequence" => StopReason::StopSequence,
+        "tool_use" => StopReason::ToolUse,
+        other => StopReason::Other(other.to_string()),
+    }
+}
+
+/// What a `content_block_start` at some `index` opened — needed to route later deltas.
+#[derive(Debug)]
+enum Block {
+    Text,
+    Thinking,
+    Tool { id: String },
+}
+
+/// Parse an Anthropic Messages **SSE** stream into wire-neutral [`Event`] frames.
+///
+/// Implements `Iterator`; each item is one [`Event`] or a [`ProviderError`] on malformed
+/// input. Unknown event names and blocks Jack does not model (`thinking`) are skipped, so a
+/// newer gateway does not break the decoder.
+pub struct SseDecoder<R> {
+    reader: R,
+    blocks: HashMap<u32, Block>,
+    pending: VecDeque<Result<Event, ProviderError>>,
+    done: bool,
+}
+
+impl<R: BufRead> SseDecoder<R> {
+    /// Wrap a byte reader positioned at the start of the SSE body.
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            blocks: HashMap::new(),
+            pending: VecDeque::new(),
+            done: false,
+        }
+    }
+
+    /// Read lines until one complete frame is consumed, dispatching it into `pending`.
+    fn read_frame(&mut self) {
+        let mut event_name = String::new();
+        let mut data = String::new();
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => {
+                    self.done = true;
+                    if !data.is_empty() {
+                        self.dispatch(&event_name, &data);
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.pending
+                        .push_back(Err(ProviderError::Transport(err.to_string())));
+                    self.done = true;
+                    return;
+                }
+            }
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.is_empty() {
+                // End of frame.
+                if !data.is_empty() || !event_name.is_empty() {
+                    self.dispatch(&event_name, &data);
+                }
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("event:") {
+                event_name = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+            // Comments (`:`) and other fields (`id:`, `retry:`) are ignored.
+        }
+    }
+
+    /// Map one `event:`/`data:` frame onto zero or more [`Event`]s.
+    fn dispatch(&mut self, event_name: &str, data: &str) {
+        let parsed: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(err) => {
+                self.pending.push_back(Err(ProviderError::Protocol(format!(
+                    "invalid SSE data JSON for `{event_name}`: {err}"
+                ))));
+                return;
+            }
+        };
+        match event_name {
+            "message_start" => {
+                let id = parsed["message"]["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                self.pending.push_back(Ok(Event::MessageStart {
+                    id,
+                    role: Role::Assistant,
+                }));
+            }
+            "content_block_start" => {
+                let index = parsed["index"].as_u64().unwrap_or(0) as u32;
+                let block = &parsed["content_block"];
+                match block["type"].as_str() {
+                    Some("text") => {
+                        self.blocks.insert(index, Block::Text);
+                    }
+                    Some("thinking") => {
+                        self.blocks.insert(index, Block::Thinking);
+                    }
+                    Some("tool_use") => {
+                        let id = block["id"].as_str().unwrap_or_default().to_string();
+                        let name = block["name"].as_str().unwrap_or_default().to_string();
+                        self.pending.push_back(Ok(Event::ToolCallDelta {
+                            id: id.clone(),
+                            name: Some(name),
+                            arguments_json: String::new(),
+                        }));
+                        self.blocks.insert(index, Block::Tool { id });
+                    }
+                    _ => {} // unknown block type: ignore
+                }
+            }
+            "content_block_delta" => {
+                let index = parsed["index"].as_u64().unwrap_or(0) as u32;
+                let delta = &parsed["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        let text = delta["text"].as_str().unwrap_or_default().to_string();
+                        self.pending.push_back(Ok(Event::TextDelta { text }));
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(Block::Tool { id, .. }) = self.blocks.get(&index) {
+                            let fragment = delta["partial_json"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            self.pending.push_back(Ok(Event::ToolCallDelta {
+                                id: id.clone(),
+                                name: None,
+                                arguments_json: fragment,
+                            }));
+                        }
+                    }
+                    _ => {} // thinking_delta, signature_delta: not modeled
+                }
+            }
+            "message_delta" => {
+                if let Some(usage) = parsed.get("usage") {
+                    self.pending.push_back(Ok(Event::Usage {
+                        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0) as u32,
+                        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0) as u32,
+                    }));
+                }
+                if let Some(reason) = parsed["delta"]["stop_reason"].as_str() {
+                    self.pending.push_back(Ok(Event::MessageStop {
+                        stop_reason: stop_reason(reason),
+                    }));
+                }
+            }
+            // `content_block_stop` and `message_stop` carry no neutral information.
+            _ => {}
+        }
+    }
+}
+
+impl<R: BufRead> Iterator for SseDecoder<R> {
+    type Item = Result<Event, ProviderError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(event);
+            }
+            if self.done {
+                return None;
+            }
+            self.read_frame();
+        }
+    }
+}
+
+/// A [`Stream`] over an [`SseDecoder`].
+pub struct SseStream<R> {
+    decoder: SseDecoder<R>,
+}
+
+impl<R: BufRead> SseStream<R> {
+    /// Wrap a byte reader positioned at the start of the SSE body.
+    pub fn new(reader: R) -> Self {
+        Self {
+            decoder: SseDecoder::new(reader),
+        }
+    }
+}
+
+impl<R: BufRead + Unpin> Stream for SseStream<R> {
+    type Item = Result<Event, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Reads are synchronous: the reader is an already-open body (a buffer in tests, a
+        // socket in the live transport). M1; a non-blocking transport can switch to a channel.
+        Poll::Ready(self.decoder.next())
+    }
+}
+
+/// Delivers the SSE response body for a [`WireRequest`]. The seam between the wire format and
+/// the network, so the decoder is testable offline and the transport is swappable.
+pub trait Transport: Send + Sync {
+    /// Send the request and return a reader positioned at the SSE body.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Transport`] on any connection/HTTP failure.
+    fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError>;
+}
+
+/// The **anthropic-wire** [`Provider`] adapter (plan §5).
+pub struct AnthropicWire {
+    base_url: String,
+    quirks: Quirks,
+    transport: Box<dyn Transport>,
+}
+
+impl AnthropicWire {
+    /// An adapter for `base_url`, sending through `transport`.
+    pub fn with_transport(base_url: impl Into<String>, transport: Box<dyn Transport>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            quirks: Quirks::VANILLA,
+            transport,
+        }
+    }
+
+    /// An adapter whose base URL comes from `ANTHROPIC_BASE_URL`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] if the variable is unset or empty.
+    pub fn from_env(transport: Box<dyn Transport>) -> Result<Self, ProviderError> {
+        Ok(Self::with_transport(base_url_from_env()?, transport))
+    }
+
+    /// Override the adapter's declared [`Quirks`].
+    pub fn with_quirks(mut self, quirks: Quirks) -> Self {
+        self.quirks = quirks;
+        self
+    }
+}
+
+impl Provider for AnthropicWire {
+    fn name(&self) -> &str {
+        "anthropic-wire"
+    }
+
+    fn quirks(&self) -> Quirks {
+        self.quirks
+    }
+
+    fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        let wire = encode_request(&self.base_url, &request);
+        let body = self.transport.send(&wire)?;
+        Ok(Box::pin(SseStream::new(body)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TurnAssembler;
+    use std::io::Cursor;
+
+    const TEXT_TURN: &str =
+        include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
+    const TOOL_TURN: &str =
+        include_str!("../../../conformance/fixtures/provider/sse-tool-turn.sse");
+
+    fn assemble(sse: &str) -> crate::AssistantTurn {
+        let mut asm = TurnAssembler::new();
+        for frame in SseDecoder::new(Cursor::new(sse.as_bytes())) {
+            asm.push(&frame.expect("fixture decodes cleanly"));
+        }
+        asm.finish()
+    }
+
+    #[test]
+    fn text_turn_replays_to_a_text_block() {
+        let turn = assemble(TEXT_TURN);
+        assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(turn.blocks, vec![ContentBlock::Text { text: "ok".into() }]);
+        assert_eq!(
+            turn.usage.map(|u| (u.input_tokens, u.output_tokens)),
+            Some((24290, 3))
+        );
+    }
+
+    #[test]
+    fn tool_turn_replays_to_a_rejoined_tool_call() {
+        let turn = assemble(TOOL_TURN);
+        assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(
+            turn.blocks.len(),
+            1,
+            "thinking is not modeled; one tool_use block"
+        );
+        match &turn.blocks[0] {
+            ContentBlock::ToolUse { name, input, .. } => {
+                assert_eq!(name, "Bash");
+                assert_eq!(
+                    input,
+                    &json!({ "command": "echo wire-probe", "description": "Echo wire-probe" })
+                );
+            }
+            other => panic!("expected tool_use, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_matches_the_pinned_endpoint_and_body_shape() {
+        let request = Request {
+            model: "nvidia/DeepSeek-V4.1-Flash-NVFP4".into(),
+            system: Some("be brief".into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+            }],
+            tools: vec![ToolDefinition {
+                name: "Bash".into(),
+                description: "run".into(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            max_tokens: 32000,
+            stream: true,
+        };
+        let wire = encode_request("http://127.0.0.1:8789", &request);
+        assert_eq!(wire.method, "POST");
+        assert_eq!(wire.url, "http://127.0.0.1:8789/v1/messages?beta=true");
+        assert!(wire
+            .headers
+            .iter()
+            .any(|(k, v)| k == "anthropic-version" && v == ANTHROPIC_VERSION));
+        assert!(wire.headers.iter().any(|(k, _)| k == "x-app"));
+
+        let body: Value = serde_json::from_str(&wire.body).unwrap();
+        // `system` is a LIST of text blocks, not a string (§2).
+        assert_eq!(
+            body["system"],
+            json!([{ "type": "text", "text": "be brief" }])
+        );
+        assert_eq!(body["model"], "nvidia/DeepSeek-V4.1-Flash-NVFP4");
+        assert_eq!(body["max_tokens"], 32000);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(
+            body["messages"][0]["content"][0],
+            json!({ "type": "text", "text": "hi" })
+        );
+        assert_eq!(body["tools"][0]["name"], "Bash");
+    }
+
+    /// A [`Transport`] that replays a fixed SSE body, for offline round-trip tests.
+    struct ReplayTransport(String);
+
+    impl Transport for ReplayTransport {
+        fn send(&self, _request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+            Ok(Box::new(Cursor::new(self.0.clone().into_bytes())))
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_streams_the_fixture_through_the_provider_seam() {
+        let wire = AnthropicWire::with_transport(
+            "http://localhost",
+            Box::new(ReplayTransport(TEXT_TURN.into())),
+        );
+        assert_eq!(wire.name(), "anthropic-wire");
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+        };
+        let mut stream = wire.stream(request).unwrap();
+        let mut asm = TurnAssembler::new();
+        while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+            asm.push(&frame.unwrap());
+        }
+        assert_eq!(
+            asm.finish().blocks,
+            vec![ContentBlock::Text { text: "ok".into() }]
+        );
+    }
+}
