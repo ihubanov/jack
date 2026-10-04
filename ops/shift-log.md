@@ -425,3 +425,21 @@
   Pushed the architect at the 5-MR queue with an order, and repeated that !44 must NOT merge
   until feature-linux-sandbox actually EXECUTES in its pipeline.
   Parked: nothing. Escalated: nothing.
+- 13:32Z SWEEP (M2): 3 of 10 closed (#44 sandbox v1 landed). SIX MRs open - !41, !42,
+  !44, !47, !48, !49 - and the queue is now growing faster than it drains. That is the structural
+  limit on M2: four sessions produce, one reviews.
+  Ran the unsent-prompt check on all five panes first (new standing practice after last sweep's
+  finding): all clear, so this sweep's observations are about the agents, not my channel.
+  REAL last-mile stall confirmed in jack-tui - input box empty so my previous message HAD landed,
+  yet it sat 64 minutes "awaiting completion" on a background command ("Rebuild reworked #42")
+  that had COMPLETED exit 0, with 4 uncommitted files. Told it to commit/push without re-running,
+  and added a self-correcting instruction: when it launches a background command it must come
+  back and READ the completion line rather than wait for a signal that will not come again.
+  That makes two confirmed instances for this one session - worth watching whether it is
+  session-specific rather than fleet-wide.
+  Pushed the architect at the queue with an order (!41 first - it unblocks the behavior claims
+  others cite; !44 LAST, and only once feature-linux-sandbox actually executes), and invited it
+  to say so if review is genuinely its limit so I can rebalance reviewing rather than let MRs age.
+  Noted why aging matters: a stale branch is exactly how the provenance union-driver regression
+  reached main.
+  Parked: nothing. Escalated: nothing.
