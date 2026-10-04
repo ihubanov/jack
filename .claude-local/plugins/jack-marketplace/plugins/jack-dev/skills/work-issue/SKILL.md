@@ -10,6 +10,11 @@ description: The full work loop for a claimed issue — implement in Rust from t
    feedback; the authoritative build+test is **CI** (§13) — do not produce artifacts locally.
 3. Run the conformance suite locally if available; if not, let CI run it.
 4. Commit on your feature branch; push; **open an MR** (never commit to `main`).
+   **Arm it immediately** — `PUT /projects/:id/merge_requests/:iid/merge` with
+   `merge_when_pipeline_succeeds=true` — so it lands on green; an unarmed MR waits for a human
+   (the Architect) who may be asleep. Create the MR with an explicit `-X POST` and the
+   `mr-automerge` hook arms it for you; if you opened it another way, arm it yourself (a fresh MR
+   answers `405` until its pipeline registers — retry).
 5. In the MR description link the **issue**, its **spec page**, and its **fixture**.
    Reference the issue as **`Relates to #N`** — **never** `Closes #N` (nor `Fixes`/`Resolves`):
    those keywords let GitLab auto-close the issue on merge, which bypasses the Architect-only
