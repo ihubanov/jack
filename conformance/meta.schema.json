@@ -13,8 +13,8 @@
       "description": "Stable case name, unique within the fixture category (directory)."
     },
     "kind": {
-      "enum": ["cli", "http", "socket", "tool"],
-      "description": "Which replay driver the case needs. Only `cli` is implemented today; the runner reports others as unsupported until their drivers land."
+      "enum": ["cli", "cli-cases", "http", "socket", "tool"],
+      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`). `http`/`socket`/`tool` drivers are not implemented yet; the runner reports others as unsupported until their drivers land."
     },
     "status": {
       "enum": ["active", "pending"],
@@ -42,6 +42,38 @@
       "type": "string",
       "minLength": 1,
       "description": "Required when status=pending: why Jack does not reproduce this yet."
+    },
+    "cases": {
+      "type": "object",
+      "description": "For kind=cli-cases: a per-case activation map, keyed by the case `name` in the `payload`. An `active` case is replayed against the built `jack` and compared to the captured case; a `pending` case is listed (with `reason`) and never fails the suite. A case absent from this map is treated as pending.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "status": {
+            "enum": ["active", "pending"],
+            "description": "Whether this case is replayed or only listed."
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Required when this case is pending."
+          },
+          "expected_exit_code": {
+            "type": "integer",
+            "description": "Override the captured case's exit code (default: the payload case's `exit`)."
+          },
+          "stdout_file": {
+            "type": "string",
+            "description": "Resolve the captured case's `<see file>` stdout from this file (relative to the manifest)."
+          },
+          "stderr_file": {
+            "type": "string",
+            "description": "Resolve the captured case's `<see file>` stderr from this file (relative to the manifest)."
+          }
+        },
+        "required": ["status"]
+      }
     },
     "notes": {
       "type": "string",

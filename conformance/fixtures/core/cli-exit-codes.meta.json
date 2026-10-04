@@ -1,11 +1,47 @@
 {
   "name": "cli-exit-codes",
-  "kind": "cli",
-  "status": "pending",
+  "kind": "cli-cases",
+  "status": "active",
   "source": "reference",
   "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "payload": "cli-exit-codes.json",
-  "spec": "docs/spec/core/cli-surface.md §6",
-  "reason": "Multi-case parser-surface captures (argv -> exit code / stdout / stderr). The payload is a metadata object with a `cases` array; the runner will gain a multi-case `cli` driver once Jack's parser is implemented. One case (`unknown-subcommand`) is nondeterministic (a bare token runs a model turn) and must stay unasserted.",
-  "notes": "Payload carries its own captured_against_commit + oracle; it is a payload, not a *.meta.json manifest."
+  "spec": "docs/spec/core/cli-surface.md §5, §6",
+  "notes": "Multi-case CLI driver (issue #37). Each case of cli-exit-codes.json is replayed against the built `jack` when its entry below is `active`; cases whose observed output Jack does not reproduce yet stay `pending` with a reason, so the fixture can never pass vacuously. `stdout_file`/`stderr_file` resolve the payload's `<see file>` indirection (a filename in this directory).",
+  "cases": {
+    "unknown-flag": {
+      "status": "active"
+    },
+    "invalid-choice": {
+      "status": "active"
+    },
+    "missing-arg": {
+      "status": "active"
+    },
+    "version-long": {
+      "status": "pending",
+      "reason": "Jack's --version prints `jack <version>` (the one intentional divergence — program name); the reference prints `1.0.0-local+g…(Claude Code)`"
+    },
+    "version-short-v": {
+      "status": "pending",
+      "reason": "as version-long"
+    },
+    "version-short-V": {
+      "status": "pending",
+      "reason": "as version-long"
+    },
+    "help-long": {
+      "status": "pending",
+      "reason": "help text diverges (Usage: jack vs Usage: claude), see docs/spec/core/cli-surface.md §1",
+      "stdout_file": "cli-help.txt"
+    },
+    "help-short": {
+      "status": "pending",
+      "reason": "as help-long",
+      "stdout_file": "cli-help.txt"
+    },
+    "unknown-subcommand": {
+      "status": "pending",
+      "reason": "nondeterministic model output (a real turn); at M1 the parser accepts the token and exits 0 but does not call the model"
+    }
+  }
 }

@@ -58,7 +58,7 @@ Full schema: [`meta.schema.json`](meta.schema.json). A minimal **active** case:
 | Field | Meaning |
 |---|---|
 | `name` | case name, unique within the category |
-| `kind` | `cli` \| `http` \| `socket` \| `tool` (only `cli` driver is implemented today) |
+| `kind` | `cli` \| `cli-cases` \| `http` \| `socket` \| `tool` (the `cli` and `cli-cases` drivers are implemented; others report unsupported) |
 | `status` | `active` (executed + compared) \| `pending` (listed, not failed) |
 | `source` | `reference` (clean-room oracle capture) \| `jack-internal` (Jack-surface smoke) |
 | `captured_against_commit` | reference revision (hex sha) for `reference`; required always |
@@ -68,6 +68,37 @@ Full schema: [`meta.schema.json`](meta.schema.json). A minimal **active** case:
 | `payload` / `notes` | optional, for humans |
 
 A `match` is `{ "compare": "exact"|"contains"|"regex"|"nonempty"|"json_subset", "value"?: str, "file"?: str }`.
+
+### Multi-case manifests — `kind: "cli-cases"` (issue #37)
+
+Some captures are a **multi-case** payload — a JSON object with a `cases` array (e.g.
+`fixtures/core/cli-exit-codes.json`, argv → exit/stdout/stderr). A `cli-cases` manifest replays
+each case **individually**, so the ones Jack reproduces are `active` and the rest stay `pending`:
+
+```json
+{
+  "name": "cli-exit-codes",
+  "kind": "cli-cases",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c0428…",
+  "payload": "cli-exit-codes.json",
+  "cases": {
+    "unknown-flag": { "status": "active" },
+    "version-long": { "status": "pending", "reason": "Jack prints `jack <version>`" },
+    "help-long": { "status": "pending", "reason": "Usage: jack vs Usage: claude", "stdout_file": "cli-help.txt" }
+  }
+}
+```
+
+* The manifest is `active`; each **case** has its own `status`. A case **absent** from `cases`
+  is treated as pending.
+* `active` cases run the built `jack` with the payload case's `args` and compare **byte-exact**
+  stdout/stderr + the exit code (independent of the single-case `expect` block).
+* `expected_exit_code` overrides the captured exit; `stdout_file`/`stderr_file` resolve the
+  payload's documented `<see file>` indirection to a named file in the fixture directory.
+* A diverging active case is a **hard failure** with a unified diff (proved by the stub runs in
+  #37).
 
 ## Active vs pending — the honesty rule
 
