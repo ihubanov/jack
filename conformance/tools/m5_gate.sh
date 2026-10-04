@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# M5 gate runner (#78) — the scripted side-by-side usability pass (plan §7 acceptance).
+#
+# Runs the SAME scripted session through the reference CLI and the Jack TUI, each under a real
+# PTY, against a live gateway, and checks both against the #72 pins (`m5_checklist.py`). Writes a
+# committed capture + report. Re-runnable by anyone — the **Architect runs the gate**.
+#
+# Runnable the moment its two dependencies land:
+#   1. the M5 widgets — #75(NEEDED: permission dialog)/#76/#77 (all in !81); and
+#   2. a **Jack interactive (no-`-p`) launch path** in `jack-cli` (owns: jack-core). Today
+#      `jack-cli/src/main.rs` returns SUCCESS on the no-prompt path without starting the TUI;
+#      until it wires `TuiUi`, `JACK_CMD` will exit immediately and the gate will report gaps.
+#
+# Usage:
+#   ANTHROPIC_BASE_URL=http://127.0.0.1:PORT/v1 \
+#     conformance/tools/m5_gate.sh
+# Env overrides:
+#   REF_TREE        reference tree/launcher        (default /media/data/fun-noSync/tools/claude-local)
+#   JACK_CMD        command that launches the Jack TUI (default: the built `jack` binary)
+#   JACK_BUILD_CMD  how to build Jack with the TUI (default: cargo build -p jack-tui --features tui
+#                   + jack-cli wiring once it exists). Set to "" to skip the build.
+#   OUT             artifact dir                    (default conformance/out/m5)
+set -euo pipefail
+cd "$(dirname "$0")/../.." # repo root
+
+REF_TREE="${REF_TREE:-/media/data/fun-noSync/tools/claude-local}"
+JACK_CMD="${JACK_CMD:-target/debug/jack}"
+JACK_BUILD_CMD="${JACK_BUILD_CMD:-cargo build -p jack-cli}"
+OUT="${OUT:-conformance/out/m5}"
+: "${ANTHROPIC_BASE_URL:?set ANTHROPIC_BASE_URL to the local gateway (the gate needs a live turn)}"
+
+echo "== M5 gate =="
+echo "  reference: $REF_TREE"
+echo "  jack:      $JACK_CMD"
+
+if [ -n "$JACK_BUILD_CMD" ]; then
+  echo "-- building Jack (TUI) --"
+  # shellcheck disable=SC2086
+  eval "$JACK_BUILD_CMD"
+fi
+
+# Preflight: the Jack command must be runnable. A missing/!wired interactive path is a *loud*
+# failure here, not a silent empty capture.
+if ! command -v "${JACK_CMD%% *}" >/dev/null 2>&1 && [ ! -x "${JACK_CMD%% *}" ]; then
+  echo "FAIL: Jack command '$JACK_CMD' not found/executable." >&2
+  echo "      (jack-cli must provide an interactive TUI launch; see the header.)" >&2
+  exit 2
+fi
+
+echo "-- running the same scripted session through both --"
+python3 conformance/tools/side_by_side.py --run \
+  --reftree "$REF_TREE" --jack "$JACK_CMD" \
+  --script conformance/tools/m5_script.txt \
+  --outdir "$OUT"
+
+echo "-- artifacts: $OUT/reference/screen.txt, $OUT/jack/screen.txt, $OUT/report.md --"
+cat <<'NOTES'
+
+== WHAT THIS GATE DOES **NOT** COVER (state it in the gate report; never infer) ==
+ - §7 / not-reproduced behaviors: streaming-render animation, the model picker, status beyond the
+   effort token (`● high · /effort`), the `? for shortcuts` overlay, and diff colors / word-level /
+   multi-hunk headers — reported UNCOVERED by the checklist, not failed.
+ - **One** terminal size (120x40) and **one** keystroke script (`m5_script.txt`); no resize, no
+   alternate scripts, no multi-line paste.
+ - The stripped renderer (#72) loses inter-span spacing and live redraw layout; a transient screen
+   is only caught if the pyte frame path captured it.
+ - **Non-`A && B` compound commands** — the Bash allow-always option-2 shape was only observed for a
+   2-part `A && B` (#72 §5.2); the general compound grammar is not established.
+ - It is **not a unit test**: a scripted usability pass over rendered terminals, driving real turns.
+NOTES
