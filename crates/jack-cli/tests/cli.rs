@@ -1,0 +1,82 @@
+//! Parser-surface tests for the `jack` binary (issue #28).
+//!
+//! These assert the observable contract from `docs/spec/core/cli-surface.md` (§1, §3, §6)
+//! against the built binary — the same strings captured in
+//! `conformance/fixtures/core/cli-exit-codes.json`. Implemented from the spec + fixtures,
+//! never the reference source.
+
+use std::process::Command;
+
+fn jack() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_jack"))
+}
+
+fn run(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = jack().args(args).output().expect("run jack");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn version_prints_a_jack_version_and_exits_zero() {
+    for flag in ["--version", "-v", "-V"] {
+        let (code, stdout, stderr) = run(&[flag]);
+        assert_eq!(code, Some(0), "{flag}");
+        assert!(stdout.starts_with("jack "), "{flag}: {stdout:?}");
+        assert_eq!(stderr, "", "{flag}");
+    }
+}
+
+#[test]
+fn unknown_flag_is_the_documented_diagnostic() {
+    let (code, stdout, stderr) = run(&["--badflag"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "error: unknown option '--badflag'\n");
+}
+
+#[test]
+fn missing_option_argument_is_the_documented_diagnostic() {
+    let (code, stdout, stderr) = run(&["--model"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "error: option '--model <model>' argument missing\n");
+}
+
+#[test]
+fn invalid_choice_is_the_documented_diagnostic() {
+    let (code, stdout, stderr) = run(&["--output-format", "xml", "-p", "hi"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "error: option '--output-format <format>' argument 'xml' is invalid. \
+         Allowed choices are text, json, stream-json.\n"
+    );
+}
+
+#[test]
+fn help_exits_zero_and_names_jack() {
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("Usage: jack"), "{stdout:?}");
+}
+
+#[test]
+fn a_leading_token_is_a_prompt_not_a_subcommand_error() {
+    // §2: an unrecognized first token falls through to the prompt (a real turn at M1; here
+    // the parser simply accepts it and exits 0).
+    let (code, _, _) = run(&["frobnicate"]);
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn valid_output_formats_are_accepted() {
+    for fmt in ["text", "json", "stream-json"] {
+        let (code, _, _) = run(&["-p", "hi", "--output-format", fmt]);
+        assert_eq!(code, Some(0), "{fmt}");
+    }
+}
