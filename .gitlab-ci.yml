@@ -89,7 +89,11 @@ feature-linux-sandbox:
       if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
         echo "linux-sandbox feature present — building + testing it"
         cargo build -p jack-sandbox --features linux-sandbox
-        cargo test  -p jack-sandbox --features linux-sandbox
+        # `-- --nocapture` so the escape suite's output — including the
+        # `namespaces_supported()` probe and the not-attempted disclosure — is RECORDED in
+        # the CI log (cargo hides a *passing* test's stdout otherwise, which would leave the
+        # security proof's environment unrecorded and its gaps invisible).
+        cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
       else
         echo "linux-sandbox feature not declared yet — skipping"
       fi
