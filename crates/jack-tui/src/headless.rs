@@ -180,7 +180,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_format_streams_and_labels() {
+    // Acceptance (#18): the headless impl drives one full turn with no terminal attached —
+    // no TTY, no interactive input, output captured to a buffer.
+    async fn headless_drives_one_turn_with_no_terminal() {
         let (buf, ui) = capture(HeadlessUi::new(OutputFormat::Text));
 
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
