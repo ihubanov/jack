@@ -389,3 +389,20 @@
   report what the suite says IN CI including whether namespaces engaged. Told the architect NOT
   to merge !44 until the suite has run in CI.
   Parked: nothing. Escalated: nothing.
+- 13:09Z PARALLELISM AUDIT (operator asked whether teammates run in parallel and
+  unblocked). Measured rather than assumed. Answer: mostly, but three real imbalances, all fixed:
+  1. LOAD CONCENTRATION - jack-tools held 4 of 8 open M2 issues (#43,#44,#45,#48) while jack-core
+     held ZERO. Moved #48 (engage the namespace layer) to jack-core with the rationale noted on
+     the issue; it is self-contained and does not block #45, so it parallelises cleanly.
+  2. LAST-MILE STALL - jack-tui idle, 0 commits ahead, SIX uncommitted files (grep.rs,
+     descriptions/, Cargo.toml, lib.rs, Cargo.lock, provenance/tools.md) and its background
+     "Rebuild/test #40 grep" had COMPLETED exit 0. Work done, result in hand, nothing committed.
+     Told it to commit/push/MR without re-running.
+  3. IDLE CAPACITY - jack-core was "working" but waiting for a task with nothing assigned.
+     Now on #48, with the sharper half of that job spelled out: make the sandbox REPORT which
+     mechanisms are actually active at runtime, because a sandbox silently running with one layer
+     missing is the dangerous case.
+  GENUINE (not pathological) BLOCKING, left alone: #45 (the gate) waits on #47 (threat model,
+  jack-spec, in-progress). That is correct sequencing - the suite should be graded against a spec
+  it did not author. Told jack-tools to push #43 forward meanwhile rather than idle on it.
+  Activity check: spec committed 76s ago, core 3min, tools 13min, tui 45min (the stall).
