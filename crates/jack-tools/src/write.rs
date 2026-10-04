@@ -1,0 +1,197 @@
+//! The `Write` tool (issue #41).
+//!
+//! Implements `docs/spec/tools/edit-write.md` §1, §3: writes (or creates) a file. A write to a
+//! **new** file needs no prior read; a write to an **existing** file is gated on the shared
+//! [`ReadLedger`](crate::ledger::ReadLedger) (the read-before-write precondition). The three
+//! success/error strings are **byte-exact** (spec §4).
+//!
+//! ## Not byte-pinned here
+//!
+//! `structuredPatch`'s exact `lines` and `originalFile` on large files are un-established
+//! (spec §5); a best-effort patch is emitted for the update case.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::ledger::{self, ReadLedger};
+use crate::{Outcome, Tool, ToolContext};
+
+const NOT_READ: &str =
+    "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
+
+/// The `Write` tool.
+pub struct Write {
+    ledger: ReadLedger,
+}
+
+impl Write {
+    /// A new `Write` tool sharing the session read-ledger.
+    #[must_use]
+    pub fn new(ledger: ReadLedger) -> Self {
+        Self { ledger }
+    }
+}
+
+#[async_trait]
+impl Tool for Write {
+    fn name(&self) -> &str {
+        "Write"
+    }
+
+    fn description(&self) -> &str {
+        "Writes a file to the local filesystem, overwriting it if it exists. An existing file \
+         must be Read first; a new file needs no prior read."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file_path", "content"],
+            "properties": {
+                "file_path": { "type": "string", "description": "The absolute path to the file to write (must be absolute, not relative)" },
+                "content": { "type": "string", "description": "The content to write to the file" }
+            }
+        })
+    }
+
+    async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
+        let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
+            return Outcome::error("Write: missing required `file_path`");
+        };
+        let Some(content) = input.get("content").and_then(Value::as_str) else {
+            return Outcome::error("Write: missing required `content`");
+        };
+        let path = PathBuf::from(file_path);
+        let existed = path.exists();
+
+        // §1: an existing file must have been Read; a new file needs no prior read.
+        if existed && !ledger::has(&self.ledger, &path) {
+            return Outcome::error(NOT_READ);
+        }
+
+        let original = if existed {
+            std::fs::read_to_string(&path).unwrap_or_default()
+        } else {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            String::new()
+        };
+        if let Err(err) = std::fs::write(&path, content) {
+            return Outcome::error(format!("Write: {file_path}: {err}"));
+        }
+        ledger::record(&self.ledger, &path);
+
+        if existed {
+            Outcome::Ok {
+                content: format!("The file {file_path} has been updated successfully."),
+                data: Some(json!({
+                    "type": "update",
+                    "filePath": file_path,
+                    "content": content,
+                    "originalFile": original,
+                    "structuredPatch": [{ "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                                          "lines": [format!("-{original}"), format!("+{content}")] }]
+                })),
+            }
+        } else {
+            Outcome::Ok {
+                content: format!("File created successfully at: {file_path}"),
+                data: Some(json!({
+                    "type": "create",
+                    "filePath": file_path,
+                    "content": content,
+                    "structuredPatch": [],
+                    "originalFile": Value::Null
+                })),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::new_ledger;
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "write-test".into(),
+        }
+    }
+
+    fn path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("jack-write-{}-{name}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn new_file_is_created_without_a_prior_read() {
+        let p = path("new");
+        std::fs::remove_file(&p).ok();
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "hello" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(
+                    content,
+                    format!("File created successfully at: {}", p.display())
+                );
+                assert_eq!(data.unwrap()["type"], "create");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "hello");
+    }
+
+    #[tokio::test]
+    async fn existing_unread_file_is_refused() {
+        let p = path("exists");
+        std::fs::write(&p, "old").unwrap();
+        let out = Write::new(new_ledger())
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "new" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old"); // untouched
+    }
+
+    #[tokio::test]
+    async fn existing_read_file_is_updated() {
+        let p = path("update");
+        std::fs::write(&p, "old").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &p);
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": p.to_str().unwrap(), "content": "overwrite" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(
+                    content,
+                    format!("The file {} has been updated successfully.", p.display())
+                );
+                assert_eq!(data.unwrap()["type"], "update");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "overwrite");
+    }
+}
