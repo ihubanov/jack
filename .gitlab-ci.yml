@@ -283,6 +283,8 @@ install-smoke:
   stage: build
   needs: [build]
   before_script: []
+  # No compilation here — do not restore the (heavy) default target/ + registry cache.
+  cache: { key: "install-smoke", paths: [] }
   script:
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
     - 'echo "install-smoke artifact $ART"'
