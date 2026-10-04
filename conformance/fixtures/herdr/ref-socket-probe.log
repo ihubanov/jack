@@ -1,0 +1,23 @@
+# Reference session socket probe — captured live 2026-10-05, herdr 0.8.2 (protocol 20)
+# Question: does the reference claude-local serve herdr-agent-stream/1 on its socket?
+# Method: pane->pid via `herdr pane process-info --pane`; enumerate the process's listening
+#         sockets via /proc; connect to <uid>.sock and send a herdr-agent-stream/1 `hello`.
+
+## w1:p2H: claude pid 2623263
+  listening sockets owned by the process: ['/tmp/claude-local-1000/2623263.sock']
+  probe target: /tmp/claude-local-1000/2623263.sock  exists=True  mode=0o140600
+  connected; no server greeting within 1.2s (server waits for a client frame)
+  sent: {"type": "hello", "proto": 1, "client": "jack-spec-probe", "from_seq": 0}
+  reply: {"type":"receipt","status":"error","reason":"unrecognised frame"}
+
+## w1:p15: claude pid 2646411
+  listening sockets owned by the process: ['/tmp/claude-local-1000/2646411.sock']
+  probe target: /tmp/claude-local-1000/2646411.sock  exists=True  mode=0o140600
+  connected; no server greeting within 1.2s (server waits for a client frame)
+  sent: {"type": "hello", "proto": 1, "client": "jack-spec-probe", "from_seq": 0}
+  reply: {"type":"receipt","status":"error","reason":"unrecognised frame"}
+
+# Conclusion: the only listening socket a reference session holds is
+# /tmp/claude-local-<uid>/<pid>.sock, and it REJECTS a herdr-agent-stream `hello` as an
+# unrecognised frame — it speaks the peer bus protocol, not herdr-agent-stream/1. No pane
+# advertises stream_proto/stream_sock. Reference service of herdr-agent-stream/1: NOT.
