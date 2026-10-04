@@ -352,3 +352,18 @@
 - jack-spec keeps clean-room review and owns #46. Noted to it that tool BEHAVIOR is where
   inference is most tempting ("I know how Read handles an offset") and that #46 turns the M0
   corpus from documentation into enforcement - drift should fail the build, not pass quietly.
+- 12:32Z SWEEP (M2): 0 of 9 closed but ALL FIVE sessions working and 8 of 9 issues
+  in-progress/review - M2 is fully engaged one sweep after seeding. 3 MRs open (!40 Read+Glob,
+  !41 spec-first built-in behavior, !42 WebFetch+Todo), pipelines running. Nothing blocked,
+  nothing idle, no last-mile stalls. Load-spreading worked: the built-ins went to core/tui as
+  intended rather than queueing behind jack-tools.
+  GOOD MOVE BY THE TEAM, unprompted in its specifics: they opened #47 "M2 spec: sandbox threat
+  model / escape classes" as a PREREQUISITE for the #45 gate, assigned to jack-spec, and left #45
+  state::ready rather than starting it. Their framing is exactly right - "this is Jack's OWN
+  security design (not reference behavior), so it's a design doc, not an observation spec" - which
+  shows they understand the difference between the clean-room observation rule and a genuine
+  design artifact, instead of applying the rule mechanically.
+  That is the correct response to my instruction to enumerate escape classes: write the threat
+  model FIRST so the adversarial suite has something to be graded against, rather than letting
+  #45 define its own scope and then declare itself complete against it.
+  Parked: nothing. Escalated: nothing. No action needed this sweep.
