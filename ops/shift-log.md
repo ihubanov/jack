@@ -589,3 +589,102 @@
   Pushed jack-spec on #46, the last M2 issue: the conformance-as-enforcement work matters more now
   that M3 adds config layers and MCP discovery, both of which can drift silently.
   Parked: nothing. Escalated: nothing.
+- 16:32Z *** M2 COMPLETE - 10 of 10, verified on artifacts. *** Operator notified.
+  #46's closure is the one that mattered and it landed properly: pipeline 2374 shows
+  "conformance: OK - 17 active passed, 13 pending, 0 failing", all 12 invoke-* tool cases green,
+  and EVERY built-in (Bash, Read, Glob, Grep, Edit, Write, WebFetch, TodoWrite) now replays its
+  fixtures in CI via jack --invoke-tool. Behavior drift now FAILS the build. The M0/M2 corpus is
+  enforcement, not documentation - which was the whole point of that issue.
+  Main's pipeline runs NINE jobs, all executing and green: build, conformance, feature-grep-tool,
+  feature-webfetch, feature-linux-sandbox, feature-live-transport, test, fmt-clippy,
+  bootstrap-check. On main: 39 Rust files, 20 spec pages, 98 fixtures, 122 provenance rows.
+  M2's plan-section-7 acceptance is met in full: tool fixtures replay (#46), a denied action is
+  denied with the documented outcome (#43/#38 path), and sandboxed bash cannot escape its roots
+  (#45, proven adversarially and running in CI).
+  M3 already at 6 of 10.
+  AGING RECURRED: !59 (SSE+HTTP) went to CONFLICT at 52 min - the second MR to rot this way after
+  !42. Both rotted while sitting in review, not while being worked. Told jack-core to rebase and
+  PUSH (checking the remote, not the worktree), and told the architect to merge mergeable MRs
+  promptly rather than batching - two conflicts is a pattern, not bad luck.
+  Stranded-work check: all four worktrees 0 unpushed, 0 dirty. CI containers down to 4 of 10 after
+  the concurrency raise, so the queue has drained.
+- 16:52Z SWEEP: M3 7 of 10. All five idle; stranded-work check clean on all four
+  worktrees.
+  ROOT CAUSE FOUND FOR !59's 72-MINUTE CONFLICT - AND IT WAS NOT NEGLIGENCE. jack-core had
+  EXHAUSTED ITS CONTEXT WINDOW: its pane showed "maximum context length is 1048576 tokens ...
+  your prompt contains at least 1016577 input tokens" and "0% until auto-compact". It could not
+  make API calls at all. Last sweep I told it to rebase; it was already dead and could not
+  comply, and from the outside it looked exactly like the familiar last-mile stall.
+  THIS IS A NEW FAILURE MODE for long-running fleets and worth recording: a session can go
+  SILENTLY DEAD while still reporting as "idle" in herdr and while its worktree looks healthy.
+  Neither the agent-status check nor the stranded-work check detects it - only reading the pane
+  does. I have been treating unresponsive-to-assignment as a model stall; at least one instance
+  was a dead session.
+  ACTED: killed and relaunched jack-core (0 unpushed, so nothing lost), briefed it fresh, and
+  made its first task the overdue !59 rebase with explicit force-with-lease and a
+  verify-on-the-remote instruction.
+  Checked the other four panes for a context indicator - none visible, so no second casualty
+  detected, but absence of the indicator is not proof of headroom.
+  Told the architect the cause (so it stops reading !59 as builder negligence), that context
+  exhaustion is a candidate explanation whenever a session stops responding to assignments, and
+  to merge !63 (mergeable, 38 min). Also confirmed its #55 gate closure met the bar: a real
+  pre-existing MCP server over stdio, model invoked a tool in a real turn, result fed back, with
+  honest bounds stated.
+- 17:12Z SWEEP: M3 7 of 10. Added a CONTEXT-DEATH CHECK to every sweep (grep the pane
+  for "maximum context length" / "% until auto-compact") - none found this time, so last sweep's
+  jack-core was the only casualty. Also caught and submitted one unsent prompt on wB:p2.
+  jack-core's restart WORKED: !59 went conflict -> mergeable, pipeline 2398 SUCCESS on all 8 jobs.
+  CAUGHT A DISTINCTION THAT WOULD HAVE CAUSED A BAD MERGE. Both MRs showed "mergeable" and the
+  architect had said it would "merge !63/!59 as they green". But:
+    !59 pipeline 2398 SUCCESS - genuinely green, merge it
+    !63 pipeline 2396 FAILED  - conformance FAILED, build SKIPPED
+  GitLab labels !63 "mergeable" because there is no CONFLICT; that label is not a CI verdict.
+  Had the architect merged on the label, a red build would have reached main.
+  Pulled the actual failure from the job trace rather than reporting "it failed":
+    cargo build -p jack-cli --features grep-tool,webfetch
+    error: the package 'jack-cli' does not contain these features: grep-tool, webfetch
+    help: package with the missing features: jack-tools
+  So the feature-gated job targets the wrong package - those features live on jack-tools. Gave
+  jack-tools the fix (retarget -p jack-tools, or re-export from jack-cli consistent with how
+  feature-linux-sandbox and feature-live-transport are wired) and gave the architect the general
+  rule: "mergeable" is a conflict status, not a CI verdict - check the pipeline, not the label.
+  Stranded check: all four worktrees 0 unpushed, 0 dirty.
+- 17:32Z SWEEP: M3 8 of 10 (#52 closed - !59 merged after jack-core's restart). Only
+  ONE MR open: !63, 78 min, CI FAILED. All four worktrees clean, no context-death found.
+  MY DELIVERY CHANNEL FAILED TWICE THIS SWEEP - unsent prompts caught on BOTH wB:p1 and wB:p2.
+  That is two of five panes in one pass, up from one occurrence previously. Last sweep's messages
+  to the architect and jack-spec may therefore never have landed, which would partly explain the
+  lack of movement I was about to attribute to them. The check is catching it, but the rate is
+  worth watching: if it climbs further, prompting via herdr is not a reliable channel and I should
+  switch to a different mechanism rather than paper over it with retries.
+  !63 is the only blocker and it is NOT flaky - same real packaging error as last sweep:
+  the feature-gated CI job builds -p jack-cli while grep-tool and webfetch are features of
+  jack-tools. Re-sent the fix to jack-tools with the instruction to match how
+  feature-linux-sandbox and feature-live-transport are already wired, and to confirm green ON THE
+  REMOTE.
+  Noted jack-tools' task list still shows #49 unticked though it closed long ago - its internal
+  view is stale, which is worth remembering when an agent reports its own progress.
+  jack-spec stalled on a returned probe ("#58 probe: .mcp.json / .mcp-local.json discovery",
+  exit 0); told it the result is in. #56 and #58 are both its own and M3 closes on it.
+  Told the architect to seed M4 (Sessions, hooks, skills, subagents - plan section 7) BEFORE the
+  fleet idles waiting, rather than after.
+
+## Overnight autonomy granted (2026-10-04T17:35Z)
+- Operator asleep; full autonomy to advance M4 -> M8 without approval. Escalation reserved for:
+  a milestone completing, the fleet being unrecoverable, anything destructive/irreversible or
+  outward-facing, and the decisions genuinely theirs - the LICENSE choice (plan §9.2, needed for
+  M8) and publishing/open-sourcing the repo.
+- Replaced the supervision cron with a full-autonomy version encoding every check this shift
+  produced: context-death detection (a session can be DEAD while herdr says "idle"), the
+  unsent-prompt check (my channel has failed on up to 2 of 5 panes in one sweep), stranded-work
+  via local-vs-remote (a clean worktree is not evidence work landed), mergeable != green (that
+  label is a conflict status, not a CI verdict), MR aging against the ~14-16 min median, and the
+  last-mile stall. Plus: every milestone needs a GATE proving its section-7 acceptance against the
+  REAL thing, re-run independently, with its limits stated.
+- SEEDED M4 IMMEDIATELY rather than at the boundary - we have lost cycles to that gap at every
+  milestone so far. #65 session store, #66 hook bus, #67 skill loader, #68 subagent spawn,
+  #69 M4 GATE (resume a real session: kill the process, resume by id, model continues with prior
+  context intact - proven by referencing something only the earlier turn established),
+  #70 conformance gates.
+- Told the fleet to start M4 in PARALLEL with M3's tail (#56/#58, both jack-spec) rather than
+  waiting for M3 to close.
