@@ -1,0 +1,13 @@
+{
+  "name": "jack-help",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "runner": { "args": ["--help"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "contains", "value": "jack" }
+  },
+  "notes": "Runner self-proof: `--help` prints and exits 0. Proves the harness runs the binary over the CLI driver."
+}

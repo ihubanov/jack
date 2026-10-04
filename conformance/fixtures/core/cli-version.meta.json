@@ -1,0 +1,10 @@
+{
+  "name": "cli-version",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "cli-version.txt",
+  "spec": "docs/spec/core/cli-surface.md §3.1",
+  "reason": "The reference version string (`1.0.0-local+g77c04285d.20261004 (Claude Code)`) is product- and revision-specific; Jack stamps its own `+g<sha>.<date>` (plan §6.1 build stamp). Pending until the M8 build-stamp parity work pins the exact form."
+}

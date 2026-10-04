@@ -1,0 +1,10 @@
+{
+  "name": "cli-subcommands-help",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "cli-subcommands-help.txt",
+  "spec": "docs/spec/core/cli-surface.md §4",
+  "reason": "The reference declares subcommands (`<command> --help` per line, `===== <cmd> --help =====` delimited); the #16 skeleton declares none yet. Pending until the subcommand surface is implemented."
+}

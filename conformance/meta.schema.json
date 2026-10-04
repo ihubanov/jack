@@ -1,0 +1,106 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://jack/conformance/meta.schema.json",
+  "title": "Jack conformance fixture manifest (`*.meta.json`)",
+  "description": "Sidecar manifest for a fixture. The runner discovers these, validates them, and replays `active` cases against the built `jack` binary. Non-manifest files under conformance/fixtures/ are opaque payloads and are never validated.",
+  "type": "object",
+  "required": ["name", "kind", "status", "captured_against_commit"],
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable case name, unique within the fixture category (directory)."
+    },
+    "kind": {
+      "enum": ["cli", "http", "socket", "tool"],
+      "description": "Which replay driver the case needs. Only `cli` is implemented today; the runner reports others as unsupported until their drivers land."
+    },
+    "status": {
+      "enum": ["active", "pending"],
+      "description": "`active` is executed and compared; `pending` is listed (with `reason`) and never fails the suite."
+    },
+    "source": {
+      "enum": ["reference", "jack-internal"],
+      "default": "reference",
+      "description": "Where the expectation comes from. `reference` = captured from the running reference CLI (the clean-room oracle); `jack-internal` = a Jack-surface smoke case."
+    },
+    "captured_against_commit": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The reference revision this was captured against (hex sha). Required for source=reference; free-form (e.g. `n/a (jack-internal)`) otherwise."
+    },
+    "payload": {
+      "type": "string",
+      "description": "Optional path (relative to this file) to the primary fixture payload, for humans/readers. Not required for the runner."
+    },
+    "spec": {
+      "type": "string",
+      "description": "Optional pointer to the spec page + section this fixture grades, so the harness output doubles as the provenance evidence trail."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required when status=pending: why Jack does not reproduce this yet."
+    },
+    "notes": {
+      "type": "string",
+      "description": "Free-form human note."
+    },
+    "runner": {
+      "type": "object",
+      "description": "How to invoke the target. Required when status=active.",
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "argv passed to the `jack` binary (kind=cli)."
+        },
+        "stdin": {
+          "type": ["string", "null"],
+          "description": "Text piped to stdin; null/omitted = stdin closed."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Extra environment variables for the child."
+        }
+      }
+    },
+    "expect": {
+      "type": "object",
+      "description": "The comparison. Required when status=active.",
+      "additionalProperties": false,
+      "properties": {
+        "exit_code": {
+          "type": ["integer", "null"],
+          "description": "Required process exit code; null/omitted = do not check."
+        },
+        "stdout": { "$ref": "#/definitions/match" },
+        "stderr": { "$ref": "#/definitions/match" }
+      }
+    }
+  },
+  "definitions": {
+    "match": {
+      "type": "object",
+      "required": ["compare"],
+      "additionalProperties": false,
+      "properties": {
+        "compare": {
+          "enum": ["exact", "contains", "regex", "nonempty", "json_subset"],
+          "description": "How to compare. `nonempty` needs neither value nor file; the others need one of them."
+        },
+        "value": {
+          "type": "string",
+          "description": "Inline expectation (stdout/stderr text or a regex/JSON string)."
+        },
+        "file": {
+          "type": "string",
+          "description": "Path (relative to this manifest) to the expected payload file."
+        }
+      }
+    }
+  }
+}
