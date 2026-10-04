@@ -1,0 +1,19 @@
+# herdr-agent-stream/1 — raw frames captured by jack-spec from herdr-web's reference mock-agent
+# producer: bun tools/mock-agent.ts (herdr-web) at /run/user/1000/herdr-agent-stream/mock-3847143.sock (mode 0600)
+# direction: OUT = client->agent, IN = agent->client.  newline-delimited JSON, one object per line.
+OUT {"type": "hello", "proto": 1, "client": "jack-spec-probe/0.1", "from_seq": 0}
+IN  {"type":"ready","proto":1,"agent":"mock","session":"mock-3847143","seq":2,"replay":true,"participants":[],"pending":[]}
+IN  {"type":"frame","msg":{"type":"system","subtype":"init","session_id":"mock-3847143","model":"mock-1"},"seq":1,"ts":1791105448740}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Mock agent ready. This is seeded history."}]}},"seq":2,"ts":1791105448741}
+OUT {"type": "ping"}
+IN  {"type":"pong"}
+OUT {"type": "say", "author": "alice", "text": "please re-run the migration"}
+IN  {"type":"participants","list":["alice"]}
+IN  {"type":"frame","author":"alice","msg":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"please re-run the migration"}]}},"seq":3,"ts":1791105462646}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"considering alice's request…"}]}},"seq":4,"ts":1791105462898}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo mock"}}]}},"seq":5,"ts":1791105463246}
+IN  {"type":"frame","msg":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"mock\n"}]}},"seq":6,"ts":1791105463599}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","usage":{"input_tokens":980,"output_tokens":260},"content":[{"type":"text","text":"Done, alice. (mock reply to \"please re-run the migration\")"}]}},"seq":7,"ts":1791105463947}
+IN  {"type":"frame","msg":{"type":"result","subtype":"success","duration_ms":1600,"usage":{"input_tokens":980,"output_tokens":260}},"seq":8,"ts":1791105464247}
+OUT {"type": "ping", "id": "c1"}
+IN  {"type":"pong"}

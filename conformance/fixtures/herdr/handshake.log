@@ -1,0 +1,12 @@
+  [skip] a. discovery via pane.get — direct --sock
+  [ ok ] b. socket hygiene — socket=true symlink=false uid=true mode=600
+  [ ok ] c. hello -> ready — proto=1 agent=mock seq=2 replay=true
+  [ ok ] c2. ready.seq is HIGH-WATER, not a frame position — 2 frames arrived after ready(seq=2)
+  [ ok ] d. replay monotonic, no duplicates — 2 frames, seq 1..2
+  [ ok ] e. say -> attributed user frame — author=handshake seq=3
+  [ ok ] h1. second concurrent subscriber — 8 frames replayed
+  [ ok ] h2. incremental replay honours from_seq+1 — from_seq=6 -> 2 frames, min=7
+  [skip] f. HITL observed — agent raised none during the probe — drive one manually
+  [ ok ] g. interrupt accepted (no disconnect)
+
+all checks passed (8 ok, 2 skipped)
