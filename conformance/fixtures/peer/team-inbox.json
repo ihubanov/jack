@@ -1,0 +1,20 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "call the reference's SendMessage tool (targeted at a peer name) in a controlled run, then read the config home it wrote",
+  "finding": "SendMessage to a NAME (@<name>) does NOT go over the peering socket — it appends to a FILE-BASED team inbox under the config home. This is a second, distinct routing path.",
+  "inbox_path": "<config-home>/teams/<team>/inboxes/<name>.json",
+  "inbox_format": "a JSON ARRAY of message objects; appended on send",
+  "message_shape": {"from": "team-lead", "text": "hello-from-ref", "summary": "hello-from-ref", "timestamp": "2026-10-04T08:39:43.633Z", "read": false},
+  "observed_run": {
+    "call": "SendMessage to the peer named 'fake-peer' with text 'hello-from-ref'",
+    "tool_result": "{\"success\":true,\"message\":\"Message sent to fake-peer's inbox\",\"routing\":{\"sender\":\"team-lead\",\"target\":\"@fake-peer\",\"summary\":\"hello-from-ref\",\"content\":\"hello-from-ref\"}}",
+    "listpeers_result": "ListPeers found no other sessions",
+    "landed_at": "<config-home>/teams/default/inboxes/fake-peer.json",
+    "note": "The message was routed as a teammate NAME (@fake-peer) into teams/default/inboxes/, NOT delivered to the name's messaging socket (the fake peer's socket received nothing). Sender defaulted to the name 'team-lead' because the sending session had no --name."
+  },
+  "transport_kinds": {
+    "socket": "/tmp/claude-local-<uid>/<pid>.sock (and /run/user/1000/cc-socks/<pid>.sock for official peers) — the peering transport",
+    "team-inbox": "<config-home>/teams/<team>/inboxes/<name>.json — the teammate-bus transport used by SendMessage(name)"
+  }
+}

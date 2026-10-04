@@ -1,0 +1,18 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "connect a plain UNIX-domain-socket client to a live reference session's messaging socket (path from <config-home>/sessions/<pid>.json) and log the bytes",
+  "socket_path_pattern": "/tmp/claude-local-<uid>/<pid>.sock (one per running session; mode 0600). Cross-provider 'official' peers use /run/user/1000/cc-socks/<pid>.sock.",
+  "framing": "newline-delimited JSON, one object per line; each object has a `type` field",
+  "observed_frames": [
+    {"direction": "client->server", "frame": {"type": "ping"}},
+    {"direction": "server->client", "frame": {"type": "pong"}},
+    {"direction": "client->server", "frame": {"type": "hello", "from": "probe", "to": "3771404"}},
+    {"direction": "server->client", "frame": {"type": "receipt", "status": "error", "reason": "unrecognised frame"}}
+  ],
+  "notes": [
+    "The server sends NO greeting on connect (an immediate read returns nothing).",
+    "An unrecognised `type` is answered with a receipt frame: {\"type\":\"receipt\",\"status\":\"error\",\"reason\":\"unrecognised frame\"} — i.e. there is a closed set of frame types and the error names it.",
+    "Only `ping`->`pong` was identified among the probed type names; the message-bearing frame type was not determined by probing (see peering.md not-reproduced)."
+  ]
+}

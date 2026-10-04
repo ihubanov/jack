@@ -1,0 +1,31 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "read the session registry a live reference session writes, and the CLI's own peering export-log",
+  "session_registry": {
+    "path": "<config-home>/sessions/<pid>.json",
+    "fields_observed": ["pid", "sessionId", "cwd", "startedAt", "kind", "entrypoint", "messagingSocketPath", "name", "agentId"],
+    "sample_scratch": {"pid": 3771404, "sessionId": "<uuid>", "cwd": "/tmp/jpeer/cwd", "startedAt": 1791103069448, "kind": "interactive", "entrypoint": "cli", "messagingSocketPath": "/tmp/claude-local-1000/3771404.sock"},
+    "note": "Sessions started without a name (scratch) omit name/agentId; a named fleet session carries name + agentId."
+  },
+  "socket_directories": {
+    "local": "/tmp/claude-local-<uid>/<pid>.sock  (a claude-local session)",
+    "official": "/run/user/1000/cc-socks/<pid>.sock  (an official Claude Code session)"
+  },
+  "export_log": {
+    "path": "<config-home>/peering/export-log.jsonl",
+    "note": "The CLI's own log of outbound peer messages — one JSON object per message.",
+    "fields": ["from", "to", "toKind", "preview", "digest", "bytes", "redactions", "at", "cwd"],
+    "field_meaning": {
+      "from": "sender session name (e.g. 'claude-local-0g', 'KAIv2-t8')",
+      "to": "recipient socket path (e.g. '/run/user/1000/cc-socks/304198.sock')",
+      "toKind": "transport kind; all 659 observed rows were 'official'",
+      "preview": "truncated message text",
+      "digest": "content hash (sha-256 of the exported bytes)",
+      "bytes": "exported message size",
+      "redactions": "list of secret-redaction markers (empty when none)",
+      "at": "epoch-ms timestamp",
+      "cwd": "sender working directory"
+    }
+  }
+}

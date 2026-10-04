@@ -1,0 +1,25 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "held reference session (node dist/cli.mjs -p --input-format stream-json) + read-only inspection of an established config home",
+  "note": "Peer discovery uses <config-home>/sessions/<pid>.json. The socket name is the pid under a per-uid dir.",
+  "socket": {
+    "path": "/tmp/claude-local-<uid>/<pid>.sock",
+    "mode": "0600 (srw-------)",
+    "bound_for": "the session's lifetime; removed on exit"
+  },
+  "registry_entry_held_session": {
+    "pid": 3780506,
+    "sessionId": "<uuid>",
+    "cwd": "/tmp/jpeer2/cwd",
+    "startedAt": 1791103120000,
+    "kind": "interactive",
+    "entrypoint": "cli",
+    "messagingSocketPath": "/tmp/claude-local-1000/3780506.sock"
+  },
+  "registry_entry_established_home_extra_fields": {
+    "name": "<session display name, e.g. jack-tui>",
+    "agentId": "<64-hex agent id>"
+  },
+  "note_liveness": "A synthetic registry entry alone is NOT treated as a live peer by ListPeers (see sendmessage-routing.json) — presence of a <pid>.json file is not liveness."
+}

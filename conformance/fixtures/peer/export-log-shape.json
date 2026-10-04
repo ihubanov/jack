@@ -1,0 +1,31 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "read-only inspection of <config-home>/peering/export-log.jsonl (659 lines) + peer-inbox/",
+  "path": "<config-home>/peering/export-log.jsonl",
+  "format": "JSON Lines, one object per EXPORTED peer message",
+  "fields": {
+    "from": "sender session name",
+    "to": "recipient socket path (e.g. /run/user/1000/cc-socks/<pid>.sock)",
+    "toKind": "recipient kind; only 'official' observed",
+    "preview": "truncated message text (peer messages carry an appended provenance banner)",
+    "digest": "64-hex content digest",
+    "bytes": "byte size of the message",
+    "redactions": "array of secret-redaction markers (empty in sample)",
+    "at": "epoch-ms",
+    "cwd": "sender working directory"
+  },
+  "sample_redacted": {
+    "to": "/run/user/1000/cc-socks/304198.sock",
+    "toKind": "official",
+    "preview": "LEDGER-TEST-3312 from claude-local, no secrets in this one. Reply with ACK-3312. [This message came from a claude-local session \u2014 a self-hosted ...",
+    "digest": "86eb4f8ea0d49204521e730fc1544cf88cd1391f12686730f7a16c88732ffb4d",
+    "bytes": 510,
+    "redactions": [],
+    "at": 1787058121205,
+    "from": "claude-local-0g",
+    "cwd": "<sender cwd>"
+  },
+  "obsolete_keys_note": "All 659 observed lines share exactly these 9 keys.",
+  "peer_inbox": "<config-home>/peer-inbox/<name>/ directories hold the teammate-inbox storage (see sendmessage-routing.json)"
+}

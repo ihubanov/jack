@@ -1,0 +1,6 @@
+path: /tmp/claude-local-1000/3780506.sock
+greeting-on-connect: b''
+sent: {"type": "ping"}
+recv: b'{"type":"pong"}\n'
+sent: {"type": "unknown-frame"}
+recv: b'{"type":"receipt","status":"error","reason":"unrecognised frame"}\n'

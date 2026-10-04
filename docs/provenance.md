@@ -81,6 +81,10 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | Response is Anthropic Messages SSE: `message_start`/`content_block_start`/`content_block_delta`/`content_block_stop`/`message_delta`/`message_stop` (snake_case) | proxy-captured raw SSE | §3 | `provider/sse-frame-catalog.json` |
 | 2026-10-04 | Content-block variants: text(`text_delta`)/thinking(`thinking_delta`)/tool_use(start w/ id+name+input, `input_json_delta` partial_json) | tool-turn SSE (`input_json_delta` spelling the Bash args) | §3.1 | `provider/sse-tool-turn.sse` |
 | 2026-10-04 | Streaming returned the tool call correctly here (`stop_reason:tool_use` + `input_json_delta`); the plan's "no tool_use in stream" quirk did NOT reproduce in this env | two captured turns | §5 | `provider/sse-tool-turn.sse` |
+| 2026-10-04 | Peer inbox = UDS `/tmp/claude-local-<uid>/<pid>.sock` (0600); official peers use `/run/user/1000/cc-socks/<pid>.sock`; path recorded in `sessions/<pid>.json` | held a session alive, read registry + probed the socket | `docs/spec/peer/peering.md` §1,§2 | `peer/registry.json`, `peer/addressing.json` |
+| 2026-10-04 | Peering socket protocol = newline-delimited JSON with a `type` field: `{"type":"ping"}`→`{"type":"pong"}`; unknown type→`{"type":"receipt","status":"error","reason":"unrecognised frame"}`; no greeting on connect | raw UDS probes of a live inbox | §3 | `peer/socket-probe.log`, `peer/peering-socket.json` |
+| 2026-10-04 | `SendMessage`/`ListPeers` use a file-based teammate inbox `<config-home>/teams/<team>/inboxes/<name>.json` (JSON array {from,text,summary,timestamp,read}), NOT the raw UDS socket; `ListPeers` ignores a synthetic registry entry (no liveness) | ran a -p turn messaging a synthetic peer; verified the inbox file | §4 | `peer/sendmessage-routing.json`, `peer/team-inbox.json` |
+| 2026-10-04 | `peering/export-log.jsonl` = one object per exported peer message with `from,to,toKind,preview,digest,bytes,redactions,at,cwd` | read-only inspection of an established config home | §5 | `peer/export-log-shape.json` |
 
 ## Attribution
 
