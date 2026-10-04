@@ -630,3 +630,22 @@
   to merge !63 (mergeable, 38 min). Also confirmed its #55 gate closure met the bar: a real
   pre-existing MCP server over stdio, model invoked a tool in a real turn, result fed back, with
   honest bounds stated.
+- 17:12Z SWEEP: M3 7 of 10. Added a CONTEXT-DEATH CHECK to every sweep (grep the pane
+  for "maximum context length" / "% until auto-compact") - none found this time, so last sweep's
+  jack-core was the only casualty. Also caught and submitted one unsent prompt on wB:p2.
+  jack-core's restart WORKED: !59 went conflict -> mergeable, pipeline 2398 SUCCESS on all 8 jobs.
+  CAUGHT A DISTINCTION THAT WOULD HAVE CAUSED A BAD MERGE. Both MRs showed "mergeable" and the
+  architect had said it would "merge !63/!59 as they green". But:
+    !59 pipeline 2398 SUCCESS - genuinely green, merge it
+    !63 pipeline 2396 FAILED  - conformance FAILED, build SKIPPED
+  GitLab labels !63 "mergeable" because there is no CONFLICT; that label is not a CI verdict.
+  Had the architect merged on the label, a red build would have reached main.
+  Pulled the actual failure from the job trace rather than reporting "it failed":
+    cargo build -p jack-cli --features grep-tool,webfetch
+    error: the package 'jack-cli' does not contain these features: grep-tool, webfetch
+    help: package with the missing features: jack-tools
+  So the feature-gated job targets the wrong package - those features live on jack-tools. Gave
+  jack-tools the fix (retarget -p jack-tools, or re-export from jack-cli consistent with how
+  feature-linux-sandbox and feature-live-transport are wired) and gave the architect the general
+  rule: "mergeable" is a conflict status, not a CI verdict - check the pipeline, not the label.
+  Stranded check: all four worktrees 0 unpushed, 0 dirty.
