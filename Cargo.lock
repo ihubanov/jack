@@ -819,6 +819,7 @@ dependencies = [
  "grep",
  "ignore",
  "jack-perm",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
