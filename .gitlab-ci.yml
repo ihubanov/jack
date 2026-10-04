@@ -142,7 +142,9 @@ conformance:
     # doesn't have yet. Feature unification across the workspace gives jack-cli's binary the
     # gated jack-tools features. CI's 1.98 toolchain handles the heavy deps.
     - cargo build --workspace --all-features
-    - JACK_BIN=target/debug/jack bash conformance/run.sh
+    # Absolute path: the runner `cd`s into conformance/, so a relative JACK_BIN would resolve
+    # under conformance/ and miss the repo-root binary.
+    - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash conformance/run.sh
 
 build:
   extends: .cargo-job
