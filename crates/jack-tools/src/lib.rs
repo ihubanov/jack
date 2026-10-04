@@ -222,24 +222,34 @@ impl ToolSet {
 }
 
 mod bash;
+mod edit;
 mod glob;
+mod ledger;
 mod read;
 mod runtime;
+mod write;
 
 pub use bash::Bash;
+pub use edit::Edit;
 pub use glob::Glob;
+pub use ledger::{new_ledger, ReadLedger};
 pub use read::Read;
 pub use runtime::ToolRuntime;
+pub use write::Write;
 
 /// The default built-in tool set: the M1 walking-skeleton [`Bash`] tool plus the M2 filesystem
-/// tools implemented so far ([`Read`], [`Glob`]). The rest (Write/Edit/Grep/WebFetch/…) land
-/// behind the same [`Tool`] trait.
+/// tools ([`Read`], [`Glob`], [`Write`], [`Edit`]). `Read`/`Write`/`Edit` share one session
+/// [`ReadLedger`] so the read-before-edit precondition holds. The rest land behind the same
+/// [`Tool`] trait.
 #[must_use]
 pub fn default_set() -> ToolSet {
+    let ledger = ledger::new_ledger();
     let mut set = ToolSet::new();
     set.register(Arc::new(Bash::new()));
-    set.register(Arc::new(Read::new()));
+    set.register(Arc::new(Read::new(ledger.clone())));
     set.register(Arc::new(Glob::new()));
+    set.register(Arc::new(Edit::new(ledger.clone())));
+    set.register(Arc::new(Write::new(ledger)));
     set
 }
 

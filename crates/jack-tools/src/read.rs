@@ -19,20 +19,23 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::ledger::{self, ReadLedger};
 use crate::{Outcome, Tool, ToolContext};
 
 /// Default cap on lines returned (observed description: "reads up to 2000 lines").
 const DEFAULT_LIMIT: usize = 2000;
 
-/// The `Read` tool.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Read;
+/// The `Read` tool. Records each successfully-read path in the session ledger so `Edit`/`Write`
+/// can enforce the read-before-edit precondition.
+pub struct Read {
+    ledger: ReadLedger,
+}
 
 impl Read {
-    /// A new `Read` tool (stateless).
+    /// A new `Read` tool sharing the session read-ledger.
     #[must_use]
-    pub fn new() -> Self {
-        Read
+    pub fn new(ledger: ReadLedger) -> Self {
+        Self { ledger }
     }
 }
 
@@ -84,6 +87,9 @@ impl Tool for Read {
             }
             Err(err) => return Outcome::error(format!("Read: {file_path}: {err}")),
         };
+
+        // A successful read marks the file as read for this session.
+        ledger::record(&self.ledger, &path);
 
         // Number every `\n`-split segment, including the trailing empty one (the observed
         // off-by-one: a 4-line file reports 5).
@@ -154,6 +160,7 @@ impl Tool for Read {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::new_ledger;
     use std::io::Write;
     use std::path::Path;
 
@@ -176,7 +183,7 @@ mod tests {
     async fn success_numbers_lines_and_reports_raw_content() {
         let path = temp_file("numbered", "alpha\nbravo\ncharlie\ndelta\n");
         let cwd = std::env::temp_dir();
-        let out = Read
+        let out = Read::new(new_ledger())
             .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(&cwd))
             .await;
         match out {
@@ -196,7 +203,7 @@ mod tests {
     async fn offset_and_limit_window() {
         let path = temp_file("window", "alpha\nbravo\ncharlie\ndelta\n");
         let cwd = std::env::temp_dir();
-        let out = Read
+        let out = Read::new(new_ledger())
             .call(
                 json!({ "file_path": path.to_str().unwrap(), "offset": 2, "limit": 2 }),
                 &ctx(&cwd),
@@ -218,7 +225,7 @@ mod tests {
     #[tokio::test]
     async fn missing_file_is_the_documented_string() {
         let cwd = std::path::PathBuf::from("/tmp");
-        let out = Read
+        let out = Read::new(new_ledger())
             .call(json!({ "file_path": "/no/such/jack-file" }), &ctx(&cwd))
             .await;
         match out {
@@ -236,7 +243,7 @@ mod tests {
     async fn empty_file_is_a_warning_not_an_error() {
         let path = temp_file("empty", "");
         let cwd = std::env::temp_dir();
-        let out = Read
+        let out = Read::new(new_ledger())
             .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(&cwd))
             .await;
         match out {
@@ -254,7 +261,7 @@ mod tests {
     #[tokio::test]
     async fn relative_path_is_rejected() {
         let cwd = std::env::temp_dir();
-        let out = Read
+        let out = Read::new(new_ledger())
             .call(json!({ "file_path": "rel.txt" }), &ctx(&cwd))
             .await;
         assert!(matches!(out, Outcome::Error { .. }));
@@ -262,7 +269,7 @@ mod tests {
 
     #[test]
     fn schema_requires_an_absolute_file_path() {
-        let schema = Read.schema();
+        let schema = Read::new(new_ledger()).schema();
         assert_eq!(schema["required"][0], "file_path");
         assert_eq!(schema["additionalProperties"], false);
     }
