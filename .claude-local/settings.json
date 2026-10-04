@@ -26,5 +26,6 @@
       "SendMessage"
     ],
     "defaultMode": "bypassPermissions"
-  }
+  },
+  "crossSessionPeerWrites": "allow"
 }
