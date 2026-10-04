@@ -137,6 +137,13 @@ fn adversarial_escape_suite() {
         "Landlock unavailable on this host — the escape gate requires a confining backend"
     );
 
+    // Environment probe (informational, non-asserting): does the namespace layer engage HERE?
+    // Records CI-container vs dev-host behaviour instead of assuming they match (see #48).
+    println!(
+        "environment probe: namespaces_supported = {}  (true => mount/net namespaces engage; false => Landlock+seccomp only)",
+        jack_sandbox::namespaces_supported()
+    );
+
     let mut ev: Vec<Evidence> = Vec::new();
     let mut not: Vec<String> = Vec::new();
 
