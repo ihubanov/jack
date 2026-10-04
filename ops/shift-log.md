@@ -1106,3 +1106,36 @@ green on its newer image, so the divergence persists.
 **Four of seven open MRs had been created with no merge-on-green armed** (!101, !102, !105, !106). I
 armed them. Asked the architect to make arming part of opening an MR — an unarmed MR waits for a
 human who is asleep.
+
+## 03:20 — #89 verified fixed; both halves of the vacuous-gate fix exist, one is stranded
+
+**#89 is genuinely fixed and I confirmed it by running it:** `cargo build` at the workspace root now
+exits 0, with `rust-version = "1.75"` declared, so the local build and CI finally agree. Told the
+architect to close it (`77fc318`).
+
+**The vacuous-gate fix has two halves and both now exist** — one landed, one stranded:
+- The **scorer** half is the architect's !107 (`architect/m5-gate-liveness`): `is_live()`, a blank
+  capture is INVALID rather than a pass. Verified clean — one commit, no conflicts, exactly that fix.
+- The **renderer** half is jack-tui's, and it is the real root cause: nothing was drawn before the
+  first event, so a freshly started session painted nothing. The fix (`ui.draw()` on construction,
+  plus a `a_fresh_renderer_paints_an_initial_frame` liveness test) is correct in shape — **but it is
+  uncommitted, and sitting on `wt/jack-tui`**, the legacy shared branch, parked at `origin/main`. A
+  commit there never reaches main the normal way, and pushing that branch is the exact trap that
+  destroyed a commit earlier in this project. Told jack-tui to move it to a feature branch and to drop
+  its own `side_by_side.py` edit, since !107 already covers the scorer.
+
+**M8 had no real scope on the board** — one issue, and that issue was only the build fix. Asked the
+architect to seed it from §7 now, while M6/M7 run: static binary and installers, the artifact
+pipeline, and a fresh public repo with LICENSE, NOTICE, provenance log and CONTRIBUTING. Both halves
+of its acceptance need a gate — a **clean machine** (a container with no Rust toolchain and no cargo
+cache, not this laptop) installing and running from one artifact, and a **license/IP review** of the
+provenance corpus. Asked for the IP review as a **dry run now**: any row citing the reference *source*
+rather than an observation is a defect to fix before publication, not at it.
+
+**Carried the vacuous-pass lesson forward rather than treating it as one bug.** Told jack-tools to put
+an explicit precondition in the M7 gate (#90) — if the SAGE side returns nothing the run is INVALID,
+not a parity score — and told jack-core the same for `jack-beast` recall: "returned nothing" must be
+distinguishable from "nothing to return".
+
+**#93 has been `blocked` for three sweeps**; its unblock (#91) is folded into !103 and armed, so
+jack-spec was told to announce it on #93 itself rather than wait for the architect to notice.
