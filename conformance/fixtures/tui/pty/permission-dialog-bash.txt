@@ -1,0 +1,15 @@
+● Bash(touch /tmp/jack-perm-probe-touched)                                                                              
+  ⎿  Running…                                                                                                           
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command                                                                                                           
+                                                                                                                        
+   touch /tmp/jack-perm-probe-touched                                                                                   
+   Create empty probe file in /tmp                                                                                      
+                                                                                                                        
+ Do you want to proceed?                                                                                                
+ ❯ 1. Yes                                                                                                               
+   2. Yes, and always allow access to tmp/ from this project                                                            
+   3. No                                                                                                                
+                                                                                                                        
+ Esc to cancel · Tab to amend · ctrl+e to explain

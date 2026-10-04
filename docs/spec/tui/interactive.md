@@ -153,10 +153,49 @@ keep the gate live.
 
 ---
 
+## 5.1 Bash permission dialog — **observed** (mutating command, default mode)
+
+A **`Bash`** call with a mutating command (not auto-approved) shows a variant (fixture
+`tui/pty/permission-dialog-bash.txt`):
+
+```
+● Bash(touch /tmp/jack-perm-probe-touched)
+  ⎿  Running…
+──────────────────────────────────────────────────────────────
+ Bash command
+
+   touch /tmp/jack-perm-probe-touched
+   Create empty probe file in /tmp          ← the model's own `description`
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to tmp/ from this project
+   3. No
+
+ Esc to cancel · Tab to amend · ctrl+e to explain
+```
+
+**Differences vs the Write dialog (§5):**
+
+| | Write/Edit (§5) | Bash (this) |
+|---|---|---|
+| Question | `Do you want to create <basename>?` | **`Do you want to proceed?`** (generic) |
+| Option 2 (allow-always) | `Yes, allow all edits during this session (shift+tab)` | **`Yes, and always allow access to <dir>/ from this project`** (the command's directory) |
+| Body | a **new-file diff preview** | the **command text + the model's `description`**, under a `Bash command` title |
+| Footer | `Esc to cancel · Tab to amend` | `Esc to cancel · Tab to amend · **ctrl+e to explain**` |
+
+**Consequence for Jack:** the dialog is **tool-specific** — the question, the allow-always label
+(the *session-edits* phrasing vs the *project-directory* phrasing), the body, and the footer all vary
+by tool. Option 1 (`Yes`) and option 3 (`No`) are constant; **Enter confirms the `❯`-selected option**.
+
+**Observation:** fixtures `tui/pty/permission-dialog.txt` (Write) and `permission-dialog-bash.txt`.
+
+---
+
 ## 6. Keybindings — **partially observed**
 
-- **On the permission dialog** (§5): `Esc` = cancel, `Tab` = amend, and `shift+tab` = the
-  "allow all edits this session" option.
+- **On the permission dialog** (§5/§5.1): `Esc` = cancel, `Tab` = amend, `shift+tab` = the
+  "allow all edits this session" option, and `ctrl+e` = **explain** (Bash dialog footer).
 - **In onboarding** (§2): `ctrl+t` toggles the syntax theme.
 - The composer carries a **`? for shortcuts`** hint (→ a keybinding overlay, not opened here).
 
