@@ -16,7 +16,8 @@ async-trait.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
 # Session ids are UUIDs (spec §6 requires UUID validation); v4 generation without a runtime.
-uuid = { version = "1", features = ["v4"] }
+# Version is pinned in the workspace root to the 1.87-safe upper bound (#80).
+uuid.workspace = true
 
 [dev-dependencies]
 # Drives the async agent loop in tests; the lib itself stays runtime-agnostic.
