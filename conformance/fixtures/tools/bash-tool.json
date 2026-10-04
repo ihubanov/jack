@@ -1,0 +1,39 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway runs of the reference entrypoint (node dist/cli.mjs -p '<use the Bash tool to …>' --permission-mode bypassPermissions) with a controlled CLAUDE_CONFIG_DIR + cwd; read the session transcript's tool_use / tool_result / toolUseResult",
+  "input_schema": {
+    "required": ["command"],
+    "properties": {
+      "command": "string — the command to execute",
+      "description": "string — active-voice description of the command",
+      "timeout": "number — optional timeout in milliseconds (max 600000)",
+      "run_in_background": "boolean — run in background",
+      "dangerouslyDisableSandbox": "boolean — override sandbox mode"
+    },
+    "source": "conformance/fixtures/tools/tools.json (issue #4)"
+  },
+  "behaviors_observed": {
+    "cwd": {"observation": "ran `pwd` -> the session cwd (/tmp/jbash35b/cwd)", "runs_in": "the session working directory"},
+    "shell": {"observation": "`echo $0` -> /bin/zsh; BASH_VERSION empty (the run was on zsh)", "rule": "the shell is initialized from the user's profile (bash or zsh) — NOT a fixed bash"},
+    "success_result": {
+      "tool_result_block": {"type": "tool_result", "is_error": false, "content": "<captured output text>"},
+      "record_level_toolUseResult": {"stdout": "<combined output>", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false},
+      "example": {"command": "printf 'out-line\\n'; printf 'err-line\\n' 1>&2", "content": "out-line\nerr-line", "stdout": "out-line\nerr-line", "stderr": ""},
+      "note": "On success tool_result.content equals the captured output text; the structured outcome is the record-level toolUseResult OBJECT."
+    },
+    "stderr_is_merged_into_stdout": {"observation": "a command writing to BOTH stdout and stderr returned content/stdout = 'out-line\\nerr-line' with `stderr:\"\"`", "rule": "stderr is folded into the captured stdout; the `stderr` field was empty in every observed success"},
+    "failure_nonzero_exit": {
+      "tool_result_block": {"type": "tool_result", "is_error": true, "content": "Exit code 3"},
+      "record_level_toolUseResult": "Error: Exit code 3",
+      "example_command": "printf 'out-line\\n'; printf 'err-line\\n' 1>&2; exit 3",
+      "note": "A non-zero exit is an ERROR: is_error=true, content = `Exit code <N>` (a string), and the record-level toolUseResult is the STRING `Error: Exit code <N>` (not the object). The captured output is not surfaced in this simple form."
+    },
+    "outside_directory_block_partial": {
+      "observed_in": "issue #5 fixture perm/deny-outcomes.json (working-directory containment)",
+      "message": "ls in '/tmp/jperm/danger-target' was blocked. For security, Claude Code may only list files in the allowed working directories for this session: '/tmp/jperm/cwd'.",
+      "caveat": "NOT fully characterized: in #35 probes, `ls /usr` and `ls -la /tmp/jbash35g` (both outside cwd) were ALLOWED, and `cat /etc/hostname` succeeded. So the guard is not simply 'cwd only'. The exact trigger is recorded as undetermined."
+    }
+  },
+  "not_characterized": ["output truncation on very large stdout (the probe was inconclusive)", "the exact trigger of the outside-directory block", "the `interrupted` / `noOutputExpected` fields' non-default values", "background execution (run_in_background)"]
+}

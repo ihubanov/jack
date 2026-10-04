@@ -1,0 +1,19 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "DIRECT probe of the local gateway (ANTHROPIC_BASE_URL): byte-identical Anthropic Messages request sent twice, once stream:true and once stream:false, compared. Not via the reference CLI — this probes the GATEWAY/model behavior the plan calls a landmine.",
+  "quirk_under_test": "plan §3: 'vLLM streaming can return end_turn + text with no tool_use, while non-streaming returns the tool call for a byte-identical request (worst on empty-{} tools).'",
+  "probe": {
+    "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+    "tool": {"name": "noop", "description": "A no-op tool with no arguments.", "input_schema": {"type": "object", "properties": {}}},
+    "system": "You have exactly one tool: `noop`. When the user says 'go', call the noop tool and nothing else.",
+    "user": "go"
+  },
+  "outcome": {
+    "stream_true": {"http": 200, "event_count": 26, "has_tool_use_block": true, "message_delta": {"stop_reason": "tool_use", "usage": {"input_tokens": 301, "output_tokens": 41}}},
+    "stream_false": {"http": 200, "content_block_types": ["thinking", "tool_use"], "stop_reason": "tool_use", "has_tool_use": true},
+    "verdict": "NOT REPRODUCED — both streaming and non-streaming returned the tool call (stop_reason 'tool_use') for the empty-{} tool. No divergence between the two transports was observed."
+  },
+  "consequence": "The vLLM no-tool-use-in-stream quirk is NOT reproducible in this environment/model on 2026-10-04. Jack's provider-quirk adapter (Quirks::no_stream_toolcalls + the #24 non-stream retry/StreamedToolCallLost stop) therefore remains a DEFENSIVE backstop sourced from the plan, not from an observed reference behavior here. If the gateway/model changes, re-run this probe; a reproduced case would become a real fixture + a real bug to handle.",
+  "date": "2026-10-04"
+}
