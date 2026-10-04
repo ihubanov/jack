@@ -1206,3 +1206,38 @@ concurrency at 12 rather than pushing toward 16 and eating KAI production's marg
 `jack-screen.txt` is still 0 bytes on main and jack-tui was idle holding 2 uncommitted files on
 `jack-tui/78-tui-startup-frame` — the re-run evidence, unpushed. Told it to push even if the capture
 is still empty: the scorer now calls a blank capture INVALID, so a loud failure is a real result.
+
+## 04:50 — the M5 liveness gate was BYPASSED by the next commit; the M6 gate is the model
+
+**The M5 report now scores 24 PARITY over a capture its own scorer rejects.** I ran the committed
+scorer against the committed artifacts rather than trusting either:
+
+```
+is_live(docs/evidence/m5-author-run/jack-screen.txt) -> False
+jack capture: 0 occurrences of '❯'    reference capture: 7
+report.md: 0 mentions of INVALID, 24 PARITY, 2 GAP, 4 UNCOVERED
+```
+
+The 934 bytes are a single **empty bordered box** — `┌jack───┐`, rows of `│`, `└───┘` — with no
+content at all. `LIVENESS_NEEDLES` is exactly `["❯"]`, so re-running `side_by_side.py` on that file
+today prints INVALID. And the report landed in **`b91dce5`, after** the liveness fix `ad65b83`, with a
+commit message treating *"real bytes (934)"* as the criterion. Byte count was never the criterion.
+PARITY went **up**, from 23 on a zero-byte capture to 24 on an empty box.
+
+So the defect is no longer "the gate is vacuous" — the gate is correct and was **bypassed**, and the
+bypass reads as progress. Asked the architect for the structural fix rather than another correction:
+make `report.md` a **generated artifact verified in CI**, exactly as he did for the provenance
+rollups — regenerate from the captures, fail if the committed report drifts. A gate whose report can
+be hand-assembled is not a gate. Told jack-tui to commit whatever `m5_gate.sh` outputs, INVALID
+included, and that the renderer draws its border but never puts the composer on the surface — which is
+precisely what its own two GAP rows say.
+
+**The M6 gate is the counter-example and the standard to copy.** I ran
+`ops/m6-peer-gate.sh --self-test` myself: **9 of 9 pass, including the negatives** — a mutated nonce is
+rejected, a drifted reference version is rejected — and CI runs it as `m6-peer-gate-selftest`. It
+genuinely cannot pass vacuously. Its **real** run exits 1, which is the gate *working*: a true
+peer-parity gap, and now the most valuable item on the board. Pointed jack-tools (#90) and jack-spec
+(#98) at that shape — a `--self-test` with demonstrated negative samples in CI — because a clean
+result from a check nobody has watched fail is indistinguishable from a check that matches nothing.
+
+**M5 is still 9/10 after six sweeps**, and correctly so. M6 5/8, M7 1/6, M8 1/6.
