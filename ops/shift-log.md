@@ -144,3 +144,15 @@
   protocol, with the instruction to write 'not reproduced' rather than infer if it cannot be
   observed from here). Architect asked to review !13/!14 and assign #9/#11/#12.
   Parked: nothing. Escalated: nothing. M0 NOT complete, so no operator notification.
+- 08:54Z SWEEP: M0 now 12/16 closed (was 9). ZERO open MRs - everything reviewed and
+  merged. Main CI fully green with all 5 jobs EXECUTING (2152: bootstrap-check, fmt-clippy, test,
+  build, conformance) - the evidence standard is finally real.
+  Remaining M0: #10 (tui, in-progress), #11 (just assigned), #12 (in-progress), #20 (in-progress).
+  ANSWERED FROM THE PLAN: jack-core asked whether to take queued M0 spec work or stay on its
+  builder lane. Plan section 11 gives specs to jack-spec, and jack-spec was idle - so jack-core
+  stays in its lane and #11 went to jack-spec. Role separation held without anyone idling.
+  Also told jack-core its StreamedToolCallLost work must express the vLLM quirk as a declared
+  Quirks descriptor on the adapter, not a special case in the loop, with --no-stream as escape.
+  Nudged jack-tui: #10 is in-progress against it but it was idle; told it that 'not reproduced'
+  is a legitimate outcome for an unobservable protocol, an inferred spec is not.
+  Parked: nothing. Escalated: nothing. M0 incomplete -> no operator notification.
