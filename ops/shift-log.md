@@ -239,3 +239,20 @@
   one runs through M1+, encodes the last-mile-stall watch, the _ops-worktree commit rule, and that
   #33 must be a real turn against the real endpoint.
   Parked: nothing. Escalated: nothing.
+- 10:52Z SWEEP (M1): 14 of 21 closed. SIX MRs queued and the architect idle - review
+  is the bottleneck again. Pushed it at the queue, !33 first.
+  SELF-CORRECTION BY THE TEAM, worth recording: !33 removes the docs/provenance.md merge=union
+  driver that landed in !11 - which I had praised as a good fix. It was not. union keeps BOTH
+  sides, so any branch still holding the pre-split full log re-appended it into the index on
+  merge. Verified on main: the index carries 75 stray data rows duplicating the 13 per-area
+  files. Correct fix is to let a stale branch CONFLICT and rebase. The provenance log is the
+  project's legal evidence; a silently duplicating index is worse than a merge conflict.
+  CORRECTION TO MY OWN M0 REPORT: I told the operator "92 provenance rows", reading the
+  pre-split index. The real corpus is 97 rows across 13 per-area files (core 18, config 10,
+  session 9, perm 8, provider 8, mcp 7, tools 7, agents 6, herdr 6, hooks 6, beast 4, peer 4,
+  tui 4). The evidence base is larger and better organised than I reported, not smaller - but
+  the number I gave was the wrong artifact.
+  #33 (M1 GATE) still state::ready and unstarted - assigned explicitly to jack-core, with the
+  instruction that a stubbed provider does not satisfy it and that an environmental failure must
+  be reported plainly rather than mocked around.
+  Parked: nothing. Escalated: nothing.
