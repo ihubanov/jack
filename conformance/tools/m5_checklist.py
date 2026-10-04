@@ -73,3 +73,19 @@ def check(screen: str):
         else:
             failed.append(cid)
     return passed, failed, uncovered
+
+
+# --- Liveness precondition (issue #78) -------------------------------------------------------
+# A side-by-side gate that compares a BLANK capture against a checklist of features NEITHER side
+# shows scores every `no/no` row as PARITY and reads 23-of-25 green while nothing was rendered
+# (observed: docs/evidence/m5-author-run/jack-screen.txt was 0 bytes, yet report.md scored 23
+# PARITY). A `no/no` row is only meaningful when the capture PROVES the TUI actually rendered its
+# main surface. So: a run is scoreable only if BOTH captures are non-empty AND carry the composer
+# prompt `❯` — the pin that says the main UI (banner + composer) is on screen. A blank capture is
+# INVALID and must never be scored or counted as parity.
+LIVENESS_NEEDLES = ["❯"]  # composer prompt: the main UI rendered (banner + composer line)
+
+
+def is_live(screen: str) -> bool:
+    """True iff `screen` shows the TUI actually rendered its main surface (see LIVENESS_NEEDLES)."""
+    return bool(screen.strip()) and all(n in screen for n in LIVENESS_NEEDLES)

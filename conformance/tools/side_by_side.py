@@ -32,7 +32,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from m5_checklist import CHECKLIST, check  # noqa: E402
+from m5_checklist import CHECKLIST, check, is_live  # noqa: E402
 
 # A synthetic "reference screen" assembled from the quotes in docs/spec/tui/interactive.md
 # (§2–§5.1, §4b). It is not a capture — it proves the checklist needles are substrings of the
@@ -114,11 +114,18 @@ def run(ref_cmd: str, jack_cmd: str, outdir: str, script: dict) -> int:
     ref_screen = capture(capture_tui, os.path.join(outdir, "reference"), ref_cmd, script)
     jack_screen = capture(capture_tui, os.path.join(outdir, "jack"), jack_cmd, script)
 
+    # Liveness precondition (issue #78). A blank capture must NEVER be scoreable: comparing it to
+    # the checklist awards PARITY to every `no/no` row and reads 23-of-25 green while nothing was
+    # rendered (observed: docs/evidence/m5-author-run/jack-screen.txt was 0 bytes, yet report.md
+    # scored 23 PARITY). Score only when BOTH captures prove the main UI rendered.
+    ref_live, jack_live = is_live(ref_screen), is_live(jack_screen)
+    scoreable = ref_live and jack_live
+
     ref_pass, _, _ = check(ref_screen)
-    jack_pass, jack_fail, uncovered = check(jack_screen)
+    jack_pass, _jack_fail, uncovered = check(jack_screen)
     ref_pass, jack_pass = set(ref_pass), set(jack_pass)
 
-    gaps = sorted(ref_pass - jack_pass)  # reference shows it, Jack does not → parity gap
+    gaps = sorted(ref_pass - jack_pass) if scoreable else []  # ref shows it, Jack does not
     report = ["# M5 side-by-side report", "", "| item | reference | jack | verdict |",
               "|---|---|---|---|"]
     for cid, _s, _n, est in CHECKLIST:
@@ -127,13 +134,26 @@ def run(ref_cmd: str, jack_cmd: str, outdir: str, script: dict) -> int:
             continue
         r = "yes" if cid in ref_pass else "no"
         j = "yes" if cid in jack_pass else "no"
-        verdict = "PARITY" if r == j else ("GAP" if cid in gaps else "jack-extra")
+        if not scoreable:
+            verdict = "INVALID (no capture)"
+        else:
+            verdict = "PARITY" if r == j else ("GAP" if cid in gaps else "jack-extra")
         report.append(f"| {cid} | {r} | {j} | {verdict} |")
+    if not scoreable:
+        who = "/".join(s for s, live in (("reference", ref_live), ("Jack", jack_live)) if not live)
+        report += ["", f"**INVALID — not scoreable.** {who} capture did not render the main UI "
+                   "(empty, or no composer `❯`). No `no/no` row may count as parity when a side "
+                   "rendered nothing."]
     text = "\n".join(report) + "\n"
     os.makedirs(outdir, exist_ok=True)
     open(os.path.join(outdir, "report.md"), "w").write(text)
     print(text)
     print(f"coverage: {len(uncovered)} item(s) uncovered (§7).")
+    if not scoreable:
+        who = "/".join(s for s, live in (("reference", ref_live), ("Jack", jack_live)) if not live)
+        print(f"INVALID: {who} capture did not render the main UI — the run is NOT scoreable; "
+              "#78 must not close on it.", file=sys.stderr)
+        return 3
     if gaps:
         print(f"FAIL: {len(gaps)} parity gap(s): {gaps}", file=sys.stderr)
         return 1
