@@ -28,9 +28,21 @@
     "tool_use_id": "<id>"
   },
   "not_reproduced": [
-    "allow/modify decision strings",
     "PostToolUse add-context",
-    "fail-open on non-zero exit / timeout",
-    "matcher grammar"
-  ]
+    "ask/modify decision",
+    "matcher grammar beyond exact tool name",
+    "fail-open on timeout (only non-zero exit probed)"
+  ],
+  "allow": {
+    "hook_stdout": "{\"decision\":\"approve\"}",
+    "effect": "the tool RUNS (no block)"
+  },
+  "fail_open": {
+    "hook": "exits non-zero (exit 1)",
+    "effect": "the tool RAN \u2014 a failing hook does not block; the turn proceeds (plan \u00a75)"
+  },
+  "matcher": {
+    "config": "PreToolUse outer element {matcher:'Read', hooks:[...]}",
+    "observed": "a Bash call did NOT fire the hook (its log stayed empty) => matcher restricts the hook to the matching tool"
+  }
 }

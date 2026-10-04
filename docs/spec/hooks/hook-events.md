@@ -188,6 +188,17 @@ tool_result content the model sees.
 
 **Observation:** fixture `hooks/hook-control.json`.
 
-**Not reproduced (still §7):** the **allow/modify** decision strings (a non-block decision — e.g.
-what an approving hook emits), **PostToolUse add-context**, **fail-open** on a non-zero exit /
-timeout, and the **`matcher`** grammar.
+### 8.1 Allow, fail-open, and the matcher *(observed, #66 follow-ups)*
+
+| Behavior | Hook | Observed outcome |
+|---|---|---|
+| **Allow** | prints `{"decision":"approve"}` | the tool **runs** (no block) — `approve` is the non-block decision |
+| **Fail-open** | exits **non-zero** (`exit 1`) | the tool **ran** — a failing hook does **not** block; the turn proceeds (matches plan §5) |
+| **Matcher** | `{"matcher":"Read","hooks":[…]}` on `PreToolUse`, then a `Bash` call | the hook **did not fire** for Bash (its log stayed empty) ⇒ `matcher` **restricts** the hook to the matching tool |
+
+**Consequence for Jack:** `{"decision":"approve"}` = allow; the command runner is **fail-open**
+(non-zero ⇒ proceed); and `matcher` is a **tool-name filter** on the outer hook element.
+
+**Not reproduced:** **PostToolUse add-context** (how a `PostToolUse` hook injects context), the
+**`ask`/modify** decision, the `matcher` **grammar beyond an exact tool name** (wildcards/regex),
+and fail-open on a **timeout** (only non-zero exit was probed).
