@@ -1,20 +1,22 @@
 //! The `Bash` tool — run one shell command (issue #30).
 //!
-//! The single built-in the M1 walking skeleton needs. It runs `sh -c <command>`, captures
+//! The single built-in the M1 walking skeleton needs. It runs `$SHELL -c <command>`, captures
 //! stdout/stderr and the exit code, and returns an [`Outcome`].
 //!
 //! ## Observed contract
 //!
-//! The model-facing shape is pinned by `docs/spec/tools/tool-set.md` §2 and the captured
-//! `tools` array (`conformance/fixtures/tools/tools.json`): name `Bash`, input schema
-//! properties `command` (required) / `description` / `timeout` / `run_in_background` /
-//! `dangerouslyDisableSandbox`, `additionalProperties: false`. A successful call's structured
-//! result is the observed `toolUseResult` object
-//! `{stdout, stderr, interrupted, isImage, noOutputExpected}` (`session/transcript.jsonl`,
-//! `docs/spec/perm/permission-model.md` §5).
+//! Behavior is pinned by `docs/spec/tools/bash-tool.md` §2 (issue #35): the command runs via
+//! the **user's profile shell** (`$SHELL`, default `/bin/bash`; `/bin/zsh` was observed on the
+//! reference host), and a successful call returns the structured `toolUseResult`
+//! `{stdout, stderr, interrupted, isImage, noOutputExpected}`. The model-facing shape (name,
+//! `command` required, `additionalProperties: false`) is from the captured `tools` array
+//! (`conformance/fixtures/tools/tools.json`, `docs/spec/tools/tool-set.md` §2).
 //!
 //! ## M1 scope / not yet reproduced
 //!
+//! - **Shell selection** is faithful (`$SHELL -c`, default `/bin/bash`); the fuller
+//!   **login-profile sourcing** ("environment initialized from the user's profile") is not yet
+//!   reproduced — noted, not silently dropped.
 //! - `run_in_background` and `dangerouslyDisableSandbox` are **accepted** (they are in the
 //!   schema) but not yet acted on — background execution lands with the task system, and the
 //!   sandbox is not in the tool path yet (see `jack-sandbox`). Documented, not silently wrong.
@@ -103,13 +105,29 @@ impl Tool for Bash {
             .min(MAX_TIMEOUT_MS);
         // `run_in_background` / `dangerouslyDisableSandbox`: accepted, not yet acted on (see
         // the module note).
-        run(command, &ctx.cwd, Duration::from_millis(timeout_ms))
+        run(
+            command,
+            &ctx.cwd,
+            Duration::from_millis(timeout_ms),
+            &profile_shell(),
+        )
     }
 }
 
-/// Run a command through `sh -c`, capturing output, with a wall-clock timeout.
-fn run(command: &str, cwd: &Path, timeout: Duration) -> Outcome {
-    let mut child = match Command::new("sh")
+/// The shell the reference runs commands with: the user's profile shell — `$SHELL`, defaulting
+/// to `/bin/bash` (`docs/spec/tools/bash-tool.md` §2, issue #35; `/bin/zsh` observed).
+fn profile_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/bash".to_string())
+}
+
+/// Run a command through the profile shell (`$SHELL -c`), capturing output, with a wall-clock
+/// timeout.
+fn run(command: &str, cwd: &Path, timeout: Duration, shell: &str) -> Outcome {
+    let mut child = match Command::new(shell)
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
