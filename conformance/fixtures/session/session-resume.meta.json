@@ -1,0 +1,23 @@
+{
+  "name": "session-resume",
+  "kind": "cli-cases",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "resume-errors.json",
+  "spec": "docs/spec/session/session-store.md §5, §6",
+  "notes": "The session argument-error contract, replayed against the built `jack`. Cases land active as Jack reproduces the observable bytes; the malformed-id case stays pending for the intentional program-name divergence (Jack is `jack`, the reference usage string says `claude -p`), and the in-use case is covered by a jack-core unit test because the payload needs a pre-existing session id.",
+  "cases": {
+    "resume-nonexistent-id": {
+      "status": "active"
+    },
+    "resume-malformed-id": {
+      "status": "pending",
+      "reason": "program-name divergence: the reference usage string reads `claude -p --resume …`; Jack reproduces the contract with `jack`. See docs/spec/core/cli-surface.md §1."
+    },
+    "session-id-already-in-use": {
+      "status": "pending",
+      "reason": "payload carries an `<existing-session-id>` placeholder; the exact contract is asserted by jack-core unit test `resolver_enforces_the_error_contract`."
+    }
+  }
+}
