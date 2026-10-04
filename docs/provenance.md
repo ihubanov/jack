@@ -18,7 +18,7 @@ unclear, probe the *running* reference binary and write the observation down her
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
 | 2026-10-04 | CLI program name is `claude`; usage synopsis `Usage: claude [options] [command] [prompt]` | executed `node dist/cli.mjs --help` (stdout) | `docs/spec/core/cli-surface.md` §1 | `conformance/fixtures/core/cli-help.txt` |
-| 2026-10-04 | Full flag surface (48 options) + per-flag semantics | executed `--help` / `<cmd> --help` (stdout) | §3, §4 | `cli-help.txt`, `cli-subcommands-help.txt` |
+| 2026-10-04 | Full flag surface (50 option entries; `--chrome`/`--no-chrome` share a table row) + per-flag semantics | executed `--help` / `<cmd> --help` (stdout) | §3, §4 | `cli-help.txt`, `cli-subcommands-help.txt` |
 | 2026-10-04 | `--version` prints `1.0.0-local+g77c04285d.20261004 (Claude Code)`, exit 0; `-v` **and** `-V` alias it | executed `--version` / `-v` / `-V` | §3.1 | `cli-version.txt`, `cli-exit-codes.json` |
 | 2026-10-04 | Unknown option → stderr `error: unknown option '<flag>'`, exit 1 | executed `--badflag` (stderr+exit) | §6 | `cli-exit-codes.json` |
 | 2026-10-04 | Invalid choice → stderr `… argument 'X' is invalid. Allowed choices are …`, exit 1 | executed `--output-format xml -p hi` | §6 | `cli-exit-codes.json` |
