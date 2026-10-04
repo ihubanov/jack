@@ -536,3 +536,22 @@
   !42 STILL conflicted at 164 minutes; jack-tui told again to rebase (and not to union-merge
   docs/provenance/tools.md).
   Parked: nothing. Escalated: nothing.
+- 15:32Z SWEEP: M2 8/10, M3 3/10 (#51 stdio transport closed). jack-spec spec-firsted
+  again - opened #57 (config layer precedence) and #58 (MCP discovery) before the builders could
+  infer those rules.
+  THE WORST INSTANCE OF THE STALL SO FAR, and I only found it by checking the remote rather than
+  the working tree. jack-tui HAD ALREADY FIXED !42: its local HEAD 1b97ee0 is the completed
+  rebase, 37 commits ahead of the remote's stale 486fd53 and only 2 behind main, working tree
+  clean, and its "Feature build/test #42" completed exit 0. It never pushed. So the conflict had
+  been resolved on disk for ~17 minutes while the MR advertised CONFLICT for 184, and two earlier
+  nudges "to rebase" were asking for work that was already done.
+  LESSON FOR MY OWN SUPERVISION: a worktree that looks clean and current is not evidence the work
+  landed - clean can mean "committed and pushed" or "committed and stranded". From now on, check
+  local-vs-remote HEAD, not just dirty-count. I had been reading the wrong artifact, which is the
+  same error I keep catching in them.
+  Told jack-tui the exact fix (git push --force-with-lease, since the rebase rewrote history) and
+  gave it a rule to hold itself to: a task is finished at "pushed and the MR reflects it", not at
+  "build green" - check the remote, not the working tree. Fourth stall for that session.
+  Also assigned idle capacity: jack-core -> #52 (SSE/HTTP) then #55 (the M3 GATE); jack-tools ->
+  #54 (MCP discovery), coordinating with jack-spec's #58 spec rather than inferring precedence.
+  Parked: nothing. Escalated: nothing.
