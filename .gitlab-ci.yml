@@ -285,12 +285,12 @@ install-smoke:
   before_script: []
   script:
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
-    - echo "install-smoke: artifact $ART"
+    - 'echo "install-smoke artifact $ART"'
     - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
     # A clean environment: PATH without ~/.cargo/bin, so a hidden rustc/cargo call would fail.
     - env -i PATH=/usr/bin:/bin HOME=/tmp "$D/install.sh" --prefix /tmp/jack-smoke
     - env -i PATH=/usr/bin:/bin HOME=/tmp /tmp/jack-smoke/bin/jack --version
     # `ldd` exits non-zero for a static binary and prints "not a dynamic executable"; any
     # other outcome (a real dynamic executable) fails the job.
-    - out=$(ldd /tmp/jack-smoke/bin/jack 2>&1 || true); echo "install-smoke: $out"
+    - 'out=$(ldd /tmp/jack-smoke/bin/jack 2>&1 || true); echo "install-smoke $out"'
     - echo "$out" | grep -qE 'not a dynamic executable|statically linked'
