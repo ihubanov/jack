@@ -1013,3 +1013,64 @@ time, after review, on a branch whose author has already moved on. Told the arch
 `hooks/provenance-remind.sh` *run* the generator and stage the result rather than remind — and to
 prove the hook fires, since three hooks in this project were silent no-ops from consuming their
 stdin in a heredoc.
+
+## 01:50 — the architect was blocked on a permission prompt; main red on provenance drift a 2nd time
+
+**The architect was `blocked`, not working** — sitting on a confirmation dialog, *"Do you want to
+overwrite provenance-remind.sh?"*. `--dangerously-skip-permissions` does **not** cover writes to
+`.claude-local/plugins/`, which the dialog treats as editing its own settings. It had been stuck
+there, invisible to every check except reading the pane. Answered it (the narrow "Yes", not the
+session-wide settings grant) and it resumed immediately. Added a prompt-detector to the sweep.
+
+**`main` failed its own drift check again** — pipeline 2569, job `provenance`, this time 5 rows
+behind in `docs/provenance/herdr.md` from `49fec0a` (#84). Second occurrence inside the hour, both
+from merged spec MRs that added a fragment without running the generator. Regenerated, pushed,
+verified drift-free. The check is working exactly as designed; the gap is that regeneration is
+manual, which is what the architect's auto-regen hook (!95) fixes — and that hook is precisely what
+the permission dialog was blocking.
+
+**M7 seeded (6 issues) and rebalanced.** It arrived with **four of six** on jack-core while jack-tui
+had none:
+- **#90, the M7 GATE** → **jack-tools**. Beyond load: jack-core would otherwise have implemented
+  `jack-beast` (#93) *and* authored the gate judging it. jack-tools also owns #95, the egress guard,
+  and the two interact — a SAGE recall/record parity run must still work with anthropic.com blocked,
+  so the gate should prove that rather than discover it.
+- **#94 `jack-bridge`** → **jack-tui**: content transformation at the send site, not core session
+  logic. #93 stays with jack-core where the session/agent code lives.
+
+Open load is now 4 / 4 / 2 / 2 across tools / tui / core / spec.
+
+**#78 is still `in-review` and is the only thing holding M5 at 8/10** — the harness and runner both
+merged, but the gate is the RUN. Told jack-tui to do it before #88. Both jack-tools (2 files) and
+jack-tui (8 files) were idle holding uncommitted work again.
+
+## 02:20 — the default build is RED locally while CI is green; corrected my own spec sequencing
+
+**#89 is real and I verified it by running it.** `cargo build` at the workspace root fails:
+`error: rustc 1.87.0 is not supported by the following packages`. CI is green only because its image
+is `rust:1-bookworm`, newer than the local toolchain — so **the default build is broken for anyone
+building locally while CI reports everything fine.** That is an M8 blocker: a release cannot ship a
+workspace whose default build works only on the CI image. Told jack-core to fix it so both sides
+agree — pin the offending dependencies back to the declared MSRV, or declare the real MSRV in
+`rust-toolchain.toml` *and* CI so the failure surfaces in CI rather than only on a developer machine
+— and to name the rustc versions actually built with.
+
+**Corrected my own steer on spec sequencing.** Last sweep I told jack-spec to start with #92, and
+answered its dialog the same way, before checking the dependency graph. The graph disagrees: #93
+(`jack-beast`, jack-core) is `state::blocked` with the explicit reason *blocked by #91*, so #91 is
+the only spec gating another session, while #92 gates #94 — and jack-tui already has #78 and #88 in
+hand. Redirected jack-spec to #91 first. jack-core was the session with nothing to do.
+
+**Two sessions were blocked on dialogs, not working.** jack-spec sat on its own
+`AskUserQuestion` ("which M7 issue should I take next?") — answered. The architect's
+`.claude-local/plugins` confirmation from last sweep is now merged as `a48ec32`, the auto-regen hook,
+and `main` is **drift-free** on its own check for the first time tonight.
+
+**Duplicate-work seam found.** !97 (jack-tui, "relay jack-spec's #84 pins") rewrites
+`docs/spec/herdr/pane-protocol.md` with +77/-53 on top of `c013d55`, where **jack-spec already landed
+that exact contract** — which is why it conflicts there and in `docs/provenance/herdr.md`. Told
+jack-tui to rebase and reduce !97 to whatever `c013d55` does not already cover, closing it if that is
+nothing: jack-spec owns spec pages, consumers report gaps rather than relaying.
+
+**M5 is 9/10** — only #78 remains, with the author run in !99 (armed). M6 3/8, M7 0/6, M8 seeded with
+#89. Armed auto-merge on !98 and !99, which had been left unarmed.
