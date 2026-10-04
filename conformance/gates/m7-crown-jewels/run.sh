@@ -35,7 +35,30 @@ run_session() {  # <prompt> -> stream-json transcript on stdout
 has_transcript() { grep -qE '"type":"(assistant|result)"' <<<"$1"; }
 
 have_bin() { [ -x "$JACK_BIN" ] || [ -x "$ROOT/$JACK_BIN" ]; }
-BEAST_CRATE=0; [ -d "$ROOT/crates/jack-beast" ] && BEAST_CRATE=1
+# jack-beast presence; FORCE_BEAST_CRATE=1 is a TEST-ONLY hook used by --self-test to reach
+# the SAGE-dependent checks without the crate existing yet.
+BEAST_CRATE=0; { [ -d "$ROOT/crates/jack-beast" ] || [ "${FORCE_BEAST_CRATE:-0}" = 1 ]; } && BEAST_CRATE=1
+
+# ---- self-test: prove the PRECONDITION fires (empty SAGE/transcript => INVALID, non-zero) ----
+# A precondition nobody has seen fire is not evidence (the M5 gate shipped 23 vacuous PARITY
+# rows). `run.sh --self-test` runs the gate against a STUB jack that prints an EMPTY transcript
+# and an unreachable SAGE, and asserts the gate reports INVALID and exits non-zero.
+if [ "${1:-}" = "--self-test" ]; then
+  tmp="$(mktemp -d)"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/stub-jack"   # prints nothing => empty transcript
+  chmod +x "$tmp/stub-jack"
+  out="$(JACK_BIN="$tmp/stub-jack" ANTHROPIC_BASE_URL="http://127.0.0.1:1" \
+         SAGE_HEALTH="http://127.0.0.1:1/health" FORCE_BEAST_CRATE=1 "$0")"; rc=$?
+  rm -rf "$tmp"
+  echo "self-test: empty-transcript / no-SAGE run -> exit $rc"
+  echo "$out" | grep -E 'INVALID|summary' | sed 's/^/  /'
+  if [ "$rc" -ne 0 ] && grep -q 'INVALID=[1-9]' <<<"$out"; then
+    echo "SELF-TEST PASS: gate refuses to pass on an empty SAGE/transcript (INVALID, non-zero)"
+    exit 0
+  fi
+  echo "SELF-TEST FAIL: gate did NOT mark the empty run INVALID (precondition not firing)"
+  exit 1
+fi
 
 echo "== M7 crown-jewels gate (#90) =="
 echo "jack: $JACK_BIN   beast crate present: $BEAST_CRATE"
