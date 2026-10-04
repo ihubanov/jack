@@ -1,0 +1,44 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs (entrypoint executed directly), controlled CLAUDE_CONFIG_DIR + HOME + cwd",
+  "note": "Layout observed by running one or more -p turns against a fresh config home and listing what was written. Paths are relative to the config home ($CLAUDE_CONFIG_DIR, else $HOME/.claude-local).",
+  "project_slug_rule": "cwd path with every '/' replaced by '-' (e.g. /tmp/jsess/cwd -> -tmp-jsess-cwd)",
+  "transcript": {
+    "path": "projects/<slug>/<session-id>.jsonl",
+    "format": "JSON Lines, append-only, one JSON object per line",
+    "record_types_observed": [
+      "queue-operation",
+      "user",
+      "assistant",
+      "last-prompt"
+    ],
+    "queue_operation_fields": ["type", "operation", "timestamp", "sessionId", "content?"],
+    "queue_operation_ops": ["enqueue", "dequeue"],
+    "user_text_record_fields": ["parentUuid", "isSidechain", "promptId", "type", "message", "uuid", "timestamp", "permissionMode", "userType", "entrypoint", "cwd", "sessionId", "version", "gitBranch"],
+    "assistant_record_fields": ["parentUuid", "isSidechain", "message", "type", "uuid", "timestamp", "userType", "entrypoint", "cwd", "sessionId", "version", "gitBranch"],
+    "tool_result_user_record_extra_fields": ["promptId", "toolUseResult", "sourceToolAssistantUUID"],
+    "last_prompt_fields": ["type", "lastPrompt", "sessionId"],
+    "message_shapes": {
+      "user_text": {"role": "user", "content": "<string>"},
+      "assistant_text": {"role": "assistant", "content": [{"type": "text", "text": "..."}]},
+      "assistant_tool_use": {"role": "assistant", "content": [{"type": "tool_use", "id": "<string>", "name": "<tool>", "input": {"...": "..."}}]},
+      "user_tool_result": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "<string>", "content": "<string>", "is_error": false}]}
+    },
+    "tool_use_result_record_level": {
+      "field": "toolUseResult",
+      "shape_example": {"stdout": "hello-jack", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false},
+      "note": "Structured tool outcome is stored at the RECORD level (sibling to 'message'), not inside the message content block."
+    },
+    "linkage": "each record that follows a turn carries parentUuid = the previous record's uuid; the chain is continuous across resumed turns"
+  },
+  "other_dirs_observed": {
+    "projects/<slug>/<session-id>/tool-results/<tool>-<epoch-ms>.txt": "large tool results spilled to disk",
+    "projects/<slug>/memory/": "per-project memory dir (created even if empty on a fresh run)",
+    "sessions/<pid>.json": "live-session registry, one file per running process (see live-registry.json)",
+    "sessions/<uuid>": "legacy marker file: 'pid=<pid>\\nstarted=<epoch-seconds>'",
+    "file-history/<session-id>/<hash>@vN": "per-session file-edit version history",
+    "backups/.claude.json.backup.<epoch-ms>": "main-config backup",
+    "history.jsonl": "interactive prompt history (see session-store.md \u00a76); NOT written by -p runs"
+  }
+}

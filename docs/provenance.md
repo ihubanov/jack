@@ -42,6 +42,16 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | Tools are declared to the model as a top-level `tools` array (`name`/`description`/`input_schema`) in the `POST /v1/messages` body | captured request body via local gateway at `ANTHROPIC_BASE_URL` | `docs/spec/tools/tool-set.md` §1 | `tools/request-shape.json` |
 | 2026-10-04 | Default built-in tool set = 29 tools, with names, descriptions and input schemas | parsed from the captured `tools` array | §2 | `tools/tools.json` |
 | 2026-10-04 | Union/nested param shapes (e.g. `SendMessage.message` string-or-object; `AskUserQuestion.questions`) | same capture (`input_schema` inspection) | §2.1 | `tools/tools.json` |
+| 2026-10-04 | Session transcript path = `projects/<slug>/<session-id>.jsonl`; slug = cwd with `/`→`-` | controlled `-p` run, filesystem diff (S1) | `docs/spec/session/session-store.md` §1 | `session/session-layout.json` |
+| 2026-10-04 | Transcript is append-only JSON Lines; record types `queue-operation`/`user`/`assistant`/`last-prompt` + their field sets | read the created `.jsonl` (S1, S2) | §3 | `session/transcript.jsonl`, `session/session-layout.json` |
+| 2026-10-04 | `parentUuid` chains records across turns (`uuid` → next `parentUuid`) | read the created `.jsonl` (S1, S2) | §3.1 | `session/transcript.jsonl` |
+| 2026-10-04 | Message shapes incl. assistant `tool_use` block and the `user` `tool_result` record with record-level `toolUseResult` (`stdout`/`stderr`/`interrupted`/`isImage`/`noOutputExpected`) + `sourceToolAssistantUUID` | one tool-using `-p` turn, read transcript (S2) | §4 | `session/transcript.jsonl` |
+| 2026-10-04 | `--resume <id>` appends in place; `--fork-session` copies parent records to a new file; `-c` continues newest-by-mtime; `--no-session-persistence` writes no file | executed each flag, diffed `projects/` (S1,S3,S4,S5) | §5 | `session/resume-errors.json` |
+| 2026-10-04 | Resume error contract: nonexistent→`No conversation found…`; non-uuid→`Error: --resume requires a valid session ID…`; existing `--session-id`→`Error: Session ID … is already in use.` (all exit 1, stderr) | executed each case (S6) | §6 | `session/resume-errors.json` |
+| 2026-10-04 | `sessions/` holds a live registry `<pid>.json` (+ legacy `<uuid>` `pid=…\nstarted=…`), not transcripts | read-only listing of an established home | §8 | `session/live-registry.json` |
+| 2026-10-04 | `history.jsonl` = interactive prompt history (keys `display`/`pastedContents`/`timestamp`/`project`/`sessionId`); NOT written by `-p` runs | established home tail (read-only) + fresh-home negative (S1–S6) | §7 | `session/session-layout.json` |
+| 2026-10-04 | Per-session stores: `file-history/<sid>/<hash>@vN`, `projects/<slug>/<sid>/tool-results/*.txt`, `projects/<slug>/memory/` | listings of scratch + established homes | §9 | `session/session-layout.json` |
+
 ## Attribution
 
 Jack contains no Anthropic source code. It reimplements observed behavior of a CLI that is

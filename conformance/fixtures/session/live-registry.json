@@ -1,0 +1,21 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "oracle": "read-only inspection of an established config home ($CLAUDE_CONFIG_DIR) while the reference ran",
+  "path": "<config-home>/sessions/<pid>.json",
+  "note": "New-format live-session registry entry, one file per RUNNING process, named by pid. Values below are from a live entry with the socket path, name and agentId redacted.",
+  "sample": {
+    "pid": 3644793,
+    "sessionId": "d92fd3fa-d148-47a9-8bbd-fe663e0d90c3",
+    "cwd": "/media/data/fun-noSync/tools/jack-wt/jack-tui",
+    "startedAt": 1791099342648,
+    "kind": "interactive",
+    "entrypoint": "cli",
+    "messagingSocketPath": "<redacted>",
+    "name": "<redacted>",
+    "agentId": "<redacted>"
+  },
+  "legacy_format": {
+    "path": "<config-home>/sessions/<uuid>",
+    "content": "pid=<pid>\\nstarted=<epoch-seconds>"
+  }
+}
