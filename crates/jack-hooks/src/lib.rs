@@ -1,0 +1,422 @@
+//! # jack-hooks — the hook bus seam
+//!
+//! This crate owns the *shape* of Jack's lifecycle hook bus, grounded in
+//! `docs/spec/hooks/hook-events.md` (M0, issue #6) and plan §5.
+//!
+//! ## What is here (observed, §1–§3)
+//!
+//! - [`HooksConfig`] — the settings `hooks` block: **event name → matcher containers → hooks**
+//!   (§1). A command hook receives the event payload as **JSON on stdin**.
+//! - The **event set + order** (§2): [`SESSION_START`] → [`USER_PROMPT_SUBMIT`] →
+//!   [`PRE_TOOL_USE`] → [`POST_TOOL_USE`] → [`STOP`] → [`SESSION_END`], plus the
+//!   configured-but-not-fired names [`NOTIFICATION`], [`SUBAGENT_STOP`], [`PRE_COMPACT`].
+//! - [`run_command_hooks`] — runs an event's **command** hooks, feeding the payload (§3) on
+//!   stdin, **fail-open** (plan §5): a hook that is not a command, has no command, exits
+//!   non-zero, or times out is **warned and skipped — never blocks** the turn.
+//!
+//! ## What is deliberately NOT here
+//!
+//! - **Hook output / control decisions** — the **`{"decision":"block","reason":…}` deny** IS
+//!   implemented ([`HookOutcome::Blocked`], §8). The **`allow`/`modify`** decisions and the
+//!   **PostToolUse add-context** output are **not** established (§7 / jack-spec #70) and are
+//!   **not** parsed here (a non-`block` stdout is preserved as [`HookOutcome::Ok`]).
+//! - **Matcher semantics** — the `matcher` grammar (§7, not established). The field is preserved
+//!   but not applied; every command hook for the given event runs.
+//! - **Hook types beyond `command`** (prompt/agent/http, §7) — a non-`command` entry yields
+//!   [`HookOutcome::Skipped`].
+//!
+//! ## Clean-room note
+//!
+//! The config schema, event set, and payload *field sets* are observed from the running
+//! reference; fail-open is plan §5 (not observed — §7). No reference source was read.
+
+#![deny(missing_docs)]
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// `SessionStart` — fired first, carries a `source` (§3).
+pub const SESSION_START: &str = "SessionStart";
+/// `UserPromptSubmit` — carries `prompt` + `permission_mode`.
+pub const USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
+/// `PreToolUse` — carries `tool_name`/`tool_input`/`tool_use_id`.
+pub const PRE_TOOL_USE: &str = "PreToolUse";
+/// `PostToolUse` — carries `tool_name`/`tool_input`/`tool_response`/`tool_use_id`.
+pub const POST_TOOL_USE: &str = "PostToolUse";
+/// `Stop` — carries `stop_hook_active`/`last_assistant_message`.
+pub const STOP: &str = "Stop";
+/// `SessionEnd` — carries `reason`.
+pub const SESSION_END: &str = "SessionEnd";
+/// Configured-but-not-fired in the observed run (§2).
+pub const NOTIFICATION: &str = "Notification";
+/// Configured-but-not-fired in the observed run (§2).
+pub const SUBAGENT_STOP: &str = "SubagentStop";
+/// Configured-but-not-fired in the observed run (§2).
+pub const PRE_COMPACT: &str = "PreCompact";
+
+/// The fired event order observed for a one-tool `-p` turn (§2).
+pub const FIRING_ORDER: &[&str] = &[
+    SESSION_START,
+    USER_PROMPT_SUBMIT,
+    PRE_TOOL_USE,
+    POST_TOOL_USE,
+    STOP,
+    SESSION_END,
+];
+
+/// One hook entry (§1): a `type`, an optional `command`, and an optional `timeout` (seconds).
+///
+/// Only `type: "command"` was observed; other types are preserved but not run (§7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hook {
+    /// The hook type (`"command"` observed; `prompt`/`agent`/`http` not exercised).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The shell command a `command` hook runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Optional timeout in **seconds** (§1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u64>,
+}
+
+/// A **matcher container** — the outer array element (§1): an optional `matcher` and its hooks.
+///
+/// The `matcher` grammar is not established (§7); it is preserved but not applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookMatcher {
+    /// Optional matcher (grammar not established, §7) — preserved, not applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// The hooks to run for a matching event.
+    pub hooks: Vec<Hook>,
+}
+
+/// The settings `hooks` block (§1): **event name → matcher containers**.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HooksConfig(pub BTreeMap<String, Vec<HookMatcher>>);
+
+impl HooksConfig {
+    /// The matcher containers configured for an event name.
+    #[must_use]
+    pub fn for_event(&self, event: &str) -> &[HookMatcher] {
+        self.0.get(event).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+/// The result of running one hook entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookOutcome {
+    /// The hook ran, exited `0`, and its stdout carried **no** control decision.
+    Ok {
+        /// Captured stdout (a control object is parsed by [`interpret_control`]; other output is
+        /// preserved here).
+        stdout: String,
+    },
+    /// A **PreToolUse** hook **blocked** the tool call: its stdout was `{"decision":"block",
+    /// "reason":…}` (§8). The tool does **not** run and the `reason` is the model-visible denial.
+    Blocked {
+        /// The `reason` string from the hook's stdout, surfaced to the model.
+        reason: String,
+    },
+    /// The hook was **skipped** (not a command, or no command) — warn, do not block.
+    Skipped {
+        /// Why it was skipped.
+        reason: String,
+    },
+    /// The hook **failed** (spawn error, non-zero exit, or timeout) — warn, do not block.
+    Failed {
+        /// Why it failed.
+        reason: String,
+    },
+}
+
+/// Run the **command** hooks of an event, feeding `payload` (§3) on stdin, **fail-open**.
+///
+/// Every hook in each matcher container is attempted; each result is returned in order. A hook
+/// that is not a `command`, has no command, exits non-zero, or times out is reported as
+/// [`HookOutcome::Skipped`]/[`HookOutcome::Failed`] — **it never blocks** the calling turn
+/// (plan §5). The caller (the turn engine) holds the payload and decides what to do with the
+/// outcomes; the **output-JSON control contract** (deny/add-context) is **not** interpreted here
+/// (un-established, §7 / #70).
+pub fn run_command_hooks(
+    matchers: &[HookMatcher],
+    payload: &Value,
+    cwd: &Path,
+) -> Vec<HookOutcome> {
+    let mut out = Vec::new();
+    for matcher in matchers {
+        // `matcher` (tool-scoped) grammar is not established (§7) — every hook runs.
+        let _ = &matcher.matcher;
+        for hook in &matcher.hooks {
+            out.push(run_one(hook, payload, cwd));
+        }
+    }
+    out
+}
+
+/// Interpret a command hook's stdout against the **one established** control decision
+/// (`hook-events.md` §8): a PreToolUse hook printing `{"decision":"block","reason":…}` blocks the
+/// call. The `allow`/`modify` decisions and PostToolUse **add-context** are **not** established
+/// (§7 / jack-spec #70) and are not parsed here.
+#[must_use]
+pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
+    let value: Value = serde_json::from_str(stdout.trim()).ok()?;
+    if value.get("decision").and_then(Value::as_str) == Some("block") {
+        let reason = value
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("blocked by hook")
+            .to_string();
+        return Some(HookOutcome::Blocked { reason });
+    }
+    None
+}
+
+/// Run a single hook entry.
+fn run_one(hook: &Hook, payload: &Value, cwd: &Path) -> HookOutcome {
+    if hook.kind != "command" {
+        return HookOutcome::Skipped {
+            reason: format!(
+                "hook type '{}' is not exercised/implemented (§7)",
+                hook.kind
+            ),
+        };
+    }
+    let Some(command) = hook.command.as_deref() else {
+        return HookOutcome::Skipped {
+            reason: "command hook has no `command`".into(),
+        };
+    };
+
+    let stdin_json = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let timeout = Duration::from_secs(hook.timeout.unwrap_or(600));
+
+    let mut child = match Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            return HookOutcome::Failed {
+                reason: format!("could not spawn hook: {err}"),
+            }
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&stdin_json);
+        // drop → EOF, so a hook that reads all stdin sees the whole payload.
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child.wait_with_output().unwrap_or_else(|_| empty_output());
+                return if status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                    interpret_control(&stdout).unwrap_or(HookOutcome::Ok { stdout })
+                } else {
+                    HookOutcome::Failed {
+                        reason: format!(
+                            "hook exited with {} (fail-open: continuing)",
+                            status.code().map_or("signal".into(), |c| c.to_string())
+                        ),
+                    }
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return HookOutcome::Failed {
+                        reason: format!(
+                            "hook timed out after {}s (fail-open: continuing)",
+                            timeout.as_secs()
+                        ),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => {
+                return HookOutcome::Failed {
+                    reason: format!("waiting on hook failed: {err} (fail-open: continuing)"),
+                }
+            }
+        }
+    }
+}
+
+fn empty_output() -> std::process::Output {
+    // Only reached if `wait_with_output` errors after a successful `try_wait`; return an empty
+    // output so the outcome stays Ok-with-empty-stdout rather than panicking.
+    use std::os::unix::process::ExitStatusExt;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tmp() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("jack-hooks-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn config_deserializes_the_observed_shape() {
+        // §1: event -> [{ matcher?, hooks: [{type,command,timeout}] }]
+        let cfg: HooksConfig = serde_json::from_value(json!({
+            "SessionStart": [ { "hooks": [ { "type": "command", "command": "bash reg.sh", "timeout": 10 } ] } ],
+            "SessionEnd": [ { "hooks": [ { "type": "command", "command": "bash deregr.sh", "timeout": 8 } ] } ]
+        }))
+        .unwrap();
+        let ss = cfg.for_event(SESSION_START);
+        assert_eq!(ss.len(), 1);
+        assert_eq!(ss[0].hooks[0].kind, "command");
+        assert_eq!(ss[0].hooks[0].timeout, Some(10));
+        assert!(cfg.for_event(PRE_TOOL_USE).is_empty());
+    }
+
+    #[test]
+    fn command_hook_receives_the_payload_on_stdin() {
+        let dir = tmp();
+        let out_file = dir.join("hook.log");
+        let _ = std::fs::remove_file(&out_file);
+        let cmd = format!("cat > {}", out_file.display());
+        let matchers = vec![HookMatcher {
+            matcher: None,
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some(cmd),
+                timeout: Some(5),
+            }],
+        }];
+        let payload =
+            json!({"session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Bash"});
+        let outcomes = run_command_hooks(&matchers, &payload, &dir);
+        assert!(matches!(outcomes[0], HookOutcome::Ok { .. }));
+        let written = std::fs::read_to_string(&out_file).unwrap();
+        let back: Value = serde_json::from_str(written.trim()).unwrap();
+        assert_eq!(back["hook_event_name"], "PreToolUse");
+        assert_eq!(back["tool_name"], "Bash");
+    }
+
+    #[test]
+    fn failing_hook_is_skipped_not_blocked() {
+        // The landmine: a non-zero hook must NOT block — reported as Failed, never a panic/abort.
+        let dir = tmp();
+        let matchers = vec![HookMatcher {
+            matcher: None,
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some("exit 2".into()),
+                timeout: Some(5),
+            }],
+        }];
+        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
+        assert!(matches!(outcomes[0], HookOutcome::Failed { .. }));
+    }
+
+    #[test]
+    fn non_command_and_commandless_are_skipped() {
+        let dir = tmp();
+        let matchers = vec![HookMatcher {
+            matcher: Some("Bash".into()),
+            hooks: vec![
+                Hook {
+                    kind: "prompt".into(),
+                    command: None,
+                    timeout: None,
+                },
+                Hook {
+                    kind: "command".into(),
+                    command: None,
+                    timeout: None,
+                },
+            ],
+        }];
+        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
+        assert!(matches!(outcomes[0], HookOutcome::Skipped { .. }));
+        assert!(matches!(outcomes[1], HookOutcome::Skipped { .. }));
+    }
+
+    #[test]
+    fn timeout_is_fail_open() {
+        let dir = tmp();
+        let matchers = vec![HookMatcher {
+            matcher: None,
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some("sleep 10".into()),
+                timeout: Some(1),
+            }],
+        }];
+        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
+        assert!(
+            matches!(outcomes[0], HookOutcome::Failed { .. }),
+            "a timed-out hook must be Failed (fail-open), got {:?}",
+            outcomes[0]
+        );
+    }
+
+    #[test]
+    fn pretooluse_block_decision_is_surfaced() {
+        // §8: a PreToolUse hook printing {"decision":"block","reason":…} blocks the call; the
+        // reason is the model-visible denial.
+        let dir = tmp();
+        let matchers = vec![HookMatcher {
+            matcher: None,
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some(r#"printf '{"decision":"block","reason":"nope"}'"#.into()),
+                timeout: Some(5),
+            }],
+        }];
+        let outcomes = run_command_hooks(
+            &matchers,
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}),
+            &dir,
+        );
+        assert_eq!(
+            outcomes[0],
+            HookOutcome::Blocked {
+                reason: "nope".into()
+            }
+        );
+    }
+
+    #[test]
+    fn firing_order_is_the_observed_order() {
+        assert_eq!(
+            FIRING_ORDER,
+            &[
+                "SessionStart",
+                "UserPromptSubmit",
+                "PreToolUse",
+                "PostToolUse",
+                "Stop",
+                "SessionEnd"
+            ]
+        );
+    }
+}
