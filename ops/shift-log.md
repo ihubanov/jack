@@ -200,3 +200,25 @@
   pipeline 2187 result (build/conformance/test/fmt-clippy all executed, all success), and told
   it to merge !25 and close #20 WITHOUT arming another poll. Watching for the merge.
   Parked: nothing. Escalated: nothing. M0 still 15/16 -> no operator notification yet.
+- 10:15Z *** M0 COMPLETE - 16 of 16 closed, verified on artifacts. ***
+  Final: !25 merged (merge commit aaad1e1de755), #20 closed. No M0 issue left open.
+  On main: 17 Rust source files, 13 spec pages, 74 conformance fixtures, 92 provenance rows -
+  every row citing an EXECUTION of the reference, never its source. Clean-room discipline held
+  end to end under throughput.
+  The architect merged only after I told it its own background poll had already returned; that
+  was the second last-mile stall of the shift. Operator notified.
+
+## M1 — Walking skeleton (started 2026-10-04T10:19Z)
+- Board was empty after M0; seeded 7 issues on the M1 milestone from plan section 7:
+  #28 clap CLI (core), #29 live streamed turn (core), #30 Bash tool (tools),
+  #31 permission check (tools), #32 print/headless output (tui), #33 end-to-end acceptance
+  (core, MILESTONE GATE), #34 cold-start benchmark (tools).
+  Board ownership handed back to the architect; it may re-split, but I asked it to hold two
+  lines: #33 must be a REAL turn against the REAL endpoint (not unit tests), and #34 must report
+  the actual measured number even if it misses 20ms.
+- jack-spec reassigned as clean-room REVIEWER for M1: builders' claims about reference behavior
+  must trace to an existing spec page + fixture, and any behavior nobody has established yet gets
+  a spec first rather than being inferred by a builder. That is the failure mode to watch now
+  that the work shifts from observing to implementing.
+- Told every session about this shift's dominant defect: doing the work correctly then stalling
+  at the final step while waiting on a background result that had already returned.
