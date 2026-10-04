@@ -649,3 +649,22 @@
   feature-linux-sandbox and feature-live-transport are wired) and gave the architect the general
   rule: "mergeable" is a conflict status, not a CI verdict - check the pipeline, not the label.
   Stranded check: all four worktrees 0 unpushed, 0 dirty.
+- 17:32Z SWEEP: M3 8 of 10 (#52 closed - !59 merged after jack-core's restart). Only
+  ONE MR open: !63, 78 min, CI FAILED. All four worktrees clean, no context-death found.
+  MY DELIVERY CHANNEL FAILED TWICE THIS SWEEP - unsent prompts caught on BOTH wB:p1 and wB:p2.
+  That is two of five panes in one pass, up from one occurrence previously. Last sweep's messages
+  to the architect and jack-spec may therefore never have landed, which would partly explain the
+  lack of movement I was about to attribute to them. The check is catching it, but the rate is
+  worth watching: if it climbs further, prompting via herdr is not a reliable channel and I should
+  switch to a different mechanism rather than paper over it with retries.
+  !63 is the only blocker and it is NOT flaky - same real packaging error as last sweep:
+  the feature-gated CI job builds -p jack-cli while grep-tool and webfetch are features of
+  jack-tools. Re-sent the fix to jack-tools with the instruction to match how
+  feature-linux-sandbox and feature-live-transport are already wired, and to confirm green ON THE
+  REMOTE.
+  Noted jack-tools' task list still shows #49 unticked though it closed long ago - its internal
+  view is stale, which is worth remembering when an agent reports its own progress.
+  jack-spec stalled on a returned probe ("#58 probe: .mcp.json / .mcp-local.json discovery",
+  exit 0); told it the result is in. #56 and #58 are both its own and M3 closes on it.
+  Told the architect to seed M4 (Sessions, hooks, skills, subagents - plan section 7) BEFORE the
+  fleet idles waiting, rather than after.
