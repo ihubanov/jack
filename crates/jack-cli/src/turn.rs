@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner, TurnOutcome};
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
@@ -27,11 +28,17 @@ use serde_json::Value;
 ///
 /// When `mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55) and
 /// their tools are advertised to the model and dispatched through the same loop as built-ins.
+///
+/// The `plan` decides the session: a new transcript, an in-place `--resume`, or a `--fork-session`
+/// copy. On resume the prior messages are loaded and sent as context, so the model continues the
+/// same conversation; each record is `fsync`ed as it is written, so the transcript survives an
+/// abrupt process death (spec `docs/spec/session/session-store.md`; issue #65/#69).
 pub async fn run_turn(
     prompt: &str,
     format: &str,
     model: Option<&str>,
     mcp_config: Option<&str>,
+    plan: &SessionPlan,
 ) -> ExitCode {
     let provider = match AnthropicWire::live_from_env() {
         Ok(provider) => provider,
@@ -93,16 +100,69 @@ pub async fn run_turn(
     )
     .with_tools(tools, Box::new(runner));
 
-    let messages = vec![Message {
+    // Open (or copy, or create) the transcript before the model call, so the user turn is on
+    // disk even if this process is killed mid-turn (§5, §6).
+    let store = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
+    let mut session: Option<Session> = if plan.persist {
+        let opened = match &plan.resume_from {
+            Some(parent) if plan.fork => store.fork(parent, &plan.id),
+            Some(parent) => store.resume(parent),
+            None => store.create(&plan.id),
+        };
+        match opened {
+            Ok(session) => Some(session),
+            Err(err) => {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let history = match session.as_ref() {
+        Some(session) => match session.history() {
+            Ok(history) => history,
+            Err(err) => {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => Vec::new(),
+    };
+
+    let mut messages = history;
+    messages.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
             text: prompt.to_string(),
         }],
-    }];
+    });
+    let initial_len = messages.len();
+
+    if let Some(session) = session.as_mut() {
+        if let Err(err) = session.record_prompt(prompt) {
+            eprintln!("error: session: {err}");
+            return ExitCode::from(1);
+        }
+    }
 
     match agent.run(messages).await {
         Ok(result) => {
-            emit(&result, format);
+            if let Some(session) = session.as_mut() {
+                for message in &result.messages[initial_len..] {
+                    if let Err(err) = session.record_message(message) {
+                        eprintln!("error: session: {err}");
+                        return ExitCode::from(1);
+                    }
+                }
+                if let Err(err) = session.record_last_prompt(prompt) {
+                    eprintln!("error: session: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            emit(&result, format, &plan.id);
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -218,12 +278,16 @@ impl ToolRunner for McpRunner {
 }
 
 /// Print the turn's transcript in the requested format.
-fn emit(result: &RunResult, format: &str) {
+///
+/// `session_id` is included in the JSON result so the turn is resumable by id (spec
+/// session-store §5).
+fn emit(result: &RunResult, format: &str, session_id: &str) {
     if format == "json" || format == "stream-json" {
         let success = matches!(result.outcome, TurnOutcome::EndTurn);
         let record = serde_json::json!({
             "type": "result",
             "subtype": if success { "success" } else { "error" },
+            "session_id": session_id,
             "num_turns": result.turns,
             "outcome": format!("{:?}", result.outcome),
             "messages": result.messages,

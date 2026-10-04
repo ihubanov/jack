@@ -9,9 +9,14 @@ description = "Jack's agent core: the turn engine, stop conditions, and context 
 
 [dependencies]
 jack-provider.workspace = true
+# The observed config-home rule (`CLAUDE_CONFIG_DIR` else `$HOME/.claude-local`) is owned by
+# jack-config; the session store resolves its home through it rather than duplicating it.
+jack-config = { path = "../jack-config" }
 async-trait.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
+# Session ids are UUIDs (spec §6 requires UUID validation); v4 generation without a runtime.
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 # Drives the async agent loop in tests; the lib itself stays runtime-agnostic.

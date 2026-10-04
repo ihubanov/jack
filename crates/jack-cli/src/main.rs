@@ -22,6 +22,7 @@ use std::path::PathBuf;
 
 use clap::error::{ContextKind, ErrorKind};
 use clap::{ArgAction, Parser};
+use jack_core::session::{resolve_session, SessionOptions, SessionPlan, SessionStore};
 use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
@@ -83,6 +84,26 @@ struct Cli {
     #[arg(long = "mcp-config", value_name = "configs")]
     mcp_config: Option<String>,
 
+    /// Continue the most recent conversation in the current directory.
+    #[arg(short = 'c', long = "continue", action = ArgAction::SetTrue)]
+    continue_: bool,
+
+    /// Resume a session by ID (a UUID; spec session-store §5).
+    #[arg(short = 'r', long = "resume", value_name = "session-id")]
+    resume: Option<String>,
+
+    /// Use a specific session ID (must be a valid UUID).
+    #[arg(long = "session-id", value_name = "uuid")]
+    session_id: Option<String>,
+
+    /// When resuming, create a new session ID (copy the parent transcript).
+    #[arg(long = "fork-session", action = ArgAction::SetTrue)]
+    fork_session: bool,
+
+    /// Disable session persistence (only with `--print`).
+    #[arg(long = "no-session-persistence", action = ArgAction::SetTrue)]
+    no_session_persistence: bool,
+
     /// The prompt to run. A leading non-option token is a prompt, not a subcommand (§2).
     prompt: Option<String>,
 }
@@ -124,6 +145,17 @@ async fn run(cli: Cli) -> ExitCode {
         return invoke_tool(&name, cli.input.as_deref()).await;
     }
 
+    // Resolve the session *before* any model call, so the observed argument-error contract
+    // (spec session-store §6) holds without a provider: a bad `--resume`/`--session-id` exits 1
+    // with its diagnostic on stderr and empty stdout.
+    let plan = match session_plan(&cli) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(1);
+        }
+    };
+
     let Some(prompt) = cli.prompt else {
         // No prompt: the interactive (no-`-p`) path is the TUI's, not yet built at M1.
         return ExitCode::SUCCESS;
@@ -135,18 +167,45 @@ async fn run(cli: Cli) -> ExitCode {
     #[cfg(feature = "live-transport")]
     {
         let _ = cli.print;
-        turn::run_turn(&prompt, &format, model.as_deref(), mcp_config.as_deref()).await
+        turn::run_turn(
+            &prompt,
+            &format,
+            model.as_deref(),
+            mcp_config.as_deref(),
+            &plan,
+        )
+        .await
     }
 
     #[cfg(not(feature = "live-transport"))]
     {
-        let _ = (prompt, format, model, cli.print, mcp_config);
+        let _ = (prompt, format, model, cli.print, mcp_config, plan);
         eprintln!(
             "error: this build was compiled without the live provider transport; \
              rebuild with `--features live-transport`"
         );
         ExitCode::from(1)
     }
+}
+
+/// Resolve the CLI's session flags into a [`SessionPlan`], applying the observed error contract
+/// (spec session-store §6). The store's home is `JACK_CONFIG_DIR` → `CLAUDE_CONFIG_DIR` →
+/// `$HOME/.claude-local`; if no home can be resolved, a cwd-rooted store is used (the plan is
+/// still valid, it just cannot be persisted).
+fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let store =
+        SessionStore::from_env(cwd.clone()).unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd));
+    resolve_session(
+        &store,
+        &SessionOptions {
+            resume: cli.resume.clone(),
+            continue_: cli.continue_,
+            session_id: cli.session_id.clone(),
+            fork: cli.fork_session,
+            persist: !cli.no_session_persistence,
+        },
+    )
 }
 
 /// Jack's own single-tool test surface (#46): run one built-in tool and print its outcome as one

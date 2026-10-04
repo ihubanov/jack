@@ -1,0 +1,1107 @@
+//! # Session store — JSONL transcripts, resume, and history
+//!
+//! Implements the **session** spec (`docs/spec/session/session-store.md`, issue #3):
+//! append-only JSON Lines transcripts under `<config-home>/projects/<slug>/<id>.jsonl`,
+//! resume-by-id, `--fork-session` copying, `--continue` (newest by mtime), the
+//! `--no-session-persistence` no-op, and the byte-exact session argument error contract.
+//!
+//! ## Durability (this is the point)
+//!
+//! Every record is written, flushed, and `fsync`ed before the method returns — not at
+//! process exit. A turn that has completed has its transcript **on disk**, so a caller
+//! can be `SIGKILL`ed and a later `--resume <id>` reconstructs the full message history
+//! and continues the same conversation (issue #69's kill/resume gate). A design that only
+//! flushed in `Drop` would lose the turn on `SIGKILL`; this one does not.
+//!
+//! ## Clean-room note
+//!
+//! The on-disk layout, record types/fields, and resume semantics are reproduced from the
+//! M0 observation (`docs/spec/session/session-store.md`) and its fixtures
+//! (`conformance/fixtures/session/`). The reference was run and observed; its source was
+//! never read. Jack's own config-home preference (`JACK_CONFIG_DIR`) is layered on top of
+//! the observed `CLAUDE_CONFIG_DIR` rule (plan §4.4).
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use jack_provider::{ContentBlock, Message, Role};
+use serde_json::{json, Value};
+
+/// Directory name under the config home that holds per-project session data (spec §1).
+pub const PROJECTS_DIR: &str = "projects";
+/// The observed default config-dir name under `$HOME` (spec §1).
+pub const DEFAULT_CONFIG_DIR_NAME: &str = ".claude-local";
+/// The file extension of a transcript (spec §1).
+pub const TRANSCRIPT_EXT: &str = "jsonl";
+
+/// One parsed transcript record, kept only as far as resume needs it.
+enum Record {
+    /// A `user`/`assistant` record carrying an Anthropic-shaped `message`.
+    Message {
+        /// The decoded message.
+        message: Message,
+        /// The record's own `uuid` (for the parent chain).
+        uuid: Option<String>,
+    },
+    /// Any other observed record type (`queue-operation`, `last-prompt`, …).
+    Other,
+}
+
+/// Resolve the config home: Jack's `JACK_CONFIG_DIR` first (plan §4.4), else the observed
+/// `CLAUDE_CONFIG_DIR`-or-`$HOME/.claude-local` rule via [`jack_config::resolve_config_home`].
+#[must_use]
+pub fn resolve_home(
+    jack_config_dir: Option<&str>,
+    claude_config_dir: Option<&str>,
+    home: &Path,
+) -> PathBuf {
+    match jack_config_dir {
+        Some(dir) if !dir.trim().is_empty() => PathBuf::from(dir.trim()),
+        _ => jack_config::resolve_config_home(claude_config_dir, home),
+    }
+}
+
+/// Whether `id` is a canonical UUID (8-4-4-4-12 hex). The reference's `--resume` contract
+/// rejects anything else when used with `--print` (spec §6).
+#[must_use]
+pub fn is_valid_session_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok() && id.len() == 36
+}
+
+/// Generate a fresh v4 session id in canonical hyphenated form.
+#[must_use]
+pub fn new_session_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// The `projects/<slug>` slug rule (spec §1): the cwd path with every `/` replaced by `-`.
+///
+/// `/tmp/jsess/cwd` → `-tmp-jsess-cwd`.
+#[must_use]
+pub fn project_slug(cwd: &Path) -> String {
+    cwd.to_string_lossy().replace('/', "-")
+}
+
+/// The on-disk session store for one config home and one working directory.
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    home: PathBuf,
+    cwd: PathBuf,
+}
+
+impl SessionStore {
+    /// A store rooted at `home` for sessions started in `cwd`.
+    #[must_use]
+    pub fn new(home: PathBuf, cwd: PathBuf) -> Self {
+        Self { home, cwd }
+    }
+
+    /// A store resolved from the process environment for sessions in `cwd`.
+    ///
+    /// `JACK_CONFIG_DIR` → `CLAUDE_CONFIG_DIR` → `$HOME/.claude-local` (plan §4.4 + spec §1).
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if no `HOME` is set and no config dir override is present.
+    pub fn from_env(cwd: impl Into<PathBuf>) -> io::Result<Self> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+        let jack = std::env::var("JACK_CONFIG_DIR").ok();
+        let claude = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        Ok(Self::new(
+            resolve_home(jack.as_deref(), claude.as_deref(), &home),
+            cwd.into(),
+        ))
+    }
+
+    /// The config home this store writes under.
+    #[must_use]
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// The working directory whose slug names the project directory.
+    #[must_use]
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// `<config-home>/projects/<slug>`.
+    #[must_use]
+    pub fn project_dir(&self) -> PathBuf {
+        self.home.join(PROJECTS_DIR).join(project_slug(&self.cwd))
+    }
+
+    /// `<config-home>/projects/<slug>/<id>.jsonl`.
+    #[must_use]
+    pub fn transcript_path(&self, id: &str) -> PathBuf {
+        self.project_dir().join(format!("{id}.{TRANSCRIPT_EXT}"))
+    }
+
+    /// Whether a transcript for `id` exists.
+    #[must_use]
+    pub fn exists(&self, id: &str) -> bool {
+        self.transcript_path(id).is_file()
+    }
+
+    /// The most recently modified transcript id in this project dir, or `None` (spec §5, `-c`).
+    #[must_use]
+    pub fn latest_session_id(&self) -> Option<String> {
+        let dir = self.project_dir();
+        let mut best: Option<(SystemTime, String)> = None;
+        for entry in fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some(TRANSCRIPT_EXT) {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            if best.as_ref().map_or(true, |(t, _)| modified > *t) {
+                best = Some((modified, stem.to_string()));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Open a fresh transcript for `id`, creating the project directory as needed.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the directories or file cannot be created.
+    pub fn create(&self, id: &str) -> io::Result<Session> {
+        Session::open(self.clone(), id, None)
+    }
+
+    /// Open an existing transcript for `id` in append mode (resume).
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the transcript does not exist or cannot be opened.
+    pub fn resume(&self, id: &str) -> io::Result<Session> {
+        Session::open(self.clone(), id, Some(id))
+    }
+
+    /// Open a fresh transcript for `new_id`, copying `parent_id`'s records first — the
+    /// `--resume <id> --fork-session` shape (spec §5): the parent file is left unchanged and
+    /// `new_id`'s file starts as a byte copy of it, so the `uuid` chain continues.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the parent is missing or the copy fails.
+    pub fn fork(&self, parent_id: &str, new_id: &str) -> io::Result<Session> {
+        let parent = self.transcript_path(parent_id);
+        if !parent.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no transcript for parent session {parent_id}"),
+            ));
+        }
+        fs::create_dir_all(self.project_dir())?;
+        fs::copy(&parent, self.transcript_path(new_id))?;
+        Session::open(self.clone(), new_id, Some(new_id))
+    }
+
+    /// Read a transcript and reconstruct its message history, oldest first (spec §3, §4).
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the transcript cannot be read.
+    pub fn load_messages(&self, id: &str) -> io::Result<Vec<Message>> {
+        Ok(Session::read_records(&self.transcript_path(id))?.0)
+    }
+
+    /// Read a transcript and return its history plus the last record `uuid` (the chain head a
+    /// resumed turn's next record should parent to).
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the transcript cannot be read.
+    pub fn load_history(&self, id: &str) -> io::Result<(Vec<Message>, Option<String>)> {
+        let (messages, last_uuid, _) = Session::read_records(&self.transcript_path(id))?;
+        Ok((messages, last_uuid))
+    }
+}
+
+/// Why a session could not be resolved from the CLI options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionError {
+    /// `--resume <id>` named a session that does not exist (spec §6).
+    NotFound {
+        /// The id.
+        id: String,
+    },
+    /// `--resume <value>` was not a UUID (spec §6, with `--print`).
+    MalformedResume {
+        /// The offending value.
+        value: String,
+    },
+    /// `--session-id <id>` named an existing session without `--resume` (spec §6).
+    AlreadyInUse {
+        /// The id.
+        id: String,
+    },
+    /// `--session-id <value>` was not a UUID.
+    InvalidSessionId {
+        /// The offending value.
+        value: String,
+    },
+    /// `--continue` found no session in the cwd.
+    NothingToContinue,
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { id } => write!(f, "No conversation found with session ID: {id}"),
+            // Reference wording, reproduced byte-for-byte except the program name: Jack's
+            // banner is `jack`, an intentional divergence (docs/spec/core/cli-surface.md §1).
+            Self::MalformedResume { value } => write!(
+                f,
+                "Error: --resume requires a valid session ID when used with --print. \
+                 Usage: jack -p --resume <session-id>. \
+                 Session IDs must be in UUID format (e.g., 550e8400-e29b-41d4-a716-446655440000). \
+                 Provided value \"{value}\" is not a valid UUID"
+            ),
+            Self::AlreadyInUse { id } => write!(f, "Error: Session ID {id} is already in use."),
+            Self::InvalidSessionId { value } => {
+                write!(f, "Error: Session ID {value} is not a valid UUID")
+            }
+            Self::NothingToContinue => write!(f, "No conversation found to continue"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// The session-relevant CLI options, resolved to a [`SessionPlan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    /// `--resume <id>`.
+    pub resume: Option<String>,
+    /// `-c`, `--continue`.
+    pub continue_: bool,
+    /// `--session-id <uuid>`.
+    pub session_id: Option<String>,
+    /// `--fork-session`.
+    pub fork: bool,
+    /// Whether transcripts are persisted at all (`--no-session-persistence` clears this).
+    pub persist: bool,
+}
+
+/// A resolved session: which id to use, whether/where to load prior history, and whether to
+/// write a transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPlan {
+    /// The session id for this run.
+    pub id: String,
+    /// When resuming: the existing session to load history from. With `fork`, its records are
+    /// copied into [`Self::id`]'s file first; without, [`Self::id`] *is* that file.
+    pub resume_from: Option<String>,
+    /// Whether this is a `--fork-session` copy.
+    pub fork: bool,
+    /// Whether a transcript should be written.
+    pub persist: bool,
+}
+
+/// Resolve [`SessionOptions`] against the store, enforcing the observed error contract (spec §6).
+///
+/// # Errors
+///
+/// [`SessionError`] for a malformed/nonexistent resume id, an in-use `--session-id`, or an
+/// empty `--continue`.
+pub fn resolve_session(
+    store: &SessionStore,
+    opts: &SessionOptions,
+) -> Result<SessionPlan, SessionError> {
+    if let Some(resume) = opts.resume.as_deref() {
+        if !is_valid_session_id(resume) {
+            return Err(SessionError::MalformedResume {
+                value: resume.to_string(),
+            });
+        }
+        if !store.exists(resume) {
+            return Err(SessionError::NotFound {
+                id: resume.to_string(),
+            });
+        }
+        let id = if opts.fork {
+            new_session_id()
+        } else {
+            resume.to_string()
+        };
+        return Ok(SessionPlan {
+            id,
+            resume_from: Some(resume.to_string()),
+            fork: opts.fork,
+            persist: opts.persist,
+        });
+    }
+
+    if opts.continue_ {
+        let Some(latest) = store.latest_session_id() else {
+            return Err(SessionError::NothingToContinue);
+        };
+        let id = if opts.fork {
+            new_session_id()
+        } else {
+            latest.clone()
+        };
+        return Ok(SessionPlan {
+            id,
+            resume_from: Some(latest),
+            fork: opts.fork,
+            persist: opts.persist,
+        });
+    }
+
+    if let Some(sid) = opts.session_id.as_deref() {
+        if !is_valid_session_id(sid) {
+            return Err(SessionError::InvalidSessionId {
+                value: sid.to_string(),
+            });
+        }
+        if store.exists(sid) {
+            return Err(SessionError::AlreadyInUse {
+                id: sid.to_string(),
+            });
+        }
+        return Ok(SessionPlan {
+            id: sid.to_string(),
+            resume_from: None,
+            fork: false,
+            persist: opts.persist,
+        });
+    }
+
+    Ok(SessionPlan {
+        id: new_session_id(),
+        resume_from: None,
+        fork: false,
+        persist: opts.persist,
+    })
+}
+
+/// An open transcript: the append handle plus the chain state a resumed turn continues.
+pub struct Session {
+    store: SessionStore,
+    id: String,
+    file: File,
+    path: PathBuf,
+    last_uuid: Option<String>,
+    last_assistant_uuid: Option<String>,
+    permission_mode: String,
+    version: String,
+    git_branch: String,
+    prompt_id: String,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// Open (create or append to) `id`'s transcript. `existing` names the file to read chain
+    /// state from when it already holds records (resume/fork); pass `Some(id)` for both.
+    fn open(store: SessionStore, id: &str, existing: Option<&str>) -> io::Result<Self> {
+        let dir = store.project_dir();
+        fs::create_dir_all(&dir)?;
+        let path = store.transcript_path(id);
+
+        let (last_uuid, last_assistant_uuid): (Option<String>, Option<String>) = match existing {
+            Some(_) if path.is_file() => {
+                let (_, last, last_asst) = Self::read_records(&path)?;
+                (last, last_asst)
+            }
+            _ => (None, None),
+        };
+
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let permission_mode = std::env::var("JACK_PERMISSION_MODE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let git_branch = detect_git_branch(&store.cwd);
+        Ok(Self {
+            store,
+            id: id.to_string(),
+            file,
+            path,
+            last_uuid,
+            last_assistant_uuid,
+            permission_mode,
+            version: "unknown".to_string(),
+            git_branch,
+            prompt_id: new_session_id(),
+        })
+    }
+
+    /// This session's id.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// This session's transcript path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The message history already on disk (oldest first), for context reassembly.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the transcript cannot be re-read.
+    pub fn history(&self) -> io::Result<Vec<Message>> {
+        Ok(Self::read_records(&self.path)?.0)
+    }
+
+    /// Append the user prompt that opens a turn: the two `queue-operation` records then the
+    /// `user` text record (spec §3, §4.1).
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the record cannot be durably written.
+    pub fn record_prompt(&mut self, text: &str) -> io::Result<()> {
+        let now = now_rfc3339_millis();
+        self.write_line(&json!({
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "timestamp": now,
+            "sessionId": self.id,
+            "content": text,
+        }))?;
+        self.write_line(&json!({
+            "type": "queue-operation",
+            "operation": "dequeue",
+            "timestamp": now_rfc3339_millis(),
+            "sessionId": self.id,
+        }))?;
+
+        let uuid = new_session_id();
+        let message = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+        };
+        let mut record = self.envelope("user", &message);
+        record["permissionMode"] = json!(self.permission_mode);
+        record["promptId"] = json!(self.prompt_id);
+        record["uuid"] = json!(uuid);
+        self.link_and_write(&record)?;
+        Ok(())
+    }
+
+    /// Append one loop-produced message: an `assistant` record, a plain `user` text record, or a
+    /// tool-result `user` record (spec §4).
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the record cannot be durably written.
+    pub fn record_message(&mut self, message: &Message) -> io::Result<()> {
+        match message.role {
+            Role::Assistant => {
+                let uuid = new_session_id();
+                let mut record = self.envelope("assistant", message);
+                record["uuid"] = json!(uuid);
+                self.link_and_write(&record)?;
+                self.last_assistant_uuid = Some(uuid);
+            }
+            Role::User => {
+                let tools: Vec<&ContentBlock> = message
+                    .content
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                    .collect();
+                if tools.is_empty() {
+                    let uuid = new_session_id();
+                    let mut record = self.envelope("user", message);
+                    record["permissionMode"] = json!(self.permission_mode);
+                    record["promptId"] = json!(self.prompt_id);
+                    record["uuid"] = json!(uuid);
+                    self.link_and_write(&record)?;
+                } else {
+                    let uuid = new_session_id();
+                    let mut record = self.envelope("user", message);
+                    record["promptId"] = json!(self.prompt_id);
+                    if let Some(ContentBlock::ToolResult {
+                        content, is_error, ..
+                    }) = tools.first()
+                    {
+                        record["toolUseResult"] =
+                            json!({ "content": content, "is_error": is_error });
+                    }
+                    if let Some(source) = &self.last_assistant_uuid {
+                        record["sourceToolAssistantUUID"] = json!(source);
+                    }
+                    record["uuid"] = json!(uuid);
+                    self.link_and_write(&record)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Append the `last-prompt` record that closes a turn (spec §3).
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the record cannot be durably written.
+    pub fn record_last_prompt(&mut self, text: &str) -> io::Result<()> {
+        self.write_line(&json!({
+            "type": "last-prompt",
+            "lastPrompt": text,
+            "sessionId": self.id,
+        }))
+    }
+
+    /// Build the shared `user`/`assistant` envelope; `uuid`/tool-result extras are set by callers.
+    fn envelope(&self, kind: &str, message: &Message) -> Value {
+        json!({
+            "parentUuid": self.last_uuid,
+            "isSidechain": false,
+            "type": kind,
+            "message": message_to_wire(message),
+            "timestamp": now_rfc3339_millis(),
+            "userType": "external",
+            "entrypoint": "cli",
+            "cwd": self.store.cwd.to_string_lossy(),
+            "sessionId": self.id,
+            "version": self.version,
+            "gitBranch": self.git_branch,
+        })
+    }
+
+    /// Set `parentUuid` to the chain head, write the record, and advance the chain head.
+    fn link_and_write(&mut self, record: &Value) -> io::Result<()> {
+        let uuid = record["uuid"].as_str().map(str::to_string);
+        self.write_line(record)?;
+        self.last_uuid = uuid;
+        Ok(())
+    }
+
+    /// Serialize one record, append it, and make it durable **before returning**.
+    fn write_line(&mut self, record: &Value) -> io::Result<()> {
+        let mut line = serde_json::to_string(record).map_err(io::Error::other)?;
+        line.push('\n');
+        self.file.write_all(line.as_bytes())?;
+        self.file.flush()?;
+        // Durability across an abrupt process death, not just across a graceful exit.
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    /// Parse a transcript: return `(messages, last_uuid, last_assistant_uuid)`.
+    fn read_records(path: &Path) -> io::Result<(Vec<Message>, Option<String>, Option<String>)> {
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), None, None))
+            }
+            Err(err) => return Err(err),
+        };
+        let mut messages = Vec::new();
+        let mut last_uuid = None;
+        let mut last_assistant_uuid = None;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            match parse_record(&value) {
+                Record::Message { message, uuid } => {
+                    if message.role == Role::Assistant {
+                        last_assistant_uuid = uuid.clone();
+                    }
+                    if uuid.is_some() {
+                        last_uuid = uuid;
+                    }
+                    messages.push(message);
+                }
+                Record::Other => {}
+            }
+        }
+        Ok((messages, last_uuid, last_assistant_uuid))
+    }
+}
+
+/// Classify one JSONL record.
+fn parse_record(value: &Value) -> Record {
+    match value.get("type").and_then(Value::as_str) {
+        Some("user") | Some("assistant") => {
+            let Some(message) = message_from_wire(value.get("message").unwrap_or(&Value::Null))
+            else {
+                return Record::Other;
+            };
+            Record::Message {
+                message,
+                uuid: value
+                    .get("uuid")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            }
+        }
+        _ => Record::Other,
+    }
+}
+
+/// Encode a [`Message`] in the Anthropic Messages block shape the transcript stores (spec §4).
+fn message_to_wire(message: &Message) -> Value {
+    let blocks: Vec<Value> = message.content.iter().map(block_to_wire).collect();
+    // A plain user text turn is stored as a bare string (spec §4.1); everything else is a
+    // block array (spec §4.2/§4.3).
+    if message.role == Role::User {
+        if let [ContentBlock::Text { text }] = message.content.as_slice() {
+            return json!({ "role": "user", "content": text });
+        }
+    }
+    json!({ "role": role_str(message.role), "content": blocks })
+}
+
+/// Decode a stored `message` back into a [`Message`], tolerating both string and array content.
+fn message_from_wire(value: &Value) -> Option<Message> {
+    let role = match value.get("role").and_then(Value::as_str)? {
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        _ => return None,
+    };
+    let content = match value.get("content")? {
+        Value::String(text) => vec![ContentBlock::Text { text: text.clone() }],
+        Value::Array(blocks) => blocks.iter().filter_map(block_from_wire).collect(),
+        _ => Vec::new(),
+    };
+    Some(Message { role, content })
+}
+
+fn role_str(role: Role) -> &'static str {
+    match role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    }
+}
+
+/// One content block → the Anthropic block JSON stored in a transcript.
+fn block_to_wire(block: &ContentBlock) -> Value {
+    match block {
+        ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+        ContentBlock::ToolUse { id, name, input } => {
+            json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => json!({
+            "type": "tool_result",
+            "tool_use_id": tool_use_id,
+            "content": content,
+            "is_error": is_error,
+        }),
+    }
+}
+
+/// One stored block → a [`ContentBlock`] (unknown block types are skipped, so a newer
+/// gateway's artifacts in a transcript do not break resume).
+fn block_from_wire(value: &Value) -> Option<ContentBlock> {
+    match value.get("type").and_then(Value::as_str)? {
+        "text" => Some(ContentBlock::Text {
+            text: value.get("text").and_then(Value::as_str)?.to_string(),
+        }),
+        "tool_use" => Some(ContentBlock::ToolUse {
+            id: value.get("id").and_then(Value::as_str)?.to_string(),
+            name: value.get("name").and_then(Value::as_str)?.to_string(),
+            input: value.get("input").cloned().unwrap_or(Value::Null),
+        }),
+        "tool_result" => Some(ContentBlock::ToolResult {
+            tool_use_id: value
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            content: stringify_content(value.get("content")),
+            is_error: value
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }),
+        _ => None,
+    }
+}
+
+/// A tool-result `content` may be a string or an array of text blocks; flatten it to a string.
+fn stringify_content(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// `git rev-parse --abbrev-ref HEAD` in `cwd`, or `"HEAD"` (the observed detached/non-repo
+/// value; spec §3).
+fn detect_git_branch(cwd: &Path) -> String {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string())
+}
+
+/// Current UTC time as `YYYY-MM-DDTHH:MM:SS.mmmZ` (the observed timestamp shape; no `chrono`).
+#[must_use]
+pub fn now_rfc3339_millis() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as i64;
+    let millis = now.subsec_millis();
+    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Days-since-epoch → (year, month, day), Howard Hinnant's `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique scratch config home under the system temp dir (no `tempfile` dep).
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-session-{name}-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn slug_replaces_every_slash() {
+        assert_eq!(project_slug(Path::new("/tmp/jsess/cwd")), "-tmp-jsess-cwd");
+    }
+
+    #[test]
+    fn home_resolution_prefers_jack_then_claude_then_default() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            resolve_home(Some("/j"), Some("/c"), home),
+            PathBuf::from("/j")
+        );
+        assert_eq!(resolve_home(None, Some("/c"), home), PathBuf::from("/c"));
+        assert_eq!(
+            resolve_home(None, None, home),
+            PathBuf::from("/home/u/.claude-local")
+        );
+    }
+
+    #[test]
+    fn uuid_validation_is_canonical_only() {
+        assert!(is_valid_session_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(!is_valid_session_id("not-a-uuid"));
+        assert!(!is_valid_session_id("550e8400e29b41d4a716446655440000"));
+    }
+
+    #[test]
+    fn timestamp_is_rfc3339_millis_utc() {
+        let ts = now_rfc3339_millis();
+        assert_eq!(ts.len(), 24, "got {ts}");
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[10..11], "T");
+    }
+
+    #[test]
+    fn turn_round_trips_through_a_transcript() {
+        let home = scratch("roundtrip");
+        let cwd = home.join("cwd");
+        let store = SessionStore::new(home.clone(), cwd.clone());
+        let id = new_session_id();
+
+        let mut session = store.create(&id).unwrap();
+        assert_eq!(
+            session.path(),
+            home.join("projects")
+                .join(project_slug(&cwd))
+                .join(format!("{id}.jsonl"))
+        );
+        session
+            .record_prompt("remember: the word is plinth")
+            .unwrap();
+        session
+            .record_message(&Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "Got it.".into(),
+                }],
+            })
+            .unwrap();
+        session
+            .record_message(&Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            })
+            .unwrap();
+        session
+            .record_last_prompt("remember: the word is plinth")
+            .unwrap();
+
+        let messages = store.load_messages(&id).unwrap();
+        assert_eq!(messages.len(), 3, "user, assistant, tool-result user");
+        assert_eq!(messages[0].role, Role::User);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].role, Role::User);
+        match &messages[2].content[0] {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } => {
+                assert_eq!(tool_use_id, "t1");
+                assert_eq!(content, "ok");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn resume_appends_in_place_and_chain_continues() {
+        let home = scratch("resume");
+        let cwd = home.join("cwd");
+        let store = SessionStore::new(home.clone(), cwd);
+        let id = new_session_id();
+
+        {
+            let mut s = store.create(&id).unwrap();
+            s.record_prompt("turn one").unwrap();
+            s.record_message(&Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: "one".into() }],
+            })
+            .unwrap();
+        }
+        let after_first = store.load_history(&id).unwrap();
+        assert_eq!(after_first.0.len(), 2);
+        assert!(after_first.1.is_some(), "a chain head after turn one");
+
+        {
+            let mut s = store.resume(&id).unwrap();
+            assert_eq!(
+                s.history().unwrap().len(),
+                2,
+                "resume reloads prior context"
+            );
+            s.record_prompt("turn two").unwrap();
+            s.record_message(&Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: "two".into() }],
+            })
+            .unwrap();
+        }
+
+        let (messages, head) = store.load_history(&id).unwrap();
+        assert_eq!(messages.len(), 4, "file grew: two turns");
+        assert!(head.is_some());
+        // The second user record links to the first turn's user uuid (its parent is the
+        // assistant of turn one, whose parent is the turn-one user).
+        let text = std::fs::read_to_string(store.transcript_path(&id)).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let users: Vec<&Value> = lines
+            .iter()
+            .filter(|v| v["type"] == "user" && v["message"]["content"].is_string())
+            .collect();
+        assert_eq!(users.len(), 2);
+        assert_ne!(users[0]["uuid"], users[1]["uuid"]);
+        assert!(
+            users[1]["parentUuid"].as_str().is_some(),
+            "the resumed user record is linked, not a chain root"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn fork_copies_parent_and_leaves_it_unchanged() {
+        let home = scratch("fork");
+        let cwd = home.join("cwd");
+        let store = SessionStore::new(home.clone(), cwd);
+        let parent = new_session_id();
+
+        {
+            let mut s = store.create(&parent).unwrap();
+            s.record_prompt("parent turn").unwrap();
+            s.record_message(&Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "parent".into(),
+                }],
+            })
+            .unwrap();
+        }
+        let parent_len = std::fs::read_to_string(store.transcript_path(&parent))
+            .unwrap()
+            .lines()
+            .count();
+
+        let new_id = new_session_id();
+        let mut forked = store.fork(&parent, &new_id).unwrap();
+        assert_eq!(
+            forked.history().unwrap().len(),
+            2,
+            "fork copies parent history"
+        );
+        forked.record_prompt("fork turn").unwrap();
+        forked
+            .record_message(&Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "fork".into(),
+                }],
+            })
+            .unwrap();
+
+        assert_eq!(store.load_messages(&new_id).unwrap().len(), 4);
+        assert_eq!(
+            std::fs::read_to_string(store.transcript_path(&parent))
+                .unwrap()
+                .lines()
+                .count(),
+            parent_len,
+            "parent file unchanged"
+        );
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn latest_picks_newest_by_mtime() {
+        let home = scratch("latest");
+        let store = SessionStore::new(home.clone(), home.join("cwd"));
+        let a = new_session_id();
+        let b = new_session_id();
+        store.create(&a).unwrap().record_last_prompt("a").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        store.create(&b).unwrap().record_last_prompt("b").unwrap();
+        assert_eq!(store.latest_session_id().as_deref(), Some(b.as_str()));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn resolver_enforces_the_error_contract() {
+        let home = scratch("resolve");
+        let store = SessionStore::new(home.clone(), home.join("cwd"));
+        let existing = new_session_id();
+        store.create(&existing).unwrap();
+
+        let err = resolve_session(
+            &store,
+            &SessionOptions {
+                resume: Some("not-a-uuid".into()),
+                persist: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, SessionError::MalformedResume { .. }));
+
+        let err = resolve_session(
+            &store,
+            &SessionOptions {
+                resume: Some("00000000-0000-0000-0000-000000000000".into()),
+                persist: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "No conversation found with session ID: 00000000-0000-0000-0000-000000000000"
+        );
+
+        let err = resolve_session(
+            &store,
+            &SessionOptions {
+                session_id: Some(existing.clone()),
+                persist: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Error: Session ID {existing} is already in use.")
+        );
+
+        let plan = resolve_session(
+            &store,
+            &SessionOptions {
+                resume: Some(existing.clone()),
+                fork: true,
+                persist: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(plan.id, existing, "fork gets a new id");
+        assert_eq!(plan.resume_from.as_deref(), Some(existing.as_str()));
+        std::fs::remove_dir_all(&home).ok();
+    }
+}
