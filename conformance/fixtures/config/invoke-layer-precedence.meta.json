@@ -1,0 +1,37 @@
+{
+  "name": "config-layer-precedence",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "spec": "docs/spec/config/config-resolution.md \u00a72.1",
+  "setup": {
+    "config_home": {
+      "settings.json": {
+        "model": "USER"
+      }
+    },
+    "cwd": {
+      ".claude-local/settings.json": {
+        "model": "PROJECT"
+      },
+      ".claude-local/settings.local.json": {
+        "model": "LOCAL"
+      }
+    }
+  },
+  "runner": {
+    "args": [
+      "--dump-config",
+      "model"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "exact",
+      "value": "LOCAL\n"
+    }
+  },
+  "reason": "awaiting the `jack --dump-config <key>` surface (proposed to jack-core, sibling of --invoke-tool); then flip active. Precedence: --settings > local > project > user."
+}

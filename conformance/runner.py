@@ -337,7 +337,31 @@ def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, l
     for key, value in (runner.get("env") or {}).items():
         env[str(key)] = str(value)
 
+    # Optional `setup`: materialize a controlled scratch tree so a case can exercise the
+    # config-home / project-cwd behavior (settings layers, `.mcp.json`, …) in isolation.
+    tmp = None
+    cwd = None
+    setup = meta.get("setup")
+    if setup:
+        tmp = tempfile.mkdtemp(prefix="jack-conf-")
+        dirs = {"config_home": Path(tmp) / "cfg", "home": Path(tmp) / "home", "cwd": Path(tmp) / "cwd"}
+        for d in dirs.values():
+            d.mkdir(parents=True, exist_ok=True)
+        for which, files in setup.items():
+            base = dirs.get(which)
+            if base is None or not isinstance(files, dict):
+                continue
+            for rel, content in files.items():
+                p = base / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content if isinstance(content, str) else json.dumps(content))
+        env["CLAUDE_CONFIG_DIR"] = str(dirs["config_home"])
+        env["HOME"] = str(dirs["home"])
+        cwd = str(dirs["cwd"])
+
     kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env}
+    if cwd:
+        kwargs["cwd"] = cwd
     stdin = runner.get("stdin")
     if stdin is None:
         kwargs["stdin"] = subprocess.DEVNULL
@@ -348,6 +372,9 @@ def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, l
         proc = subprocess.run(argv, **kwargs)
     except FileNotFoundError:
         return (False, [f"binary not found: {bin_path}"])
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     out = proc.stdout.decode("utf-8", "replace")
     err = proc.stderr.decode("utf-8", "replace")

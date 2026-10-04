@@ -1,0 +1,36 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real entrypoint + capture gateway; the request body's `model` is the resolved model. ANTHROPIC_MODEL* env vars UNSET so settings govern.",
+  "observable_key": "model (request body). Note: with ANTHROPIC_MODEL set, the env var overrides every settings layer.",
+  "runs": [
+    {
+      "layers": "user+project+local",
+      "resolved": "LOCAL"
+    },
+    {
+      "layers": "user+project",
+      "resolved": "PROJECT"
+    },
+    {
+      "layers": "user only",
+      "resolved": "USER"
+    },
+    {
+      "layers": "project + --settings {model:CLI}",
+      "resolved": "CLI"
+    }
+  ],
+  "order_highest_to_lowest": [
+    "--settings (CLI)",
+    "local (<cwd>/.claude-local/settings.local.json)",
+    "project (<cwd>/.claude-local/settings.json)",
+    "user (<config-home>/settings.json)"
+  ],
+  "env_overrides_all": "ANTHROPIC_MODEL (env) beats every settings layer",
+  "not_established": [
+    "managed layer position (/etc/claude-code/managed-settings.json unwritable in probe)",
+    "--setting-sources interaction",
+    "merge (not override) semantics for combining keys (hooks, permissions lists)"
+  ]
+}

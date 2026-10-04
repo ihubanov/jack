@@ -100,7 +100,10 @@ Input (from `tools.json`): `pattern` (required), `path`.
 - **Read** of a directory, a binary, a **symlink**, and a file > some size (line/token truncation).
 - **Read** `numLines`/`totalLines` off-by-one on a file **without** a trailing newline.
 - **Glob** `path` param, `**` and brace patterns, `truncated:true` threshold.
-- **`Read` relative `file_path` — not reproduced.** The reference was probed only with **absolute**
-  paths (the model normalizes `./x` → absolute). Whether the reference accepts a relative
-  `file_path` is **not established**; Jack currently **requires an absolute path**. (The #46 tool
-  driver absolutizes a relative `file_path` before invoking, so the gate is cwd-independent.)
+- **`Read` relative `file_path` — reference behavior not established; parity now aligned.** The
+  reference was probed only with **absolute** paths (the model normalizes `./x` → absolute), so
+  whether it accepts a relative `file_path` is **not observed**. Jack **now resolves a relative
+  `file_path` against the call's cwd** (jack-core MR !54, `Relates to #46`) — matching the spec's
+  `Read ./f.txt` example. The #46 tool driver still **absolutizes** a relative `file_path` before
+  invoking (portable), so this gate does not exercise relative resolution; add a dedicated
+  relative-path case once !54 is on `main` if we want it gated.
