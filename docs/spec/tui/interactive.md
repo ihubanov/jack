@@ -113,19 +113,63 @@ With **`pyte`** available (Python venv), `capture_tui.py` also writes a **cell-e
 
 ---
 
-## 5. Not reproduced (this harness) — **do not infer**
+## 5. Permission dialog — **observed** (Write/Edit, default mode)
 
-The following M5 behaviors were **not** captured (crude renderer + short windows); they need a
-**cell-exact** emulator (or jack-tui's own PTY harness per #72's "harness half"):
+Captured cell-exact (fixture `tui/pty/permission-dialog.txt`) for a **`Write`** call in
+**`--permission-mode default`** (a Write/Edit is the canonical not-auto-approved case):
+
+```
+● Write(jack-perm-probe.txt)
+──────────────────────────────────────────────────────────────
+ Create file
+ jack-perm-probe.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 hello                                  ← diff preview (line-numbered new content)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to create jack-perm-probe.txt?
+ ❯ 1. Yes
+   2. Yes, allow all edits during this session (shift+tab)
+   3. No
+
+ Esc to cancel · Tab to amend
+```
+
+**Pinned details (byte-exact strings matter for #75):**
+- **Header**: `● <Tool>(<basename>)` (e.g. `● Write(jack-perm-probe.txt)`).
+- **Title**: `Create file` then the **path on its own line**.
+- **Diff preview**: line-numbered (` 1 hello`), a **new-file** preview of the content to be written.
+- **Question**: `Do you want to create <basename>?` — **basename only**, not the full path.
+- **Options** (numbered, `❯` cursor on 1):
+  1. `Yes`
+  2. `Yes, allow all edits during this session (shift+tab)`  ← the **"allow always"** label + key
+  3. `No`
+- **Footer**: `Esc to cancel · Tab to amend`.
+
+**Trigger gotchas (observed):** read-only Bash (`echo`/`ls`) is **auto-approved** → **no** dialog; the
+launcher injects a beast-sage allow-list → run `--no-beast-sage` with `--permission-mode default` to
+keep the gate live.
+
+**Observation:** fixture `tui/pty/permission-dialog.txt` (cell-exact frames, pyte).
+
+---
+
+## 6. Keybindings — **partially observed**
+
+- **On the permission dialog** (§5): `Esc` = cancel, `Tab` = amend, and `shift+tab` = the
+  "allow all edits this session" option.
+- **In onboarding** (§2): `ctrl+t` toggles the syntax theme.
+- The composer carries a **`? for shortcuts`** hint (→ a keybinding overlay, not opened here).
+
+---
+
+## 7. Not reproduced (this harness) — **do not infer**
 
 - **Streaming render** — how assistant text/`thinking`/tool output animate into the transcript.
-- **Permission dialog** — the allow/allow-always/deny **labels** and their **keybindings**, and
-  whether it is modal / where it renders (jack-tools' #75 need — **held**).
 - **Model picker** (`/model`) and the effort `/effort` picker.
-- **Keybindings** (submit/cancel/history/`ctrl+…`), beyond the `ctrl+t` hint observed.
 - **Status line** beyond the effort token (model name, context usage, cost).
-- **Diffs** — colors, word-level, multi-hunk headers (only the sample in §3 was seen).
+- **Diffs** — colors, word-level, multi-hunk headers (only §3's sample + §5's preview were seen).
+- **A Bash (non-safe) permission dialog** — not separately captured (Write/Edit shown in §5).
+- **The `? for shortcuts` overlay** contents.
 
-**Consequence for Jack / M5:** builders must **not** infer these; the onboarding picker (§2) and
-main-ui tokens (§4) are the only observed pins. A cell-exact capture (pyte) is the immediate
-follow-up to close the rest.
+**Consequence for Jack / M5:** the onboarding (§2), main-ui tokens (§4), welcome screen (§4b), the
+**permission dialog (§5)**, and the §6 keybindings are the observed pins; §7 must **not** be inferred.
