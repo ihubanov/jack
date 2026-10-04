@@ -1,0 +1,39 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "run the reference with the PROVIDER base URL pointed at a denylisted host (ANTHROPIC_BASE_URL=https://anthropic.com) and at an allowed host (https://example.com); read the refusal messages",
+  "conclusion": "The egress guard is CLIENT-LEVEL (below any tool): it fires on the model/inference HTTP call as well as on WebFetch. It refuses a DENYLIST (anthropic.com / statsig / sentry) and allows other hosts to proceed (fetch-otherwise).",
+  "observed_refusals": [
+    {
+      "call_site": "startup API preconnect",
+      "host": "anthropic.com",
+      "shape": "[local-only] Blocked egress <url> (<tag>)",
+      "example": "[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)",
+      "purpose_tag": "apiPreconnect:HEAD"
+    },
+    {
+      "call_site": "model/inference call (anthropic-sdk client)",
+      "host": "anthropic.com",
+      "shape": "API Error: [local-only] Blocked outbound call to <url> (purpose: <tag>). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.",
+      "purpose_tag": "inference:anthropic-sdk-client"
+    }
+  ],
+  "known_purpose_tags": {
+    "axios:GET": "WebFetch tool (docs/spec/tools/webfetch.md §2)",
+    "inference:anthropic-sdk-client": "the model client (this capture)",
+    "apiPreconnect:HEAD": "startup preconnect HEAD (this capture)"
+  },
+  "allowed_host": {
+    "host": "example.com",
+    "result": "NOT blocked — the provider call connected and returned HTTP 405 with the Example Domain HTML (the guard let it through)"
+  },
+  "notes": [
+    "The long-form message ('Blocked outbound call to <url> (purpose: <tag>). This fork refuses…') is the SAME shape for WebFetch and the model client; only the purpose tag differs.",
+    "The preconnect line is a distinct short form: '[local-only] Blocked egress <url> (<tag>)'.",
+    "Denylist membership itself (host vs subdomain vs suffix; the full set) was probed in webfetch.md §5 and is not re-established here."
+  ],
+  "raw": [
+    "egress/provider-denylisted.log",
+    "egress/provider-allowed.log"
+  ]
+}

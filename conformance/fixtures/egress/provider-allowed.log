@@ -1,0 +1,8 @@
+# Egress guard — PROVIDER base URL pointed at an ALLOWED host (not on the denylist).
+# Command: ANTHROPIC_BASE_URL=https://example.com claude-local -p "say hi" --verbose --output-format stream-json
+# Captured against claude-local @77c0428. Relevant lines only.
+
+# NO "[local-only] Blocked" line. The provider call was ALLOWED through and actually connected:
+API Error: 405 <!doctype html><html lang="en"><head><title>Example Domain</title>...<h1>Example Domain</h1>...</html>
+
+# => the guard is a DENYLIST (refuse-named + fetch-otherwise), not a blanket egress block.
