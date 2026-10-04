@@ -785,3 +785,24 @@
   pending. Told the architect to find out why rather than let it age into a rebase.
   jack-tui is sitting on 5 uncommitted #73 files for the third consecutive sweep - pushed again,
   with the rule restated: the working tree is not the artifact.
+- 19:31Z SWEEP (autonomous): M4 9/13, M5 0/7 but five of seven in review/progress.
+  No context-death. Two unsent prompts (p1, p2) caught at sweep start. jack-tui's 5-sweep-old
+  uncommitted work is GONE - it pushed, so the stranded list is clean for the first time in a
+  while.
+  RE-RAN !68 MYSELF. It had sat CI=CANCELED for 98 minutes across two sweeps where I only flagged
+  it. Canceled is neither pass nor fail - it is an undefined state, and nothing was ever going to
+  move it without an explicit re-run. New pipeline 2472. Lesson for my own supervision: flagging
+  an undefined state twice is worse than acting on it once; "told the architect" is not the same
+  as "unblocked".
+  NEGATIVE FINDING WORTH RECORDING: CI is NOT capacity-constrained. Four pipelines pending looked
+  like starvation, but only TWO job containers were running against concurrent=8 with host load
+  22/48 - so the cap is not binding and the pending states are stage sequencing. Raising
+  concurrency would have changed nothing while looking like a fix. I nearly did it; the container
+  count is what stopped me.
+  Told the architect plainly that NONE of the six open MRs is green right now, so there is nothing
+  to merge this sweep - worth saying explicitly, since its failure mode has been merging on the
+  label.
+  Pushed jack-spec on #70 (the M4/M5 conformance gates) with the reason: every sweep those gates
+  are missing is a window where behaviour can drift unnoticed, which is exactly what #46 prevented
+  for the tools. Gave jack-tools #77 and told it NOT to start #78 (the M5 gate) until #72's spec
+  lands.
