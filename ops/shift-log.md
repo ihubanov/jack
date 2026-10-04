@@ -608,3 +608,25 @@
   promptly rather than batching - two conflicts is a pattern, not bad luck.
   Stranded-work check: all four worktrees 0 unpushed, 0 dirty. CI containers down to 4 of 10 after
   the concurrency raise, so the queue has drained.
+- 16:52Z SWEEP: M3 7 of 10. All five idle; stranded-work check clean on all four
+  worktrees.
+  ROOT CAUSE FOUND FOR !59's 72-MINUTE CONFLICT - AND IT WAS NOT NEGLIGENCE. jack-core had
+  EXHAUSTED ITS CONTEXT WINDOW: its pane showed "maximum context length is 1048576 tokens ...
+  your prompt contains at least 1016577 input tokens" and "0% until auto-compact". It could not
+  make API calls at all. Last sweep I told it to rebase; it was already dead and could not
+  comply, and from the outside it looked exactly like the familiar last-mile stall.
+  THIS IS A NEW FAILURE MODE for long-running fleets and worth recording: a session can go
+  SILENTLY DEAD while still reporting as "idle" in herdr and while its worktree looks healthy.
+  Neither the agent-status check nor the stranded-work check detects it - only reading the pane
+  does. I have been treating unresponsive-to-assignment as a model stall; at least one instance
+  was a dead session.
+  ACTED: killed and relaunched jack-core (0 unpushed, so nothing lost), briefed it fresh, and
+  made its first task the overdue !59 rebase with explicit force-with-lease and a
+  verify-on-the-remote instruction.
+  Checked the other four panes for a context indicator - none visible, so no second casualty
+  detected, but absence of the indicator is not proof of headroom.
+  Told the architect the cause (so it stops reading !59 as builder negligence), that context
+  exhaustion is a candidate explanation whenever a session stops responding to assignments, and
+  to merge !63 (mergeable, 38 min). Also confirmed its #55 gate closure met the bar: a real
+  pre-existing MCP server over stdio, model invoked a tool in a real turn, result fed back, with
+  honest bounds stated.
