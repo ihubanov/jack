@@ -49,6 +49,17 @@ provenance:
         exit 1
       fi
 
+# M6 peer gate runner self-test (#82). The LIVE gate needs the pinned reference + the local
+# gateway + a jack-peer-capable binary, so it is run by the architect out-of-band; CI EXECUTES
+# `--self-test`, which exercises the runner's wire codec (byte-identical to the #83 frame), the
+# transcript/registry assertion engine with positive AND negative samples, and reference-version
+# pinning — proving the gate cannot pass vacuously. Stdlib-only python3; no Cargo.toml guard.
+m6-peer-gate-selftest:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash ops/m6-peer-gate.sh --self-test
+
 .cargo-job:
   image: rust:1-bookworm
   rules:
