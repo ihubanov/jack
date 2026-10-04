@@ -7,13 +7,20 @@ license.workspace = true
 publish.workspace = true
 description = "Jack's model-provider seam: the Provider trait, wire-neutral streaming types, and per-adapter Quirks."
 
+[features]
+# The live HTTP transport (#27). Off by default so the core stays dependency-light; enable
+# it to stream against a real gateway through `ANTHROPIC_BASE_URL`.
+live-transport = ["dep:reqwest", "dep:tokio"]
+
 [dependencies]
 futures-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+reqwest = { workspace = true, optional = true }
+tokio = { version = "1", features = ["rt", "net", "time"], optional = true }
 
 [dev-dependencies]
 # Drive the adapter's EventStream in the offline replay tests; the lib stays runtime-agnostic.
 futures-util.workspace = true
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "time"] }

@@ -19,11 +19,15 @@
 #![deny(missing_docs)]
 
 mod event;
+#[cfg(feature = "live-transport")]
+mod live;
 mod quirks;
 mod turn;
 mod wire;
 
 pub use event::{ContentBlock, Event, Message, Request, Role, StopReason, ToolDefinition};
+#[cfg(feature = "live-transport")]
+pub use live::ReqwestTransport;
 pub use quirks::{Quirks, StreamPlan};
 pub use turn::{assemble, AssistantTurn, TurnAssembler, Usage};
 pub use wire::{
