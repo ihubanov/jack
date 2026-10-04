@@ -28,6 +28,9 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | Reference advanced from pinned `a0e912ac` to running `77c0428`; `reference.lock` re-pinned | `--version` stamp + `git rev-parse HEAD` (metadata) | §8 | `cli-exit-codes.json` meta |
 | 2026-10-04 | `Tool` trait seam (name/description/schema/call→Outcome), `ToolContext`, `ToolSet` — **no behavior**, Jack's own design (plan §5 names `Tool` as a seam) | Design, not observed — reproduces no reference behavior, so no fixture is owed at the seam; per-tool behavior is captured at M2 | — | — |
 | 2026-10-04 | Permission model shape (`Decision` allow/deny/ask, `WorkspaceTrust`, `PermissionRule`, `DangerousPattern`, `PermissionEngine`) — **no behavior**, Jack's own design (plan §3/§5) | Design, not observed — matching/pattern semantics are engine behavior, captured at M2 | — | — |
+| 2026-10-04 | `Provider` seam (`Provider::stream` → `EventStream`, `Event`, `Quirks`, wire-neutral `Request`/`Message`/`ContentBlock`) — **no behavior**, Jack's own design (plan §5 names `Provider`, `Event`, `Quirks` as seams) | Design, not observed — wire translation is adapter behavior, captured per request/response against the running reference at M1 | — | — |
+| 2026-10-04 | Core seams (`Agent`/`AgentConfig`, `TurnOutcome` stop conditions) — **no behavior**, Jack's own design (plan §5 names the turn engine and stop conditions as core concerns) | Design, not observed — the loop's behavior is captured at M1 (one streamed turn + HTTP fixture) | — | — |
+| 2026-10-04 | `jack` CLI entrypoint: `Usage: jack …` banner, `-p/--print`, positional `[prompt]`; program name `jack` (the one intentional divergence) | Reuses the already-observed surface — spec page §1–§3 | `docs/spec/core/cli-surface.md` §1–§3 | `conformance/fixtures/core/cli-help.txt` |
 
 ## Attribution
 

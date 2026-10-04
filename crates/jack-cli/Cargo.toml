@@ -1,0 +1,17 @@
+[package]
+name = "jack-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's command-line entry point: argument parsing and wiring into jack-core."
+
+[[bin]]
+name = "jack"
+path = "src/main.rs"
+
+[dependencies]
+jack-core.workspace = true
+jack-provider.workspace = true
+clap.workspace = true
