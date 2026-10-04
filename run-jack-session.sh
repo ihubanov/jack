@@ -12,6 +12,16 @@ NAME="${1:?usage: ./run-jack-session.sh <session-name>   (e.g. jack-architect, j
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_LOCAL_RUN="${CLAUDE_LOCAL_RUN:-$ROOT/../claude-local/run.sh}"
 
+# Worktree isolation (plan section 11): each coding session gets its OWN git worktree so
+# five agents never share one working tree and branch. Without this, one session's
+# `git checkout -b` switches the branch for everyone and they clobber each other.
+# jack-architect intentionally stays in the main tree - it works the board, not the code.
+WT="$ROOT/../jack-wt/$NAME"
+if [ -d "$WT" ]; then
+  cd "$WT"
+  export JACK_WORKTREE="$WT"
+fi
+
 export CLAUDE_CODE_SESSION_NAME="$NAME"
 export BEAST_SAGE_ROLE="$NAME"          # distinct SAGE principal => own signing lane
 export JACK_SESSION="$NAME"
