@@ -589,3 +589,22 @@
   Pushed jack-spec on #46, the last M2 issue: the conformance-as-enforcement work matters more now
   that M3 adds config layers and MCP discovery, both of which can drift silently.
   Parked: nothing. Escalated: nothing.
+- 16:32Z *** M2 COMPLETE - 10 of 10, verified on artifacts. *** Operator notified.
+  #46's closure is the one that mattered and it landed properly: pipeline 2374 shows
+  "conformance: OK - 17 active passed, 13 pending, 0 failing", all 12 invoke-* tool cases green,
+  and EVERY built-in (Bash, Read, Glob, Grep, Edit, Write, WebFetch, TodoWrite) now replays its
+  fixtures in CI via jack --invoke-tool. Behavior drift now FAILS the build. The M0/M2 corpus is
+  enforcement, not documentation - which was the whole point of that issue.
+  Main's pipeline runs NINE jobs, all executing and green: build, conformance, feature-grep-tool,
+  feature-webfetch, feature-linux-sandbox, feature-live-transport, test, fmt-clippy,
+  bootstrap-check. On main: 39 Rust files, 20 spec pages, 98 fixtures, 122 provenance rows.
+  M2's plan-section-7 acceptance is met in full: tool fixtures replay (#46), a denied action is
+  denied with the documented outcome (#43/#38 path), and sandboxed bash cannot escape its roots
+  (#45, proven adversarially and running in CI).
+  M3 already at 6 of 10.
+  AGING RECURRED: !59 (SSE+HTTP) went to CONFLICT at 52 min - the second MR to rot this way after
+  !42. Both rotted while sitting in review, not while being worked. Told jack-core to rebase and
+  PUSH (checking the remote, not the worktree), and told the architect to merge mergeable MRs
+  promptly rather than batching - two conflicts is a pattern, not bad luck.
+  Stranded-work check: all four worktrees 0 unpushed, 0 dirty. CI containers down to 4 of 10 after
+  the concurrency raise, so the queue has drained.
