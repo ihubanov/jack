@@ -39,12 +39,14 @@
 #![deny(missing_docs)]
 
 pub mod headless;
+pub mod permission_dialog;
 pub mod status;
 pub mod stream_json;
 #[cfg(feature = "tui")]
 pub mod tui;
 
 pub use headless::{HeadlessUi, OutputFormat};
+pub use permission_dialog::PermissionDialog;
 pub use status::effort_status_token;
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 #[cfg(feature = "tui")]

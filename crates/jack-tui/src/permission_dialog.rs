@@ -1,0 +1,293 @@
+//! The permission dialog (issue #75) — the `Ui::request_permission` presentation.
+//!
+//! ## What is pinned, and what is not
+//!
+//! This reproduces the two dialog variants **observed** in `docs/spec/tui/interactive.md`
+//! §5 (a `Write`/`Edit` call) and §5.1 (a mutating `Bash` call), captured cell-exact under a
+//! PTY in `--permission-mode default`. The pinned strings — the header, title, question,
+//! the three option labels, and the footer — are asserted byte-for-byte by the tests below.
+//!
+//! The dialog is **tool-specific** (§5.1): the question, the "allow-always" label, the body,
+//! and the footer all vary by tool. Only `Write`/`Edit` and `Bash` were observed, so only they
+//! are reproduced; any other tool falls back to the *generic* question with **allow-always
+//! omitted** — its label was never observed, so it is **held, not invented** (§7 discipline).
+//!
+//! Precisely pinned (tests):
+//! - `Write`/`Edit`: header `● Write(<basename>)`, title `Create file`, question
+//!   `Do you want to create <basename>?`, options `Yes` / `Yes, allow all edits during this
+//!   session (shift+tab)` / `No`, footer `Esc to cancel · Tab to amend`.
+//! - `Bash`: header `● Bash(<command>)`, title `Bash command`, question
+//!   `Do you want to proceed?`, options `Yes` / `Yes, and always allow access to <dir>/ from
+//!   this project` / `No`, footer `Esc to cancel · Tab to amend · ctrl+e to explain`.
+//!
+//! **Not reproduced** (§7): the live key capture that selects an option — that is the input
+//! loop of #77. This module owns the *presentation* and the choice→decision mapping; #77 wires
+//! keys to it.
+
+use crate::{PermissionDecision, PermissionRequest};
+use std::path::Path;
+
+/// One rendered permission dialog, built from a [`PermissionRequest`].
+///
+/// `lines()` is the exact frame content (for drawing); `resolve()` maps a chosen option to the
+/// [`PermissionDecision`] the loop gets back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionDialog {
+    /// Header line, e.g. `● Write(jack-perm-probe.txt)` or `● Bash(touch /tmp/x)`.
+    pub header: String,
+    /// Title line, e.g. `Create file` or `Bash command`.
+    pub title: String,
+    /// Body lines shown under the title (path + diff preview, or command + description).
+    pub body: Vec<String>,
+    /// The question line, e.g. `Do you want to create x.txt?` / `Do you want to proceed?`.
+    pub question: String,
+    /// Option labels, in order (index 1..=n); the last is always deny.
+    pub options: Vec<String>,
+    /// Footer keybinding hint.
+    pub footer: String,
+}
+
+impl PermissionDialog {
+    /// Build the dialog for `req`, choosing the variant by tool name (spec §5 / §5.1).
+    pub fn from_request(req: &PermissionRequest) -> Self {
+        match req.tool.as_str() {
+            "Write" | "Edit" | "MultiEdit" => Self::write_like(req),
+            "Bash" => Self::bash(req),
+            _ => Self::generic(req),
+        }
+    }
+
+    /// §5 — the `Write`/`Edit` "create file" dialog.
+    fn write_like(req: &PermissionRequest) -> Self {
+        let path = str_field(&req.input, "file_path").unwrap_or_default();
+        let basename = Path::new(&path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&path);
+
+        let mut body = vec![format!(" {path}")];
+        // New-file preview: each content line, numbered as the reference renders it.
+        if let Some(content) = str_field(&req.input, "content") {
+            for (i, line) in content.lines().enumerate() {
+                body.push(format!("{:>3} {}", i + 1, line));
+            }
+        }
+
+        Self {
+            header: format!("● {}({})", req.tool, basename),
+            title: "Create file".to_string(),
+            body,
+            question: format!("Do you want to create {basename}?"),
+            options: vec![
+                "1. Yes".to_string(),
+                "2. Yes, allow all edits during this session (shift+tab)".to_string(),
+                "3. No".to_string(),
+            ],
+            footer: "Esc to cancel · Tab to amend".to_string(),
+        }
+    }
+
+    /// §5.1 — the mutating-`Bash` dialog.
+    fn bash(req: &PermissionRequest) -> Self {
+        let command = str_field(&req.input, "command").unwrap_or_default();
+        let description = str_field(&req.input, "description").unwrap_or_default();
+
+        let mut body = vec![String::new(), format!("   {command}")];
+        if !description.is_empty() {
+            body.push(format!("   {description}"));
+        }
+
+        // The allow-always option names the project directory of the command (observed `tmp/`).
+        let dir = first_absolute_path_parent(&command).unwrap_or_else(|| ".".to_string());
+        Self {
+            header: format!("● Bash({command})"),
+            title: "Bash command".to_string(),
+            body,
+            question: "Do you want to proceed?".to_string(),
+            options: vec![
+                "1. Yes".to_string(),
+                format!("2. Yes, and always allow access to {dir}/ from this project"),
+                "3. No".to_string(),
+            ],
+            footer: "Esc to cancel · Tab to amend · ctrl+e to explain".to_string(),
+        }
+    }
+
+    /// Any other tool: the *generic* question, **allow-always omitted** (its label is unobserved,
+    /// so it is held rather than invented — §7). Options renumber because there is no middle one.
+    fn generic(req: &PermissionRequest) -> Self {
+        let mut body = Vec::new();
+        if let Some(obj) = req.input.as_object() {
+            for (k, v) in obj {
+                body.push(format!("   {k}: {v}"));
+            }
+        }
+        Self {
+            header: format!("● {}(…)", req.tool),
+            title: req.tool.clone(),
+            body,
+            question: "Do you want to proceed?".to_string(),
+            options: vec!["1. Yes".to_string(), "2. No".to_string()],
+            footer: "Esc to cancel · Tab to amend".to_string(),
+        }
+    }
+
+    /// The frame content, one string per line — header, title, body, question, options, footer.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![self.header.clone(), self.title.clone()];
+        out.extend(self.body.iter().cloned());
+        out.push(self.question.clone());
+        out.extend(self.options.iter().cloned());
+        out.push(String::new());
+        out.push(self.footer.clone());
+        out
+    }
+
+    /// The single-line `❯`-cursor rendering of the options (the selection idiom of §5).
+    pub fn options_with_cursor(&self, selected: usize) -> Vec<String> {
+        self.options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                if i + 1 == selected {
+                    format!("❯ {o}")
+                } else {
+                    format!("  {o}")
+                }
+            })
+            .collect()
+    }
+
+    /// Whether this dialog offers an "allow always" middle option.
+    pub fn has_allow_always(&self) -> bool {
+        self.options.len() >= 3
+    }
+
+    /// Map a chosen option (1-based) to the decision the loop receives.
+    ///
+    /// Option 1 = allow once, option 2 = allow always (only when present), anything else
+    /// (the final `No`, or cancelling) = deny with no feedback.
+    pub fn resolve(&self, choice: usize) -> PermissionDecision {
+        match choice {
+            1 => PermissionDecision::Allow,
+            2 if self.has_allow_always() => PermissionDecision::AllowAlways,
+            _ => PermissionDecision::Deny { feedback: None },
+        }
+    }
+}
+
+fn str_field(input: &serde_json::Value, key: &str) -> Option<String> {
+    input.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+/// The parent directory name of the first absolute path token in `command`, as `<name>/`
+/// (spec §5.1 observed `tmp/` for `touch /tmp/…`). Returns `None` if no absolute path is found.
+fn first_absolute_path_parent(command: &str) -> Option<String> {
+    for token in command.split_whitespace() {
+        if token.starts_with('/') {
+            let p = Path::new(token);
+            if let Some(name) = p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn write_req() -> PermissionRequest {
+        PermissionRequest {
+            call_id: "c1".into(),
+            tool: "Write".into(),
+            input: json!({"file_path": "/tmp/jack-perm-probe.txt", "content": "hello"}),
+            reason: "not auto-approved".into(),
+        }
+    }
+
+    #[test]
+    fn write_dialog_matches_spec_section_5() {
+        let d = PermissionDialog::from_request(&write_req());
+        // Pinned §5 strings, byte-for-byte.
+        assert_eq!(d.header, "● Write(jack-perm-probe.txt)");
+        assert_eq!(d.title, "Create file");
+        assert_eq!(d.question, "Do you want to create jack-perm-probe.txt?");
+        assert_eq!(
+            d.options,
+            vec![
+                "1. Yes",
+                "2. Yes, allow all edits during this session (shift+tab)",
+                "3. No",
+            ]
+        );
+        assert_eq!(d.footer, "Esc to cancel · Tab to amend");
+        // basename only (not the full path) in the question; full path in the body.
+        assert!(d.body.iter().any(|l| l.trim() == "/tmp/jack-perm-probe.txt"));
+        assert!(d.body.iter().any(|l| l.contains("1 hello")));
+    }
+
+    #[test]
+    fn write_dialog_options_render_the_cursor_on_the_selection() {
+        let d = PermissionDialog::from_request(&write_req());
+        let opts = d.options_with_cursor(1);
+        assert_eq!(opts[0], "❯ 1. Yes");
+        assert_eq!(opts[1], "  2. Yes, allow all edits during this session (shift+tab)");
+        assert_eq!(opts[2], "  3. No");
+    }
+
+    #[test]
+    fn bash_dialog_matches_spec_section_5_1() {
+        let req = PermissionRequest {
+            call_id: "c2".into(),
+            tool: "Bash".into(),
+            input: json!({"command": "touch /tmp/jack-perm-probe-touched",
+                          "description": "Create empty probe file in /tmp"}),
+            reason: "not auto-approved".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert_eq!(d.header, "● Bash(touch /tmp/jack-perm-probe-touched)");
+        assert_eq!(d.title, "Bash command");
+        assert_eq!(d.question, "Do you want to proceed?");
+        assert_eq!(
+            d.options,
+            vec![
+                "1. Yes",
+                "2. Yes, and always allow access to tmp/ from this project",
+                "3. No",
+            ]
+        );
+        assert_eq!(d.footer, "Esc to cancel · Tab to amend · ctrl+e to explain");
+        assert!(d.body.iter().any(|l| l.contains("touch /tmp/jack-perm-probe-touched")));
+        assert!(d.body.iter().any(|l| l.contains("Create empty probe file in /tmp")));
+    }
+
+    #[test]
+    fn choice_maps_to_the_three_decisions() {
+        let d = PermissionDialog::from_request(&write_req());
+        assert!(d.resolve(1).permits());
+        assert_eq!(d.resolve(2), PermissionDecision::AllowAlways);
+        assert_eq!(d.resolve(3), PermissionDecision::Deny { feedback: None });
+        // cancelling (anything out of range) is deny, fail-closed.
+        assert_eq!(d.resolve(0), PermissionDecision::Deny { feedback: None });
+        assert_eq!(d.resolve(9), PermissionDecision::Deny { feedback: None });
+    }
+
+    #[test]
+    fn allow_always_is_absent_for_an_unobserved_tool() {
+        let req = PermissionRequest {
+            call_id: "c3".into(),
+            tool: "WebFetch".into(),
+            input: json!({"url": "http://x"}),
+            reason: "not auto-approved".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert!(!d.has_allow_always());
+        assert_eq!(d.question, "Do you want to proceed?");
+        assert_eq!(d.options, vec!["1. Yes", "2. No"]);
+        // with no allow-always, choice 2 is deny, not allow-always.
+        assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
+    }
+}
