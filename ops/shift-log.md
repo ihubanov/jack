@@ -688,3 +688,22 @@
   #70 conformance gates.
 - Told the fleet to start M4 in PARALLEL with M3's tail (#56/#58, both jack-spec) rather than
   waiting for M3 to close.
+- 17:51Z SWEEP (autonomous): M3 8/10 (#56, #58 both in review - M3 closes when they
+  land). M4 already 6 of 12; the architect expanded it beyond my six seeds. No context-death.
+  FIXED MY OWN DELIVERY CHANNEL. Unsent prompts hit 2 of 5 panes for the SECOND consecutive sweep
+  (~40%), which is too high to keep catching after the fact - and every miss looks exactly like an
+  agent ignoring an instruction, which is how I mis-attributed jack-tui and jack-core earlier.
+  Changed the method: after every herdr agent prompt, send Enter UNCONDITIONALLY rather than
+  detecting-then-submitting (Enter on an empty prompt is a no-op, so it is safe), then verify.
+  All four prompts this sweep landed first time.
+  MRs: !63 at 97 min but CI is RUNNING - jack-tools' packaging fix (-p jack-cli -> jack-tools
+  features) is in flight, so the age is explained rather than stuck. !67 fresh at 7 min. Told the
+  architect NOT to merge !63 until it is actually green, since its previous pipeline FAILED under
+  a "mergeable" label.
+  Assigned the idle sessions onto M4 ready work: jack-core -> #65 session store (foundation for
+  the #69 gate), jack-tools -> #66 hook bus after verifying !63 green, jack-spec -> #70
+  conformance gates for M4's surfaces (same enforcement pattern as #46, applied BEFORE those
+  surfaces grow).
+  Asked the architect to have jack-spec spec #69's "resume preserves context" BEFORE jack-core
+  builds the proof - so the gate is graded against a spec it did not author, as #47 did for #45.
+  Also told it to seed M5 (TUI parity) ahead of the boundary rather than at it.
