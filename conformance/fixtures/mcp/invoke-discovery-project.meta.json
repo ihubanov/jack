@@ -1,11 +1,11 @@
 {
   "name": "mcp-discovery-project",
   "kind": "cli",
-  "status": "pending",
+  "status": "active",
   "source": "reference",
   "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "spec": "docs/spec/mcp/mcp-client.md (discovery section, #58)",
-  "reason": "awaiting the `jack --dump-mcp --json` surface + #58's discovered-source/precedence spec; then flip active.",
+  "notes": "Activated with the `jack --dump-mcp --json` surface (#56). Full cross-source discovery precedence is pending jack-spec #58; this case pins a project `.mcp.json` being discovered.",
   "setup": {
     "cwd": {
       ".mcp.json": {

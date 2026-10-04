@@ -24,6 +24,7 @@ publish = false
 [workspace.dependencies]
 # Jack crates. Path deps may only name crates that exist in this tree; the glob
 # above is what admits new members, so this list stays short.
+jack-config = { path = "crates/jack-config" }
 jack-core = { path = "crates/jack-core" }
 jack-mcp = { path = "crates/jack-mcp" }
 jack-perm = { path = "crates/jack-perm" }

@@ -19,6 +19,7 @@ default = []
 live-transport = ["jack-provider/live-transport", "dep:jack-mcp"]
 
 [dependencies]
+jack-config.workspace = true
 jack-core.workspace = true
 jack-provider.workspace = true
 jack-tools.workspace = true
