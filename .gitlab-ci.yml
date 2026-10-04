@@ -125,6 +125,20 @@ feature-grep-tool:
         echo "grep-tool feature not declared yet — skipping"
       fi
 
+# Feature-gated TUI (jack-tui, #73): ratatui/crossterm live behind the off-by-default `tui`
+# feature so the default workspace build stays lean; this builds+tests the gated shell on CI.
+feature-tui:
+  extends: .cargo-job
+  stage: test
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
+        echo "tui feature present — building + testing it"
+        cargo test -p jack-tui --features tui
+      else
+        echo "tui feature not declared yet — skipping"
+      fi
+
 # The conformance gate (§13, required): replay the golden fixtures. Kept independent of
 # `.cargo-job` so its rule is not entangled with the Cargo.toml guard, and matched with a
 # file glob — a bare `conformance/` directory pattern does not match, which silently

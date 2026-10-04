@@ -750,3 +750,38 @@
   Rebalanced: jack-tools -> #75 (permission dialogs; it owns the permission model from M2) so
   jack-tui does not carry all of M5; jack-spec -> finish #70 and write #72's spec BEFORE #78 (the
   M5 gate) is built.
+- 18:51Z *** M3 COMPLETE - 10 of 10, verified on artifacts. *** Operator notified.
+  Verified the GATE rather than the tally: #55's closure shows the architect ran
+  ops/m3-mcp-gate.sh against npx @modelcontextprotocol/server-everything - a REAL pre-existing
+  THIRD-PARTY server, explicitly not written for the test - driven via --mcp-config, with
+  tool_use mcp__everything__echo, tool_result "Echo: hello-from-mcp" (is_error:false) fed back,
+  EXIT=0, MR !61 merged on a green pipeline. That is precisely what "works UNMODIFIED" should
+  mean, and it is the third gate in a row closed to that standard.
+  Main CI: 9 jobs, all success. On main: 44 Rust files, 20 spec pages, 103 conformance fixtures.
+  M4 7/13 (#69 still correctly blocked on #71's spec). M5 0/7 and moving.
+  Caught 2 unsent prompts again at sweep start (p2, p4) even though last sweep's sends all
+  verified "ok" - so the unconditional-submit fix reduces but does not eliminate it. The
+  start-of-sweep check is still earning its place.
+  FLAGGED: !68's pipeline is CANCELING at 58 minutes. A cancel is neither a pass nor a failure -
+  told the architect to establish which it is and re-run if stuck, rather than let it sit in an
+  undefined state. Told it plainly that NONE of the five open MRs is currently ready to merge
+  (all pending/running/canceling), so there is nothing to merge on a label this sweep.
+  Pushed jack-tui to commit+push its 5 uncommitted #73 files and then claim one of the three
+  ready M5 issues (#74 diffs, #76 status line, #77 keybindings) rather than idling.
+- 19:10Z SWEEP (autonomous): M4 8/13, M5 0/7 and moving (5 of 7 in progress), 6 open
+  MRs. No context-death. One unsent prompt (p5) caught at sweep start.
+  M4 GATE (#69) PASSED AND IT IS A REAL PROOF. Verified the closure rather than the tally:
+  turn 1 establishes PLINTH-7731 and writes the transcript; turn 2 resumes and is SIGKILLED
+  mid-turn (wait status 137, 0 stdout bytes); turn 3 resumes by id and the model answers
+  PLINTH-7731 - a fact present ONLY in the pre-kill record. Recalled across a process death, with
+  honest bounds recorded (single session, --resume only, same-machine, one kill point, not a unit
+  test over a synthetic transcript). Fourth gate in a row closed to that standard, and the
+  spec-before-gate ordering (#71 before #69) did its job.
+  REVIEW IS THE BOTTLENECK AGAIN: all five sessions idle while TWO MRs sit GREEN -
+  !73 (34min, CI=success, M5 permission dialog) and !70 (67min, CI=success, closes #66). Told the
+  architect to merge exactly those two and NOT the other four (pending/running).
+  AGING WARNING: !68 is at 78 MINUTES - past the ~15 min median and past the 45 min mark where
+  two earlier MRs rotted into conflicts. It is no longer a draft but its pipeline is still
+  pending. Told the architect to find out why rather than let it age into a rebase.
+  jack-tui is sitting on 5 uncommitted #73 files for the third consecutive sweep - pushed again,
+  with the rule restated: the working tree is not the artifact.

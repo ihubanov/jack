@@ -253,6 +253,32 @@ pub enum PermissionDecision {
     },
 }
 
+impl PermissionDecision {
+    /// Whether this decision lets the proposed call run — the **decision flow** the agent loop
+    /// applies after [`Ui::request_permission`].
+    ///
+    /// `Allow` and `AllowAlways` permit the call; `Deny` does not. (`AllowAlways` additionally
+    /// means the choice is remembered for the session — acting on that is the caller's job; this
+    /// only reports whether *this* call proceeds.)
+    #[must_use]
+    pub fn permits(&self) -> bool {
+        matches!(
+            self,
+            PermissionDecision::Allow | PermissionDecision::AllowAlways
+        )
+    }
+
+    /// The denial feedback to relay to the model, if this is a [`PermissionDecision::Deny`]
+    /// carrying one (`docs/spec/perm/permission-model.md` — a refusal is fed back to the model).
+    #[must_use]
+    pub fn feedback(&self) -> Option<&str> {
+        match self {
+            PermissionDecision::Deny { feedback } => feedback.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 /// The interaction boundary between the agent loop and the user.
 ///
 /// `jack-core` drives this from a single logical UI task while tool execution may be
@@ -305,5 +331,19 @@ mod tests {
         };
         let s = serde_json::to_string(&d).unwrap();
         assert_eq!(serde_json::from_str::<PermissionDecision>(&s).unwrap(), d);
+    }
+
+    #[test]
+    fn permission_decision_flow_permits_and_feedback() {
+        // The established decision flow: Allow/AllowAlways run; Deny blocks with optional feedback.
+        assert!(PermissionDecision::Allow.permits());
+        assert!(PermissionDecision::AllowAlways.permits());
+        let deny = PermissionDecision::Deny {
+            feedback: Some("outside workspace".into()),
+        };
+        assert!(!deny.permits());
+        assert_eq!(deny.feedback(), Some("outside workspace"));
+        assert_eq!(PermissionDecision::Allow.feedback(), None);
+        assert_eq!(PermissionDecision::Deny { feedback: None }.feedback(), None);
     }
 }
