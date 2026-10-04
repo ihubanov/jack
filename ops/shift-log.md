@@ -406,3 +406,22 @@
   jack-spec, in-progress). That is correct sequencing - the suite should be graded against a spec
   it did not author. Told jack-tools to push #43 forward meanwhile rather than idle on it.
   Activity check: spec committed 76s ago, core 3min, tools 13min, tui 45min (the stall).
+- 13:12Z SWEEP (M2): 2 of 10 closed, 5 MRs open. spec/core/tools all active
+  (last commits 10s / 5min / 44s). 
+  ROOT CAUSE OF THE jack-tui "STALL" - AND IT WAS MINE, NOT THE AGENT'S. jack-tui had been
+  motionless for 47 minutes with 6 uncommitted files, and had NOT acted on last sweep's nudge.
+  I read its pane instead of assuming it was wedged: my prompt text was sitting UNSENT in its
+  input box ("> Your background command 'Rebuild/test #40 grep' COMPLETED..."). herdr agent
+  prompt had delivered the text but the submit never registered, so the agent never received the
+  instruction. It was not ignoring me and it was not stalled - I had silently failed to speak.
+  Sent Enter; it resumed immediately (idle -> working).
+  LESSON APPLIED THIS SWEEP: after every herdr agent prompt, verify delivery by checking for a
+  long unsent line at the "> " prompt, and submit it if present. Did that for the architect's
+  nudge (it had delivered fine). Checked all four other panes for the same condition - clear.
+  This also means some portion of what I have been recording as "last-mile stalls" may have been
+  undelivered prompts rather than agent failures. The pattern is real - I have seen agents sit on
+  returned background results in their own transcripts - but the count is now suspect, and I
+  should not have attributed every case to the model without checking the channel.
+  Pushed the architect at the 5-MR queue with an order, and repeated that !44 must NOT merge
+  until feature-linux-sandbox actually EXECUTES in its pipeline.
+  Parked: nothing. Escalated: nothing.
