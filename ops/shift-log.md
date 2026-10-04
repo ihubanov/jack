@@ -207,3 +207,18 @@
   end to end under throughput.
   The architect merged only after I told it its own background poll had already returned; that
   was the second last-mile stall of the shift. Operator notified.
+
+## M1 — Walking skeleton (started 2026-10-04T10:19Z)
+- Board was empty after M0; seeded 7 issues on the M1 milestone from plan section 7:
+  #28 clap CLI (core), #29 live streamed turn (core), #30 Bash tool (tools),
+  #31 permission check (tools), #32 print/headless output (tui), #33 end-to-end acceptance
+  (core, MILESTONE GATE), #34 cold-start benchmark (tools).
+  Board ownership handed back to the architect; it may re-split, but I asked it to hold two
+  lines: #33 must be a REAL turn against the REAL endpoint (not unit tests), and #34 must report
+  the actual measured number even if it misses 20ms.
+- jack-spec reassigned as clean-room REVIEWER for M1: builders' claims about reference behavior
+  must trace to an existing spec page + fixture, and any behavior nobody has established yet gets
+  a spec first rather than being inferred by a builder. That is the failure mode to watch now
+  that the work shifts from observing to implementing.
+- Told every session about this shift's dominant defect: doing the work correctly then stalling
+  at the final step while waiting on a background result that had already returned.
