@@ -573,3 +573,19 @@
   silently drift); jack-tools -> unblock !55 (34 min, the longest open; its acceptance is the
   legacy settings read-through).
   Parked: nothing. Escalated: nothing.
+- 16:12Z SWEEP: M2 9/10 (only #46 left), M3 4/10. Stranded-work check: 3 of 4
+  worktrees fully pushed; jack-tui has 2 uncommitted on a new branch (told to push or abandon).
+  DIAGNOSED THE FOUR "checking" MRs (!58-!61, 23-35 min): NOT a review stall. The runner was at
+  exactly 6/6 live job containers with concurrent=6 and six pipelines running - mergeability reads
+  "checking" while the pipeline is still going. I had been about to read this as review latency
+  again, which would have been the same mis-attribution the grounding check caught last turn.
+  Measured instead: docker ps showed 6/6 containers, host load 14.4 on 48 cores (~30%), 118GB RAM
+  free. So CI was saturated at the limit I set two sweeps ago, and the fleet now out-produces it.
+  RAISED concurrency 6 -> 10 (config backed up, runner restarted; KAI PROD shares the box and the
+  margin is still large at ~15 load on 48 cores).
+  Told the architect explicitly that "checking" is a QUEUE, not a review decision, so it should
+  merge as each pipeline lands rather than treating the status as a verdict - and repeated the
+  #33/#45 standard for !61, the M3 gate.
+  Pushed jack-spec on #46, the last M2 issue: the conformance-as-enforcement work matters more now
+  that M3 adds config layers and MCP discovery, both of which can drift silently.
+  Parked: nothing. Escalated: nothing.
