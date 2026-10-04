@@ -256,3 +256,20 @@
   instruction that a stubbed provider does not satisfy it and that an environmental failure must
   be reported plainly rather than mocked around.
   Parked: nothing. Escalated: nothing.
+- 11:12Z SWEEP (M1): 16 of 21 closed, up from 14. #33 (the GATE) is finally
+  state::in-progress. Four MRs still queued: !28, !32, !33, !34.
+  CHECKED FOR LAST-MILE STALLS - none this time. All three idle sessions had their work PUSHED
+  and were correctly waiting on the architect (spec 3 ahead, tools 4 ahead, tui clean). Two had
+  "wait for merge" background commands return, which is the stall signature, but the thing they
+  were waiting on genuinely is not theirs to do. The bottleneck is review throughput, not the
+  builders.
+  Told the architect plainly that it is the throughput limit and gave it a merge order by what
+  unblocks most: !33 first (main's provenance index still carries 75 stray duplicate rows - it is
+  the legal evidence file), then !32 (the GATE depends on it), then !28, then !34.
+  Redirected the idle three rather than letting them wait: jack-tools -> help jack-core drive #33,
+  specifically that the permission check behaves on a REAL model-issued Bash call not just unit
+  tests; jack-spec -> clean-room review of !28/!32, and a sharper instruction for the gate - the
+  vLLM quirk must be shown to be HANDLED, not merely absent on one lucky run, since a gate that
+  passes by luck is worse than one that fails; jack-tui -> activate its own stream-json fixtures
+  through the new conformance driver, or say so and stand by rather than invent work.
+  Parked: nothing. Escalated: nothing.
