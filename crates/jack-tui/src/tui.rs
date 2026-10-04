@@ -233,7 +233,12 @@ fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, sele
     let height = (lines.len() as u16 + 2).min(area.height).max(1);
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let rect = Rect { x, y, width, height };
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
     f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(lines.join("\n"))
@@ -456,7 +461,10 @@ mod tests {
         let ui = TuiUi::new(TestBackend::new(90, 24));
         ui.render_permission(&write_req());
         let text = frame(&ui);
-        assert!(text.contains("● Write(jack-perm-probe.txt)"), "frame=\n{text}");
+        assert!(
+            text.contains("● Write(jack-perm-probe.txt)"),
+            "frame=\n{text}"
+        );
         assert!(text.contains("Create file"), "frame=\n{text}");
         assert!(
             text.contains("Do you want to create jack-perm-probe.txt?"),
@@ -468,7 +476,10 @@ mod tests {
             "frame=\n{text}"
         );
         assert!(text.contains("3. No"), "frame=\n{text}");
-        assert!(text.contains("Esc to cancel · Tab to amend"), "frame=\n{text}");
+        assert!(
+            text.contains("Esc to cancel · Tab to amend"),
+            "frame=\n{text}"
+        );
     }
 
     /// `request_permission` returns the queued answer, and clears the overlay afterward.

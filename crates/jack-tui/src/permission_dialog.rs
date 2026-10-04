@@ -190,7 +190,11 @@ fn first_absolute_path_parent(command: &str) -> Option<String> {
     for token in command.split_whitespace() {
         if token.starts_with('/') {
             let p = Path::new(token);
-            if let Some(name) = p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) {
+            if let Some(name) = p
+                .parent()
+                .and_then(|d| d.file_name())
+                .and_then(|s| s.to_str())
+            {
                 return Some(name.to_string());
             }
         }
@@ -229,7 +233,10 @@ mod tests {
         );
         assert_eq!(d.footer, "Esc to cancel · Tab to amend");
         // basename only (not the full path) in the question; full path in the body.
-        assert!(d.body.iter().any(|l| l.trim() == "/tmp/jack-perm-probe.txt"));
+        assert!(d
+            .body
+            .iter()
+            .any(|l| l.trim() == "/tmp/jack-perm-probe.txt"));
         assert!(d.body.iter().any(|l| l.contains("1 hello")));
     }
 
@@ -238,7 +245,10 @@ mod tests {
         let d = PermissionDialog::from_request(&write_req());
         let opts = d.options_with_cursor(1);
         assert_eq!(opts[0], "❯ 1. Yes");
-        assert_eq!(opts[1], "  2. Yes, allow all edits during this session (shift+tab)");
+        assert_eq!(
+            opts[1],
+            "  2. Yes, allow all edits during this session (shift+tab)"
+        );
         assert_eq!(opts[2], "  3. No");
     }
 
@@ -264,8 +274,14 @@ mod tests {
             ]
         );
         assert_eq!(d.footer, "Esc to cancel · Tab to amend · ctrl+e to explain");
-        assert!(d.body.iter().any(|l| l.contains("touch /tmp/jack-perm-probe-touched")));
-        assert!(d.body.iter().any(|l| l.contains("Create empty probe file in /tmp")));
+        assert!(d
+            .body
+            .iter()
+            .any(|l| l.contains("touch /tmp/jack-perm-probe-touched")));
+        assert!(d
+            .body
+            .iter()
+            .any(|l| l.contains("Create empty probe file in /tmp")));
     }
 
     #[test]
