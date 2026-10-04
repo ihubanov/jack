@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+"""M8 clean-container install gate driver (issue #97).
+
+Runs the #99 release artifact inside ONE stock container that provably has NO Rust toolchain and
+NO cargo cache, proves cargo/rustc/rustup are absent there, installs Jack via the artifact's own
+installer, then runs the INSTALLED binary -- `jack --version` plus one real `-p` turn that must
+echo a fresh nonce minted by this runner.
+
+PASS is decided by files the container wrote into the mounted scratch (the probe, the installer
+log, the version line, the turn output) plus a structural parse of the shipped ELF. Every
+decision function is exercised by --self-test against positive AND negative samples, including a
+0-byte/absent artifact, so the gate cannot pass vacuously.
+
+Artifact contract: a `jack-<tag>-linux-x64.tar.gz` from #99 containing a static x86-64 `jack`
+and a PREFIX-honouring `install.sh`. Design: docs/gates/m8-clean-container-gate.md.
+
+Usage:
+    python3 ops/m8_clean_container_gate.py [--artifact PATH] [--keep] [--self-test]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+# ELF constants (System V gABI; the only architecture this gate covers).
+EM_X86_64 = 0x3E
+PT_INTERP = 3
+ELF_MAGIC = b"\x7fELF"
+
+VERSION_RE = re.compile(r"^jack \S+.*$", re.MULTILINE)
+NONCE_PREFIX = "M8-"
+
+# The defaults the design doc pins.
+DEFAULT_IMAGE = "debian:bookworm-slim"
+INSTALLER_NAMES = ("install.sh", "install")
+ENGINE_ENV = "CONTAINER_ENGINE"
+
+
+class GateFail(Exception):
+    """A gate assertion failed (or the run could not satisfy one)."""
+
+
+# --------------------------------------------------------------------------------------
+# ELF reader (structural proof the shipped binary is static x86-64)
+# --------------------------------------------------------------------------------------
+
+
+def parse_elf(data: bytes) -> dict:
+    """Parse the ELF header + program headers. Raises GateFail on a non-ELF/short file."""
+    if len(data) < 64 or data[:4] != ELF_MAGIC:
+        raise GateFail("artifact 'jack' is not an ELF file")
+    if data[4] != 2:  # EI_CLASS: 2 = ELFCLASS64
+        raise GateFail(f"artifact 'jack' is not 64-bit (EI_CLASS={data[4]})")
+    if data[5] != 1:  # EI_DATA: 1 = little-endian
+        raise GateFail(f"artifact 'jack' is not little-endian (EI_DATA={data[5]})")
+    e_type = struct.unpack_from("<H", data, 16)[0]
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize = struct.unpack_from("<H", data, 54)[0]
+    e_phnum = struct.unpack_from("<H", data, 56)[0]
+    phdrs = []
+    has_interp = False
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        if off + 4 > len(data):
+            raise GateFail("ELF program header table is truncated")
+        p_type = struct.unpack_from("<I", data, off)[0]
+        phdrs.append(p_type)
+        if p_type == PT_INTERP:
+            has_interp = True
+    return {"type": e_type, "machine": e_machine, "interp": has_interp, "phdrs": phdrs}
+
+
+def assert_static_x86_64(parsed: dict) -> None:
+    """A2: the shipped binary is ELF x86-64 and has no interpreter (statically linked)."""
+    if parsed["machine"] != EM_X86_64:
+        raise GateFail(
+            f"artifact 'jack' is not an x86-64 ELF (e_machine=0x{parsed['machine']:x}); "
+            "this gate covers x86_64 only"
+        )
+    if parsed["interp"]:
+        raise GateFail(
+            "artifact 'jack' has a PT_INTERP segment: it is dynamically linked, so it depends "
+            "on a loader that the clean container does not guarantee (design §5 A2)"
+        )
+
+
+# --------------------------------------------------------------------------------------
+# Toolchain-absence probe parser (A3)
+# --------------------------------------------------------------------------------------
+
+
+def parse_probe(text: str) -> dict:
+    """Parse the container's key=value probe into a dict of lists (last wins for scalars)."""
+    out: dict[str, object] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.startswith("scan_") or key == "find_hits":
+            out.setdefault(key, [])  # type: ignore[arg-type]
+            out[key].append(value)  # type: ignore[union-attr]
+        else:
+            out[key] = value
+    return out
+
+
+def assert_no_toolchain(probe: dict) -> None:
+    """A3: the container that installs and runs Jack has no cargo/rustc/rustup anywhere."""
+    for tool in ("cargo", "rustc", "rustup"):
+        path = str(probe.get(f"path_{tool}", "ABSENT"))
+        if path != "ABSENT":
+            raise GateFail(f"container has {tool} on PATH at {path!r}: not a clean container")
+        for hit in probe.get(f"scan_{tool}", []):
+            raise GateFail(f"container PATH scan found {tool} at {hit!r}: not a clean container")
+    for home in ("cargo_home", "rustup_home"):
+        if str(probe.get(home, "ABSENT")) != "ABSENT":
+            raise GateFail(f"container has {home.replace('_', ' ')} present: not a clean container")
+    hits = probe.get("find_hits", [])
+    if not hits or all(h in ("NONE", "") for h in hits):
+        return
+    raise GateFail(f"container filesystem contains a toolchain: {hits!r}")
+
+
+def assert_ran(ran: str) -> None:
+    if "OK" not in ran:
+        raise GateFail("container sentinel 'ran' missing: install/run did not complete")
+
+
+def assert_version(version: str) -> None:
+    """A4: the installed binary answers --version with a jack version line."""
+    if not VERSION_RE.search(version):
+        raise GateFail(f"installed `jack --version` did not print a version line: {version!r}")
+
+
+def assert_nonce(turn: str, nonce: str) -> None:
+    """A5: the one real -p turn echoed the fresh nonce only a gateway call could know."""
+    if nonce not in turn:
+        raise GateFail(f"one real -p turn did not echo the fresh nonce {nonce!r}")
+
+
+def assert_installed(path_output: str) -> None:
+    """A4: the binary was resolved by PATH after the artifact's own installer ran."""
+    if not path_output.strip():
+        raise GateFail("installed `jack` did not resolve on PATH after the installer ran")
+
+
+# --------------------------------------------------------------------------------------
+# Artifact validation (A1) -- the M5 zero-byte lesson
+# --------------------------------------------------------------------------------------
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def validate_artifact(path: Path) -> dict:
+    """A1: exist, non-empty, a readable tar carrying a `jack` and an installer. Never skips."""
+    if not path.exists():
+        raise GateFail(f"artifact does not exist: {path}")
+    if not path.is_file():
+        raise GateFail(f"artifact is not a regular file: {path}")
+    size = path.stat().st_size
+    if size == 0:
+        raise GateFail(f"artifact is 0 bytes: {path} (a vacuous PASS must not be possible)")
+    if not tarfile.is_tarfile(path):
+        raise GateFail(f"artifact is not a readable tar archive: {path}")
+    with tarfile.open(path) as tar:
+        names = [m.name for m in tar.getmembers() if m.isfile()]
+    basenames = [Path(n).name for n in names]
+    if "jack" not in basenames:
+        raise GateFail(f"artifact contains no file named 'jack' (members: {basenames[:20]})")
+    if not any(n in INSTALLER_NAMES for n in basenames):
+        raise GateFail(
+            "artifact contains no installer (expected 'install.sh' or 'install'); the gate "
+            "requires installing via the artifact's own installer, not just extraction"
+        )
+    return {"path": str(path), "size": size, "sha256": sha256_file(path)}
+
+
+# --------------------------------------------------------------------------------------
+# Self-test (CI: must execute and pass with no container/gateway/artifact)
+# --------------------------------------------------------------------------------------
+
+
+def _synth_elf(machine: int = EM_X86_64, interp: bool = False) -> bytes:
+    """A minimal 64-bit LE ELF header with one (optionally PT_INTERP) program header."""
+    data = bytearray(64 + 56)
+    data[0:4] = ELF_MAGIC
+    data[4] = 2  # 64-bit
+    data[5] = 1  # little-endian
+    struct.pack_into("<H", data, 16, 3 if not interp else 3)  # e_type = ET_DYN
+    struct.pack_into("<H", data, 18, machine)
+    struct.pack_into("<Q", data, 32, 64)  # e_phoff
+    struct.pack_into("<H", data, 54, 56)  # e_phentsize
+    struct.pack_into("<H", data, 56, 1)  # e_phnum
+    struct.pack_into("<I", data, 64, PT_INTERP if interp else 1)  # PT_INTERP / PT_LOAD
+    return bytes(data)
+
+
+def run_self_test() -> int:
+    ok = True
+
+    def check(cond: bool, msg: str) -> None:
+        nonlocal ok
+        print(("  PASS " if cond else "  FAIL ") + msg)
+        ok = ok and cond
+
+    def expect_fail(fn, msg: str) -> None:
+        nonlocal ok
+        try:
+            fn()
+            check(False, msg + " (was wrongly accepted)")
+        except GateFail:
+            check(True, msg)
+
+    # 1. ELF reader: static x86-64 accepted; dynamic / wrong-arch rejected.
+    parsed = parse_elf(_synth_elf())
+    check(parsed["machine"] == EM_X86_64 and not parsed["interp"], "static x86-64 ELF parses")
+    assert_static_x86_64(parsed)
+    expect_fail(lambda: assert_static_x86_64(parse_elf(_synth_elf(interp=True))),
+                "dynamically-linked ELF (PT_INTERP) is rejected")
+    expect_fail(lambda: assert_static_x86_64(parse_elf(_synth_elf(machine=0xB7))),
+                "non-x86-64 ELF (e_machine=0xB7/aarch64) is rejected")
+    expect_fail(lambda: parse_elf(b"not an elf"),
+                "non-ELF bytes are rejected")
+
+    # 2. Toolchain-absence probe: clean sample passes; every leak is caught.
+    clean = (
+        "path_cargo=ABSENT\npath_rustc=ABSENT\npath_rustup=ABSENT\n"
+        "cargo_home=ABSENT\nrustup_home=ABSENT\nfind_hits=NONE\n"
+    )
+    assert_no_toolchain(parse_probe(clean))
+    check(True, "clean probe passes")
+    expect_fail(lambda: assert_no_toolchain(parse_probe(clean.replace("path_cargo=ABSENT", "path_cargo=/usr/local/cargo/bin/cargo"))),
+                "cargo on PATH is rejected")
+    expect_fail(lambda: assert_no_toolchain(parse_probe(clean + "scan_rustc=/opt/rust/rustc\n")),
+                "rustc found by the PATH scan is rejected")
+    expect_fail(lambda: assert_no_toolchain(parse_probe(clean.replace("cargo_home=ABSENT", "cargo_home=PRESENT"))),
+                "a cargo cache in HOME is rejected")
+    expect_fail(lambda: assert_no_toolchain(parse_probe(clean.replace("find_hits=NONE", "find_hits=/root/.cargo/bin/cargo,"))),
+                "a filesystem-wide toolchain hit is rejected")
+
+    # 3. Run / version / nonce assertions, positive then negative.
+    assert_ran("OK\n")
+    assert_version("jack 1.0.0-local+gdeadbeef.20261004\n")
+    assert_nonce("hello M8-abc123 world", "M8-abc123")
+    assert_installed("/work/prefix/bin/jack\n")
+    check(True, "version/nonce/installed positive samples pass")
+    expect_fail(lambda: assert_version("error: no such option\n"), "non-version output is rejected")
+    expect_fail(lambda: assert_nonce("hello M8-zzz999", "M8-abc123"), "a mutated nonce is rejected")
+    expect_fail(lambda: assert_installed(" \n"), "an empty PATH resolution is rejected")
+
+    # 4. Artifact validation: the non-vacuity core -- empty/absent MUST fail.
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td)
+        empty = d / "empty.tar.gz"
+        empty.write_bytes(b"")
+        expect_fail(lambda: validate_artifact(empty), "0-byte artifact is rejected (M5 lesson)")
+        expect_fail(lambda: validate_artifact(d / "does-not-exist.tar.gz"), "absent artifact is rejected")
+
+        nojack = d / "nojack.tar.gz"
+        import io
+        with tarfile.open(nojack, "w:gz") as tar:
+            info = tarfile.TarInfo("install.sh")
+            info.size = 0
+            tar.addfile(info, io.BytesIO(b""))
+        expect_fail(lambda: validate_artifact(nojack), "artifact without 'jack' is rejected")
+
+        noinst = d / "noinst.tar.gz"
+        with tarfile.open(noinst, "w:gz") as tar:
+            info = tarfile.TarInfo("jack")
+            info.size = 4
+            tar.addfile(info, io.BytesIO(b"\x7fELF"))
+        expect_fail(lambda: validate_artifact(noinst), "artifact without an installer is rejected")
+
+        good = d / "good.tar.gz"
+        with tarfile.open(good, "w:gz") as tar:
+            for name, payload in (("jack", b"\x7fELFxxxx"), ("install.sh", b"#!/bin/sh\n")):
+                info = tarfile.TarInfo(name)
+                info.size = len(payload)
+                tar.addfile(info, io.BytesIO(payload))
+        result = validate_artifact(good)
+        check(result["size"] > 0 and len(result["sha256"]) == 64,
+              "valid artifact passes and its SHA-256 is recorded")
+
+    print("SELF-TEST " + ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------------------------
+# Live gate
+# --------------------------------------------------------------------------------------
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def pick_engine() -> str:
+    env = os.environ.get(ENGINE_ENV)
+    if env:
+        if shutil.which(env):
+            return env
+        raise GateFail(f"{ENGINE_ENV}={env} is not on PATH")
+    for cand in ("docker", "podman"):
+        if shutil.which(cand):
+            return cand
+    raise GateFail(
+        "no container engine found (need docker or podman); this gate must run a REAL "
+        "container -- an in-process check cannot prove the absence of a toolchain"
+    )
+
+
+def engine_version(engine: str) -> str:
+    try:
+        out = subprocess.run([engine, "version", "--format", "{{.Server.Version}}"],
+                             capture_output=True, text=True, timeout=30)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return subprocess.run([engine, "--version"], capture_output=True, text=True).stdout.strip()
+
+
+def image_digest(engine: str, image: str) -> str:
+    for fmt in ("{{index .RepoDigests 0}}", "{{.Id}}"):
+        out = subprocess.run([engine, "image", "inspect", "--format", fmt, image],
+                             capture_output=True, text=True)
+        if out.returncode != 0:
+            raise GateFail(f"cannot inspect image {image!r}: {out.stderr.strip()}")
+        digest = out.stdout.strip()
+        if digest:
+            return digest
+    raise GateFail(f"image {image!r} has no digest/id")
+
+
+def resolve_artifact(args: argparse.Namespace, scratch: Path) -> Path:
+    if args.artifact:
+        return Path(args.artifact)
+    env_path = os.environ.get("JACK_ARTIFACT")
+    if env_path:
+        return Path(env_path)
+    url = os.environ.get("JACK_ARTIFACT_URL")
+    if url:
+        dest = scratch / Path(url).name
+        out = subprocess.run(["curl", "-fsSL", "-o", str(dest), url],
+                             capture_output=True, text=True)
+        if out.returncode != 0:
+            raise GateFail(f"failed to download artifact from {url}: {out.stderr.strip()}")
+        return dest
+    raise GateFail(
+        "no artifact: set JACK_ARTIFACT (or JACK_ARTIFACT_URL, or pass --artifact). This gate "
+        "consumes the #99 release tarball; it cannot PASS without one"
+    )
+
+
+# The script the container runs. Kept dependency-light: only tools present in debian:bookworm-slim
+# (sh, tar, find). All PASS/FAIL judgement happens on the host; this only records observations.
+CONTAINER_SCRIPT = r"""set -eu
+cd /work
+rm -rf src prefix out
+mkdir -p src prefix out
+
+# --- toolchain-absence probe (judged on the host) -------------------------------------
+{
+  echo "probe_home=$HOME"
+  for t in cargo rustc rustup; do
+    p="$(command -v "$t" 2>/dev/null || true)"
+    echo "path_$t=${p:-ABSENT}"
+  done
+  IFS=:
+  for d in $PATH; do
+    for t in cargo rustc rustup; do
+      [ -e "$d/$t" ] && echo "scan_$t=$d/$t"
+    done
+  done
+  unset IFS
+  if [ -e "$HOME/.cargo" ];  then echo "cargo_home=PRESENT"; else echo "cargo_home=ABSENT";  fi
+  if [ -e "$HOME/.rustup" ]; then echo "rustup_home=PRESENT"; else echo "rustup_home=ABSENT"; fi
+  found="$(find / -xdev \( -name cargo -o -name rustc -o -name rustup \) 2>/dev/null | head -20 || true)"
+  if [ -n "$found" ]; then echo "find_hits=$(echo "$found" | tr '\n' ',')"; else echo "find_hits=NONE"; fi
+} > out/probe.txt
+
+# --- extract + locate (the artifact is the single input) -------------------------------
+tar -xzf "$ARTIFACT" -C src
+JACK_BIN="$(find src -type f -name jack | head -1)"
+INSTALLER="$(find src -type f \( -name install.sh -o -name install \) | head -1)"
+[ -n "$JACK_BIN" ] || { echo "ARTIFACT_MISSING_JACK" >&2; exit 21; }
+[ -n "$INSTALLER" ] || { echo "ARTIFACT_MISSING_INSTALLER" >&2; exit 22; }
+printf 'jack=%s\ninstaller=%s\n' "$JACK_BIN" "$INSTALLER" > out/layout.txt
+cp "$JACK_BIN" out/jack.extracted
+
+# --- install via the artifact's own installer, then run the INSTALLED binary ------------
+PREFIX="$PREFIX" sh "$INSTALLER" > out/install.txt 2>&1
+export PATH="$PREFIX/bin:$PATH"
+command -v jack > out/jack.path 2>&1
+jack --version > out/version.txt 2>&1
+jack -p "$PROMPT" > out/turn.txt 2> out/turn.err
+echo OK > out/ran
+"""
+
+
+def run_live(args: argparse.Namespace) -> int:
+    engine = pick_engine()
+    image = os.environ.get("M8_IMAGE", DEFAULT_IMAGE)
+    gateway = os.environ.get("M8_GATEWAY_URL") or os.environ.get("ANTHROPIC_BASE_URL")
+    if not gateway:
+        raise GateFail(
+            "no gateway: set ANTHROPIC_BASE_URL (or M8_GATEWAY_URL). The gate requires one real "
+            "-p turn; it does not skip it"
+        )
+
+    scratch = Path(tempfile.mkdtemp(prefix="m8-gate-"))
+    try:
+        artifact = resolve_artifact(args, scratch)
+        info = validate_artifact(artifact)                       # A1
+        print(f"artifact: {info['path']} ({info['size']} bytes) sha256={info['sha256']}")
+        print(f"engine:   {engine} {engine_version(engine)}")
+        print(f"image:    {image} digest={image_digest(engine, image)}")
+        print(f"gateway:  {gateway}")
+        print(f"scratch:  {scratch}")
+
+        prompts = (scratch / "prompt.txt")
+        nonce = NONCE_PREFIX + secrets.token_hex(6)
+        prompt = f"Reply with exactly this token and nothing else: {nonce}"
+        prompts.write_text(prompt)
+
+        script = scratch / "run-in-container.sh"
+        script.write_text(CONTAINER_SCRIPT)
+
+        env_args = []
+        for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_MODEL"):
+            if key in os.environ:
+                env_args += ["-e", f"{key}={os.environ[key]}"]
+        if "ANTHROPIC_BASE_URL" not in os.environ:
+            env_args += ["-e", f"ANTHROPIC_BASE_URL={gateway}"]
+
+        cmd = [
+            engine, "run", "--rm", "--network", "host",
+            "-v", f"{scratch}:/work", "-w", "/work",
+            "-e", f"PROMPT={prompt}", "-e", "PREFIX=/work/prefix",
+            "-e", f"ARTIFACT=/work/{artifact.name}",
+            *env_args,
+            image, "sh", "/work/run-in-container.sh",
+        ]
+        # Docker bind-mounts dirs, not single files; copy the artifact under its own name so it
+        # is visible at /work/<name> inside the container.
+        if artifact.resolve().parent != scratch.resolve():
+            shutil.copy2(artifact, scratch / artifact.name)
+
+        print("running container (install + one real -p turn) ...")
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=float(os.environ.get("M8_GATE_TIMEOUT", "240")))
+        if proc.stdout.strip():
+            print(proc.stdout.strip())
+        if proc.returncode != 0 and proc.stderr.strip():
+            print(proc.stderr.strip(), file=sys.stderr)
+
+        out = scratch / "out"
+
+        def read(name: str) -> str:
+            p = out / name
+            return p.read_text(errors="replace") if p.is_file() else ""
+
+        probe_text = read("probe.txt")
+        if not probe_text:
+            raise GateFail(
+                f"container wrote no probe.txt (exit {proc.returncode}); install/run did not "
+                f"reach the probe stage (kept: {scratch})"
+            )
+        assert_no_toolchain(parse_probe(probe_text))             # A3
+
+        extracted = out / "jack.extracted"
+        if not extracted.is_file() or extracted.stat().st_size == 0:
+            raise GateFail(f"container did not copy out the shipped 'jack' binary (kept: {scratch})")
+        assert_static_x86_64(parse_elf(extracted.read_bytes()))  # A2
+
+        if not read("install.txt") and not (scratch / "prefix" / "bin" / "jack").exists():
+            raise GateFail(
+                f"installer produced no install log and no prefix binary (exit {proc.returncode}; "
+                f"kept: {scratch})"
+            )
+        assert_installed(read("jack.path"))                      # A4
+        assert_version(read("version.txt"))                     # A4
+        assert_ran(read("ran"))                                 # sentinel
+        assert_nonce(read("turn.txt"), nonce)                   # A5
+
+        print(f"image digest (recorded): {image_digest(engine, image)}")
+        print(f"artifact sha256 (recorded): {info['sha256']}")
+        print(f"nonce echoed: {nonce}")
+        print("M8 CLEAN-CONTAINER GATE: PASS")
+        if not args.keep:
+            shutil.rmtree(scratch, ignore_errors=True)
+        else:
+            print(f"kept: {scratch}")
+        return 0
+    except Exception:
+        if not args.keep:
+            print(f"(scratch kept on failure: {scratch})", file=sys.stderr)
+            args.keep = True
+        raise
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="M8 clean-container install gate (#97)")
+    ap.add_argument("--artifact", help="path to the #99 release tarball (else $JACK_ARTIFACT)")
+    ap.add_argument("--keep", action="store_true", help="keep the scratch dir for inspection")
+    ap.add_argument("--self-test", action="store_true", help="CI-safe assertion self-check")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+    try:
+        return run_live(args)
+    except GateFail as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired:
+        print("FAIL: container timed out (see M8_GATE_TIMEOUT)", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -60,6 +60,19 @@ m6-peer-gate-selftest:
   script:
     - bash ops/m6-peer-gate.sh --self-test
 
+# M8 clean-container install gate runner self-test (#97). The LIVE gate needs a container engine,
+# the #99 release artifact and the local gateway, so it is run by the architect out-of-band; CI
+# EXECUTES `--self-test`, which exercises the ELF reader (static x86-64 accepted, PT_INTERP /
+# wrong-arch rejected), the toolchain-absence probe parser (cargo/rustc/cargo-cache/find leaks all
+# rejected), the artifact validator (a 0-byte or absent artifact FAILS -- the M5 zero-byte lesson)
+# and the run/version/nonce assertions with positive AND negative samples -- proving the gate
+# cannot pass vacuously. Stdlib-only python3; no Cargo.toml guard.
+m8-clean-container-gate-selftest:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash ops/m8-clean-container-gate.sh --self-test
+
 .cargo-job:
   image: rust:1-bookworm
   rules:
