@@ -3,21 +3,26 @@
 //! Parses argv and wires the pieces together into a running agent (plan §5: `jack-cli`
 //! owns "arg parsing, wiring, entrypoint -> `jack`").
 //!
-//! The argument surface is pinned by `docs/spec/core/cli-surface.md` (issue #1) and graded
-//! against `conformance/fixtures/core/`. Jack uses `clap`, but the *observable* strings are
-//! the contract (§6): the reference's diagnostics (`error: unknown option '…'`,
-//! `error: option '…' argument missing`, `… Allowed choices are …`) are reproduced here by
-//! mapping `clap`'s error kinds, not by accepting `clap`'s own wording.
+//! The argument surface is pinned by `docs/spec/core/cli-surface.md` and graded against
+//! `conformance/fixtures/core/`. Jack uses `clap`, but the *observable* strings are the
+//! contract (§6), so `clap`'s error kinds are mapped to the reference's wording.
+//!
+//! `jack -p "<prompt>"` drives one turn end to end (M1) — see [`turn`], compiled under the
+//! `live-transport` feature (it needs `reqwest`; the fleet's rustc-1.87 default build stays
+//! green without it).
 //!
 //! ## Clean-room note
 //!
-//! The grammar is reproduced from the captured fixtures and spec page, never from the
-//! reference source tree.
+//! The grammar and the turn's behavior are reproduced from the captured fixtures and spec
+//! pages, never from the reference source tree.
 
 use std::process::ExitCode;
 
 use clap::error::{ContextKind, ErrorKind};
 use clap::{ArgAction, Parser};
+
+#[cfg(feature = "live-transport")]
+mod turn;
 
 /// Jack — a clean-room, provider-agnostic agentic CLI.
 #[derive(Debug, Parser)]
@@ -47,15 +52,16 @@ struct Cli {
     prompt: Option<String>,
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     match Cli::try_parse() {
-        Ok(cli) => run(cli),
+        Ok(cli) => run(cli).await,
         Err(err) => report(err),
     }
 }
 
 /// Carry out a parsed invocation.
-fn run(cli: Cli) -> ExitCode {
+async fn run(cli: Cli) -> ExitCode {
     if cli.version {
         // Jack stamps its own version; byte-exact build-stamp parity is M8 (fixture pending).
         println!("jack {}", env!("CARGO_PKG_VERSION"));
@@ -71,15 +77,33 @@ fn run(cli: Cli) -> ExitCode {
         }
     }
 
-    // The turn itself is wired in with the live streamed path (M1 #29/#33).
-    let _ = (cli.print, cli.model, cli.prompt);
-    ExitCode::SUCCESS
+    let Some(prompt) = cli.prompt else {
+        // No prompt: the interactive (no-`-p`) path is the TUI's, not yet built at M1.
+        return ExitCode::SUCCESS;
+    };
+    let format = cli.output_format.clone().unwrap_or_else(|| "text".into());
+    let model = cli.model.clone();
+
+    #[cfg(feature = "live-transport")]
+    {
+        let _ = cli.print;
+        turn::run_turn(&prompt, &format, model.as_deref()).await
+    }
+
+    #[cfg(not(feature = "live-transport"))]
+    {
+        let _ = (prompt, format, model, cli.print);
+        eprintln!(
+            "error: this build was compiled without the live provider transport; \
+             rebuild with `--features live-transport`"
+        );
+        ExitCode::from(1)
+    }
 }
 
 /// Translate a `clap` parse failure into the reference's observable diagnostic (§6).
 fn report(err: clap::Error) -> ExitCode {
     match err.kind() {
-        // `--help` / `-h` (and help-on-missing) are not failures: print and exit 0.
         ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
             let _ = err.print();
             ExitCode::SUCCESS
@@ -92,7 +116,6 @@ fn report(err: clap::Error) -> ExitCode {
             eprintln!("error: unknown option '{arg}'");
             ExitCode::from(1)
         }
-        // An option that needs a value and got none (`--model` with nothing after it).
         ErrorKind::InvalidValue | ErrorKind::WrongNumberOfValues => {
             let arg = err
                 .get(ContextKind::InvalidArg)

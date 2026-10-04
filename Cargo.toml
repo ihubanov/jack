@@ -25,7 +25,9 @@ publish = false
 # Jack crates. Path deps may only name crates that exist in this tree; the glob
 # above is what admits new members, so this list stays short.
 jack-core = { path = "crates/jack-core" }
+jack-perm = { path = "crates/jack-perm" }
 jack-provider = { path = "crates/jack-provider" }
+jack-tools = { path = "crates/jack-tools" }
 
 # Third-party pins, shared so members agree on versions (plan §6.1).
 async-trait = "0.1"

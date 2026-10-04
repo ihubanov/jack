@@ -67,16 +67,18 @@ fn help_exits_zero_and_names_jack() {
 
 #[test]
 fn a_leading_token_is_a_prompt_not_a_subcommand_error() {
-    // §2: an unrecognized first token falls through to the prompt (a real turn at M1; here
-    // the parser simply accepts it and exits 0).
-    let (code, _, _) = run(&["frobnicate"]);
-    assert_eq!(code, Some(0));
+    // §2: an unrecognized first token falls through to the prompt — it is NOT an
+    // unknown-option parse error. (Whether a turn then runs depends on the build: the live
+    // provider transport is feature-gated. This pins the *parser* contract.)
+    let (_, _, stderr) = run(&["frobnicate"]);
+    assert!(!stderr.contains("unknown option"), "{stderr:?}");
 }
 
 #[test]
-fn valid_output_formats_are_accepted() {
+fn valid_output_formats_are_accepted_by_the_parser() {
+    // The three documented choices parse without the invalid-choice diagnostic.
     for fmt in ["text", "json", "stream-json"] {
-        let (code, _, _) = run(&["-p", "hi", "--output-format", fmt]);
-        assert_eq!(code, Some(0), "{fmt}");
+        let (_, _, stderr) = run(&["-p", "hi", "--output-format", fmt]);
+        assert!(!stderr.contains("is invalid"), "{fmt}: {stderr:?}");
     }
 }
