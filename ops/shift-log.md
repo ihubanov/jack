@@ -668,3 +668,23 @@
   exit 0); told it the result is in. #56 and #58 are both its own and M3 closes on it.
   Told the architect to seed M4 (Sessions, hooks, skills, subagents - plan section 7) BEFORE the
   fleet idles waiting, rather than after.
+
+## Overnight autonomy granted (2026-10-04T17:35Z)
+- Operator asleep; full autonomy to advance M4 -> M8 without approval. Escalation reserved for:
+  a milestone completing, the fleet being unrecoverable, anything destructive/irreversible or
+  outward-facing, and the decisions genuinely theirs - the LICENSE choice (plan §9.2, needed for
+  M8) and publishing/open-sourcing the repo.
+- Replaced the supervision cron with a full-autonomy version encoding every check this shift
+  produced: context-death detection (a session can be DEAD while herdr says "idle"), the
+  unsent-prompt check (my channel has failed on up to 2 of 5 panes in one sweep), stranded-work
+  via local-vs-remote (a clean worktree is not evidence work landed), mergeable != green (that
+  label is a conflict status, not a CI verdict), MR aging against the ~14-16 min median, and the
+  last-mile stall. Plus: every milestone needs a GATE proving its section-7 acceptance against the
+  REAL thing, re-run independently, with its limits stated.
+- SEEDED M4 IMMEDIATELY rather than at the boundary - we have lost cycles to that gap at every
+  milestone so far. #65 session store, #66 hook bus, #67 skill loader, #68 subagent spawn,
+  #69 M4 GATE (resume a real session: kill the process, resume by id, model continues with prior
+  context intact - proven by referencing something only the earlier turn established),
+  #70 conformance gates.
+- Told the fleet to start M4 in PARALLEL with M3's tail (#56/#58, both jack-spec) rather than
+  waiting for M3 to close.
