@@ -1,0 +1,8 @@
+# M5 gate keystroke script (#78) — the SAME session is run through the reference and Jack.
+# Consumed by side_by_side.py --run, which passes it to capture_tui.py (#72).
+#
+# key = value  (comments and blanks ignored)
+input = use the Bash tool to run echo tui-probe
+seconds = 30
+# default (not bypass) keeps the permission gate live so a dialog can appear (#75/#72 §5).
+permission_mode = default
