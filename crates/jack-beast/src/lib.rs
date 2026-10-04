@@ -1,0 +1,63 @@
+//! # jack-beast — the beast/SAGE **client** seam (issue #93)
+//!
+//! This crate reproduces the **client** half of the beast/SAGE contract pinned by
+//! `docs/spec/beast/sage-client.md` (#91), grounded in the M0 capture
+//! `docs/spec/beast/beast-sage-bridges.md` (#11):
+//!
+//! - **Recall** — [`RecallRequest`] / [`RecallEnvelope`] / [`MemoryRecord`], with the node's
+//!   confidence floor and the count it withheld (§2), plus an explicit
+//!   [empty-vs-broken discriminator](RecallOutcome).
+//! - **Record** — [`RememberRequest`] and the *staged* result [`StagedRecord`] (§3). Recording
+//!   is turn-scoped and verification-gated.
+//! - **Fitness** — [`ReflectRequest`], the per-task two-sided reflection (§4).
+//! - **Curator** — [`BacklogRequest`] / [`TaskRequest`] over the SAGE kanban (§5);
+//!   `sage_backlog` returns only the calling agent's tasks.
+//! - **Hook wiring** — [`BeastSage`] drives the client from the `jack-hooks` lifecycle
+//!   ([`BeastSage::dispatch`]): `SessionStart` prefetches committed memories (a session starts
+//!   warm), the per-turn path recalls mid-turn, and `Stop` submits the reflection + reconciles
+//!   the board (§6).
+//!
+//! ## What is deliberately NOT here
+//!
+//! - **The wire to the SAGE node.** Spec §7: the exact RPC is *not captured* — `SAGE_API_URL`
+//!   answers `/health` + `/ui/`, but flat `/v1/recall` is 404 and "the client does not use a
+//!   flat REST path". So there is **no invented HTTP transport** here. The node RPC is the
+//!   [`SageTransport`] seam: a caller injects the real transport once the RPC is observed.
+//! - **The committed `sage_remember` response.** Only the *staging* shape is observed (§3); a
+//!   real commit mutates shared memory and was deliberately not exercised. [`StagedRecord`] is
+//!   the authoritative client-side result; the commit response is held.
+//! - **The fitness aggregate / ratchet**, the **curator sub-agent's decision logic**, and
+//!   **federation** — banner-described or schema-only, not observed (§4–§7).
+//!
+//! ## Empty vs broken (the gate-vacuity guard)
+//!
+//! A recall that returns **nothing** is ambiguous, and the M5 gate once scored parity against a
+//! zero-byte capture. So recall never collapses "nothing" into one value:
+//!
+//! | Caller sees | Meaning |
+//! |---|---|
+//! | `Err(SageError::…)` | **BROKEN / unreachable** — the node could not be asked |
+//! | `Ok(RecallOutcome::Empty)` | node answered; **no data exists** for the query |
+//! | `Ok(RecallOutcome::Withheld)` | node answered; **data exists** but sits below the floor |
+//! | `Ok(RecallOutcome::Records)` | node answered; **data returned** |
+//!
+//! Whenever data **exists** (records returned, or matches withheld by the floor), the rendered
+//! context carries [`MEMORY_SENTINEL`]; an empty store carries no sentinel and is a distinct
+//! `Ok`, never an error. See [`RecallOutcome::sentinel`] and [`RecallOutcome::has_data`].
+
+#![deny(missing_docs)]
+
+mod client;
+mod hooks;
+mod request;
+mod response;
+
+pub use client::{SageClient, SageError, SageTransport};
+pub use hooks::{BeastSage, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
+pub use request::{
+    BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,
+    TaskRequest, TaskStatus, TurnRequest,
+};
+pub use response::{
+    MemoryRecord, RecallEnvelope, RecallOutcome, RecallStatus, StagedRecord, MEMORY_SENTINEL,
+};
