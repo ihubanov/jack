@@ -1,0 +1,23 @@
+# jack-tools — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate
+# is picked up as a member automatically. Until that root exists, this builds standalone.
+# Versions are pinned locally (not inherited via `workspace = true`) so the crate can be
+# checked on its own; the root's [workspace.dependencies] may later supersede them.
+
+[package]
+name = "jack-tools"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Jack's Tool seam: the Tool trait, tool context, and outcome types that every built-in and every MCP tool implements uniformly (plan §5)."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# Only so the async `Tool::call` path can be exercised in tests.
+tokio = { version = "1", features = ["macros", "rt"] }
