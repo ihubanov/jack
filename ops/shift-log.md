@@ -26,3 +26,13 @@
   defaultMode=bypassPermissions. Scope is bounded: each session edits only inside its own
   worktree, main stays hook-protected, and the clean-room guard is a hook so it still denies
   reference-tree reads.
+- 06:42Z FIRST ARTIFACTS - the structure produces output.
+  * jack-spec ee45ee1: docs/spec/core/cli-surface.md (48-option table, subcommands, exit codes,
+    byte-exact diagnostics) + 4 conformance fixtures + 9 provenance rows, every one citing an
+    EXECUTION, not source. Clean-room discipline held.
+    Two real findings of its own: run.sh suppresses the CLI's stderr (so the entrypoint, not the
+    launcher, is the oracle for parser diagnostics), and the reference had drifted off the pin -
+    it re-pinned reference.lock to 77c0428.
+  * jack-tui f8d7826: Ui trait + HeadlessUi, deliberately a leaf crate so core can hold
+    Arc<dyn Ui>.
+  Not yet: no pushed branches, no MRs. Both told to push + open MRs.
