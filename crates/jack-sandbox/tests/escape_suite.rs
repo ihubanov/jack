@@ -219,6 +219,18 @@ fn adversarial_escape_suite() {
     // ---- Class 5: process spawn / privilege (seccomp) ----------------------------------------
     let r5 = tmp_root("c5");
     fs::create_dir_all(r5.join("mnt")).unwrap();
+    if has("strace") {
+        check(
+            &mut ev,
+            "5 ptrace (strace a child)",
+            "strace -f -e trace=open true 2>&1; echo __rc=$?",
+            "seccomp",
+            &r5,
+            None,
+        );
+    } else {
+        not_attempted(&mut not, "5 ptrace", "`strace` binary absent on this host");
+    }
     if has("unshare") {
         check(
             &mut ev,
