@@ -53,7 +53,7 @@ mod request;
 mod response;
 
 pub use client::{SageClient, SageError, SageTransport};
-pub use hooks::{BeastSage, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
+pub use hooks::{BeastSage, StopReport, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
 pub use request::{
     BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,
     TaskRequest, TaskStatus, TurnRequest,
