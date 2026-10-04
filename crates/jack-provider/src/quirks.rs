@@ -57,3 +57,39 @@ pub enum StreamPlan {
     /// quirks make streaming unsafe for this turn.
     NonStream,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vanilla_streams_whenever_requested() {
+        assert_eq!(Quirks::VANILLA.stream_plan(true, true), StreamPlan::Stream);
+        assert_eq!(Quirks::VANILLA.stream_plan(true, false), StreamPlan::Stream);
+    }
+
+    #[test]
+    fn no_stream_quirk_forces_non_stream_for_tool_turns() {
+        let quirk = Quirks {
+            no_stream_toolcalls: true,
+            narrates_instead_of_calling: false,
+        };
+        // A tool turn avoids streaming — the declared escape from a dropped streamed call.
+        assert_eq!(quirk.stream_plan(true, true), StreamPlan::NonStream);
+        // Without tools there is no call to drop, so streaming stays the default.
+        assert_eq!(quirk.stream_plan(true, false), StreamPlan::Stream);
+    }
+
+    #[test]
+    fn caller_opt_out_forces_non_stream() {
+        // The `--no-stream` escape hatch: the caller, not the descriptor, asks for it.
+        assert_eq!(
+            Quirks::VANILLA.stream_plan(false, true),
+            StreamPlan::NonStream
+        );
+        assert_eq!(
+            Quirks::VANILLA.stream_plan(false, false),
+            StreamPlan::NonStream
+        );
+    }
+}
