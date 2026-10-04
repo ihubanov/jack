@@ -1,0 +1,405 @@
+//! The **reference `stream-json` vocabulary** — the shapes `jack -p --output-format
+//! stream-json` must emit, pinned from the running reference by `docs/spec/tui/stream-json.md`
+//! (#20) and its fixtures (`conformance/fixtures/tui/stream-json.jsonl`).
+//!
+//! This module owns only the *serialization* of that vocabulary. It reproduces **observable
+//! output**, not reference source: every field name, nesting, and ordering here is taken from
+//! the captured fixture, not from any reference implementation.
+//!
+//! The renderer ([`crate::headless::HeadlessUi`]) maps Jack's own [`crate::UiEvent`] stream onto
+//! these shapes: `system`/`init` once, an `assistant` message per turn, a terminal `result`.
+//! Per-run values that the fixture shows as variable (ids, timings, token/cost counts) are
+//! supplied by the caller or defaulted; only the **shape** is contractual.
+
+use crate::StopReason;
+use serde::Serialize;
+use std::collections::BTreeMap;
+
+/// One entry of `system/init`'s `mcp_servers` array.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct McpServerStatus {
+    /// Server name.
+    pub name: String,
+    /// Connection status (reference shows `"connected"`).
+    pub status: String,
+}
+
+/// One entry of `system/init`'s `plugins` array.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PluginRef {
+    /// Plugin name.
+    pub name: String,
+    /// Filesystem path.
+    pub path: String,
+    /// Source descriptor (e.g. `"jack-dev@jack-local"`).
+    pub source: String,
+}
+
+/// The `system`/`init` preamble — the first line of a `--print` stream.
+///
+/// Field names, types and **serialization order** mirror the reference capture
+/// (`docs/spec/tui/stream-json.md` §4.1). `Jack` fills what it knows; unknowns are empty
+/// vectors / empty strings / `None` rather than invented values.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInit {
+    /// Always `"system"`.
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    /// Always `"init"`.
+    pub subtype: &'static str,
+    /// Current working directory.
+    pub cwd: String,
+    /// Session id (uuid).
+    pub session_id: String,
+    /// Available tool names (built-ins + `mcp__<server>__<tool>`).
+    pub tools: Vec<String>,
+    /// Connected MCP servers.
+    pub mcp_servers: Vec<McpServerStatus>,
+    /// Active model id.
+    pub model: String,
+    /// Permission mode (reference shows `"bypassPermissions"`).
+    #[serde(rename = "permissionMode")]
+    pub permission_mode: String,
+    /// Slash-command names.
+    pub slash_commands: Vec<String>,
+    /// API-key source (reference shows `"none"`).
+    #[serde(rename = "apiKeySource")]
+    pub api_key_source: String,
+    /// Build version string (Jack's own `jack <ver>`).
+    pub claude_code_version: String,
+    /// Output style (reference shows `"default"`).
+    pub output_style: String,
+    /// Agent names.
+    pub agents: Vec<String>,
+    /// Skill names.
+    pub skills: Vec<String>,
+    /// Loaded plugins.
+    pub plugins: Vec<PluginRef>,
+    /// Event uuid.
+    pub uuid: String,
+    /// Messaging socket path, or `None`.
+    pub messaging_socket_path: Option<String>,
+    /// Fast-mode state (reference shows `"off"`).
+    pub fast_mode_state: String,
+}
+
+impl SessionInit {
+    /// A minimal init for a non-interactive `-p` run: the fields Jack always knows, with the
+    /// reference's constant defaults for the rest (`apiKeySource: "none"`, `output_style:
+    /// "default"`, `fast_mode_state: "off"`, `permissionMode: "bypassPermissions"`).
+    pub fn new(
+        cwd: impl Into<String>,
+        session_id: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "system",
+            subtype: "init",
+            cwd: cwd.into(),
+            session_id: session_id.into(),
+            tools: Vec::new(),
+            mcp_servers: Vec::new(),
+            model: model.into(),
+            permission_mode: "bypassPermissions".into(),
+            slash_commands: Vec::new(),
+            api_key_source: "none".into(),
+            claude_code_version: format!("jack {}", env!("CARGO_PKG_VERSION")),
+            output_style: "default".into(),
+            agents: Vec::new(),
+            skills: Vec::new(),
+            plugins: Vec::new(),
+            uuid: String::new(),
+            messaging_socket_path: None,
+            fast_mode_state: "off".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TextBlock {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AssistantUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AssistantMessage {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    content: Vec<TextBlock>,
+    model: String,
+    stop_reason: Option<String>,
+    stop_sequence: Option<String>,
+    usage: AssistantUsage,
+    context_management: Option<serde_json::Value>,
+}
+
+/// The `assistant` message event — one per turn.
+#[derive(Debug, Clone, Serialize)]
+pub struct AssistantEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: AssistantMessage,
+    parent_tool_use_id: Option<String>,
+    session_id: String,
+    uuid: String,
+}
+
+impl AssistantEvent {
+    /// An assistant message carrying a single text block (the turn's accumulated text).
+    pub fn text(
+        text: impl Into<String>,
+        model: impl Into<String>,
+        session_id: impl Into<String>,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "assistant",
+            message: AssistantMessage {
+                id: String::new(),
+                kind: "message",
+                role: "assistant",
+                content: vec![TextBlock {
+                    kind: "text",
+                    text: text.into(),
+                }],
+                model: model.into(),
+                stop_reason: None,
+                stop_sequence: None,
+                usage: AssistantUsage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+                context_management: None,
+            },
+            parent_tool_use_id: None,
+            session_id: session_id.into(),
+            uuid: uuid.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ServerToolUse {
+    web_search_requests: u64,
+    web_fetch_requests: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CacheCreation {
+    ephemeral_1h_input_tokens: u64,
+    ephemeral_5m_input_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ResultUsage {
+    input_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_read_input_tokens: u64,
+    output_tokens: u64,
+    server_tool_use: ServerToolUse,
+    service_tier: String,
+    cache_creation: CacheCreation,
+    inference_geo: String,
+    iterations: Vec<serde_json::Value>,
+    speed: String,
+}
+
+/// The terminal `result` event (`subtype: "success"`), emitted once per run.
+///
+/// Two fields are **deliberately omitted/`null` in M1** because they need pricing data Jack
+/// does not have (documented gap, `docs/spec/tui/stream-json.md` §4.3 + plan §7 M1):
+/// `total_cost_usd` is `null`, and `modelUsage` is omitted entirely. Nothing is fabricated.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResultEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    subtype: String,
+    is_error: bool,
+    duration_ms: u64,
+    duration_api_ms: u64,
+    num_turns: u32,
+    result: String,
+    stop_reason: String,
+    session_id: String,
+    /// `null` in M1 — no pricing table (M1 gap, not a fabricated 0).
+    total_cost_usd: Option<f64>,
+    usage: ResultUsage,
+    /// Omitted when empty (M1) — per-model cost requires pricing Jack lacks.
+    #[serde(rename = "modelUsage", skip_serializing_if = "BTreeMap::is_empty")]
+    model_usage: BTreeMap<String, serde_json::Value>,
+    permission_denials: Vec<serde_json::Value>,
+    fast_mode_state: String,
+    uuid: String,
+}
+
+impl ResultEvent {
+    /// The terminal result for a run. `result` echoes the final assistant text; token usage
+    /// comes from the caller (the assembled turn). Cost fields are left `null`/omitted (M1 gap).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_run(
+        session_id: impl Into<String>,
+        result: impl Into<String>,
+        stop_reason: StopReason,
+        num_turns: u32,
+        duration_ms: u64,
+        usage: crate::RunUsage,
+        uuid: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: "result",
+            subtype: "success".into(),
+            is_error: false,
+            duration_ms,
+            duration_api_ms: 0,
+            num_turns,
+            result: result.into(),
+            stop_reason: stop_reason_str(stop_reason).into(),
+            session_id: session_id.into(),
+            total_cost_usd: None,
+            usage: ResultUsage {
+                input_tokens: usage.input_tokens,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                output_tokens: usage.output_tokens,
+                server_tool_use: ServerToolUse {
+                    web_search_requests: 0,
+                    web_fetch_requests: 0,
+                },
+                service_tier: "standard".into(),
+                cache_creation: CacheCreation {
+                    ephemeral_1h_input_tokens: 0,
+                    ephemeral_5m_input_tokens: 0,
+                },
+                inference_geo: String::new(),
+                iterations: Vec::new(),
+                speed: "standard".into(),
+            },
+            model_usage: BTreeMap::new(),
+            permission_denials: Vec::new(),
+            fast_mode_state: "off".into(),
+            uuid: uuid.into(),
+        }
+    }
+}
+
+/// Serialize a `system`/`init` line to a JSON object (no trailing newline).
+pub fn system_init(init: &SessionInit) -> serde_json::Result<String> {
+    serde_json::to_string(init)
+}
+
+/// The reference's terminal `stop_reason` string for a Jack [`StopReason`].
+pub fn stop_reason_str(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::EndTurn => "end_turn",
+        StopReason::MaxTokens => "max_tokens",
+        StopReason::StopSequence => "stop_sequence",
+        StopReason::ToolUse => "tool_use",
+        StopReason::Interrupted => "interrupted",
+        StopReason::Error => "error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The key set of `system/init` as pinned by the fixture (docs/spec/tui/stream-json.md §4.1).
+    const INIT_KEYS: &[&str] = &[
+        "type",
+        "subtype",
+        "cwd",
+        "session_id",
+        "tools",
+        "mcp_servers",
+        "model",
+        "permissionMode",
+        "slash_commands",
+        "apiKeySource",
+        "claude_code_version",
+        "output_style",
+        "agents",
+        "skills",
+        "plugins",
+        "uuid",
+        "messaging_socket_path",
+        "fast_mode_state",
+    ];
+
+    #[test]
+    fn init_matches_reference_key_set_and_order() {
+        let init = SessionInit::new("/w", "sid", "m");
+        // Order is contractual (§4.1); struct `to_string` preserves declaration order, whereas
+        // `to_value` re-sorts keys (serde_json's default map). Assert order via the raw string.
+        let s = serde_json::to_string(&init).unwrap();
+        assert!(
+            s.starts_with(r#"{"type":"system","subtype":"init","cwd":"/w","session_id":"sid","#),
+            "reference field order: {s}"
+        );
+        // And assert the full key set is exactly the pinned set.
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        let mut got: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        got.sort();
+        let mut want: Vec<String> = INIT_KEYS.iter().map(|k| (*k).to_string()).collect();
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(v["type"], "system");
+        assert_eq!(v["subtype"], "init");
+        assert_eq!(v["permissionMode"], "bypassPermissions");
+        assert_eq!(v["apiKeySource"], "none");
+    }
+
+    #[test]
+    fn assistant_matches_reference_shape() {
+        let ev = AssistantEvent::text("hi", "m", "sid", "u");
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "assistant");
+        assert_eq!(v["message"]["type"], "message");
+        assert_eq!(v["message"]["role"], "assistant");
+        assert_eq!(v["message"]["content"][0]["type"], "text");
+        assert_eq!(v["message"]["content"][0]["text"], "hi");
+        assert_eq!(v["parent_tool_use_id"], serde_json::Value::Null);
+        assert_eq!(
+            v["message"]["usage"]["input_tokens"], 0,
+            "usage present in reference shape"
+        );
+    }
+
+    #[test]
+    fn result_matches_reference_shape_and_documents_m1_gaps() {
+        let ev = ResultEvent::from_run(
+            "sid",
+            "hi",
+            StopReason::EndTurn,
+            1,
+            42,
+            crate::RunUsage {
+                input_tokens: 10,
+                output_tokens: 2,
+            },
+            "u",
+        );
+        let v = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["type"], "result");
+        assert_eq!(v["subtype"], "success");
+        assert_eq!(v["is_error"], false);
+        assert_eq!(v["stop_reason"], "end_turn");
+        assert_eq!(v["result"], "hi");
+        assert_eq!(v["duration_ms"], 42);
+        assert_eq!(v["usage"]["input_tokens"], 10);
+        assert_eq!(v["usage"]["output_tokens"], 2);
+        assert!(v["usage"]["server_tool_use"]["web_search_requests"].is_number());
+        assert!(v["permission_denials"].is_array());
+        // M1 gaps: no pricing surface → null cost, omitted modelUsage (not fabricated 0).
+        assert_eq!(v["total_cost_usd"], serde_json::Value::Null);
+        assert!(v.get("modelUsage").is_none(), "modelUsage omitted in M1");
+    }
+}

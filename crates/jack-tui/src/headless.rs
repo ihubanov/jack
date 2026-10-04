@@ -3,7 +3,15 @@
 //! It is the reason the core is never blocked on the terminal UI (§6.3). It renders
 //! [`UiEvent`]s to stdout and never waits for a human: input comes from a scripted
 //! queue, and permission is answered from policy.
+//!
+//! Two output formats:
+//! - [`OutputFormat::Text`] — human-readable one-liners.
+//! - [`OutputFormat::StreamJson`] — the **reference** `--output-format stream-json` vocabulary
+//!   (`system/init` → `assistant` → `result`), pinned by `docs/spec/tui/stream-json.md` (#20) and
+//!   serialized by [`crate::stream_json`]. This is the non-interactive machine output that
+//!   `jack -p --output-format stream-json` emits.
 
+use crate::stream_json::{self, AssistantEvent, ResultEvent, SessionInit};
 use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
 use async_trait::async_trait;
 use std::io::{self, Write};
@@ -15,8 +23,9 @@ pub enum OutputFormat {
     /// Human-readable text: assistant deltas stream verbatim, other events as one-liners.
     #[default]
     Text,
-    /// One JSON object per line (`--output-format stream-json`, §4.5). Every
-    /// [`UiEvent`] is emitted as its tagged-serde encoding.
+    /// One JSON object per line in the **reference** `stream-json` vocabulary
+    /// (`docs/spec/tui/stream-json.md` §2–§4): a `system`/`init` preamble, one `assistant`
+    /// message per turn, and a terminal `result`.
     StreamJson,
 }
 
@@ -45,6 +54,15 @@ pub struct HeadlessUi {
     inputs: Mutex<Vec<InputEvent>>,
     /// A sink for the rendered bytes; defaults to stdout, overridable for tests.
     out: Mutex<Box<dyn Write + Send>>,
+    /// `stream-json` session preamble, emitted as the first line. `None` for the text format
+    /// or when the caller does not supply one.
+    init: Option<SessionInit>,
+    /// Whether the `system/init` line has been written yet.
+    init_written: Mutex<bool>,
+    /// Accumulates [`UiEvent::AssistantTextDelta`] text until the message completes.
+    assistant_buf: Mutex<String>,
+    /// Monotonic source for per-event ids (`uuid`, message `id`).
+    seq: Mutex<u64>,
 }
 
 impl HeadlessUi {
@@ -56,6 +74,22 @@ impl HeadlessUi {
             permission: HeadlessPermission::DenyAll,
             inputs: Mutex::new(Vec::new()),
             out: Mutex::new(Box::new(io::stdout())),
+            init: None,
+            init_written: Mutex::new(false),
+            assistant_buf: Mutex::new(String::new()),
+            seq: Mutex::new(0),
+        }
+    }
+
+    /// A headless renderer in the reference `stream-json` format, with the `system`/`init`
+    /// preamble supplied by the caller (the `-p` path knows cwd/model/tools/session id).
+    ///
+    /// The `system`/`init` line is written lazily, immediately before the first emitted event,
+    /// so a run with no events still produces no output.
+    pub fn stream_json(init: SessionInit) -> Self {
+        Self {
+            init: Some(init),
+            ..Self::new(OutputFormat::StreamJson)
         }
     }
 
@@ -79,37 +113,122 @@ impl HeadlessUi {
         self
     }
 
-    fn render(&self, event: &UiEvent) -> io::Result<()> {
+    fn model(&self) -> String {
+        self.init
+            .as_ref()
+            .map(|i| i.model.clone())
+            .unwrap_or_default()
+    }
+
+    fn session_id(&self) -> String {
+        self.init
+            .as_ref()
+            .map(|i| i.session_id.clone())
+            .unwrap_or_default()
+    }
+
+    /// The next per-event id. Deterministic (a counter), so tests are stable.
+    fn next_id(&self) -> String {
+        let mut n = self.seq.lock().unwrap();
+        *n += 1;
+        format!("jack-{:08x}", *n)
+    }
+
+    /// Write one already-serialized JSON line plus a trailing newline, and flush.
+    fn write_line(&self, line: &str) {
         let mut out = self.out.lock().unwrap();
-        match self.format {
-            OutputFormat::StreamJson => {
-                serde_json::to_writer(&mut *out, event).map_err(io::Error::other)?;
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+    }
+
+    /// Render one [`UiEvent`] to the reference `stream-json` vocabulary.
+    fn emit_stream_json(&self, event: &UiEvent) {
+        // The `system`/`init` preamble precedes every other frame, once.
+        if let Some(init) = &self.init {
+            let mut written = self.init_written.lock().unwrap();
+            if !*written {
+                *written = true;
+                drop(written);
+                if let Ok(line) = stream_json::system_init(init) {
+                    self.write_line(&line);
+                }
+            }
+        }
+
+        match event {
+            UiEvent::AssistantTextDelta { text, .. } => {
+                self.assistant_buf.lock().unwrap().push_str(text);
+            }
+            UiEvent::AssistantTextDone { .. } => {
+                let text = std::mem::take(&mut *self.assistant_buf.lock().unwrap());
+                let ev =
+                    AssistantEvent::text(text, self.model(), self.session_id(), self.next_id());
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    self.write_line(&line);
+                }
+            }
+            UiEvent::RunResult {
+                session_id,
+                result,
+                stop_reason,
+                num_turns,
+                duration_ms,
+                usage,
+            } => {
+                let ev = ResultEvent::from_run(
+                    session_id.clone(),
+                    result.clone(),
+                    stop_reason.clone(),
+                    *num_turns,
+                    *duration_ms,
+                    usage.clone(),
+                    self.next_id(),
+                );
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    self.write_line(&line);
+                }
+            }
+            // The reference frames for tool lifecycle were not pinned by M0 (§7 note); they are
+            // folded into the assistant/result frames for now rather than invented. Per-turn
+            // `TurnStarted`/`TurnFinished` are superseded by the run-level `RunResult` here.
+            UiEvent::TurnStarted { .. }
+            | UiEvent::TurnFinished { .. }
+            | UiEvent::ToolCallRequested { .. }
+            | UiEvent::ToolCallStarted { .. }
+            | UiEvent::ToolCallFinished { .. }
+            | UiEvent::Notice { .. }
+            | UiEvent::Error { .. } => {}
+        }
+    }
+
+    fn render_text(&self, event: &UiEvent) -> io::Result<()> {
+        let mut out = self.out.lock().unwrap();
+        match event {
+            UiEvent::AssistantTextDelta { text, .. } => {
+                out.write_all(text.as_bytes())?;
+            }
+            UiEvent::AssistantTextDone { .. } => {
                 out.write_all(b"\n")?;
             }
-            OutputFormat::Text => match event {
-                UiEvent::AssistantTextDelta { text, .. } => {
-                    out.write_all(text.as_bytes())?;
-                }
-                UiEvent::AssistantTextDone { .. } => {
-                    out.write_all(b"\n")?;
-                }
-                UiEvent::ToolCallRequested { name, .. } => {
-                    writeln!(out, "\n[tool] {name}")?;
-                }
-                UiEvent::ToolCallFinished { outcome, .. } => {
-                    writeln!(out, "[tool result] {}", summarize(outcome))?;
-                }
-                UiEvent::Notice { message, .. } => {
-                    writeln!(out, "[note] {message}")?;
-                }
-                UiEvent::Error { message } => {
-                    writeln!(out, "[error] {message}")?;
-                }
-                UiEvent::TurnFinished { stop_reason, .. } => {
-                    writeln!(out, "[turn ended: {stop_reason:?}]")?;
-                }
-                UiEvent::TurnStarted { .. } | UiEvent::ToolCallStarted { .. } => {}
-            },
+            UiEvent::ToolCallRequested { name, .. } => {
+                writeln!(out, "\n[tool] {name}")?;
+            }
+            UiEvent::ToolCallFinished { outcome, .. } => {
+                writeln!(out, "[tool result] {}", summarize(outcome))?;
+            }
+            UiEvent::Notice { message, .. } => {
+                writeln!(out, "[note] {message}")?;
+            }
+            UiEvent::Error { message } => {
+                writeln!(out, "[error] {message}")?;
+            }
+            UiEvent::TurnFinished { stop_reason, .. } => {
+                writeln!(out, "[turn ended: {stop_reason:?}]")?;
+            }
+            UiEvent::TurnStarted { .. }
+            | UiEvent::ToolCallStarted { .. }
+            | UiEvent::RunResult { .. } => {}
         }
         out.flush()
     }
@@ -129,7 +248,12 @@ impl Ui for HeadlessUi {
     async fn emit(&self, event: UiEvent) {
         // Rendering is best-effort at this layer: if stdout is gone, we do not tear
         // down the turn. A renderer that needs to react to a broken sink can override.
-        let _ = self.render(&event);
+        match self.format {
+            OutputFormat::StreamJson => self.emit_stream_json(&event),
+            OutputFormat::Text => {
+                let _ = self.render_text(&event);
+            }
+        }
     }
 
     async fn next_input(&self) -> InputEvent {
@@ -179,6 +303,74 @@ mod tests {
         (cap.0.clone(), ui.with_sink(cap))
     }
 
+    fn keyset(v: &serde_json::Value) -> std::collections::BTreeSet<String> {
+        v.as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// #32 acceptance: the emitted shape matches the **pinned reference fixture** key-for-key,
+    /// line-by-line — modulo the documented M1 cost gap (`modelUsage` omitted, §4.3).
+    #[tokio::test]
+    async fn stream_json_matches_pinned_fixture_shape() {
+        const FIXTURE: &str = include_str!("../../../conformance/fixtures/tui/stream-json.jsonl");
+        let want: Vec<serde_json::Value> = FIXTURE
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("fixture line is JSON"))
+            .collect();
+
+        let (buf, ui) = capture(HeadlessUi::stream_json(SessionInit::new("/w", "sid", "m")));
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "hi".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::RunResult {
+            session_id: "sid".into(),
+            result: "hi".into(),
+            stop_reason: StopReason::EndTurn,
+            num_turns: 1,
+            duration_ms: 1,
+            usage: crate::RunUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        })
+        .await;
+        let got: Vec<serde_json::Value> = String::from_utf8(buf.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("emitted line is JSON"))
+            .collect();
+
+        assert_eq!(got.len(), want.len(), "line count (init+assistant+result)");
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g["type"], w["type"], "type of line {i}");
+            assert_eq!(g.get("subtype"), w.get("subtype"), "subtype of line {i}");
+            let mut expected = keyset(w);
+            if w["type"] == "result" {
+                expected.remove("modelUsage"); // documented M1 omission
+            }
+            assert_eq!(keyset(g), expected, "top-level keys of line {i}");
+        }
+        // The assistant message's nested shape must match too.
+        assert_eq!(
+            keyset(&got[1]["message"]),
+            keyset(&want[1]["message"]),
+            "assistant.message keys"
+        );
+        assert_eq!(
+            keyset(&got[1]["message"]["content"][0]),
+            keyset(&want[1]["message"]["content"][0]),
+            "content block keys"
+        );
+        assert_eq!(
+            keyset(&got[1]["message"]["usage"]),
+            keyset(&want[1]["message"]["usage"]),
+            "assistant usage keys"
+        );
+    }
+
     #[tokio::test]
     // Acceptance (#18): the headless impl drives one full turn with no terminal attached —
     // no TTY, no interactive input, output captured to a buffer.
@@ -216,26 +408,63 @@ mod tests {
         assert!(text.contains("[tool result] 42"), "got: {text:?}");
     }
 
+    /// #32 acceptance shape: a `-p` turn in `stream-json` emits `system/init` → `assistant` →
+    /// `result/success`, one JSON object per line (docs/spec/tui/stream-json.md §2–§4).
     #[tokio::test]
-    async fn json_format_is_one_object_per_line() {
-        let (buf, ui) = capture(HeadlessUi::new(OutputFormat::StreamJson));
+    async fn stream_json_emits_reference_vocabulary() {
+        let init = SessionInit::new("/work", "sid-1", "test-model");
+        let (buf, ui) = capture(HeadlessUi::stream_json(init));
+
         ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
-        ui.emit(UiEvent::ToolCallRequested {
+        ui.emit(UiEvent::AssistantTextDelta {
             turn: 1,
-            call_id: "c1".into(),
-            name: "Bash".into(),
-            input: json!({"command": "echo hi"}),
+            text: "hi".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::RunResult {
+            session_id: "sid-1".into(),
+            result: "hi".into(),
+            stop_reason: StopReason::EndTurn,
+            num_turns: 1,
+            duration_ms: 42,
+            usage: crate::RunUsage {
+                input_tokens: 10,
+                output_tokens: 2,
+            },
         })
         .await;
 
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(first["type"], "turn_started");
-        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(second["type"], "tool_call_requested");
-        assert_eq!(second["name"], "Bash");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("each line is one JSON object"))
+            .collect();
+
+        assert_eq!(lines.len(), 3, "init + assistant + result: {text:?}");
+        assert_eq!(lines[0]["type"], "system");
+        assert_eq!(lines[0]["subtype"], "init");
+        assert_eq!(lines[0]["model"], "test-model");
+        assert_eq!(lines[0]["session_id"], "sid-1");
+        assert_eq!(lines[1]["type"], "assistant");
+        assert_eq!(lines[1]["message"]["role"], "assistant");
+        assert_eq!(lines[1]["message"]["content"][0]["text"], "hi");
+        assert_eq!(lines[2]["type"], "result");
+        assert_eq!(lines[2]["subtype"], "success");
+        assert_eq!(lines[2]["stop_reason"], "end_turn");
+        assert_eq!(lines[2]["result"], "hi");
+        assert_eq!(lines[2]["duration_ms"], 42);
+        assert_eq!(lines[2]["usage"]["output_tokens"], 2);
+    }
+
+    #[tokio::test]
+    async fn stream_json_init_is_written_once() {
+        let (buf, ui) = capture(HeadlessUi::stream_json(SessionInit::new("/w", "s", "m")));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::TurnStarted { turn: 2 }).await;
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let inits = text.lines().filter(|l| l.contains("\"init\"")).count();
+        assert_eq!(inits, 1, "init emitted exactly once: {text:?}");
     }
 
     #[tokio::test]

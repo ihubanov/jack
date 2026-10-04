@@ -166,14 +166,23 @@ unless a hook event is actually included (`--include-hook-events` exists for tha
 
 ---
 
-## 6. Consequence for Jack (`HeadlessUi`)
+## 6. Realization in Jack (`HeadlessUi`) — M1 (#32)
 
-`crates/jack-tui` already defines `OutputFormat::StreamJson`, but it currently emits **Jack's own
-`UiEvent` tagged-serde shapes** (`turn_started`, `assistant_text_delta`, `tool_call_finished`, …).
-Those do **not** match the vocabulary pinned here. To be `--output-format stream-json`-compatible
-the renderer (or a mapper above it) must emit the §3/§4 shapes: a `system/init` preamble, an
-`assistant` message object, and a terminal `result`. Tracked as a `pending` conformance case —
-the parity work lands when Jack's CLI/provider emit a turn.
+`HeadlessUi::stream_json(init)` (`crates/jack-tui/src/headless.rs` + `stream_json.rs`) now emits the
+vocabulary pinned here: a `system/init` preamble (from a `SessionInit` the `-p` path supplies, so it
+owns cwd/model/tools/session id), one `assistant` message per turn (deltas buffered until
+`AssistantTextDone`), and a terminal `result` driven by the **run-level** `UiEvent::RunResult`.
+`OutputFormat::Text` is unchanged; the `Ui` trait is unchanged (additive ctor + event variant).
+
+**M1 gaps (documented, not fabricated):** the `result` frame carries what the assembled turn knows
+(`duration_ms`, `num_turns`, `stop_reason`, `result`, `session_id`, token `usage`); `total_cost_usd`
+is emitted **`null`** and `modelUsage` is **omitted**, because Jack has no pricing table yet
+(plan §7 M1). Tool-lifecycle frames were not pinned by M0 (§7 below) and are folded into the
+assistant/result frames rather than invented.
+
+**Conformance status:** the reference fixtures here remain `pending` until the `-p` CLI path
+(#28/#29/#33, jack-core) drives this renderer end-to-end; the emit shape is covered meanwhile by
+`crates/jack-tui` unit tests (`stream_json_emits_reference_vocabulary`).
 
 **Not a Jack behaviour to invent at the seam:** per `docs/provenance.md`, the `Ui` *trait* is
 Jack's own design and owes no fixture; this page pins the **observable output contract** the
