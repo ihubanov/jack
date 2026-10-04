@@ -195,3 +195,72 @@ able to fall back to the terminal.
 - **`error` frame** — shape is spec-only (no refusal was raised in the captures).
 - **herdr's own socket API (protocol 20)** — out of scope; `herdr api schema` describes herdr's
   own surface, not `herdr-agent-stream/1`.
+
+---
+
+## 10. Producer contract — what a renderer actually reads (#87/#88)
+
+The §1–§9 contract is pinned from herdr-web's prose spec + mock producer. This section pins the
+**minimum a producer must emit**, and the **exact fields the renderer reads**, from the *consumer's*
+authoritative code — herdr-web-jack `src/server/agent-stream.ts` (client) and `src/web/app.js`
+(renderer) — plus the mock producer (`tools/mock-agent.ts`). It is the checklist for a Jack
+producer; nothing here needs a new shape beyond the §4–§5 vocabulary.
+
+### 10.1 `frame.msg` identity — the `stream-json` message verbatim, yes
+
+`msg` is one whole Claude Code `stream-json` message — i.e. **byte-for-byte the `-p --verbose
+--output-format stream-json` shape** (`docs/spec/provider/wire-format.md`, #32). The renderer reads
+exactly these fields and nothing more:
+
+| Read by `app.js` | Meaning |
+|---|---|
+| `msg.type` | `system` \| `assistant` \| `user` \| `result` |
+| `msg.subtype`, `msg.model` | system-message detail |
+| `msg.message.role` | `assistant` \| `user` (fallback: `msg.type`) |
+| `msg.message.content[]` | blocks: `text` / `thinking` / `tool_use` / `tool_result` / `image` |
+| `msg.message.usage` | `{input_tokens, output_tokens}` — summed per turn |
+| `msg.duration_ms` | on the closing `result` |
+
+A `frame` whose `msg.type === "result"` **closes the turn** (`turnEnd(msg.usage, …)`). So a Jack
+producer can bridge `UiEvent` → `stream-json` → `frame` with **no re-shaping**; the only
+requirement is that the emitted `stream-json` matches #32.
+
+### 10.2 Handshake — `hello` is the literal first client frame
+
+The client writes `hello` **immediately on connect** and then reads; it never waits for a server
+greeting and there are no pre-`hello` server bytes. A producer MUST therefore accept `hello` as the
+first frame on each connection, then send `ready` and begin emitting `frame`s. (Multi-subscriber:
+each connection gets its own `hello` → its own `ready` + replay.)
+
+### 10.3 Socket path & discovery
+
+The producer creates the socket where **it** chooses, mode `0600`, and advertises the **absolute
+path** in the `stream_sock` token; the client connects to that exact path after `lstat` checks —
+**is a socket, owned by the client's uid, not a symlink** (`agent-stream.ts::safeSocket`).
+`$XDG_RUNTIME_DIR/<agent>/<session>.sock` is the *recommended* convention (§1), not a rule: the
+mock used `$XDG_RUNTIME_DIR/herdr-agent-stream/mock-<pid>.sock`. The `<agent>` directory is the
+producer's choice — the token is the contract, the path is not.
+
+### 10.4 Minimum frames a Jack producer must emit
+
+Emit at minimum (all shapes per §4–§5):
+
+- `ready` — `{type:"ready", proto:1, agent, session, seq, replay, participants:[…]}` (`seq` = high-water, §6).
+- seq'd `frame` — `{type:"frame", seq, ts, author?, msg}` for each `stream-json` message.
+- a closing `frame` whose `msg.type === "result"` — ends the turn (drives the live indicator).
+- `bye` — `{type:"bye", reason}` on shutdown, then unlink the socket.
+
+**Advisory / the renderer tolerates absence:** `participants`, `error`, and the HITL
+`permission_request`/`question_request` + `*_resolved` (only needed if the producer asks humans).
+
+### 10.5 `participants` timing
+
+Advisory. The mock broadcasts `participants` when a **new `say` author** appears
+(`mock-agent.ts:174`); the renderer **ignores it entirely** (`app.js` returns early on
+`type === "participants"`). A lone Jack session need not emit it — or may send `["<its author>"]`.
+Nothing depends on it.
+
+> **Observation basis:** consumer source read (herdr-web-jack, a *separate* project — the
+> interoperating client, not the `claude-local` reference tree); mock-producer emit; the frame
+> payloads in `herdr/agent-stream-frames.log`. The reference itself serves none of this (§9).
+
