@@ -1,0 +1,27 @@
+{
+  "name": "invoke-todowrite",
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "spec": "docs/spec/tools/tool-set.md \u00a72 (TodoWrite)",
+  "invoke": {
+    "tool": "TodoWrite",
+    "input": {
+      "todos": [
+        {
+          "content": "jack-todo-check",
+          "status": "pending",
+          "activeForm": "checking"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "status": "ok",
+    "content": {
+      "compare": "contains",
+      "value": "jack-todo-check"
+    }
+  }
+}

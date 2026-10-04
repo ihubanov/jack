@@ -1,11 +1,10 @@
 {
   "name": "invoke-webfetch-denylist",
   "kind": "tool",
-  "status": "pending",
+  "status": "active",
   "source": "reference",
   "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "spec": "docs/spec/tools/webfetch.md \u00a72",
-  "reason": "WebFetch is on MR !42 (not merged); flip to active once it lands \u2014 denylist-refuse is deterministic (no network)",
   "invoke": {
     "tool": "WebFetch",
     "input": {
