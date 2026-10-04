@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""M5 side-by-side usability harness (issue #78) — the scenario driver for the M5 GATE.
+
+Runs the **same scripted session** through (a) the reference CLI and (b) the Jack TUI, each under
+a pseudo-terminal via the #72 capture tool (`capture_tui.py`), then checks both stripped screens
+against the pinned checklist (`m5_checklist.py`, derived from `docs/spec/tui/interactive.md`).
+
+It reports, per checklist item, whether the **reference** and **Jack** carry it, and flags a
+**parity gap** where the reference shows an item and Jack does not. §7 ("not reproduced") items are
+reported **UNCOVERED**, never failed — the gate does not infer unobserved behavior.
+
+Two modes:
+
+  * ``--self-test`` — evaluates the checklist against a **synthetic screen** built from the spec's
+    own quoted snippets, proving the harness + checklist are wired correctly. Runs anywhere, no
+    binaries — this is the harness's own unit check.
+  * ``--run`` — the live pass: capture the reference and Jack through the same script and compare.
+    Requires the built reference tree, a built ``jack`` (``--features tui``), and #72's
+    ``capture_tui.py``. The **Architect** runs this for the gate.
+
+Nothing here touches the TUI crate: it is a clean-room instrument (`conformance/tools/`).
+
+Usage:
+  ./side_by_side.py --self-test
+  ./side_by_side.py --run --reftree <ref-tree> --jack <jack-bin> --outdir <dir> \
+                    [--script <keystroke-file>]
+"""
+import argparse
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from m5_checklist import CHECKLIST, check  # noqa: E402
+
+# A synthetic "reference screen" assembled from the quotes in docs/spec/tui/interactive.md
+# (§2–§5.1, §4b). It is not a capture — it proves the checklist needles are substrings of the
+# spec's own text, i.e. the harness reads the spec correctly.
+SAMPLE_SCREEN = """
+Welcome to Claude Code v1.0.0-local+g77c04285d.20261004
+Let's get started.
+Choose the text style that looks best with your terminal
+To change this later, run /theme
+❯ 1. Dark mode ✔
+  2. Light mode
+ctrl+t to toggle
+ 1   function greet() {
+ 2 -   console.log("Hello, World!");
+ 2 +   console.log("Hello, Claude!");
+ 3   }
+✓ Anthropic marketplace installed · /plugin to see available plugins
+❯ use the Bash tool to run echo tui-probe
+                                    ● high · /effort
+? for shortcuts
+● Write(jack-perm-probe.txt)
+ Create file
+ jack-perm-probe.txt
+  1 hello
+ Do you want to create jack-perm-probe.txt?
+ ❯ 1. Yes
+   2. Yes, allow all edits during this session (shift+tab)
+   3. No
+ Esc to cancel · Tab to amend
+● Bash(touch /tmp/jack-perm-probe-touched)
+ Bash command
+   touch /tmp/jack-perm-probe-touched
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to tmp/ from this project
+   3. No
+ Esc to cancel · Tab to amend · ctrl+e to explain
+"""
+
+
+def self_test() -> int:
+    """Prove the checklist matches the spec text: every established item PASSes on the sample."""
+    passed, failed, uncovered = check(SAMPLE_SCREEN)
+    print("== side_by_side --self-test ==")
+    print(f"  established items passed: {len(passed)}")
+    print(f"  established items failed: {len(failed)}  {failed}")
+    print(f"  uncovered (§7, not failed): {len(uncovered)}")
+    if failed:
+        print("FAIL: the sample (spec text) should satisfy every established item.", file=sys.stderr)
+        return 1
+    # The §7 ids must be the only 'uncovered' ones.
+    expected_uncovered = {cid for cid, _, _, est in CHECKLIST if not est}
+    if set(uncovered) != expected_uncovered:
+        print("FAIL: uncovered set mismatch", file=sys.stderr)
+        return 1
+    print("OK: checklist is consistent with the spec's own text.")
+    return 0
+
+
+def capture(capture_tui: str, outdir: str, cmd: list, script: dict) -> str:
+    """Run `cmd` under the #72 PTY capture tool and return the stripped screen text."""
+    os.makedirs(outdir, exist_ok=True)
+    argv = [sys.executable, capture_tui, outdir, str(script["seconds"]), "--input", script["input"]]
+    if script.get("permission_mode"):
+        cmd = cmd + ["--permission-mode", script["permission_mode"]]
+    argv += ["--"] + list(cmd)
+    subprocess.run(argv, check=True)
+    screen = os.path.join(outdir, "screen.txt")
+    return open(screen, encoding="utf-8", errors="replace").read() if os.path.exists(screen) else ""
+
+
+def run(ref_tree: str, jack: str, outdir: str, script: dict) -> int:
+    here = os.path.dirname(os.path.abspath(__file__))
+    capture_tui = os.path.join(here, "capture_tui.py")
+    if not os.path.exists(capture_tui):
+        sys.exit("capture_tui.py not found — it lands with #72; the gate runs once #72 has merged.")
+
+    ref_screen = capture(capture_tui, os.path.join(outdir, "reference"), [ref_tree], script)
+    jack_screen = capture(capture_tui, os.path.join(outdir, "jack"), [jack], script)
+
+    ref_pass, _, _ = check(ref_screen)
+    jack_pass, jack_fail, uncovered = check(jack_screen)
+    ref_pass, jack_pass = set(ref_pass), set(jack_pass)
+
+    gaps = sorted(ref_pass - jack_pass)  # reference shows it, Jack does not → parity gap
+    report = ["# M5 side-by-side report", "", "| item | reference | jack | verdict |",
+              "|---|---|---|---|"]
+    for cid, _s, _n, est in CHECKLIST:
+        if not est:
+            report.append(f"| {cid} | — | — | UNCOVERED (§7) |")
+            continue
+        r = "yes" if cid in ref_pass else "no"
+        j = "yes" if cid in jack_pass else "no"
+        verdict = "PARITY" if r == j else ("GAP" if cid in gaps else "jack-extra")
+        report.append(f"| {cid} | {r} | {j} | {verdict} |")
+    text = "\n".join(report) + "\n"
+    os.makedirs(outdir, exist_ok=True)
+    open(os.path.join(outdir, "report.md"), "w").write(text)
+    print(text)
+    print(f"coverage: {len(uncovered)} item(s) uncovered (§7).")
+    if gaps:
+        print(f"FAIL: {len(gaps)} parity gap(s): {gaps}", file=sys.stderr)
+        return 1
+    print("OK: no parity gaps among covered items.")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="M5 side-by-side usability harness (#78)")
+    ap.add_argument("--self-test", action="store_true", help="check the checklist against the spec text")
+    ap.add_argument("--run", action="store_true", help="run the live side-by-side")
+    ap.add_argument("--reftree", help="reference tree / launcher for the reference side")
+    ap.add_argument("--jack", help="the built jack binary (--features tui)")
+    ap.add_argument("--outdir", default="conformance/out/m5")
+    ap.add_argument("--script", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                     "m5_script.txt"))
+    a = ap.parse_args()
+
+    if a.self_test:
+        return self_test()
+    if a.run:
+        if not (a.reftree and a.jack):
+            ap.error("--run needs --reftree and --jack")
+        script = read_script(a.script)
+        return run(a.reftree, a.jack, a.outdir, script)
+    ap.print_help()
+    return 2
+
+
+def read_script(path: str) -> dict:
+    """The keystroke script: a tiny `key: value` file (input, seconds, permission_mode)."""
+    s = {"input": "", "seconds": 30, "permission_mode": ""}
+    try:
+        for line in open(path, encoding="utf-8"):
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            s[k.strip()] = int(v) if k.strip() == "seconds" else v.strip()
+    except FileNotFoundError:
+        pass
+    return s
+
+
+if __name__ == "__main__":
+    sys.exit(main())
