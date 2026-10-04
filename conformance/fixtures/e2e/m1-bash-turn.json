@@ -1,0 +1,62 @@
+{
+  "captured_against_commit": "4532979",
+  "endpoint": "ANTHROPIC_BASE_URL (local gateway)",
+  "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+  "prompt": "Use the Bash tool to run exactly this command, then report its output: echo jack-m1-gate",
+  "note": "Real `jack -p ... --output-format json` turn against the live gateway (M1 gate, issue #33). Bash called once, result fed back, exit 0. Model output + tool-call id vary per run; the asserted invariant is the shape (see crates/jack-cli/tests/m1_gate.rs).",
+  "transcript": {
+    "type": "result",
+    "subtype": "success",
+    "outcome": "EndTurn",
+    "num_turns": 2,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "Text": {
+              "text": "Use the Bash tool to run exactly this command, then report its output: echo jack-m1-gate"
+            }
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "ToolUse": {
+              "id": "chatcmpl-tool-ade56d4278893708",
+              "name": "Bash",
+              "input": {
+                "command": "echo jack-m1-gate",
+                "description": "Echo the requested gate string"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "ToolResult": {
+              "tool_use_id": "chatcmpl-tool-ade56d4278893708",
+              "content": "jack-m1-gate\n",
+              "is_error": false
+            }
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "Text": {
+              "text": "The command ran successfully. Output:\n\n```\njack-m1-gate\n```"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
