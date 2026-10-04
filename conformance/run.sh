@@ -41,10 +41,13 @@ for d in "${fixture_dirs[@]}"; do
   done
 done
 
-# Fixture metadata must declare the reference revision it was captured against.
+# Fixture *metadata* (a JSON object) must declare the reference revision it was captured against.
+# Raw *payload* fixtures (a JSON array, e.g. the captured `tools` array) are exempt — their
+# provenance lives in the neighbouring metadata object / README.
 for f in fixtures/**/*.json; do
-  if ! grep -q '"captured_against_commit"' "$f"; then
-    err "$f missing captured_against_commit"
+  kind=$(python3 -c "import json,sys;print(type(json.load(open(sys.argv[1]))).__name__)" "$f" 2>/dev/null)
+  if [ "$kind" = "dict" ] && ! grep -q '"captured_against_commit"' "$f"; then
+    err "$f (metadata object) missing captured_against_commit"
   fi
 done
 

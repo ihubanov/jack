@@ -36,6 +36,9 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | Launcher `run.sh --profile NAME` loads `<reftree>/.env.NAME` (missing → `Error: … not found`, exit 1) | executed `probe-reference.sh --profile testprof --version` | §7 | `config/env-profile-probe.txt` |
 | 2026-10-04 | Env surface in effect: `ANTHROPIC_*` (wire/auth), `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_*` | env dump in the reference's shell (values redacted) | §8 | `config/env-vars-present.txt` |
 | 2026-10-04 | Entrypoint binds UDS inbox at `/tmp/claude-local-<uid>/<pid>.sock` | `--debug` `[uds] inbox bound` (E1) | §9 | `config/settings-layers.txt` |
+| 2026-10-04 | Tools are declared to the model as a top-level `tools` array (`name`/`description`/`input_schema`) in the `POST /v1/messages` body | captured request body via local gateway at `ANTHROPIC_BASE_URL` | `docs/spec/tools/tool-set.md` §1 | `tools/request-shape.json` |
+| 2026-10-04 | Default built-in tool set = 29 tools, with names, descriptions and input schemas | parsed from the captured `tools` array | §2 | `tools/tools.json` |
+| 2026-10-04 | Union/nested param shapes (e.g. `SendMessage.message` string-or-object; `AskUserQuestion.questions`) | same capture (`input_schema` inspection) | §2.1 | `tools/tools.json` |
 
 ## Attribution
 
