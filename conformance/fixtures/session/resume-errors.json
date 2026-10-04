@@ -1,0 +1,37 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs (entrypoint executed directly), controlled CLAUDE_CONFIG_DIR",
+  "note": "Exit-code and stderr contract for session-resume argument handling. stdout is empty on every error case.",
+  "cases": [
+    {
+      "name": "resume-nonexistent-id",
+      "args": ["-p", "hi", "--resume", "00000000-0000-0000-0000-000000000000", "--output-format", "json"],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "No conversation found with session ID: 00000000-0000-0000-0000-000000000000\n"
+    },
+    {
+      "name": "resume-malformed-id",
+      "args": ["-p", "hi", "--resume", "not-a-uuid", "--output-format", "json"],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: --resume requires a valid session ID when used with --print. Usage: claude -p --resume <session-id>. Session IDs must be in UUID format (e.g., 550e8400-e29b-41d4-a716-446655440000). Provided value \"not-a-uuid\" is not a valid UUID\n"
+    },
+    {
+      "name": "session-id-already-in-use",
+      "args": ["-p", "reuse turn", "--session-id", "<existing-session-id>", "--output-format", "json"],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Error: Session ID <existing-session-id> is already in use.\n",
+      "note": "Reusing an existing --session-id WITHOUT --resume is a hard error; it does not overwrite or append."
+    }
+  ],
+  "resume_semantics_observed": {
+    "--resume <id>": "appends new turn records IN PLACE to the SAME projects/<slug>/<id>.jsonl (file grows)",
+    "--resume <id> --fork-session": "writes a NEW projects/<slug>/<newid>.jsonl that COPIES the parent's prior records (identical uuids) then appends the new turn; the parent file is left unchanged; the returned session_id is the new id",
+    "--continue (-c)": "continues the MOST RECENT session in the cwd (by mtime); returned session_id is that session's",
+    "--no-session-persistence": "returns a session_id but writes NO transcript file",
+    "--session-id <new-uuid>": "creates projects/<slug>/<uuid>.jsonl fresh"
+  }
+}

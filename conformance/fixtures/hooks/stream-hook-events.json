@@ -1,0 +1,61 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs -p 'reply: done' --settings <hooks-file> --output-format stream-json --include-hook-events --verbose",
+  "note": "With --include-hook-events (+ --verbose, required for stream-json with --print), the output stream carries hook lifecycle records as objects with type='system': subtype 'hook_started' before a hook runs and 'hook_response' after it exits. hook_name is '<Event>' or '<Event>:<source>' (e.g. 'SessionStart:startup').",
+  "hook_started_example": {
+    "type": "system",
+    "subtype": "hook_started",
+    "hook_id": "e4cc6c20-2483-45db-93f8-c8a799cc6b5a",
+    "hook_name": "SessionStart:startup",
+    "hook_event": "SessionStart",
+    "uuid": "bf92df15-2180-4d33-be36-775eeca98dcf",
+    "session_id": "14fbfcf6-fcf1-42f2-a4ad-96541025e54c"
+  },
+  "hook_response_example": {
+    "type": "system",
+    "subtype": "hook_response",
+    "hook_id": "e4cc6c20-2483-45db-93f8-c8a799cc6b5a",
+    "hook_name": "SessionStart:startup",
+    "hook_event": "SessionStart",
+    "output": "",
+    "stdout": "",
+    "stderr": "",
+    "exit_code": 0,
+    "outcome": "success",
+    "uuid": "5b72b9c7-ea9f-4d97-8469-40e4dd6cf18a",
+    "session_id": "14fbfcf6-fcf1-42f2-a4ad-96541025e54c"
+  },
+  "started_object_keys": [
+    "type",
+    "subtype",
+    "hook_id",
+    "hook_name",
+    "hook_event",
+    "uuid",
+    "session_id"
+  ],
+  "response_object_keys": [
+    "type",
+    "subtype",
+    "hook_id",
+    "hook_name",
+    "hook_event",
+    "output",
+    "stdout",
+    "stderr",
+    "exit_code",
+    "outcome",
+    "uuid",
+    "session_id"
+  ],
+  "hook_names_observed": [
+    "SessionStart:startup",
+    "Stop",
+    "UserPromptSubmit"
+  ],
+  "cli_error_recorded": {
+    "error": "Error: When using --print, --output-format=stream-json requires --verbose",
+    "exit": 1
+  }
+}

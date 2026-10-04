@@ -1,0 +1,158 @@
+# Spec: Hook events & payloads
+
+**Area:** `area::hooks` · **Issue:** #6 · **Status:** M0 observation
+**Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
+**Oracle:** the reference entrypoint `dist/cli.mjs`, executed directly, with **command hooks**
+configured in a settings file passed via `--settings <file>`. Each hook command reads the event
+JSON on **stdin** and appends it to a log, capturing the exact bytes the CLI delivers.
+
+> Clean-room reference material. Every claim cites an **observation** of the running binary; no
+> reference source was read. Fixtures in `conformance/fixtures/hooks/`.
+
+---
+
+## 1. Configuration schema
+
+Hooks are declared under the top-level **`hooks`** key of a settings file:
+
+```json
+{
+  "hooks": {
+    "<EventName>": [
+      { "hooks": [ { "type": "command", "command": "<shell command>", "timeout": <seconds?> } ] }
+    ]
+  }
+}
+```
+
+- The outer array element is the **matcher container** (`{ "hooks": [ … ] }`); a `matcher` key for
+  tool-scoped events is not exercised here.
+- Each inner entry is a hook: `type: "command"`, a `command` string, and an optional `timeout`
+  (seconds).
+- A **command hook receives the event payload as JSON on stdin**.
+
+**Observation:** read-only inspection of a live `settings.json`, whose `hooks` block holds
+`SessionStart` → `register.sh` (`timeout: 10`) and `SessionEnd` → `deregister.sh` (`timeout: 8`).
+Fixture `hooks/hooks-config-schema.json`.
+
+---
+
+## 2. Events that fire (and their order)
+
+For a one-tool `-p` turn (`Use the Bash tool to run exactly: echo hook6…`), six events fired, in
+this order:
+
+```
+SessionStart → UserPromptSubmit → PreToolUse → PostToolUse → Stop → SessionEnd
+```
+
+**Observation:** each event's payload was delivered to its command hook's stdin (fixture
+`hooks/hook-payloads.json`). Configured-but-not-fired in the same run: `Notification`,
+`SubagentStop`, `PreCompact` — no matching trigger occurred, and their presence in the config did
+not prevent the others from firing.
+
+---
+
+## 3. Payload shapes (stdin JSON)
+
+Every payload shares four fields: **`session_id`, `transcript_path`, `cwd`, `hook_event_name`**.
+Event-specific additions:
+
+| Event | Additional fields |
+|---|---|
+| `SessionStart` | `source` (e.g. `"startup"`) |
+| `UserPromptSubmit` | `permission_mode`, `prompt` |
+| `PreToolUse` | `permission_mode`, `tool_name`, `tool_input`, `tool_use_id` |
+| `PostToolUse` | `permission_mode`, `tool_name`, `tool_input`, `tool_response`, `tool_use_id` |
+| `Stop` | `permission_mode`, `stop_hook_active` (bool), `last_assistant_message` |
+| `SessionEnd` | `reason` (e.g. `"other"`) |
+
+**Observations (examples):**
+
+```json
+// SessionStart
+{"session_id":"<uuid>","transcript_path":"<cfg>/projects/<slug>/<uuid>.jsonl",
+ "cwd":"<cwd>","hook_event_name":"SessionStart","source":"startup"}
+
+// PreToolUse
+{"session_id":"<uuid>","transcript_path":"…","cwd":"<cwd>","permission_mode":"bypassPermissions",
+ "hook_event_name":"PreToolUse","tool_name":"Bash",
+ "tool_input":{"command":"echo hook6","description":"Echo hook6"},
+ "tool_use_id":"chatcmpl-tool-…"}
+
+// PostToolUse
+{"…":"…","hook_event_name":"PostToolUse","tool_name":"Bash",
+ "tool_input":{"command":"echo hook6","description":"Echo hook6"},
+ "tool_response":{"stdout":"hook6","stderr":"","interrupted":false,"isImage":false,"noOutputExpected":false},
+ "tool_use_id":"chatcmpl-tool-…"}
+```
+
+Fixture `hooks/hook-payloads.json` (authoritative).
+
+**Cross-reference:** `tool_response` is the same structured outcome stored as `toolUseResult` in
+the transcript (`session/session-store.md` §4.3) and surfaced by `PostToolUse`.
+
+---
+
+## 4. The stream surface — `--include-hook-events`
+
+`--include-hook-events` (with `--output-format stream-json`) interleaves hook lifecycle records
+into the output stream as objects with **`type: "system"`**:
+
+| subtype | emitted | fields |
+|---|---|---|
+| `hook_started` | before a hook runs | `hook_id`, `hook_name`, `hook_event`, `uuid`, `session_id` |
+| `hook_response` | after it exits | `hook_id`, `hook_name`, `hook_event`, `output`, `stdout`, `stderr`, `exit_code`, `outcome`, `uuid`, `session_id` |
+
+`hook_name` is `"<Event>"`, or `"<Event>:<source>"` for `SessionStart` (e.g.
+`"SessionStart:startup"`).
+
+**Observation:** fixture `hooks/stream-hook-events.json` (exact `hook_started`/`hook_response`
+objects for a `reply: done` turn, which fired `SessionStart`, `UserPromptSubmit`, `Stop`).
+
+**Constraint (observed):** `--print` with `--output-format=stream-json` **requires `--verbose`** —
+without it the CLI exits `1` with stderr
+`Error: When using --print, --output-format=stream-json requires --verbose`.
+
+---
+
+## 5. Effect of a SessionStart hook (ties to the session store)
+
+The reference's own `SessionStart` hook is a **registration** step: the live-session registry entry
+`<config-home>/sessions/<pid>.json` (observed in `session/session-store.md` §8) is produced by a
+`SessionStart` (register) / `SessionEnd` (deregister) command-hook pair. So hooks are a real,
+load-bearing part of the session lifecycle, not an add-on.
+
+**Observation:** the reference's live `settings.json` maps `SessionStart`→`register.sh` and
+`SessionEnd`→`deregister.sh`; the corresponding `<pid>.json` registry entries exist for running
+sessions. (Behavioral linkage, not a source read.)
+
+---
+
+## 6. Environment note — where hooks fired
+
+In this environment the same hooks fired when passed as **`--settings <file>`** but **did not**
+fire when passed as an inline `--settings '<json>'` string, nor when placed in a brand-new
+config-home `settings.json` (with `hasCompletedOnboarding` and project trust both set).
+
+**Not established:** the reason for that difference. Recorded so implementers do not over-fit —
+the *payload shapes and event order* (§2–§4) are the stable observations; the *loading path* is not
+pinned here.
+
+---
+
+## 7. Open questions / not reproduced
+
+- **`Notification` / `SubagentStop` / `PreCompact` payloads** — configured but not triggered; their
+  field sets are unknown.
+- **Matcher semantics** — whether a `matcher` key on the outer element restricts a hook to specific
+  tools (e.g. only `Bash`), and the match grammar.
+- **Hook output / control decisions** — whether a hook's **stdout** JSON can block, allow, or modify
+  a tool call (the allow/deny/ask contract for hooks), and the exact JSON schema it would use.
+- **Fail-open behaviour** — what happens when a hook exits non-zero or times out (plan §5 says
+  "fail-open"; not observed here — all observed hooks exited `0` with empty output and the turn
+  proceeded).
+- **Hook types beyond `command`** (e.g. prompt/agent/http) — not exercised.
+- **SessionStart `source` values** beyond `"startup"` (e.g. resume/clear/compact).
+- **`--bare`** is documented (`cli-surface.md` §3) to "skip hooks"; the skip behaviour is not
+  separately re-observed here.

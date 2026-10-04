@@ -1,0 +1,14 @@
+# Source: reference --debug log (docs/spec/config/config-resolution.md §3)
+# E5b: cwd=/tmp/probe/top/sub ; ancestor /tmp/probe/top/.claude-local/settings.json EXISTS
+== E5b ==
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/cfg-E5b/settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /etc/claude-code/managed-settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/top/sub/.claude-local/settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/top/sub/.claude-local/settings.local.json
+
+# E5c: cwd=/tmp/probe/gitr/a/b inside git repo; /tmp/probe/gitr/.claude-local/settings.json EXISTS at git root
+== E5c ==
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/cfg-E5c/settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /etc/claude-code/managed-settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/gitr/a/b/.claude-local/settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/gitr/a/b/.claude-local/settings.local.json

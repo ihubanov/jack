@@ -1,0 +1,23 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs -p 'hi' --mcp-config '<json>' --output-format stream-json --verbose, with a probe MCP server and unreachable sse/http endpoints configured",
+  "transport_config_shapes_observed": {
+    "stdio": {"command": "python3", "args": ["<server.py>"]},
+    "sse": {"type": "sse", "url": "http://127.0.0.1:9/sse"},
+    "http": {"type": "http", "url": "http://127.0.0.1:9/mcp"}
+  },
+  "init_mcp_servers_field": {
+    "location": "system/init stream record, key `mcp_servers`",
+    "shape": [{"name": "probe", "status": "connected"}, {"name": "sse1", "status": "failed"}, {"name": "http1", "status": "failed"}],
+    "status_values_observed": ["connected", "failed"],
+    "note": "One entry per configured server, keyed by the mcpServers name. Unreachable endpoints report status 'failed'; a reachable stdio server reports 'connected'. No extra error text appeared on stderr."
+  },
+  "discovery_calls": {
+    "tools/list": {"result_key": "tools", "entry": {"name": "<tool>", "description": "<prose>", "inputSchema": {"type": "object", "properties": {}, "required": []}}},
+    "prompts/list": {"result_key": "prompts", "entry": {"name": "<prompt>", "description": "<prose>"}},
+    "resources/list": {"result_key": "resources", "entry": {"uri": "<uri>", "name": "<name>", "mimeType": "<mime>"}},
+    "resources/templates/list": {"sent_when": "not observed in this run (server advertised the resources capability)"}
+  },
+  "mcp_config_source": "--mcp-config accepts a JSON string (or file) shaped {\"mcpServers\":{\"<name>\":{\"command\":..,\"args\":[..]}}} — same shape as the `mcpServers` key in settings.json/.claude.json."
+}

@@ -1,0 +1,37 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs -p '<Use the Bash tool to run exactly: echo hook6…>' --session-id <uuid> --permission-mode bypassPermissions --settings <hooks-file> --output-format json, with CLAUDE_CONFIG_DIR/HOME/cwd controlled",
+  "instrument": "each command hook runs `bash dump.sh <Event>`, which reads the event JSON on STDIN and appends `=== <Event> ===` + the payload to a log file. This captures the exact bytes the CLI sends a command hook.",
+  "common_fields": ["session_id", "transcript_path", "cwd", "hook_event_name"],
+  "events_fired": {
+    "SessionStart": {
+      "payload": {"session_id": "<uuid>", "transcript_path": "<cfg>/projects/<slug>/<uuid>.jsonl", "cwd": "<cwd>", "hook_event_name": "SessionStart", "source": "startup"},
+      "extra_fields": ["source"]
+    },
+    "UserPromptSubmit": {
+      "payload": {"session_id": "<uuid>", "transcript_path": "…", "cwd": "<cwd>", "permission_mode": "bypassPermissions", "hook_event_name": "UserPromptSubmit", "prompt": "Use the Bash tool to run exactly: echo hook6. Then reply done."},
+      "extra_fields": ["permission_mode", "prompt"]
+    },
+    "PreToolUse": {
+      "payload": {"session_id": "<uuid>", "transcript_path": "…", "cwd": "<cwd>", "permission_mode": "bypassPermissions", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "echo hook6", "description": "Echo hook6"}, "tool_use_id": "chatcmpl-tool-8faf8b3be0bababa"},
+      "extra_fields": ["permission_mode", "tool_name", "tool_input", "tool_use_id"]
+    },
+    "PostToolUse": {
+      "payload": {"session_id": "<uuid>", "transcript_path": "…", "cwd": "<cwd>", "permission_mode": "bypassPermissions", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "echo hook6", "description": "Echo hook6"}, "tool_response": {"stdout": "hook6", "stderr": "", "interrupted": false, "isImage": false, "noOutputExpected": false}, "tool_use_id": "chatcmpl-tool-8faf8b3be0bababa"},
+      "extra_fields": ["permission_mode", "tool_name", "tool_input", "tool_response", "tool_use_id"],
+      "note": "tool_response carries the same structured outcome stored as `toolUseResult` in the transcript (see session/session-store.md §4.3)."
+    },
+    "Stop": {
+      "payload": {"session_id": "<uuid>", "transcript_path": "…", "cwd": "<cwd>", "permission_mode": "bypassPermissions", "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "done"},
+      "extra_fields": ["permission_mode", "stop_hook_active", "last_assistant_message"]
+    },
+    "SessionEnd": {
+      "payload": {"session_id": "<uuid>", "transcript_path": "…", "cwd": "<cwd>", "hook_event_name": "SessionEnd", "reason": "other"},
+      "extra_fields": ["reason"]
+    }
+  },
+  "events_configured_but_not_fired": ["Notification", "SubagentStop", "PreCompact"],
+  "firing_conditions": "Hooks fired in order SessionStart → UserPromptSubmit → PreToolUse → PostToolUse → Stop → SessionEnd for a one-tool `-p` turn. Events with no matching trigger (Notification/SubagentStop/PreCompact) produced no payload, and the presence of those names in the config did not prevent the others from firing.",
+  "environment_negative": "In this environment the same hooks did NOT fire when passed as an inline `--settings '<json>'` string or placed in a brand-new config-home settings.json; they fired when passed as `--settings <file>`. The mechanism behind that difference is NOT established — recorded so implementers do not over-fit."
+}

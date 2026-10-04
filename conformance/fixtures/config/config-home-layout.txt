@@ -1,0 +1,37 @@
+# Source: filesystem after controlled runs (docs/spec/config/config-resolution.md §1,§5,§6)
+# Unrelated $HOME tooling (npm/rustup/pip/appium) is filtered out; only reference-related paths shown.
+
+== E1: CLAUDE_CONFIG_DIR=/tmp/probe/cfgA -> created tree ==
+.
+./backups
+./backups/.claude.json.backup.1791096947533
+./.claude.json
+./debug
+./debug/e2463178-9850-48e7-8974-75c51635dda6.txt
+./debug/latest
+./plugins
+./plugins/installed_plugins.json
+./plugins/known_marketplaces.json
+./plugins/marketplaces
+./projects
+./projects/-media-data-fun-noSync-tools-jack
+./projects/-media-data-fun-noSync-tools-jack-wt-jack-spec
+./sessions
+
+== E2: HOME=/tmp/probe/homeB, CLAUDE_CONFIG_DIR unset -> reference-related $HOME paths ==
+./.cache/claude-cli-nodejs
+./.cache/claude-cli-nodejs/-media-data-fun-noSync-tools-jack-wt-jack-spec
+./.claude-local
+./.claude-local/backups
+./.claude-local/backups/.claude.json.backup.1791096965212
+./.claude-local/.claude.json
+./.claude-local/plugins
+./.claude-local/plugins/data
+./.claude-local/plugins/installed_plugins.json
+./.claude-local/plugins/known_marketplaces.json
+./.claude-local/plugins/marketplaces
+./.claude-local/projects
+./.claude-local/projects/-media-data-fun-noSync-tools-jack
+./.claude-local/projects/-media-data-fun-noSync-tools-jack-wt-jack-spec
+./.claude-local/sessions
+./.local/share/claude-local

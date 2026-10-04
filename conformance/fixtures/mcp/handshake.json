@@ -1,0 +1,75 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs -p 'say hi' --mcp-config '{\"mcpServers\":{\"probe\":{\"command\":\"python3\",\"args\":[\"<mcp_probe_server.py>\"]}}}' ; the stdio server logs every JSON-RPC line it receives",
+  "transport": "stdio (newline-delimited JSON-RPC 2.0 over the child's stdin/stdout)",
+  "sequence_observed": [
+    {
+      "dir": "client->server",
+      "method": "initialize",
+      "id": 0
+    },
+    {
+      "dir": "server->client",
+      "id": 0,
+      "result": "initialize result"
+    },
+    {
+      "dir": "client->server",
+      "method": "notifications/initialized",
+      "id": null
+    },
+    {
+      "dir": "client->server",
+      "method": "tools/list",
+      "id": 1
+    },
+    {
+      "dir": "client->server",
+      "method": "prompts/list",
+      "id": 2
+    },
+    {
+      "dir": "client->server",
+      "method": "resources/list",
+      "id": 3
+    }
+  ],
+  "initialize_request": {
+    "method": "initialize",
+    "params": {
+      "protocolVersion": "2025-11-25",
+      "capabilities": {
+        "roots": {},
+        "elicitation": {}
+      },
+      "clientInfo": {
+        "name": "claude-code",
+        "title": "Claude Code",
+        "version": "1.0.0-local+g77c04285d.20261004",
+        "description": "Anthropic's agentic coding tool",
+        "websiteUrl": "https://claude.com/claude-code"
+      }
+    },
+    "jsonrpc": "2.0",
+    "id": 0
+  },
+  "client_info": {
+    "name": "claude-code",
+    "title": "Claude Code",
+    "version": "1.0.0-local+g77c04285d.20261004",
+    "description": "Anthropic's agentic coding tool",
+    "websiteUrl": "https://claude.com/claude-code"
+  },
+  "client_capabilities": {
+    "roots": {},
+    "elicitation": {}
+  },
+  "protocol_version_requested": "2025-11-25",
+  "notes": [
+    "Request ids are small integers starting at 0 (initialize), then 1,2,3 for the three list calls.",
+    "notifications/initialized is sent as a notification (no id) between initialize and the list calls.",
+    "The list order is tools -> prompts -> resources.",
+    "clientInfo.name is 'claude-code'; version embeds the +g<sha> build stamp."
+  ]
+}

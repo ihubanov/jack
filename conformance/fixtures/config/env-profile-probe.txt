@@ -1,0 +1,4 @@
+# Source: running the reference launcher (docs/spec/config/config-resolution.md §7)
+# Command: probe-reference.sh --profile testprof --version
+exit=1
+stderr: Error: /media/data/fun-noSync/tools/claude-local/.env.testprof not found

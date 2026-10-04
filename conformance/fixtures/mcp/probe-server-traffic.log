@@ -1,0 +1,9 @@
+IN {"method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {"roots": {}, "elicitation": {}}, "clientInfo": {"name": "claude-code", "title": "Claude Code", "version": "1.0.0-local+g77c04285d.20261004", "description": "Anthropic's agentic coding tool", "websiteUrl": "https://claude.com/claude-code"}}, "jsonrpc": "2.0", "id": 0}
+OUT {"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}, "resources": {}, "prompts": {}}, "serverInfo": {"name": "probe", "version": "0.1.0"}}}
+IN {"method": "notifications/initialized", "jsonrpc": "2.0"}
+IN {"method": "tools/list", "jsonrpc": "2.0", "id": 1}
+OUT {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "probe_echo", "description": "Echo the given text back.", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}}
+IN {"method": "prompts/list", "jsonrpc": "2.0", "id": 2}
+OUT {"jsonrpc": "2.0", "id": 2, "result": {"prompts": [{"name": "probe_prompt", "description": "A probe prompt"}]}}
+IN {"method": "resources/list", "jsonrpc": "2.0", "id": 3}
+OUT {"jsonrpc": "2.0", "id": 3, "result": {"resources": [{"uri": "probe://hello", "name": "hello-resource", "mimeType": "text/plain"}]}}
