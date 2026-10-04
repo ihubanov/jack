@@ -1,0 +1,1 @@
+| 2026-10-04 | Status-line **effort token** = `● <level> · /effort` (observed `● high · /effort`) — the pinned element of the main UI; the rest of the status line (model name, context usage, cost) and the `/model` picker are **not reproduced** | PTY capture of the main UI | `docs/spec/tui/interactive.md` §4 | `tui/pty/main-ui.txt` |

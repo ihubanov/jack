@@ -33,6 +33,22 @@ bootstrap-check:
     - cargo --version
     - echo "runner OK on $(hostname)"
 
+# Provenance rollup drift check (#79). Rows live ONLY in the per-issue fragments under
+# docs/provenance/<area>/<issue>-<slug>.md; docs/provenance/<area>.md is GENERATED from them
+# by ops/provenance-build.sh. Regenerate here and fail if the committed rollups drift — so a
+# fragment added without regenerating its rollup (or a hand-edit to a rollup) is caught in CI.
+# No Cargo.toml guard: provenance is independent of the workspace landing, so it runs now.
+provenance:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash ops/provenance-build.sh
+    - |
+      if ! git diff --exit-code -- docs/provenance/; then
+        echo "ERROR: docs/provenance rollups are stale — run ops/provenance-build.sh and commit the result"
+        exit 1
+      fi
+
 .cargo-job:
   image: rust:1-bookworm
   rules:
