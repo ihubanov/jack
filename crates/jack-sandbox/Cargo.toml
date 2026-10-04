@@ -1,0 +1,20 @@
+# jack-sandbox — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate
+# is picked up as a member automatically. Until that root exists, this builds standalone.
+# Versions are pinned locally (not inherited via `workspace = true`) so the crate can be
+# checked on its own; the root's [workspace.dependencies] may later supersede them.
+
+[package]
+name = "jack-sandbox"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Jack's sandbox seam: the process-confinement contract (Sandbox trait, SandboxSpec, Availability) that the native Linux backend implements at M2 (plan §5/§6.3)."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

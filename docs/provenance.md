@@ -33,6 +33,7 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | `jack` CLI entrypoint: `Usage: jack …` banner, `-p/--print`, positional `[prompt]`; program name `jack` (the one intentional divergence) | Reuses the already-observed surface — spec page §1–§3 | `docs/spec/core/cli-surface.md` §1–§3 | `conformance/fixtures/core/cli-help.txt` |
 | 2026-10-04 | Provider turn model: fold `Event` frames (text deltas, tool-call deltas rejoined by id, usage, stop) into an `AssistantTurn` — **no behavior**, Jack's own wire-neutral design (plan §5) | Design, not observed — assembly over Jack's own `Event` type; no reference behavior reproduced | — | — |
 | 2026-10-04 | `Quirks::stream_plan` policy: force the non-streaming path when `no_stream_toolcalls` and the turn advertises tools — **policy only**, consuming the already-observed vLLM quirk (plan §3) | Derived from the observed vLLM no-tool-use-in-stream quirk; the canonical wire observation + fixture are owed by #8 (jack-spec) | `docs/spec/provider-*.md` (#8, pending) | `conformance/fixtures/provider/*` (#13, pending) |
+| 2026-10-04 | Sandbox seam (`Sandbox` trait, `SandboxSpec`, `Availability`, `NoopSandbox`) — **no behavior**, Jack's own design (plan §5/§6.3 names the sandbox trait as a swappable seam) | Design, not observed — confinement behavior (namespaces/Landlock/seccomp) is the M2 backend, captured against the running reference then | — | — |
 
 ## Attribution
 

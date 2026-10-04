@@ -169,6 +169,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jack-sandbox"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jack-tools"
 version = "0.1.0"
 dependencies = [
