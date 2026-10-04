@@ -1,0 +1,94 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node dist/cli.mjs (reference entrypoint, executed directly)",
+  "note": "stdout '<see file>' means the byte-exact stdout is the named fixture file in this directory",
+  "cases": [
+    {
+      "name": "version-long",
+      "args": [
+        "--version"
+      ],
+      "exit": 0,
+      "stdout": "1.0.0-local+g77c04285d.20261004 (Claude Code)\n",
+      "stderr": ""
+    },
+    {
+      "name": "version-short-v",
+      "args": [
+        "-v"
+      ],
+      "exit": 0,
+      "stdout": "1.0.0-local+g77c04285d.20261004 (Claude Code)\n",
+      "stderr": ""
+    },
+    {
+      "name": "version-short-V",
+      "args": [
+        "-V"
+      ],
+      "exit": 0,
+      "stdout": "1.0.0-local+g77c04285d.20261004 (Claude Code)\n",
+      "stderr": ""
+    },
+    {
+      "name": "help-long",
+      "args": [
+        "--help"
+      ],
+      "exit": 0,
+      "stdout": "<see file>",
+      "stderr": ""
+    },
+    {
+      "name": "help-short",
+      "args": [
+        "-h"
+      ],
+      "exit": 0,
+      "stdout": "<see file>",
+      "stderr": ""
+    },
+    {
+      "name": "unknown-flag",
+      "args": [
+        "--badflag"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error: unknown option '--badflag'\n"
+    },
+    {
+      "name": "invalid-choice",
+      "args": [
+        "--output-format",
+        "xml",
+        "-p",
+        "hi"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error: option '--output-format <format>' argument 'xml' is invalid. Allowed choices are text, json, stream-json.\n"
+    },
+    {
+      "name": "missing-arg",
+      "args": [
+        "--model"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error: option '--model <model>' argument missing\n"
+    },
+    {
+      "name": "unknown-subcommand",
+      "args": [
+        "frobnicate"
+      ],
+      "exit": 0,
+      "stdout": "I don't have a task there \u2014 \"frobnicate\" isn't something I can act on. What would you like me to do in the jack repo?\n",
+      "stderr": "",
+      "nondeterministic": true,
+      "note": "first token not a command is treated as a prompt and runs a real turn; stdout is model output"
+    }
+  ]
+}

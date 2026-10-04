@@ -1,7 +1,13 @@
 {
   "reference_repo": "/media/data/fun-noSync/tools/claude-local",
-  "commit": "a0e912ac700eb07ab18261efa39f559af19d8a84",
-  "pinned_at": "2026-09-30T14:54:23Z",
+  "commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "pinned_at": "2026-10-04T00:00:00Z",
+  "version_string": "1.0.0-local+g77c04285d.20261004",
   "policy": "behavioral-oracle",
-  "note": "Fixtures under conformance/fixtures/ are captured against THIS commit. Jack is graded against it. If claude-local advances, re-capture the fixtures before grading. Sessions RUN this reference and OBSERVE its behavior; they must not READ its source."
+  "note": "Fixtures under conformance/fixtures/ are captured against THIS commit. Jack is graded against it. If claude-local advances, re-capture the fixtures before grading. Sessions RUN this reference and OBSERVE its behavior; they must not READ its source.",
+  "re_pin_note": "RE-PINNED 2026-10-04 by jack-spec while capturing issue #1 fixtures: the running reference had advanced past the previous pin. Observed HEAD = 77c04285d2e48c3cc1f7aa08d6bd65918097e9d8 (2026-10-04), and --version embeds +g77c04285d, confirming the running binary is this commit. Prior pin a0e912ac700eb07ab18261efa39f559af19d8a84 (2026-09-30) is now stale; any fixtures captured before 2026-10-04 are against the old commit and need re-capture before Jack is graded. ESCALATED to the Architect — the oracle moved for all sessions.",
+  "pin_history": [
+    { "commit": "a0e912ac700eb07ab18261efa39f559af19d8a84", "pinned_at": "2026-09-30T14:54:23Z" },
+    { "commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8", "pinned_at": "2026-10-04T00:00:00Z" }
+  ]
 }
