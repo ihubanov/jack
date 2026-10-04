@@ -33,7 +33,21 @@ if [[ "${JACK_SHARED_SAGE:-1}" == "1" ]] && curl -sf -m 2 http://127.0.0.1:8099/
   export BEAST_SAGE_AUTOSTART=0
 fi
 
+# Operator decision (2026-10-04): the fleet runs unattended and stalled on permission prompts
+# for routine read-only commands. JACK_SKIP_PERMS=0 restores prompting.
+# Verified: PreToolUse hooks run BEFORE the permission check (toolExecution.ts:811 vs :937),
+# so the clean-room guard and main-protect STILL fire under this flag.
+PERM_ARGS=()
+if [[ "${JACK_SKIP_PERMS:-1}" == "1" ]]; then
+  PERM_ARGS+=(--dangerously-skip-permissions)
+fi
+
+# Cross-tree scope: a session in its own worktree still needs the main tree (plan, ops) and its
+# siblings (coordination). Those are outside its project root — a gate separate from
+# --dangerously-skip-permissions — so without --add-dir each such read stalls.
 exec "$CLAUDE_LOCAL_RUN" --beast-sage \
   --plugin-dir "$ROOT/.claude-local/plugins/jack-marketplace/plugins/jack-dev" \
   --name "$NAME" \
+  --add-dir "$ROOT" "$ROOT/../jack-wt" \
+  "${PERM_ARGS[@]}" \
   "$@"
