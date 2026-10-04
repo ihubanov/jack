@@ -41,7 +41,7 @@ while [ $# -gt 0 ]; do
         --out)      OUT=$2; shift 2 ;;
         --out=*)    OUT=${1#*=}; shift ;;
         --no-sha256) DO_SHA=0; shift ;;
-        -h|--help)  sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "release: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -73,9 +73,18 @@ RUSTFLAGS="${RUSTFLAGS:-} ${RUSTFLAGS_EXTRA}" \
 
 if command -v file >/dev/null 2>&1; then
     file "$BINARY"
+fi
+# HARD gate: a statically-linked binary has no PT_INTERP segment and no `ld-linux` reference.
+# If either check fails the artifact is not static, so the build fails loudly — the M8
+# contract (#99/#97) is "runs with no dynamic loader", not "probably static".
+if command -v readelf >/dev/null 2>&1; then
     if readelf -l "$BINARY" 2>/dev/null | grep -q 'INTERP'; then
-        echo "release: WARNING: $BINARY has a dynamic interpreter — not fully static" >&2
+        echo "release: ERROR: $BINARY has a dynamic interpreter (PT_INTERP) — not static" >&2
+        exit 1
     fi
+elif grep -qa 'ld-linux' "$BINARY"; then
+    echo "release: ERROR: $BINARY references ld-linux — not static" >&2
+    exit 1
 fi
 
 # --- stage ----------------------------------------------------------------------------
