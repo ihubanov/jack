@@ -114,10 +114,29 @@ def run(ref_cmd: str, jack_cmd: str, outdir: str, script: dict) -> int:
     ref_screen = capture(capture_tui, os.path.join(outdir, "reference"), ref_cmd, script)
     jack_screen = capture(capture_tui, os.path.join(outdir, "jack"), jack_cmd, script)
 
-    # Liveness precondition (issue #78). A blank capture must NEVER be scoreable: comparing it to
-    # the checklist awards PARITY to every `no/no` row and reads 23-of-25 green while nothing was
-    # rendered (observed: docs/evidence/m5-author-run/jack-screen.txt was 0 bytes, yet report.md
-    # scored 23 PARITY). Score only when BOTH captures prove the main UI rendered.
+    text, rc, meta = build_report(ref_screen, jack_screen)
+    os.makedirs(outdir, exist_ok=True)
+    open(os.path.join(outdir, "report.md"), "w").write(text)
+    print(text)
+    print(f"coverage: {len(meta['uncovered'])} item(s) uncovered (§7).")
+    if rc == 3:
+        print(f"INVALID: {meta['who']} capture did not render the main UI — the run is NOT "
+              "scoreable; #78 must not close on it.", file=sys.stderr)
+    elif rc == 1:
+        print(f"FAIL: {len(meta['gaps'])} parity gap(s): {meta['gaps']}", file=sys.stderr)
+    else:
+        print("OK: no parity gaps among covered items.")
+    return rc
+
+
+def build_report(ref_screen: str, jack_screen: str):
+    """Build the report text from the two captures — the SINGLE report code path.
+
+    Used by the live run AND by `--report-only` (which regenerates the committed report from
+    committed captures, so CI can fail on drift — a hand-written report is a bypass, not a gate).
+    Returns (text, rc, meta): rc is 0 (no gaps), 1 (parity gaps) or 3 (INVALID — a capture did
+    not render the main UI; no `no/no` row may count as parity then).
+    """
     ref_live, jack_live = is_live(ref_screen), is_live(jack_screen)
     scoreable = ref_live and jack_live
 
@@ -126,11 +145,11 @@ def run(ref_cmd: str, jack_cmd: str, outdir: str, script: dict) -> int:
     ref_pass, jack_pass = set(ref_pass), set(jack_pass)
 
     gaps = sorted(ref_pass - jack_pass) if scoreable else []  # ref shows it, Jack does not
-    report = ["# M5 side-by-side report", "", "| item | reference | jack | verdict |",
-              "|---|---|---|---|"]
+    lines = ["# M5 side-by-side report", "", "| item | reference | jack | verdict |",
+             "|---|---|---|---|"]
     for cid, _s, _n, est in CHECKLIST:
         if not est:
-            report.append(f"| {cid} | — | — | UNCOVERED (§7) |")
+            lines.append(f"| {cid} | — | — | UNCOVERED (§7) |")
             continue
         r = "yes" if cid in ref_pass else "no"
         j = "yes" if cid in jack_pass else "no"
@@ -138,27 +157,28 @@ def run(ref_cmd: str, jack_cmd: str, outdir: str, script: dict) -> int:
             verdict = "INVALID (no capture)"
         else:
             verdict = "PARITY" if r == j else ("GAP" if cid in gaps else "jack-extra")
-        report.append(f"| {cid} | {r} | {j} | {verdict} |")
+        lines.append(f"| {cid} | {r} | {j} | {verdict} |")
+    who = "/".join(s for s, live in (("reference", ref_live), ("Jack", jack_live)) if not live)
     if not scoreable:
-        who = "/".join(s for s, live in (("reference", ref_live), ("Jack", jack_live)) if not live)
-        report += ["", f"**INVALID — not scoreable.** {who} capture did not render the main UI "
-                   "(empty, or no composer `❯`). No `no/no` row may count as parity when a side "
-                   "rendered nothing."]
-    text = "\n".join(report) + "\n"
-    os.makedirs(outdir, exist_ok=True)
-    open(os.path.join(outdir, "report.md"), "w").write(text)
-    print(text)
-    print(f"coverage: {len(uncovered)} item(s) uncovered (§7).")
-    if not scoreable:
-        who = "/".join(s for s, live in (("reference", ref_live), ("Jack", jack_live)) if not live)
-        print(f"INVALID: {who} capture did not render the main UI — the run is NOT scoreable; "
-              "#78 must not close on it.", file=sys.stderr)
-        return 3
-    if gaps:
-        print(f"FAIL: {len(gaps)} parity gap(s): {gaps}", file=sys.stderr)
-        return 1
-    print("OK: no parity gaps among covered items.")
-    return 0
+        lines += ["", f"**INVALID — not scoreable.** {who} capture did not render the main UI "
+                  "(empty, or no composer `❯`). No `no/no` row may count as parity when a side "
+                  "rendered nothing."]
+    text = "\n".join(lines) + "\n"
+    rc = 3 if not scoreable else (1 if gaps else 0)
+    return text, rc, {"uncovered": uncovered, "gaps": gaps, "who": who}
+
+
+def report_only(ref_file: str, jack_file: str, outfile: str) -> int:
+    """Regenerate `outfile` from two committed capture files via the SAME code path as the live
+    run. The committed report is a GENERATED artifact: CI regenerates it and fails on drift, so a
+    hand-written report.md (which bypasses the scorer — it happened once) can no longer survive."""
+    def read(p):
+        return open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else ""
+    text, rc, meta = build_report(read(ref_file), read(jack_file))
+    os.makedirs(os.path.dirname(os.path.abspath(outfile)), exist_ok=True)
+    open(outfile, "w").write(text)
+    print(f"report-only: wrote {outfile} (rc={rc}, uncovered={len(meta['uncovered'])})")
+    return 0  # writing the honest report succeeds; drift is judged by `git diff` in CI
 
 
 def main() -> int:
@@ -170,10 +190,19 @@ def main() -> int:
     ap.add_argument("--outdir", default="conformance/out/m5")
     ap.add_argument("--script", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                      "m5_script.txt"))
+    ap.add_argument("--report-only", action="store_true",
+                    help="regenerate a report from committed captures (no PTY); for the CI drift check")
+    ap.add_argument("--ref-screen", help="with --report-only: the reference capture file")
+    ap.add_argument("--jack-screen", help="with --report-only: the Jack capture file")
+    ap.add_argument("--outfile", help="with --report-only: where to write report.md")
     a = ap.parse_args()
 
     if a.self_test:
         return self_test()
+    if a.report_only:
+        if not (a.ref_screen and a.jack_screen and a.outfile):
+            ap.error("--report-only needs --ref-screen, --jack-screen and --outfile")
+        return report_only(a.ref_screen, a.jack_screen, a.outfile)
     if a.run:
         if not (a.ref_cmd and a.jack):
             ap.error("--run needs --ref-cmd and --jack")
