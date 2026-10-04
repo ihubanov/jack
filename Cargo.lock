@@ -959,6 +959,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jack-peer"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jack-perm"
 version = "0.1.0"
 dependencies = [
