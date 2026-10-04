@@ -65,7 +65,7 @@ impl<B: Backend> TuiUi<B> {
     /// A renderer drawing to `backend`.
     pub fn new(backend: B) -> Self {
         let terminal = Terminal::new(backend).expect("terminal init");
-        Self {
+        let ui = Self {
             terminal: Mutex::new(terminal),
             transcript: Mutex::new(Vec::new()),
             status: Mutex::new(String::new()),
@@ -74,7 +74,13 @@ impl<B: Backend> TuiUi<B> {
             scripted_decisions: Mutex::new(VecDeque::new()),
             input_queue: Mutex::new(VecDeque::new()),
             dialog_selected: Mutex::new(1),
-        }
+        };
+        // Paint an initial frame so a freshly-started session is not a blank terminal. A real
+        // TUI shows its chrome before the first event; the PTY gate captures this first frame,
+        // and without it `jack-screen.txt` was zero bytes. (The first #78 run scored agreement
+        // on absence because nothing was ever drawn.)
+        ui.draw();
+        ui
     }
 
     /// Queue an answer for the next [`Ui::request_permission`] call (see the field docs).
@@ -358,6 +364,22 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[tokio::test]
+    async fn a_fresh_renderer_paints_an_initial_frame() {
+        // Liveness: a newly-constructed TuiUi must draw SOMETHING, before any event. Without this
+        // the #78 PTY capture was zero bytes and the report scored agreement on absence.
+        let ui = TuiUi::new(TestBackend::new(40, 6));
+        let text = frame(&ui);
+        assert!(
+            !text.trim().is_empty(),
+            "startup frame must not be blank: {text:?}"
+        );
+        assert!(
+            text.contains("jack"),
+            "the pane's border title is drawn: {text:?}"
+        );
     }
 
     #[tokio::test]
