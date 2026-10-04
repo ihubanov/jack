@@ -29,6 +29,39 @@ Transport shapes observed:
 
 ---
 
+## 1b. Where server config is discovered — `.mcp.json` / `.mcp-local.json` (#58)
+
+Besides `--mcp-config` and `mcpServers` in the settings layers, the reference discovers servers
+from **two project files in the cwd**, both using the same `{"mcpServers":{…}}` shape:
+
+| File | Read? (observed) |
+|---|---|
+| `<cwd>/.mcp.json` | yes — the reference connects its servers |
+| `<cwd>/.mcp-local.json` | yes — the reference connects its servers |
+
+**Merge vs override (observed):** servers from all sources are **merged by name**; on a **name
+collision** the higher-precedence source wins.
+
+- `.mcp.json` vs the **user settings** `mcpServers` (same name): the **`.mcp.json`** server
+  connected (settings' did not) ⇒ `.mcp.json` **overrides** settings `mcpServers`.
+- `.mcp-local.json` vs `.mcp.json` (same name): the **`.mcp-local.json`** server connected
+  ⇒ `.mcp-local.json` **overrides** `.mcp.json`.
+- `.mcp.json` + `.mcp-local.json` (different names): **both** connected (union).
+
+**Precedence (highest → lowest), for a colliding name:**
+**`.mcp-local.json` > `.mcp.json` > settings `mcpServers`.** (Mirrors the settings naming: the
+fork-private "*‑local*" overrides the shared file.)
+
+**Observation:** fixture `mcp/discovery-merge.json` (a logging stdio probe server configured in
+competing sources; which one connected is read from its log).
+
+**Not established:** whether `.mcp-local.json` (and `.mcp.json`) are also looked up under the
+**user/config-home** (only `<cwd>` was tested); the exact precedence when the settings layer is
+non-user (project settings' `mcpServers` vs `.mcp.json`); and `--mcp-config` / `--strict-mcp-config`
+interaction with these files (still §7).
+
+---
+
 ## 2. Connect + handshake (stdio, byte-exact)
 
 The client spawns the server and speaks **newline-delimited JSON-RPC 2.0** over its stdin/stdout.
