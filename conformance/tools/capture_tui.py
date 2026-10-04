@@ -48,7 +48,7 @@ def main(argv):
 
     raw = b""
     t0 = time.time()
-    fed = False
+    fed_text = fed_enter = fed_enter2 = False
     while time.time() - t0 < seconds:
         r, _, _ = select.select([fd], [], [], 0.2)
         if r:
@@ -59,9 +59,16 @@ def main(argv):
             if not chunk:
                 break
             raw += chunk
-        if feed is not None and not fed and time.time() - t0 > 1.5:
-            os.write(fd, (feed + "\r").encode())
-            fed = True
+        el = time.time() - t0
+        if feed is not None:
+            # type the text, then submit (Enter), then a safety Enter — the TUI needs a beat to
+            # become ready, and the submit Enter can be consumed otherwise.
+            if not fed_text and el > 2.0:
+                os.write(fd, feed.encode()); fed_text = True
+            elif not fed_enter and el > 4.0:
+                os.write(fd, b"\r"); fed_enter = True
+            elif not fed_enter2 and el > 6.0:
+                os.write(fd, b"\r"); fed_enter2 = True
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -70,8 +77,18 @@ def main(argv):
     open(os.path.join(outdir, "raw.ansi"), "wb").write(raw)
     open(os.path.join(outdir, "screen.txt"), "w").write(strip(raw))
     print(f"[capture] {len(raw)} bytes -> {outdir}/raw.ansi + screen.txt")
-    print("----- screen.txt (tail) -----")
-    print("\n".join(strip(raw).splitlines()[-40:]))
+    # Cell-exact render via pyte when available (preserves spacing/layout + transient screens).
+    try:
+        import pyte  # type: ignore
+        screen = pyte.Screen(120, 40)
+        pyte.Stream(screen).feed(raw.decode("utf-8", "replace"))
+        rendered = "\n".join(screen.display)
+        open(os.path.join(outdir, "rendered.txt"), "w").write(rendered)
+        print("----- rendered.txt (pyte, cell-exact) -----")
+        print("\n".join(rendered.splitlines()[-45:]))
+    except ImportError:
+        print("----- screen.txt (stripped; pyte not available) -----")
+        print("\n".join(strip(raw).splitlines()[-40:]))
 
 
 if __name__ == "__main__":
