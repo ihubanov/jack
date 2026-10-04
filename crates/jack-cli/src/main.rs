@@ -18,8 +18,12 @@
 
 use std::process::ExitCode;
 
+use std::path::PathBuf;
+
 use clap::error::{ContextKind, ErrorKind};
 use clap::{ArgAction, Parser};
+use jack_tools::{Outcome, ToolContext};
+use serde_json::{json, Value};
 
 #[cfg(feature = "live-transport")]
 mod turn;
@@ -47,6 +51,15 @@ struct Cli {
     /// Output the version number. Accepts `-v`, `-V`, and `--version` (§3.1).
     #[arg(short = 'V', long, visible_short_alias = 'v', action = ArgAction::SetTrue)]
     version: bool,
+
+    /// Jack's own test surface (#46): invoke a single built-in tool and print its outcome as
+    /// JSON. Hidden — not part of the reference CLI surface.
+    #[arg(long = "invoke-tool", value_name = "name", hide = true)]
+    invoke_tool: Option<String>,
+
+    /// JSON input for `--invoke-tool` (defaults to `{}`).
+    #[arg(long = "input", value_name = "json", hide = true)]
+    input: Option<String>,
 
     /// The prompt to run. A leading non-option token is a prompt, not a subcommand (§2).
     prompt: Option<String>,
@@ -77,6 +90,10 @@ async fn run(cli: Cli) -> ExitCode {
         }
     }
 
+    if let Some(name) = cli.invoke_tool.clone() {
+        return invoke_tool(&name, cli.input.as_deref()).await;
+    }
+
     let Some(prompt) = cli.prompt else {
         // No prompt: the interactive (no-`-p`) path is the TUI's, not yet built at M1.
         return ExitCode::SUCCESS;
@@ -99,6 +116,73 @@ async fn run(cli: Cli) -> ExitCode {
         );
         ExitCode::from(1)
     }
+}
+
+/// Jack's own single-tool test surface (#46): run one built-in tool and print its outcome as one
+/// JSON object `{tool, status, content, data}` — `content` is the model-facing `tool_result`
+/// content, `data` the record-level `toolUseResult` (an object on success, a string `"Error: …"`
+/// otherwise). Exit 0 for **any completed call** (`ok`/`error`/`denied`); exit 2 only on a harness
+/// error (bad `--input` JSON / unknown tool). Not part of the reference CLI surface.
+async fn invoke_tool(name: &str, input_json: Option<&str>) -> ExitCode {
+    let input: Value = match input_json {
+        None => json!({}),
+        Some(raw) => match serde_json::from_str(raw) {
+            Ok(value) => value,
+            Err(err) => {
+                eprintln!("error: --input is not valid JSON: {err}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    let set = jack_tools::default_set();
+    let Some(tool) = set.get(name) else {
+        println!(
+            "{}",
+            json!({ "tool": name, "status": "error",
+                    "content": format!("No such tool available: {name}"), "data": Value::Null })
+        );
+        return ExitCode::from(2);
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let ctx = ToolContext {
+        workspace_root: cwd.clone(),
+        cwd,
+        call_id: "invoke-tool".into(),
+    };
+    // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
+    let (status, content, data) = match tool.call(input, &ctx).await {
+        Outcome::Ok { content, data } => ("ok", content, data),
+        Outcome::Error { message } => (
+            "error",
+            message.clone(),
+            Some(Value::String(format!(
+                "Error: {}",
+                unwrap_tool_use_error(&message)
+            ))),
+        ),
+        Outcome::Denied { reason } => (
+            "denied",
+            reason.clone(),
+            Some(Value::String(format!(
+                "Error: {}",
+                unwrap_tool_use_error(&reason)
+            ))),
+        ),
+    };
+    println!(
+        "{}",
+        json!({ "tool": name, "status": status, "content": content, "data": data })
+    );
+    ExitCode::SUCCESS
+}
+
+/// The record-level `toolUseResult` string is `"Error: " + message` with the model-facing
+/// `<tool_use_error>` wrapper stripped (observed; `docs/spec/tools/edit-write.md` §4).
+fn unwrap_tool_use_error(message: &str) -> &str {
+    message
+        .strip_prefix("<tool_use_error>")
+        .and_then(|rest| rest.strip_suffix("</tool_use_error>"))
+        .unwrap_or(message)
 }
 
 /// Translate a `clap` parse failure into the reference's observable diagnostic (§6).

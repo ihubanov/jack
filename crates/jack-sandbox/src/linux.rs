@@ -9,20 +9,26 @@
 //!   Any handled access (read/write/execute/…) outside an allowed root is denied by the
 //!   kernel, with no need for namespaces or elevated privileges. This is what satisfies the
 //!   spike's acceptance: a confined shell **cannot read a file outside its declared roots**.
-//! - **seccomp-BPF** — a syscall filter that denies socket creation (`socket`/`socketpair`)
-//!   when the spec forbids network, so a confined child cannot open a network connection.
+//! - **seccomp-BPF** — a syscall filter that refuses the sandbox-**escape** syscall set
+//!   (`ptrace`, `mount`/`umount2`/`pivot_root`/`setns`/`unshare`/`chroot`, `bpf`, module
+//!   loading, `open_by_handle_at`, keyring ops, …) and, when the spec forbids network, socket
+//!   creation — so a confined child can neither escape via the kernel nor open a connection.
 //!
-//! ## What is deliberately deferred (findings for M2)
+//! ## Namespaces — best-effort, and honestly scoped
 //!
-//! - **Mount/user namespaces.** A private mount namespace needs `CLONE_NEWUSER` plus
-//!   `uid_map`/`gid_map` wiring and mount-propagation setup inside the forked child; it is not
-//!   required for the filesystem-escape acceptance, so it is left to M2. The `nix` crate is the
-//!   intended tool there.
-//! - **Allocation inside `pre_exec`.** Landlock's ruleset is built *in the child* (its builder
-//!   is not `Send + Sync`, so it cannot be prepared in the parent and moved across `pre_exec`).
-//!   Allocation between `fork` and `exec` is discouraged (async-signal-safety); it works for a
-//!   spike and single-threaded `Command`s, but M2 should move this to a purpose-built
-//!   fork/restrict/exec helper.
+//! [`enter_namespaces`] attempts a user namespace (`CLONE_NEWUSER` + uid/gid mapping), a private
+//! mount namespace, and a network namespace (when the spec forbids network). It is
+//! **best-effort**: on hosts that deny unprivileged uid/gid mapping to the in-process path —
+//! e.g. this dev host, where writing `/proc/self/uid_map` returns `EPERM` even single-threaded
+//! (only a profiled helper such as `util-linux unshare -r` is permitted, and "no shelling out"
+//! rules that out) — the namespaces do **not** engage and **only Landlock + seccomp enforce**.
+//! That fallback is stated here, not hidden: the filesystem and network guarantees do not depend
+//! on namespaces.
+//!
+//! ## Allocation inside `pre_exec`
+//!
+//! `apply_landlock`'s ruleset builder allocates in the forked child (discouraged for
+//! async-signal-safety). A fork/restrict/exec helper would avoid it; tracked as an M2 follow-up.
 //!
 //! Because the whole module is behind `feature = "linux-sandbox"` and `target_os = "linux"`,
 //! none of these dependencies enter the default workspace build.
@@ -93,18 +99,16 @@ impl Sandbox for LinuxSandbox {
         read_roots.extend(spec.allow_read.iter().cloned());
         let write_roots: Vec<PathBuf> = spec.allow_write.clone();
 
-        // Compile the network-deny filter in the PARENT (BpfProgram is plain Send+Sync data),
-        // so the child only has to apply it.
-        let bpf = if spec.allow_network {
-            None
-        } else {
-            Some(compile_network_deny()?)
-        };
+        // Compile the seccomp filter in the PARENT (BpfProgram is plain Send+Sync data), so the
+        // child only has to apply it. The filter always refuses the sandbox-escape syscall set;
+        // it also refuses socket creation when the spec forbids network.
+        let bpf = compile_seccomp(spec)?;
+        let deny_network = !spec.allow_network;
 
         // SAFETY: `confine` runs in the forked child before `exec`. It only performs
-        // Landlock/seccomp syscalls and small allocations; see the module note on the latter.
+        // namespace/Landlock/seccomp syscalls and small stack-buffer work; see the module note.
         unsafe {
-            cmd.pre_exec(move || confine(&read_roots, &write_roots, bpf.as_ref()));
+            cmd.pre_exec(move || confine(&read_roots, &write_roots, &bpf, deny_network));
         }
         Ok(())
     }
@@ -114,13 +118,118 @@ impl Sandbox for LinuxSandbox {
 fn confine(
     read_roots: &[PathBuf],
     write_roots: &[PathBuf],
-    bpf: Option<&BpfProgram>,
+    bpf: &BpfProgram,
+    deny_network: bool,
 ) -> io::Result<()> {
+    // Best-effort namespaces (defense-in-depth): a private mount namespace, plus a network
+    // namespace when the spec forbids network. If unprivileged user namespaces are unavailable
+    // on this host we skip them and rely on Landlock + seccomp, which still hold.
+    let _ = enter_namespaces(deny_network);
     apply_landlock(read_roots, write_roots)?;
-    if let Some(bpf) = bpf {
-        apply_filter(bpf).map_err(io_err)?;
+    apply_filter(bpf).map_err(io_err)?;
+    Ok(())
+}
+
+/// Enter a new user namespace (so the child can create the mount/network namespaces it is
+/// otherwise unprivileged for) and, best-effort, private mount + network namespaces.
+///
+/// Returns an error on failure; the caller treats namespaces as defense-in-depth and continues
+/// without them (Landlock and seccomp remain in force).
+fn enter_namespaces(deny_network: bool) -> io::Result<()> {
+    // 1. new user namespace, then map the current uid/gid to root inside it.
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    map_userns()?;
+    // 2. mount namespace (+ network namespace when the spec forbids network).
+    let mut flags = libc::CLONE_NEWNS;
+    if deny_network {
+        flags |= libc::CLONE_NEWNET;
+    }
+    if unsafe { libc::unshare(flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // 3. stop the child's mounts propagating back to the host.
+    make_mounts_private()?;
+    Ok(())
+}
+
+/// Write the uid/gid mappings so the current user is root inside the new user namespace.
+fn map_userns() -> io::Result<()> {
+    write_proc(b"/proc/self/setgroups\0", b"deny")?;
+    let mut ubuf = [0u8; 24];
+    let un = fmt_id_map(&mut ubuf, unsafe { libc::getuid() });
+    write_proc(b"/proc/self/uid_map\0", &ubuf[..un])?;
+    let mut gbuf = [0u8; 24];
+    let gn = fmt_id_map(&mut gbuf, unsafe { libc::getgid() });
+    write_proc(b"/proc/self/gid_map\0", &gbuf[..gn])?;
+    Ok(())
+}
+
+/// Format the uid/gid map line `0 <id> 1` into `buf`, returning its length. Allocation-free
+/// (this runs in the forked child).
+fn fmt_id_map(buf: &mut [u8], id: u32) -> usize {
+    let mut digits = [0u8; 10];
+    let mut d = 0;
+    let mut v = id;
+    if v == 0 {
+        digits[0] = b'0';
+        d = 1;
+    }
+    while v > 0 {
+        digits[d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        d += 1;
+    }
+    let mut n = 0;
+    buf[n] = b'0';
+    n += 1;
+    buf[n] = b' ';
+    n += 1;
+    for i in (0..d).rev() {
+        buf[n] = digits[i];
+        n += 1;
+    }
+    buf[n] = b' ';
+    n += 1;
+    buf[n] = b'1';
+    n += 1;
+    n
+}
+
+/// Open `path` (a NUL-terminated byte string) and write `contents`, then close. Allocation-free.
+fn write_proc(path: &[u8], contents: &[u8]) -> io::Result<()> {
+    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_WRONLY) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let n = unsafe { libc::write(fd, contents.as_ptr() as *const libc::c_void, contents.len()) };
+    unsafe {
+        libc::close(fd);
+    }
+    if n < 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Set mount propagation on `/` to private so the child's mounts do not reach the host.
+fn make_mounts_private() -> io::Result<()> {
+    let root = b"/\0";
+    let r = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            root.as_ptr() as *const libc::c_char,
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Build and self-restrict a Landlock ruleset for the given roots.
@@ -169,18 +278,49 @@ fn add_beneath(
     }
 }
 
-/// Compile a seccomp filter that returns `EPERM` for socket-creation syscalls.
-///
-/// Blocking `socket`/`socketpair` denies every networking primitive, so `allow_network = false`
-/// is enforced with one small filter.
-fn compile_network_deny() -> Result<BpfProgram, SandboxError> {
+/// Syscalls the sandbox ALWAYS refuses (`EPERM`) — the "escape the sandbox" set: namespace/mount
+/// manipulation, ptracing other processes, kernel-module and BPF loading, and path-check
+/// bypasses. Denied regardless of the spec.
+const DENIED_SYSCALLS: &[libc::c_long] = &[
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    libc::SYS_setns,
+    libc::SYS_unshare,
+    libc::SYS_chroot,
+    libc::SYS_bpf,
+    libc::SYS_userfaultfd,
+    libc::SYS_perf_event_open,
+    libc::SYS_kexec_load,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_name_to_handle_at,
+    libc::SYS_keyctl,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_reboot,
+];
+
+/// Compile the seccomp filter applied to every confined child: the [`DENIED_SYSCALLS`] set
+/// always, plus socket creation when the spec forbids network.
+fn compile_seccomp(spec: &SandboxSpec) -> Result<BpfProgram, SandboxError> {
     use std::collections::BTreeMap;
 
     let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
     // An empty rule vector means "match on the syscall number alone".
     // (On the 64-bit Linux targets this backend supports, `libc::SYS_*` are already `i64`.)
-    for sysno in [libc::SYS_socket, libc::SYS_socketpair] {
+    for &sysno in DENIED_SYSCALLS {
         rules.insert(sysno, Vec::new());
+    }
+    if !spec.allow_network {
+        for sysno in [libc::SYS_socket, libc::SYS_socketpair] {
+            rules.insert(sysno, Vec::new());
+        }
     }
 
     let filter = SeccompFilter::new(
@@ -228,6 +368,28 @@ fn landlock_abi_version() -> Option<i64> {
         )
     };
     (ret >= 1).then_some(ret)
+}
+
+/// Probe whether the namespace layer can actually engage on this host: fork, `unshare`
+/// (`CLONE_NEWUSER`), then write the uid map — the same operation `enter_namespaces` performs.
+/// Returns `true` only if the full in-process mapping succeeds. Use it to record whether a
+/// given environment (a dev host vs. a CI container) engages namespaces; see the module docs
+/// and #48.
+#[must_use]
+pub fn namespaces_supported() -> bool {
+    unsafe {
+        let pid = libc::fork();
+        if pid == 0 {
+            let ok = libc::unshare(libc::CLONE_NEWUSER) == 0 && map_userns().is_ok();
+            libc::_exit(if ok { 0 } else { 1 });
+        }
+        if pid < 0 {
+            return false;
+        }
+        let mut status = 0;
+        libc::waitpid(pid, &mut status, 0);
+        (status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0
+    }
 }
 
 /// Map any `Display` error into an `io::Error` for the `pre_exec` boundary.
