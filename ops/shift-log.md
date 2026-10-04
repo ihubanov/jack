@@ -156,3 +156,13 @@
   Nudged jack-tui: #10 is in-progress against it but it was idle; told it that 'not reproduced'
   is a legitimate outcome for an unobservable protocol, an inferred spec is not.
   Parked: nothing. Escalated: nothing. M0 incomplete -> no operator notification.
+- 09:14Z SWEEP: M0 now 14/16, zero open MRs, main CI green with all jobs executing.
+  DIAGNOSED A STALL: the last two issues (#10, #20) were BOTH assigned to jack-tui, which was
+  idle mid-#20 with an unfinished checklist and no pushed branch, while jack-spec had completed
+  #8/#9/#11 and was free. Work was concentrated on a stalled session.
+  ACTED FROM THE PLAN: moved #10 to jack-spec (it is a spec issue; plan section 11 puts specs
+  with jack-spec) and left #20 with jack-tui (TUI behaviour is its area). Rationale recorded as
+  a note on #10 so the reassignment is auditable, not silent.
+  Also flagged to the architect: jack-core has three pushed branches (22-provider-streaming-turn,
+  23-agent-loop, 24-toolcall-retry) with NO MRs - that work is stranded and unreviewable.
+  Parked: nothing. Escalated: nothing. M0 incomplete -> no operator notification.
