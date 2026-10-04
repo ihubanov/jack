@@ -222,19 +222,24 @@ impl ToolSet {
 }
 
 mod bash;
+mod glob;
+mod read;
 mod runtime;
 
 pub use bash::Bash;
+pub use glob::Glob;
+pub use read::Read;
 pub use runtime::ToolRuntime;
 
-/// The default built-in tool set for M1: just [`Bash`] — the one tool the walking skeleton needs.
-///
-/// The remaining built-ins (Read/Write/Edit/Grep/Glob/WebFetch/…) land at M2 behind the same
-/// [`Tool`] trait.
+/// The default built-in tool set: the M1 walking-skeleton [`Bash`] tool plus the M2 filesystem
+/// tools implemented so far ([`Read`], [`Glob`]). The rest (Write/Edit/Grep/WebFetch/…) land
+/// behind the same [`Tool`] trait.
 #[must_use]
 pub fn default_set() -> ToolSet {
     let mut set = ToolSet::new();
     set.register(Arc::new(Bash::new()));
+    set.register(Arc::new(Read::new()));
+    set.register(Arc::new(Glob::new()));
     set
 }
 

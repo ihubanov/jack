@@ -1,0 +1,269 @@
+//! The `Read` tool (issue #39).
+//!
+//! Implements `docs/spec/tools/read-glob.md` §1 (jack-spec #46). Observable contract:
+//!
+//! - `tool_result.content` is `cat -n`-numbered (`<n>\t<line>`), line numbers from `offset`.
+//! - `toolUseResult.file.content` is the **raw** slice (no numbers); `numLines`/`totalLines`
+//!   count the phantom line after a trailing newline (the reference's off-by-one — reproduced).
+//! - missing file → `File does not exist. Note: your current working directory is <cwd>.`
+//! - empty file → a warning `<system-reminder>` as content (not an error).
+//!
+//! ## Not byte-pinned here
+//!
+//! The **trailing `<system-reminder>` block** the reference appends to a successful read is
+//! elided (`…`) in the spec itself, so it is **not reproduced** below (documented, not faked).
+//! Read of a directory/binary/symlink and the >size truncation threshold remain open (§3).
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::{Outcome, Tool, ToolContext};
+
+/// Default cap on lines returned (observed description: "reads up to 2000 lines").
+const DEFAULT_LIMIT: usize = 2000;
+
+/// The `Read` tool.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Read;
+
+impl Read {
+    /// A new `Read` tool (stateless).
+    #[must_use]
+    pub fn new() -> Self {
+        Read
+    }
+}
+
+#[async_trait]
+impl Tool for Read {
+    fn name(&self) -> &str {
+        "Read"
+    }
+
+    fn description(&self) -> &str {
+        "Reads a file from the local filesystem. Returns `cat -n`-style numbered lines \
+         (line number + tab); defaults to up to 2000 lines from the start, with optional \
+         offset/limit. file_path must be absolute."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file_path"],
+            "properties": {
+                "file_path": { "type": "string", "description": "The absolute path to the file to read" },
+                "limit": { "type": "integer", "exclusiveMinimum": 0, "maximum": 9007199254740991_u64,
+                           "description": "The number of lines to read. Only provide if the file is too large to read at once." },
+                "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991_u64,
+                            "description": "The line number to start reading from. Only provide if the file is too large to read at once" },
+                "pages": { "type": "string",
+                           "description": "Page range for PDF files (e.g., \"1-5\", \"3\", \"10-20\"). Only applicable to PDF files. Maximum 20 pages per request." }
+            }
+        })
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
+            return Outcome::error("Read: missing required `file_path`");
+        };
+        let path = PathBuf::from(file_path);
+        if !path.is_absolute() {
+            return Outcome::error(format!("Read: file_path must be absolute: {file_path}"));
+        }
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Outcome::error(format!(
+                    "File does not exist. Note: your current working directory is {}.",
+                    ctx.cwd.display()
+                ));
+            }
+            Err(err) => return Outcome::error(format!("Read: {file_path}: {err}")),
+        };
+
+        // Number every `\n`-split segment, including the trailing empty one (the observed
+        // off-by-one: a 4-line file reports 5).
+        let segments: Vec<&str> = raw.split('\n').collect();
+        let total_lines = segments.len();
+
+        if raw.is_empty() {
+            // §1.4: an empty (or offset-past-end) file yields a warning reminder as content.
+            let content = format!(
+                "<system-reminder>Warning: the file exists but is shorter than the provided \
+                 offset (1). The file has {total_lines} lines.</system-reminder>"
+            );
+            return Outcome::Ok {
+                content,
+                data: Some(json!({
+                    "type": "text",
+                    "file": { "filePath": file_path, "content": "", "numLines": 1,
+                              "startLine": 1, "totalLines": total_lines }
+                })),
+            };
+        }
+
+        let windowed = input.get("offset").is_some() || input.get("limit").is_some();
+        let start = input
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(1) as usize;
+        let limit = input
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|l| l as usize)
+            .unwrap_or(DEFAULT_LIMIT);
+        let first = start.saturating_sub(1);
+        let selected: Vec<&str> = segments.iter().skip(first).take(limit).copied().collect();
+        let num_lines = selected.len();
+
+        // §1.1: numbered content; §1.2: numbering starts at `offset`.
+        let numbered = selected
+            .iter()
+            .enumerate()
+            .map(|(i, line)| format!("{}\t{line}", first + i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // `toolUseResult.file.content` is RAW: the whole file (no window) or the joined slice.
+        let raw_slice = if windowed {
+            selected.join("\n")
+        } else {
+            raw.clone()
+        };
+
+        Outcome::Ok {
+            content: numbered,
+            data: Some(json!({
+                "type": "text",
+                "file": {
+                    "filePath": file_path,
+                    "content": raw_slice,
+                    "numLines": num_lines,
+                    "startLine": start,
+                    "totalLines": total_lines,
+                }
+            })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn ctx(cwd: &Path) -> ToolContext {
+        ToolContext {
+            workspace_root: cwd.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+            call_id: "read-test".into(),
+        }
+    }
+
+    fn temp_file(name: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("jack-read-{}-{name}", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(contents.as_bytes()).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn success_numbers_lines_and_reports_raw_content() {
+        let path = temp_file("numbered", "alpha\nbravo\ncharlie\ndelta\n");
+        let cwd = std::env::temp_dir();
+        let out = Read
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(&cwd))
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(content, "1\talpha\n2\tbravo\n3\tcharlie\n4\tdelta\n5\t");
+                let file = &data.unwrap()["file"];
+                assert_eq!(file["content"], "alpha\nbravo\ncharlie\ndelta\n"); // raw, not numbered
+                assert_eq!(file["numLines"], 5); // off-by-one reproduced
+                assert_eq!(file["totalLines"], 5);
+                assert_eq!(file["startLine"], 1);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn offset_and_limit_window() {
+        let path = temp_file("window", "alpha\nbravo\ncharlie\ndelta\n");
+        let cwd = std::env::temp_dir();
+        let out = Read
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "offset": 2, "limit": 2 }),
+                &ctx(&cwd),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert_eq!(content, "2\tbravo\n3\tcharlie");
+                let file = &data.unwrap()["file"];
+                assert_eq!(file["content"], "bravo\ncharlie");
+                assert_eq!(file["numLines"], 2);
+                assert_eq!(file["startLine"], 2);
+                assert_eq!(file["totalLines"], 5);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_file_is_the_documented_string() {
+        let cwd = std::path::PathBuf::from("/tmp");
+        let out = Read
+            .call(json!({ "file_path": "/no/such/jack-file" }), &ctx(&cwd))
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert_eq!(
+                    message,
+                    "File does not exist. Note: your current working directory is /tmp."
+                );
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_file_is_a_warning_not_an_error() {
+        let path = temp_file("empty", "");
+        let cwd = std::env::temp_dir();
+        let out = Read
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(&cwd))
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert!(
+                    content.contains("shorter than the provided offset"),
+                    "{content}"
+                );
+                assert_eq!(data.unwrap()["file"]["totalLines"], 1);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn relative_path_is_rejected() {
+        let cwd = std::env::temp_dir();
+        let out = Read
+            .call(json!({ "file_path": "rel.txt" }), &ctx(&cwd))
+            .await;
+        assert!(matches!(out, Outcome::Error { .. }));
+    }
+
+    #[test]
+    fn schema_requires_an_absolute_file_path() {
+        let schema = Read.schema();
+        assert_eq!(schema["required"][0], "file_path");
+        assert_eq!(schema["additionalProperties"], false);
+    }
+}
