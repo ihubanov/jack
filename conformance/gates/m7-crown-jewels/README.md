@@ -44,6 +44,29 @@ SAGE_HEALTH=http://127.0.0.1:8099/health \
   conformance/gates/m7-crown-jewels/run.sh
 ```
 
+## Self-test — the precondition must be SEEN to fire
+
+A precondition nobody has watched fire is not evidence (that's how the M5 gate shipped 23 vacuous
+PARITY rows). So the gate ships a self-test that **makes the gate fail on purpose**:
+
+```sh
+conformance/gates/m7-crown-jewels/run.sh --self-test
+```
+
+It runs the gate against a **stub `jack` that prints an empty transcript** and an unreachable SAGE,
+then asserts the gate reports **`INVALID`** and exits **non-zero**. Expected output:
+
+```
+INVALID 1 egress — empty transcript (cannot judge)
+INVALID 2 recall/record — SAGE node unreachable …; cannot judge
+INVALID 4 interaction — SAGE node unreachable; cannot judge
+== summary: PASS=0 FAIL=0 BLOCKED=0 INVALID=4 ==
+SELF-TEST PASS: gate refuses to pass on an empty SAGE/transcript
+```
+
+Exit `0` means the precondition fired. If the self-test ever returns `SELF-TEST FAIL`, the gate has
+regressed toward agreement-on-absence.
+
 ## Dependencies (honest flags — checked at run time)
 
 - **#91** — the M7 beast spec (recall/record request+response shapes). *Status at authoring:
