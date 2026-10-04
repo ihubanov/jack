@@ -1,0 +1,189 @@
+//! # jack-perm — the permission seam
+//!
+//! This crate owns Jack's permission vocabulary: the three-way [`Decision`] (allow / deny /
+//! ask), [`WorkspaceTrust`], the declarative [`PermissionRule`] and [`DangerousPattern`]
+//! shapes, and the [`PermissionEngine`] interface that judges a proposed tool call — see
+//! `JACK_REWRITE_PLAN.md` §3 (permissions & sandbox) and §5.
+//!
+//! ## What is (and is not) here
+//!
+//! This is a **contract skeleton only**. It fixes the *shape* of the permission model; it
+//! implements no matching, no pattern semantics, and no policy of its own. The concrete
+//! engine (rule matching, dangerous-pattern detection, trust persistence) lands at M2
+//! against the captured fixtures, so a denied action is denied with the same user-visible
+//! outcome as the reference.
+//!
+//! ## The boundary with `jack-tui`
+//!
+//! [`Decision`] here is **policy's** verdict. When policy says [`Decision::Ask`], the tool
+//! runtime (in `jack-core`) escalates to the UI, and `jack-tui`'s `PermissionDecision`
+//! (`Allow` / `AllowAlways` / `Deny`) is the **human's answer** to that escalation. The two
+//! are related but distinct layers — this crate never models a human's reply, and the UI
+//! crate never models policy.
+//!
+//! ## Clean-room note
+//!
+//! This contract is Jack's own design (§5 names the permission model as a seam). It
+//! reproduces no specific reference behavior, so it carries no fixture. The *behavior* a
+//! rule must produce is captured later against the running reference CLI — see
+//! `docs/provenance.md`.
+
+#![deny(missing_docs)]
+
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Policy's verdict on a proposed action: allow it, deny it, or ask the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum Decision {
+    /// Run the action without prompting.
+    Allow,
+    /// Refuse the action; the tool does not run.
+    Deny {
+        /// Why it was denied, surfaced to the user and fed back to the model.
+        reason: String,
+    },
+    /// Escalate to the user before the action runs.
+    Ask {
+        /// Why the user is being asked.
+        reason: String,
+    },
+}
+
+/// Whether the workspace (project folder) is trusted.
+///
+/// An untrusted workspace is the posture that makes destructive actions prompt rather than
+/// proceed. The exact rules a trusted workspace relaxes are policy, filled in at M2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTrust {
+    /// The workspace has not been trusted (the default).
+    Untrusted,
+    /// The user has trusted this workspace.
+    Trusted,
+}
+
+/// A proposed tool call awaiting a permission verdict.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    /// The name of the tool being proposed.
+    pub tool: String,
+    /// The raw arguments the model supplied.
+    pub input: Value,
+}
+
+/// Where a request originates and under what trust — the context policy is judged against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionContext {
+    /// Absolute path to the workspace root.
+    pub workspace_root: PathBuf,
+    /// Whether that workspace is trusted.
+    pub trust: WorkspaceTrust,
+}
+
+/// A declarative permission rule: for a tool, the verdict to apply.
+///
+/// `tool` is an exact name or the wildcard `"*"`. Rule *matching* (precedence, specificity,
+/// argument conditions) is engine behavior and lands at M2; this is the rule's shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRule {
+    /// The tool name this rule applies to, or `"*"` for all tools.
+    pub tool: String,
+    /// The verdict to apply when the rule matches.
+    pub action: Decision,
+    /// Optional human note explaining the rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// A named dangerous pattern the engine watches for (e.g. a destructive shell command).
+///
+/// The pattern carries its identity and the verdict to apply when it matches; how it
+/// *matches* is engine behavior, filled in at M2.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DangerousPattern {
+    /// Stable identifier for the pattern.
+    pub id: String,
+    /// Human-readable description of what it detects.
+    pub description: String,
+    /// The verdict to apply when the pattern matches (conventionally `Deny` or `Ask`).
+    pub action: Decision,
+}
+
+/// A static, in-memory list of rules.
+///
+/// Pure data — the carrier an engine reads. No matching semantics are attached here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ruleset {
+    /// The rules, in declaration order.
+    pub rules: Vec<PermissionRule>,
+}
+
+/// The policy interface: judge a request, and expose the dangerous patterns in play.
+///
+/// Implementations are held as `Arc<dyn PermissionEngine>` and reached through `&self`, so
+/// they must be `Send + Sync`. The concrete engine ships at M2.
+#[async_trait]
+pub trait PermissionEngine: Send + Sync {
+    /// Judge a proposed action against the context.
+    async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision;
+
+    /// The dangerous patterns this engine watches for.
+    fn dangerous_patterns(&self) -> &[DangerousPattern];
+}
+
+/// Where workspace trust is read from (and, in a fuller impl, persisted).
+///
+/// Kept as a trait so trust storage — a settings file today, something else later — is not
+/// baked into the model.
+pub trait TrustStore: Send + Sync {
+    /// The trust posture for a workspace root.
+    fn trust_for(&self, root: &Path) -> WorkspaceTrust;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_wire_shape_is_tagged_and_snake_case() {
+        assert_eq!(
+            serde_json::to_value(Decision::Allow).unwrap(),
+            serde_json::json!({ "decision": "allow" })
+        );
+        assert_eq!(
+            serde_json::to_value(Decision::Ask {
+                reason: "writes outside workspace".into()
+            })
+            .unwrap(),
+            serde_json::json!({ "decision": "ask", "reason": "writes outside workspace" })
+        );
+    }
+
+    #[test]
+    fn ruleset_carries_rules_and_roundtrips() {
+        let set = Ruleset {
+            rules: vec![PermissionRule {
+                tool: "Bash".into(),
+                action: Decision::Deny {
+                    reason: "blocked".into(),
+                },
+                note: Some("no shell".into()),
+            }],
+        };
+        let json = serde_json::to_string(&set).unwrap();
+        assert_eq!(serde_json::from_str::<Ruleset>(&json).unwrap(), set);
+    }
+
+    #[test]
+    fn trust_is_snake_case() {
+        assert_eq!(
+            serde_json::to_value(WorkspaceTrust::Untrusted).unwrap(),
+            serde_json::json!("untrusted")
+        );
+    }
+}

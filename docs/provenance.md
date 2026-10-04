@@ -26,6 +26,9 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | Unrecognized first token is treated as a **prompt** (runs a turn, exit 0) — not a parser error | executed `frobnicate` (nondeterministic model stdout) | §2 | `cli-exit-codes.json` (`unknown-subcommand`) |
 | 2026-10-04 | The `run.sh` launcher **suppresses the CLI's stderr**; the entrypoint is the oracle for parser diagnostics | compared `probe-reference.sh --badflag` vs direct entrypoint | §7 | `cli-exit-codes.json` |
 | 2026-10-04 | Reference advanced from pinned `a0e912ac` to running `77c0428`; `reference.lock` re-pinned | `--version` stamp + `git rev-parse HEAD` (metadata) | `cli-surface.md` §8 | `cli-exit-codes.json` meta |
+| 2026-10-04 | `Tool` trait seam (name/description/schema/call→Outcome), `ToolContext`, `ToolSet` — **no behavior**, Jack's own design (plan §5 names `Tool` as a seam) | Design, not observed — reproduces no reference behavior, so no fixture is owed at the seam; per-tool behavior is captured at M2 | — | — |
+| 2026-10-04 | Permission model shape (`Decision` allow/deny/ask, `WorkspaceTrust`, `PermissionRule`, `DangerousPattern`, `PermissionEngine`) — **no behavior**, Jack's own design (plan §3/§5) | Design, not observed — matching/pattern semantics are engine behavior, captured at M2 | — | — |
+
 | 2026-10-04 | Config home = `CLAUDE_CONFIG_DIR` if set, else `$HOME/.claude-local` | `--debug` runs E1/E2; created-tree diff | `docs/spec/config/config-resolution.md` §1 | `config/config-home-layout.txt` |
 | 2026-10-04 | Settings layers: managed `/etc/claude-code/managed-settings.json`, user `<home>/settings.json`, project `<cwd>/.claude-local/settings.json`, local `<cwd>/.claude-local/settings.local.json` | `--debug` path log (E1/E4) | §2 | `config/settings-layers.txt` |
 | 2026-10-04 | Managed content dir = `/etc/claude-code/.claude-local/` (e.g. `skills`) | `--debug` "Loading skills from" (E1/E4) | §2 | `config/settings-layers.txt` |
@@ -39,7 +42,6 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | Tools are declared to the model as a top-level `tools` array (`name`/`description`/`input_schema`) in the `POST /v1/messages` body | captured request body via local gateway at `ANTHROPIC_BASE_URL` | `docs/spec/tools/tool-set.md` §1 | `tools/request-shape.json` |
 | 2026-10-04 | Default built-in tool set = 29 tools, with names, descriptions and input schemas | parsed from the captured `tools` array | §2 | `tools/tools.json` |
 | 2026-10-04 | Union/nested param shapes (e.g. `SendMessage.message` string-or-object; `AskUserQuestion.questions`) | same capture (`input_schema` inspection) | §2.1 | `tools/tools.json` |
-
 ## Attribution
 
 Jack contains no Anthropic source code. It reimplements observed behavior of a CLI that is

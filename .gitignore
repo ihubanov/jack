@@ -3,6 +3,12 @@ target/
 **/*.rs.bk
 *.pdb
 
+# Member lockfiles: the root workspace (crates/*, owned by jack-core) has the ONE
+# authoritative /Cargo.lock. A per-crate lock is ignored by cargo once the workspace
+# lands, so committing one is only dead weight + collision risk. Builds stay standalone
+# locally until then, which regenerates an ignored lock.
+crates/*/Cargo.lock
+
 # Editor / OS
 .DS_Store
 .idea/

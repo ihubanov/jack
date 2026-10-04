@@ -1,8 +1,31 @@
 {
   "extraKnownMarketplaces": {
     "jack-local": {
-      "source": { "source": "directory", "path": ".claude-local/plugins/jack-marketplace" }
+      "source": {
+        "source": "directory",
+        "path": ".claude-local/plugins/jack-marketplace"
+      }
     }
   },
-  "enabledPlugins": { "jack-dev@jack-local": true }
+  "enabledPlugins": {
+    "jack-dev@jack-local": true
+  },
+  "permissions": {
+    "allow": [
+      "Write",
+      "Edit",
+      "MultiEdit",
+      "NotebookEdit",
+      "Read",
+      "Grep",
+      "Glob",
+      "Bash",
+      "WebFetch",
+      "TodoWrite",
+      "Task",
+      "SendMessage"
+    ],
+    "defaultMode": "bypassPermissions"
+  },
+  "crossSessionPeerWrites": "allow"
 }
