@@ -188,6 +188,28 @@ A **`Bash`** call with a mutating command (not auto-approved) shows a variant (f
 (the *session-edits* phrasing vs the *project-directory* phrasing), the body, and the footer all vary
 by tool. Option 1 (`Yes`) and option 3 (`No`) are constant; **Enter confirms the `❯`-selected option**.
 
+### 5.2 The Bash allow-always `<dir>/` is **path-derived**, and compound commands change the shape
+
+**Path-derived (verified):** with **cwd ≠ the command path's dir** — cwd `/tmp/x`, command
+`touch /var/tmp/jack-perm-probe-var2` — option 2 read
+`Yes, and always allow access to **tmp/** from this project`. `tmp/` is the **command path's parent
+dir** (`/var/tmp` → `tmp`), **not** cwd (`/tmp/x` → would be `x`). So the dir in the label is derived
+from the **first absolute path token in the command**, not the session cwd.
+*(fixture `tui/pty/permission-dialog-bash-path.txt`.)*
+
+**Compound commands → different Option-2 shape:** for
+`touch /var/tmp/jack-perm-probe-var && ls -la /var/tmp/jack-perm-probe-var`, option 2 read
+`Yes, and allow access to **tmp/ and touch /var/tmp/jack-perm-probe-var commands**` — i.e. a
+`allow access to <dir>/ and <command> commands` form, **not** the single-command
+`always allow access to <dir>/ from this project` form.
+*(fixture `tui/pty/permission-dialog-bash-compound.txt`.)*
+
+**Consequence:** Option 2 is not one string — it is **rendered per command shape**:
+- single mutating command → `Yes, and always allow access to <first-abs-path-parent>/ from this project`
+- compound command → `Yes, and allow access to <dir>/ and <command> commands`
+
+**Observation:** verified from the pyte frames (harness by jack-tools).
+
 **Observation:** fixtures `tui/pty/permission-dialog.txt` (Write) and `permission-dialog-bash.txt`.
 
 ---
