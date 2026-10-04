@@ -147,7 +147,7 @@ impl Sandbox for NoopSandbox {
 #[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
 mod linux;
 #[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
-pub use linux::LinuxSandbox;
+pub use linux::{namespaces_supported, LinuxSandbox};
 
 #[cfg(test)]
 mod tests {
