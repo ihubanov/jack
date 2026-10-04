@@ -33,6 +33,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Managed (policy) settings file path — observed verbatim (§2).
 pub const MANAGED_SETTINGS_PATH: &str = "/etc/claude-code/managed-settings.json";
@@ -122,6 +123,53 @@ where
         .find_map(|key| get(key).filter(|value| !value.is_empty()))
 }
 
+/// The raw parsed contents of each settings layer.
+///
+/// Held as uninterpreted JSON: **no merge or precedence** is applied (§2.1 marks precedence as
+/// not established). A missing file is `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerValues {
+    /// Managed (policy) settings, parsed.
+    pub managed: Option<Value>,
+    /// User settings, parsed.
+    pub user: Option<Value>,
+    /// Project settings, parsed.
+    pub project: Option<Value>,
+    /// Project-local settings, parsed.
+    pub local: Option<Value>,
+}
+
+/// Read one settings file as raw JSON: `Ok(None)` if the file is absent, `Ok(Some(v))` if it
+/// parses, `Err` on another I/O error or invalid JSON.
+pub fn read_layer(path: &Path) -> std::io::Result<Option<Value>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Read all four layers as raw JSON. Missing files → `None`. **No merge or precedence** (§2.1).
+pub fn load_layers(layers: &SettingsLayers) -> std::io::Result<LayerValues> {
+    Ok(LayerValues {
+        managed: read_layer(&layers.managed)?,
+        user: read_layer(&layers.user)?,
+        project: read_layer(&layers.project)?,
+        local: read_layer(&layers.local)?,
+    })
+}
+
+/// **Jack's M3 compatibility promise (plan §7).** Read the reference's user settings from the
+/// legacy config home — `~/.claude-local/settings.json` — so an existing claude-local config is
+/// honoured under Jack (a superset of the reference, which reads it as its sole user layer; §1/§4).
+///
+/// `Ok(None)` when the file is absent.
+pub fn read_legacy_user_settings(home: &Path) -> std::io::Result<Option<Value>> {
+    read_layer(&home.join(LEGACY_CONFIG_DIR_NAME).join("settings.json"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +241,57 @@ mod tests {
         );
         // none set → None.
         assert_eq!(first_set(get, &["MISSING"]), None);
+    }
+
+    #[test]
+    fn read_layer_absent_is_none_present_parses() {
+        let dir = std::env::temp_dir().join(format!("jack-cfg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let missing = dir.join("nope.json");
+        assert_eq!(read_layer(&missing).unwrap(), None);
+
+        let present = dir.join("settings.json");
+        std::fs::write(&present, r#"{"model":"m"}"#).unwrap();
+        assert_eq!(read_layer(&present).unwrap().unwrap()["model"], "m");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The M3 acceptance: an **existing real** `~/.claude-local/settings.json` is read correctly
+    /// — proven against the live file on this host, not a synthetic one. Skipped (with a note)
+    /// where no real file exists (e.g. a CI container).
+    #[test]
+    fn legacy_user_settings_reads_a_real_file() {
+        let Some(home) = std::env::var_os("HOME") else {
+            eprintln!("skip: no HOME in env");
+            return;
+        };
+        let path = Path::new(&home)
+            .join(LEGACY_CONFIG_DIR_NAME)
+            .join("settings.json");
+        if !path.exists() {
+            eprintln!("skip: no real {} on this host", path.display());
+            return;
+        }
+        let parsed = read_legacy_user_settings(Path::new(&home))
+            .expect("read real settings")
+            .expect("real ~/.claude-local/settings.json parses to JSON");
+        assert!(
+            parsed.is_object(),
+            "the real claude-local user settings is a JSON object"
+        );
+        // A real claude-local settings carries real keys (model/hooks/mcpServers/…).
+        assert!(
+            parsed.get("model").is_some()
+                || parsed.get("hooks").is_some()
+                || parsed.get("mcpServers").is_some()
+                || parsed.get("enabledPlugins").is_some(),
+            "the real file should carry known keys; got {:?}",
+            parsed.as_object().map(|o| o.keys().collect::<Vec<_>>())
+        );
+        eprintln!(
+            "proved against the real file {} ({} bytes of JSON)",
+            path.display(),
+            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        );
     }
 }
