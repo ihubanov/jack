@@ -83,6 +83,23 @@ type and the model's capability. Pinned:
 | image, vision OFF (default) | **forwarded as-is** (`image` base64 block) | none (raw) |
 | image, vision ON | routed to `hunch` caption; result replaces the image | send site / bridge |
 
+### 3.1 Exact shapes the model sees
+
+| Block | Type | Exact content |
+|---|---|---|
+| PDF `Read` tool_result (sent) | `tool_result` | `"PDF file read: <path> (<N> bytes)"` |
+| extracted-text sibling | `text` | `"[Attached PDF — extracted text (the local model cannot read PDF binaries directly):]\n\n<extracted>\f"` |
+| image `Read`, vision OFF | `image` | `{"type":"image","source":{"type":"base64","data":"<b64>","media_type":"image/png"}}` |
+| image `Read`, vision ON | (replaced) | caption text (strip not reproduced — §5) |
+
+Transcript-only (never sent to the model): PDF → `{"type":"pdf","file":{"filePath":…,"base64":…}}`;
+image → `{"type":"image","file":{"base64":…,"type":…,"originalSize":…}}`.
+
+**Open questions (explicit — NOT observed, do not infer):** the **rule** by which the reference
+decides a document/image is "unreadable by this model" (we see the *effect*, not the decision log);
+the full set of media types the document bridge handles; and the image→caption strip when vision is
+ON (§5).
+
 ---
 
 ## 4. Egress guard — denylist at the client, not a wall (reproduced, tools area)

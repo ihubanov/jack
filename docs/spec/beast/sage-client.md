@@ -33,51 +33,97 @@ request shapes. Observed tools and their request fields:
 
 ---
 
-## 2. Recall — request + response envelope
+## 2. Recall — request + response
 
-**Request** (observed): `sage_recall {query, top_k, min_confidence, domain?(, scope, federated)}`.
+### 2.1 Request — `sage_recall`
 
-**Response envelope** (captured live, `beast/sage-recall-envelope.json`) — the top-level keys:
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `query` | string | **yes** | the semantic query |
+| `top_k` | integer | no | max results to return |
+| `min_confidence` | number | no | caller-side floor (the node also applies its own — §2.2) |
+| `domain` | string | no | restrict to one domain tag |
+| `scope` | enum `local`\|`auto`\|`federated` | no | default `local` |
+| `federated` | boolean | no | also query connected SAGEs |
+| `federate_chains` | string[] | no | exact remote chain ids |
 
-```jsonc
-{
-  "memories": [ { /* memory record, below */ } ],
-  "total_count": 2,                       // count returned
-  "confidence_floor": 0.7,                // node's floor; memories below it are hidden
-  "hidden_by_confidence_floor": 1853,     // matched-but-hidden (below the floor)
-  "filter_note": "…1853 candidate(s) matched this query but sit below the node's confidence floor…",
-  "recall_mode": "semantic_only",
-  "semantic_degraded": false
-}
-```
+### 2.2 Response envelope (captured live, `beast/sage-recall-envelope.json`)
 
-**Memory record** fields (observed): `memory_id`, `content`, `confidence`(float), `type`
-(`fact`/`observation`/`inference`/`task`), `domain`, `status`(`committed`/…), `created_at`(RFC3339),
-`content_hash`(64-hex), `submitting_agent`(64-hex), `corroboration_count`, `challenge_count`,
-`source_kind`, `foreign`, `classification`.
+| Key | Type | Meaning |
+|---|---|---|
+| `memories` | array of record (§2.3) | the ranked results |
+| `total_count` | integer | number **returned** |
+| `confidence_floor` | number | the node's floor; records below it are **withheld** |
+| `hidden_by_confidence_floor` | integer | matched-but-withheld count |
+| `filter_note` | string | human note when records were withheld |
+| `recall_mode` | enum (`semantic_only`\|…) | |
+| `semantic_degraded` | boolean | true if embedding recall degraded (e.g. keyword fallback) |
+
+### 2.3 Memory record
+
+| Key | Type |
+|---|---|
+| `memory_id` | uuid string |
+| `content` | string |
+| `confidence` | float |
+| `type` | enum `fact`\|`observation`\|`inference`\|`task` |
+| `domain` | string |
+| `status` | enum `committed`\|`proposed`\|`deprecated` |
+| `created_at` | RFC3339 |
+| `content_hash` | 64-hex |
+| `submitting_agent` | 64-hex agent id |
+| `corroboration_count` | integer |
+| `challenge_count` | integer |
+| `source_kind` | string (`local_native`\|…) |
+| `foreign` | boolean |
+| `classification` | integer |
+| `trust` | string |
+| `evidence_counts_available` | boolean |
 
 **Consequence for Jack:** recall returns a **ranked memory list plus the node's confidence floor and
 the count it hid** — a client that ignores `confidence_floor` will present a misleading "nothing
 found" when the node actually withheld matches.
 
+**Open questions (explicit — NOT observed, do not infer):** no per-memory **similarity score** is
+present in a record — ranking is conveyed by **array position only**, and the ordering rule itself is
+not observed; the full `recall_mode` enum; how a caller's `min_confidence` interacts with the node's
+`confidence_floor`; the full `status` and `source_kind` enumerations.
+
 ---
 
-## 3. Record — staged, verification-gated commit
+## 3. Record — request + staged commit
 
-`sage_remember` does **not** write immediately. Observed (M0, `beast/remember-fact.json`) it
-returns a **staging** result:
+### 3.1 Request — `sage_remember`
 
-```
-"Staged (grounding: none). It is committed at the end of this turn if the turn verifies, and
- dropped if it does not. … stored WITHOUT corroboration: recallable, but it will not outrank
- checked knowledge."
-```
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `content` | string | **yes** | the fact/text to record |
+| `type` | enum `fact`\|`observation`\|`inference`\|`task` | no | memory tier |
+| `confidence` | number | no | |
+| `domain` | string | no | |
+| `tags` | string[] | no | |
+| `replaces_memory_id` | string | no | correction: challenge the named memory instead |
+| `replacement_reason` | string | no | audit note recorded on a replacement |
 
-`toolUseResult` = `{"staged": true, "grounding": "none", "note": …}`.
+### 3.2 Response — **staging** (observed)
+
+`sage_remember` does **not** write immediately. The model-facing content is:
+
+> "Staged (grounding: none). It is committed at the end of this turn if the turn verifies, and
+> dropped if it does not. … stored WITHOUT corroboration: recallable, but it will not outrank
+> checked knowledge."
+
+`toolUseResult` = `{"staged": true, "grounding": "none"|…, "note": …}`.
 
 **Consequence for Jack:** recording is **turn-scoped and verification-gated** — stage during the
 turn, commit only if the turn verifies; an ungrounded fact commits without corroboration and ranks
 below checked knowledge. This is the record half of the contract.
+
+**Open question (explicit — NOT observed, do not infer):** the **response of a committed**
+`sage_remember` — its post-commit shape (e.g. a `memory_id`/`status`). Only the *staging* result was
+captured; a real commit mutates shared SAGE memory, so it was deliberately not exercised here. Until
+a safe observation exists, treat the commit response as **unspecified**; the staging shape is the
+authoritative client-side result.
 
 ---
 
