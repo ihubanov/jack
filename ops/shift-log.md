@@ -116,3 +116,11 @@
   Fixed: copied those three variables to project 13 (masked) and rewrote jack's before_script to
   the same authenticated form, plus NO_PROXY so internal GitLab traffic bypasses the proxy.
   Lints valid. This was my defect, not the agents'.
+- 08:04Z PROXY FIX VERIFIED (and my first report of it was premature - pipeline 2111
+  on main "succeeded" but ran only bootstrap-check, because main still has no root Cargo.toml, so
+  it proved nothing). Built throwaway ref ci-proxy-test = main + proxy fix + wt/jack-core and ran
+  pipeline 2112: 4 jobs, ALL SUCCESS - bootstrap-check, fmt-clippy, test, build. fmt-clippy was
+  the failure and test/build had never executed at all before this.
+  Conclusion on evidence: the authenticated-proxy fix works AND jack-core's workspace compiles
+  and tests green. That satisfies the acceptance criterion #16/#17/#18 were reopened for.
+  Relayed to the architect with the merge order. Test branch deleted.
