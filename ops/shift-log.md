@@ -750,3 +750,21 @@
   Rebalanced: jack-tools -> #75 (permission dialogs; it owns the permission model from M2) so
   jack-tui does not carry all of M5; jack-spec -> finish #70 and write #72's spec BEFORE #78 (the
   M5 gate) is built.
+- 18:51Z *** M3 COMPLETE - 10 of 10, verified on artifacts. *** Operator notified.
+  Verified the GATE rather than the tally: #55's closure shows the architect ran
+  ops/m3-mcp-gate.sh against npx @modelcontextprotocol/server-everything - a REAL pre-existing
+  THIRD-PARTY server, explicitly not written for the test - driven via --mcp-config, with
+  tool_use mcp__everything__echo, tool_result "Echo: hello-from-mcp" (is_error:false) fed back,
+  EXIT=0, MR !61 merged on a green pipeline. That is precisely what "works UNMODIFIED" should
+  mean, and it is the third gate in a row closed to that standard.
+  Main CI: 9 jobs, all success. On main: 44 Rust files, 20 spec pages, 103 conformance fixtures.
+  M4 7/13 (#69 still correctly blocked on #71's spec). M5 0/7 and moving.
+  Caught 2 unsent prompts again at sweep start (p2, p4) even though last sweep's sends all
+  verified "ok" - so the unconditional-submit fix reduces but does not eliminate it. The
+  start-of-sweep check is still earning its place.
+  FLAGGED: !68's pipeline is CANCELING at 58 minutes. A cancel is neither a pass nor a failure -
+  told the architect to establish which it is and re-run if stuck, rather than let it sit in an
+  undefined state. Told it plainly that NONE of the five open MRs is currently ready to merge
+  (all pending/running/canceling), so there is nothing to merge on a label this sweep.
+  Pushed jack-tui to commit+push its 5 uncommitted #73 files and then claim one of the three
+  ready M5 issues (#74 diffs, #76 status line, #77 keybindings) rather than idling.
