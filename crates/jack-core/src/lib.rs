@@ -21,6 +21,7 @@
 #![deny(missing_docs)]
 
 mod agent;
+pub mod session;
 mod stop;
 pub mod testing;
 
