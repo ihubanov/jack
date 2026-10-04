@@ -36,6 +36,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod rules;
+pub use rules::RulesEngine;
+
 /// Policy's verdict on a proposed action: allow it, deny it, or ask the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
