@@ -15,7 +15,8 @@
 #   ANTHROPIC_BASE_URL=http://127.0.0.1:PORT/v1 \
 #     conformance/tools/m5_gate.sh
 # Env overrides:
-#   REF_TREE        reference tree/launcher        (default /media/data/fun-noSync/tools/claude-local)
+#   REF_TREE        reference tree              (default /media/data/fun-noSync/tools/claude-local)
+#   REF_CMD         command that launches the reference TUI (default: node <tree>/dist/cli.mjs)
 #   JACK_CMD        command that launches the Jack TUI (default: the built `jack` binary)
 #   JACK_BUILD_CMD  how to build Jack with the TUI (default: cargo build -p jack-tui --features tui
 #                   + jack-cli wiring once it exists). Set to "" to skip the build.
@@ -24,13 +25,16 @@ set -euo pipefail
 cd "$(dirname "$0")/../.." # repo root
 
 REF_TREE="${REF_TREE:-/media/data/fun-noSync/tools/claude-local}"
+# The reference side is a COMMAND (not just the tree): the entrypoint run directly, so the PTY
+# captures the reference's real TUI. run.sh is avoided — it suppresses stderr (cli-surface §7).
+REF_CMD="${REF_CMD:-node $REF_TREE/dist/cli.mjs}"
 JACK_CMD="${JACK_CMD:-target/debug/jack}"
 JACK_BUILD_CMD="${JACK_BUILD_CMD:-cargo build -p jack-cli}"
 OUT="${OUT:-conformance/out/m5}"
 : "${ANTHROPIC_BASE_URL:?set ANTHROPIC_BASE_URL to the local gateway (the gate needs a live turn)}"
 
 echo "== M5 gate =="
-echo "  reference: $REF_TREE"
+echo "  reference: $REF_CMD"
 echo "  jack:      $JACK_CMD"
 
 if [ -n "$JACK_BUILD_CMD" ]; then
@@ -49,7 +53,7 @@ fi
 
 echo "-- running the same scripted session through both --"
 python3 conformance/tools/side_by_side.py --run \
-  --reftree "$REF_TREE" --jack "$JACK_CMD" \
+  --ref-cmd "$REF_CMD" --jack "$JACK_CMD" \
   --script conformance/tools/m5_script.txt \
   --outdir "$OUT"
 

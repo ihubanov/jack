@@ -27,6 +27,7 @@ Usage:
 """
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 
@@ -91,26 +92,27 @@ def self_test() -> int:
     return 0
 
 
-def capture(capture_tui: str, outdir: str, cmd: list, script: dict) -> str:
-    """Run `cmd` under the #72 PTY capture tool and return the stripped screen text."""
+def capture(capture_tui: str, outdir: str, cmd: str, script: dict) -> str:
+    """Run the command string `cmd` (shell-split) under the #72 PTY capture tool."""
     os.makedirs(outdir, exist_ok=True)
     argv = [sys.executable, capture_tui, outdir, str(script["seconds"]), "--input", script["input"]]
+    parts = shlex.split(cmd)
     if script.get("permission_mode"):
-        cmd = cmd + ["--permission-mode", script["permission_mode"]]
-    argv += ["--"] + list(cmd)
+        parts += ["--permission-mode", script["permission_mode"]]
+    argv += ["--"] + parts
     subprocess.run(argv, check=True)
     screen = os.path.join(outdir, "screen.txt")
     return open(screen, encoding="utf-8", errors="replace").read() if os.path.exists(screen) else ""
 
 
-def run(ref_tree: str, jack: str, outdir: str, script: dict) -> int:
+def run(ref_cmd: str, jack_cmd: str, outdir: str, script: dict) -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     capture_tui = os.path.join(here, "capture_tui.py")
     if not os.path.exists(capture_tui):
         sys.exit("capture_tui.py not found — it lands with #72; the gate runs once #72 has merged.")
 
-    ref_screen = capture(capture_tui, os.path.join(outdir, "reference"), [ref_tree], script)
-    jack_screen = capture(capture_tui, os.path.join(outdir, "jack"), [jack], script)
+    ref_screen = capture(capture_tui, os.path.join(outdir, "reference"), ref_cmd, script)
+    jack_screen = capture(capture_tui, os.path.join(outdir, "jack"), jack_cmd, script)
 
     ref_pass, _, _ = check(ref_screen)
     jack_pass, jack_fail, uncovered = check(jack_screen)
@@ -143,8 +145,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="M5 side-by-side usability harness (#78)")
     ap.add_argument("--self-test", action="store_true", help="check the checklist against the spec text")
     ap.add_argument("--run", action="store_true", help="run the live side-by-side")
-    ap.add_argument("--reftree", help="reference tree / launcher for the reference side")
-    ap.add_argument("--jack", help="the built jack binary (--features tui)")
+    ap.add_argument("--ref-cmd", help="command that launches the reference TUI (e.g. 'node <tree>/dist/cli.mjs')")
+    ap.add_argument("--jack", help="command that launches the Jack TUI (e.g. 'target/debug/jack')")
     ap.add_argument("--outdir", default="conformance/out/m5")
     ap.add_argument("--script", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                      "m5_script.txt"))
@@ -153,10 +155,10 @@ def main() -> int:
     if a.self_test:
         return self_test()
     if a.run:
-        if not (a.reftree and a.jack):
-            ap.error("--run needs --reftree and --jack")
+        if not (a.ref_cmd and a.jack):
+            ap.error("--run needs --ref-cmd and --jack")
         script = read_script(a.script)
-        return run(a.reftree, a.jack, a.outdir, script)
+        return run(a.ref_cmd, a.jack, a.outdir, script)
     ap.print_help()
     return 2
 
