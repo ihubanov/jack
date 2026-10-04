@@ -995,3 +995,21 @@ Told jack-spec its two spec issues (#83 peer wire, #84 herdr stream) are now the
 all of M6, and to go ask its two named consumers what their implementations still have to **guess** —
 a guess that never reaches the spec becomes a byte-level incompatibility at a gate whose far end is a
 real claude-local session.
+
+### Verification addendum (01:25): the #79 fix works, and main was already failing it
+
+Ran the mechanism instead of trusting the merge commit. `ops/provenance-build.sh` reproduces 12 of
+the 13 area rollups byte-for-byte, and a row added to a fragment **does** change its rollup
+(negative control), so the `provenance` CI job has teeth rather than passing vacuously — it
+executed and succeeded on pipeline 2544.
+
+**But its first real user had already broken `main`.** `b3e7fa9` (#81) added
+`docs/provenance/core/81-interactive-path.md` without running the generator, leaving the committed
+rollup one row behind the fragments (153 vs 152), so the `provenance` job was failing on `main`.
+Regenerated and pushed; verified `main` drift-free afterwards.
+
+The mechanism is correct but **forgettable**, which is the worst combination: it fails at merge
+time, after review, on a branch whose author has already moved on. Told the architect to make
+`hooks/provenance-remind.sh` *run* the generator and stage the result rather than remind — and to
+prove the hook fires, since three hooks in this project were silent no-ops from consuming their
+stdin in a heredoc.
