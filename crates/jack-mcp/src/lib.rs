@@ -1,0 +1,434 @@
+//! # jack-mcp — the MCP client seam
+//!
+//! MCP is Jack's **extension boundary** (plan §4/§5): every MCP tool must be indistinguishable
+//! from a built-in once it reaches the model. This crate owns that seam — the [`McpTransport`]
+//! contract a wire format implements, the discovery types a server returns, and the [`McpTool`]
+//! bridge that makes a remote MCP tool satisfy the same [`Tool`](jack_tools::Tool) trait as a
+//! built-in.
+//!
+//! ## Contract-first (issue #50)
+//!
+//! This is a **skeleton**: it fixes the *shape* of the seam — traits and types only. It
+//! implements no wire behavior of its own: the stdio transport (first) and the SSE/HTTP
+//! transports (later) are implementations behind [`McpTransport`], and the *observed* behavior
+//! they must reproduce is pinned by `docs/spec/mcp/mcp-client.md` (issue #7) — the config
+//! shapes, the handshake, the discovery calls, and the model↔MCP call translation — with
+//! fixtures under `conformance/fixtures/mcp/`.
+//!
+//! ## Clean-room note
+//!
+//! The shapes here reproduce **observed** behavior of the running reference MCP client (never
+//! its source); see the spec page and `docs/provenance/mcp.md`. The bridge translation (§6 of
+//! the spec) is implemented from those fixtures. Bits the spec marks **not established**
+//! (`params._meta.progressToken`, non-text result content, `resources/templates/list`) are
+//! called out where they appear.
+
+#![deny(missing_docs)]
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use jack_tools::{Outcome, Tool, ToolContext};
+
+/// The MCP protocol version the client advertises (`docs/spec/mcp/mcp-client.md` §2).
+pub const PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// The client name Jack identifies itself as in `initialize` (§2).
+///
+/// **Design, not observed:** the reference sends `claude-code`; Jack's own client-info branding
+/// is a decision (the spec leaves it to the Architect). The **protocolVersion**, the capability
+/// set, the ids, and the list order are the observed parts and are reproduced as such.
+pub const CLIENT_NAME: &str = "jack";
+
+/// The tool-name prefix for an MCP tool bridged to the model: `mcp__<server>__<tool>` (§5).
+pub const TOOL_PREFIX: &str = "mcp";
+
+/// A failure talking to an MCP server.
+#[derive(Debug, thiserror::Error)]
+pub enum McpError {
+    /// The transport failed (spawn, pipe, TLS, timeout).
+    #[error("mcp transport error: {0}")]
+    Transport(String),
+    /// The server sent something the client could not interpret.
+    #[error("mcp protocol error: {0}")]
+    Protocol(String),
+    /// The server could not be reached or is not connected.
+    #[error("mcp server unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// How an MCP server is reached, per the observed config shapes (§1).
+///
+/// Deserialized from the `mcpServers` object: a **stdio** server is `{command, args}` (no
+/// `type`); **sse**/**http** servers carry `{"type": "sse"|"http", "url": …}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TransportConfig {
+    /// A child process speaking newline-delimited JSON-RPC 2.0 over stdin/stdout.
+    Stdio {
+        /// The executable to spawn.
+        command: String,
+        /// Arguments passed to it.
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// A remote endpoint (SSE or streamable HTTP).
+    Remote {
+        /// Which remote transport.
+        #[serde(rename = "type")]
+        kind: RemoteKind,
+        /// The endpoint URL.
+        url: String,
+    },
+}
+
+/// The remote transport kinds (§1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteKind {
+    /// Server-Sent Events.
+    Sse,
+    /// Streamable HTTP.
+    Http,
+}
+
+/// A named MCP server: a name and how to reach it (the `mcpServers` entry shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    /// The server name (used in `mcp__<server>__<tool>` naming and status reporting).
+    pub name: String,
+    /// How to reach the server.
+    #[serde(flatten)]
+    pub transport: TransportConfig,
+}
+
+/// The JSON-RPC seam every MCP wire format implements.
+///
+/// Object-safe: the client holds an `Arc<dyn McpTransport>` and never knows which wire is in
+/// play. A transport owns the connection; the client drives the protocol on top of it.
+#[async_trait]
+pub trait McpTransport: Send + Sync {
+    /// A stable label for diagnostics (`"stdio"`, `"sse"`, `"http"`).
+    fn kind(&self) -> &'static str;
+
+    /// Send a JSON-RPC **request** and await its result (§2 handshake, §3 discovery, §6 call).
+    ///
+    /// # Errors
+    ///
+    /// [`McpError`] on a transport failure or a JSON-RPC error response.
+    async fn request(&self, method: &str, params: Value) -> Result<Value, McpError>;
+
+    /// Send a JSON-RPC **notification** (no response expected) — e.g. `notifications/initialized` (§2).
+    ///
+    /// # Errors
+    ///
+    /// [`McpError`] if the notification cannot be written.
+    async fn notify(&self, method: &str, params: Value) -> Result<(), McpError>;
+}
+
+/// A tool a server advertises via `tools/list` (§3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpToolDef {
+    /// The tool name, as the server knows it (without the `mcp__…` prefix).
+    pub name: String,
+    /// Human/model-readable description.
+    #[serde(default)]
+    pub description: String,
+    /// The tool's input schema (`inputSchema` on the wire).
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+}
+
+/// A prompt a server advertises via `prompts/list` (§3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPrompt {
+    /// The prompt name.
+    pub name: String,
+    /// Optional description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A resource a server advertises via `resources/list` (§3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpResource {
+    /// The resource URI.
+    pub uri: String,
+    /// Human-readable name.
+    #[serde(default)]
+    pub name: String,
+    /// The resource MIME type (`mimeType` on the wire).
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+/// A server's connection status, as reported in the `init` stream record (§4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerStatus {
+    /// The server completed its handshake.
+    Connected,
+    /// The server could not be reached.
+    Failed,
+}
+
+/// One entry of the `mcp_servers` status array (§4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerInfo {
+    /// The server name.
+    pub name: String,
+    /// Its status.
+    pub status: ServerStatus,
+}
+
+/// The bridge: an MCP tool presented to the model as an ordinary [`Tool`](jack_tools::Tool).
+///
+/// The name it reports is `mcp__<server>__<tool>` (§5); its schema is the server's
+/// `inputSchema`; and [`Tool::call`] forwards the invocation to `tools/call` with the prefix
+/// stripped (§6).
+pub struct McpTool {
+    server: String,
+    def: McpToolDef,
+    wire_name: String,
+    transport: Arc<dyn McpTransport>,
+}
+
+impl McpTool {
+    /// Bridge `def`, advertised by `server`, over `transport`.
+    #[must_use]
+    pub fn new(
+        server: impl Into<String>,
+        def: McpToolDef,
+        transport: Arc<dyn McpTransport>,
+    ) -> Self {
+        let server = server.into();
+        let wire_name = format!("{TOOL_PREFIX}__{server}__{}", def.name);
+        Self {
+            server,
+            def,
+            wire_name,
+            transport,
+        }
+    }
+
+    /// The `mcp__<server>__<tool>` name this tool is exposed to the model under (§5).
+    #[must_use]
+    pub fn wire_name(&self) -> &str {
+        &self.wire_name
+    }
+
+    /// The server that advertises this tool.
+    #[must_use]
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+}
+
+#[async_trait]
+impl Tool for McpTool {
+    fn name(&self) -> &str {
+        &self.wire_name
+    }
+
+    fn description(&self) -> &str {
+        &self.def.description
+    }
+
+    fn schema(&self) -> Value {
+        self.def.input_schema.clone()
+    }
+
+    /// Forward a model tool call to the server (§6): `tools/call` with the prefix stripped.
+    ///
+    /// The server's `content` array is joined into text and returned as the outcome, with the
+    /// raw result as structured data. Non-text content (`image`/`resource` blocks) is **not
+    /// established** (§7) and is currently passed through only in `data`.
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        // §6: params.name = the server-side tool name; params.arguments = the model input;
+        // params._meta carries the tool-use id. (`progressToken` is marked *not established*.)
+        let params = json!({
+            "name": self.def.name,
+            "arguments": input,
+            "_meta": { "claudecode/toolUseId": ctx.call_id }
+        });
+        match self.transport.request("tools/call", params).await {
+            Ok(result) => Outcome::Ok {
+                content: join_text_content(&result),
+                data: Some(result),
+            },
+            Err(err) => Outcome::error(format!("MCP tool `{}`: {err}", self.wire_name)),
+        }
+    }
+}
+
+/// Join the `text` of a `tools/call` result's `content` array (§6 — result passed back verbatim).
+fn join_text_content(result: &Value) -> String {
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn transport_configs_deserialize_the_observed_shapes() {
+        let stdio: TransportConfig =
+            serde_json::from_value(json!({ "command": "python3", "args": ["s.py"] })).unwrap();
+        assert_eq!(
+            stdio,
+            TransportConfig::Stdio {
+                command: "python3".into(),
+                args: vec!["s.py".into()]
+            }
+        );
+        let sse: TransportConfig =
+            serde_json::from_value(json!({ "type": "sse", "url": "http://h/sse" })).unwrap();
+        assert_eq!(
+            sse,
+            TransportConfig::Remote {
+                kind: RemoteKind::Sse,
+                url: "http://h/sse".into()
+            }
+        );
+        let http: TransportConfig =
+            serde_json::from_value(json!({ "type": "http", "url": "http://h/mcp" })).unwrap();
+        assert_eq!(
+            http,
+            TransportConfig::Remote {
+                kind: RemoteKind::Http,
+                url: "http://h/mcp".into()
+            }
+        );
+    }
+
+    #[test]
+    fn tool_def_uses_the_wire_key_input_schema() {
+        let def: McpToolDef = serde_json::from_value(json!({
+            "name": "probe_echo", "description": "echo",
+            "inputSchema": { "type": "object" }
+        }))
+        .unwrap();
+        assert_eq!(def.input_schema["type"], "object");
+    }
+
+    /// A transport that returns a scripted `tools/call` result and records the request it saw.
+    struct StubTransport {
+        seen: Mutex<Option<(String, Value)>>,
+        result: Value,
+    }
+
+    #[async_trait]
+    impl McpTransport for StubTransport {
+        fn kind(&self) -> &'static str {
+            "stub"
+        }
+        async fn request(&self, method: &str, params: Value) -> Result<Value, McpError> {
+            *self.seen.lock().unwrap() = Some((method.to_string(), params));
+            Ok(self.result.clone())
+        }
+        async fn notify(&self, _method: &str, _params: Value) -> Result<(), McpError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_names_and_forwards_a_call_stripped_of_the_prefix() {
+        let transport = Arc::new(StubTransport {
+            seen: Mutex::new(None),
+            result: json!({ "content": [{ "type": "text", "text": "echo:hello" }] }),
+        });
+        let def = McpToolDef {
+            name: "probe_echo".into(),
+            description: "echo".into(),
+            input_schema: json!({ "type": "object" }),
+        };
+        let tool = McpTool::new("probe", def, transport.clone());
+
+        // §5: the model-facing name is `mcp__<server>__<tool>`.
+        assert_eq!(tool.name(), "mcp__probe__probe_echo");
+
+        let out = tool
+            .call(
+                json!({ "text": "hello" }),
+                &ToolContext {
+                    workspace_root: "/".into(),
+                    cwd: "/".into(),
+                    call_id: "tu_1".into(),
+                },
+            )
+            .await;
+
+        match out {
+            Outcome::Ok { content, .. } => assert_eq!(content, "echo:hello"),
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        // §6: `tools/call` with the server-side name and the model input as `arguments`.
+        let (method, params) = transport.seen.lock().unwrap().clone().unwrap();
+        assert_eq!(method, "tools/call");
+        assert_eq!(params["name"], "probe_echo");
+        assert_eq!(params["arguments"]["text"], "hello");
+        assert_eq!(params["_meta"]["claudecode/toolUseId"], "tu_1");
+    }
+
+    #[tokio::test]
+    async fn transport_error_becomes_a_failed_tool_outcome() {
+        struct Failing;
+        #[async_trait]
+        impl McpTransport for Failing {
+            fn kind(&self) -> &'static str {
+                "failing"
+            }
+            async fn request(&self, _m: &str, _p: Value) -> Result<Value, McpError> {
+                Err(McpError::Unavailable("server died".into()))
+            }
+            async fn notify(&self, _m: &str, _p: Value) -> Result<(), McpError> {
+                Ok(())
+            }
+        }
+        let tool = McpTool::new(
+            "probe",
+            McpToolDef {
+                name: "t".into(),
+                description: String::new(),
+                input_schema: json!({}),
+            },
+            Arc::new(Failing),
+        );
+        let out = tool
+            .call(
+                json!({}),
+                &ToolContext {
+                    workspace_root: "/".into(),
+                    cwd: "/".into(),
+                    call_id: "c".into(),
+                },
+            )
+            .await;
+        assert!(matches!(out, Outcome::Error { .. }));
+    }
+
+    #[test]
+    fn server_status_roundtrips_lowercase() {
+        let info = McpServerInfo {
+            name: "probe".into(),
+            status: ServerStatus::Connected,
+        };
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["status"], "connected");
+    }
+}
