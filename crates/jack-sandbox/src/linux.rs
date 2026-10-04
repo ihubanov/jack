@@ -9,8 +9,10 @@
 //!   Any handled access (read/write/execute/…) outside an allowed root is denied by the
 //!   kernel, with no need for namespaces or elevated privileges. This is what satisfies the
 //!   spike's acceptance: a confined shell **cannot read a file outside its declared roots**.
-//! - **seccomp-BPF** — a syscall filter that denies socket creation (`socket`/`socketpair`)
-//!   when the spec forbids network, so a confined child cannot open a network connection.
+//! - **seccomp-BPF** — a syscall filter that refuses the sandbox-**escape** syscall set
+//!   (`ptrace`, `mount`/`umount2`/`pivot_root`/`setns`/`unshare`/`chroot`, `bpf`, module
+//!   loading, `open_by_handle_at`, keyring ops, …) and, when the spec forbids network, socket
+//!   creation — so a confined child can neither escape via the kernel nor open a connection.
 //!
 //! ## What is deliberately deferred (findings for M2)
 //!
@@ -93,33 +95,24 @@ impl Sandbox for LinuxSandbox {
         read_roots.extend(spec.allow_read.iter().cloned());
         let write_roots: Vec<PathBuf> = spec.allow_write.clone();
 
-        // Compile the network-deny filter in the PARENT (BpfProgram is plain Send+Sync data),
-        // so the child only has to apply it.
-        let bpf = if spec.allow_network {
-            None
-        } else {
-            Some(compile_network_deny()?)
-        };
+        // Compile the seccomp filter in the PARENT (BpfProgram is plain Send+Sync data), so the
+        // child only has to apply it. The filter always refuses the sandbox-escape syscall set;
+        // it also refuses socket creation when the spec forbids network.
+        let bpf = compile_seccomp(spec)?;
 
         // SAFETY: `confine` runs in the forked child before `exec`. It only performs
         // Landlock/seccomp syscalls and small allocations; see the module note on the latter.
         unsafe {
-            cmd.pre_exec(move || confine(&read_roots, &write_roots, bpf.as_ref()));
+            cmd.pre_exec(move || confine(&read_roots, &write_roots, &bpf));
         }
         Ok(())
     }
 }
 
 /// The child-side confinement routine, run in `pre_exec` after fork and before exec.
-fn confine(
-    read_roots: &[PathBuf],
-    write_roots: &[PathBuf],
-    bpf: Option<&BpfProgram>,
-) -> io::Result<()> {
+fn confine(read_roots: &[PathBuf], write_roots: &[PathBuf], bpf: &BpfProgram) -> io::Result<()> {
     apply_landlock(read_roots, write_roots)?;
-    if let Some(bpf) = bpf {
-        apply_filter(bpf).map_err(io_err)?;
-    }
+    apply_filter(bpf).map_err(io_err)?;
     Ok(())
 }
 
@@ -169,18 +162,49 @@ fn add_beneath(
     }
 }
 
-/// Compile a seccomp filter that returns `EPERM` for socket-creation syscalls.
-///
-/// Blocking `socket`/`socketpair` denies every networking primitive, so `allow_network = false`
-/// is enforced with one small filter.
-fn compile_network_deny() -> Result<BpfProgram, SandboxError> {
+/// Syscalls the sandbox ALWAYS refuses (`EPERM`) — the "escape the sandbox" set: namespace/mount
+/// manipulation, ptracing other processes, kernel-module and BPF loading, and path-check
+/// bypasses. Denied regardless of the spec.
+const DENIED_SYSCALLS: &[libc::c_long] = &[
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    libc::SYS_setns,
+    libc::SYS_unshare,
+    libc::SYS_chroot,
+    libc::SYS_bpf,
+    libc::SYS_userfaultfd,
+    libc::SYS_perf_event_open,
+    libc::SYS_kexec_load,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_name_to_handle_at,
+    libc::SYS_keyctl,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_reboot,
+];
+
+/// Compile the seccomp filter applied to every confined child: the [`DENIED_SYSCALLS`] set
+/// always, plus socket creation when the spec forbids network.
+fn compile_seccomp(spec: &SandboxSpec) -> Result<BpfProgram, SandboxError> {
     use std::collections::BTreeMap;
 
     let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
     // An empty rule vector means "match on the syscall number alone".
     // (On the 64-bit Linux targets this backend supports, `libc::SYS_*` are already `i64`.)
-    for sysno in [libc::SYS_socket, libc::SYS_socketpair] {
+    for &sysno in DENIED_SYSCALLS {
         rules.insert(sysno, Vec::new());
+    }
+    if !spec.allow_network {
+        for sysno in [libc::SYS_socket, libc::SYS_socketpair] {
+            rules.insert(sysno, Vec::new());
+        }
     }
 
     let filter = SeccompFilter::new(
