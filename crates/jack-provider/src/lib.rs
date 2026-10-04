@@ -21,10 +21,14 @@
 mod event;
 mod quirks;
 mod turn;
+mod wire;
 
 pub use event::{ContentBlock, Event, Message, Request, Role, StopReason, ToolDefinition};
 pub use quirks::{Quirks, StreamPlan};
 pub use turn::{assemble, AssistantTurn, TurnAssembler, Usage};
+pub use wire::{
+    base_url_from_env, encode_request, AnthropicWire, SseDecoder, SseStream, Transport, WireRequest,
+};
 
 use futures_core::Stream;
 use std::pin::Pin;

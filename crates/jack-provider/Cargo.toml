@@ -12,3 +12,8 @@ futures-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# Drive the adapter's EventStream in the offline replay tests; the lib stays runtime-agnostic.
+futures-util.workspace = true
+tokio = { version = "1", features = ["macros", "rt"] }
