@@ -35,9 +35,11 @@ use jack_tools::{Outcome, Tool, ToolContext};
 
 pub mod client;
 pub mod stdio;
+pub mod transports;
 
 pub use client::{connect, ServerSession};
 pub use stdio::StdioTransport;
+pub use transports::{transport_from_config, HttpTransport, SseTransport};
 
 /// The MCP protocol version the client advertises (`docs/spec/mcp/mcp-client.md` §2).
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
