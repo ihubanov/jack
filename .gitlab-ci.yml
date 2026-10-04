@@ -42,13 +42,10 @@ fmt-clippy:
   extends: .cargo-job
   stage: lint
   script:
-    # `rust:1-bookworm`'s default rustup profile usually bundles rustfmt+clippy, but the
-    # runner proxy denies unauthenticated downloads to static.rust-lang.org, so an explicit
-    # `rustup component add` can hard-fail before any Rust is linted (seen: pipelines
-    # 2091/2092). Do NOT let the component-add step gate the job — warn and continue;
-    # `cargo fmt`/`cargo clippy` then decide, and fail loudly if the components really are
-    # absent (that would need the proxy to allowlist static.rust-lang.org — a runner-host fix).
-    - 'rustup component add rustfmt clippy || echo "WARN: rustfmt/clippy add failed (proxy) — assuming bundled"'
+    # rustfmt/clippy come from rustup via the authenticated egress proxy (default
+    # before_script). Do NOT tolerate a failed component add: a genuine toolchain failure
+    # must fail loudly here, not surface later as a confusing "cargo-fmt is not installed".
+    - rustup component add rustfmt clippy
     - cargo fmt --all --check
     - cargo clippy --workspace --all-targets -- -D warnings
 
