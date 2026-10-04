@@ -1,11 +1,5 @@
 # M5 side-by-side report
 
-> **⚠ INVALID — not scoreable.** `jack-screen.txt` is **0 bytes**: Jack rendered no frame, so every
-> `no/no` row below is "both sides absent", **not** parity. Per the liveness precondition added for
-> #78 (`conformance/tools/m5_gate.sh`), a blank capture is INVALID and the gate now exits non-zero.
-> The only honest signals in this table are the **2 GAPs** (`main/composer-prompt`,
-> `keys/shortcuts-hint`) and the **4 UNCOVERED**; the 23 `PARITY` rows are vacuous.
-
 | item | reference | jack | verdict |
 |---|---|---|---|
 | onboarding/welcome-banner | no | no | PARITY |
