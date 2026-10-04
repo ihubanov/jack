@@ -806,3 +806,23 @@
   are missing is a window where behaviour can drift unnoticed, which is exactly what #46 prevented
   for the tools. Gave jack-tools #77 and told it NOT to start #78 (the M5 gate) until #72's spec
   lands.
+- 19:51Z SWEEP (autonomous): M4 9/13, M5 1/7. Five open MRs, NONE green. No
+  context-death, no unsent prompts this sweep.
+  CORRECTED MY OWN DIAGNOSIS FROM LAST SWEEP. I had concluded "CI is NOT capacity-constrained"
+  from the container count (2 running vs concurrent=8). That was the wrong metric - a
+  point-in-time sample. The right one is queued_duration, and it says the opposite:
+    recent pipelines: duration ~800s (13 min), QUEUED 950-1250s (16-21 min)
+  Jobs wait LONGER than they run. So an MR cannot go green inside ~30 minutes, which fully
+  explains MRs sitting at 60-120 min and !74 becoming the THIRD to rot into a conflict by waiting.
+  BUT RAISING CONCURRENCY IS NOT THE FIX, and I checked before reaching for it: load is already
+  33 of 48 with 5 containers (~4 load each), so concurrent=12 would oversubscribe a box that also
+  runs KAI PRODUCTION. The cap is not the lever.
+  The lever is pipeline COST. Told the architect to look at whether the cargo cache is actually
+  hitting (Cargo.lock key, target/ restore) and whether the four feature-gated jobs need to run on
+  every pipeline or only when their crate changed. Cutting 13 minutes to 5 beats any concurrency
+  change available on this host.
+  Also told it to merge the INSTANT something goes green, because a 30-minute floor means anything
+  batched ages into a rebase - that is now a measured consequence, not a style preference.
+  Told jack-spec to rebase !74 (its own branch) and reminded it that provenance files must be
+  rebased, never union-merged. Pushed jack-tools to commit its 3 uncommitted #76 files - with CI
+  queueing 20 minutes, unpushed work cannot even begin being verified.

@@ -1,0 +1,513 @@
+//! Teammate addressing: how `SendMessage` routes between a parent and its teammates.
+//!
+//! Observed (`docs/spec/peer/peering.md` §4, spec
+//! `docs/spec/agents/skills-subagents-teams.md` §3.2):
+//!
+//! - `SendMessage.to` is an address: a bare **teammate name**, `"*"` for a broadcast,
+//!   `uds:<socket>` for a local peer, or `bridge:<session>` for a remote peer.
+//! - A bare name does **not** go over the peering socket — it appends to a **file-based team
+//!   inbox** at `<config-home>/teams/<team>/inboxes/<name>.json`, a JSON **array** of message
+//!   objects `{from, text, summary, timestamp, read}`.
+//! - The sender defaults to `team-lead` when the session has no `--name`.
+//!
+//! This is the `jack-agents` layer (the teammate bus); the raw `ping`/`pong` socket is
+//! `jack-peer` and is out of scope here. Fixtures: `peer/sendmessage-routing.json`,
+//! `peer/team-inbox.json`.
+//!
+//! The clock is a seam ([`Clock`]) so inbox writes are deterministic under test while the
+//! default [`SystemClock`] produces the observed RFC 3339 millisecond timestamps.
+
+use std::io;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::agent::{ToolOutput, ToolRunner};
+
+/// The team a bare-name message lands in when no team context is set.
+pub const DEFAULT_TEAM: &str = "default";
+
+/// The sender name used when a session has no name of its own.
+pub const DEFAULT_SENDER: &str = "team-lead";
+
+/// The model-facing name of the teammate-messaging tool.
+pub const SEND_MESSAGE_TOOL_NAME: &str = "SendMessage";
+
+/// A parsed `SendMessage.to` address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Address {
+    /// A teammate, addressed by name — routes to the team inbox.
+    Teammate(String),
+    /// `"*"` — broadcast to every teammate.
+    Broadcast,
+    /// `uds:<socket-path>` — a local peer session (the `jack-peer` transport).
+    Uds(String),
+    /// `bridge:<session-id>` — a remote-control peer session.
+    Bridge(String),
+}
+
+impl Address {
+    /// Parse the observed address forms.
+    pub fn parse(to: &str) -> Self {
+        if to == "*" {
+            Self::Broadcast
+        } else if let Some(path) = to.strip_prefix("uds:") {
+            Self::Uds(path.to_owned())
+        } else if let Some(id) = to.strip_prefix("bridge:") {
+            Self::Bridge(id.to_owned())
+        } else {
+            Self::Teammate(to.to_owned())
+        }
+    }
+}
+
+/// One entry in a teammate's file inbox (observed message shape).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamMessage {
+    /// Sender name (defaults to `team-lead`).
+    pub from: String,
+    /// The message text.
+    pub text: String,
+    /// A short preview summary.
+    pub summary: String,
+    /// RFC 3339 timestamp with milliseconds, e.g. `2026-10-04T08:39:43.633Z`.
+    pub timestamp: String,
+    /// Whether the recipient has read the message.
+    pub read: bool,
+}
+
+impl TeamMessage {
+    /// A new, unread message.
+    pub fn new(
+        from: impl Into<String>,
+        text: impl Into<String>,
+        summary: impl Into<String>,
+        timestamp: impl Into<String>,
+    ) -> Self {
+        Self {
+            from: from.into(),
+            text: text.into(),
+            summary: summary.into(),
+            timestamp: timestamp.into(),
+            read: false,
+        }
+    }
+
+    /// Serialize to the observed JSON shape.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "from": self.from,
+            "text": self.text,
+            "summary": self.summary,
+            "timestamp": self.timestamp,
+            "read": self.read,
+        })
+    }
+
+    /// Parse one inbox entry, requiring every observed field.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            from: value.get("from")?.as_str()?.to_owned(),
+            text: value.get("text")?.as_str()?.to_owned(),
+            summary: value.get("summary")?.as_str()?.to_owned(),
+            timestamp: value.get("timestamp")?.as_str()?.to_owned(),
+            read: value.get("read").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+}
+
+/// A wall clock, injectable so inbox writes are deterministic under test.
+pub trait Clock: Send + Sync {
+    /// The current time as an RFC 3339 string with milliseconds (`…Z`).
+    fn now_rfc3339(&self) -> String;
+}
+
+/// The real clock: [`SystemTime`] formatted as RFC 3339 UTC with milliseconds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_rfc3339(&self) -> String {
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        format_rfc3339(elapsed.as_secs() as i64, elapsed.subsec_millis())
+    }
+}
+
+/// A clock frozen at a fixed instant — for tests and replay.
+#[derive(Debug, Clone)]
+pub struct FixedClock(String);
+
+impl FixedClock {
+    /// A clock that always reports `timestamp`.
+    pub fn new(timestamp: impl Into<String>) -> Self {
+        Self(timestamp.into())
+    }
+}
+
+impl Clock for FixedClock {
+    fn now_rfc3339(&self) -> String {
+        self.0.clone()
+    }
+}
+
+/// The file-based team inbox under a config home.
+#[derive(Debug, Clone)]
+pub struct TeamInbox {
+    config_home: PathBuf,
+}
+
+impl TeamInbox {
+    /// An inbox rooted at `config_home` (`CLAUDE_CONFIG_DIR`, else `~/.claude-local`).
+    pub fn new(config_home: impl Into<PathBuf>) -> Self {
+        Self {
+            config_home: config_home.into(),
+        }
+    }
+
+    /// `<config-home>/teams/<team>/inboxes/<name>.json`.
+    pub fn inbox_path(&self, team: &str, name: &str) -> PathBuf {
+        self.config_home
+            .join("teams")
+            .join(team)
+            .join("inboxes")
+            .join(format!("{name}.json"))
+    }
+
+    /// `<config-home>/teams/<team>/config.json`.
+    pub fn team_config_path(&self, team: &str) -> PathBuf {
+        self.config_home
+            .join("teams")
+            .join(team)
+            .join("config.json")
+    }
+
+    /// Read a teammate's inbox; an absent file reads as empty.
+    pub fn read(&self, team: &str, name: &str) -> io::Result<Vec<TeamMessage>> {
+        let path = self.inbox_path(team, name);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(&path)?;
+        let value: Value = serde_json::from_str(&raw).map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("inbox {path:?}: {err}"))
+        })?;
+        let entries = value
+            .as_array()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "inbox is not an array"))?;
+        Ok(entries.iter().filter_map(TeamMessage::from_json).collect())
+    }
+
+    /// Append `message` to a teammate's inbox, creating directories as needed.
+    ///
+    /// Returns the path written.
+    pub fn append(&self, team: &str, name: &str, message: &TeamMessage) -> io::Result<PathBuf> {
+        let path = self.inbox_path(team, name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut entries = self.read(team, name)?;
+        entries.push(message.clone());
+        let array = Value::Array(entries.iter().map(TeamMessage::to_json).collect());
+        let rendered = serde_json::to_string_pretty(&array).map_err(io::Error::other)?;
+        std::fs::write(&path, rendered)?;
+        Ok(path)
+    }
+}
+
+/// A [`ToolRunner`] implementing the `SendMessage` teammate-bus path.
+///
+/// Bare-name messages append to the target's file inbox and return the observed routing
+/// result. `uds:`/`bridge:` addresses belong to the peering transport (`jack-peer`) and are
+/// reported as not handled here; broadcasts are likewise not implemented.
+pub struct SendMessageRunner {
+    bus: TeammateBus,
+}
+
+impl SendMessageRunner {
+    /// Build a runner over `bus`.
+    pub fn new(bus: TeammateBus) -> Self {
+        Self { bus }
+    }
+}
+
+#[async_trait]
+impl ToolRunner for SendMessageRunner {
+    async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
+        if tool != SEND_MESSAGE_TOOL_NAME {
+            return ToolOutput {
+                content: format!("no tool runner configured; cannot run `{tool}`"),
+                is_error: true,
+            };
+        }
+        let to = match input.get("to").and_then(Value::as_str) {
+            Some(to) => to,
+            None => {
+                return ToolOutput {
+                    content: "SendMessage requires a `to` address".into(),
+                    is_error: true,
+                }
+            }
+        };
+        let summary = input
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // `message` may be a plain string or a protocol object; the observed file shape
+        // records text, so a structured message is rendered as compact JSON.
+        let message = match input.get("message") {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+            None => {
+                return ToolOutput {
+                    content: "SendMessage requires a `message`".into(),
+                    is_error: true,
+                }
+            }
+        };
+        self.bus.send(to, summary, &message)
+    }
+}
+
+/// The teammate bus: route `SendMessage` to file inboxes under a config home.
+pub struct TeammateBus {
+    inbox: TeamInbox,
+    sender: String,
+    team: String,
+    clock: Box<dyn Clock>,
+}
+
+impl TeammateBus {
+    /// A bus rooted at `config_home`, sending as `sender` into `team`.
+    pub fn new(
+        config_home: impl Into<PathBuf>,
+        sender: impl Into<String>,
+        team: impl Into<String>,
+    ) -> Self {
+        Self {
+            inbox: TeamInbox::new(config_home),
+            sender: sender.into(),
+            team: team.into(),
+            clock: Box::new(SystemClock),
+        }
+    }
+
+    /// Override the clock (for deterministic tests/replay).
+    pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The inbox store this bus writes through.
+    pub fn inbox(&self) -> &TeamInbox {
+        &self.inbox
+    }
+
+    /// Deliver `message` to the address `to` and return the observed routing result.
+    pub fn send(&self, to: &str, summary: &str, message: &str) -> ToolOutput {
+        match Address::parse(to) {
+            Address::Teammate(name) => {
+                let entry = TeamMessage::new(
+                    self.sender.clone(),
+                    message,
+                    summary,
+                    self.clock.now_rfc3339(),
+                );
+                match self.inbox.append(&self.team, &name, &entry) {
+                    Ok(_) => ToolOutput {
+                        content: json!({
+                            "success": true,
+                            "message": format!("Message sent to {name}'s inbox"),
+                            "routing": {
+                                "sender": self.sender,
+                                "target": format!("@{name}"),
+                                "summary": summary,
+                                "content": message,
+                            }
+                        })
+                        .to_string(),
+                        is_error: false,
+                    },
+                    Err(err) => ToolOutput {
+                        content: format!("failed to write {name}'s inbox: {err}"),
+                        is_error: true,
+                    },
+                }
+            }
+            Address::Broadcast => ToolOutput {
+                content: "broadcast is not implemented".into(),
+                is_error: true,
+            },
+            Address::Uds(path) => ToolOutput {
+                content: format!(
+                    "uds peer routing is handled by jack-peer, not the team bus: {path}"
+                ),
+                is_error: true,
+            },
+            Address::Bridge(id) => ToolOutput {
+                content: format!("bridge routing is handled by the peer transport: {id}"),
+                is_error: true,
+            },
+        }
+    }
+}
+
+/// Format a Unix time as RFC 3339 UTC with milliseconds.
+fn format_rfc3339(secs: i64, millis: u32) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's civil-from-days algorithm.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Value {
+        let raw = std::fs::read_to_string(format!(
+            "{}/../../conformance/fixtures/peer/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("peer fixture present");
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    fn addresses_parse_by_prefix() {
+        assert_eq!(
+            Address::parse("researcher"),
+            Address::Teammate("researcher".into())
+        );
+        assert_eq!(Address::parse("*"), Address::Broadcast);
+        assert_eq!(
+            Address::parse("uds:/tmp/cc-socks/1234.sock"),
+            Address::Uds("/tmp/cc-socks/1234.sock".into())
+        );
+        assert_eq!(
+            Address::parse("bridge:session_01AbCd"),
+            Address::Bridge("session_01AbCd".into())
+        );
+    }
+
+    #[test]
+    fn message_json_matches_the_observed_shape() {
+        let fixture = fixture("team-inbox.json");
+        let shape = &fixture["message_shape"];
+        let message = TeamMessage::new(
+            shape["from"].as_str().unwrap(),
+            shape["text"].as_str().unwrap(),
+            shape["summary"].as_str().unwrap(),
+            shape["timestamp"].as_str().unwrap(),
+        );
+        assert_eq!(message.to_json(), *shape);
+        assert_eq!(TeamMessage::from_json(shape).unwrap(), message);
+    }
+
+    #[test]
+    fn inbox_path_matches_the_observed_layout() {
+        let inbox = TeamInbox::new("/cfg");
+        assert_eq!(
+            inbox.inbox_path("default", "fake-peer"),
+            PathBuf::from("/cfg/teams/default/inboxes/fake-peer.json")
+        );
+        assert!(fixture("team-inbox.json")["inbox_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("teams/<team>/inboxes/<name>.json"));
+    }
+
+    #[test]
+    fn send_appends_to_the_team_inbox() {
+        let root = std::env::temp_dir().join(format!("jack-team-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bus = TeammateBus::new(&root, DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_clock(Box::new(FixedClock::new("2026-10-04T08:39:43.633Z")));
+
+        let out = bus.send("fake-peer", "hello-from-ref", "hello-from-ref");
+        assert!(!out.is_error);
+
+        let entries = bus.inbox().read(DEFAULT_TEAM, "fake-peer").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].from, "team-lead");
+        assert_eq!(entries[0].text, "hello-from-ref");
+        assert_eq!(entries[0].summary, "hello-from-ref");
+        assert_eq!(entries[0].timestamp, "2026-10-04T08:39:43.633Z");
+        assert!(!entries[0].read);
+
+        // Append, not replace: a second send grows the array.
+        bus.send("fake-peer", "again", "again");
+        assert_eq!(
+            bus.inbox().read(DEFAULT_TEAM, "fake-peer").unwrap().len(),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn routing_result_matches_the_fixture() {
+        let root = std::env::temp_dir().join(format!("jack-team-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bus = TeammateBus::new(&root, DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_clock(Box::new(FixedClock::new("2026-10-04T08:39:43.633Z")));
+
+        let out = bus.send("fake-peer", "hello-from-ref", "hello-from-ref");
+        let produced: Value = serde_json::from_str(&out.content).unwrap();
+        let expected = &fixture("sendmessage-routing.json")["sendmessage_result"];
+        assert_eq!(&produced, expected);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uds_and_broadcast_are_not_the_team_bus() {
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM);
+        assert!(bus.send("uds:/tmp/x.sock", "s", "m").is_error);
+        assert!(bus.send("*", "s", "m").is_error);
+    }
+
+    #[test]
+    fn rfc3339_formatting_round_trips_known_instants() {
+        assert_eq!(format_rfc3339(0, 0), "1970-01-01T00:00:00.000Z");
+        // 2026-10-04T08:39:43.633Z
+        assert_eq!(
+            format_rfc3339(1_791_103_183, 633),
+            "2026-10-04T08:39:43.633Z"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_runner_requires_address_and_message() {
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM);
+        let runner = SendMessageRunner::new(bus);
+        let out = runner
+            .run(SEND_MESSAGE_TOOL_NAME, &json!({"to": "x"}))
+            .await;
+        assert!(out.is_error);
+        let out = runner
+            .run(SEND_MESSAGE_TOOL_NAME, &json!({"message": "hi"}))
+            .await;
+        assert!(out.is_error);
+        let out = runner.run("Other", &json!({})).await;
+        assert!(out.is_error);
+    }
+}
