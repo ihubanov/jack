@@ -75,6 +75,25 @@ feature-live-transport:
         echo "live-transport feature not declared yet — skipping"
       fi
 
+# Feature-gated sandbox (#44): the native Linux backend pulls landlock+seccompiler, kept
+# behind `linux-sandbox` so the default workspace build stays dep-light. This job builds +
+# tests that feature (and, once #45 lands, the adversarial escape suite) so the SECURITY
+# tests actually EXECUTE in CI, not just locally. Same self-guard as above — skips cleanly
+# while the crate does not declare the feature; never masks a failure. Deps build on the
+# default image, so `.cargo-job` suffices (no 1.98 needed).
+feature-linux-sandbox:
+  extends: .cargo-job
+  stage: test
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
+        echo "linux-sandbox feature present — building + testing it"
+        cargo build -p jack-sandbox --features linux-sandbox
+        cargo test  -p jack-sandbox --features linux-sandbox
+      else
+        echo "linux-sandbox feature not declared yet — skipping"
+      fi
+
 # The conformance gate (§13, required): replay the golden fixtures. Kept independent of
 # `.cargo-job` so its rule is not entangled with the Cargo.toml guard, and matched with a
 # file glob — a bare `conformance/` directory pattern does not match, which silently
