@@ -1,0 +1,10 @@
+{
+  "name": "tools-agents",
+  "kind": "tool",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "tools-agents.json",
+  "spec": "docs/spec/agents/skills-subagents-teams.md §2.2, §3.1, §3.2",
+  "reason": "Reference-side capture: Jack's agent/team/skill runtime (jack-agents) lands later, so no `tool` replay driver exists yet. Once the Agent/Team*/SendMessage/Skill tools exist, this becomes the grading target for their model-facing schemas."
+}
