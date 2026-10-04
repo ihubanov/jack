@@ -1,0 +1,23 @@
+# jack-mcp — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate is
+# picked up as a member automatically.
+
+[package]
+name = "jack-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's MCP client seam: the transport contract (stdio first, then SSE/HTTP) and the bridge that makes an MCP tool satisfy the same Tool trait as a built-in."
+
+[dependencies]
+jack-tools.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Drive the async `Tool::call` bridge in tests.
+tokio = { version = "1", features = ["macros", "rt"] }
