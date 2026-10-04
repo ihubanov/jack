@@ -304,3 +304,20 @@
   closure note what the proof does NOT cover.
   Watching for the close; will ntfy the operator when M1 hits 22/22.
   Parked: nothing. Escalated: nothing.
+- 12:11Z SWEEP (M1): NO movement - 21/22 still, !38 open, #38 open, all 5 idle.
+  SECOND consecutive sweep the architect has sat on a green MR after an explicit nudge.
+  Read its pane rather than assuming it was wedged: it is NOT. It is doing the right thing -
+  running an independent deny-proof before merging, exactly as asked. Its stated sequence was
+  "live deny-proof run -> merge !38 on green -> close #38 -> M1 22/22".
+  It is stalled on TWO results that have both already returned:
+   (1) its own background build "Build deny-capable jack binary from main" COMPLETED exit 0,
+       visible in its own transcript;
+   (2) pipeline 2248, which it last read as 'created/pending' and which is now SUCCESS with all
+       five jobs executed - it has been waiting on a stale read.
+  This is the fleet's signature defect in its purest form: the work is right, the judgement is
+  right, and the session cannot cross the gap between "async result arrived" and "act on it".
+  Told it both preconditions are met, with the specific evidence, and to execute a->d without
+  arming another poll. Added one instruction: if its INDEPENDENT run does not reproduce the
+  refusal, say so and do NOT merge - a failed reproduction is a real finding and worth more than
+  a clean close.
+  Parked: nothing. Escalated: nothing. M1 still 21/22 -> no ntfy.
