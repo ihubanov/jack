@@ -16,7 +16,7 @@
 use std::io::{self, BufRead, Read};
 use std::sync::mpsc::{self, Receiver};
 
-use crate::wire::{Transport, WireRequest};
+use crate::wire::{AnthropicWire, Transport, WireRequest};
 use crate::ProviderError;
 
 /// A [`Transport`] that speaks HTTP to the Anthropic Messages endpoint via `reqwest`.
@@ -106,6 +106,18 @@ impl Transport for ReqwestTransport {
                 "transport thread exited before responding".into(),
             )),
         }
+    }
+}
+
+impl AnthropicWire {
+    /// Build the live provider: `ANTHROPIC_BASE_URL` plus a real `reqwest`+`rustls` transport.
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] if the variable is unset/empty; [`ProviderError::Transport`]
+    /// if the HTTP client cannot be constructed.
+    pub fn live_from_env() -> Result<Self, ProviderError> {
+        Self::from_env(Box::new(ReqwestTransport::new()?))
     }
 }
 
