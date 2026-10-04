@@ -1,0 +1,34 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway run; transcript tool_use/tool_result/toolUseResult. Spec: docs/spec/tools/webfetch.md",
+  "denylist_refused": {
+    "anthropic.com": {
+      "url": "https://anthropic.com",
+      "is_error": true,
+      "tool_result_content": "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.",
+      "toolUseResult": "Error: [local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+    },
+    "statsig.com": {
+      "is_error": true,
+      "tool_result_content": "[local-only] Blocked outbound call to https://statsig.com/ (purpose: axios:GET). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+    },
+    "sentry.io": {
+      "is_error": true,
+      "tool_result_content": "[local-only] Blocked outbound call to https://sentry.io/ (purpose: axios:GET). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+    }
+  },
+  "allowed_fetched": {
+    "example.com": {
+      "url": "https://example.com",
+      "is_error": false,
+      "toolUseResult": {
+        "bytes": 577,
+        "code": 200,
+        "codeText": "OK",
+        "result": "The page is an \"Example Domain\" placeholder\u2026"
+      }
+    }
+  },
+  "critical_correction": "WebFetch does NOT refuse all egress \u2014 it refuses the denylist (anthropic/statsig/sentry) and FETCHES other hosts (example.com -> 200). A 'refuse everything else' impl diverges."
+}
