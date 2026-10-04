@@ -12,18 +12,34 @@
 //! deliberate: it lets the core, the tool runtime, and the TUI proceed in parallel
 //! worktrees without serializing on one another (plan §11, "contract-first").
 //!
+//! ## Subagents and teammates
+//!
+//! [`agents`] adds the `Agent` tool (spawn a child with its own context and tool allowlist)
+//! and [`team`] adds teammate addressing — the file-based inbox `SendMessage` routes to.
+//! Both are built from `docs/spec/agents/` + `conformance/fixtures/agents|peer/`; the
+//! subagent execution round-trip is explicitly not observation-backed (spec §4) and is
+//! Jack's own design over the observed report-back statement. See `docs/provenance/agents.md`.
+//!
 //! ## Clean-room note
 //!
-//! The types here are Jack's own design (§5 names the turn engine, stop conditions, and
-//! context assembly as core concerns). No reference behavior is reproduced in this
-//! skeleton, so nothing here carries a fixture yet — see `docs/provenance.md`.
+//! The turn engine, stop conditions, and context assembly are Jack's own design (§5); the
+//! agent/team surface reproduces only observed behavior and cites its fixtures in-code.
 
 #![deny(missing_docs)]
 
 mod agent;
+pub mod agents;
 pub mod session;
 mod stop;
+pub mod team;
 pub mod testing;
 
 pub use agent::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner};
+pub use agents::{
+    agent_tool_definition, AgentToolRunner, ChildAgentFactory, Isolation, PermissionMode,
+    SubagentRunner, SubagentSpawner, SubagentSpec, SubagentSpecError, ToolAllowlist,
+};
 pub use stop::{StopCondition, TurnOutcome};
+pub use team::{
+    Address, Clock, FixedClock, SendMessageRunner, SystemClock, TeamInbox, TeamMessage, TeammateBus,
+};
