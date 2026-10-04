@@ -173,14 +173,16 @@ pub async fn run_turn(
 }
 
 /// MCP tools bridged into the loop, held for dispatch by name.
-type McpTools = Vec<Arc<jack_mcp::McpTool>>;
+pub(crate) type McpTools = Vec<Arc<jack_mcp::McpTool>>;
 
 /// Connect every server in the `--mcp-config` value and collect their bridged tools + defs.
 ///
 /// The value is a JSON object (or a path to one) with an `mcpServers` map. A server that fails
 /// to connect is warned about and skipped (it does not abort the run), matching §4's per-server
 /// `failed` status.
-async fn connect_mcp_servers(cfg: &str) -> Result<(McpTools, Vec<ToolDefinition>), String> {
+pub(crate) async fn connect_mcp_servers(
+    cfg: &str,
+) -> Result<(McpTools, Vec<ToolDefinition>), String> {
     let servers = load_mcp_servers(cfg)?;
     let mut tools: McpTools = Vec::new();
     let mut defs: Vec<ToolDefinition> = Vec::new();
@@ -357,7 +359,7 @@ impl ToolRunner for PermittedRunner {
 /// A denied tool is refused by the runtime **before** it runs
 /// (`docs/spec/perm/permission-model.md`): the call surfaces as a `tool_result` with
 /// `is_error: true`, and the tool never executes.
-fn engine_from_env() -> RulesEngine {
+pub(crate) fn engine_from_env() -> RulesEngine {
     let rules: Vec<PermissionRule> = std::env::var("JACK_PERM_DENY")
         .unwrap_or_default()
         .split(',')

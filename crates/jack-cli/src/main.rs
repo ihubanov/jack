@@ -27,6 +27,9 @@ use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
 mod dump;
+// The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
+#[cfg(feature = "tui")]
+mod interactive;
 #[cfg(feature = "live-transport")]
 mod turn;
 
@@ -96,6 +99,12 @@ struct Cli {
     #[arg(long = "mcp-config", value_name = "configs")]
     mcp_config: Option<String>,
 
+    /// Permission mode for the session (§3): `acceptEdits`, `bypassPermissions`, `default`,
+    /// `dontAsk`, or `plan`. Drives the permission engine; the interactive path (#81) records it
+    /// for the status line and asks the renderer for decisions (#75).
+    #[arg(long = "permission-mode", value_name = "mode")]
+    permission_mode: Option<String>,
+
     /// Continue the most recent conversation in the current directory.
     #[arg(short = 'c', long = "continue", action = ArgAction::SetTrue)]
     continue_: bool,
@@ -144,6 +153,18 @@ async fn run(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    if let Some(mode) = &cli.permission_mode {
+        if !matches!(
+            mode.as_str(),
+            "acceptEdits" | "bypassPermissions" | "default" | "dontAsk" | "plan"
+        ) {
+            eprintln!(
+                "error: option '--permission-mode <mode>' argument '{mode}' is invalid. \
+                 Allowed choices are acceptEdits, bypassPermissions, default, dontAsk, plan."
+            );
+            return ExitCode::from(1);
+        }
+    }
 
     // Hidden test-only surfaces (#56), siblings of `--invoke-tool`.
     if let Some(key) = cli.dump_config.clone() {
@@ -177,17 +198,40 @@ async fn run(cli: Cli) -> ExitCode {
         }
     };
 
-    let Some(prompt) = cli.prompt else {
-        // No prompt: the interactive (no-`-p`) path is the TUI's, not yet built at M1.
-        return ExitCode::SUCCESS;
-    };
     let format = cli.output_format.clone().unwrap_or_else(|| "text".into());
     let model = cli.model.clone();
     let mcp_config = cli.mcp_config.clone();
+    let permission_mode = cli.permission_mode.clone();
+
+    let Some(prompt) = cli.prompt else {
+        // No prompt: start the interactive session (spec cli-surface §1). jack-cli owns the
+        // launch wiring (#81): construct `TuiUi` and drive the agent loop through it. The
+        // terminal stack is behind the `tui` feature (off by default, like `jack-tui/tui`), so
+        // a default build cannot launch; fail loudly rather than exiting silently.
+        #[cfg(feature = "tui")]
+        {
+            return interactive::run_interactive(
+                model.as_deref(),
+                mcp_config.as_deref(),
+                permission_mode.as_deref(),
+                &plan,
+            )
+            .await;
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            let _ = (&permission_mode, &plan);
+            eprintln!(
+                "error: this build was compiled without the interactive TUI; \
+                 rebuild with `--features tui`"
+            );
+            return ExitCode::from(1);
+        }
+    };
 
     #[cfg(feature = "live-transport")]
     {
-        let _ = cli.print;
+        let _ = (cli.print, &permission_mode);
         turn::run_turn(
             &prompt,
             &format,
@@ -200,7 +244,15 @@ async fn run(cli: Cli) -> ExitCode {
 
     #[cfg(not(feature = "live-transport"))]
     {
-        let _ = (prompt, format, model, cli.print, mcp_config, plan);
+        let _ = (
+            prompt,
+            format,
+            model,
+            cli.print,
+            mcp_config,
+            permission_mode,
+            plan,
+        );
         eprintln!(
             "error: this build was compiled without the live provider transport; \
              rebuild with `--features live-transport`"
