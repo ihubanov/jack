@@ -1,0 +1,11 @@
+[package]
+name = "jack-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's agent core: the turn engine, stop conditions, and context assembly, driven through the Provider seam."
+
+[dependencies]
+jack-provider.workspace = true

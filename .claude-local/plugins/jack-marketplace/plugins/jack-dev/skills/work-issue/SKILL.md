@@ -11,5 +11,9 @@ description: The full work loop for a claimed issue — implement in Rust from t
 3. Run the conformance suite locally if available; if not, let CI run it.
 4. Commit on your feature branch; push; **open an MR** (never commit to `main`).
 5. In the MR description link the **issue**, its **spec page**, and its **fixture**.
+   Reference the issue as **`Relates to #N`** — **never** `Closes #N` (nor `Fixes`/`Resolves`):
+   those keywords let GitLab auto-close the issue on merge, which bypasses the Architect-only
+   closure rule (§10) and can mark done a criterion that is unmet. The Architect closes the
+   issue when the artifact proves it.
 6. Post a `review-request` on `jack.review` naming the owning role of the changed crate.
 7. When CI is green and review is approved, the **Architect** merges and closes the issue.

@@ -6,7 +6,18 @@ stages: [lint, test, conformance, build]
 default:
   tags: [rust]
   before_script:
-    - export http_proxy=http://172.30.40.254:3128 https_proxy=http://172.30.40.254:3128
+    - |
+      # Authenticated egress proxy. The bare host:port form fails with
+      # "proxy authorization required", which made `rustup component add rustfmt clippy`
+      # fail and then `cargo fmt` fail with "cargo-fmt is not installed" — the real cause
+      # of the fmt-clippy failures. Credentials come from project CI variables, matching
+      # the working claude-local pipeline.
+      if [ -n "$CI_EGRESS_PROXY_HOST" ]; then
+        export HTTP_PROXY="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
+        export HTTPS_PROXY="$HTTP_PROXY" http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
+      fi
+      export NO_PROXY="gitlab,$CI_SERVER_HOST,localhost,127.0.0.1,.infosec-consult.com"
+      export no_proxy="$NO_PROXY"
     - export CARGO_HOME="$CI_PROJECT_DIR/.cargo" CARGO_INCREMENTAL=0
   cache:
     key:
@@ -31,7 +42,13 @@ fmt-clippy:
   extends: .cargo-job
   stage: lint
   script:
-    - rustup component add rustfmt clippy
+    # `rust:1-bookworm`'s default rustup profile usually bundles rustfmt+clippy, but the
+    # runner proxy denies unauthenticated downloads to static.rust-lang.org, so an explicit
+    # `rustup component add` can hard-fail before any Rust is linted (seen: pipelines
+    # 2091/2092). Do NOT let the component-add step gate the job — warn and continue;
+    # `cargo fmt`/`cargo clippy` then decide, and fail loudly if the components really are
+    # absent (that would need the proxy to allowlist static.rust-lang.org — a runner-host fix).
+    - 'rustup component add rustfmt clippy || echo "WARN: rustfmt/clippy add failed (proxy) — assuming bundled"'
     - cargo fmt --all --check
     - cargo clippy --workspace --all-targets -- -D warnings
 

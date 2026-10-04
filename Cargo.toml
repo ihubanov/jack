@@ -1,0 +1,42 @@
+# Jack — Cargo workspace root.
+#
+# OWNED BY jack-core. Do NOT add a competing [workspace] table in a member crate:
+# a leaf [workspace] would fork its own workspace and fight this one.
+#
+# Members are discovered with a glob, so a new crate joins simply by appearing under
+# crates/ — no edit to this file, and no ordering conflict between the parallel
+# worktrees the dev team works in (plan §11). Every crate under crates/ must therefore
+# be a valid package (have a Cargo.toml); do not park non-crate directories there.
+#
+# Layout is fixed by JACK_REWRITE_PLAN.md §5.
+
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Jack crates. Path deps may only name crates that exist in this tree; the glob
+# above is what admits new members, so this list stays short.
+jack-core = { path = "crates/jack-core" }
+jack-provider = { path = "crates/jack-provider" }
+
+# Third-party pins, shared so members agree on versions (plan §6.1).
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+futures-core = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+# Non-functional target: a single small static binary (plan §5).
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

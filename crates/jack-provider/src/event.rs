@@ -1,0 +1,139 @@
+//! Wire-neutral domain types for the provider seam.
+//!
+//! These are **Jack's own** types — deliberately *not* Anthropic's wire structs. Each
+//! adapter translates its wire format to and from these, so the agent core never sees a
+//! provider-specific shape (plan §5). The encoding of these types over the wire is the
+//! adapter's private business.
+
+use serde::{Deserialize, Serialize};
+
+/// Who authored a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// The human (or harness) side of the conversation.
+    User,
+    /// The model's side of the conversation.
+    Assistant,
+}
+
+/// A single conversation message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    /// Who authored this message.
+    pub role: Role,
+    /// The message content, as an ordered list of blocks.
+    pub content: Vec<ContentBlock>,
+}
+
+/// One block of message content.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ContentBlock {
+    /// Plain text.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// The model asking to invoke a tool.
+    ToolUse {
+        /// Provider-assigned id, echoed back on the matching result.
+        id: String,
+        /// Tool name.
+        name: String,
+        /// Tool input, already parsed as JSON.
+        input: serde_json::Value,
+    },
+    /// The result of a tool invocation, sent back to the model.
+    ToolResult {
+        /// Id of the [`ContentBlock::ToolUse`] this answers.
+        tool_use_id: String,
+        /// The result payload.
+        content: String,
+        /// Whether the tool reported failure.
+        is_error: bool,
+    },
+}
+
+/// A tool the model may call, advertised in the request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    /// Tool name.
+    pub name: String,
+    /// Human/model-readable description.
+    pub description: String,
+    /// JSON Schema for the tool input.
+    pub input_schema: serde_json::Value,
+}
+
+/// One turn's request to the provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    /// Model id.
+    pub model: String,
+    /// Optional system prompt.
+    pub system: Option<String>,
+    /// Conversation so far.
+    pub messages: Vec<Message>,
+    /// Tools advertised to the model.
+    pub tools: Vec<ToolDefinition>,
+    /// Output token cap.
+    pub max_tokens: u32,
+    /// Request the streaming path. Setting this `false` selects non-streaming — the
+    /// escape hatch for adapters whose stream drops tool calls
+    /// (see [`crate::Quirks::no_stream_toolcalls`]).
+    pub stream: bool,
+}
+
+/// Why the model's turn ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StopReason {
+    /// The model finished normally.
+    EndTurn,
+    /// The output token cap was hit.
+    MaxTokens,
+    /// A configured stop sequence was emitted.
+    StopSequence,
+    /// The model is waiting for a tool result.
+    ToolUse,
+    /// A provider-specific reason not covered by the variants above.
+    Other(String),
+}
+
+/// One frame of a streamed turn, normalized across wire formats.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Event {
+    /// The turn began.
+    MessageStart {
+        /// Provider-assigned message id.
+        id: String,
+        /// Role of the message being streamed.
+        role: Role,
+    },
+    /// A delta of streamed text.
+    TextDelta {
+        /// The newly streamed text.
+        text: String,
+    },
+    /// A delta of a tool call. `name` is present on the first frame for a given `id`;
+    /// `arguments_json` accumulates across frames as a possibly-partial JSON string.
+    ToolCallDelta {
+        /// Provider-assigned tool-use id.
+        id: String,
+        /// Tool name, if this frame carries it.
+        name: Option<String>,
+        /// A fragment of the JSON arguments.
+        arguments_json: String,
+    },
+    /// Token accounting, when the provider reports it.
+    Usage {
+        /// Prompt tokens.
+        input_tokens: u32,
+        /// Completion tokens.
+        output_tokens: u32,
+    },
+    /// The turn ended.
+    MessageStop {
+        /// Why it ended.
+        stop_reason: StopReason,
+    },
+}
