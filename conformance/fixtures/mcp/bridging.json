@@ -1,0 +1,23 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "node <reference>/dist/cli.mjs -p \"Call the tool named probe_echo … use find_tools to load it first\" --mcp-config '<probe server>' --output-format json (real gateway); the stdio server logs the tools/call it receives",
+  "naming": {
+    "model_facing_name": "mcp__<server>__<tool>",
+    "example": "mcp__probe__probe_echo",
+    "note": "double underscores separate the mcp prefix, the server name, and the tool name"
+  },
+  "deferral": {
+    "observed": "The MCP tool is NOT present in the top-level model `tools` array. The model must load it on demand via find_tools; the find_tools result then lists it as available.",
+    "find_tools_call": {"query": "probe echo", "max_results": 5},
+    "find_tools_result": "Loaded — these tools are available on your next step; call them by name.\nNow available (call them by name): mcp__probe__probe_echo",
+    "top_level_tool_count_with_mcp_server_configured": 29,
+    "note": "The 29-name top-level tool set is unchanged by adding an MCP server (same set as the no-MCP baseline captured for #4)."
+  },
+  "call_translation": {
+    "model_call": {"name": "mcp__probe__probe_echo", "input": {"text": "hello-from-model"}},
+    "wire_to_server": {"method": "tools/call", "params": {"name": "probe_echo", "arguments": {"text": "hello-from-model"}, "_meta": {"claudecode/toolUseId": "chatcmpl-tool-833fabd6755bb9f8", "progressToken": 4}}},
+    "server_result_to_model": [{"type": "text", "text": "echo:hello-from-model"}],
+    "note": "The `mcp__<server>__` prefix is stripped when the call is forwarded; the model's `input` becomes `params.arguments`. A `_meta` object carries the originating tool_use id and a progress token."
+  }
+}

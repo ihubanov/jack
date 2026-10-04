@@ -65,6 +65,11 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | `--include-hook-events` emits `system`/`hook_started` + `system`/`hook_response` stream records (`hook_id`,`hook_name`,`hook_event`,`exit_code`,`outcome`,…) | ran with `--output-format stream-json --include-hook-events --verbose` | §4 | `hooks/stream-hook-events.json` |
 | 2026-10-04 | `--print` + `--output-format stream-json` requires `--verbose` (else exit 1, `Error: … requires --verbose`) | executed without `--verbose` | §4 | `hooks/stream-hook-events.json` (`cli_error_recorded`) |
 | 2026-10-04 | SessionStart hook is the session-registration step producing `sessions/<pid>.json` | live settings maps SessionStart→register.sh; registry entries exist (#3 §8) | §5 | `hooks/hooks-config-schema.json` |
+| 2026-10-04 | MCP transport config shapes: stdio `{command,args}`, sse `{type:"sse",url}`, http `{type:"http",url}` | configured each via `--mcp-config`, read stream init | `docs/spec/mcp/mcp-client.md` §1 | `mcp/discovery.json` |
+| 2026-10-04 | MCP stdio handshake: `initialize`(id 0, protocolVersion 2025-11-25, clientInfo name `claude-code`, caps `roots`+`elicitation`) → `notifications/initialized` → `tools/list`(1) → `prompts/list`(2) → `resources/list`(3) | probe stdio server logging every JSON-RPC line | §2, §3 | `mcp/handshake.json`, `mcp/probe-server-traffic.log` |
+| 2026-10-04 | `system/init` stream record carries `mcp_servers:[{name,status}]` (`connected`/`failed`) | run with a live + two unreachable servers | §4 | `mcp/discovery.json` |
+| 2026-10-04 | MCP tools are named `mcp__<server>__<tool>` and are DEFERRED (not in the top-level `tools` array; loaded via `find_tools`) | captured model request (29 tools, no mcp__); real-gateway run loaded via find_tools | §5 | `mcp/bridging.json` |
+| 2026-10-04 | `mcp__<server>__<tool>` call → MCP `tools/call {name:<tool>,arguments:<input>,_meta:{claudecode/toolUseId,progressToken}}`; result content passes back verbatim | probe server logged the tools/call it received | §6 | `mcp/bridging.json` |
 
 ## Attribution
 
