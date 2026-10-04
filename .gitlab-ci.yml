@@ -37,7 +37,7 @@ fmt-clippy:
     # 2091/2092). Do NOT let the component-add step gate the job — warn and continue;
     # `cargo fmt`/`cargo clippy` then decide, and fail loudly if the components really are
     # absent (that would need the proxy to allowlist static.rust-lang.org — a runner-host fix).
-    - rustup component add rustfmt clippy || echo "WARN: rustfmt/clippy component add failed (proxy) — assuming bundled in the image"
+    - 'rustup component add rustfmt clippy || echo "WARN: rustfmt/clippy add failed (proxy) — assuming bundled"'
     - cargo fmt --all --check
     - cargo clippy --workspace --all-targets -- -D warnings
 
