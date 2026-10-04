@@ -1,0 +1,34 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "two LIVE reference sessions (A = sender, B = target) sharing one CLAUDE_CONFIG_DIR; a `socat -v -x UNIX-LISTEN:<B.sock> UNIX-CONNECT:<B.real.sock>` relay was moved in front of B's inbox so the exact bytes A writes are logged. No reference source read.",
+  "addressing": {
+    "list_peers": "N session(s). Address one with SendMessage using its address field.\\n  <name>  ->  send to: uds:<socket-path>  <cwd>",
+    "send_to_field": "uds:/tmp/claude-local-1000/<pid>.sock",
+    "note": "A bare name (e.g. \"probeB\") is NOT the wire address — it is treated as a teammate of the sending session (file inbox). Delivery over the socket requires the `uds:<path>` address returned by ListPeers."
+  },
+  "handshake": {
+    "observed": "none",
+    "detail": "The sender connects and immediately writes the message frame; the inbox sends NO greeting on connect (first bytes on the wire are the message frame)."
+  },
+  "message_frame": {
+    "type": "message",
+    "example": {"type": "message", "from": "peerC-yj", "text": "HELLO-FROM-A-PROBE", "replyTo": "uds:/tmp/claude-local-1000/1129353.sock", "senderBypasses": true},
+    "fields": {
+      "type": "\"message\"",
+      "from": "sender session name — derived from the sender's cwd basename + a 2-char suffix when the session has no --name (observed `peerC-yj` for cwd `/tmp/peerC`)",
+      "text": "the message body",
+      "replyTo": "`uds:<sender socket path>` — where the recipient should address a reply",
+      "senderBypasses": "boolean (observed `true`; meaning not further established)"
+    }
+  },
+  "ack_frame": {
+    "type": "receipt",
+    "example": {"type": "receipt", "status": "delivered", "reason": "default"},
+    "note": "A delivered peer message is acked with `receipt`/`status=delivered`/`reason=default` — distinct from the error receipt `status=error`/`reason=unrecognised frame`."
+  },
+  "notes": [
+    "Issue #9 probed the frame TYPE with `{\"type\":\"message\"}` alone and got `unrecognised frame`; the type IS `message`, but it is rejected when the required envelope fields are absent — the error names the frame, not the missing field.",
+    "The earlier §4 finding stands: SendMessage to a bare NAME routes to the file teammate inbox; only the `uds:<path>` address reaches the socket."
+  ]
+}

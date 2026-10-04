@@ -131,11 +131,15 @@ Also present: `<config-home>/peer-inbox/<name>/` directories — the teammate-in
 
 ## 6. Open questions / not reproduced
 
-- **The message frame** (`type` + body) on the wire — not elicited (only `ping` is recognised by
-  the inbox; a real message evidently uses a type/shape not guessed, or an agreed handshake first).
-- **Handshake / identity exchange** at connection — none observed (the server is silent on connect).
-- **How a live peer is discovered** (what makes `ListPeers` see a session; the liveness check).
+- **The message frame** (`type` + body) — **now observed** (sender side): see
+  `docs/spec/peer/peer-message-frame.md`. The wire frame is
+  `{"type":"message","from":…,"text":…,"replyTo":"uds:…","senderBypasses":true}` (type `message`;
+  it is rejected as `unrecognised frame` only when the envelope is incomplete). Not reproduced here.
+- **Handshake / identity exchange** at connection — **none observed** (the server is silent on
+  connect); confirmed on the message path (`peer-message-frame.md` §4).
+- **How a live peer is discovered** — a registry entry whose pid is not a running process is
+  **pruned**; `ListPeers` returns live peers with their `uds:<path>` address (`peer-message-frame.md` §1).
 - **`toKind` values** beyond `"official"`; the **digest algorithm**; **redaction rules**.
-- **Delivery semantics** over the socket: ack/receipt for a *message* (only `ping`→`pong` and the
-  unknown-frame receipt were observed).
+- **Delivery semantics** over the socket: a delivered message is acked
+  `{"type":"receipt","status":"delivered","reason":"default"}` (`peer-message-frame.md` §3).
 - **herdr stream** (`herdr-agent-stream/1`) is a **separate** pane protocol — issue #10, not here.
