@@ -149,8 +149,10 @@ the same worktree-isolation rule the Jack dev fleet relies on (plan §11).
 
 ### 2.3 Subagent transcript records
 
-Subagent turns are recorded as **sidechain / subagent** records in the session transcript — see
-`docs/spec/session/session-store.md` §(transcript record types).
+Subagent turns are written to the session transcript as **sidechain** records, marked
+`isSidechain: true` — `docs/spec/session/session-store.md` documents the `isSidechain` field but
+explicitly marks the subagent/sidechain **record types as not yet reproduced**. The exact shape of
+a subagent record is therefore **not pinned** here — see §4.
 
 ---
 
@@ -219,6 +221,8 @@ Each session binds a UDS inbox at `/tmp/claude-local-<uid>/<pid>.sock` (0600) �
 - **`Agent` execution** — the `tool_use` → subagent-spawn → `tool_result` round-trip (and
   `run_in_background` behaviour) was not captured; the capture returned a text-only turn. This is the
   same gap as `docs/spec/tools/tool-set.md` §3 (tool *invocation* wire shape, issue #8).
+- **Subagent (`isSidechain`) record shape** — subagent turns land as sidechain records (see §2.3),
+  but the exact record shape is not reproduced (`docs/spec/session/session-store.md` marks it so).
 - **Project-layer agent definitions** — only `user`/`managed` agent dirs were observed; whether a
   project `.claude-local/agents` is honoured was not established.
 
