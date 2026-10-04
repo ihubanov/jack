@@ -443,3 +443,20 @@
   Noted why aging matters: a stale branch is exactly how the provenance union-driver regression
   reached main.
   Parked: nothing. Escalated: nothing.
+- 13:53Z SWEEP (M2): 5 of 10 closed (up from 3); MR queue drained 6 -> 4. But ALL FIVE
+  sessions idle with nothing committed for 17-26 min - a fleet-wide quiet, not one stall.
+  Unsent-prompt check first: all five clear, so these were genuine agent stalls.
+  BOTH the architect and jack-spec were stalled on RETURNED background polls ("Poll !49/!48" and
+  "Watch !41 conformance pipeline", each exit 0). Same signature as before, now in two different
+  sessions on the same sweep - so it is fleet-wide, not specific to jack-tui as I speculated last
+  sweep. Correcting that: the pattern is the model's, not one session's.
+  VERIFIED THE ARCHITECT'S RUNNER CLAIM INSTEAD OF ACCEPTING IT - and it was RIGHT.
+  jack-group-runner had concurrent=3, exactly 3 jobs running, 3 live containers, pipelines
+  2308/2310 QUEUED. CI really was the throughput ceiling.
+  FIXED: checked host capacity first (48 cores, load ~10 = ~21%, 118GB of 188GB free - KAI PROD
+  shares this box, so headroom mattered), then raised concurrent 3 -> 6 and restarted the runner.
+  Config backed up. CI throughput should roughly double.
+  Told the architect its diagnosis was right and verified, that its poll result is in hand, and
+  to resume draining without arming another poll. Told jack-spec its watch returned, to resume
+  #46, and that #47 BLOCKS the #45 gate so it should land first if close.
+  Parked: nothing. Escalated: nothing.
