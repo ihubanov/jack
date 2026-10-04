@@ -1,9 +1,11 @@
-//! Hidden, test-only surfaces (#56): `jack --dump-config <key>` and `jack --dump-mcp [--json]`.
+//! Hidden, test-only surfaces (#56, #70): `jack --dump-config <key>`, `jack --dump-mcp [--json]`,
+//! `jack --dump-skills [--json]`, `jack --dump-hooks [--json]`, and `jack --dump-session [--json]`.
 //!
 //! These are siblings of `--invoke-tool` (#46): absent from `--help`, present in the default
 //! build, and **exit 2 on a harness/usage error** (unknown key, unreadable input) while exit 0
 //! means the surface produced an answer. They exist so the conformance harnesses can gate
-//! config-resolution and MCP-discovery behavior from the outside.
+//! config-resolution, MCP-discovery, skill/hook accounting, and session-layout behavior from the
+//! outside.
 //!
 //! ## What is implemented from the spec
 //!
@@ -19,6 +21,19 @@
 //!   `name → {command,args} | {type,url}` map declared in `.mcp.json`-style files, in
 //!   `settings.json`, and via `--mcp-config`). Full discovery **precedence** across sources is
 //!   pending jack-spec #58; the ordering below is provisional and flagged as a gap.
+//! * `--dump-skills [--json]` accounts skills per load layer from the **observed** paths
+//!   (`docs/spec/agents/skills-subagents-teams.md` §1.1): managed
+//!   `/etc/claude-code/.claude-local/skills`, user `<config-home>/skills`, project
+//!   `<cwd>/.claude-local/skills`. A *skill* is a directory directly under a layer's `skills/`
+//!   (name = its directory name). The #67 skill loader's validation/conditional gating is a
+//!   separate seam; this surface reports directory accounting only.
+//! * `--dump-hooks [--json]` flattens the `hooks` block (schema in
+//!   `docs/spec/hooks/hook-events.md` §1 / fixture `hooks/hooks-config-schema.json`) across the
+//!   settings layers into `{"<EventName>": [{matcher, command}]}`.
+//! * `--dump-session [--json]` resolves the cwd's session layout
+//!   (`docs/spec/session/session-store.md` §1): slug = cwd path with `/` → `-`, transcript =
+//!   `<config-home>/projects/<slug>/<session-id>.jsonl`. The session id is the newest transcript
+//!   in that project dir (the `--continue`-by-mtime rule, §5); `null` when none exists yet.
 //!
 //! ## Clean-room note
 //!
@@ -31,9 +46,10 @@ use std::process::ExitCode;
 use jack_config::{read_layer, read_mcp_servers, resolve_config_home, SettingsLayers};
 use serde_json::{json, Value};
 
-/// The cwd + resolved settings-layer paths every dump surface needs.
+/// The cwd, config home, and resolved settings-layer paths every dump surface needs.
 struct Context {
     cwd: PathBuf,
+    config_home: PathBuf,
     layers: SettingsLayers,
 }
 
@@ -54,7 +70,11 @@ fn context() -> Option<Context> {
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let config_home = resolve_config_home(config_dir.as_deref(), &home);
     let layers = SettingsLayers::resolve(&cwd, &config_home);
-    Some(Context { cwd, layers })
+    Some(Context {
+        cwd,
+        config_home,
+        layers,
+    })
 }
 
 /// `jack --dump-config <key> [--settings <file-or-json>]`.
@@ -275,4 +295,218 @@ fn parse_json_or_file(raw: &str) -> Result<Value, String> {
         return serde_json::from_str(&text).map_err(|err| err.to_string());
     }
     Err("not inline JSON and not an existing file".to_owned())
+}
+
+/// `jack --dump-skills [--json]`.
+///
+/// Account skills per load layer from the observed paths (skills-subagents-teams.md §1.1). A
+/// *skill* is a directory directly under a layer's `skills/`; its name is the directory name.
+/// Emits `{managed, user, project, counts:{managed,user,project}}` with `--json`.
+pub fn dump_skills(json_out: bool) -> ExitCode {
+    let Some(ctx) = context() else {
+        return ExitCode::from(2);
+    };
+    let managed = skill_names(&jack_config::managed_content_dir().join("skills"));
+    let user = skill_names(&ctx.config_home.join("skills"));
+    let project = skill_names(&ctx.cwd.join(".claude-local").join("skills"));
+
+    let value = json!({
+        "managed": managed,
+        "user": user,
+        "project": project,
+        "counts": {
+            "managed": managed.len(),
+            "user": user.len(),
+            "project": project.len(),
+        },
+    });
+    if json_out {
+        println!("{value}");
+    } else {
+        println!(
+            "managed={} user={} project={}",
+            managed.len(),
+            user.len(),
+            project.len()
+        );
+        for (source, names) in [
+            ("managed", &managed),
+            ("user", &user),
+            ("project", &project),
+        ] {
+            for name in names {
+                println!("{source}\t{name}");
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// The skill names (subdirectory names) directly under a layer's `skills/` directory; sorted.
+/// A missing/unreadable directory yields an empty list.
+fn skill_names(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                if let Some(name) = entry.file_name().to_str() {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// `jack --dump-hooks [--json]`.
+///
+/// Flatten the `hooks` block of every settings layer (hook-events.md §1 /
+/// `hooks/hooks-config-schema.json`) into `{"<EventName>": [{matcher, command}]}`. Hook arrays
+/// **combine** across layers; the observed layers are aggregated user → project → local. (`§2.1`
+/// marks the exact hook-array merge semantics as not established.)
+pub fn dump_hooks(json_out: bool) -> ExitCode {
+    let Some(ctx) = context() else {
+        return ExitCode::from(2);
+    };
+
+    let mut by_event: std::collections::BTreeMap<String, Vec<Value>> =
+        std::collections::BTreeMap::new();
+    for (label, path) in [
+        ("user", &ctx.layers.user),
+        ("project", &ctx.layers.project),
+        ("local", &ctx.layers.local),
+    ] {
+        match read_layer(path) {
+            Ok(Some(root)) => append_hooks(&mut by_event, root.get("hooks")),
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!(
+                    "error: cannot read {label} settings at {}: {err}",
+                    path.display()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let object: serde_json::Map<String, Value> = by_event
+        .into_iter()
+        .map(|(event, hooks)| (event, Value::Array(hooks)))
+        .collect();
+    let value = Value::Object(object);
+    if json_out {
+        println!("{value}");
+    } else {
+        if let Value::Object(events) = &value {
+            for (event, hooks) in events {
+                if let Value::Array(hooks) = hooks {
+                    for hook in hooks {
+                        println!(
+                            "{}\t{}\t{}",
+                            event,
+                            hook.get("matcher").and_then(Value::as_str).unwrap_or(""),
+                            hook.get("command").and_then(Value::as_str).unwrap_or("")
+                        );
+                    }
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Append one layer's `hooks` object to the per-event accumulator.
+fn append_hooks(
+    by_event: &mut std::collections::BTreeMap<String, Vec<Value>>,
+    hooks: Option<&Value>,
+) {
+    let Some(events) = hooks.and_then(Value::as_object) else {
+        return;
+    };
+    for (event, containers) in events {
+        let Some(containers) = containers.as_array() else {
+            continue;
+        };
+        for container in containers {
+            let matcher = container.get("matcher").cloned().unwrap_or(Value::Null);
+            let Some(inner) = container.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for hook in inner {
+                if let Some(command) = hook.get("command").and_then(Value::as_str) {
+                    by_event.entry(event.clone()).or_default().push(json!({
+                        "matcher": matcher,
+                        "command": command,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+/// `jack --dump-session [--json]`.
+///
+/// Resolve the cwd's session layout (session-store.md §1/§5): `project_slug` = cwd with `/` → `-`;
+/// `transcript_path` = `<config-home>/projects/<slug>/<session-id>.jsonl`, the newest transcript
+/// (the `--continue`-by-mtime rule). `session_id`/`transcript_path` are `null` when no transcript
+/// exists yet.
+pub fn dump_session(json_out: bool) -> ExitCode {
+    let Some(ctx) = context() else {
+        return ExitCode::from(2);
+    };
+    let slug = ctx.cwd.to_string_lossy().replace('/', "-");
+    let project_dir = ctx.config_home.join("projects").join(&slug);
+    let (session_id, transcript_path) = match newest_jsonl(&project_dir) {
+        Some(path) => {
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default();
+            (
+                Value::String(id.to_owned()),
+                Value::String(path.to_string_lossy().into_owned()),
+            )
+        }
+        None => (Value::Null, Value::Null),
+    };
+
+    let value = json!({
+        "session_id": session_id,
+        "project_slug": slug,
+        "transcript_path": transcript_path,
+        "cwd": ctx.cwd.to_string_lossy(),
+    });
+    if json_out {
+        println!("{value}");
+    } else {
+        println!("session_id\t{session_id}");
+        println!("project_slug\t{slug}");
+        println!("transcript_path\t{transcript_path}");
+        println!("cwd\t{}", ctx.cwd.display());
+    }
+    ExitCode::SUCCESS
+}
+
+/// The most recently modified `*.jsonl` directly under `dir`, if any.
+fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best
+            .as_ref()
+            .map(|(best_time, _)| modified > *best_time)
+            .unwrap_or(true)
+        {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, path)| path)
 }

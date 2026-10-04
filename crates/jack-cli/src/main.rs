@@ -72,6 +72,18 @@ struct Cli {
     #[arg(long = "dump-mcp", hide = true)]
     dump_mcp: bool,
 
+    /// Jack's own test surface (#70): account loaded skills per source. Hidden.
+    #[arg(long = "dump-skills", hide = true)]
+    dump_skills: bool,
+
+    /// Jack's own test surface (#70): print the configured hooks per event. Hidden.
+    #[arg(long = "dump-hooks", hide = true)]
+    dump_hooks: bool,
+
+    /// Jack's own test surface (#70): resolve the cwd's transcript/session path. Hidden.
+    #[arg(long = "dump-session", hide = true)]
+    dump_session: bool,
+
     /// Emit machine-readable JSON for a `--dump-*` surface. Hidden.
     #[arg(long = "json", hide = true)]
     json: bool,
@@ -139,6 +151,15 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_mcp {
         return dump::dump_mcp(cli.json, cli.mcp_config.as_deref());
+    }
+    if cli.dump_skills {
+        return dump::dump_skills(cli.json);
+    }
+    if cli.dump_hooks {
+        return dump::dump_hooks(cli.json);
+    }
+    if cli.dump_session {
+        return dump::dump_session(cli.json);
     }
 
     if let Some(name) = cli.invoke_tool.clone() {
