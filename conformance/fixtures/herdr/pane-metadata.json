@@ -1,0 +1,25 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "herdr's own API (`herdr pane list` / `herdr pane get`) on the live herdr 0.8.2 server (protocol 20), plus a HERDR_ENV=1 reference run that should advertise",
+  "discovery_mechanism": "The agent advertises the stream through herdr pane metadata tokens (no registry/config/port). Client reads it back via pane.get -> pane.tokens.",
+  "required_tokens": {
+    "stream_proto": "protocol major version, \"1\" (required)",
+    "stream_sock": "absolute path to a listening AF_UNIX SOCK_STREAM socket (required)",
+    "stream_fmt": "\"stream-json\" (required)",
+    "stream_session": "agent session id (optional)"
+  },
+  "constraints": "<=16 tokens per source; key matches ^[A-Za-z0-9_-]{1,32}$; ttl_ms <= 86400000; agent must re-report before TTL (suggested ttl_ms=120000, refresh ~45s). Discovery is via `herdr pane report-metadata <pane> --source <agent> --token stream_proto=1 --token stream_sock=... --token stream_fmt=stream-json --ttl-ms 120000`.",
+  "observed_live_state": {
+    "herdr_version": "0.8.2",
+    "herdr_protocol": 20,
+    "result": "NO running pane advertises stream_proto/stream_sock/stream_fmt in this environment; /run/user/1000/herdr-agent-stream/ held no sockets until a producer (herdr-web's reference mock-agent) created one.",
+    "example_pane_tokens_that_DO_exist": {
+      "pane_id": "w1:p15 (a claude pane)",
+      "tokens": {"attr_fmt": "json1", "pane_session": "<uuid>", "pane_tui": "1", "stream_build": "1.0.0-local+g1e0b65ffb.dirty.20261002"},
+      "note": "These are a DIFFERENT metadata scheme (pane attributes / build stamp), NOT the herdr-agent-stream stream_proto/stream_sock advertising tokens."
+    }
+  },
+  "producer_not_reproduced": "A reference claude-local run with HERDR_ENV=1 HERDR_PANE_ID=<pane> XDG_RUNTIME_DIR=/run/user/1000 created NO socket under herdr-agent-stream/ and emitted no stream/advertise lines. The running reference entrypoint does not serve herdr-agent-stream/1 in this build.",
+  "client_duties": "Before connecting: lstat the path and confirm it is a socket; confirm the socket owner uid == client uid; refuse symlinks. Unknown stream_proto major -> treat as unsupported, fall back to the terminal."
+}

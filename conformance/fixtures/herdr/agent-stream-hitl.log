@@ -1,0 +1,25 @@
+# herdr-agent-stream/1 — HITL + replay semantics (herdr-web reference mock-agent)
+## client A: from_seq=0 (full replay)
+IN  {"type":"ready","proto":1,"agent":"mock","session":"mock-3847143","seq":8,"replay":true,"participants":["alice"],"pending":[]}
+IN  {"type":"frame","msg":{"type":"system","subtype":"init","session_id":"mock-3847143","model":"mock-1"},"seq":1,"ts":1791105448740}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Mock agent ready. This is seeded history."}]}},"seq":2,"ts":1791105448741}
+IN  {"type":"frame","author":"alice","msg":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"please re-run the migration"}]}},"seq":3,"ts":1791105462646}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"considering alice's request…"}]}},"seq":4,"ts":1791105462898}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"echo mock"}}]}},"seq":5,"ts":1791105463246}
+IN  {"type":"frame","msg":{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"mock\n"}]}},"seq":6,"ts":1791105463599}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","usage":{"input_tokens":980,"output_tokens":260},"content":[{"type":"text","text":"Done, alice. (mock reply to \"please re-run the migration\")"}]}},"seq":7,"ts":1791105463947}
+IN  {"type":"frame","msg":{"type":"result","subtype":"success","duration_ms":1600,"usage":{"input_tokens":980,"output_tokens":260}},"seq":8,"ts":1791105464247}
+## client B: from_seq=6 (incremental replay)
+IN  {"type":"ready","proto":1,"agent":"mock","session":"mock-3847143","seq":8,"replay":true,"participants":["alice"],"pending":[]}
+IN  {"type":"frame","msg":{"type":"assistant","message":{"role":"assistant","usage":{"input_tokens":980,"output_tokens":260},"content":[{"type":"text","text":"Done, alice. (mock reply to \"please re-run the migration\")"}]}},"seq":7,"ts":1791105463947}
+IN  {"type":"frame","msg":{"type":"result","subtype":"success","duration_ms":1600,"usage":{"input_tokens":980,"output_tokens":260}},"seq":8,"ts":1791105464247}
+## permission round-trip (via say '/permission')
+OUT {"type": "say", "author": "alice", "text": "/permission"}
+IN  {"type":"permission_request","request_id":"p_1","tool":"Bash","input":{"command":"rm -rf build/"},"reason":"writes outside the sandbox","timeout_ms":120000,"seq":9,"ts":1791105480905}
+OUT {"type": "permission_reply", "request_id": "p_1", "decision": "allow", "author": "alice"}
+IN  {"type":"permission_resolved","request_id":"p_1","decision":"allow","by":"alice","seq":10,"ts":1791105482712}
+## question round-trip (via say '/question')
+OUT {"type": "say", "author": "alice", "text": "/question"}
+IN  {"type":"question_request","request_id":"q_2","questions":[{"id":"q1","header":"Storage","question":"Which database should we use?","multiSelect":false,"options":[{"label":"Postgres","description":"Relational, what we know"},{"label":"SQLite","description":"Zero-ops, single file"},{"label":"Yes, with caveats","description":"Label containing a comma - array encoding must survive this"}]},{"id":"q2","header":"Extras","question":"Which extras?","multiSelect":true,"options":[{"label":"metrics"},{"label":"tracing"},{"label":"audit log"}]}],"timeout_ms":300000,"seq":11,"ts":1791105484113}
+OUT {"type": "question_reply", "request_id": "q_2", "declined": false, "author": "alice", "answers": {"q1": ["Postgres"]}}
+IN  {"type":"question_resolved","request_id":"q_2","by":"alice","declined":false,"seq":12,"ts":1791105485913}
