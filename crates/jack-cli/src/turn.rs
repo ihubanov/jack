@@ -14,10 +14,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jack_core::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner, TurnOutcome};
-use jack_perm::{
-    DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest,
-    WorkspaceTrust,
-};
+use jack_perm::{Decision, PermissionEngine, PermissionRule, RulesEngine, Ruleset, WorkspaceTrust};
 use jack_provider::{AnthropicWire, ContentBlock, Message, Role, ToolDefinition};
 
 /// Run one turn against the live gateway, printing its transcript.
@@ -43,7 +40,7 @@ pub async fn run_turn(prompt: &str, format: &str, model: Option<&str>) -> ExitCo
             input_schema: tool.schema(),
         })
         .collect();
-    let engine: Arc<dyn PermissionEngine> = Arc::new(AllowAll);
+    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env());
     let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), WorkspaceTrust::Trusted);
     let runner = PermittedRunner { runtime, cwd };
 
@@ -148,17 +145,31 @@ impl ToolRunner for PermittedRunner {
     }
 }
 
-/// M1 permission engine: stands the gate in place (every call is consulted) but never denies.
-/// A rule-based engine lands at M2 (`docs/spec/perm/permission-model.md`).
-struct AllowAll;
-
-#[async_trait]
-impl PermissionEngine for AllowAll {
-    async fn evaluate(&self, _request: &PermissionRequest, _ctx: &PermissionContext) -> Decision {
-        Decision::Allow
-    }
-
-    fn dangerous_patterns(&self) -> &[DangerousPattern] {
-        &[]
+/// The permission engine for this run — a [`RulesEngine`] whose deny rules come from the
+/// `JACK_PERM_DENY` environment variable: a comma-separated list of tool names, e.g.
+/// `JACK_PERM_DENY=Bash,Write`. Each name becomes a `Deny` rule (first match wins); when the
+/// variable is unset or empty the engine is allow-all — the permissive M1 posture.
+///
+/// A denied tool is refused by the runtime **before** it runs
+/// (`docs/spec/perm/permission-model.md`): the call surfaces as a `tool_result` with
+/// `is_error: true`, and the tool never executes.
+fn engine_from_env() -> RulesEngine {
+    let rules: Vec<PermissionRule> = std::env::var("JACK_PERM_DENY")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| PermissionRule {
+            tool: name.to_string(),
+            action: Decision::Deny {
+                reason: format!("Permission to use {name} has been denied (JACK_PERM_DENY)."),
+            },
+            note: None,
+        })
+        .collect();
+    if rules.is_empty() {
+        RulesEngine::allow_all()
+    } else {
+        RulesEngine::new(Ruleset { rules })
     }
 }
