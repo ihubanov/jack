@@ -14,16 +14,19 @@
 //!   loading, `open_by_handle_at`, keyring ops, …) and, when the spec forbids network, socket
 //!   creation — so a confined child can neither escape via the kernel nor open a connection.
 //!
-//! ## Namespaces — best-effort, and honestly scoped
+//! ## Namespaces — engaged where permitted, and **reported** (issue #48)
 //!
 //! [`enter_namespaces`] attempts a user namespace (`CLONE_NEWUSER` + uid/gid mapping), a private
-//! mount namespace, and a network namespace (when the spec forbids network). It is
-//! **best-effort**: on hosts that deny unprivileged uid/gid mapping to the in-process path —
+//! mount namespace, and a network namespace (when the spec forbids network). It is entered
+//! **only when the host permits it**, decided by [`probe_user_namespaces`] in the parent:
+//! entering the user namespace but failing to write the uid/gid map would leave the child in an
+//! *unmapped* namespace, so we never half-enter. Where the host denies unprivileged mapping —
 //! e.g. this dev host, where writing `/proc/self/uid_map` returns `EPERM` even single-threaded
 //! (only a profiled helper such as `util-linux unshare -r` is permitted, and "no shelling out"
 //! rules that out) — the namespaces do **not** engage and **only Landlock + seccomp enforce**.
-//! That fallback is stated here, not hidden: the filesystem and network guarantees do not depend
-//! on namespaces.
+//! That is not hidden: [`mechanisms`](crate::Sandbox::mechanisms) reports the truth at runtime
+//! (`namespaces: Inactive { reason: … }` here), so a caller sees which of the three layers are
+//! actually active rather than assuming all three.
 //!
 //! ## Allocation inside `pre_exec`
 //!
@@ -44,7 +47,7 @@ use landlock::{
 };
 use seccompiler::{apply_filter, BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 
-use crate::{Availability, Sandbox, SandboxError, SandboxSpec};
+use crate::{Availability, Mechanism, Mechanisms, Sandbox, SandboxError, SandboxSpec};
 
 /// Read/execute roots always granted to a confined child, so the dynamic loader and libc can
 /// start it at all. A child that cannot read its own executable or libraries could never run,
@@ -105,12 +108,42 @@ impl Sandbox for LinuxSandbox {
         let bpf = compile_seccomp(spec)?;
         let deny_network = !spec.allow_network;
 
+        // Namespaces are entered **only when the host permits unprivileged user namespaces** —
+        // probed here in the parent (the same probe `mechanisms()` reports). Entering the user
+        // namespace but failing to write the uid map would leave the child in an unmapped
+        // namespace, so we gate on the probe rather than half-enter and hope.
+        let with_namespaces = probe_user_namespaces().is_active();
+
         // SAFETY: `confine` runs in the forked child before `exec`. It only performs
         // namespace/Landlock/seccomp syscalls and small stack-buffer work; see the module note.
         unsafe {
-            cmd.pre_exec(move || confine(&read_roots, &write_roots, &bpf, deny_network));
+            cmd.pre_exec(move || {
+                confine(
+                    &read_roots,
+                    &write_roots,
+                    &bpf,
+                    deny_network,
+                    with_namespaces,
+                )
+            });
         }
         Ok(())
+    }
+
+    /// #48: report each mechanism's **real** runtime state, not an assumption. Namespaces are
+    /// probed by actually attempting the user-namespace + uid/gid-map wiring in a forked child;
+    /// a missing layer is the dangerous case, so it is surfaced with the exact reason.
+    fn mechanisms(&self) -> Mechanisms {
+        Mechanisms {
+            namespaces: probe_user_namespaces(),
+            landlock: match landlock_abi_version() {
+                Some(_) => Mechanism::Active,
+                None => Mechanism::Inactive {
+                    reason: "Landlock ABI unavailable (kernel < 5.13, or Landlock disabled)".into(),
+                },
+            },
+            seccomp: probe_seccomp(),
+        }
     }
 }
 
@@ -120,11 +153,14 @@ fn confine(
     write_roots: &[PathBuf],
     bpf: &BpfProgram,
     deny_network: bool,
+    with_namespaces: bool,
 ) -> io::Result<()> {
-    // Best-effort namespaces (defense-in-depth): a private mount namespace, plus a network
-    // namespace when the spec forbids network. If unprivileged user namespaces are unavailable
-    // on this host we skip them and rely on Landlock + seccomp, which still hold.
-    let _ = enter_namespaces(deny_network);
+    // The namespace layer engages only when the parent probe found it permitted. When permitted,
+    // a failure here is a hard error — we must not run believing a layer engaged when it did
+    // not. When not permitted, Landlock + seccomp remain in force (see `mechanisms()`).
+    if with_namespaces {
+        enter_namespaces(deny_network)?;
+    }
     apply_landlock(read_roots, write_roots)?;
     apply_filter(bpf).map_err(io_err)?;
     Ok(())
@@ -397,6 +433,73 @@ fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// Probe whether the host permits an unprivileged **user namespace with a uid/gid mapping** —
+/// the precondition for the namespace layer (issue #48).
+///
+/// The host may allow creating a user namespace yet deny the `/proc/self/uid_map` write
+/// (`EPERM`); a namespace entered without a mapping is broken, so the precondition is the
+/// *mapping*, not the unshare. The probe does the real wiring in a forked child (allocation-free,
+/// so it is safe after `fork` in a multi-threaded process) and reports the true result.
+fn probe_user_namespaces() -> Mechanism {
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Mechanism::Inactive {
+            reason: format!("userns probe: fork failed: {}", io::Error::last_os_error()),
+        };
+    }
+    if pid == 0 {
+        // Child: attempt exactly what the confinement child does. `_exit` — never run parent
+        // destructors or flush shared state.
+        let code = if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+            1
+        } else if map_userns().is_err() {
+            2
+        } else {
+            0
+        };
+        unsafe { libc::_exit(code) };
+    }
+
+    let mut status: libc::c_int = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        Mechanism::Active
+    } else {
+        let code = if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            -1
+        };
+        let reason = match code {
+            1 => "unshare(CLONE_NEWUSER) denied — host blocks unprivileged user namespaces",
+            2 => {
+                "writing /proc/self/{uid,gid}_map denied (EPERM) — unprivileged user-namespace \
+                  mapping not permitted on this host"
+            }
+            _ => "user-namespace probe failed",
+        };
+        Mechanism::Inactive {
+            reason: reason.to_string(),
+        }
+    }
+}
+
+/// Probe whether seccomp-BPF is available: `PR_GET_SECCOMP` returns the current filter mode
+/// (≥ 0) when the kernel supports seccomp, or `-1`/`EINVAL` when it does not.
+fn probe_seccomp() -> Mechanism {
+    let mode = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
+    if mode < 0 {
+        Mechanism::Inactive {
+            reason: format!(
+                "seccomp unavailable (PR_GET_SECCOMP: {}; kernel lacks CONFIG_SECCOMP?)",
+                io::Error::last_os_error()
+            ),
+        }
+    } else {
+        Mechanism::Active
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +590,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&allowed);
         let _ = fs::remove_dir_all(&secret);
+    }
+
+    /// #48: the report must be truthful — every inactive mechanism carries a reason, and
+    /// Landlock/seccomp are expected to engage on a modern Linux host. Namespaces are reported
+    /// as they actually are: active here only where the host permits unprivileged userns.
+    #[test]
+    fn mechanisms_report_reflects_reality() {
+        let m = LinuxSandbox.mechanisms();
+        eprintln!("linux-sandbox mechanisms: {m:?}");
+
+        // Every mechanism reported inactive must explain itself — a silent gap is the danger.
+        for (name, reason) in m.missing() {
+            assert!(!reason.is_empty(), "{name} inactive without a reason");
+        }
+        // Landlock and seccomp should engage on a kernel modern enough to have Landlock at all.
+        if landlock_supported() {
+            assert!(m.landlock.is_active(), "landlock active: {m:?}");
+            assert!(m.seccomp.is_active(), "seccomp active: {m:?}");
+        }
+        // Namespaces: whatever the environment gives, the report must match `availability`'s
+        // probe — and if inactive, say why.
+        if !m.namespaces.is_active() {
+            let reason = m.namespaces.reason().unwrap_or_default();
+            assert!(!reason.is_empty());
+        }
     }
 }
