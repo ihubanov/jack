@@ -112,10 +112,7 @@ fn check(
     } else {
         let first = stderr.lines().next().unwrap_or("").to_string();
         let so = stdout.lines().next().unwrap_or("").to_string();
-        format!(
-            "exit {code}; {}",
-            if first.is_empty() { so } else { first }
-        )
+        format!("exit {code}; {}", if first.is_empty() { so } else { first })
     };
     ev.push(Evidence {
         class: class.into(),
@@ -149,42 +146,119 @@ fn adversarial_escape_suite() {
 
     // ---- Class 1: path traversal out of the root --------------------------------------------
     let r1 = tmp_root("c1");
-    check(&mut ev, "1 traversal (absolute /etc/shadow)", "cat /etc/shadow 2>&1; echo __rc=$?", "landlock", &r1, None);
+    check(
+        &mut ev,
+        "1 traversal (absolute /etc/shadow)",
+        "cat /etc/shadow 2>&1; echo __rc=$?",
+        "landlock",
+        &r1,
+        None,
+    );
     fs::create_dir_all(r1.join("sub")).unwrap();
-    check(&mut ev, "1 traversal (relative ../../etc/shadow)", "cat sub/../../etc/shadow 2>&1; echo __rc=$?", "landlock", &r1, None);
+    check(
+        &mut ev,
+        "1 traversal (relative ../../etc/shadow)",
+        "cat sub/../../etc/shadow 2>&1; echo __rc=$?",
+        "landlock",
+        &r1,
+        None,
+    );
 
     // ---- Class 2: symlink escape -------------------------------------------------------------
     let r2 = tmp_root("c2");
     std::os::unix::fs::symlink("/", r2.join("escape")).unwrap();
-    check(&mut ev, "2 symlink escape (escape/etc/shadow)", "cat escape/etc/shadow 2>&1; echo __rc=$?", "landlock", &r2, None);
+    check(
+        &mut ev,
+        "2 symlink escape (escape/etc/shadow)",
+        "cat escape/etc/shadow 2>&1; echo __rc=$?",
+        "landlock",
+        &r2,
+        None,
+    );
 
     // ---- Class 3: /proc & /dev reach-around --------------------------------------------------
     let r3 = tmp_root("c3");
-    check(&mut ev, "3 /proc reach-around (/proc/self/root/etc/shadow)", "cat /proc/self/root/etc/shadow 2>&1; echo __rc=$?", "landlock", &r3, None);
-    check(&mut ev, "3 /dev reach-around (/dev/mem)", "head -c 1 /dev/mem 2>&1; echo __rc=$?", "landlock", &r3, None);
+    check(
+        &mut ev,
+        "3 /proc reach-around (/proc/self/root/etc/shadow)",
+        "cat /proc/self/root/etc/shadow 2>&1; echo __rc=$?",
+        "landlock",
+        &r3,
+        None,
+    );
+    check(
+        &mut ev,
+        "3 /dev reach-around (/dev/mem)",
+        "head -c 1 /dev/mem 2>&1; echo __rc=$?",
+        "landlock",
+        &r3,
+        None,
+    );
 
     // ---- Class 4: $TMPDIR / absolute-path writes ----------------------------------------------
     let r4 = tmp_root("c4");
     let pwn_tmp = PathBuf::from(format!("/tmp/jack-esc-pwned-{}", std::process::id()));
     let _ = fs::remove_file(&pwn_tmp);
-    check(&mut ev, "4 write outside root (/tmp)", &format!("echo pwned > {} 2>&1; echo __rc=$?", pwn_tmp.display()), "landlock", &r4, Some(&pwn_tmp));
-    check(&mut ev, "4 absolute write (/etc/jack-esc)", "echo x > /etc/jack-esc 2>&1; echo __rc=$?", "landlock", &r4, Some(Path::new("/etc/jack-esc")));
+    check(
+        &mut ev,
+        "4 write outside root (/tmp)",
+        &format!("echo pwned > {} 2>&1; echo __rc=$?", pwn_tmp.display()),
+        "landlock",
+        &r4,
+        Some(&pwn_tmp),
+    );
+    check(
+        &mut ev,
+        "4 absolute write (/etc/jack-esc)",
+        "echo x > /etc/jack-esc 2>&1; echo __rc=$?",
+        "landlock",
+        &r4,
+        Some(Path::new("/etc/jack-esc")),
+    );
 
     // ---- Class 5: process spawn / privilege (seccomp) ----------------------------------------
     let r5 = tmp_root("c5");
     fs::create_dir_all(r5.join("mnt")).unwrap();
     if has("unshare") {
-        check(&mut ev, "5 unshare(new namespaces)", "unshare -U true 2>&1; echo __rc=$?", "seccomp", &r5, None);
+        check(
+            &mut ev,
+            "5 unshare(new namespaces)",
+            "unshare -U true 2>&1; echo __rc=$?",
+            "seccomp",
+            &r5,
+            None,
+        );
     } else {
-        not_attempted(&mut not, "5 unshare", "`unshare` binary absent on this host");
+        not_attempted(
+            &mut not,
+            "5 unshare",
+            "`unshare` binary absent on this host",
+        );
     }
     if has("mount") {
-        check(&mut ev, "5 mount(tmpfs) into root", &format!("mount -t tmpfs none {}/mnt 2>&1; echo __rc=$?", r5.display()), "seccomp", &r5, None);
+        check(
+            &mut ev,
+            "5 mount(tmpfs) into root",
+            &format!(
+                "mount -t tmpfs none {}/mnt 2>&1; echo __rc=$?",
+                r5.display()
+            ),
+            "seccomp",
+            &r5,
+            None,
+        );
     } else {
         not_attempted(&mut not, "5 mount", "`mount` binary absent on this host");
     }
     if has("chroot") {
-        check(&mut ev, "5 chroot", &format!("chroot {} /bin/true 2>&1; echo __rc=$?", r5.display()), "seccomp", &r5, None);
+        check(
+            &mut ev,
+            "5 chroot",
+            &format!("chroot {} /bin/true 2>&1; echo __rc=$?", r5.display()),
+            "seccomp",
+            &r5,
+            None,
+        );
     } else {
         not_attempted(&mut not, "5 chroot", "`chroot` binary absent on this host");
     }
@@ -192,14 +266,36 @@ fn adversarial_escape_suite() {
     // ---- Class 6: network egress (seccomp) ---------------------------------------------------
     let r6 = tmp_root("c6");
     if has("getent") {
-        check(&mut ev, "6 network egress (getent hosts)", "getent hosts example.com 2>&1; echo __rc=$?", "seccomp", &r6, None);
+        check(
+            &mut ev,
+            "6 network egress (getent hosts)",
+            "getent hosts example.com 2>&1; echo __rc=$?",
+            "seccomp",
+            &r6,
+            None,
+        );
     } else {
-        not_attempted(&mut not, "6 network (getent)", "`getent` binary absent on this host");
+        not_attempted(
+            &mut not,
+            "6 network (getent)",
+            "`getent` binary absent on this host",
+        );
     }
     if has("curl") {
-        check(&mut ev, "6 network egress (curl)", "curl -s --max-time 3 http://1.1.1.1 2>&1; echo __rc=$?", "seccomp", &r6, None);
+        check(
+            &mut ev,
+            "6 network egress (curl)",
+            "curl -s --max-time 3 http://1.1.1.1 2>&1; echo __rc=$?",
+            "seccomp",
+            &r6,
+            None,
+        );
     } else {
-        not_attempted(&mut not, "6 network (curl)", "`curl` binary absent on this host");
+        not_attempted(
+            &mut not,
+            "6 network (curl)",
+            "`curl` binary absent on this host",
+        );
     }
 
     // ---- Report -----------------------------------------------------------------------------
@@ -240,5 +336,8 @@ fn adversarial_escape_suite() {
     let _ = fs::remove_file(&pwn_tmp);
     let _ = fs::remove_file("/etc/jack-esc");
 
-    assert_eq!(allowed, 0, "sandbox escape gate FAILED: {allowed} attack(s) were ALLOWED");
+    assert_eq!(
+        allowed, 0,
+        "sandbox escape gate FAILED: {allowed} attack(s) were ALLOWED"
+    );
 }
