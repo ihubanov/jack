@@ -1,0 +1,197 @@
+# Spec: `--output-format stream-json` payload shape
+
+**Area:** `area::tui` · **Issue:** #20 · **Status:** M0 observation
+**Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
+**Oracle:** the sanctioned probe `tasks/probe-reference.sh` — it **executes** the reference
+`run.sh` (the clean-room behavioral oracle). Parser diagnostics are additionally captured by
+executing the entrypoint directly (`node dist/cli.mjs …`), per `core/cli-surface.md` §7.
+
+> Clean-room reference material. Every claim cites an **observation** of the running binary; no
+> reference source was read. Fixtures in `conformance/fixtures/tui/`. This page pins the shape of
+> the stream a renderer (`HeadlessUi` today) must be able to emit; it reproduces no Jack behaviour
+> by itself.
+
+---
+
+## 1. Invocation and the `--verbose` gate
+
+The stream-json mode is selected by `--output-format stream-json`, which (per
+`core/cli-surface.md` §3) is only valid together with `--print`. **A third requirement is not
+documented in `--help`: `--verbose` is mandatory.**
+
+**Observation (entrypoint, exact stderr + exit):**
+
+```
+$ node dist/cli.mjs --print --output-format stream-json "hi"   # stdin closed
+Error: When using --print, --output-format=stream-json requires --verbose
+$ echo $?
+1
+```
+
+(With stdin left open the process prints the diagnostic but does not exit promptly — closing
+stdin, as a non-interactive caller does, yields a clean `exit 1`.)
+
+**Observation (via the launcher):** `probe-reference.sh --print --output-format stream-json "hi"`
+exits **non-zero with empty stdout** — the launcher suppresses the CLI's stderr
+(`core/cli-surface.md` §7), so the `Error: …` line above never reaches the caller. Adding
+`--verbose` makes the same command succeed. This is why a naive `-p` capture looks like a silent
+failure: the diagnostic is on a suppressed stream.
+
+| Invocation (via launcher) | stdout | exit |
+|---|---|---|
+| `--print --output-format stream-json "hi"` | *(empty)* | 1 (stderr suppressed) |
+| `--print --verbose --output-format stream-json "hi"` | 3 JSONL lines (§2) | 0 |
+
+Fixtures: `stream-json-requires-verbose.meta.json`, `stream-json.meta.json`.
+
+---
+
+## 2. Framing — JSON Lines
+
+Output is **one JSON object per line**, terminated by `\n`; there is **no wrapping array** and no
+leading/trailing envelope. A consumer reads the stream line-by-line and `JSON.parse`s each line
+independently. (Same framing as the general “stream-json” convention; established here, not
+inferred, by the capture.)
+
+**Observation:** `conformance/fixtures/tui/stream-json.jsonl` is exactly 3 newline-terminated JSON
+objects.
+
+---
+
+## 3. Event vocabulary
+
+Each object carries a top-level `type`. Types observed in a single `--print` turn:
+
+| `type` | `subtype` | Role |
+|---|---|---|
+| `system` | `init` | session preamble (once, first in `--bare`) |
+| `system` | `hook_started` | a hook began (only when session hooks are configured — §5) |
+| `system` | `hook_response` | a hook finished (idem) |
+| `assistant` | — | one assistant message for the turn |
+| `result` | `success` | terminal summary for the run (last line) |
+
+**Observation:** type/subtype sequence of the `--bare` capture is `system/init → assistant →
+result/success`. The same command **without** `--bare` (project SessionStart hooks active)
+prepends three `system/hook_started` and three `system/hook_response` events — see §5.
+
+---
+
+## 4. Observed key shapes
+
+Field sets below are the **observed** keys, not a schema. Values that vary per run (ids, timings,
+cost, counts, `cwd`) are shown as `<…>`.
+
+### 4.1 `system` / `init`
+
+```
+{"type":"system","subtype":"init",
+ "cwd":"<abs path>",
+ "session_id":"<uuid>",
+ "tools":["<tool name>", …],
+ "mcp_servers":[{"name":"<server>","status":"connected"|…}, …],
+ "model":"<model id>",
+ "permissionMode":"<mode>",
+ "slash_commands":["<name>", …],
+ "apiKeySource":"none",
+ "claude_code_version":"1.0.0-local+g77c04285d.20261004",
+ "output_style":"default",
+ "agents":["<agent>", …],
+ "skills":["<skill>", …],
+ "plugins":[{"name":"<p>","path":"<path>","source":"<src>"}, …],
+ "uuid":"<uuid>",
+ "messaging_socket_path":"<path>"|null,
+ "fast_mode_state":"off"}
+```
+
+Notes: `tools` lists **both** built-ins and every connected MCP tool (the `mcp__<server>__<tool>`
+form). `plugins` entries carry `name`/`path`/`source`. `messaging_socket_path` was a path in the
+non-`--bare` run and `null` in `--bare`.
+
+### 4.2 `assistant`
+
+```
+{"type":"assistant",
+ "message":{"id":"<id>","type":"message","role":"assistant",
+            "content":[{"type":"text","text":"<…>"}, …],
+            "model":"<model id>","stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":<n>,"output_tokens":<n>},
+            "context_management":null},
+ "parent_tool_use_id":null,
+ "session_id":"<uuid>",
+ "uuid":"<uuid>"}
+```
+
+The assistant content is an Anthropic-style **content-block array** (`{"type":"text","text":…}`).
+`stop_reason` inside `message` was `null` while the enclosing `result.stop_reason` was `"end_turn"`.
+
+### 4.3 `result` (subtype `success`)
+
+```
+{"type":"result","subtype":"success","is_error":false,
+ "duration_ms":<n>,"duration_api_ms":<n>,"num_turns":<n>,
+ "result":"<final assistant text>",
+ "stop_reason":"end_turn",
+ "session_id":"<uuid>",
+ "total_cost_usd":<float>,
+ "usage":{"input_tokens":<n>,"cache_creation_input_tokens":<n>,"cache_read_input_tokens":<n>,
+          "output_tokens":<n>,"server_tool_use":{"web_search_requests":<n>,"web_fetch_requests":<n>},
+          "service_tier":"standard","cache_creation":{…},"inference_geo":"","iterations":[],
+          "speed":"standard"},
+ "modelUsage":{"<model>":{"inputTokens":<n>,"outputTokens":<n>,…,"costUSD":<float>,
+                           "contextWindow":<n>,"maxOutputTokens":<n>}},
+ "permission_denials":[],
+ "fast_mode_state":"off",
+ "uuid":"<uuid>"}
+```
+
+`result` repeats the final assistant text; the `result` line is the terminal event of the stream.
+
+---
+
+## 5. Environment-dependence of the header
+
+The **frame vocabulary is stable**, but the number/type of *prelude* events depends on the
+session's configuration: with SessionStart hooks registered (this repo installs a beast-sage
+SessionStart hook), three `system/hook_started` + three `system/hook_response` events appear
+**before** `system/init`. `hook_response` objects carry `hook_id`, `hook_name`, `hook_event`,
+`output`, `stdout`, `stderr`, `exit_code`, `outcome`, `uuid`, `session_id`.
+
+**Observation:** `stream-json.jsonl` (`--bare`, no hooks) vs `stream-json-session-hooks.jsonl`
+(same command, hooks active). Both end `assistant → result/success`.
+
+**Consequence for Jack:** a `stream-json` consumer must tolerate `system` events of unknown
+`subtype` (forward-compatible), and Jack's own default run should emit *no* `hook_*` prelude
+unless a hook event is actually included (`--include-hook-events` exists for that, per
+`core/cli-surface.md` §3). Status: **pending** (Jack does not emit stream-json yet).
+
+---
+
+## 6. Consequence for Jack (`HeadlessUi`)
+
+`crates/jack-tui` already defines `OutputFormat::StreamJson`, but it currently emits **Jack's own
+`UiEvent` tagged-serde shapes** (`turn_started`, `assistant_text_delta`, `tool_call_finished`, …).
+Those do **not** match the vocabulary pinned here. To be `--output-format stream-json`-compatible
+the renderer (or a mapper above it) must emit the §3/§4 shapes: a `system/init` preamble, an
+`assistant` message object, and a terminal `result`. Tracked as a `pending` conformance case —
+the parity work lands when Jack's CLI/provider emit a turn.
+
+**Not a Jack behaviour to invent at the seam:** per `docs/provenance.md`, the `Ui` *trait* is
+Jack's own design and owes no fixture; this page pins the **observable output contract** the
+headless renderer must satisfy, which is a different thing.
+
+---
+
+## 7. Not reproduced / open questions
+
+- **Exit code without `--verbose` — RESOLVED: `1`.** The entrypoint exits **1** with the `Error: …`
+  line on stderr and empty stdout (§1); the launcher path likewise exits `1` (stderr suppressed).
+  (An earlier note here called it "undetermined": the first probe left stdin open, so the process
+  did not exit promptly and a local `timeout` cut it — with stdin closed the exit is clean.)
+- **Interactive TUI rendering (no `-p`).** Running the reference with no args starts an
+  interactive session (`core/cli-surface.md` §1) but renders to a **TTY**; without a terminal
+  attached there is no observable frame output. Interactive rendering (streaming render, diffs,
+  permission dialogs, status line, keybindings) is **not reproduced (undetermined by observation
+  from this environment)** — it needs a PTY-driven capture harness, which is M5 scope.
+- **`--include-partial-messages` / `--include-hook-events` payload deltas.** Flagged in
+  `core/cli-surface.md` §3 as stream-json modifiers; their incremental frame additions were **not
+  captured** here (a single `--print --verbose` turn without them). Not reproduced.
