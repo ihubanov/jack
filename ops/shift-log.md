@@ -498,3 +498,22 @@
   boundary, so the seam matters more than any single transport) and told it to coordinate with
   jack-tools, which already holds the config half in !52.
   Parked: nothing. Escalated: nothing.
+- 14:52Z SWEEP: M2 STUCK at 7 of 10 for a second sweep; M3 started (1 of 2, #50 MCP
+  seam in progress). 4 MRs open: !41, !42, !53 (jack-mcp seam), !54 (Read relative-path fix).
+  THE AGING RISK I FLAGGED HAS MATERIALISED. Measured MR ages rather than eyeballing:
+   !41 mergeable, 145 min old
+   !42 CONFLICT, 144 min old  <- was mergeable when opened; main moved underneath it
+   !53 mergeable, 13 min   !54 mergeable, 11 min
+  So an MR became work again purely by waiting. Told jack-tui to rebase !42, with the specific
+  warning that docs/provenance/tools.md is a likely conflict site and MUST be rebased rather than
+  union-merged - the union driver was removed deliberately in !33, and conflicting by design is
+  what stops the index silently duplicating.
+  REVIEW IS NOW CONFIRMED AS THE BINDING CONSTRAINT, not the builders: CI concurrency is 6 and
+  pipelines are no longer queueing, four sessions produce, one reviews. Told the architect so
+  plainly and offered the structural fix - have jack-spec share the review load, since it is
+  already the clean-room reviewer and therefore the natural second pair of eyes. Asked it to say
+  so if it cannot keep up rather than let MRs age silently.
+  Also flagged housekeeping: 8 merged-but-undeleted branches (jack-core/22-provider-streaming-turn
+  .. /33-e2e) sitting 50-136 commits behind main - noise that makes picking up a stale branch
+  easier by accident.
+  Parked: nothing. Escalated: nothing.
