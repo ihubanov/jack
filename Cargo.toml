@@ -38,8 +38,9 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
-# HTTP client for the live provider transport (#27); rustls avoids an OpenSSL host dep.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# HTTP client for the live provider transport (#27) and the MCP SSE/HTTP transports (#52);
+# rustls avoids an OpenSSL host dep, `json` lets callers post JSON bodies directly.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 
 # Non-functional target: a single small static binary (plan §5).
 [profile.release]

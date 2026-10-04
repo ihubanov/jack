@@ -19,3 +19,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 # The stdio transport spawns a real child process and speaks async JSON-RPC over its pipes.
 tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "macros"] }
+# The SSE/HTTP transports speak JSON-RPC over HTTP (rustls, no OpenSSL host dep).
+reqwest = { workspace = true }
