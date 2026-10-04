@@ -224,6 +224,7 @@ impl ToolSet {
 mod bash;
 mod edit;
 mod glob;
+mod grep;
 mod ledger;
 mod read;
 mod runtime;
@@ -232,6 +233,7 @@ mod write;
 pub use bash::Bash;
 pub use edit::Edit;
 pub use glob::Glob;
+pub use grep::Grep;
 pub use ledger::{new_ledger, ReadLedger};
 pub use read::Read;
 pub use runtime::ToolRuntime;
@@ -250,6 +252,7 @@ pub fn default_set() -> ToolSet {
     set.register(Arc::new(Glob::new()));
     set.register(Arc::new(Edit::new(ledger.clone())));
     set.register(Arc::new(Write::new(ledger)));
+    set.register(Arc::new(Grep::new()));
     set
 }
 
