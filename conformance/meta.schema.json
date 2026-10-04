@@ -14,7 +14,7 @@
     },
     "kind": {
       "enum": ["cli", "cli-cases", "http", "socket", "tool"],
-      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`). `http`/`socket`/`tool` drivers are not implemented yet; the runner reports others as unsupported until their drivers land."
+      "description": "Which replay driver the case needs. `cli` = one invocation from `runner`/`expect`; `cli-cases` = a multi-case payload (see `payload` + `cases`); `tool` = one built-in invoked via `jack --invoke-tool` (see `invoke` + `expect`). `http`/`socket` drivers are not implemented yet."
     },
     "status": {
       "enum": ["active", "pending"],
@@ -78,6 +78,16 @@
     "notes": {
       "type": "string",
       "description": "Free-form human note."
+    },
+    "invoke": {
+      "type": "object",
+      "description": "For kind=tool: the single built-in to run, via `jack --invoke-tool <tool> --input <json>`. Required when a tool case is active.",
+      "additionalProperties": false,
+      "required": ["tool"],
+      "properties": {
+        "tool": { "type": "string", "description": "Built-in tool name, e.g. `Read`/`Glob`/`Bash`." },
+        "input": { "type": "object", "description": "The tool's JSON input object." }
+      }
     },
     "runner": {
       "type": "object",

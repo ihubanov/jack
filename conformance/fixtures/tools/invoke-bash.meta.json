@@ -1,0 +1,21 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-bash",
+  "spec": "docs/spec/tools/bash-tool.md \u00a73",
+  "invoke": {
+    "tool": "Bash",
+    "input": {
+      "command": "echo jack-tool-check"
+    }
+  },
+  "expect": {
+    "status": "ok",
+    "content": {
+      "compare": "contains",
+      "value": "jack-tool-check"
+    }
+  }
+}

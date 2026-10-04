@@ -1,0 +1,21 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-read-missing",
+  "spec": "docs/spec/tools/read-glob.md \u00a71.3",
+  "invoke": {
+    "tool": "Read",
+    "input": {
+      "file_path": "/nonexistent/jack-spec-probe.txt"
+    }
+  },
+  "expect": {
+    "status": "error",
+    "content": {
+      "compare": "contains",
+      "value": "File does not exist"
+    }
+  }
+}

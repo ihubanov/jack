@@ -93,7 +93,11 @@ def validate_meta(meta: dict) -> list[str]:
         return _validate_cli_cases(meta, errs)
 
     if meta.get("status") == "active":
-        if "runner" not in meta:
+        if meta.get("kind") == "tool":
+            invoke = meta.get("invoke")
+            if not isinstance(invoke, dict) or not isinstance(invoke.get("tool"), str):
+                errs.append("active tool case requires `invoke` = {tool, input?}")
+        elif "runner" not in meta:
             errs.append("active case requires `runner`")
         if "expect" not in meta:
             errs.append("active case requires `expect`")
@@ -268,8 +272,59 @@ def check_stream(match: dict, actual: str, meta_path: Path) -> tuple[bool, str]:
     return (False, f"unknown compare {compare!r}")
 
 
+def evaluate_tool(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
+    """Replay one `kind:"tool"` case via `jack --invoke-tool <name> --input <json>`.
+
+    The binary prints ONE JSON object `{tool,status,content,data}`; exit 0 for any completed call
+    (ok/error/denied), exit 2 for a harness error. We compare `status` (exact), `content` (the
+    model-facing string, via a `match`) and optionally `data` (the `toolUseResult` record).
+    """
+    inv = meta["invoke"]
+    argv = [bin_path, "--invoke-tool", str(inv["tool"]), "--input", json.dumps(inv.get("input", {}))]
+    try:
+        proc = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dict(os.environ),
+        )
+    except FileNotFoundError:
+        return (False, [f"binary not found: {bin_path}"])
+    out = proc.stdout.decode("utf-8", "replace")
+    err = proc.stderr.decode("utf-8", "replace")
+    if proc.returncode == 2:
+        return (False, [f"harness error (exit 2): {err.strip()[:200]}"])
+    try:
+        got = json.loads(out)
+    except Exception as exc:  # noqa: BLE001
+        return (False, [f"stdout is not one JSON object: {exc}: {out[:200]!r}"])
+    if not isinstance(got, dict):
+        return (False, [f"stdout JSON is not an object: {out[:120]!r}"])
+
+    problems: list[str] = []
+    expect = meta["expect"]
+    if "status" in expect and got.get("status") != expect["status"]:
+        problems.append(f"status: expected {expect['status']!r}, got {got.get('status')!r}")
+    if "content" in expect:
+        actual = got.get("content")
+        ok, detail = check_stream(expect["content"], actual if isinstance(actual, str) else json.dumps(actual), meta_path)
+        if not ok:
+            problems.append(f"content: {detail}")
+    if "data" in expect:
+        want = expect["data"]
+        if want.get("compare") == "json_subset":
+            ok = _json_subset(json.loads(_expected(want, meta_path)), got.get("data"))
+            if not ok:
+                problems.append(f"data: JSON subset not found in {json.dumps(got.get('data'))[:200]}")
+        else:
+            ok, detail = check_stream(want, json.dumps(got.get("data")), meta_path)
+            if not ok:
+                problems.append(f"data: {detail}")
+    return (not problems, problems)
+
+
 def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
     """Run one active case; return (ok, problems)."""
+    if meta.get("kind") == "tool":
+        return evaluate_tool(meta, meta_path, bin_path)
     runner = meta["runner"]
     argv = [bin_path, *runner.get("args", [])]
     env = dict(os.environ)
