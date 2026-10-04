@@ -63,13 +63,32 @@ Fixture `fixtures/config/settings-layers.txt`.
 settings path that does not exist (even a plain missing file, not only a real broken symlink).
 Recorded because conformance will see this string.
 
-### 2.1 Relative precedence — NOT reproduced
+### 2.1 Relative precedence — **established** (#57)
 
-The four layers are *observed*; their **relative precedence** (does project override user? does
-`local` override `project`? where do `--settings` / `--setting-sources` sit?) is **not
-established** on this page. Establishing it requires a setting key whose effective value is
-observable (e.g. the resolved model), which is a follow-up probe. **Do not implement a precedence
-order from this page.**
+**Observable key:** the resolved `model`. With the `ANTHROPIC_MODEL*` env vars **unset**, the model
+the reference sends is the one a settings layer sets; the layer whose `model` wins names the
+highest-precedence layer. (Note: with `ANTHROPIC_MODEL` set, the **env var overrides every settings
+layer** — so precedence below is *within settings*, beneath env.)
+
+Runs (a distinct `model` per layer), reading the request body's `model`:
+
+| Layers present | Resolved `model` | Implies |
+|---|---|---|
+| user + project + local | `LOCAL` | **local > project, user** |
+| user + project | `PROJECT` | **project > user** |
+| user only | `USER` | — |
+| project + `--settings '{"model":"CLI"}'` | `CLI` | **`--settings` > project** |
+
+**Order (highest → lowest):** `--settings` (CLI) > **local** (`<cwd>/.claude-local/settings.local.json`) >
+**project** (`<cwd>/.claude-local/settings.json`) > **user** (`<config-home>/settings.json`).
+Above all of these, an **env var** (here `ANTHROPIC_MODEL`) wins.
+
+**Not established:** the **managed** layer's position (its file `/etc/claude-code/managed-settings.json`
+wasn't writable in the probe env), `--setting-sources` interaction, and merge semantics for keys
+that **combine** rather than override (e.g. hook arrays, `permissions` lists). Do not extend this
+order past the keys observed.
+
+**Observation:** fixture `config/layer-precedence.json`.
 
 ---
 
