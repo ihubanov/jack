@@ -40,9 +40,13 @@
 
 pub mod headless;
 pub mod stream_json;
+#[cfg(feature = "tui")]
+pub mod tui;
 
 pub use headless::{HeadlessUi, OutputFormat};
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
+#[cfg(feature = "tui")]
+pub use tui::TuiUi;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
