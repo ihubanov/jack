@@ -1,0 +1,90 @@
+//! # jack-peer — the peer transport (wire-compatible unix-socket messaging)
+//!
+//! Issue #85 (M6). Jack's sessions speak the **same** unix-domain-socket wire as current
+//! `claude-local`, byte-for-byte, so a Jack session and a real reference session can message
+//! each other (the M6 gate, #82).
+//!
+//! ## What this reproduces (observed)
+//!
+//! From `docs/spec/peer/peer-message-frame.md` (sender-side capture) and
+//! `docs/spec/peer/peering.md` §1–§3 (transport/registry):
+//!
+//! - **Inbox**: a session binds `<socket-dir>/<pid>.sock`, mode `0600` ([`inbox::PeerInbox`]).
+//! - **Framing**: newline-delimited JSON, one object per line, with a `type` field ([`frame::Frame`]).
+//! - **Message**: `{"type":"message","from","text","replyTo","senderBypasses"}`; ack
+//!   `{"type":"receipt","status":"delivered","reason":"default"}`.
+//! - **Ping**: `{"type":"ping"}` → `{"type":"pong"}`; unknown type → `receipt`/`error`/
+//!   `unrecognised frame`.
+//! - **No handshake**: connect, then write immediately ([`client`]).
+//!
+//! ## What is held (NOT reproduced — `peer-message-frame.md` §5)
+//!
+//! The meaning of `senderBypasses`, the reply frame, the `--name` name-derivation, and the
+//! cross-provider (`official`) `peering/export-log.jsonl` path. Held rather than guessed; a
+//! guess belongs in the spec as an open question, not in this crate.
+//!
+//! ## Layers
+//!
+//! This crate is the **raw socket transport** only. The teammate **file inbox**
+//! (`<config-home>/teams/<team>/inboxes/<name>.json`) and `SendMessage` addressing live in
+//! `jack-core` (`team.rs`); `uds:<path>` addresses are the one input that routes *here*. The
+//! registry-driven discovery (`sessions/<pid>.json`, `ListPeers`) is issue #86.
+
+#![deny(missing_docs)]
+
+pub mod client;
+pub mod frame;
+pub mod inbox;
+
+pub use client::{send, send_message, socket_path};
+pub use frame::Frame;
+pub use inbox::PeerInbox;
+
+/// The per-uid directory the reference binds its peer sockets under
+/// (`docs/spec/peer/peering.md` §1): `/tmp/claude-local-<uid>`. The socket is `<dir>/<pid>.sock`.
+#[must_use]
+pub fn default_socket_dir(uid: u32) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("/tmp/claude-local-{uid}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// End-to-end over a real bound socket: bind an inbox, connect as a client, send a message,
+    /// receive the delivered receipt, and confirm the inbox saw exactly the frame that was sent.
+    #[test]
+    fn message_round_trips_over_a_real_socket() {
+        use std::sync::mpsc;
+
+        let path = default_socket_dir(std::process::id())
+            .join(format!("jack-peer-e2e-{}.sock", std::process::id()));
+        let inbox = PeerInbox::bind(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let addr = format!("uds:{}", path.display());
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let stream = inbox.accept().unwrap();
+                let on_message = move |f: Frame| {
+                    tx.send(f).unwrap();
+                    Frame::delivered()
+                };
+                PeerInbox::handle_stream(stream, &on_message).unwrap();
+            });
+            let reply = send_message(
+                &addr,
+                "peerA-zz",
+                "HELLO-E2E",
+                "uds:/tmp/claude-local-1000/1.sock",
+            )
+            .unwrap();
+            assert!(reply.is_delivered(), "got {reply:?}");
+        });
+
+        assert_eq!(
+            rx.recv().unwrap(),
+            Frame::message("peerA-zz", "HELLO-E2E", "uds:/tmp/claude-local-1000/1.sock")
+        );
+    }
+}
