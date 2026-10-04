@@ -6,7 +6,7 @@
 //! crates' tests can reuse them.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use jack_provider::{Event, EventStream, Provider, ProviderError, Quirks, Request};
@@ -15,11 +15,12 @@ use serde_json::Value;
 use crate::agent::{ToolOutput, ToolRunner};
 
 /// A [`Provider`] that replays scripted turns, one [`Provider::stream`] call per script.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct StubProvider {
     name: String,
     quirks: Quirks,
     scripts: Mutex<VecDeque<Vec<Result<Event, ProviderError>>>>,
+    requests: Mutex<Vec<Request>>,
 }
 
 impl StubProvider {
@@ -29,6 +30,7 @@ impl StubProvider {
             name: "stub".into(),
             quirks,
             scripts: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -42,6 +44,11 @@ impl StubProvider {
     pub fn with_frames(mut self, frames: Vec<Result<Event, ProviderError>>) -> Self {
         self.push_frames(frames);
         self
+    }
+
+    /// The requests received so far, in order — e.g. to assert a retry set `stream = false`.
+    pub fn requests(&self) -> Vec<Request> {
+        self.requests.lock().unwrap().clone()
     }
 
     fn push_frames(&mut self, frames: Vec<Result<Event, ProviderError>>) {
@@ -58,9 +65,41 @@ impl Provider for StubProvider {
         self.quirks
     }
 
-    fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+    fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        self.requests.lock().unwrap().push(request);
         let frames = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
         Ok(Box::pin(futures_util::stream::iter(frames)))
+    }
+}
+
+/// A [`StubProvider`] shared behind an `Arc`, so a test can keep a handle to inspect the
+/// requests received after the provider has been handed to an [`crate::Agent`].
+#[derive(Clone, Debug)]
+pub struct SharedStub(Arc<StubProvider>);
+
+impl SharedStub {
+    /// Wrap a stub for shared access.
+    pub fn new(provider: StubProvider) -> Self {
+        Self(Arc::new(provider))
+    }
+
+    /// The requests received so far, in order.
+    pub fn requests(&self) -> Vec<Request> {
+        self.0.requests()
+    }
+}
+
+impl Provider for SharedStub {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn quirks(&self) -> Quirks {
+        self.0.quirks()
+    }
+
+    fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        self.0.stream(request)
     }
 }
 
