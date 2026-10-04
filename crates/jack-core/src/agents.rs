@@ -1,0 +1,631 @@
+//! Subagent spawn: the model-facing `Agent` tool and the seam that runs a child agent.
+//!
+//! The `Agent` tool's model-facing schema — name, parameter set, the `mode`/`isolation`
+//! enumerations — is observed (`conformance/fixtures/agents/tools-agents.json`, spec
+//! `docs/spec/agents/skills-subagents-teams.md` §2.2). The **execution** round-trip
+//! (`tool_use` → spawn → `tool_result`) is explicitly *not* reproduced by observation
+//! (§2.3, §4); the report-back contract here is Jack's own design (plan §5 names the agent
+//! loop a core concern), built on the observed statement that "the agent will return a
+//! single message back to you".
+//!
+//! Two seams keep this testable and provider-agnostic:
+//!
+//! - [`SubagentSpawner`] — "given a [`SubagentSpec`], run a child and return its report".
+//!   [`SubagentRunner`] is the real implementation: it builds a child [`Agent`] through a
+//!   [`ChildAgentFactory`], runs it with the spec's prompt as its **own** context, and folds
+//!   the child's final assistant text into the parent's tool result.
+//! - [`AgentToolRunner`] — a [`ToolRunner`] that intercepts the `Agent` tool, parses the
+//!   spec, and delegates to the spawner; every other tool is passed to an inner runner so
+//!   the agent loop can carry a full tool set behind one entry point.
+
+use async_trait::async_trait;
+use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition};
+use serde_json::Value;
+
+use crate::agent::{Agent, ToolOutput, ToolRunner};
+
+/// The model-facing name of the subagent-launcher tool.
+pub const AGENT_TOOL_NAME: &str = "Agent";
+
+/// A short description for the `Agent` tool. The reference's full description text is much
+/// longer (see the fixture); only the schema is mirrored here, and the exact description is
+/// deferred to the fixture replay driver while the manifest is `pending`.
+pub const AGENT_TOOL_DESCRIPTION: &str =
+    "Launch a new agent to handle complex, multi-step tasks autonomously.";
+
+/// The `Agent` tool definition as advertised to the model.
+///
+/// The `input_schema` mirrors the observed reference schema (parameter names, types,
+/// `mode`/`isolation` enumerations, `required`, `additionalProperties: false`); the
+/// per-property prose is a concise stand-in.
+pub fn agent_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: AGENT_TOOL_NAME.into(),
+        description: AGENT_TOOL_DESCRIPTION.into(),
+        input_schema: serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "description": {
+                    "description": "A short (3-5 word) description of the task",
+                    "type": "string"
+                },
+                "prompt": {
+                    "description": "The task for the agent to perform",
+                    "type": "string"
+                },
+                "subagent_type": {
+                    "description": "The type of specialized agent to use for this task",
+                    "type": "string"
+                },
+                "model": {
+                    "description": "Optional model override for this agent.",
+                    "type": "string"
+                },
+                "run_in_background": {
+                    "description": "Set to true to run this agent in the background.",
+                    "type": "boolean"
+                },
+                "name": {
+                    "description": "Name for the spawned agent, addressable via SendMessage.",
+                    "type": "string"
+                },
+                "team_name": {
+                    "description": "Team name for spawning. Uses current team context if omitted.",
+                    "type": "string"
+                },
+                "mode": {
+                    "description": "Permission mode for the spawned teammate.",
+                    "type": "string",
+                    "enum": ["acceptEdits", "bypassPermissions", "default", "dontAsk", "plan"]
+                },
+                "isolation": {
+                    "description": "Isolation mode. \"worktree\" runs on an isolated checkout.",
+                    "type": "string",
+                    "enum": ["worktree"]
+                }
+            },
+            "required": ["description", "prompt"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// The permission mode a spawned teammate runs under (observed `Agent.mode` enum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Accept file edits without prompting.
+    AcceptEdits,
+    /// Bypass permission checks.
+    BypassPermissions,
+    /// The default interactive mode.
+    Default,
+    /// Do not ask; deny anything that is not pre-allowed.
+    DontAsk,
+    /// Plan mode; edits require plan approval.
+    Plan,
+}
+
+impl PermissionMode {
+    /// Parse the observed wire spelling, rejecting anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "acceptEdits" => Self::AcceptEdits,
+            "bypassPermissions" => Self::BypassPermissions,
+            "default" => Self::Default,
+            "dontAsk" => Self::DontAsk,
+            "plan" => Self::Plan,
+            _ => return None,
+        })
+    }
+}
+
+/// The isolation mode for a spawned agent (observed `Agent.isolation` enum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Isolation {
+    /// Run in a temporary git worktree — an isolated copy of the repository.
+    Worktree,
+}
+
+impl Isolation {
+    /// Parse the observed wire spelling, rejecting anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "worktree" => Some(Self::Worktree),
+            _ => None,
+        }
+    }
+}
+
+/// How a subagent type's tool set is narrowed (observed in the `Agent` tool description).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolAllowlist {
+    /// Every tool is available (e.g. `general-purpose`).
+    All,
+    /// All tools except the named ones (e.g. `Explore`/`Plan`).
+    AllExcept(Vec<String>),
+    /// Only the named tools (e.g. `statusline-setup`).
+    Only(Vec<String>),
+}
+
+/// The tools a subagent type may use, per the observed `Agent` description.
+///
+/// Unknown types fall back to [`ToolAllowlist::All`]: the reference uses `general-purpose`
+/// when `subagent_type` is omitted, and its description marks that type as `Tools: *`.
+pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
+    match subagent_type {
+        None | Some("general-purpose") => ToolAllowlist::All,
+        Some("statusline-setup") => ToolAllowlist::Only(vec!["Read".into(), "Edit".into()]),
+        Some("claude-takeover") => ToolAllowlist::Only(vec![
+            "Bash".into(),
+            "Read".into(),
+            "Edit".into(),
+            "Write".into(),
+            "Glob".into(),
+            "Grep".into(),
+        ]),
+        // Explore and Plan share the same exclusion set in the observed description.
+        Some("Explore") | Some("Plan") => ToolAllowlist::AllExcept(vec![
+            "Agent".into(),
+            "ExitPlanMode".into(),
+            "Edit".into(),
+            "Write".into(),
+            "NotebookEdit".into(),
+        ]),
+        Some(_) => ToolAllowlist::All,
+    }
+}
+
+/// A parsed `Agent` tool invocation: how to spawn a subagent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentSpec {
+    /// A short (3-5 word) description of the task.
+    pub description: String,
+    /// The task for the agent to perform — the child's sole initial context.
+    pub prompt: String,
+    /// The specialized agent type to use.
+    pub subagent_type: Option<String>,
+    /// Optional model override for the child.
+    pub model: Option<String>,
+    /// Whether to run the child in the background.
+    pub run_in_background: bool,
+    /// The spawned agent's name, making it addressable via `SendMessage`.
+    pub name: Option<String>,
+    /// The team the subagent joins.
+    pub team_name: Option<String>,
+    /// The permission mode for the child.
+    pub mode: Option<PermissionMode>,
+    /// Whether the child runs in an isolated worktree.
+    pub isolation: Option<Isolation>,
+}
+
+/// Why an `Agent` tool input could not be parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentSpecError {
+    /// The input was not a JSON object.
+    NotAnObject,
+    /// A required field was absent or not a string.
+    MissingField(&'static str),
+    /// `mode` held a value outside the observed enumeration.
+    UnknownMode(String),
+    /// `isolation` held a value outside the observed enumeration.
+    UnknownIsolation(String),
+}
+
+impl std::fmt::Display for SubagentSpecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAnObject => write!(f, "Agent input must be a JSON object"),
+            Self::MissingField(name) => write!(f, "Agent input is missing required field `{name}`"),
+            Self::UnknownMode(value) => write!(f, "unknown Agent mode `{value}`"),
+            Self::UnknownIsolation(value) => write!(f, "unknown Agent isolation `{value}`"),
+        }
+    }
+}
+
+impl std::error::Error for SubagentSpecError {}
+
+impl SubagentSpec {
+    /// Parse a raw `Agent` tool input into a [`SubagentSpec`].
+    pub fn from_input(input: &Value) -> Result<Self, SubagentSpecError> {
+        let object = input.as_object().ok_or(SubagentSpecError::NotAnObject)?;
+        let description = required_string(object.get("description"), "description")?;
+        let prompt = required_string(object.get("prompt"), "prompt")?;
+        let subagent_type = optional_string(object.get("subagent_type"));
+        let model = optional_string(object.get("model"));
+        let run_in_background = object
+            .get("run_in_background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let name = optional_string(object.get("name"));
+        let team_name = optional_string(object.get("team_name"));
+        let mode = match optional_string(object.get("mode")) {
+            None => None,
+            Some(raw) => {
+                Some(PermissionMode::parse(&raw).ok_or(SubagentSpecError::UnknownMode(raw))?)
+            }
+        };
+        let isolation = match optional_string(object.get("isolation")) {
+            None => None,
+            Some(raw) => {
+                Some(Isolation::parse(&raw).ok_or(SubagentSpecError::UnknownIsolation(raw))?)
+            }
+        };
+        Ok(Self {
+            description,
+            prompt,
+            subagent_type,
+            model,
+            run_in_background,
+            name,
+            team_name,
+            mode,
+            isolation,
+        })
+    }
+
+    /// The tools this subagent may use, per its `subagent_type`.
+    pub fn allowlist(&self) -> ToolAllowlist {
+        tool_allowlist(self.subagent_type.as_deref())
+    }
+}
+
+fn required_string(
+    value: Option<&Value>,
+    field: &'static str,
+) -> Result<String, SubagentSpecError> {
+    value
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or(SubagentSpecError::MissingField(field))
+}
+
+fn optional_string(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Runs a subagent for a [`SubagentSpec`] and returns its report as a tool result.
+#[async_trait]
+pub trait SubagentSpawner: Send + Sync {
+    /// Spawn the described subagent to completion and return its report.
+    async fn spawn(&self, spec: SubagentSpec) -> ToolOutput;
+}
+
+/// Builds a fresh child [`Agent`] for a subagent.
+///
+/// The factory owns provider construction and applies the spec's tool allowlist — that is
+/// where "its own context and tool allowlist" is realized (the child gets no parent history,
+/// and its advertised tools are narrowed by [`SubagentSpec::allowlist`]). A blanket impl lets
+/// a plain closure serve as a factory.
+pub trait ChildAgentFactory: Send + Sync {
+    /// Build the child agent for `spec`.
+    fn build(&self, spec: &SubagentSpec) -> Agent;
+}
+
+impl<F> ChildAgentFactory for F
+where
+    F: Fn(&SubagentSpec) -> Agent + Send + Sync,
+{
+    fn build(&self, spec: &SubagentSpec) -> Agent {
+        self(spec)
+    }
+}
+
+/// The real [`SubagentSpawner`]: build a child agent and run it to completion.
+pub struct SubagentRunner<F: ChildAgentFactory> {
+    factory: F,
+}
+
+impl<F: ChildAgentFactory> SubagentRunner<F> {
+    /// Build a spawner over `factory`.
+    pub fn new(factory: F) -> Self {
+        Self { factory }
+    }
+}
+
+#[async_trait]
+impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
+    async fn spawn(&self, spec: SubagentSpec) -> ToolOutput {
+        // Background agents need a scheduler/notification channel that is not part of this
+        // seam (and whose semantics are not observed). Run foreground only; say so plainly
+        // rather than pretend.
+        if spec.run_in_background {
+            return ToolOutput {
+                content: "run_in_background subagents are not yet supported".into(),
+                is_error: true,
+            };
+        }
+        let child = self.factory.build(&spec);
+        // The child's own context: a single user message carrying the task prompt, no
+        // parent history.
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+        }];
+        match child.run(messages).await {
+            Ok(result) => ToolOutput {
+                content: final_report(&result.messages),
+                is_error: false,
+            },
+            Err(err) => ToolOutput {
+                content: subagent_error(&err),
+                is_error: true,
+            },
+        }
+    }
+}
+
+/// A [`ToolRunner`] that intercepts `Agent` calls and delegates every other tool inward.
+pub struct AgentToolRunner<S: SubagentSpawner> {
+    spawner: S,
+    inner: Option<Box<dyn ToolRunner>>,
+}
+
+impl<S: SubagentSpawner> AgentToolRunner<S> {
+    /// Intercept `Agent`; hand all other tools to `inner`.
+    pub fn new(spawner: S, inner: Box<dyn ToolRunner>) -> Self {
+        Self {
+            spawner,
+            inner: Some(inner),
+        }
+    }
+
+    /// Intercept `Agent` with no inner runner: any other tool call fails cleanly.
+    pub fn only(spawner: S) -> Self {
+        Self {
+            spawner,
+            inner: None,
+        }
+    }
+}
+
+#[async_trait]
+impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
+    async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
+        if tool == AGENT_TOOL_NAME {
+            return match SubagentSpec::from_input(input) {
+                Ok(spec) => self.spawner.spawn(spec).await,
+                Err(err) => ToolOutput {
+                    content: format!("invalid Agent tool input: {err}"),
+                    is_error: true,
+                },
+            };
+        }
+        match &self.inner {
+            Some(inner) => inner.run(tool, input).await,
+            None => ToolOutput {
+                content: format!("no tool runner configured; cannot run `{tool}`"),
+                is_error: true,
+            },
+        }
+    }
+}
+
+/// The child's report: the concatenated text of its final assistant message.
+fn final_report(messages: &[Message]) -> String {
+    let text = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant)
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if text.is_empty() {
+        "subagent produced no report".into()
+    } else {
+        text
+    }
+}
+
+fn subagent_error(err: &ProviderError) -> String {
+    format!("subagent failed: {err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{SharedStub, StubProvider};
+    use jack_provider::{Event, Quirks, StopReason};
+
+    fn text_turn(text: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta { text: text.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    fn spawn_turn(prompt: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: "a1".into(),
+                name: Some(AGENT_TOOL_NAME.into()),
+                arguments_json: serde_json::json!({
+                    "description": "do a thing",
+                    "prompt": prompt,
+                })
+                .to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    #[test]
+    fn parses_required_and_optional_fields() {
+        let input = serde_json::json!({
+            "description": "find the bug",
+            "prompt": "look at src/",
+            "subagent_type": "Explore",
+            "model": "haiku",
+            "run_in_background": true,
+            "name": "scout",
+            "team_name": "alpha",
+            "mode": "plan",
+            "isolation": "worktree",
+        });
+        let spec = SubagentSpec::from_input(&input).unwrap();
+        assert_eq!(spec.description, "find the bug");
+        assert_eq!(spec.prompt, "look at src/");
+        assert_eq!(spec.subagent_type.as_deref(), Some("Explore"));
+        assert_eq!(spec.model.as_deref(), Some("haiku"));
+        assert!(spec.run_in_background);
+        assert_eq!(spec.name.as_deref(), Some("scout"));
+        assert_eq!(spec.team_name.as_deref(), Some("alpha"));
+        assert_eq!(spec.mode, Some(PermissionMode::Plan));
+        assert_eq!(spec.isolation, Some(Isolation::Worktree));
+    }
+
+    #[test]
+    fn requires_description_and_prompt() {
+        let err = SubagentSpec::from_input(&serde_json::json!({"prompt": "x"})).unwrap_err();
+        assert_eq!(err, SubagentSpecError::MissingField("description"));
+        let err = SubagentSpec::from_input(&serde_json::json!({"description": "x"})).unwrap_err();
+        assert_eq!(err, SubagentSpecError::MissingField("prompt"));
+    }
+
+    #[test]
+    fn rejects_unknown_enums() {
+        let err = SubagentSpec::from_input(&serde_json::json!({
+            "description": "x", "prompt": "y", "mode": "yolo"
+        }))
+        .unwrap_err();
+        assert_eq!(err, SubagentSpecError::UnknownMode("yolo".into()));
+        let err = SubagentSpec::from_input(&serde_json::json!({
+            "description": "x", "prompt": "y", "isolation": "container"
+        }))
+        .unwrap_err();
+        assert_eq!(err, SubagentSpecError::UnknownIsolation("container".into()));
+    }
+
+    #[test]
+    fn allowlists_match_observed_types() {
+        assert_eq!(tool_allowlist(None), ToolAllowlist::All);
+        assert_eq!(tool_allowlist(Some("general-purpose")), ToolAllowlist::All);
+        assert_eq!(
+            tool_allowlist(Some("statusline-setup")),
+            ToolAllowlist::Only(vec!["Read".into(), "Edit".into()])
+        );
+        match tool_allowlist(Some("Explore")) {
+            ToolAllowlist::AllExcept(names) => {
+                assert!(names.contains(&"Agent".to_string()));
+                assert!(names.contains(&"Write".to_string()));
+            }
+            other => panic!("expected AllExcept, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_schema_matches_the_fixture_structure() {
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/agents/tools-agents.json"
+        ))
+        .expect("agents fixture present");
+        let fixture: Value = serde_json::from_str(&raw).unwrap();
+        let agent = fixture["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == AGENT_TOOL_NAME)
+            .expect("fixture defines the Agent tool");
+
+        assert_eq!(agent_tool_definition().name, AGENT_TOOL_NAME);
+        // All structure is mirrored; only the (long) per-property prose differs, so strip
+        // `description` keys before comparing.
+        assert_eq!(
+            strip_descriptions(&agent_tool_definition().input_schema),
+            strip_descriptions(&agent["input_schema"])
+        );
+    }
+
+    /// Remove every `description` property in a JSON tree — see the schema test.
+    fn strip_descriptions(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(key, _)| key.as_str() != "description")
+                    .map(|(key, value)| (key.clone(), strip_descriptions(value)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(strip_descriptions).collect()),
+            other => other.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn spawned_subagent_report_returns_to_the_parent_turn() {
+        // Child: a scripted provider that answers the task with a report.
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock().unwrap().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory));
+
+        // Parent: turn 1 spawns the subagent, turn 2 ends after seeing the report.
+        let parent = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(spawn_turn("find the bug"))
+                .with_script(text_turn("found it")),
+        );
+        let agent = Agent::new(Box::new(parent), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "delegate this".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome, crate::TurnOutcome::EndTurn);
+        // user → assistant(Agent tool_use) → user(tool_result = child report) → assistant
+        assert_eq!(result.messages.len(), 4);
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error);
+                assert_eq!(content, "the bug is on line 7");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn background_spawn_is_reported_unsupported() {
+        let runner = SubagentRunner::new(|_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::default()),
+                crate::AgentConfig::default(),
+            )
+        });
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "x", "prompt": "y", "run_in_background": true
+        }))
+        .unwrap();
+        let out = runner.spawn(spec).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("run_in_background"));
+    }
+}
