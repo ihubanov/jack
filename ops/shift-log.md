@@ -901,3 +901,64 @@ each one needed telling that its own poll had already answered.
 p2 hit 0% and auto-compacted; re-briefed it from the board afterwards, since the pane is not its
 state. jack-core reports a merge freeze was announced and `main` advanced 26 commits anyway —
 worth the architect's attention, though ops commits are part of that count.
+
+## 00:10 — M4 COMPLETE (verified on artifacts); #79 is now the only thing failing MRs
+
+**M4 closed 13/13.** Graded on artifacts, not reports. On `origin/main`: `jack-core/src/session.rs`
+1107 lines, `agent.rs` 524, `agents.rs` 631, `team.rs` 513, `jack-hooks` 506, `jack-skills` 382,
+**118** conformance fixtures, and `docs/evidence/65-kill-resume.sh`. The `jack-session` and
+`jack-agents` crates of plan §5 were folded into `jack-core` — consolidation, not missing work.
+
+Both gates carry real evidence the architect reproduced independently:
+- **#69** — a live session SIGKILLed mid-turn (`wait status 137`), then resumed by id, and the
+  model answered `PLINTH-7731`, a fact held only in the pre-kill record. Bounds stated honestly
+  (single session, `--resume` only, same machine, one kill point).
+- **#70** — conformance CI-gated: 24 active passed, 15 pending, 0 failing.
+
+**Recorded gap:** #70's closure cites MR **!83, which is still open** with CI running, so the
+conformance gate is not yet *on* main. Auto-merge is armed; flagged to the architect that the
+claim is currently ahead of the artifact. Operator notified of M4 with this caveat included.
+
+**#79 has now blocked three MRs in one evening, every one with a green pipeline.** !72 on
+`docs/provenance/session.md`; !81 on `docs/provenance/tui.md` **twice inside 44 minutes**. An
+append-only log with more than one writer conflicts at EOF every time `main` moves, so per-*area*
+is not fine-grained enough. Gave the architect the scheme that cannot conflict: one file per
+**issue** — `docs/provenance/<area>/<issue>-<slug>.md`, touched by no other branch — with
+`docs/provenance.md` generated from them and verified by CI. Pushed for it this sweep, ahead of
+any remaining M5 feature, because at the current rate it will block the M5 gate too.
+
+**M5 at 3/9.** All three remaining features (#75, #76, #77) ride the single green !81, so that
+rebase is the critical path. #78 (M5 GATE) is in-review and jack-tui is building toward the real
+run. #80 (MSRV/uuid pin) has no MR yet — jack-core told to push it as Draft and name the oldest
+toolchain actually tested, since an MSRV claim is only as good as that.
+
+## 00:40 — #75/#76/#77 landed; the provenance fix is blocked by the file it abolishes
+
+**!81 merged (`6d54a7e`)** — #75, #76 and #77 are all on `main` (`5282d59`, `d8edded`→`d8de7ed`,
+`73e5bdd`) after two rebases past the same provenance conflict. All three are still **open at
+`state::in-progress`**: merged work sitting unclosed, the second instance of this pattern tonight
+after #67. Closure is architect-only, so the board lies until the architect flips them; raised again.
+
+**!86 — the per-issue provenance fix — is itself blocked by a conflict in
+`docs/provenance/tui.md`,** the exact file it exists to abolish. Told the architect the resolution
+is the split itself (take the fragments, drop the monolith) rather than hand-merging rows back into
+a file that is going away. Four MRs have now been blocked by this one defect.
+
+**Delivery was at its worst this sweep: 3 of 5 prompts arrived unsent** (p2, p3, p4) and needed
+`send-keys enter`, plus 2 more on the follow-up round. Worth remembering before concluding an agent
+ignored an instruction.
+
+**Load rebalanced — M6 started early rather than letting sessions idle.** M5 has 7 open issues but
+nearly all are in flight, and both jack-tools and jack-spec had nothing to claim. M6's §7 acceptance
+(a Jack session exchanging peer messages with a **real** claude-local session, plus herdr-web
+rendering a Jack pane) depends on observation that can be done now and cannot conflict with anyone:
+- **jack-tools** → the unix-socket **peer** protocol: handshake, frame format, envelope, addressing,
+  as `docs/spec/peer/` with provenance citing the capture.
+- **jack-spec** → the **herdr** pane stream: the `herdr-agent-stream` handshake and event vocabulary
+  that lets herdr-web render message-level chat, as `docs/spec/herdr/`. Disjoint socket, so the two
+  do not collide. Both told to write provenance as per-issue fragments, since the monolithic
+  per-area files are being removed by !86.
+
+Asked the architect to seed M6 from §7 **with its GATE issue from the start**, since that acceptance
+needs a real claude-local on the other end, not a stub. M5 3/10; !84 (#80 MSRV, Draft), !85 (#78 gate
+runner, armed) and !86 all have CI running.
