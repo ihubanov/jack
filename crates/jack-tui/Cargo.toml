@@ -1,0 +1,31 @@
+# jack-tui — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml; this crate is meant to be picked up
+# as a member of it (crates/jack-tui). Until that root exists, this builds standalone.
+
+[package]
+name = "jack-tui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Jack's Ui contract + headless renderer. The ratatui TUI lands behind the `tui` feature (M5)."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# tokio is the workspace's chosen runtime (§6.1). The lib itself stays runtime-agnostic
+# — `Ui` is just `async fn` — so it is pulled in only to drive the async tests below.
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[features]
+default = ["headless"]
+# The non-interactive renderer used by `jack -p` and by tests. Always-on in practice;
+# kept as a feature only so the eventual ratatui build can drop it if it ever wants to.
+headless = []
+# Placeholder. The ratatui/crossterm implementation lands at M5 and adds its deps here
+# (ratatui + crossterm, optional). Declared now so downstream feature-selection is stable.
+tui = []

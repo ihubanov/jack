@@ -1,0 +1,276 @@
+//! # jack-tui — the `Ui` seam
+//!
+//! This crate owns Jack's `Ui` trait and the headless renderer that implements it.
+//! It is a **leaf**: it depends on neither `jack-core` nor any other Jack crate, so
+//! `jack-core` can depend on it to drive whichever renderer is in play — the headless
+//! `-p` path, the ratatui TUI (M5), or an out-of-tree renderer (herdr) — without core
+//! ever knowing which one it is. See `JACK_REWRITE_PLAN.md` §5.
+//!
+//! ## The two directions
+//!
+//! `Ui` is the whole interaction boundary between the agent loop and the user. It moves
+//! data both ways and nothing else:
+//!
+//! - **core → ui**: [`UiEvent`]s are pushed with [`Ui::emit`] — streamed model text,
+//!   tool-call lifecycle, notices, the terminal stop reason.
+//! - **ui → core**: [`InputEvent`]s are pulled with [`Ui::next_input`] — a submitted
+//!   prompt, an interrupt, a quit. In an interactive renderer this future resolves when
+//!   the user types; in [`HeadlessUi`] it resolves immediately from a scripted queue (or
+//!   never yields a `Submit`, for a non-interactive `-p` run).
+//!
+//! Permission is the one place the loop must block on the human: [`Ui::request_permission`]
+//! returns the user's [`PermissionDecision`]. A headless renderer answers from policy.
+//!
+//! ## Interior mutability
+//!
+//! Implementations are reached through `&self` and must be `Send + Sync`, because `core`
+//! will hold an `Arc<dyn Ui>` and call it from both the streaming loop and spawned tool
+//! tasks. A renderer that needs mutable state (the ratatui terminal, a scripted input
+//! queue) keeps it behind a `Mutex`/channel of its own. This keeps the *contract* free of
+//! locking policy instead of forcing every caller to guess.
+//!
+//! ## Clean-room note
+//!
+//! This trait is Jack's own design (§5 of the plan names `Ui` as a seam). It does not
+//! reproduce a specific reference behavior, so it carries no fixture — see
+//! `docs/provenance.md`. The *behavior* a renderer must match is captured later, per
+//! event, against the running reference CLI.
+
+#![deny(missing_docs)]
+
+pub mod headless;
+
+pub use headless::{HeadlessUi, OutputFormat};
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Monotonic turn counter, unique within a session.
+pub type TurnId = u64;
+
+/// Identifier for a single tool invocation, echoed back by the model's wire protocol.
+pub type CallId = String;
+
+/// Why a turn stopped. Mirrors the terminal conditions of the Anthropic Messages wire
+/// format (§4.1); `ToolUse` is not terminal — the loop continues with tool results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The model finished its answer.
+    EndTurn,
+    /// Output hit the token ceiling.
+    MaxTokens,
+    /// A configured stop sequence was produced.
+    StopSequence,
+    /// The model requested a tool; the agent loop continues.
+    ToolUse,
+    /// The user interrupted the turn.
+    Interrupted,
+    /// The turn ended in an error.
+    Error,
+}
+
+/// Severity for [`UiEvent::Notice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeLevel {
+    /// Informational.
+    Info,
+    /// Something the user should probably see.
+    Warn,
+    /// Something went wrong.
+    Error,
+}
+
+/// The result of a tool invocation, as the UI needs it for display.
+///
+/// Deliberately loose: the tool layer's richer outcome type is not a dependency of this
+/// crate. `content` is the human-readable rendering; `data` is an optional structured
+/// payload (e.g. for `--output-format stream-json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcome {
+    /// The tool ran and produced output.
+    Ok {
+        /// Human-readable output.
+        content: String,
+        /// Optional structured result.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+    },
+    /// The tool ran and failed.
+    Error {
+        /// Failure message.
+        message: String,
+    },
+    /// The call was denied by the permission layer; the tool never ran.
+    Denied {
+        /// Why it was denied.
+        reason: String,
+    },
+}
+
+/// An event pushed from `jack-core` to the renderer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiEvent {
+    /// A new turn began.
+    TurnStarted {
+        /// The turn id.
+        turn: TurnId,
+    },
+    /// A chunk of streamed assistant text. Zero or more per turn.
+    AssistantTextDelta {
+        /// The turn this belongs to.
+        turn: TurnId,
+        /// The text chunk.
+        text: String,
+    },
+    /// The assistant's text for this turn is complete (the next may be a tool call).
+    AssistantTextDone {
+        /// The turn this belongs to.
+        turn: TurnId,
+    },
+    /// The model asked to call a tool. The loop is paused pending permission/execution.
+    ToolCallRequested {
+        /// The turn this belongs to.
+        turn: TurnId,
+        /// Call identifier.
+        call_id: CallId,
+        /// Tool name.
+        name: String,
+        /// Raw arguments as the model supplied them.
+        input: Value,
+    },
+    /// A tool call started executing (after permission was granted).
+    ToolCallStarted {
+        /// Call identifier.
+        call_id: CallId,
+    },
+    /// A tool call finished.
+    ToolCallFinished {
+        /// Call identifier.
+        call_id: CallId,
+        /// What happened.
+        outcome: ToolOutcome,
+    },
+    /// A transient, non-fatal message (progress, warnings, hook output).
+    Notice {
+        /// Severity.
+        level: NoticeLevel,
+        /// The message.
+        message: String,
+    },
+    /// A fatal-for-this-turn error.
+    Error {
+        /// The message.
+        message: String,
+    },
+    /// The turn ended.
+    TurnFinished {
+        /// The turn that ended.
+        turn: TurnId,
+        /// Why.
+        stop_reason: StopReason,
+    },
+}
+
+/// An input event pulled from the renderer by `jack-core`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputEvent {
+    /// The user submitted a prompt.
+    Submit {
+        /// The prompt text.
+        text: String,
+    },
+    /// The user interrupted the current turn (e.g. Ctrl-C).
+    Interrupt,
+    /// The user wants to quit.
+    Quit,
+}
+
+/// A request for the user to approve or deny an action before it runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    /// The call this permission gates.
+    pub call_id: CallId,
+    /// The tool being proposed.
+    pub tool: String,
+    /// The proposed arguments.
+    pub input: Value,
+    /// Why permission is being asked (deny-rule hit, trust boundary, etc).
+    pub reason: String,
+}
+
+/// The user's answer to a [`PermissionRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PermissionDecision {
+    /// Allow this one call.
+    Allow,
+    /// Allow this call and remember the choice for the rest of the session.
+    AllowAlways,
+    /// Deny the call.
+    Deny {
+        /// Optional message fed back to the model.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
+    },
+}
+
+/// The interaction boundary between the agent loop and the user.
+///
+/// `jack-core` drives this from a single logical UI task while tool execution may be
+/// concurrent, so implementations are reached through `&self` and must be
+/// `Send + Sync` — see the crate docs on interior mutability.
+#[async_trait]
+pub trait Ui: Send + Sync {
+    /// Push an event toward the renderer. Must not block indefinitely; a streaming
+    /// caller awaits only for the renderer to accept/flush it.
+    async fn emit(&self, event: UiEvent);
+
+    /// Await the next input from the user.
+    ///
+    /// Interactive renderers resolve this when the user acts; a non-interactive
+    /// renderer ([`HeadlessUi`]) resolves it without blocking.
+    async fn next_input(&self) -> InputEvent;
+
+    /// Ask the user to approve or deny a proposed action.
+    async fn request_permission(&self, request: PermissionRequest) -> PermissionDecision;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_event_wire_shape_is_tagged_and_snake_case() {
+        let ev = UiEvent::TurnStarted { turn: 3 };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["type"], "turn_started");
+        assert_eq!(json["turn"], 3);
+    }
+
+    #[test]
+    fn tool_outcome_denied_carries_reason() {
+        let ev = UiEvent::ToolCallFinished {
+            call_id: "c1".into(),
+            outcome: ToolOutcome::Denied {
+                reason: "outside workspace".into(),
+            },
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["outcome"]["denied"]["reason"], "outside workspace");
+    }
+
+    #[test]
+    fn permission_decision_roundtrips() {
+        let d = PermissionDecision::Deny {
+            feedback: Some("no".into()),
+        };
+        let s = serde_json::to_string(&d).unwrap();
+        assert_eq!(serde_json::from_str::<PermissionDecision>(&s).unwrap(), d);
+    }
+}
