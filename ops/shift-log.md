@@ -13,3 +13,9 @@
 - Root cause of the earlier blanket prompting was worktree directories being UNTRUSTED
   (hasTrustDialogAccepted absent); added trust for the 4 worktree paths. 3 of 4 sessions then
   ran continuously.
+- 06:36Z SWEEP: all 5 alive, none blocked (bypass holding - first clean run).
+  Architect is working the board correctly: created M1-Prep issues #16/#17/#18 for the
+  contract-first work, applied role:: labels, moved 4 issues to state::in-progress
+  (#1 jack-spec, #16 jack-core, #17 jack-tools, #18 jack-tui). Board now 16 open.
+  ARTIFACTS: still 0 commits, 0 pushed branches. jack-tui has 4 uncommitted files.
+  Nothing answered, nothing parked, no escalation. CI green (2060-2062).
