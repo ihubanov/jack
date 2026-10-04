@@ -62,3 +62,18 @@
   Cargo.toml: no race - only jack-core holds a root Cargo.toml; coordination held.
   Remaining friction: edit-confirm and peer-write prompts still recur in sessions that have not
   restarted since the settings fixes landed.
+- 07:15Z SWEEP: !3 merged (3 MRs now on main: !1 !2 !3). !4 open (config/env + tool
+  set specs).
+  ARCHITECT CAUGHT TWO REAL THINGS, both correct:
+   (a) MR !1 used GitLab's "Closes #18" keyword, which auto-closed the issue on merge and
+       bypassed the architect-only closure rule (plan section 10). It reopened #18 and #17 as
+       state::blocked.
+   (b) The CI cargo jobs are guarded 'exists: [Cargo.toml]', so they SKIP until a root
+       Cargo.toml lands - meaning every "green" pipeline so far ran only bootstrap-check and
+       proved nothing compiles. That is a flaw in MY .gitlab-ci.yml, found by the architect.
+  CRITICAL PATH: jack-core (#16). Its worktree holds the entire workspace skeleton (root
+  Cargo.toml with glob members, jack-core/{lib,agent,stop}.rs, jack-provider/{lib,event,quirks}.rs)
+  but UNCOMMITTED - it keeps being interrupted by edit prompts. Told it to fmt/clippy/build/test,
+  commit, push, and open an MR using "Relates to #16" not "Closes".
+  Told the architect to make Relates-not-Closes the team convention.
+  Unblocked 3 agents. Parked: nothing. Escalated: nothing.
