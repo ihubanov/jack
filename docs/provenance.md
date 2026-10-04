@@ -17,7 +17,15 @@ unclear, probe the *running* reference binary and write the observation down her
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
-| — | _(nothing yet — M0 begins the log)_ | | | |
+| 2026-10-04 | CLI program name is `claude`; usage synopsis `Usage: claude [options] [command] [prompt]` | executed `node dist/cli.mjs --help` (stdout) | `docs/spec/core/cli-surface.md` §1 | `conformance/fixtures/core/cli-help.txt` |
+| 2026-10-04 | Full flag surface (48 options) + per-flag semantics | executed `--help` / `<cmd> --help` (stdout) | §3, §4 | `cli-help.txt`, `cli-subcommands-help.txt` |
+| 2026-10-04 | `--version` prints `1.0.0-local+g77c04285d.20261004 (Claude Code)`, exit 0; `-v` **and** `-V` alias it | executed `--version` / `-v` / `-V` | §3.1 | `cli-version.txt`, `cli-exit-codes.json` |
+| 2026-10-04 | Unknown option → stderr `error: unknown option '<flag>'`, exit 1 | executed `--badflag` (stderr+exit) | §6 | `cli-exit-codes.json` |
+| 2026-10-04 | Invalid choice → stderr `… argument 'X' is invalid. Allowed choices are …`, exit 1 | executed `--output-format xml -p hi` | §6 | `cli-exit-codes.json` |
+| 2026-10-04 | Missing option arg → stderr `error: option '--model <model>' argument missing`, exit 1 | executed `--model` | §6 | `cli-exit-codes.json` |
+| 2026-10-04 | Unrecognized first token is treated as a **prompt** (runs a turn, exit 0) — not a parser error | executed `frobnicate` (nondeterministic model stdout) | §2 | `cli-exit-codes.json` (`unknown-subcommand`) |
+| 2026-10-04 | The `run.sh` launcher **suppresses the CLI's stderr**; the entrypoint is the oracle for parser diagnostics | compared `probe-reference.sh --badflag` vs direct entrypoint | §7 | `cli-exit-codes.json` |
+| 2026-10-04 | Reference advanced from pinned `a0e912ac` to running `77c0428`; `reference.lock` re-pinned | `--version` stamp + `git rev-parse HEAD` (metadata) | §8 | `cli-exit-codes.json` meta |
 
 ## Attribution
 
