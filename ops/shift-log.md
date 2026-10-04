@@ -51,3 +51,14 @@
   gave it the section-10 Definition of Done to judge against; told jack-spec to claim the next
   M0 spec issue while !2 is in review.
   Parked: nothing. Escalated: nothing.
+- 07:03Z 30-MIN EVIDENCE REPORT: VERDICT = the structure produces output.
+  Merged to main: !1 (Ui trait) and !2 (CLI-surface spec #1). Issues #1 and #18 closed by the
+  architect after review. On main: docs/spec/core/cli-surface.md, 4 conformance fixtures,
+  conformance/run.sh, crates/jack-tui/. 9 provenance rows, all citing executions.
+  In flight: !3 (Tool/perm), !4 (config/env spec #2, CI green on the MR head).
+  SAGE: 4 NEW principals wrote in the window (28b8519c, eb5a214d, 467903e7, a654b3bd) alongside
+  the shared e2c9e2af - per-role attribution is working.
+  Ink crash: ZERO occurrences across all 5 panes since launch.
+  Cargo.toml: no race - only jack-core holds a root Cargo.toml; coordination held.
+  Remaining friction: edit-confirm and peer-write prompts still recur in sessions that have not
+  restarted since the settings fixes landed.
