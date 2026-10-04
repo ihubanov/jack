@@ -166,3 +166,15 @@
   Also flagged to the architect: jack-core has three pushed branches (22-provider-streaming-turn,
   23-agent-loop, 24-toolcall-retry) with NO MRs - that work is stranded and unreviewable.
   Parked: nothing. Escalated: nothing. M0 incomplete -> no operator notification.
+- 09:34Z SWEEP: M0 now 15/16 - #10 closed (jack-spec delivered it after the
+  reassignment). Only #20 remains. Main CI green with SIX jobs executing (bootstrap-check,
+  fmt-clippy, test, build, conformance, feature-live-transport). !24 open (live HTTP transport
+  for AnthropicWire).
+  LAST-MILE STALL on #20: jack-tui had actually completed the work - docs/spec/tui written,
+  7 fixtures captured, conformance suite run and PASSED (exit 0) - then went idle with the
+  'Commit, push, open MR' step unchecked and 3 files uncommitted, branch 0 ahead. It was waiting
+  on a conformance result that had already landed. This is exactly the announce-then-stop
+  failure mode the plan warns about, and it is why the evidence rule exists: by its own account
+  it was finished; by artifact it had produced nothing.
+  Told it the result was in and to commit/push/MR without pausing between steps.
+  Parked: nothing. Escalated: nothing. M0 incomplete -> no operator notification yet.
