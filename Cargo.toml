@@ -42,6 +42,10 @@ thiserror = "1"
 # HTTP client for the live provider transport (#27) and the MCP SSE/HTTP transports (#52);
 # rustls avoids an OpenSSL host dep, `json` lets callers post JSON bodies directly.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Upper bound holds the fleet's DEFAULT rustc 1.87 floor: uuid 1.27.0 raises its MSRV to
+# 1.89, so an unconstrained "1" would turn the default `cargo build` red (#80). 1.26.x
+# (MSRV 1.85) is the newest 1.x that builds on 1.87.
+uuid = { version = ">=1, <1.27", features = ["v4"] }
 
 # Non-functional target: a single small static binary (plan §5).
 [profile.release]
