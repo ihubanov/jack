@@ -55,6 +55,26 @@ test:
   script:
     - cargo test --workspace
 
+# Feature-gated build (#27): the live HTTP transport pulls reqwest+rustls, whose tree needs
+# rustc >= 1.88 — heavier than the workspace's declared 1.75 floor and the local default
+# toolchain (1.87). So it lives behind a `live-transport` feature: the core stays dep-light
+# and local default builds are unaffected, while CI (1.98) still verifies the feature.
+# The guard below builds+tests the feature once the crate DECLARES it, and skips cleanly
+# while it is absent — it never masks a real failure, it only skips a feature that isn't
+# there yet. (Block scalar on purpose: avoids unquoted `: ` YAML traps.)
+feature-live-transport:
+  extends: .cargo-job
+  stage: test
+  script:
+    - |
+      if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
+        echo "live-transport feature present — building + testing it"
+        cargo build -p jack-provider --features live-transport
+        cargo test  -p jack-provider --features live-transport
+      else
+        echo "live-transport feature not declared yet — skipping"
+      fi
+
 # The conformance gate (§13, required): replay the golden fixtures. Kept independent of
 # `.cargo-job` so its rule is not entangled with the Cargo.toml guard, and matched with a
 # file glob — a bare `conformance/` directory pattern does not match, which silently
