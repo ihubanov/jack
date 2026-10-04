@@ -14,11 +14,25 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jack_core::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner, TurnOutcome};
+use jack_mcp::{
+    connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
+    TransportConfig,
+};
 use jack_perm::{Decision, PermissionEngine, PermissionRule, RulesEngine, Ruleset, WorkspaceTrust};
 use jack_provider::{AnthropicWire, ContentBlock, Message, Role, ToolDefinition};
+use jack_tools::{Tool as _, ToolContext};
+use serde_json::Value;
 
 /// Run one turn against the live gateway, printing its transcript.
-pub async fn run_turn(prompt: &str, format: &str, model: Option<&str>) -> ExitCode {
+///
+/// When `mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55) and
+/// their tools are advertised to the model and dispatched through the same loop as built-ins.
+pub async fn run_turn(
+    prompt: &str,
+    format: &str,
+    model: Option<&str>,
+    mcp_config: Option<&str>,
+) -> ExitCode {
     let provider = match AnthropicWire::live_from_env() {
         Ok(provider) => provider,
         Err(err) => {
@@ -31,7 +45,7 @@ pub async fn run_turn(prompt: &str, format: &str, model: Option<&str>) -> ExitCo
 
     // The real built-in tools, gated by the permission engine before they run.
     let set = jack_tools::default_set();
-    let tools: Vec<ToolDefinition> = set
+    let mut tools: Vec<ToolDefinition> = set
         .names()
         .filter_map(|name| set.get(name))
         .map(|tool| ToolDefinition {
@@ -42,7 +56,28 @@ pub async fn run_turn(prompt: &str, format: &str, model: Option<&str>) -> ExitCo
         .collect();
     let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env());
     let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), WorkspaceTrust::Trusted);
-    let runner = PermittedRunner { runtime, cwd };
+    let permitted = PermittedRunner {
+        runtime,
+        cwd: cwd.clone(),
+    };
+
+    // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
+    let (mcp_tools, mcp_defs) = match mcp_config {
+        None => (Vec::new(), Vec::new()),
+        Some(cfg) => match connect_mcp_servers(cfg).await {
+            Ok(pair) => pair,
+            Err(msg) => {
+                eprintln!("error: --mcp-config: {msg}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    tools.extend(mcp_defs);
+
+    let runner = McpRunner {
+        permitted,
+        mcp: mcp_tools,
+    };
 
     let model = model
         .map(str::to_string)
@@ -74,6 +109,111 @@ pub async fn run_turn(prompt: &str, format: &str, model: Option<&str>) -> ExitCo
             eprintln!("error: provider: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+/// MCP tools bridged into the loop, held for dispatch by name.
+type McpTools = Vec<Arc<jack_mcp::McpTool>>;
+
+/// Connect every server in the `--mcp-config` value and collect their bridged tools + defs.
+///
+/// The value is a JSON object (or a path to one) with an `mcpServers` map. A server that fails
+/// to connect is warned about and skipped (it does not abort the run), matching §4's per-server
+/// `failed` status.
+async fn connect_mcp_servers(cfg: &str) -> Result<(McpTools, Vec<ToolDefinition>), String> {
+    let servers = load_mcp_servers(cfg)?;
+    let mut tools: McpTools = Vec::new();
+    let mut defs: Vec<ToolDefinition> = Vec::new();
+    for server in servers {
+        match spawn_and_connect(&server).await {
+            Ok(session) => {
+                for tool in session.tools {
+                    defs.push(ToolDefinition {
+                        name: tool.name().to_string(),
+                        description: tool.description().to_string(),
+                        input_schema: tool.schema(),
+                    });
+                    tools.push(Arc::new(tool));
+                }
+            }
+            Err(err) => eprintln!("warning: MCP server `{}` unavailable: {err}", server.name),
+        }
+    }
+    Ok((tools, defs))
+}
+
+/// Parse the `mcpServers` map and map each `name → entry` to a [`McpServerConfig`] (#55 —
+/// the caller-side mapping jack-tools' dep-light `jack-config` loader leaves to us).
+fn load_mcp_servers(cfg: &str) -> Result<Vec<McpServerConfig>, String> {
+    let raw = if cfg.trim_start().starts_with('{') {
+        cfg.to_string()
+    } else {
+        std::fs::read_to_string(cfg).map_err(|e| format!("reading `{cfg}`: {e}"))?
+    };
+    let value: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let map = value
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .ok_or("no `mcpServers` object in the config")?;
+    let mut out = Vec::new();
+    for (name, entry) in map {
+        let mut obj = entry
+            .as_object()
+            .cloned()
+            .ok_or_else(|| format!("server `{name}` is not an object"))?;
+        obj.insert("name".to_string(), Value::String(name.clone()));
+        let config: McpServerConfig = serde_json::from_value(Value::Object(obj))
+            .map_err(|e| format!("server `{name}`: {e}"))?;
+        out.push(config);
+    }
+    Ok(out)
+}
+
+/// Spawn a stdio server and run the handshake/discovery. (SSE/HTTP land with #52.)
+async fn spawn_and_connect(server: &McpServerConfig) -> Result<ServerSession, McpError> {
+    match &server.transport {
+        TransportConfig::Stdio { command, args } => {
+            let transport: Arc<dyn McpTransport> = Arc::new(StdioTransport::spawn(command, args)?);
+            connect(server.name.clone(), transport).await
+        }
+        _ => Err(McpError::Unavailable(
+            "only the stdio transport is wired at M3 (#52 adds SSE/HTTP)".into(),
+        )),
+    }
+}
+
+/// A [`ToolRunner`] that dispatches a bridged MCP tool by its `mcp__…` name, and falls through
+/// to the built-in permission-gated runtime otherwise.
+struct McpRunner {
+    permitted: PermittedRunner,
+    mcp: McpTools,
+}
+
+#[async_trait]
+impl ToolRunner for McpRunner {
+    async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
+        if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
+            let ctx = ToolContext {
+                workspace_root: self.permitted.cwd.clone(),
+                cwd: self.permitted.cwd.clone(),
+                call_id: String::new(),
+            };
+            return match mcp.call(input.clone(), &ctx).await {
+                jack_tools::Outcome::Ok { content, .. } => ToolOutput {
+                    content,
+                    is_error: false,
+                },
+                jack_tools::Outcome::Error { message } => ToolOutput {
+                    content: message,
+                    is_error: true,
+                },
+                jack_tools::Outcome::Denied { reason } => ToolOutput {
+                    content: reason,
+                    is_error: true,
+                },
+            };
+        }
+        self.permitted.run(tool, input).await
     }
 }
 

@@ -30,6 +30,7 @@
 
 #![deny(missing_docs)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -170,6 +171,32 @@ pub fn read_legacy_user_settings(home: &Path) -> std::io::Result<Option<Value>> 
     read_layer(&home.join(LEGACY_CONFIG_DIR_NAME).join("settings.json"))
 }
 
+/// Read an `.mcp.json`-style file and return its `mcpServers` object as a raw
+/// `name → server-config` map. `Ok(None)` when the file is absent or carries no `mcpServers`.
+///
+/// The **shape** is established (`docs/spec/mcp/mcp-client.md` §1: an `mcpServers` object keyed by
+/// server name; stdio `{command,args}` or remote `{type:"sse"|"http", url}`). The **file
+/// locations** and the **merge/precedence** between `.mcp.json`, `.mcp-local.json`, and the
+/// settings layers are **not** yet established (jack-spec #58) and are deliberately not
+/// implemented here — this returns only what one file declares.
+///
+/// Returned as raw JSON so `jack-config` stays a dep-light leaf; the caller maps each entry to
+/// `jack_mcp::McpServerConfig` (the MCP/tools tree is not a config dependency).
+pub fn read_mcp_servers(path: &Path) -> std::io::Result<Option<BTreeMap<String, Value>>> {
+    let Some(root) = read_layer(path)? else {
+        return Ok(None);
+    };
+    let Some(servers) = root.get("mcpServers").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        servers
+            .iter()
+            .map(|(name, config)| (name.clone(), config.clone()))
+            .collect(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +320,27 @@ mod tests {
             path.display(),
             std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
         );
+    }
+
+    #[test]
+    fn read_mcp_servers_returns_raw_entries() {
+        let dir = std::env::temp_dir().join(format!("jack-mcp-cfg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join(".mcp.json");
+        std::fs::write(
+            &file,
+            r#"{"mcpServers":{"probe":{"command":"python3","args":["s.py"]},"sse1":{"type":"sse","url":"http://h/sse"}}}"#,
+        )
+        .unwrap();
+        let servers = read_mcp_servers(&file).unwrap().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers["probe"]["command"], "python3");
+        assert_eq!(servers["probe"]["args"][0], "s.py");
+        assert_eq!(servers["sse1"]["type"], "sse");
+        assert_eq!(servers["sse1"]["url"], "http://h/sse");
+        // a file with no `mcpServers` → None (not an empty map).
+        std::fs::write(&file, r#"{"other":1}"#).unwrap();
+        assert!(read_mcp_servers(&file).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
