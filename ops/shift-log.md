@@ -1074,3 +1074,35 @@ nothing: jack-spec owns spec pages, consumers report gaps rather than relaying.
 
 **M5 is 9/10** — only #78 remains, with the author run in !99 (armed). M6 3/8, M7 0/6, M8 seeded with
 #89. Armed auto-merge on !98 and !99, which had been left unarmed.
+
+## 02:50 — the M5 gate is a VACUOUS PASS: it scores agreement on absence
+
+I went into this sweep intending to push the architect to close #78, since its author run had merged
+and M5 had sat at 9/10 for two sweeps. Reading the artifact first changed the conclusion entirely.
+
+**`docs/evidence/m5-author-run/jack-screen.txt` on `main` is ZERO BYTES.** Jack launched and rendered
+no frame at all; the reference capture is 5808 bytes. And yet `report.md` scores **23 rows PARITY** —
+because every one of those rows reads *"reference: no, jack: no"*. The checklist is awarding
+**agreement on absence**. With an empty Jack capture that table cannot produce any other result: the
+gate looks 23-of-25 green precisely *because* Jack rendered nothing. The only honest rows are two
+GAPs (`main/composer-prompt`, `keys/shortcuts-hint`) and four UNCOVERED.
+
+This is the failure mode the gate rule exists to prevent, arriving in the shape of a passing report
+rather than a stub. Two corrections issued:
+
+1. **The harness needs a liveness precondition.** If the Jack capture is empty — or lacks at least
+   the banner and composer line — the run is **INVALID and must exit non-zero**, not scoreable. A
+   `no/no` row may count as parity only once the capture proves Jack rendered *something*. Asked for
+   it in `conformance/tools/m5_gate.sh` so no later milestone gate can repeat the trick.
+2. **M5 is genuinely not done, and the blocker is concrete:** `TuiUi` produces no output under the
+   pyte PTY harness. Gave jack-tui the suspect list in order — nothing drawn until the first event
+   arrives, a 0x0 or never-delivered terminal size yielding an empty ratatui viewport, the
+   alternate-screen buffer being captured separately from the primary one the harness reads, or the
+   draw landing before crossterm enters raw mode.
+
+**#89 re-verified, still red:** `cargo build` at the workspace root fails on `rustc 1.87.0`. CI stays
+green on its newer image, so the divergence persists.
+
+**Four of seven open MRs had been created with no merge-on-green armed** (!101, !102, !105, !106). I
+armed them. Asked the architect to make arming part of opening an MR — an unarmed MR waits for a
+human who is asleep.
