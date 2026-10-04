@@ -19,12 +19,17 @@ The stream-json mode is selected by `--output-format stream-json`, which (per
 `core/cli-surface.md` §3) is only valid together with `--print`. **A third requirement is not
 documented in `--help`: `--verbose` is mandatory.**
 
-**Observation (entrypoint, exact stderr):**
+**Observation (entrypoint, exact stderr + exit):**
 
 ```
-$ node dist/cli.mjs --print --output-format stream-json "hi"
+$ node dist/cli.mjs --print --output-format stream-json "hi"   # stdin closed
 Error: When using --print, --output-format=stream-json requires --verbose
+$ echo $?
+1
 ```
+
+(With stdin left open the process prints the diagnostic but does not exit promptly — closing
+stdin, as a non-interactive caller does, yields a clean `exit 1`.)
 
 **Observation (via the launcher):** `probe-reference.sh --print --output-format stream-json "hi"`
 exits **non-zero with empty stdout** — the launcher suppresses the CLI's stderr
@@ -34,7 +39,7 @@ failure: the diagnostic is on a suppressed stream.
 
 | Invocation (via launcher) | stdout | exit |
 |---|---|---|
-| `--print --output-format stream-json "hi"` | *(empty)* | non-zero |
+| `--print --output-format stream-json "hi"` | *(empty)* | 1 (stderr suppressed) |
 | `--print --verbose --output-format stream-json "hi"` | 3 JSONL lines (§2) | 0 |
 
 Fixtures: `stream-json-requires-verbose.meta.json`, `stream-json.meta.json`.
@@ -178,10 +183,10 @@ headless renderer must satisfy, which is a different thing.
 
 ## 7. Not reproduced / open questions
 
-- **Exact exit code without `--verbose`.** The entrypoint printed the `Error: …` line (§1) but the
-  probe was cut by a local `timeout` before the process exited, so the precise exit code is
-  **undetermined by observation** here (the launcher path yields non-zero + empty stdout). Do not
-  infer `1`.
+- **Exit code without `--verbose` — RESOLVED: `1`.** The entrypoint exits **1** with the `Error: …`
+  line on stderr and empty stdout (§1); the launcher path likewise exits `1` (stderr suppressed).
+  (An earlier note here called it "undetermined": the first probe left stdin open, so the process
+  did not exit promptly and a local `timeout` cut it — with stdin closed the exit is clean.)
 - **Interactive TUI rendering (no `-p`).** Running the reference with no args starts an
   interactive session (`core/cli-surface.md` §1) but renders to a **TTY**; without a terminal
   attached there is no observable frame output. Interactive rendering (streaming render, diffs,

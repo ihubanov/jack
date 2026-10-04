@@ -7,5 +7,5 @@
   "payload": "stream-json-requires-verbose.txt",
   "spec": "docs/spec/tui/stream-json.md §1",
   "reason": "Jack's `--output-format` surface (#16 clap skeleton) does not yet enforce the `stream-json <=> --print, --verbose` coupling. The reference diagnostic is the grading target.",
-  "notes": "Byte-exact stderr from the reference entrypoint: `node dist/cli.mjs --print --output-format stream-json \"hi\"`. Via the launcher (run.sh) this same invocation is invisible (empty stdout, non-zero exit) because the launcher suppresses the CLI's stderr — see core/cli-surface.md §7. The reference's exact exit code for this path was not captured (probe cut by a local timeout) — see spec §7."
+  "notes": "Byte-exact stderr from the reference entrypoint: `node dist/cli.mjs --print --output-format stream-json \"hi\"` -> stderr as in the payload, empty stdout, exit 1 (stdin closed). Via the launcher (run.sh) this same invocation is invisible (empty stdout, exit 1) because the launcher suppresses the CLI's stderr — see core/cli-surface.md §7. Expected exit_code for this case: 1."
 }
