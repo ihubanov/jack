@@ -52,10 +52,33 @@ if ! command -v "${JACK_CMD%% *}" >/dev/null 2>&1 && [ ! -x "${JACK_CMD%% *}" ];
 fi
 
 echo "-- running the same scripted session through both --"
+set +e
 python3 conformance/tools/side_by_side.py --run \
   --ref-cmd "$REF_CMD" --jack "$JACK_CMD" \
   --script conformance/tools/m5_script.txt \
   --outdir "$OUT"
+sb=$?
+set -e
+
+# --- Liveness precondition (issue #78) ---------------------------------------------------------
+# A gate that compares a BLANK Jack capture against a checklist of features NEITHER side shows
+# scores every `no/no` row as PARITY and reads 23-of-25 green while Jack rendered nothing
+# (observed: docs/evidence/m5-author-run/jack-screen.txt was 0 bytes, yet report.md scored 23
+# PARITY). Enforced here, at the gate entry point, so no later gate can repeat the trick: if either
+# capture is empty or lacks the composer line `❯`, the run is INVALID and must not be scoreable.
+JACK_SCREEN="$OUT/jack/screen.txt"
+REF_SCREEN="$OUT/reference/screen.txt"
+invalid() {
+  echo "INVALID: $1" >&2
+  echo "         the run is not scoreable — a no/no row may not count as parity when a side" >&2
+  echo "         rendered nothing, so #78 does not close on a blank capture." >&2
+  exit 3
+}
+[ -s "$REF_SCREEN" ] || invalid "reference capture is empty ($REF_SCREEN)"
+[ -s "$JACK_SCREEN" ] || invalid "Jack rendered no frame ($JACK_SCREEN is empty)"
+grep -q '❯' "$REF_SCREEN" || invalid "reference capture has no composer line (❯)"
+grep -q '❯' "$JACK_SCREEN" || invalid "Jack capture has no composer line (❯) — the main UI did not render"
+echo "liveness: OK — reference $(wc -c <"$REF_SCREEN") bytes, Jack $(wc -c <"$JACK_SCREEN") bytes; both show the composer."
 
 echo "-- artifacts: $OUT/reference/screen.txt, $OUT/jack/screen.txt, $OUT/report.md --"
 cat <<'NOTES'
@@ -72,3 +95,6 @@ cat <<'NOTES'
    2-part `A && B` (#72 §5.2); the general compound grammar is not established.
  - It is **not a unit test**: a scripted usability pass over rendered terminals, driving real turns.
 NOTES
+
+# Propagate the harness verdict: 0 = no parity gaps, 1 = parity gaps; INVALID already exited 3.
+exit "$sb"
