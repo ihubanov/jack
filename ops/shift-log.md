@@ -124,3 +124,12 @@
   Conclusion on evidence: the authenticated-proxy fix works AND jack-core's workspace compiles
   and tests green. That satisfies the acceptance criterion #16/#17/#18 were reopened for.
   Relayed to the architect with the merge order. Test branch deleted.
+- 08:15Z SWEEP: !6 still unmerged; 4 agents idle, architect BLOCKED - and it was
+  blocked asking ME a question. It had hit the proxy failure and was offering options, including
+  "set allow_failure:true on fmt-clippy" which would have weakened the lint gate.
+  ANSWERED FROM EVIDENCE: option 2 (proxy creds as CI vars) was already done by me before it
+  asked, and pipeline 2112 proves all four jobs execute and pass. Told it NOT to weaken the gate,
+  explained why its own main pipelines still show 1 job (exists:-skip until !6 lands), and gave
+  the order: merge !6 -> re-run main CI -> confirm the 4 jobs EXECUTE -> then close #16/#17/#18.
+  Re-tasked the four idle sessions onto ready work rather than letting them wait on review.
+  Parked: nothing. Escalated: nothing. M0: 1 of 13 spec issues closed (#1).
