@@ -334,3 +334,21 @@
   call executes end to end against the real gateway; #38 proved a DENIED one does not.
   Operator notified. Fleet idle; M2 (tool runtime + permissions) is next unless the operator
   redirects.
+
+## M2 — Tool runtime + permissions (started 2026-10-04T12:17Z)
+- Seeded 8 issues: #39 Read+Glob, #40 Grep (ripgrep crates), #41 Write+Edit, #42 WebFetch+Todo,
+  #43 permission model, #44 jack-sandbox v1, #45 M2 GATE (adversarial escape proof),
+  #46 tool-runtime conformance. Board ownership handed to the architect.
+- LOAD-SPREADING: M2 is mostly jack-tools' area, which would bottleneck exactly as review did in
+  M1. Asked the architect to push the built-in tools (#39-#42) to jack-core and jack-tui - the
+  Tool seam already exists, so they are mechanical against the M0 specs - and keep jack-tools on
+  #43/#44/#45 where its area knowledge actually matters.
+- THE M2 GATE IS A DIFFERENT KIND OF PROOF and I framed it that way to both the architect and
+  jack-tools: #33 and #38 proved something HAPPENS; #45 must prove something CANNOT happen.
+  Absence of an observed escape is not a confinement guarantee. Required: an enumerated
+  adversarial suite (path traversal, symlink escape, /proc and /dev reach-around, absolute-path
+  and $TMPDIR writes, process spawn, network egress) against the REAL sandbox, plus an explicit
+  list of escape classes NOT attempted. "No escape observed" must not close M2.
+- jack-spec keeps clean-room review and owns #46. Noted to it that tool BEHAVIOR is where
+  inference is most tempting ("I know how Read handles an offset") and that #46 turns the M0
+  corpus from documentation into enforcement - drift should fail the build, not pass quietly.
