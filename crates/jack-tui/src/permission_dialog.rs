@@ -97,7 +97,9 @@ impl PermissionDialog {
             body.push(format!("   {description}"));
         }
 
-        // The allow-always option names the project directory of the command (observed `tmp/`).
+        // The allow-always option names the command path's parent directory (verified
+        // path-derived: with cwd `/tmp/x` and command `touch /var/tmp/f`, the label shows
+        // `tmp/` — the path's parent — not the cwd). Falls back to "." when no absolute path.
         let dir = first_absolute_path_parent(&command).unwrap_or_else(|| ".".to_string());
         Self {
             header: format!("● Bash({command})"),
@@ -262,6 +264,23 @@ mod tests {
         assert_eq!(d.footer, "Esc to cancel · Tab to amend · ctrl+e to explain");
         assert!(d.body.iter().any(|l| l.contains("touch /tmp/jack-perm-probe-touched")));
         assert!(d.body.iter().any(|l| l.contains("Create empty probe file in /tmp")));
+    }
+
+    #[test]
+    fn bash_allow_always_dir_is_path_derived_not_cwd() {
+        // Captured with cwd `/tmp/x`: a command touching `/var/tmp/...` shows `tmp/` — the
+        // path's parent — not the cwd (`x`). Locks the derivation as path-based.
+        let req = PermissionRequest {
+            call_id: "c4".into(),
+            tool: "Bash".into(),
+            input: json!({"command": "touch /var/tmp/jack-perm-probe-var2"}),
+            reason: "not auto-approved".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert_eq!(
+            d.options[1],
+            "2. Yes, and always allow access to tmp/ from this project"
+        );
     }
 
     #[test]
