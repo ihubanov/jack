@@ -826,3 +826,78 @@
   Told jack-spec to rebase !74 (its own branch) and reminded it that provenance files must be
   rebased, never union-merged. Pushed jack-tools to commit its 3 uncommitted #76 files - with CI
   queueing 20 minutes, unpushed work cannot even begin being verified.
+
+## 23:12 — the three TUI MRs were one stack; CI cost cut confirmed
+
+**Collapsed a redundant MR stack.** `jack-tools/77-keybindings` contains `d671393` (#76),
+`a115148`+`ab5165a`+`ced36ec` (#75) and `9f1bb17` (#77) — a strict superset. !75 and !79 were
+therefore the same linear work opened three times: three pipelines, and three separate
+resolutions of the *same* conflict. Closed !75 and !79 as superseded by !81 (branches
+untouched, reopenable) and told jack-tools to rebase the one branch.
+
+**The conflicts are structural, not sloppiness.** Both conflicting paths have two concurrent
+owners inside one milestone:
+- `crates/jack-tui/src/tui.rs` — jack-tui landed #73/#74 there while jack-tools built #75/#76/#77.
+- `docs/provenance/tui.md` — the per-area split assumed **one appender per area**; `tui` has two.
+
+Asked the architect to publish an M5 file-ownership split and a provenance policy that survives
+two writers. Also flagged that `docs/provenance.md` still *says* the index keeps `merge=union`,
+which contradicts `.gitattributes` (where it was removed after it duplicated 75 rows).
+
+**Armed auto-merge on the clean MRs.** !72 and !74 now carry
+`merge_when_pipeline_succeeds=true`, so they land without a human the moment CI goes green.
+This removes the fleet's dominant failure mode (work finished, session idles on a result that
+already returned) for every MR that reaches `mergeable`.
+
+**The architect's CI cost cut landed and worked** (`800c023`, gating the feature jobs and the
+release build). Measured `queued_duration` on the newest pipelines: **359–558 s** against the
+16–21 min I measured before the change. The queue is no longer the binding constraint.
+
+**Board:** M4 10/13 closed (#67, #70, #71 open), M5 1/7. #67 is labelled `state::in-review` with
+no MR and nothing on `main` mentioning it — asked jack-core to either push it or correct the
+label. All five sessions were idle at sweep start and are working now; p2's prompt needed a
+resend (delivery silently dropped, the known 1-in-5).
+
+### Correction (23:20): #67 was not a board lie — my check window was too short
+
+jack-core pushed back with evidence and is right. #67 **was merged**: MR !67
+(`jack-tui/67-skill-loader`), merged 18:31, merge commit `f63f9063`, and `main` carries
+`crates/jack-skills/`. My `git log --oneline -14 origin/main | grep` window cut off at position
+14; the merge commit sits at **position 21**. The `state::in-review` label was not a lie, it was
+a closure the architect had not yet flipped (closure is architect-only per §10). #67 is closed
+as of this sweep.
+
+The lesson is jack-core's, and it generalises: **board checks must query MR state, not a shallow
+local log.** A truncated `git log` window reads exactly like absent work. Adopted for the sweep —
+the merged-MR-to-open-issue cross-check is now an API query.
+
+Also opened out of the previous entry: **#79 "Provenance: per-area files conflict under multiple
+writers"** — the architect turned the structural finding into a tracked issue rather than a note.
+
+## 23:40 — auto-merge proven; provenance is now the only thing failing MRs
+
+**The merge-on-green mechanism works unattended.** !74 merged by itself as `a4928ea` with no
+human merging it — the first MR this project has landed without a session or the architect
+clicking. Told the architect to arm it on every MR that reaches `mergeable` rather than polling.
+
+**Both of this sweep's MR failures are the same defect, now tracked as #79.** Neither is a code
+problem:
+- !72 (jack-core, #70): CI pipeline 2502 **green**, but the MR rotted to `conflict` at 134 min —
+  26 commits behind, conflicting in exactly one file, `docs/provenance/session.md`.
+- !81 (jack-tools, #75+#76+#77): the rebase I asked for **worked** — the `tui.rs` conflict is
+  gone and the permission dialog now lives in its own module. It fails on `fmt-clippy` alone,
+  pure rustfmt diffs (`permission_dialog.rs` 190/229/238/264, `tui.rs` 233/456/468).
+
+So the per-area provenance file is the single largest source of failed MRs right now: an
+append-only log that two owners append to conflicts at EOF every time `main` moves. Pushed the
+architect to land #79's policy this sweep rather than treat it as cleanup.
+
+**Last-mile stall hit three panes at once** (p1, p3, p4) — all three idle with
+`Background command "Poll ... " completed (exit code 0)` as their final line. The result was in
+hand in every case. This remains the fleet's dominant failure mode and it does not self-correct;
+each one needed telling that its own poll had already answered.
+
+**Delivery:** p3's prompt dropped on the first send and needed a resend (1 of 5 again).
+p2 hit 0% and auto-compacted; re-briefed it from the board afterwards, since the pane is not its
+state. jack-core reports a merge freeze was announced and `main` advanced 26 commits anyway —
+worth the architect's attention, though ops commits are part of that count.
