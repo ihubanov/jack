@@ -208,6 +208,11 @@ from the **first absolute path token in the command**, not the session cwd.
 - single mutating command → `Yes, and always allow access to <first-abs-path-parent>/ from this project`
 - compound command → `Yes, and allow access to <dir>/ and <command> commands`
 
+**Not reproduced:** only the **2-part `A && B`** compound case was observed. The **general compound
+grammar** — pipelines (`A | B`), `;`/`||` separators, and 3+ part compounds — is **not established**;
+the "rendered per command shape" rule above is the observed `A && B` instance, **not** a general
+grammar. Treat a generalized split rule as **best-effort** until captured.
+
 **Observation:** verified from the pyte frames (harness by jack-tools).
 
 **Observation:** fixtures `tui/pty/permission-dialog.txt` (Write) and `permission-dialog-bash.txt`.
