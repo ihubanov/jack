@@ -1,0 +1,17 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway runs through the logging forward-proxy: `-p \"Use the Read tool to read ./blue.png …\"`. Two runs: (A) default env (BEAST_SAGE_VISION_OFF=1); (B) env -u BEAST_SAGE_VISION_OFF.",
+  "banner_semantics": "[beast-sage] vision bridge OFF — decided by BEAST_SAGE_VISION_OFF=1. Images go to <model> as-is; if this endpoint refuses images, they are replaced with a 'vision is off' note from then on. To use the bridge, unset BEAST_SAGE_VISION_OFF.",
+  "run_A_default_vision_off": {
+    "tool_result_block": {"type": "tool_result", "content": [{"type": "image", "source": {"type": "base64", "data": "<png base64>", "media_type": "image/png"}}]},
+    "transcript_toolUseResult": {"type": "image", "file": {"base64": "<png base64>", "type": "image/png", "originalSize": 78}},
+    "note": "With the bridge OFF (default), the image is sent to the model AS-IS as a base64 image content block. The text-only gateway model received it but could not interpret it (it described the image as 'blank/white')."
+  },
+  "run_B_vision_on": {
+    "result": "the run failed with a model error",
+    "observed_side_effect": "$HOME/.cache/hunch/provision.log was created: 'provisioning on 127.0.0.1:<base-port> (<model>, ref v1.6.2)' + a git fetch of https://github.com/ihubanov/hunch",
+    "note": "Unsetting BEAST_SAGE_VISION_OFF makes the reference try to PROVISION the `hunch` vision-caption service (it pointed at the ANTHROPIC_BASE_URL override, so provisioning failed → model error). This confirms the bridge is gated by BEAST_SAGE_VISION_OFF and that enabling it engages the hunch vision service."
+  },
+  "not_reproduced": "The actual image→caption strip-and-replace at the send site was NOT observed — the bridge is disabled by default here, and enabling it requires a working hunch vision endpoint. What IS pinned: (a) the toggle + its banner semantics; (b) the default (off) behaviour (images sent raw); (c) that enabling it engages hunch provisioning."
+}
