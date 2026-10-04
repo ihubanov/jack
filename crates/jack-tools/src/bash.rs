@@ -1,0 +1,325 @@
+//! The `Bash` tool — run one shell command (issue #30).
+//!
+//! The single built-in the M1 walking skeleton needs. It runs `$SHELL -c <command>`, captures
+//! stdout/stderr and the exit code, and returns an [`Outcome`].
+//!
+//! ## Observed contract
+//!
+//! Behavior is pinned by `docs/spec/tools/bash-tool.md` §2 (issue #35): the command runs via
+//! the **user's profile shell** (`$SHELL`, default `/bin/bash`; `/bin/zsh` was observed on the
+//! reference host), and a successful call returns the structured `toolUseResult`
+//! `{stdout, stderr, interrupted, isImage, noOutputExpected}`. The model-facing shape (name,
+//! `command` required, `additionalProperties: false`) is from the captured `tools` array
+//! (`conformance/fixtures/tools/tools.json`, `docs/spec/tools/tool-set.md` §2).
+//!
+//! ## M1 scope / not yet reproduced
+//!
+//! - **Shell selection** is faithful (`$SHELL -c`, default `/bin/bash`); the fuller
+//!   **login-profile sourcing** ("environment initialized from the user's profile") is not yet
+//!   reproduced — noted, not silently dropped.
+//! - **stdout/stderr interleave** (§3.1): the combined capture is reproduced by concatenation
+//!   (stdout then stderr); the reference's exact `2>&1` ordering is not guaranteed.
+//! - `run_in_background` and `dangerouslyDisableSandbox` are **accepted** (they are in the
+//!   schema) but not yet acted on — background execution lands with the task system, and the
+//!   sandbox is not in the tool path yet (see `jack-sandbox`). Documented, not silently wrong.
+//! - A non-zero exit is returned as [`Outcome::Error`] (fed back to the model as a failed tool
+//!   call), which matches the observed `is_error: true` on a failed call; the exact failure
+//!   message shape is not byte-pinned here.
+
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::{Outcome, Tool, ToolContext};
+
+/// Default command timeout (matches the observed help text: `timeout` "up to 600000ms \
+/// (10 minutes). By default, your command will timeout after 120000ms (2 minutes).").
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+/// Maximum command timeout accepted.
+const MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// The `Bash` tool: executes one shell command and returns its output.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Bash;
+
+impl Bash {
+    /// A new `Bash` tool (stateless).
+    #[must_use]
+    pub fn new() -> Self {
+        Bash
+    }
+}
+
+#[async_trait]
+impl Tool for Bash {
+    fn name(&self) -> &str {
+        "Bash"
+    }
+
+    fn description(&self) -> &str {
+        "Executes a given shell command and returns its output (stdout, stderr, exit code)."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command"],
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The command to execute"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Clear, concise description of what this command does in active voice."
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": "Optional timeout in milliseconds (max 600000)"
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": "Set to true to run this command in the background."
+                },
+                "dangerouslyDisableSandbox": {
+                    "type": "boolean",
+                    "description": "Set to true to dangerously override sandbox mode and run commands without sandboxing."
+                }
+            }
+        })
+    }
+
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        let Some(command) = input.get("command").and_then(Value::as_str) else {
+            return Outcome::error("Bash: missing required `command`");
+        };
+        let timeout_ms = input
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .min(MAX_TIMEOUT_MS);
+        // `run_in_background` / `dangerouslyDisableSandbox`: accepted, not yet acted on (see
+        // the module note).
+        run(
+            command,
+            &ctx.cwd,
+            Duration::from_millis(timeout_ms),
+            &profile_shell(),
+        )
+    }
+}
+
+/// The shell the reference runs commands with: the user's profile shell — `$SHELL`, defaulting
+/// to `/bin/bash` (`docs/spec/tools/bash-tool.md` §2, issue #35; `/bin/zsh` observed).
+fn profile_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/bash".to_string())
+}
+
+/// Run a command through the profile shell (`$SHELL -c`), capturing output, with a wall-clock
+/// timeout.
+fn run(command: &str, cwd: &Path, timeout: Duration, shell: &str) -> Outcome {
+    let mut child = match Command::new(shell)
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return Outcome::error(format!("Bash: failed to spawn `sh`: {err}")),
+    };
+
+    // Drain both pipes on their own threads so a full pipe buffer can never deadlock the wait.
+    let mut out = child.stdout.take().expect("stdout piped");
+    let mut err = child.stderr.take().expect("stderr piped");
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    let t_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = out_tx.send(buf);
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err.read_to_end(&mut buf);
+        let _ = err_tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut interrupted = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    interrupted = true;
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => return Outcome::error(format!("Bash: wait failed: {err}")),
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&out_rx.recv().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_rx.recv().unwrap_or_default()).into_owned();
+    let _ = (t_out.join(), t_err.join());
+
+    if interrupted {
+        return Outcome::error(format!(
+            "Bash: command timed out after {}ms\n{stdout}{stderr}",
+            timeout.as_millis()
+        ));
+    }
+
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    // Spec §3.1: the reference folds stderr into the single captured output and leaves the
+    // `stderr` field empty. We concatenate stdout then stderr; a true `2>&1` interleave is not
+    // guaranteed (documented nuance, not silently assumed).
+    let merged = format!("{stdout}{stderr}");
+    if code == 0 {
+        Outcome::Ok {
+            content: merged.clone(),
+            data: Some(json!({
+                "stdout": merged,
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false,
+                "noOutputExpected": false
+            })),
+        }
+    } else {
+        // Spec §4: a non-zero exit surfaces only the exit code; the captured output is not
+        // surfaced in this simple form.
+        Outcome::error(format!("Exit code {code}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Outcome, Tool, ToolContext};
+    use std::path::PathBuf;
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "bash-test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_a_command_and_returns_stdout() {
+        let out = Bash
+            .call(json!({ "command": "printf 'hello-jack'" }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { content, data } => {
+                assert!(content.contains("hello-jack"), "content={content:?}");
+                let data = data.expect("structured data");
+                assert_eq!(data["stdout"], "hello-jack");
+                assert_eq!(data["stderr"], "");
+                assert_eq!(data["interrupted"], false);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stderr_is_merged_into_stdout() {
+        // Spec §3.1: both streams appear in the captured stdout; the `stderr` field is empty.
+        let out = Bash
+            .call(
+                json!({ "command": "printf 'o-line\\n'; printf 'e-line\\n' 1>&2" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let data = data.expect("structured data");
+                let stdout = data["stdout"].as_str().unwrap_or_default();
+                assert!(stdout.contains("o-line"), "stdout={stdout:?}");
+                assert!(stdout.contains("e-line"), "stdout={stdout:?}");
+                assert_eq!(data["stderr"], "");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_zero_exit_is_an_error() {
+        let out = Bash
+            .call(json!({ "command": "printf out; exit 3" }), &ctx())
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                // Spec §4: `content = "Exit code <N>"` (output not surfaced).
+                assert_eq!(message, "Exit code 3");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_command_is_an_error() {
+        let out = Bash.call(json!({}), &ctx()).await;
+        assert!(matches!(out, Outcome::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn schema_pins_the_required_command_property() {
+        let schema = Bash.schema();
+        assert_eq!(schema["required"][0], "command");
+        assert_eq!(schema["additionalProperties"], false);
+        let props = schema["properties"].as_object().unwrap();
+        for key in [
+            "command",
+            "description",
+            "timeout",
+            "run_in_background",
+            "dangerouslyDisableSandbox",
+        ] {
+            assert!(props.contains_key(key), "missing property {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_in_the_context_cwd() {
+        let dir = std::env::temp_dir();
+        let ctx = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "cwd".into(),
+        };
+        let out = Bash.call(json!({ "command": "pwd" }), &ctx).await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let stdout = data.unwrap()["stdout"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                // `/tmp` may be a symlink (e.g. /private/tmp); assert the resolved dir matches.
+                let want = std::fs::canonicalize(&dir).unwrap_or(PathBuf::from(&dir));
+                let got = std::fs::canonicalize(stdout.trim()).unwrap_or_default();
+                assert_eq!(got, want);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+}
