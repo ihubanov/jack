@@ -93,13 +93,16 @@ feature-live-transport:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-provider/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-provider/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
         echo "live-transport feature present — building + testing it"
         cargo build -p jack-provider --features live-transport
         cargo test  -p jack-provider --features live-transport
+        # The held-session acceptance (#96) drives the real `jack` binary against a local
+        # mock gateway — it needs the live transport compiled in, so it EXECUTES here.
+        cargo test  -p jack-cli --features live-transport
       else
         echo "live-transport feature not declared yet — skipping"
       fi

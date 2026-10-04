@@ -121,6 +121,45 @@ to stdout, exit 0. Fixture `cli-exit-codes.json` cases `version-long`/`version-s
 
 **Consequence for Jack:** accept both `-v` and `-V` (and `--version`) as version.
 
+### 3.2 Held session — `--print --input-format stream-json`
+
+`--input-format <format>` accepts `text` (default) or `stream-json`. Invalid choices and missing
+arguments use the standard commander diagnostics (§6):
+
+| Invocation | stderr (exact) | exit |
+|---|---|---|
+| `--input-format xml -p hi` | `error: option '--input-format <format>' argument 'xml' is invalid. Allowed choices are text, stream-json.` | 1 |
+| `--input-format` | `error: option '--input-format <format>' argument missing` | 1 |
+
+`stream-json` input **requires** `stream-json` output — the check is on `--output-format`, not on
+`--print` (a held session runs even without `-p`):
+
+| Invocation | stderr (exact) | exit |
+|---|---|---|
+| `--input-format stream-json` (any output format other than `stream-json`) | `Error: --input-format=stream-json requires output-format=stream-json.` | 1 |
+
+With both formats `stream-json`, the process becomes a **long-lived session**: it reads
+newline-delimited JSON user frames from stdin, runs a turn per frame, writes the `stream-json`
+event stream to stdout, and stays alive until stdin reaches EOF (then exits `0`). This is what the
+M6 peer gate (#82) drives.
+
+**Observed input frame** (one JSON object per line; `content` is a content-block array):
+
+```
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"…"}]}}
+```
+
+**Observed output framing** (two live turns): each turn emits its own frame group — one
+`system`/`init`, one `assistant`, one terminal `result`/`success` — and the `session_id` is stable
+across turns, so a second `system`/`init` leads every turn (not just the first). With
+`--replay-user-messages`, each stdin user frame is re-emitted before the turn's `assistant` as
+`{"type":"user","message":{…},"session_id":…,"parent_tool_use_id":null,"uuid":…,"timestamp":…,"isReplay":true}`.
+
+**Observation:** reference entrypoint, `--print --input-format stream-json --output-format
+stream-json --verbose --bare`, two user frames written to stdin, then stdin closed; stdout captured
+line-by-line. The stream-json payload shapes are `docs/spec/tui/stream-json.md`; reproduced by
+`crates/jack-cli/tests/held_session.rs`.
+
 ---
 
 ## 4. Commands (subcommands)
