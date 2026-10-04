@@ -1,0 +1,53 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway runs with --settings carrying overlapping permission rules; read transcript + result.permission_denials. Spec: docs/spec/perm/permission-model.md \u00a73.4",
+  "cases": [
+    {
+      "name": "allow-bare + deny-scoped",
+      "settings": {
+        "permissions": {
+          "allow": [
+            "Bash"
+          ],
+          "deny": [
+            "Bash(echo:*)"
+          ]
+        }
+      },
+      "command": "echo prec-A",
+      "is_error": true,
+      "tool_result_content": "Permission to use Bash with command echo prec-A has been denied.",
+      "permission_denials": [
+        {
+          "tool_name": "Bash",
+          "tool_use_id": "<id>",
+          "tool_input": {
+            "command": "echo prec-A",
+            "description": "Echo prec-A"
+          }
+        }
+      ],
+      "verdict": "scoped DENY wins over bare ALLOW"
+    },
+    {
+      "name": "deny-bare + allow-scoped",
+      "settings": {
+        "permissions": {
+          "allow": [
+            "Bash(echo:*)"
+          ],
+          "deny": [
+            "Bash"
+          ]
+        }
+      },
+      "command": "echo prec-B",
+      "is_error": true,
+      "tool_result_content": "<tool_use_error>Error: No such tool available: Bash</tool_use_error>",
+      "permission_denials": [],
+      "verdict": "bare DENY removes the tool; scoped ALLOW does not rescue it"
+    }
+  ],
+  "established": "deny > allow for an overlapping call; bare deny removes the tool"
+}
