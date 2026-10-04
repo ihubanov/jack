@@ -178,3 +178,13 @@
   it was finished; by artifact it had produced nothing.
   Told it the result was in and to commit/push/MR without pausing between steps.
   Parked: nothing. Escalated: nothing. M0 incomplete -> no operator notification yet.
+- 09:54Z SWEEP: the last-mile nudge worked - jack-tui committed and pushed #20, which
+  is now state::in-review with MR !25 open. M0 stands at 15/16 with #20 the only one left.
+  !25 verified on evidence before asking for review: pipeline 2187 green with build, conformance,
+  test and fmt-clippy all EXECUTING; changes are docs/spec/tui/stream-json.md, 7 fixtures under
+  conformance/fixtures/tui/ (each with a .meta.json) and provenance rows.
+  Asked the architect to review and, if it passes section 10, merge and close #20 - that is M0
+  complete. Also asked whether jack-core's three pushed branches are now all represented by
+  merged MRs or whether any work is still stranded unreviewed.
+  All 5 sessions idle, nothing blocked. Parked: nothing. Escalated: nothing.
+  M0 not yet complete -> no operator notification.
