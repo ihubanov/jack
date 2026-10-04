@@ -17,6 +17,8 @@
 //! - **Shell selection** is faithful (`$SHELL -c`, default `/bin/bash`); the fuller
 //!   **login-profile sourcing** ("environment initialized from the user's profile") is not yet
 //!   reproduced — noted, not silently dropped.
+//! - **stdout/stderr interleave** (§3.1): the combined capture is reproduced by concatenation
+//!   (stdout then stderr); the reference's exact `2>&1` ordering is not guaranteed.
 //! - `run_in_background` and `dangerouslyDisableSandbox` are **accepted** (they are in the
 //!   schema) but not yet acted on — background execution lands with the task system, and the
 //!   sandbox is not in the tool path yet (see `jack-sandbox`). Documented, not silently wrong.
@@ -186,32 +188,25 @@ fn run(command: &str, cwd: &Path, timeout: Duration, shell: &str) -> Outcome {
     }
 
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    // Spec §3.1: the reference folds stderr into the single captured output and leaves the
+    // `stderr` field empty. We concatenate stdout then stderr; a true `2>&1` interleave is not
+    // guaranteed (documented nuance, not silently assumed).
+    let merged = format!("{stdout}{stderr}");
     if code == 0 {
         Outcome::Ok {
-            content: content_of(&stdout, &stderr),
+            content: merged.clone(),
             data: Some(json!({
-                "stdout": stdout,
-                "stderr": stderr,
+                "stdout": merged,
+                "stderr": "",
                 "interrupted": false,
                 "isImage": false,
                 "noOutputExpected": false
             })),
         }
     } else {
-        let mut message = content_of(&stdout, &stderr);
-        message.push_str(&format!("\n(exit code {code})"));
-        Outcome::error(message)
-    }
-}
-
-/// Combine stdout and stderr the way the tool result carries them (stdout first, stderr if any).
-fn content_of(stdout: &str, stderr: &str) -> String {
-    if stderr.is_empty() {
-        stdout.to_string()
-    } else if stdout.is_empty() {
-        stderr.to_string()
-    } else {
-        format!("{stdout}\n{stderr}")
+        // Spec §4: a non-zero exit surfaces only the exit code; the captured output is not
+        // surfaced in this simple form.
+        Outcome::error(format!("Exit code {code}"))
     }
 }
 
@@ -247,14 +242,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stderr_is_merged_into_stdout() {
+        // Spec §3.1: both streams appear in the captured stdout; the `stderr` field is empty.
+        let out = Bash
+            .call(
+                json!({ "command": "printf 'o-line\\n'; printf 'e-line\\n' 1>&2" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { data, .. } => {
+                let data = data.expect("structured data");
+                let stdout = data["stdout"].as_str().unwrap_or_default();
+                assert!(stdout.contains("o-line"), "stdout={stdout:?}");
+                assert!(stdout.contains("e-line"), "stdout={stdout:?}");
+                assert_eq!(data["stderr"], "");
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn non_zero_exit_is_an_error() {
         let out = Bash
             .call(json!({ "command": "printf out; exit 3" }), &ctx())
             .await;
         match out {
             Outcome::Error { message } => {
-                assert!(message.contains("out"), "message={message:?}");
-                assert!(message.contains("exit code 3"), "message={message:?}");
+                // Spec §4: `content = "Exit code <N>"` (output not surfaced).
+                assert_eq!(message, "Exit code 3");
             }
             other => panic!("expected Error, got {other:?}"),
         }
