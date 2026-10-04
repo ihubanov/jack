@@ -367,3 +367,25 @@
   model FIRST so the adversarial suite has something to be graded against, rather than letting
   #45 define its own scope and then declare itself complete against it.
   Parked: nothing. Escalated: nothing. No action needed this sweep.
+- 12:52Z SWEEP (M2): 1 of 10 closed, 5 MRs open (!41 spec-first behavior, !42
+  WebFetch+Todo, !43 jack-sandbox v1 Landlock+seccomp, !44 THE M2 GATE, !45 Write+Edit). Team
+  added #48 (engage the namespace layer) as honest follow-up scoping.
+  THE GATE (!44) IS STRONG ON CONTENT: 12 attacks across 6 classes, ALL DENIED, 0 ALLOWED; the
+  suite FAILS on any ALLOWED so it is a gate not a report; each attack crafted so success implies
+  escape; mechanism named per attack (landlock vs seccomp); and the mandatory "classes NOT
+  attempted" disclosure is present. It also states openly that namespace isolation is NOT tested
+  because this host denies unprivileged uid/gid mapping (EPERM), leaving Landlock+seccomp as the
+  only enforcement - tracked as #48.
+  BUT I FOUND A GAP AND VERIFIED IT: the escape suite DOES NOT RUN IN CI on that branch. main has
+  a feature-linux-sandbox job (from !43); the gate's branch jack-tools/45-escape-suite is 6
+  commits BEHIND main and contains ZERO occurrences of it, so !44's pipeline ran only
+  build/conformance/feature-live-transport/test/fmt-clippy. The proof is therefore a one-time
+  local assertion on the author's host, not an enforced property.
+  This matters because of the author's OWN caveat - "the CI container may differ". If CI grants
+  unprivileged uid/gid mapping, namespaces WILL engage there and the confinement story differs
+  from the documented one. That difference should be recorded, not averaged away.
+  ANSWERED: told jack-tools to merge main into the branch and confirm feature-linux-sandbox
+  actually EXECUTES (the job is conditional on cargo metadata, so it can silently skip), and
+  report what the suite says IN CI including whether namespaces engaged. Told the architect NOT
+  to merge !44 until the suite has run in CI.
+  Parked: nothing. Escalated: nothing.

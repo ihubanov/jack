@@ -1,0 +1,250 @@
+//! The `Edit` tool (issue #41).
+//!
+//! Implements `docs/spec/tools/edit-write.md` §1–§2: an exact string replacement, gated by the
+//! read-before-edit precondition (the shared [`ReadLedger`](crate::ledger::ReadLedger)). The
+//! three error strings and the success string are **byte-exact** (spec §4).
+//!
+//! ## Not byte-pinned here
+//!
+//! `structuredPatch`'s exact `lines` for multi-hunk edits is un-established (spec §5); a
+//! single-hunk best-effort is emitted. `replace_all: true` shape and overlapping matches are
+//! open.
+
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+use crate::ledger::{self, ReadLedger};
+use crate::{Outcome, Tool, ToolContext};
+
+const NOT_READ: &str =
+    "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
+
+/// The `Edit` tool.
+pub struct Edit {
+    ledger: ReadLedger,
+}
+
+impl Edit {
+    /// A new `Edit` tool sharing the session read-ledger.
+    #[must_use]
+    pub fn new(ledger: ReadLedger) -> Self {
+        Self { ledger }
+    }
+}
+
+#[async_trait]
+impl Tool for Edit {
+    fn name(&self) -> &str {
+        "Edit"
+    }
+
+    fn description(&self) -> &str {
+        "Performs exact string replacements in files. You must Read the file first; the edit \
+         fails if old_string is not unique (use replace_all) or not found."
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["file_path", "old_string", "new_string"],
+            "properties": {
+                "file_path": { "type": "string", "description": "The absolute path to the file to modify" },
+                "old_string": { "type": "string", "description": "The text to replace" },
+                "new_string": { "type": "string", "description": "The text to replace it with (must be different from old_string)" },
+                "replace_all": { "type": "boolean", "default": false, "description": "Replace all occurrences of old_string (default false)" }
+            }
+        })
+    }
+
+    async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
+        let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
+            return Outcome::error("Edit: missing required `file_path`");
+        };
+        let Some(old_string) = input.get("old_string").and_then(Value::as_str) else {
+            return Outcome::error("Edit: missing required `old_string`");
+        };
+        let Some(new_string) = input.get("new_string").and_then(Value::as_str) else {
+            return Outcome::error("Edit: missing required `new_string`");
+        };
+        let replace_all = input
+            .get("replace_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let path = PathBuf::from(file_path);
+        if !ledger::has(&self.ledger, &path) {
+            return Outcome::error(NOT_READ);
+        }
+        let original = match std::fs::read_to_string(&path) {
+            Ok(original) => original,
+            Err(err) => return Outcome::error(format!("Edit: {file_path}: {err}")),
+        };
+
+        let count = original.matches(old_string).count();
+        if count == 0 {
+            return Outcome::error(format!(
+                "<tool_use_error>String to replace not found in file.\nString: {old_string}</tool_use_error>"
+            ));
+        }
+        if count > 1 && !replace_all {
+            return Outcome::error(format!(
+                "<tool_use_error>Found {count} matches of the string to replace, but replace_all is false. \
+                 To replace all occurrences, set replace_all to true. To replace only one occurrence, please \
+                 provide more context to uniquely identify the intended match.</tool_use_error>"
+            ));
+        }
+
+        let updated = if replace_all {
+            original.replace(old_string, new_string)
+        } else {
+            original.replacen(old_string, new_string, 1)
+        };
+        if let Err(err) = std::fs::write(&path, &updated) {
+            return Outcome::error(format!("Edit: {file_path}: {err}"));
+        }
+
+        // Best-effort single-hunk patch (exact multi-hunk `lines` are un-pinned, spec §5).
+        let line_no = original
+            .find(old_string)
+            .map(|idx| original[..idx].matches('\n').count() + 1)
+            .unwrap_or(1);
+        Outcome::Ok {
+            content: format!("The file {file_path} has been updated successfully."),
+            data: Some(json!({
+                "filePath": file_path,
+                "oldString": old_string,
+                "newString": new_string,
+                "originalFile": original,
+                "structuredPatch": [{
+                    "oldStart": line_no, "oldLines": 1, "newStart": line_no, "newLines": 1,
+                    "lines": [format!("-{old_string}"), format!("+{new_string}")]
+                }]
+            })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::new_ledger;
+    use std::io::Write;
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            call_id: "edit-test".into(),
+        }
+    }
+
+    fn file(name: &str, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("jack-edit-{}-{name}", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(contents.as_bytes()).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn edit_without_a_prior_read_is_refused() {
+        let path = file("unread", "present\n");
+        let edit = Edit::new(new_ledger());
+        let out = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "changed" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(message, NOT_READ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        // The file is untouched.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "present\n");
+    }
+
+    #[tokio::test]
+    async fn exact_match_after_read_succeeds() {
+        let path = file("ok", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let edit = Edit::new(ledger);
+        let out = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "now-present" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert_eq!(
+                    content,
+                    format!("The file {} has been updated successfully.", path.display())
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "now-present\n");
+    }
+
+    #[tokio::test]
+    async fn absent_old_string_fails_the_documented_way() {
+        let path = file("absent", "present\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "zzz", "new_string": "y" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => assert_eq!(
+                message,
+                "<tool_use_error>String to replace not found in file.\nString: zzz</tool_use_error>"
+            ),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        // Nothing written.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "present\n");
+    }
+
+    #[tokio::test]
+    async fn non_unique_without_replace_all_fails() {
+        let path = file("dup", "x\nx\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "x", "new_string": "y" }),
+                &ctx(),
+            )
+            .await;
+        match out {
+            Outcome::Error { message } => {
+                assert!(message.contains("Found 2 matches"), "{message}");
+                assert!(message.contains("replace_all is false"), "{message}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_all_replaces_every_occurrence() {
+        let path = file("replaceall", "x\nx\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "x", "new_string": "y", "replace_all": true }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "y\ny\n");
+    }
+}
