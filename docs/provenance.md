@@ -26,6 +26,8 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | Unrecognized first token is treated as a **prompt** (runs a turn, exit 0) — not a parser error | executed `frobnicate` (nondeterministic model stdout) | §2 | `cli-exit-codes.json` (`unknown-subcommand`) |
 | 2026-10-04 | The `run.sh` launcher **suppresses the CLI's stderr**; the entrypoint is the oracle for parser diagnostics | compared `probe-reference.sh --badflag` vs direct entrypoint | §7 | `cli-exit-codes.json` |
 | 2026-10-04 | Reference advanced from pinned `a0e912ac` to running `77c0428`; `reference.lock` re-pinned | `--version` stamp + `git rev-parse HEAD` (metadata) | §8 | `cli-exit-codes.json` meta |
+| 2026-10-04 | `Tool` trait seam (name/description/schema/call→Outcome), `ToolContext`, `ToolSet` — **no behavior**, Jack's own design (plan §5 names `Tool` as a seam) | Design, not observed — reproduces no reference behavior, so no fixture is owed at the seam; per-tool behavior is captured at M2 | — | — |
+| 2026-10-04 | Permission model shape (`Decision` allow/deny/ask, `WorkspaceTrust`, `PermissionRule`, `DangerousPattern`, `PermissionEngine`) — **no behavior**, Jack's own design (plan §3/§5) | Design, not observed — matching/pattern semantics are engine behavior, captured at M2 | — | — |
 
 ## Attribution
 
