@@ -200,3 +200,10 @@
   pipeline 2187 result (build/conformance/test/fmt-clippy all executed, all success), and told
   it to merge !25 and close #20 WITHOUT arming another poll. Watching for the merge.
   Parked: nothing. Escalated: nothing. M0 still 15/16 -> no operator notification yet.
+- 10:15Z *** M0 COMPLETE - 16 of 16 closed, verified on artifacts. ***
+  Final: !25 merged (merge commit aaad1e1de755), #20 closed. No M0 issue left open.
+  On main: 17 Rust source files, 13 spec pages, 74 conformance fixtures, 92 provenance rows -
+  every row citing an EXECUTION of the reference, never its source. Clean-room discipline held
+  end to end under throughput.
+  The architect merged only after I told it its own background poll had already returned; that
+  was the second last-mile stall of the shift. Operator notified.
