@@ -135,19 +135,22 @@ conformance:
   rules:
     - exists: ["conformance/**/*"]
   script:
-    # Build the conformance binary WITH the gated tool features, so every built-in (incl.
-    # Grep + WebFetch, which are feature-gated OFF in the local-1.87 default) is present for
-    # `jack --invoke-tool`. CI's toolchain (1.98) handles the heavy deps fine.
-    - cargo build -p jack-cli --features grep-tool,webfetch
+    # Build the conformance binary WITH all features, so every built-in (incl. Grep + WebFetch,
+    # feature-gated OFF in the local-1.87 default) is present for `jack --invoke-tool`.
+    # `--all-features` (not hardcoded names) enables whatever gated features exist, so a
+    # branch that introduces a new gate isn't blocked by the CI referencing a feature main
+    # doesn't have yet. Feature unification across the workspace gives jack-cli's binary the
+    # gated jack-tools features. CI's 1.98 toolchain handles the heavy deps.
+    - cargo build --workspace --all-features
     - JACK_BIN=target/debug/jack bash conformance/run.sh
 
 build:
   extends: .cargo-job
   stage: build
   script:
-    # Build the SHIPPED binary with the gated tool features enabled (only the local dev
-    # default stays lean, to keep the fleet's 1.87 build green).
-    - cargo build --release -p jack-cli --features grep-tool,webfetch
+    # Build the SHIPPED binary with all features enabled (only the local dev default stays
+    # lean, to keep the fleet's 1.87 build green).
+    - cargo build --release --workspace --all-features
   artifacts:
     # Scope the artifact to the BINARY, not the whole release tree — `target/release/` grew
     # past the coordinator's upload limit once jack-mcp pulled reqwest/rustls/hyper, failing
