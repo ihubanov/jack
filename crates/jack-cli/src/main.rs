@@ -61,6 +61,10 @@ struct Cli {
     #[arg(long = "input", value_name = "json", hide = true)]
     input: Option<String>,
 
+    /// MCP servers: a JSON object or file with an `mcpServers` map (docs/spec/core/cli-surface.md §3).
+    #[arg(long = "mcp-config", value_name = "configs")]
+    mcp_config: Option<String>,
+
     /// The prompt to run. A leading non-option token is a prompt, not a subcommand (§2).
     prompt: Option<String>,
 }
@@ -100,16 +104,17 @@ async fn run(cli: Cli) -> ExitCode {
     };
     let format = cli.output_format.clone().unwrap_or_else(|| "text".into());
     let model = cli.model.clone();
+    let mcp_config = cli.mcp_config.clone();
 
     #[cfg(feature = "live-transport")]
     {
         let _ = cli.print;
-        turn::run_turn(&prompt, &format, model.as_deref()).await
+        turn::run_turn(&prompt, &format, model.as_deref(), mcp_config.as_deref()).await
     }
 
     #[cfg(not(feature = "live-transport"))]
     {
-        let _ = (prompt, format, model, cli.print);
+        let _ = (prompt, format, model, cli.print, mcp_config);
         eprintln!(
             "error: this build was compiled without the live provider transport; \
              rebuild with `--features live-transport`"

@@ -1,0 +1,62 @@
+{
+  "issue": "#55 — M3 gate: an existing MCP server works unmodified",
+  "server": "@modelcontextprotocol/server-everything (fetched via `npx -y`) — a REAL, pre-existing third-party MCP server, NOT written for this test",
+  "transport": "stdio, selected from `--mcp-config` (config-driven)",
+  "topology": "jack -p <prompt> --mcp-config '{\"mcpServers\":{\"everything\":{...}}}' --output-format json  (against the live ANTHROPIC_BASE_URL gateway)",
+  "prompt": "Use the MCP tool mcp__everything__echo to echo exactly this text: hello-from-mcp",
+  "note": "One real model turn invoking one MCP tool, its result fed back through the Tool trait. Model prose + tool-call id vary per run; re-run `bash ops/m3-mcp-gate.sh` for a fresh capture. What this does NOT cover is listed in the MR: only the stdio transport is wired at M3, MCP tools are advertised directly (the reference defers them behind find_tools, M4), and self-written probe servers are excluded by design.",
+  "transcript": {
+    "type": "result",
+    "subtype": "success",
+    "outcome": "EndTurn",
+    "num_turns": 2,
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "Text": {
+              "text": "Use the MCP tool mcp__everything__echo to echo exactly this text: hello-from-mcp"
+            }
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "ToolUse": {
+              "id": "chatcmpl-tool-884294d6051f0b7e",
+              "name": "mcp__everything__echo",
+              "input": {
+                "message": "hello-from-mcp"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": [
+          {
+            "ToolResult": {
+              "tool_use_id": "chatcmpl-tool-884294d6051f0b7e",
+              "content": "Echo: hello-from-mcp",
+              "is_error": false
+            }
+          }
+        ]
+      },
+      {
+        "role": "assistant",
+        "content": [
+          {
+            "Text": {
+              "text": "The MCP tool echoed back: `hello-from-mcp`"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
