@@ -1,0 +1,17 @@
+# Raw peering-socket traffic observed by connecting a plain UDS client to a live
+# reference session's messaging socket (/tmp/claude-local-1000/3771404.sock).
+# Frames are newline-delimited JSON objects each carrying a `type` field.
+# Format:  >>> <bytes sent>     <<< <bytes received>
+
+# On connect the server sends NO greeting (empty read).
+
+>>> {"type":"ping"}
+<<< {"type":"pong"}
+
+>>> {"type":"hello","from":"probe","to":"3771404"}
+<<< {"type":"receipt","status":"error","reason":"unrecognised frame"}
+
+# Candidate type names tested (all answered the same 'unrecognised frame' receipt —
+# none are real frame types): message,msg,send,deliver,peer,handshake,hello,announce,
+# list,list-peers,who,whoami,identity,register,peer-message,dm,direct,envelope,frame,reply,ack
+# => the only frames the server accepts here are `ping` (-> pong) and the receipt it returns.
