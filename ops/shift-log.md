@@ -291,3 +291,16 @@
   !35 and drive #38, and told jack-tools that #38 is the mirror of #33 - #33 proved an ALLOWED
   call executes; #38 must prove a DENIED one does not, against a real model call.
   All 5 sessions were idle. Parked: nothing. Escalated: nothing. No ntfy - M1 not yet complete.
+- 11:51Z SWEEP (M1): 21 of 22. !38 (the #38 deny-proof) is OPEN and GREEN while all
+  five sessions sit idle - the last-mile stall, this time with the architect on a green MR.
+  Verified !38 independently before nudging: pipeline 2248 SUCCESS, all five jobs EXECUTED.
+  Content is the proper mirror of the #33 allow-gate - a REAL model-issued Bash tool_use against
+  the live gateway, REFUSED by the permission gate (JACK_PERM_DENY=Bash via the merged
+  RulesEngine + turn.rs hook), sentinel file NOT created so the tool demonstrably did not run,
+  denied tool_result with is_error, runnable ops/deny-proof.sh, captured turn in
+  conformance/fixtures/e2e/m1-deny-turn.json, provenance row in docs/provenance/perm.md.
+  Told the architect the result is in hand and to merge + close #38, and to apply the same rigour
+  it used on #33: re-run independently rather than trusting the author's capture, and state in the
+  closure note what the proof does NOT cover.
+  Watching for the close; will ntfy the operator when M1 hits 22/22.
+  Parked: nothing. Escalated: nothing.
