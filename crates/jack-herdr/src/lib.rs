@@ -35,6 +35,7 @@
 #![deny(missing_docs)]
 
 pub mod hub;
+pub mod server;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

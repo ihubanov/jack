@@ -23,3 +23,9 @@ Observation-backed provenance for the **herdr** area (spec: `docs/spec/herdr/`).
 |---|---|---|---|---|
 | 2026-10-05 | `jack-herdr::hub` — the **seq/replay** core (§6): `seq` monotonic+gapless; the **high-water mark** is `max(seq)` of buffered seq'd frames and is **not** a cursor; `replay_from(N)` returns buffered seq'd frames with `seq > N`; only seq'd frames (`frame`, permission/question request/resolved) are buffered — `ready`/`participants`/`error`/`bye` are not; the buffer is bounded (oldest evicted) | Implements the observed replay windows: `from_seq=0` → seq 1..8, `from_seq=6` → seq 7,8 (`herdr/agent-stream-hitl.log`); reference-client conformance marks `ready.seq` a high-water mark | `docs/spec/herdr/pane-protocol.md` §6 | `herdr/agent-stream-hitl.log` |
 
+# Provenance — herdr — #87 AF_UNIX server
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-05 | `jack-herdr::server` — the AF_UNIX `herdr-agent-stream/1` **producer** (#87): binds a `0600` `SOCK_STREAM` socket and accepts subscribers; each connection's first frame is the client's **`hello`** (§10 — no server greeting), then the server sends **`ready`** (`seq` = **high-water mark**, §6), replays held frames with `seq > from_seq`, and streams live `frame`s; `Producer::publish` assigns `seq`, buffers for replay (the [`hub`]) and fans out; the socket is removed on drop. Read-only render path only — client `say`/`interrupt`/HITL replies are a follow-up slice | Built to the observed wire (`docs/spec/herdr/pane-protocol.md` §3–§7, §10); the reference **producer** is not reproduced (§9). Verified by in-crate tests over a real unix socket: hello → ready → live frame; `from_seq=6` replays `seq 7,8`; mode `0600` + unlink-on-drop | `docs/spec/herdr/pane-protocol.md` §3–§7, §10 | `herdr/agent-stream-frames.log`, `herdr/agent-stream-hitl.log` |
+
