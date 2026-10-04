@@ -19,16 +19,21 @@ harness; the **Architect runs the gate**.
 # harness self-check (no binaries needed) — proves the checklist matches the spec text
 python3 conformance/tools/side_by_side.py --self-test
 
-# the live gate (Architect): reference vs Jack on the same scripted session
-python3 conformance/tools/side_by_side.py --run \
-    --reftree /media/data/fun-noSync/tools/claude-local \
-    --jack target/debug/jack \
-    --outdir conformance/out/m5
+# the live gate (Architect), one command — reference vs Jack on the same scripted session
+ANTHROPIC_BASE_URL=http://127.0.0.1:PORT/v1 conformance/tools/m5_gate.sh
 ```
 
-`--run` writes `conformance/out/m5/reference/screen.txt`, `.../jack/screen.txt`, and
-`report.md` (per-item reference/jack/verdict). It exits non-zero if the reference shows a covered
-item that Jack does not (**parity gap**).
+`m5_gate.sh` builds Jack (override `JACK_BUILD_CMD`), preflights the Jack command, runs the
+side-by-side, and prints the **not-covered** list. It writes `conformance/out/m5/reference/screen.txt`,
+`.../jack/screen.txt`, and `report.md` (per-item reference/jack/verdict); it exits non-zero if the
+reference shows a covered item that Jack does not (**parity gap**).
+
+### Dependencies to RUN the gate (both must land first)
+1. **M5 widgets** — #75 (permission dialog) / #76 / #77 — all in `!81`.
+2. **A Jack interactive (no-`-p`) launch path.** Today `crates/jack-cli/src/main.rs` returns
+   `ExitCode::SUCCESS` on the no-prompt path *without starting the TUI* (its own comment: "the
+   interactive (no-`-p`) path is the TUI's, not yet built"). Until jack-cli wires `TuiUi`, the Jack
+   side launches nothing and the gate will report every item as a gap. Owner: jack-core.
 
 ## What this gate does **not** cover (say so, don't infer)
 
