@@ -1,0 +1,36 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "reference entrypoint, controlled config home + cwd; a PreToolUse command hook reads stdin and prints a decision JSON on stdout. Spec: docs/spec/hooks/hook-events.md \u00a78",
+  "deny_contract": {
+    "hook_stdout": "{\"decision\":\"block\",\"reason\":\"<text>\"}",
+    "effect": "the tool call is BLOCKED (does not run); the model's tool_result is is_error:true with content = the `reason` string",
+    "example": {
+      "call": "Bash echo hook66-test",
+      "hook_stdout": "{\"decision\":\"block\",\"reason\":\"blocked-by-hook66\"}",
+      "tool_result": {
+        "is_error": true,
+        "content": "blocked-by-hook66"
+      }
+    }
+  },
+  "pre_tool_use_stdin_payload": {
+    "session_id": "<uuid>",
+    "transcript_path": "<cfg>/projects/<slug>/<uuid>.jsonl",
+    "cwd": "<cwd>",
+    "permission_mode": "bypassPermissions",
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "echo hook66-test",
+      "description": "Echo test string"
+    },
+    "tool_use_id": "<id>"
+  },
+  "not_reproduced": [
+    "allow/modify decision strings",
+    "PostToolUse add-context",
+    "fail-open on non-zero exit / timeout",
+    "matcher grammar"
+  ]
+}

@@ -156,3 +156,38 @@ pinned here.
 - **SessionStart `source` values** beyond `"startup"` (e.g. resume/clear/compact).
 - **`--bare`** is documented (`cli-surface.md` §3) to "skip hooks"; the skip behaviour is not
   separately re-observed here.
+
+---
+
+## 8. Control contract — a PreToolUse hook can **block** a tool call *(observed, #66)*
+
+A **`PreToolUse`** command hook may emit a decision JSON on **stdout** to block the call. Observed
+with a hook `python3 hook.py` (configured under `hooks.PreToolUse`) that printed:
+
+```json
+{"decision":"block","reason":"blocked-by-hook66"}
+```
+
+For a `Bash` call (`echo hook66-test`):
+
+- the tool **did not run** — the model's `tool_result` was `is_error: true`, **content = the
+  `reason` string** (`"blocked-by-hook66"`);
+- the model reported: *"The command was **blocked** … a `PreToolUse:Bash` hook intercepted the call
+  and returned the error `blocked-by-hook66`"*.
+
+So the **deny schema is `{"decision":"block","reason":"<text>"}`**, and the `reason` becomes the
+tool_result content the model sees.
+
+**PreToolUse stdin payload (observed, confirms §3):**
+```json
+{"session_id":"…","transcript_path":"…","cwd":"…","permission_mode":"bypassPermissions",
+ "hook_event_name":"PreToolUse","tool_name":"Bash",
+ "tool_input":{"command":"echo hook66-test","description":"Echo test string"},
+ "tool_use_id":"chatcmpl-tool-…"}
+```
+
+**Observation:** fixture `hooks/hook-control.json`.
+
+**Not reproduced (still §7):** the **allow/modify** decision strings (a non-block decision — e.g.
+what an approving hook emits), **PostToolUse add-context**, **fail-open** on a non-zero exit /
+timeout, and the **`matcher`** grammar.
