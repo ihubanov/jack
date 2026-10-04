@@ -273,3 +273,21 @@
   passes by luck is worse than one that fails; jack-tui -> activate its own stream-json fixtures
   through the new conformance driver, or say so and stand by rather than invent work.
   Parked: nothing. Escalated: nothing.
+- 11:32Z SWEEP (M1): 21 of 22 closed. THE M1 GATE (#33) IS MET, and met properly.
+  The architect closed it on an INDEPENDENT live run rather than the author's transcript:
+  real endpoint (ANTHROPIC_BASE_URL=172.30.40.9:9510, DeepSeek-V4.1-Flash-NVFP4), binary built
+  with --features live-transport, EXIT=0, exactly one Bash tool_use (echo jack-m1-gate) that
+  ACTUALLY RAN, tool_result matched by tool_use_id and fed back (is_error:false), outcome EndTurn,
+  num_turns 2, subtype success, pipeline 2238 green on all six jobs. m1_gate.rs pins the shape in
+  CI with fixtures via include_str!, not hardcoded.
+  AND IT NAMED ITS OWN LIMITS: "the vLLM no-tool-use-in-stream quirk DID NOT FIRE on this run ...
+  the StreamedToolCallLost retry path is therefore NOT exercised by this gate - it remains a
+  defensive backstop. No silent 'coverage' is implied." That is exactly the pass-by-luck trap I
+  warned about last sweep, and the architect closed it off unprompted.
+  Also landed: !33, so main's provenance index is back to 0 stray rows - the union-driver
+  regression is fully cleared.
+  CORRECTED THE ARCHITECT: it wrote "M1 complete", but #38 (live permission deny-proof, real
+  model call) is still open and !35 (minimal RulesEngine) unmerged. M1 is 21/22. Told it to merge
+  !35 and drive #38, and told jack-tools that #38 is the mirror of #33 - #33 proved an ALLOWED
+  call executes; #38 must prove a DENIED one does not, against a real model call.
+  All 5 sessions were idle. Parked: nothing. Escalated: nothing. No ntfy - M1 not yet complete.
