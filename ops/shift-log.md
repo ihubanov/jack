@@ -42,3 +42,12 @@
   this project. Judgement: all five sessions are one sanctioned team with identical permissions
   working one repo in isolated worktrees, so peer-initiated writes escalate nothing - this is not
   permission laundering, it is intra-team coordination I explicitly asked them to do.
+- 06:54Z SWEEP: 3 MRs open (!1 Ui trait, !2 CLI-surface spec #1, !3 Tool/perm
+  skeleton), 6 commits, 3 branches pushed, CI green (2074). 2 issues closed (both mine from
+  setup) - no M0 issue closed yet.
+  Unblocked: jack-core (edit confirm - still on pre-fix config until it restarts), jack-tools
+  (cross-session peer-write floor; settings now say allow, takes effect on restart).
+  Answered from the plan: told jack-architect that reviewing the 3 MRs is now the bottleneck and
+  gave it the section-10 Definition of Done to judge against; told jack-spec to claim the next
+  M0 spec issue while !2 is in review.
+  Parked: nothing. Escalated: nothing.
