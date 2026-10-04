@@ -1,0 +1,27 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "read-only inspection of an established settings.json (data file), plus --settings JSON accepted by the reference entrypoint",
+  "note": "The settings.json `hooks` schema, observed from a live settings.json and from hooks the reference itself uses.",
+  "schema": {
+    "hooks": {
+      "<EventName>": [
+        {
+          "hooks": [
+            { "type": "command", "command": "<shell command>", "timeout": "<seconds, optional>" }
+          ]
+        }
+      ]
+    }
+  },
+  "observed_event_names_in_use": ["SessionStart", "SessionEnd"],
+  "observed_entry_shore": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "bash \"<reference>/hooks/housekeeping/register.sh\"", "timeout": 10}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": "bash \"<reference>/hooks/housekeeping/deregister.sh\"", "timeout": 8}]}]
+  },
+  "notes": [
+    "A command hook receives the event payload as JSON on stdin.",
+    "The outer array element ({hooks:[...]}) is the matcher container; a `matcher` key for tool-scoped events is not exercised here.",
+    "Hook entries may carry a `timeout` in seconds."
+  ]
+}
