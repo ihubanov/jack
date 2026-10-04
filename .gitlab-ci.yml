@@ -58,11 +58,15 @@ test:
   script:
     - cargo test --workspace
 
+# The conformance gate (§13, required): replay the golden fixtures. Kept independent of
+# `.cargo-job` so its rule is not entangled with the Cargo.toml guard, and matched with a
+# file glob — a bare `conformance/` directory pattern does not match, which silently
+# dropped this gate from the pipeline. Runs whenever the fixture suite exists.
 conformance:
-  extends: .cargo-job
+  image: rust:1-bookworm
   stage: conformance
   rules:
-    - exists: [conformance/]
+    - exists: ["conformance/**/*"]
   script:
     - bash conformance/run.sh
 
