@@ -555,3 +555,21 @@
   Also assigned idle capacity: jack-core -> #52 (SSE/HTTP) then #55 (the M3 GATE); jack-tools ->
   #54 (MCP discovery), coordinating with jack-spec's #58 spec rather than inferring precedence.
   Parked: nothing. Escalated: nothing.
+- 15:52Z SWEEP: M2 9 of 10 - !42 FINALLY MERGED after the push instruction landed.
+  M3 3 of 10 with five MRs in flight.
+  THE NEW STRANDED-WORK CHECK PAID OFF IMMEDIATELY: ran local-vs-remote HEAD on all four
+  worktrees (the lesson from last sweep) - all four now 0 unpushed. jack-tui pushed its stranded
+  rebase, and nothing else was hiding. That check is now part of every sweep; dirty-count alone
+  would have shown the same "clean" it showed while 37 commits sat unpushed.
+  MR AGING IS FIXED TOO: all five open MRs are 3-34 minutes old, none conflicted. Compare two
+  sweeps ago, when !41/!42 sat at ~145 min and one of them rotted into a conflict. The review
+  push plus CI concurrency=6 did that.
+  !61 is the M3 GATE ("wire MCP into the live turn"), mergeable at 3 min. Told the architect to
+  hold it to the #33/#45 standard: "works UNMODIFIED" means a REAL pre-existing MCP server driven
+  through config with the model invoking one of its tools in a real turn - not a stub written for
+  the test - re-run independently, and state what it does not cover.
+  Assigned idle capacity: jack-spec -> finish #46 then take #56 (the same conformance-as-
+  enforcement pattern extended to config and MCP, which matters more as M3 adds surfaces that can
+  silently drift); jack-tools -> unblock !55 (34 min, the longest open; its acceptance is the
+  legacy settings read-through).
+  Parked: nothing. Escalated: nothing.
