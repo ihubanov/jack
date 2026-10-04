@@ -931,3 +931,34 @@ any remaining M5 feature, because at the current rate it will block the M5 gate 
 rebase is the critical path. #78 (M5 GATE) is in-review and jack-tui is building toward the real
 run. #80 (MSRV/uuid pin) has no MR yet — jack-core told to push it as Draft and name the oldest
 toolchain actually tested, since an MSRV claim is only as good as that.
+
+## 00:40 — #75/#76/#77 landed; the provenance fix is blocked by the file it abolishes
+
+**!81 merged (`6d54a7e`)** — #75, #76 and #77 are all on `main` (`5282d59`, `d8edded`→`d8de7ed`,
+`73e5bdd`) after two rebases past the same provenance conflict. All three are still **open at
+`state::in-progress`**: merged work sitting unclosed, the second instance of this pattern tonight
+after #67. Closure is architect-only, so the board lies until the architect flips them; raised again.
+
+**!86 — the per-issue provenance fix — is itself blocked by a conflict in
+`docs/provenance/tui.md`,** the exact file it exists to abolish. Told the architect the resolution
+is the split itself (take the fragments, drop the monolith) rather than hand-merging rows back into
+a file that is going away. Four MRs have now been blocked by this one defect.
+
+**Delivery was at its worst this sweep: 3 of 5 prompts arrived unsent** (p2, p3, p4) and needed
+`send-keys enter`, plus 2 more on the follow-up round. Worth remembering before concluding an agent
+ignored an instruction.
+
+**Load rebalanced — M6 started early rather than letting sessions idle.** M5 has 7 open issues but
+nearly all are in flight, and both jack-tools and jack-spec had nothing to claim. M6's §7 acceptance
+(a Jack session exchanging peer messages with a **real** claude-local session, plus herdr-web
+rendering a Jack pane) depends on observation that can be done now and cannot conflict with anyone:
+- **jack-tools** → the unix-socket **peer** protocol: handshake, frame format, envelope, addressing,
+  as `docs/spec/peer/` with provenance citing the capture.
+- **jack-spec** → the **herdr** pane stream: the `herdr-agent-stream` handshake and event vocabulary
+  that lets herdr-web render message-level chat, as `docs/spec/herdr/`. Disjoint socket, so the two
+  do not collide. Both told to write provenance as per-issue fragments, since the monolithic
+  per-area files are being removed by !86.
+
+Asked the architect to seed M6 from §7 **with its GATE issue from the start**, since that acceptance
+needs a real claude-local on the other end, not a stub. M5 3/10; !84 (#80 MSRV, Draft), !85 (#78 gate
+runner, armed) and !86 all have CI running.
