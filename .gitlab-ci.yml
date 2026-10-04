@@ -255,22 +255,42 @@ conformance:
     # under conformance/ and miss the repo-root binary.
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash conformance/run.sh
 
+# The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
+# (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all
+# features (only the local dev default stays lean, to keep the fleet's 1.87 build green) and
+# wraps it — with `install.sh` — as `dist/jack-<version>-linux-x64.tar.gz` (+ .sha256).
+# It runs on every pipeline (not just main/tags) so the artifact and its installer are proven
+# on each MR; the tags-only publish to the generic package registry is #100's job.
 build:
   extends: .cargo-job
   stage: build
-  # The release --all-features binary is a packaging artifact — build it on the default
-  # branch and tags, not on every MR (per-MR correctness is fmt-clippy/test/conformance).
-  rules:
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-    - if: '$CI_COMMIT_TAG'
   script:
-    # Build the SHIPPED binary with all features enabled (only the local dev default stays
-    # lean, to keep the fleet's 1.87 build green).
-    - cargo build --release --workspace --all-features
+    - bash ops/release.sh --out dist
   artifacts:
-    # Scope the artifact to the BINARY, not the whole release tree — `target/release/` grew
-    # past the coordinator's upload limit once jack-mcp pulled reqwest/rustls/hyper, failing
-    # every rust MR at artifact upload (413 Request Entity Too Large) even though the build
-    # itself succeeded.
-    paths: [target/release/jack]
+    # Scope to the tarball + digest, not the release tree — `target/release/` grew past the
+    # coordinator's upload limit once jack-mcp pulled reqwest/rustls/hyper, failing every rust
+    # MR at artifact upload (413 Request Entity Too Large) even though the build succeeded.
+    paths: [dist/*.tar.gz, dist/*.sha256]
     expire_in: 1 week
+
+# In-repo proxy for the #97 clean-container gate: take the artifact `build` produced, install
+# it with the installer, and run it — WITHOUT cargo/rustc on PATH (`env -i`). Proves the
+# tarball is self-contained and the binary is not dynamically linked. #97 is the authoritative
+# out-of-band run in a container that never had a toolchain at all; this job keeps that from
+# regressing between gates. Same pre-pulled image (no risky image pull).
+install-smoke:
+  image: rust:1-bookworm
+  stage: build
+  needs: [build]
+  before_script: []
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - echo "install-smoke: artifact $ART"
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    # A clean environment: PATH without ~/.cargo/bin, so a hidden rustc/cargo call would fail.
+    - env -i PATH=/usr/bin:/bin HOME=/tmp "$D/install.sh" --prefix /tmp/jack-smoke
+    - env -i PATH=/usr/bin:/bin HOME=/tmp /tmp/jack-smoke/bin/jack --version
+    # `ldd` exits non-zero for a static binary and prints "not a dynamic executable"; any
+    # other outcome (a real dynamic executable) fails the job.
+    - out=$(ldd /tmp/jack-smoke/bin/jack 2>&1 || true); echo "install-smoke: $out"
+    - echo "$out" | grep -qE 'not a dynamic executable|statically linked'
