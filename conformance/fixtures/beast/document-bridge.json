@@ -5,7 +5,7 @@
   "finding": "The PDF DOCUMENT bridge IS active: the reference extracts the PDF text and injects it as a TEXT block at the API send site, so a text-only model can read it — the binary PDF is not sent to the model.",
   "request_after_read": {
     "tool_result_block": {"type": "tool_result", "content": "PDF file read: /tmp/jbeast5/cwd/doc.pdf (595 bytes)"},
-    "injected_text_block": "[Attached PDF — extracted text (the local model cannot read PDF binaries directly):]\n\nJACK DOC PROBE 12345\n\x0c"
+    "injected_text_block": "[Attached PDF — extracted text (the local model cannot read PDF binaries directly):]\n\nJACK DOC PROBE 12345\n\u000c"
   },
   "transcript_toolUseResult": {"type": "pdf", "file": {"filePath": "<path>", "base64": "<raw pdf base64>"}},
   "model_outcome": "the model quoted the extracted text: 'The PDF contains the following text: > JACK DOC PROBE 12345'",
