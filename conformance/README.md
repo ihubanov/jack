@@ -58,7 +58,7 @@ Full schema: [`meta.schema.json`](meta.schema.json). A minimal **active** case:
 | Field | Meaning |
 |---|---|
 | `name` | case name, unique within the category |
-| `kind` | `cli` \| `cli-cases` \| `http` \| `socket` \| `tool` (the `cli` and `cli-cases` drivers are implemented; others report unsupported) |
+| `kind` | `cli` \| `cli-cases` \| `http` \| `socket` \| `tool` (the `cli`, `cli-cases` and `tool` drivers are implemented; `http`/`socket` report unsupported) |
 | `status` | `active` (executed + compared) \| `pending` (listed, not failed) |
 | `source` | `reference` (clean-room oracle capture) \| `jack-internal` (Jack-surface smoke) |
 | `captured_against_commit` | reference revision (hex sha) for `reference`; required always |
@@ -99,6 +99,31 @@ each case **individually**, so the ones Jack reproduces are `active` and the res
   payload's documented `<see file>` indirection to a named file in the fixture directory.
 * A diverging active case is a **hard failure** with a unified diff (proved by the stub runs in
   #37).
+
+### Tool cases — `kind: "tool"` (issue #46)
+
+A built-in tool is gated by invoking it through the binary's single-tool surface:
+
+```json
+{
+  "name": "invoke-bash",
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c0428…",
+  "invoke": { "tool": "Bash", "input": { "command": "echo jack-tool-check" } },
+  "expect": { "status": "ok", "content": { "compare": "contains", "value": "jack-tool-check" } }
+}
+```
+
+* The runner runs `jack --invoke-tool <tool> --input <json>`, which prints **one JSON object**
+  `{tool,status,content,data}` and exits **0 for any completed call** (`ok`/`error`/`denied`),
+  **2 for a harness error** (bad `--input`, unknown tool).
+* `expect.status` is exact; `expect.content` compares the **model-facing** `tool_result` string (any
+  `match`); `expect.data` compares the record-level `toolUseResult` (use `json_subset` to ignore
+  nondeterministic fields like Glob's `durationMs`).
+* This is Jack's **own test surface** (not reference behavior); the expectations come from
+  `docs/spec/tools/*.md` + `fixtures/tools/*.json`.
 
 ## Active vs pending — the honesty rule
 

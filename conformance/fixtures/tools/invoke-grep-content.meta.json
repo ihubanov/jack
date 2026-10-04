@@ -1,0 +1,22 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-grep-content",
+  "spec": "docs/spec/tools/grep.md \u00a72.2",
+  "invoke": {
+    "tool": "Grep",
+    "input": {
+      "pattern": "SAMPLE_TOKEN_JACK46",
+      "output_mode": "content"
+    }
+  },
+  "expect": {
+    "status": "ok",
+    "content": {
+      "compare": "contains",
+      "value": "SAMPLE_TOKEN_JACK46"
+    }
+  }
+}

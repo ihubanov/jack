@@ -1,0 +1,78 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway runs; transcript tool_use/tool_result/toolUseResult. Spec: docs/spec/tools/read-glob.md",
+  "read": {
+    "success_text_file": {
+      "tool_result_content": "1\\talpha\\n2\\tbravo\\n3\\tcharlie\\n4\\tdelta\\n5\\t\\n\\n<system-reminder>\u2026</system-reminder>",
+      "toolUseResult": {
+        "type": "text",
+        "file": {
+          "filePath": "<abs>",
+          "content": "alpha\\nbravo\\ncharlie\\ndelta\\n",
+          "numLines": 5,
+          "startLine": 1,
+          "totalLines": 5
+        }
+      }
+    },
+    "offset_limit": {
+      "input": {
+        "offset": 2,
+        "limit": 2
+      },
+      "tool_result_content": "2\\tbravo\\n3\\tcharlie\\n\\n<system-reminder>\u2026</system-reminder>",
+      "toolUseResult": {
+        "type": "text",
+        "file": {
+          "content": "bravo\\ncharlie",
+          "numLines": 2,
+          "startLine": 2,
+          "totalLines": 5
+        }
+      }
+    },
+    "missing_file": {
+      "is_error": true,
+      "tool_result_content": "File does not exist. Note: your current working directory is <cwd>.",
+      "toolUseResult": "Error: File does not exist. Note: your current working directory is <cwd>."
+    },
+    "empty_file": {
+      "is_error": false,
+      "tool_result_content": "<system-reminder>Warning: the file exists but is shorter than the provided offset (1). The file has 1 lines.</system-reminder>",
+      "toolUseResult": {
+        "type": "text",
+        "file": {
+          "content": "",
+          "numLines": 1,
+          "startLine": 1,
+          "totalLines": 1
+        }
+      }
+    }
+  },
+  "glob": {
+    "match": {
+      "tool_result_content": "g.txt\\nf.txt",
+      "toolUseResult": {
+        "filenames": [
+          "g.txt",
+          "f.txt"
+        ],
+        "durationMs": 129,
+        "numFiles": 2,
+        "truncated": false
+      }
+    },
+    "no_match": {
+      "tool_result_content": "No files found",
+      "toolUseResult": {
+        "filenames": [],
+        "durationMs": 18,
+        "numFiles": 0,
+        "truncated": false
+      }
+    },
+    "note": "durationMs nondeterministic \u2014 normalize; order looks mtime-desc"
+  }
+}

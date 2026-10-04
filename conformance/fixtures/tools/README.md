@@ -16,6 +16,14 @@ by running real-gateway turns and reading the transcript:
 |---|---|
 | `bash-tool.json` | Bash input schema + observed behavior: cwd/shell, success `toolUseResult` object, stderr-merged-into-stdout, non-zero-exit error form, and the (partially characterized) directory-containment block |
 
+M2 built-in **behavior** captures (spec-first, for #46 and the tools issues):
+
+| File | Spec page | What it is |
+|---|---|---|
+| `read-glob.json` | `docs/spec/tools/read-glob.md` | Read success (numbered vs raw), offset/limit, missing/empty; Glob match/no-match + nondeterministic `durationMs` |
+| `edit-write.json` | `docs/spec/tools/edit-write.md` | the read-before-write gate; Edit absent/non-unique/success; Write create/update strings + `structuredPatch` |
+| `grep-tool.json` | `docs/spec/tools/grep.md` | the three `output_mode` shapes; `.gitignore`/hidden semantics + the glob/ignore interaction |
+
 ## Capture instrument
 
 `../../tools/capture_gateway.py` — a minimal Anthropic-Messages gateway that logs each request

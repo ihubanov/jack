@@ -1,0 +1,77 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway runs; transcript. Spec: docs/spec/tools/edit-write.md",
+  "gate": {
+    "is_error": true,
+    "tool_result_content": "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>",
+    "toolUseResult": "Error: File has not been read yet. Read it first before writing to it.",
+    "note": "observed for Edit and Write; a Write to a NEW file does not need a prior read"
+  },
+  "edit": {
+    "old_string_absent": {
+      "is_error": true,
+      "tool_result_content": "<tool_use_error>String to replace not found in file.\\nString: zzz</tool_use_error>",
+      "toolUseResult": "Error: String to replace not found in file.\\nString: zzz"
+    },
+    "non_unique": {
+      "is_error": true,
+      "tool_result_content": "<tool_use_error>Found 2 matches of the string to replace, but replace_all is false. To replace all occurrences, set replace_all to true. To replace only one occurrence, please provide more context to uniquely identify the intended match.</tool_use_error>",
+      "toolUseResult": "Error: Found 2 matches of the string to replace, but replace_all is false. \u2026identify the intended match."
+    },
+    "success": {
+      "tool_result_content": "The file <abs> has been updated successfully.",
+      "toolUseResult": {
+        "filePath": "<abs>",
+        "oldString": "present",
+        "newString": "now-present",
+        "originalFile": "present\\n",
+        "structuredPatch": [
+          {
+            "oldStart": 1,
+            "oldLines": 1,
+            "newStart": 1,
+            "newLines": 1,
+            "lines": [
+              "\u2026"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "write": {
+    "new_file": {
+      "tool_result_content": "File created successfully at: <abs>",
+      "toolUseResult": {
+        "type": "create",
+        "filePath": "<abs>",
+        "content": "hello",
+        "structuredPatch": [],
+        "originalFile": null
+      }
+    },
+    "existing_read": {
+      "tool_result_content": "The file <abs> has been updated successfully.",
+      "toolUseResult": {
+        "type": "update",
+        "filePath": "<abs>",
+        "content": "overwrite",
+        "structuredPatch": [
+          {
+            "oldStart": 1,
+            "oldLines": 4,
+            "newStart": 1,
+            "newLines": 1,
+            "lines": [
+              "-alpha",
+              "\u2026",
+              "+overwrite",
+              "\\ No newline at end of file"
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

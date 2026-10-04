@@ -1,0 +1,21 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-read-success",
+  "spec": "docs/spec/tools/read-glob.md \u00a71.1",
+  "invoke": {
+    "tool": "Read",
+    "input": {
+      "file_path": "fixtures/tools/sample/a.txt"
+    }
+  },
+  "expect": {
+    "status": "ok",
+    "content": {
+      "compare": "contains",
+      "value": "SAMPLE_TOKEN_JACK46 alpha"
+    }
+  }
+}

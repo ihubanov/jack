@@ -1,0 +1,22 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-write-unread",
+  "spec": "docs/spec/tools/edit-write.md \u00a71",
+  "invoke": {
+    "tool": "Write",
+    "input": {
+      "file_path": "fixtures/tools/sample/a.txt",
+      "content": "z"
+    }
+  },
+  "expect": {
+    "status": "error",
+    "content": {
+      "compare": "contains",
+      "value": "File has not been read yet"
+    }
+  }
+}

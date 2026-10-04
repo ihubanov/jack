@@ -1,0 +1,58 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real-gateway run; transcript. Spec: docs/spec/tools/grep.md",
+  "modes": {
+    "files_with_matches_default": {
+      "tool_result_content": "Found 4 files\\n.hidden.txt\\ng.txt\\nsub/s.txt\\nf.txt",
+      "toolUseResult": {
+        "mode": "files_with_matches",
+        "filenames": [
+          ".hidden.txt",
+          "g.txt",
+          "sub/s.txt",
+          "f.txt"
+        ],
+        "numFiles": 4
+      }
+    },
+    "content": {
+      "tool_result_content": "g.txt:2:alpha here\\nsub/s.txt:1:alpha in sub\\n.hidden.txt:1:hidden alpha\\nf.txt:1:alpha bravo charlie\\nf.txt:2:second alpha line",
+      "toolUseResult": {
+        "mode": "content",
+        "numFiles": 0,
+        "filenames": [],
+        "content": "<same>",
+        "numLines": 5
+      }
+    },
+    "count": {
+      "tool_result_content": "g.txt:1\\nsub/s.txt:1\\n.hidden.txt:1\\nf.txt:2\\n\\nFound 5 total occurrences across 4 files.",
+      "toolUseResult": {
+        "mode": "count",
+        "numFiles": 4,
+        "filenames": [],
+        "content": "g.txt:1\\n\u2026",
+        "numMatches": 5
+      }
+    },
+    "glob_overrides_ignore": {
+      "tool_result_content": "Found 5 files\\n.hidden.txt\\ng.txt\\nignored.txt\\nsub/s.txt\\nf.txt",
+      "toolUseResult": {
+        "mode": "files_with_matches",
+        "filenames": [
+          ".hidden.txt",
+          "g.txt",
+          "ignored.txt",
+          "sub/s.txt",
+          "f.txt"
+        ],
+        "numFiles": 5
+      }
+    }
+  },
+  "ignore_semantics": {
+    "default": "respects .gitignore (excluded ignored.txt); does NOT skip hidden files",
+    "with_glob": "glob '*.txt' INCLUDED the gitignored file \u2014 rule not fully characterized"
+  }
+}

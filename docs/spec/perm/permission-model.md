@@ -91,6 +91,21 @@ ls in '/tmp/jperm/danger-target' was blocked. For security, Claude Code may only
 a **scoped-pattern** deny keeps the tool and refuses the matching call (§3.2). Both are "denied"
 to the user, but their transcripts differ.
 
+### 3.4 Rule precedence — `deny` beats `allow` *(observed, #43)*
+
+Two overlapping rules were configured via `--settings` and an `echo` was attempted:
+
+| Rules | Result |
+|---|---|
+| `allow:["Bash"]` + `deny:["Bash(echo:*)"]` | the call **DENIED** — `Permission to use Bash with command echo prec-A has been denied.` (+ a `permission_denials` entry) |
+| `deny:["Bash"]` + `allow:["Bash(echo:*)"]` | the tool is **removed** — `<tool_use_error>Error: No such tool available: Bash</tool_use_error>` (no `permission_denials`); the scoped `allow` did **not** rescue it |
+
+**Consequence for Jack:** **deny wins over allow** for an overlapping call, and a **bare** deny
+removes the tool regardless of a scoped allow. This is the one precedence relation **established by
+observation**; do not generalise past it (see §8).
+
+**Observation:** fixture `perm/rule-precedence.json`.
+
 ---
 
 ## 4. The `permission_denials` result field
@@ -165,3 +180,12 @@ observed enforcement surfaces in §3 (tool-unavailable, scoped-deny, wd-containm
 - **Session-scoped tool grants** (the transient "allow for this session" choice) — not observed.
 - **Workspace-trust *trigger*** — what causes the trust dialog to appear and what accepting it
   changes — not reproduced (needs a TTY; only the persisted flag is observed).
+- **Rule precedence within `permissions` (#43)** — `deny > allow` is **established** (§3.4); the
+  rest is **not**: where `ask` sits in the order, whether **specificity** (a scoped rule) beats a
+  bare rule of the *same* kind, allow/deny/ask interaction more generally, and how multiple
+  matching denies/disallows combine. Do not infer these from §3.4.
+- **Dangerous-pattern detection (#43)** — see §7: only the working-directory-containment block was
+  observed; a dedicated "this command looks dangerous" refusal string was **never observed**. Treat
+  as **not reproduced**.
+- **`permissions.allow` / `permissions.ask` sub-keys** as standalone behaviors beyond the §3.4
+  overlap probe — not characterized.
