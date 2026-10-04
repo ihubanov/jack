@@ -141,17 +141,21 @@ impl Agent {
                 StreamPlan::Stream
             );
 
-            let request = Request {
-                model: self.config.model.clone(),
-                system: self.config.system.clone(),
-                messages: messages.clone(),
-                tools: self.tools.clone(),
-                max_tokens: self.config.max_tokens,
-                stream: streamed,
-            };
-
-            let turn = drive(self.provider.stream(request)?).await?;
+            let mut turn = self.stream_turn(&messages, streamed).await?;
             turns += 1;
+
+            // The streaming path can drop a tool call that the non-streaming path returns
+            // for a byte-identical request (the vLLM no-tool-use-in-stream shape). Recover
+            // once on the non-streaming path before giving up.
+            let mut lost_streamed_call = false;
+            if streamed
+                && turn.stop_reason == Some(StopReason::ToolUse)
+                && tool_calls(&turn.blocks).is_empty()
+            {
+                lost_streamed_call = true;
+                turn = self.stream_turn(&messages, false).await?;
+                turns += 1;
+            }
 
             messages.push(Message {
                 role: Role::Assistant,
@@ -176,7 +180,7 @@ impl Agent {
                 continue;
             }
 
-            let outcome = self.stop_gate(&turn, streamed);
+            let outcome = self.stop_gate(&turn, lost_streamed_call);
             return Ok(RunResult {
                 messages,
                 outcome,
@@ -185,10 +189,31 @@ impl Agent {
         }
     }
 
+    /// Stream one turn: build the request for the contexed messages and assemble the frames.
+    async fn stream_turn(
+        &self,
+        messages: &[Message],
+        streamed: bool,
+    ) -> Result<jack_provider::AssistantTurn, ProviderError> {
+        let request = Request {
+            model: self.config.model.clone(),
+            system: self.config.system.clone(),
+            messages: messages.to_vec(),
+            tools: self.tools.clone(),
+            max_tokens: self.config.max_tokens,
+            stream: streamed,
+        };
+        drive(self.provider.stream(request)?).await
+    }
+
     /// Decide why a tool-free turn ends the loop (plan §3).
-    fn stop_gate(&self, turn: &jack_provider::AssistantTurn, streamed: bool) -> TurnOutcome {
-        // A tool-use stop that carried no tool call: the streaming path dropped it.
-        if streamed && turn.stop_reason == Some(StopReason::ToolUse) {
+    fn stop_gate(
+        &self,
+        turn: &jack_provider::AssistantTurn,
+        lost_streamed_call: bool,
+    ) -> TurnOutcome {
+        // The call was lost on streaming and the non-streaming retry did not recover it.
+        if lost_streamed_call {
             return TurnOutcome::StopCondition(StopCondition::StreamedToolCallLost);
         }
         // Narrate-and-stop: the quirk is declared and the tool-free turn's text names a tool.
@@ -252,7 +277,7 @@ fn narration_names_a_tool(turn: &jack_provider::AssistantTurn, tools: &[ToolDefi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{StubProvider, StubToolRunner};
+    use crate::testing::{SharedStub, StubProvider, StubToolRunner};
     use jack_provider::{
         ContentBlock, Event, Message, ProviderError, Quirks, Role, ToolDefinition,
     };
@@ -265,7 +290,7 @@ mod tests {
         }
     }
 
-    fn agent(provider: StubProvider) -> Agent {
+    fn agent(provider: SharedStub) -> Agent {
         Agent::new(
             Box::new(provider),
             AgentConfig {
@@ -308,7 +333,7 @@ mod tests {
                 },
             ]);
 
-        let result = agent(provider)
+        let result = agent(SharedStub::new(provider))
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
@@ -343,23 +368,84 @@ mod tests {
 
     #[tokio::test]
     async fn streamed_tool_call_lost_hits_gate() {
-        // The stream signals ToolUse but never emits a tool call — the vLLM shape.
-        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+        // The stream signals ToolUse but never emits a tool call — the vLLM shape — and the
+        // non-streaming retry (an empty second script) does not recover it either.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
             Event::TextDelta {
                 text: "Calling the tool now.".into(),
             },
             Event::MessageStop {
                 stop_reason: StopReason::ToolUse,
             },
-        ]);
+        ]));
 
-        let result = agent(provider).run(vec![]).await.unwrap();
+        let result = agent(provider.clone()).run(vec![]).await.unwrap();
 
         assert_eq!(
             result.outcome,
             TurnOutcome::StopCondition(StopCondition::StreamedToolCallLost)
         );
-        assert_eq!(result.turns, 1);
+        // Two round-trips: the streamed turn, then the non-streaming retry.
+        assert_eq!(result.turns, 2);
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].stream);
+        assert!(!requests[1].stream, "retry must use the non-streaming path");
+    }
+
+    #[tokio::test]
+    async fn retry_recovers_the_tool_call_on_non_stream() {
+        // Turn 1 streams a ToolUse stop with no call; the non-streaming retry (script 2)
+        // returns the call; a final turn (script 3) ends normally.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "Calling the tool now.".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "It has one line.".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+
+        let result = agent(provider.clone()).run(vec![]).await.unwrap();
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(result.turns, 3);
+        let requests = provider.requests();
+        assert!(requests[0].stream);
+        assert!(
+            !requests[1].stream,
+            "recovery must use the non-streaming path"
+        );
+        // assistant(tool_use) → user(tool_result) → assistant(text)
+        match &result.messages[1].content[0] {
+            ContentBlock::ToolResult { tool_use_id, .. } => assert_eq!(tool_use_id, "c1"),
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        match &result.messages[2].content[0] {
+            ContentBlock::Text { text } => assert_eq!(text, "It has one line."),
+            other => panic!("expected text, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -378,7 +464,7 @@ mod tests {
             },
         ]);
 
-        let result = agent(provider).run(vec![]).await.unwrap();
+        let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
 
         assert_eq!(
             result.outcome,
