@@ -258,6 +258,15 @@ mod linux;
 #[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
 pub use linux::{namespaces_supported, LinuxSandbox};
 
+/// The client-level **egress guard** (issue #95) — a denylist refusal applied below any tool.
+/// Unlike the process sandbox above, this is not confinement; it decides whether an outbound
+/// HTTP URL may be attempted and builds the observed refusal message.
+pub mod egress;
+pub use egress::{
+    check, check_with_override, host_of, is_denylisted, refusal_long, refusal_preconnect, Egress,
+    DENYLIST, OVERRIDE_ENV, PURPOSE_AXIOS_GET, PURPOSE_INFERENCE, TAG_API_PRECONNECT,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
