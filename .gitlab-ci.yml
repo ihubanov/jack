@@ -49,6 +49,18 @@ provenance:
         exit 1
       fi
 
+# IP / clean-room provenance gate (#98): fails if any provenance row's basis is the reference
+# SOURCE tree rather than an observation of the running reference. CI runs the SELF-TEST (proves
+# the scan catches a planted bad row and does not flag a clean-room negation — so a green result
+# is distinguishable from a scan that matches nothing) and then the LIVE scan of the corpus.
+# Stdlib-only python3; no Cargo.toml guard.
+ip-provenance:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash conformance/gates/ip-provenance/run.sh --self-test
+    - bash conformance/gates/ip-provenance/run.sh
+
 # M6 peer gate runner self-test (#82). The LIVE gate needs the pinned reference + the local
 # gateway + a jack-peer-capable binary, so it is run by the architect out-of-band; CI EXECUTES
 # `--self-test`, which exercises the runner's wire codec (byte-identical to the #83 frame), the
