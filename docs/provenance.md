@@ -31,6 +31,7 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | `Provider` seam (`Provider::stream` → `EventStream`, `Event`, `Quirks`, wire-neutral `Request`/`Message`/`ContentBlock`) — **no behavior**, Jack's own design (plan §5 names `Provider`, `Event`, `Quirks` as seams) | Design, not observed — wire translation is adapter behavior, captured per request/response against the running reference at M1 | — | — |
 | 2026-10-04 | Core seams (`Agent`/`AgentConfig`, `TurnOutcome` stop conditions) — **no behavior**, Jack's own design (plan §5 names the turn engine and stop conditions as core concerns) | Design, not observed — the loop's behavior is captured at M1 (one streamed turn + HTTP fixture) | — | — |
 | 2026-10-04 | `jack` CLI entrypoint: `Usage: jack …` banner, `-p/--print`, positional `[prompt]`; program name `jack` (the one intentional divergence) | Reuses the already-observed surface — spec page §1–§3 | `docs/spec/core/cli-surface.md` §1–§3 | `conformance/fixtures/core/cli-help.txt` |
+| 2026-10-04 | Sandbox seam (`Sandbox` trait, `SandboxSpec`, `Availability`, `NoopSandbox`) — **no behavior**, Jack's own design (plan §5/§6.3 names the sandbox trait as a swappable seam) | Design, not observed — confinement behavior (namespaces/Landlock/seccomp) is the M2 backend, captured against the running reference then | — | — |
 
 ## Attribution
 

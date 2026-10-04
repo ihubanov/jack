@@ -1,0 +1,191 @@
+//! # jack-sandbox — the sandbox seam
+//!
+//! This crate owns Jack's process-confinement contract: the [`Sandbox`] interface a tool
+//! runtime applies to every spawned child process, the [`SandboxSpec`] that describes what a
+//! given process may touch, and the [`Availability`] a backend reports for the host. The
+//! native Linux backend (namespaces + Landlock + seccomp) lands at M2 behind this trait;
+//! macOS and Windows backends can be added later without touching the call sites — see
+//! `JACK_REWRITE_PLAN.md` §5 and §6.3.
+//!
+//! ## What is (and is not) here
+//!
+//! This is a **contract skeleton only**. It fixes the *shape* of the seam and ships a
+//! pass-through [`NoopSandbox`] so callers and tests compile before the real backend exists.
+//! It applies no confinement of its own: a sandboxed `bash` cannot yet be shown to fail to
+//! escape, because the escape-prevention *is* M2's work, done against the captured fixtures.
+//!
+//! ## Where policy lives
+//!
+//! The sandbox does **not** decide what a process may do. That is policy, owned by
+//! `jack-perm`; the runtime turns a permission decision into a [`SandboxSpec`] and hands it
+//! here. So `jack-sandbox` depends on neither `jack-perm` nor `jack-core` — it is a leaf
+//! that only *enforces* what it is told.
+//!
+//! ## Clean-room note
+//!
+//! This contract is Jack's own design (§5/§6.3 name the sandbox trait as a seam, precisely so
+//! the backend stays swappable). It reproduces no specific reference behavior, so it carries
+//! no fixture. The confinement *behavior* a backend must produce is captured later against
+//! the running reference CLI — see `docs/provenance.md`.
+
+#![deny(missing_docs)]
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+/// What a confined process is permitted to touch.
+///
+/// A spec is *policy data*: produced by the permission layer's decision and handed to the
+/// sandbox, which does not derive it. Roots are expected to be absolute and canonicalised by
+/// the caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxSpec {
+    /// Filesystem roots the process may read from.
+    pub allow_read: Vec<PathBuf>,
+    /// Filesystem roots the process may write to.
+    pub allow_write: Vec<PathBuf>,
+    /// Whether the process may open network sockets. Defaults to no network.
+    pub allow_network: bool,
+}
+
+/// Whether a sandbox backend can enforce confinement on this host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "availability", rename_all = "snake_case")]
+pub enum Availability {
+    /// The backend can confine processes here.
+    Available,
+    /// The backend cannot confine processes here, with the reason.
+    Unsupported {
+        /// Why confinement is unavailable (e.g. a non-Linux host, a missing kernel feature).
+        reason: String,
+    },
+}
+
+impl Availability {
+    /// Whether confinement is available.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        matches!(self, Availability::Available)
+    }
+}
+
+/// A failure applying confinement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxError {
+    /// Human-readable failure message.
+    pub message: String,
+}
+
+impl SandboxError {
+    /// A sandbox error carrying the given message.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SandboxError {}
+
+/// The contract every sandbox backend implements.
+///
+/// The trait is deliberately synchronous: confinement is applied to a
+/// [`std::process::Command`] *before* the process is spawned (via `pre_exec` on Linux), so it
+/// belongs on the builder, not in an async body. Implementations are held as
+/// `Arc<dyn Sandbox>` and reached through `&self`, so they must be `Send + Sync`.
+pub trait Sandbox: Send + Sync {
+    /// The backend's stable name, e.g. `"linux-landlock"` or `"noop"`.
+    fn name(&self) -> &str;
+
+    /// Whether this backend can actually confine on the current host.
+    fn availability(&self) -> Availability;
+
+    /// Apply confinement to a process builder per the spec.
+    ///
+    /// Mutates `cmd` in place (e.g. installing a `pre_exec` hook) so the eventual child runs
+    /// confined. A backend reporting [`Availability::Unsupported`] must return a
+    /// [`SandboxError`] rather than let a caller believe the process was confined.
+    fn apply(&self, cmd: &mut Command, spec: &SandboxSpec) -> Result<(), SandboxError>;
+}
+
+/// A pass-through backend that applies no confinement.
+///
+/// It exists so the seam is implementable and testable before the native Linux backend
+/// lands, and as the explicit fallback on hosts with no confinement backend. It reports
+/// [`Availability::Unsupported`] — it does not confine — even though its `apply` succeeds,
+/// so a caller that *requires* confinement can refuse to run.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSandbox;
+
+impl Sandbox for NoopSandbox {
+    fn name(&self) -> &str {
+        "noop"
+    }
+
+    fn availability(&self) -> Availability {
+        Availability::Unsupported {
+            reason: "no confinement backend on this host".into(),
+        }
+    }
+
+    fn apply(&self, _cmd: &mut Command, _spec: &SandboxSpec) -> Result<(), SandboxError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn noop_reports_unsupported_but_applies_cleanly() {
+        let sb = NoopSandbox;
+        assert_eq!(sb.name(), "noop");
+        assert!(!sb.availability().is_available());
+        let mut cmd = Command::new("true");
+        assert!(sb.apply(&mut cmd, &SandboxSpec::default()).is_ok());
+    }
+
+    #[test]
+    fn spec_defaults_to_no_network_and_no_roots() {
+        let spec = SandboxSpec::default();
+        assert!(!spec.allow_network);
+        assert!(spec.allow_read.is_empty() && spec.allow_write.is_empty());
+    }
+
+    #[test]
+    fn availability_and_spec_roundtrip_as_data() {
+        let unavailable = Availability::Unsupported {
+            reason: "non-linux".into(),
+        };
+        let json = serde_json::to_value(&unavailable).unwrap();
+        assert_eq!(json["availability"], "unsupported");
+        assert_eq!(json["reason"], "non-linux");
+
+        let spec = SandboxSpec {
+            allow_read: vec![PathBuf::from("/workspace")],
+            allow_write: vec![PathBuf::from("/workspace/target")],
+            allow_network: false,
+        };
+        let back: SandboxSpec =
+            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(back, spec);
+    }
+
+    #[test]
+    fn sandbox_trait_is_object_safe() {
+        let sb: Arc<dyn Sandbox> = Arc::new(NoopSandbox);
+        assert_eq!(sb.name(), "noop");
+        assert!(!sb.availability().is_available());
+    }
+}
