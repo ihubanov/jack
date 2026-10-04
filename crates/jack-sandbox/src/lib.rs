@@ -142,6 +142,13 @@ impl Sandbox for NoopSandbox {
     }
 }
 
+/// The native Linux confinement backend (M1 spike, issue #21), behind `feature =
+/// "linux-sandbox"`. See the module docs for scope and the work deferred to M2.
+#[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
+mod linux;
+#[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
+pub use linux::LinuxSandbox;
+
 #[cfg(test)]
 mod tests {
     use super::*;

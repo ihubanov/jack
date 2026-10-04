@@ -16,5 +16,18 @@ publish = false
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 
+# Native Linux backend — OPTIONAL and feature-gated so the default `cargo build --workspace`
+# stays dependency-light (plan §6.3 lists the sandbox backend as the heaviest platform risk;
+# it is kept behind `linux-sandbox` until M2 promotes it to the default).
+landlock = { version = "0.4", optional = true }
+seccompiler = { version = "0.5", optional = true }
+libc = { version = "0.2", optional = true }
+
+[features]
+default = []
+# The M1 spike backend: namespaces/Landlock/seccomp confinement of a child process.
+# Enable with `cargo test -p jack-sandbox --features linux-sandbox`.
+linux-sandbox = ["dep:landlock", "dep:seccompiler", "dep:libc"]
+
 [dev-dependencies]
 serde_json = "1"
