@@ -25,7 +25,17 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | Missing option arg → stderr `error: option '--model <model>' argument missing`, exit 1 | executed `--model` | §6 | `cli-exit-codes.json` |
 | 2026-10-04 | Unrecognized first token is treated as a **prompt** (runs a turn, exit 0) — not a parser error | executed `frobnicate` (nondeterministic model stdout) | §2 | `cli-exit-codes.json` (`unknown-subcommand`) |
 | 2026-10-04 | The `run.sh` launcher **suppresses the CLI's stderr**; the entrypoint is the oracle for parser diagnostics | compared `probe-reference.sh --badflag` vs direct entrypoint | §7 | `cli-exit-codes.json` |
-| 2026-10-04 | Reference advanced from pinned `a0e912ac` to running `77c0428`; `reference.lock` re-pinned | `--version` stamp + `git rev-parse HEAD` (metadata) | §8 | `cli-exit-codes.json` meta |
+| 2026-10-04 | Reference advanced from pinned `a0e912ac` to running `77c0428`; `reference.lock` re-pinned | `--version` stamp + `git rev-parse HEAD` (metadata) | `cli-surface.md` §8 | `cli-exit-codes.json` meta |
+| 2026-10-04 | Config home = `CLAUDE_CONFIG_DIR` if set, else `$HOME/.claude-local` | `--debug` runs E1/E2; created-tree diff | `docs/spec/config/config-resolution.md` §1 | `config/config-home-layout.txt` |
+| 2026-10-04 | Settings layers: managed `/etc/claude-code/managed-settings.json`, user `<home>/settings.json`, project `<cwd>/.claude-local/settings.json`, local `<cwd>/.claude-local/settings.local.json` | `--debug` path log (E1/E4) | §2 | `config/settings-layers.txt` |
+| 2026-10-04 | Managed content dir = `/etc/claude-code/.claude-local/` (e.g. `skills`) | `--debug` "Loading skills from" (E1/E4) | §2 | `config/settings-layers.txt` |
+| 2026-10-04 | Project settings resolve from **cwd only** — no ancestor/git-root walk | E5b, E5c `--debug` path log | §3 | `config/project-root-no-walk.txt` |
+| 2026-10-04 | Legacy `.claude/settings.json` (project) is **not** read; only `.claude-local/` | E5a `--debug` path log | §4 | `config/legacy-claude-not-read.txt` |
+| 2026-10-04 | Config-home layout: `.claude.json` (atomic tmp+rename), `projects/<slug>` (`/`→`-`), sessions/, plugins/, backups/, debug/ | filesystem diff after E1 | §5 | `config/config-home-layout.txt` |
+| 2026-10-04 | XDG: `~/.cache/claude-cli-nodejs/<slug>/`, `~/.local/share/claude-local/` | filesystem diff after E2 | §6 | `config/config-home-layout.txt` |
+| 2026-10-04 | Launcher `run.sh --profile NAME` loads `<reftree>/.env.NAME` (missing → `Error: … not found`, exit 1) | executed `probe-reference.sh --profile testprof --version` | §7 | `config/env-profile-probe.txt` |
+| 2026-10-04 | Env surface in effect: `ANTHROPIC_*` (wire/auth), `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_*` | env dump in the reference's shell (values redacted) | §8 | `config/env-vars-present.txt` |
+| 2026-10-04 | Entrypoint binds UDS inbox at `/tmp/claude-local-<uid>/<pid>.sock` | `--debug` `[uds] inbox bound` (E1) | §9 | `config/settings-layers.txt` |
 
 ## Attribution
 

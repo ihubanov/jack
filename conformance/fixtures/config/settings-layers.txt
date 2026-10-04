@@ -1,0 +1,19 @@
+# Source: reference --debug log, controlled runs (see docs/spec/config/config-resolution.md)
+# Command (E1): CLAUDE_CONFIG_DIR=/tmp/probe/cfgA node dist/cli.mjs --debug -p 'say hi'  (cwd = repo worktree)
+
+== settings paths consulted (E1) ==
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/cfgA/settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /etc/claude-code/managed-settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /media/data/fun-noSync/tools/jack-wt/jack-spec/.claude-local/settings.local.json
+[DEBUG] installed_plugins.json doesn't exist, returning empty V2 object
+[DEBUG] Loading skills from: managed=/etc/claude-code/.claude-local/skills, user=/tmp/probe/cfgA/skills, project=[]
+[DEBUG] Creating installed_plugins.json from settings.json files
+[DEBUG] Saved 0 installed plugins to /tmp/probe/cfgA/plugins/installed_plugins.json
+[DEBUG] Sync completed: 0 added, 0 updated in installed_plugins.json
+[DEBUG] Watching for changes in setting files /media/data/fun-noSync/tools/jack-wt/jack-spec/.claude-local/settings.json, /media/data/fun-noSync/tools/jack-wt/jack-spec/.claude-local/settings.local.json...
+
+== settings paths consulted (E4: HOME=/tmp/probe/homeD, fresh, both ~/.claude and ~/.claude-local present) ==
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /etc/claude-code/managed-settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /media/data/fun-noSync/tools/jack-wt/jack-spec/.claude-local/settings.local.json
+[DEBUG] Loading skills from: managed=/etc/claude-code/.claude-local/skills, user=/tmp/probe/homeD/.claude-local/skills, project=[]
+[DEBUG] Watching for changes in setting files /tmp/probe/homeD/.claude-local/settings.json, /media/data/fun-noSync/tools/jack-wt/jack-spec/.claude-local/settings.json, /media/data/fun-noSync/tools/jack-wt/jack-spec/.claude-local/settings.local.json...

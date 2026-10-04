@@ -1,0 +1,6 @@
+# Source: reference --debug log (docs/spec/config/config-resolution.md §4)
+# E5a: cwd=/tmp/probe/projE has legacy .claude/settings.json (and NO .claude-local/)
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/cfg-E5a/settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /etc/claude-code/managed-settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/projE/.claude-local/settings.json
+[DEBUG] Broken symlink or missing file encountered for settings.json at path: /tmp/probe/projE/.claude-local/settings.local.json
