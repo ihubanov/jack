@@ -228,6 +228,8 @@ mod grep;
 mod ledger;
 mod read;
 mod runtime;
+mod todo;
+mod webfetch;
 mod write;
 
 pub use bash::Bash;
@@ -237,6 +239,8 @@ pub use grep::Grep;
 pub use ledger::{new_ledger, ReadLedger};
 pub use read::Read;
 pub use runtime::ToolRuntime;
+pub use todo::TodoWrite;
+pub use webfetch::WebFetch;
 pub use write::Write;
 
 /// The default built-in tool set: the M1 walking-skeleton [`Bash`] tool plus the M2 filesystem
@@ -253,6 +257,8 @@ pub fn default_set() -> ToolSet {
     set.register(Arc::new(Edit::new(ledger.clone())));
     set.register(Arc::new(Write::new(ledger)));
     set.register(Arc::new(Grep::new()));
+    set.register(Arc::new(TodoWrite::new()));
+    set.register(Arc::new(WebFetch::new()));
     set
 }
 
