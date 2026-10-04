@@ -370,6 +370,28 @@ fn landlock_abi_version() -> Option<i64> {
     (ret >= 1).then_some(ret)
 }
 
+/// Probe whether the namespace layer can actually engage on this host: fork, `unshare`
+/// (`CLONE_NEWUSER`), then write the uid map — the same operation `enter_namespaces` performs.
+/// Returns `true` only if the full in-process mapping succeeds. Use it to record whether a
+/// given environment (a dev host vs. a CI container) engages namespaces; see the module docs
+/// and #48.
+#[must_use]
+pub fn namespaces_supported() -> bool {
+    unsafe {
+        let pid = libc::fork();
+        if pid == 0 {
+            let ok = libc::unshare(libc::CLONE_NEWUSER) == 0 && map_userns().is_ok();
+            libc::_exit(if ok { 0 } else { 1 });
+        }
+        if pid < 0 {
+            return false;
+        }
+        let mut status = 0;
+        libc::waitpid(pid, &mut status, 0);
+        (status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0
+    }
+}
+
 /// Map any `Display` error into an `io::Error` for the `pre_exec` boundary.
 fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
     io::Error::other(e.to_string())
