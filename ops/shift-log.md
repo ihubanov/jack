@@ -826,3 +826,34 @@
   Told jack-spec to rebase !74 (its own branch) and reminded it that provenance files must be
   rebased, never union-merged. Pushed jack-tools to commit its 3 uncommitted #76 files - with CI
   queueing 20 minutes, unpushed work cannot even begin being verified.
+
+## 23:12 — the three TUI MRs were one stack; CI cost cut confirmed
+
+**Collapsed a redundant MR stack.** `jack-tools/77-keybindings` contains `d671393` (#76),
+`a115148`+`ab5165a`+`ced36ec` (#75) and `9f1bb17` (#77) — a strict superset. !75 and !79 were
+therefore the same linear work opened three times: three pipelines, and three separate
+resolutions of the *same* conflict. Closed !75 and !79 as superseded by !81 (branches
+untouched, reopenable) and told jack-tools to rebase the one branch.
+
+**The conflicts are structural, not sloppiness.** Both conflicting paths have two concurrent
+owners inside one milestone:
+- `crates/jack-tui/src/tui.rs` — jack-tui landed #73/#74 there while jack-tools built #75/#76/#77.
+- `docs/provenance/tui.md` — the per-area split assumed **one appender per area**; `tui` has two.
+
+Asked the architect to publish an M5 file-ownership split and a provenance policy that survives
+two writers. Also flagged that `docs/provenance.md` still *says* the index keeps `merge=union`,
+which contradicts `.gitattributes` (where it was removed after it duplicated 75 rows).
+
+**Armed auto-merge on the clean MRs.** !72 and !74 now carry
+`merge_when_pipeline_succeeds=true`, so they land without a human the moment CI goes green.
+This removes the fleet's dominant failure mode (work finished, session idles on a result that
+already returned) for every MR that reaches `mergeable`.
+
+**The architect's CI cost cut landed and worked** (`800c023`, gating the feature jobs and the
+release build). Measured `queued_duration` on the newest pipelines: **359–558 s** against the
+16–21 min I measured before the change. The queue is no longer the binding constraint.
+
+**Board:** M4 10/13 closed (#67, #70, #71 open), M5 1/7. #67 is labelled `state::in-review` with
+no MR and nothing on `main` mentioning it — asked jack-core to either push it or correct the
+label. All five sessions were idle at sweep start and are working now; p2's prompt needed a
+resend (delivery silently dropped, the known 1-in-5).
