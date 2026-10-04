@@ -737,6 +737,7 @@ dependencies = [
  "async-trait",
  "clap",
  "jack-core",
+ "jack-mcp",
  "jack-perm",
  "jack-provider",
  "jack-tools",
