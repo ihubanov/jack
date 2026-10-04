@@ -31,4 +31,29 @@ impl Quirks {
         no_stream_toolcalls: false,
         narrates_instead_of_calling: false,
     };
+
+    /// Choose how to carry out a turn given the caller's intent and this adapter's quirks.
+    ///
+    /// The core always *wants* to stream, but when the adapter is known to drop tool calls
+    /// on the streaming path ([`Quirks::no_stream_toolcalls`]) and the turn advertises
+    /// tools, the plan forces the non-streaming path so the call is not lost. That
+    /// compensation lives here, as a pure decision over the descriptor — the adapter still
+    /// owns *how* each path is spoken on the wire.
+    pub fn stream_plan(&self, stream_requested: bool, has_tools: bool) -> StreamPlan {
+        if stream_requested && !(self.no_stream_toolcalls && has_tools) {
+            StreamPlan::Stream
+        } else {
+            StreamPlan::NonStream
+        }
+    }
+}
+
+/// How a turn should be carried out, after consulting [`Quirks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPlan {
+    /// Use the streaming path.
+    Stream,
+    /// Use the non-streaming path — either the caller asked for it, or the adapter's
+    /// quirks make streaming unsafe for this turn.
+    NonStream,
 }
