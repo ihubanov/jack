@@ -1,0 +1,382 @@
+//! # jack-skills — the markdown skill loader (issue #67)
+//!
+//! Discovers **skills** — one directory per skill, each holding a `SKILL.md` — parses their
+//! frontmatter, and exposes them for **progressive disclosure**: the model gets a lightweight
+//! summary surface (name + description) up front and the full body is loaded **on demand**.
+//!
+//! ## Observed contract
+//!
+//! `docs/spec/skills/skill-loader.md` (fixture `skills/skill-loader.json`) and
+//! `docs/spec/agents/skills-subagents-teams.md` §1:
+//! - **Load paths / precedence** (§1.1): `managed` `/etc/claude-code/.claude-local/skills`,
+//!   `user` `<config-home>/skills`, `project` `<cwd>/.claude-local/skills` (cwd-only).
+//! - Layout: one skill per `<dir>/SKILL.md`.
+//! - Frontmatter: a `---`-fenced block with at least `name` and `description` (spec §2).
+//! - **Malformed frontmatter is NOT skipped** (spec §3): a probe with a valid, a
+//!   no-frontmatter, and an unterminated `SKILL.md` loaded **all three** — no skip, no warning.
+//!   `--debug` accounting printed `Loaded 3 unique skills (… user: 3)`.
+//! - Progressive disclosure (§1.4): a summary surface up front; bodies on demand.
+//!
+//! ## Tolerant by observation — the "skip" instinct was refuted
+//!
+//! This loader **tolerates** malformed/absent frontmatter: every `SKILL.md` under a skill dir is
+//! **loaded**, with `name` falling back to the directory name and the body falling back to the
+//! whole document. That is **parity** with the reference (spec §3), not a safety choice — a
+//! "malformed → skip + warn" policy would be a *divergence*. (An operator directive initially
+//! asked for skip-loud, on the assumption the spec recorded it; the observation refuted that.)
+//!
+//! **Not established** (spec §5): whether *any* malformed case is skipped (invalid YAML syntax
+//! and non-`key: value` lines were not probed — this loader tolerates them too), `name` source on
+//! conflict, and cross-layer name conflicts. Frontmatter is read by a minimal `key: value` reader
+//! (no YAML dependency).
+
+#![deny(missing_docs)]
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// The filename every skill directory must contain.
+pub const SKILL_FILE: &str = "SKILL.md";
+
+/// Which layer a skill was loaded from (spec §1.1). Order is precedence: managed < user < project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkillSource {
+    /// `/etc/claude-code/.claude-local/skills`.
+    Managed,
+    /// `<config-home>/skills`.
+    User,
+    /// `<cwd>/.claude-local/skills` (cwd only).
+    Project,
+}
+
+impl SkillSource {
+    /// The lowercase label used in the reference's accounting line (§1.2).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SkillSource::Managed => "managed",
+            SkillSource::User => "user",
+            SkillSource::Project => "project",
+        }
+    }
+}
+
+/// A loaded skill.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skill {
+    /// The skill's name — frontmatter `name`, or the **directory name** when absent (spec §3:
+    /// a frontmatter-less skill still loads; the exact name source is not established, §5).
+    pub name: String,
+    /// A one-line description (frontmatter `description`; empty if absent).
+    pub description: String,
+    /// The markdown **body** — after a well-formed frontmatter block, else the whole document
+    /// (the reference tolerates a missing/unterminated fence; §3).
+    pub body: String,
+    /// Which layer it came from.
+    pub source: SkillSource,
+    /// The `SKILL.md` path it was read from.
+    pub path: PathBuf,
+}
+
+/// Parse a `SKILL.md` document into a [`Skill`].
+///
+/// **Infallible by observation** (spec §3): malformed or absent frontmatter is **tolerated** —
+/// the skill still loads. `fallback_name` is the skill's **directory name**, used when
+/// frontmatter has no `name`. A frontmatter block is read only when the document opens with `---`
+/// and the fence is closed; otherwise `name`/`description` come from the directory / are empty and
+/// `body` is the whole document.
+#[must_use]
+pub fn parse(content: &str, path: &Path, source: SkillSource, fallback_name: &str) -> Skill {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+
+    let mut name: Option<String> = None;
+    let mut description = String::new();
+    let mut body = text.to_string();
+
+    // Try to read a `---` … `---` frontmatter block. Absent/unterminated → tolerate (whole doc).
+    let mut lines = text.lines();
+    if matches!(lines.next(), Some(l) if l.trim_end() == "---") {
+        let mut closed = false;
+        let mut consumed = 0usize;
+        for line in lines.by_ref() {
+            consumed += 1;
+            if line.trim_end() == "---" {
+                closed = true;
+                break;
+            }
+            // A non `key: value` line is tolerated (not probed as a skip case, spec §5): ignore it.
+            if let Some((k, v)) = line.split_once(':') {
+                let value = v.trim().trim_matches('"').to_string();
+                match k.trim() {
+                    "name" => name = Some(value),
+                    "description" => description = value,
+                    _ => {}
+                }
+            }
+        }
+        if closed {
+            // body = the lines after the closing fence.
+            body = text
+                .lines()
+                .skip(consumed + 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+
+    let name = name
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| fallback_name.to_string());
+
+    Skill {
+        name,
+        description,
+        body,
+        source,
+        path: path.to_path_buf(),
+    }
+}
+
+/// The discovered skills — the result of a load pass.
+#[derive(Debug, Clone, Default)]
+pub struct SkillSet {
+    skills: Vec<Skill>,
+}
+
+impl SkillSet {
+    /// The loaded skills, in discovery order.
+    #[must_use]
+    pub fn skills(&self) -> &[Skill] {
+        &self.skills
+    }
+
+    /// Look up a skill by name — the on-demand path (§1.4).
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&Skill> {
+        self.skills.iter().find(|s| s.name == name)
+    }
+
+    /// The lightweight summary surface handed to the model up front (§1.4):
+    /// `(name, description)` pairs, no bodies.
+    #[must_use]
+    pub fn summaries(&self) -> Vec<(&str, &str)> {
+        self.skills
+            .iter()
+            .map(|s| (s.name.as_str(), s.description.as_str()))
+            .collect()
+    }
+
+    /// How many skills loaded from a given layer (§1.2 per-source accounting).
+    #[must_use]
+    pub fn count_from(&self, source: SkillSource) -> usize {
+        self.skills.iter().filter(|s| s.source == source).count()
+    }
+
+    /// How many skills loaded in total.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.skills.len()
+    }
+
+    /// Whether no skill loaded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty()
+    }
+
+    /// The reference's accounting line shape (§1.2), e.g.
+    /// `Loaded N unique skills (N unconditional, …)`.
+    #[must_use]
+    pub fn accounting_line(&self) -> String {
+        format!(
+            "Loaded {} unique skills ({} unconditional, 0 conditional, managed: {}, user: {}, project: 0, additional: 0, legacy commands: 0)",
+            self.skills.len(),
+            self.skills.len(),
+            self.count_from(SkillSource::Managed),
+            self.count_from(SkillSource::User),
+        )
+    }
+}
+
+impl fmt::Display for Skill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.name, self.source.as_str())
+    }
+}
+
+/// Discover skills under one root: every **immediate subdirectory** containing a `SKILL.md`
+/// is a skill (layout per `skill-loader.md` §1). **Every** such `SKILL.md` loads — malformed
+/// frontmatter is tolerated, not skipped (§3). A missing root contributes nothing (the reference
+/// logs a non-fatal `rg error` there).
+#[must_use]
+pub fn discover_root(root: &Path, source: SkillSource) -> SkillSet {
+    let mut set = SkillSet::default();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return set; // absent/unreadable root → no skills
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort(); // deterministic order
+
+    for dir in dirs {
+        let skill_md = dir.join(SKILL_FILE);
+        let Ok(content) = std::fs::read_to_string(&skill_md) else {
+            continue; // a dir without SKILL.md is not a skill
+        };
+        let fallback = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        set.skills
+            .push(parse(&content, &skill_md, source, &fallback));
+    }
+    set
+}
+
+/// Discover skills across the three layers, in precedence order (§1.1): `managed`, `user`,
+/// `project`. All are returned; the conflict rule for duplicate names is not established (§5),
+/// so the caller decides.
+#[must_use]
+pub fn discover_layers(managed: &Path, user: &Path, project: &Path) -> SkillSet {
+    let mut out = SkillSet::default();
+    for (root, source) in [
+        (managed, SkillSource::Managed),
+        (user, SkillSource::User),
+        (project, SkillSource::Project),
+    ] {
+        out.skills.extend(discover_root(root, source).skills);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "jack-skills-{}-{}-{}",
+            std::process::id(),
+            tag,
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn write_skill(root: &Path, name: &str, content: &str) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SKILL_FILE), content).unwrap();
+    }
+
+    #[test]
+    fn a_valid_skill_parses_with_frontmatter_and_body() {
+        let src = "---\nname: demo\ndescription: A demo skill\nextra: ignored\n---\n\n# Demo\n\nDo the thing.\n";
+        let skill = parse(
+            src,
+            Path::new("/x/demo/SKILL.md"),
+            SkillSource::Project,
+            "demo",
+        );
+        assert_eq!(skill.name, "demo");
+        assert_eq!(skill.description, "A demo skill");
+        assert!(skill.body.contains("# Demo"), "body={:?}", skill.body);
+    }
+
+    #[test]
+    fn absent_frontmatter_is_tolerated_name_from_dir() {
+        // Spec §3(b): a bare `# heading` SKILL.md still loads.
+        let skill = parse(
+            "# heading only\n",
+            Path::new("/x/nofm/SKILL.md"),
+            SkillSource::User,
+            "nofm",
+        );
+        assert_eq!(skill.name, "nofm");
+        assert_eq!(skill.description, "");
+        assert!(skill.body.contains("# heading only"));
+    }
+
+    #[test]
+    fn unterminated_frontmatter_is_tolerated() {
+        // Spec §3(c): an unclosed `---` fence still loads.
+        let skill = parse(
+            "---\nname: u\n# never closed\n",
+            Path::new("/x/unterm/SKILL.md"),
+            SkillSource::User,
+            "unterm",
+        );
+        assert_eq!(skill.name, "u");
+        assert!(!skill.body.is_empty());
+    }
+
+    #[test]
+    fn tolerant_of_a_non_key_value_line() {
+        // Not probed as a skip case (spec §5) → tolerated.
+        let skill = parse(
+            "---\nname: x\nnot a pair\n---\nbody\n",
+            Path::new("/p"),
+            SkillSource::User,
+            "p",
+        );
+        assert_eq!(skill.name, "x");
+        assert!(skill.body.contains("body"));
+    }
+
+    #[test]
+    fn discovery_loads_all_three_like_the_reference_probe() {
+        // Mirrors the §3 probe: valid + no-frontmatter + unterminated → all THREE load.
+        let root = tmp("three");
+        write_skill(
+            &root,
+            "good",
+            "---\nname: good\ndescription: valid\n---\nbody\n",
+        );
+        write_skill(&root, "nofm", "# no frontmatter\n");
+        write_skill(&root, "unterm", "---\nname: unterm\nunclosed\n");
+        std::fs::create_dir_all(root.join("notaskill")).unwrap(); // no SKILL.md → ignored
+
+        let set = discover_root(&root, SkillSource::User);
+        assert_eq!(
+            set.len(),
+            3,
+            "all three load (tolerant), like the reference"
+        );
+        assert_eq!(set.count_from(SkillSource::User), 3);
+        assert!(set.accounting_line().contains("Loaded 3 unique skills"));
+        assert!(set.get("good").is_some());
+        assert!(
+            set.get("nofm").is_some(),
+            "name from dir when frontmatter absent"
+        );
+        assert!(set.get("unterm").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_root_contributes_no_skills_and_no_error() {
+        let set = discover_root(&tmp("absent-root"), SkillSource::Managed);
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn summaries_carry_no_bodies() {
+        let root = tmp("summary");
+        write_skill(
+            &root,
+            "s1",
+            "---\nname: s1\ndescription: first\n---\nSECRET BODY\n",
+        );
+        let set = discover_root(&root, SkillSource::User);
+        assert_eq!(set.summaries(), vec![("s1", "first")]);
+        assert!(set.get("s1").unwrap().body.contains("SECRET BODY"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
