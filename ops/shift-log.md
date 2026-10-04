@@ -873,3 +873,31 @@ the merged-MR-to-open-issue cross-check is now an API query.
 
 Also opened out of the previous entry: **#79 "Provenance: per-area files conflict under multiple
 writers"** — the architect turned the structural finding into a tracked issue rather than a note.
+
+## 23:40 — auto-merge proven; provenance is now the only thing failing MRs
+
+**The merge-on-green mechanism works unattended.** !74 merged by itself as `a4928ea` with no
+human merging it — the first MR this project has landed without a session or the architect
+clicking. Told the architect to arm it on every MR that reaches `mergeable` rather than polling.
+
+**Both of this sweep's MR failures are the same defect, now tracked as #79.** Neither is a code
+problem:
+- !72 (jack-core, #70): CI pipeline 2502 **green**, but the MR rotted to `conflict` at 134 min —
+  26 commits behind, conflicting in exactly one file, `docs/provenance/session.md`.
+- !81 (jack-tools, #75+#76+#77): the rebase I asked for **worked** — the `tui.rs` conflict is
+  gone and the permission dialog now lives in its own module. It fails on `fmt-clippy` alone,
+  pure rustfmt diffs (`permission_dialog.rs` 190/229/238/264, `tui.rs` 233/456/468).
+
+So the per-area provenance file is the single largest source of failed MRs right now: an
+append-only log that two owners append to conflicts at EOF every time `main` moves. Pushed the
+architect to land #79's policy this sweep rather than treat it as cleanup.
+
+**Last-mile stall hit three panes at once** (p1, p3, p4) — all three idle with
+`Background command "Poll ... " completed (exit code 0)` as their final line. The result was in
+hand in every case. This remains the fleet's dominant failure mode and it does not self-correct;
+each one needed telling that its own poll had already answered.
+
+**Delivery:** p3's prompt dropped on the first send and needed a resend (1 of 5 again).
+p2 hit 0% and auto-compacted; re-briefed it from the board afterwards, since the pane is not its
+state. jack-core reports a merge freeze was announced and `main` advanced 26 commits anyway —
+worth the architect's attention, though ops commits are part of that count.
