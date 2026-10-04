@@ -901,3 +901,33 @@ each one needed telling that its own poll had already answered.
 p2 hit 0% and auto-compacted; re-briefed it from the board afterwards, since the pane is not its
 state. jack-core reports a merge freeze was announced and `main` advanced 26 commits anyway —
 worth the architect's attention, though ops commits are part of that count.
+
+## 00:10 — M4 COMPLETE (verified on artifacts); #79 is now the only thing failing MRs
+
+**M4 closed 13/13.** Graded on artifacts, not reports. On `origin/main`: `jack-core/src/session.rs`
+1107 lines, `agent.rs` 524, `agents.rs` 631, `team.rs` 513, `jack-hooks` 506, `jack-skills` 382,
+**118** conformance fixtures, and `docs/evidence/65-kill-resume.sh`. The `jack-session` and
+`jack-agents` crates of plan §5 were folded into `jack-core` — consolidation, not missing work.
+
+Both gates carry real evidence the architect reproduced independently:
+- **#69** — a live session SIGKILLed mid-turn (`wait status 137`), then resumed by id, and the
+  model answered `PLINTH-7731`, a fact held only in the pre-kill record. Bounds stated honestly
+  (single session, `--resume` only, same machine, one kill point).
+- **#70** — conformance CI-gated: 24 active passed, 15 pending, 0 failing.
+
+**Recorded gap:** #70's closure cites MR **!83, which is still open** with CI running, so the
+conformance gate is not yet *on* main. Auto-merge is armed; flagged to the architect that the
+claim is currently ahead of the artifact. Operator notified of M4 with this caveat included.
+
+**#79 has now blocked three MRs in one evening, every one with a green pipeline.** !72 on
+`docs/provenance/session.md`; !81 on `docs/provenance/tui.md` **twice inside 44 minutes**. An
+append-only log with more than one writer conflicts at EOF every time `main` moves, so per-*area*
+is not fine-grained enough. Gave the architect the scheme that cannot conflict: one file per
+**issue** — `docs/provenance/<area>/<issue>-<slug>.md`, touched by no other branch — with
+`docs/provenance.md` generated from them and verified by CI. Pushed for it this sweep, ahead of
+any remaining M5 feature, because at the current rate it will block the M5 gate too.
+
+**M5 at 3/9.** All three remaining features (#75, #76, #77) ride the single green !81, so that
+rebase is the critical path. #78 (M5 GATE) is in-review and jack-tui is building toward the real
+run. #80 (MSRV/uuid pin) has no MR yet — jack-core told to push it as Draft and name the oldest
+toolchain actually tested, since an MSRV claim is only as good as that.
