@@ -1,0 +1,17 @@
+# Peer liveness probe (issue #86) — raw log. Two synthetic registry entries in one config home,
+# then ListPeers from a reference session. Captured against claude-local @77c0428.
+
+=== registry entries placed ===
+1209001.json   # peerLiveNoSock : pid 1209001 RUNNING (sleep), messagingSocketPath=/tmp/claude-local-1000/1209001.sock  (NO listener)
+999999.json    # peerDeadSock   : pid 999999 DEAD,         messagingSocketPath=/tmp/claude-local-1000/999999.sock    (LIVE listener, answers ping)
+
+=== ListPeers result (reference, verbatim) ===
+"1 session(s). Address one with SendMessage using its address field.
+  peerLiveNoSock  ->  send to: uds:/tmp/claude-local-1000/1209001.sock  /tmp/peerD"
+
+=== listener on the dead-pid entry's socket saw ===
+LISTEN /tmp/claude-local-1000/999999.sock
+(no RECV — the reference never connected/pinged it)
+
+# Conclusion: liveness is PID-based. Running pid => listed (even with no socket); dead pid with a
+# live socket => NOT listed. Discovery does not ping the socket.

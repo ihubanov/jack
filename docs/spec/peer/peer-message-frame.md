@@ -31,12 +31,15 @@ With a second live session present, `ListPeers` returns it and **the address to 
 - A **bare name** is *not* the wire address: `SendMessage` to `"<name>"` routes to that
   session's **file teammate inbox** (`teams/<team>/inboxes/<name>.json`, `peering.md` §4) and
   writes **nothing** to the socket. Only `to: "uds:<path>"` reaches the socket.
-- **Liveness gates discovery:** a registry entry whose pid is not a running process is pruned;
-  the reference never contacts its socket (observed: a synthetic entry was dropped and the
-  socket received no connection).
+- **Liveness is PID-based.** A registry entry is listed iff its `pid` **is a running process**.
+  Isolated with two synthetic entries at once: a *running* pid with **no** socket was listed; a
+  *dead* pid with a **live** socket (a listener answering `ping`) was **not** listed, and the
+  listener received **no** connection. So a live socket without a running pid is not a peer, and
+  discovery does **not** ping/connect the socket to decide liveness. (A dead-pid entry is also
+  pruned from the registry dir.)
 
-**Observation:** fixtures `peer/message-frame.json` (`addressing`), plus §3–§4 of
-`peering.md`.
+**Observation:** fixtures `peer/message-frame.json` (`addressing`), `peer/liveness.json` /
+`peer/liveness.log` (the PID-vs-socket isolation), plus §3–§4 of `peering.md`.
 
 ---
 

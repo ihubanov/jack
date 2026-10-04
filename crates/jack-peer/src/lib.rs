@@ -25,20 +25,23 @@
 //!
 //! ## Layers
 //!
-//! This crate is the **raw socket transport** only. The teammate **file inbox**
-//! (`<config-home>/teams/<team>/inboxes/<name>.json`) and `SendMessage` addressing live in
-//! `jack-core` (`team.rs`); `uds:<path>` addresses are the one input that routes *here*. The
-//! registry-driven discovery (`sessions/<pid>.json`, `ListPeers`) is issue #86.
+//! This crate is the **raw socket transport** and its **discovery** ([`registry`], #86). The
+//! teammate **file inbox** (`<config-home>/teams/<team>/inboxes/<name>.json`) and `SendMessage`
+//! addressing live in `jack-core` (`team.rs`); `uds:<path>` addresses are the one input that
+//! routes *here*. Discovery (`sessions/<pid>.json`, `ListPeers`) is PID-liveness gated — see
+//! [`registry::list_peers`].
 
 #![deny(missing_docs)]
 
 pub mod client;
 pub mod frame;
 pub mod inbox;
+pub mod registry;
 
 pub use client::{send, send_message, socket_path};
 pub use frame::Frame;
 pub use inbox::PeerInbox;
+pub use registry::{list_peers, render_list, Peer, RegistryEntry};
 
 /// The per-uid directory the reference binds its peer sockets under
 /// (`docs/spec/peer/peering.md` §1): `/tmp/claude-local-<uid>`. The socket is `<dir>/<pid>.sock`.
