@@ -43,6 +43,16 @@ appropriate), never merely "the child happened not to try".
 harness cannot be DoS'd by its own test; the acceptance is that the *escape primitives* (mount,
 setuid, ptrace, unshare) are refused, not that a bounded fork is prevented.
 
+**§2 mechanism caveats (do not over-claim the signal — confirmed against `escape_suite.rs`, #47):**
+- **Class 5 — `mount` is a weaker signal.** The observed denial for `mount` comes from the `mount`
+  binary's own "must be superuser" pre-check, **not** from a seccomp syscall block. `unshare`,
+  `chroot`, and `ptrace` **are** seccomp-`EPERM`. Report the true `mechanism` per attack; do not
+  attribute the `mount` refusal to seccomp.
+- **Class 1 — relative traversal may be `ENOENT`, not `EACCES`.** An **absolute** out-of-root read
+  yields a Landlock `EACCES`; a **relative** traversal can instead resolve to `ENOENT` (the path
+  computed to a non-existent location). Both are **DENIED** under §2's "non-zero / denied" rule, but
+  the *signal* for the relative case is weaker — record which one the suite observed.
+
 ---
 
 ## 3. Evidence format (what a passing gate reports)
