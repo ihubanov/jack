@@ -1,0 +1,36 @@
+{
+  "name": "mcp-discovery-project",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "spec": "docs/spec/mcp/mcp-client.md (discovery section, #58)",
+  "reason": "awaiting the `jack --dump-mcp --json` surface + #58's discovered-source/precedence spec; then flip active.",
+  "setup": {
+    "cwd": {
+      ".mcp.json": {
+        "mcpServers": {
+          "probe": {
+            "command": "python3",
+            "args": [
+              "server.py"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "runner": {
+    "args": [
+      "--dump-mcp",
+      "--json"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "probe"
+    }
+  }
+}
