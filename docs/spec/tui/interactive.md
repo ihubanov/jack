@@ -1,0 +1,114 @@
+# Spec: Interactive TUI (M5 grading target) — PTY capture
+
+**Area:** `area::tui` · **Issue:** #72 · **Status:** M5 observation
+**Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
+**Oracle:** the reference CLI run **interactively under a pseudo-terminal** via
+`conformance/tools/capture_tui.py`, which captures the raw ANSI stream and writes a
+**stripped-text** rendering. This closes the §7 gap flagged in `tui/stream-json.md`
+("interactive — not reproduced; needs a PTY-driven capture harness").
+
+> Clean-room reference material. Observation-only; no reference source read. Fixtures:
+> `conformance/fixtures/tui/pty/`.
+
+---
+
+## 1. The capture harness (and its limits)
+
+`conformance/tools/capture_tui.py <outdir> <seconds> [--input 'text'] -- <cmd…>`: `pty.fork` the
+reference, set a 120×40 window, optionally feed one input line, capture raw ANSI, and write
+`raw.ansi` + a **stripped `screen.txt`** (CSI/OSC/control sequences removed).
+
+**Documented limitation:** this is **not** a cell-exact terminal emulator (`pyte` was unavailable).
+It preserves the **visible text** (labels, hints, status tokens) but **loses inter-span spacing and
+the live redraw layout** — so exact column/layout and *transient* screens (a mid-turn dialog) may
+not be captured. Anything the harness could not render is marked **not reproduced** below rather
+than inferred.
+
+---
+
+## 2. First-run onboarding *(observed)*
+
+With a fresh config home (no `hasCompletedOnboarding`), the reference shows an onboarding screen.
+Stripped text (spacing collapsed by the renderer):
+
+```
+Welcome to Claude Code v1.0.0-local+g77c04285d.20261004
+Let's get started.
+Choose the text style that looks best with your terminal
+To change this later, run /theme
+
+❯ 1. Dark mode ✔
+  2. Light mode
+  3. Dark mode (colorblind-friendly)
+  4. Light mode (colorblind-friendly)
+  5. Dark mode (ANSI colors only)
+  6. Light mode (ANSI colors only)
+```
+
+**Observations:**
+- A **welcome banner** naming the product/version.
+- A **numbered single-select picker** with a **`❯` cursor** on the selected row and a **`✔`** on
+  the currently-effective option. (This numbered-picker + `❯` form is the observed selection idiom.)
+- A **`ctrl+t`** hint on the syntax-theme line.
+- The same screen includes a **rendered diff sample** (below).
+
+**Fixture:** `tui/pty/onboarding.txt`.
+
+---
+
+## 3. Diff rendering *(observed, relevant to #74)*
+
+The onboarding screen renders a **diff hunk** with per-line numbers and `-`/`+` markers:
+
+```
+ 1   function greet() {
+ 2 -   console.log("Hello, World!");
+ 2 +   console.log("Hello, Claude!");
+ 3   }
+```
+
+**Observation:** the hunk shows context lines (number only), a **removal** (`- `), and an
+**addition** (`+ `), with the line number repeated for the changed pair. Fixture `tui/pty/diff.txt`.
+
+**Not reproduced:** the **color** of additions/removals (stripped out), word-level diff, and
+multi-hunk headers (`@@ … @@`).
+
+---
+
+## 4. Main UI surface — input + status line *(observed)*
+
+With onboarding/trust pre-seeded, the main screen shows (stripped):
+
+```
+✓ Anthropic marketplace installed · /plugin to see available plugins
+❯ use the Bash tool to run echo tui-probe
+                                    ● high · /effort
+```
+
+**Observations:**
+- **Input prompt**: a **`❯ `** prefix on the composer line.
+- **Startup notice line**: `✓ <message> · <action>` (here a plugin notice `· /plugin …`) — a
+  **check-marked notice** with a slash-command hint.
+- **Status-line token**: **`● high · /effort`** — the current effort level + its `/effort` control
+  (relevant to #76). Right-aligned on the status row here.
+
+**Fixture:** `tui/pty/main-ui.txt`.
+
+---
+
+## 5. Not reproduced (this harness) — **do not infer**
+
+The following M5 behaviors were **not** captured (crude renderer + short windows); they need a
+**cell-exact** emulator (or jack-tui's own PTY harness per #72's "harness half"):
+
+- **Streaming render** — how assistant text/`thinking`/tool output animate into the transcript.
+- **Permission dialog** — the allow/allow-always/deny **labels** and their **keybindings**, and
+  whether it is modal / where it renders (jack-tools' #75 need — **held**).
+- **Model picker** (`/model`) and the effort `/effort` picker.
+- **Keybindings** (submit/cancel/history/`ctrl+…`), beyond the `ctrl+t` hint observed.
+- **Status line** beyond the effort token (model name, context usage, cost).
+- **Diffs** — colors, word-level, multi-hunk headers (only the sample in §3 was seen).
+
+**Consequence for Jack / M5:** builders must **not** infer these; the onboarding picker (§2) and
+main-ui tokens (§4) are the only observed pins. A cell-exact capture (pyte) is the immediate
+follow-up to close the rest.
