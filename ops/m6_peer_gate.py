@@ -510,7 +510,7 @@ def run_live(args: argparse.Namespace) -> int:
         leftover = [p for p in (registry_socket(ref_home, ref.pid), registry_socket(jack_home, jck.pid))
                     if p and p.exists()]
         if leftover:
-            GateFail(f"teardown: socket(s) still present after exit: {leftover}")
+            raise GateFail(f"teardown: socket(s) still present after exit: {leftover}")
         if not args.keep:
             shutil.rmtree(scratch, ignore_errors=True)
         else:

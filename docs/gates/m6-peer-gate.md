@@ -127,9 +127,9 @@ Drive the reference: `SendMessage to="uds:<Jack.sock>"` with `message=nonce_A`.
 Assert:
 - **A1** the reference's own transcript `ref-home/projects/*/<ref-uuid>.jsonl` contains a
   `tool_use` named `SendMessage` with `input.to == "uds:<Jack.sock>"`, whose `message` contains
-  `nonce_A`, and the matching `tool_result` parses to `{"success": true, …}` — the reference only
-  reports success after Jack accepted the frame and returned the `delivered` receipt (an
-  unreachable/accepting-but-silent socket yields `{"success":false,…}`, observed);
+  `nonce_A`, and the matching `tool_result` parses to `{"success": true, …}` — the only observed
+  path to `success:true` is a frame the peer accepted and receipted (an unreachable socket yields
+  `{"success":false,…}` — observed, ENOENT);
 - **A2** Jack's transcript `jack-home/projects/*/<jack-uuid>.jsonl` contains a `user` record whose
   content contains `<peer-message` **and** `nonce_A`.
 
@@ -213,8 +213,8 @@ The concrete artifact is **the echoed nonce in the two real transcripts**:
   process to Jack (A2).
 - The reference's `{"success":true,…}` tool result (A1/B1) is produced by the reference's own
   protocol handler only after the peer socket accepted the frame **and** returned the #83
-  `delivered` receipt. A stub that opens a socket but never parses/acknowledges produces the
-  observed `{"success":false,…}` instead.
+  `delivered` receipt. A stub whose socket is not a real, bound inbox yields the observed
+  `{"success":false,…}` (ENOENT) instead.
 - The sockets are `S_IFSOCK` files with 0600 mode, bound by two **distinct pids** (a real
   `claude-local` node process and a real `jack` process), each named in its own registry and each
   removed on teardown.
