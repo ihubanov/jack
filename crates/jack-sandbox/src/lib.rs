@@ -71,6 +71,105 @@ impl Availability {
     }
 }
 
+/// One confinement mechanism's state on this host, at runtime (issue #48).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Mechanism {
+    /// The mechanism engages here.
+    Active,
+    /// The mechanism does **not** engage here, with the exact reason.
+    Inactive {
+        /// Why it is inactive (e.g. a blocked syscall, a missing kernel feature).
+        reason: String,
+    },
+}
+
+impl Mechanism {
+    /// Whether this mechanism engages.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        matches!(self, Mechanism::Active)
+    }
+
+    /// The reason this mechanism is inactive, if it is.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Mechanism::Inactive { reason } => Some(reason),
+            Mechanism::Active => None,
+        }
+    }
+}
+
+/// Which confinement mechanisms are **actually active** on this host, at runtime.
+///
+/// The layers are independent: **namespaces** (mount/user), **Landlock** (filesystem), and
+/// **seccomp** (network/spawn). A sandbox that silently runs with a layer missing is the
+/// dangerous case, so [`Sandbox::mechanisms`] reports each one's real state rather than
+/// assuming all three.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mechanisms {
+    /// User/mount namespace confinement.
+    pub namespaces: Mechanism,
+    /// Landlock filesystem confinement.
+    pub landlock: Mechanism,
+    /// seccomp-BPF syscall confinement.
+    pub seccomp: Mechanism,
+}
+
+impl Mechanisms {
+    /// Every mechanism reported inactive with `reason` (the "confines nothing" report).
+    #[must_use]
+    pub fn none(reason: &str) -> Self {
+        let inactive = || Mechanism::Inactive {
+            reason: reason.to_string(),
+        };
+        Self {
+            namespaces: inactive(),
+            landlock: inactive(),
+            seccomp: inactive(),
+        }
+    }
+
+    /// Whether all three mechanisms engage.
+    #[must_use]
+    pub fn all_active(&self) -> bool {
+        self.namespaces.is_active() && self.landlock.is_active() && self.seccomp.is_active()
+    }
+
+    /// The names of the mechanisms that engage.
+    #[must_use]
+    pub fn active(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.namespaces.is_active() {
+            out.push("namespaces");
+        }
+        if self.landlock.is_active() {
+            out.push("landlock");
+        }
+        if self.seccomp.is_active() {
+            out.push("seccomp");
+        }
+        out
+    }
+
+    /// The names + reasons of the mechanisms that do **not** engage.
+    #[must_use]
+    pub fn missing(&self) -> Vec<(&'static str, &str)> {
+        let mut out = Vec::new();
+        for (name, m) in [
+            ("namespaces", &self.namespaces),
+            ("landlock", &self.landlock),
+            ("seccomp", &self.seccomp),
+        ] {
+            if let Some(reason) = m.reason() {
+                out.push((name, reason));
+            }
+        }
+        out
+    }
+}
+
 /// A failure applying confinement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxError {
@@ -115,6 +214,16 @@ pub trait Sandbox: Send + Sync {
     /// confined. A backend reporting [`Availability::Unsupported`] must return a
     /// [`SandboxError`] rather than let a caller believe the process was confined.
     fn apply(&self, cmd: &mut Command, spec: &SandboxSpec) -> Result<(), SandboxError>;
+
+    /// Which confinement mechanisms are **actually active** on this host, at runtime.
+    ///
+    /// The default reports all three inactive (a backend that confines nothing). A backend
+    /// must override this to state the truth: a missing layer is the dangerous case, so a
+    /// caller must be able to see exactly which mechanisms engage rather than assume all three
+    /// (issue #48).
+    fn mechanisms(&self) -> Mechanisms {
+        Mechanisms::none("backend does not report active mechanisms")
+    }
 }
 
 /// A pass-through backend that applies no confinement.
