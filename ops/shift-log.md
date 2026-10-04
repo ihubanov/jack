@@ -222,3 +222,20 @@
   that the work shifts from observing to implementing.
 - Told every session about this shift's dominant defect: doing the work correctly then stalling
   at the final step while waiting on a background result that had already returned.
+- 10:35Z SWEEP (M1): 12 of 21 closed - the architect expanded M1 beyond my 7 seed
+  issues. 4 MRs open (!28 Bash tool + permission path, !29 Bash-tool spec + quirk probe,
+  !30 cold-start benchmark, !31 headless stream-json renderer). 3 sessions working, 2 idle.
+  CLEAN-ROOM REVIEWER ROLE IS WORKING: jack-spec created #35 (Bash tool execution behavior spec
+  + fixtures) and #36 (probe: vLLM no-tool-use-in-stream quirk) as M1-PREP - specs written before
+  builders could infer that behavior. That is precisely the rot I reassigned it to prevent.
+  BENCHMARK PASSED THE HONESTY TEST: !30 reports REAL measured numbers - 2.575/2.602/2.682/2.847ms
+  (min/median/p90/max) cold start over 100 runs, 2.48MB max RSS - against the 20ms / 30MB targets.
+  ~7.7x under. It also names its own caveat (--version is a proxy for 'to first prompt') rather
+  than glossing it. Reproducible via ops/cold-start.sh.
+  Nudged: jack-tools -> coordinate with jack-core on #33 (the M1 gate; it depends on tools' Bash
+  tool and permission path); jack-spec -> review the builder MRs for unbacked behavior claims and
+  claim #37 (multi-case conformance CLI driver, which turns the fixtures into real gates).
+  Replaced the supervision cron: its termination condition still said "until M0 complete". The new
+  one runs through M1+, encodes the last-mile-stall watch, the _ops-worktree commit rule, and that
+  #33 must be a real turn against the real endpoint.
+  Parked: nothing. Escalated: nothing.
