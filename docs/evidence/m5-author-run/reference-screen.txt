@@ -7,7 +7,7 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ?forshortcuts●high·/effort
 [>0qusetheBashtooltorunechotui-probe                
-❯ use the Bash tool to run echo tui-probe                                                                                                                  · Whisking…                                                                                                                             
+❯ use the Bash tool to run echo tui-probe                                                                                                                  · Flambéing…                                                                                                                            
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯  
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -30,61 +30,67 @@ esctointerrupt●high·/effort
 
 
 
-✻W
+F
 
 
 
 
 
-h
+✻l
 
 
 
 
 
-i
+a
 
 
 
 
 
-✽Ws
+✽Fm
 
 
 
 
 
-hiki
+lb
 
 
 
 
 
-sn
+aé
 
 
 
 
 
-kg
+mi
 
 
 
 
 
-✻i…
+✻béng
 
 
 
 
 
-✶ng
+i…
 
 
 
 
 
-…
+✶n
+
+
+
+
+
+g…
 
 
 
@@ -126,37 +132,25 @@ kg
 
 
 
-✻W
+✻F
 
 
 
 
 
-hi
+l
 
 
 
 
 
-✽Ws
+✽a
 
 
 
 
 
-hk
-
-
-
-
-
-ii
-
-
-
-
-
-ski…
+Fla…
 
 
 
@@ -192,86 +186,61 @@ g
 
 
 
-i…
+✢i…
 
 
 
 
 
-✢
+·
 
 
 
 
 
-●Bash(echo tui-probe)  ⎿  Waiting…                                                                                                                        ✢ Whisking… (thinking)                                                                                                                        ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-❯  
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-esctointerrupt●high·/effort
-Runn·Whisking…
+ég
 
 
 
 
 
-Whisking…
+✢bn(thinking)
 
 
 
 
 
-Whisking…
+(thinking)
 
 
 
 
 
-Whisking…
+*(thinking)
 
 
 
 
 
-✢Whisking…(thinking)
+mi(thinking)
 
 
 
 
 
-*Whisking…(thinking)
+✶(thinking)
 
 
 
 
 
-✶Whisking…(thinking)
+✻(thinking)
 
 
 
 
 
-Whisking…(thinking)
-
-
-
-
-
-✻Whisking…(thinking)
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-Whisking…(thinking)
+aé(thinking)
 
 
 
@@ -283,49 +252,251 @@ Whisking…(thinking)
 
 
 
-Whisking…
+●Bash(echo tui-probe)   ⎿  Waiting…                                                                                                                        ✽ Flambéing… (thinking)                                                                                                                        ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯  
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esctointerrupt●high·/effort
+RunnFlambéing…(thinking)
 
 
 
 
 
-Whisking…(thinking)
+Flambéing…(thinking)
 
 
 
 
 
-Whisking…(thinking)
+✻Flambéing…(thinking)
 
 
 
 
 
-✻Whisking…(thinking)
+Flambéing…(thinking)
 
 
 
 
 
-Whisking…(thinking)
+✶Flambéing…(thinking)
 
 
 
 
 
-✶Whisking…(thinking)
+Flambéing…(thinking)
 
 
 
 
 
-Whisking…(thinking)
+*Flambéing…(thinking)
 
 
 
 
 
-*Whisking…(thinking)
+✢Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+·Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+✢Flambéing…(thinking)
+
+
+
+
+
+*Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+✶Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+✻Flambéing…(thinking)
+
+
+
+
+
+●✽Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+✻Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+✶Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+*Flambéing…(thinking)
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+✢
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+·Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+✢Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+*Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
 
 
 
@@ -340,55 +511,137 @@ Whisking…(thinking)
 
 
 
-Whisking…(thinking)
+✶Flambéing…(thinking)
 
 
 
 
 
-✢Whisking…(thinking)
+                
+Flambéing…(thinking)
 
 
 
 
 
-Whisking…(thinking)
+✻Flambéing…(thinking)
 
 
 
 
 
-·Whisking…(thinking)
+Flambéing…(thinking)
 
 
 
 
 
-Whisking…(thinking)
+✽Flambéing…(thinking)
 
 
 
 
 
-Whisking…(thinking)
+Flambéing…(thinking)
 
 
 
 
 
-Whisking…(thinking)
+Flambéing…
 
 
 
 
 
-Whisking…(thinking)
+✻Flambéing…(thinking)
 
 
 
 
 
-✢
+Flambéing…(thinking)
+
+
+
+
+
+✶Flambéing…(thinking)
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+*Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+✢Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+·Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
+
+
+
+
+
+●✢Flambéing…(thinking)
+
+
+
+
+
+Flambéing…(thinking)
 
 
 
@@ -400,271 +653,15 @@ Whisking…(thinking)
 
 
 
-Whisking…(thinking)
+✶Flambéing…(thinking)
 
 
 
 
 
- 
-
-
-
-
-
-
-
-
-✶Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-✻Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-✽Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-✻Whisking…(thinking)
-
-
-
-
-
-●Whisking…(thinking)
-
-
-
-
-
-✶Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-*Whisking…(thinking)
-
-
-
-
-
-✢
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-·Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-✢Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-*Whisking…(thinking)
-
-
-
-
-
-                
-Whisking…(thinking)
-
-
-
-
-
-✶Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-✻Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-✽Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-●
-
-
-
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-✻Whisking…(thinking)
-
-
-
-
-
-✶Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-*Whisking…(thinking)
-
-
-
-
-
-Whisking…(thinking)
-
-
-
-
-
-●tui-probe
-
-
-
-
-
-
-
-Whisking…
-
-
-
-
-
-✢(thinking)
+●tui-probe  ⎿  PostToolUse:Bash hook error                      ✶Flambéing… (thinking)                                                                                                                        ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────❯                                                                                                                       ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esctointerrupt
+✻(thinking)
 
 
 
@@ -676,13 +673,85 @@ Whisking…
 
 
 
-·(thinking)
+(thinking)
+
+
+
+
+
+✽(thinking)
 
 
 
 
 
 (thinking)
+
+
+
+
+
+F(thinking)
+
+
+
+
+
+l(thinking)
+
+
+
+
+
+✻Fam(thinking)
+
+
+
+
+
+✶lb(thinking)
+
+
+
+
+
+aé(thinking)
+
+
+
+
+
+*mi(thinking)
+
+
+
+
+
+béng(thinking)
+
+
+
+
+
+✢i…(thinking)
+
+
+
+
+
+n
+
+
+
+
+
+·g
+
+
+
+
+
+…(thinking)
 
 
 
@@ -718,6 +787,12 @@ Whisking…
 
 
 
+(thinking)
+
+
+
+
+
 ✶(thinking)
 
 
@@ -730,79 +805,13 @@ Whisking…
 
 
 
-✻W(thinking)
+✻(thinking)
 
 
 
 
 
-h(thinking)
-
-
-
-
-
-✽Wis(thinking)
-
-
-
-
-
-hk(thinking)
-
-
-
-
-
-ii(thinking)
-
-
-
-
-
-✻skng(thinking)
-
-
-
-
-
-i…(thinking)
-
-
-
-
-
-✶n(thinking)
-
-
-
-
-
-g(thinking)
-
-
-
-
-
-*…(thinking)
-
-
-
-
-
-(thinking)
-
-
-
-
-
-✢(thinking)
-
-
-
-
-
-·
+✽(thinking)
 
 
 
@@ -820,22 +829,13 @@ g(thinking)
 
 
 
-(thinking)
+mbé
 
 
 
 
 
-✢(thinking)
-
-
-
-
-
-ski
-
-
-
-
-
-●tui-probe           ❯ ? for shortcuts 
+●tui-probe            ✽ Flambéing… (thinking)                                                                                                    ❯                 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esctointerrupt
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────❯    ? for shortcuts                                                                                                                                                                                                                                                
