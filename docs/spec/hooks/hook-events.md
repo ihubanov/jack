@@ -199,6 +199,23 @@ tool_result content the model sees.
 **Consequence for Jack:** `{"decision":"approve"}` = allow; the command runner is **fail-open**
 (non-zero ⇒ proceed); and `matcher` is a **tool-name filter** on the outer hook element.
 
-**Not reproduced:** **PostToolUse add-context** (how a `PostToolUse` hook injects context), the
-**`ask`/modify** decision, the `matcher` **grammar beyond an exact tool name** (wildcards/regex),
-and fail-open on a **timeout** (only non-zero exit was probed).
+### 8.2 PostToolUse add-context *(observed, #66)*
+
+A **`PostToolUse`** hook can deliver context to the model via the **`hookSpecificOutput`** form:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"CTX66-B"}}
+```
+
+**Observations:**
+- With that output, the model **received `CTX66-B` as a hook-context message** ("there's a hook
+  message `CTX66-B`") — the context is delivered to the model, **not appended to the tool_result**
+  (the `tool_result` stayed `"post66"`).
+- A **bare top-level** `{"additionalContext":"CTX66-A"}` delivered **nothing** (the token never
+  appeared in the transcript). So the **nested `hookSpecificOutput.additionalContext`** is the form.
+
+**Consequence for Jack:** PostToolUse context uses `hookSpecificOutput.additionalContext` and is
+surfaced to the model as a **separate hook-context message**, leaving the tool result unchanged.
+
+**Not reproduced:** the **`ask`/modify** decision string, the `matcher` **grammar beyond an exact
+tool name** (wildcards/regex), and fail-open on a **timeout** (only non-zero exit was probed).

@@ -28,9 +28,8 @@
     "tool_use_id": "<id>"
   },
   "not_reproduced": [
-    "PostToolUse add-context",
-    "ask/modify decision",
-    "matcher grammar beyond exact tool name",
+    "ask/modify decision string",
+    "matcher grammar beyond exact tool name (wildcards/regex)",
     "fail-open on timeout (only non-zero exit probed)"
   ],
   "allow": {
@@ -44,5 +43,13 @@
   "matcher": {
     "config": "PreToolUse outer element {matcher:'Read', hooks:[...]}",
     "observed": "a Bash call did NOT fire the hook (its log stayed empty) => matcher restricts the hook to the matching tool"
+  },
+  "post_tool_use_add_context": {
+    "form": "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"<text>\"}}",
+    "effect": "the model receives <text> as a hook-context message; the tool_result is UNCHANGED (stayed 'post66')",
+    "top_level_variant": {
+      "form": "{\"additionalContext\":\"<text>\"}",
+      "effect": "delivered NOTHING (token absent from transcript)"
+    }
   }
 }
