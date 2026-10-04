@@ -16,7 +16,11 @@ default = []
 # The live HTTP transport: a real `jack -p` turn against ANTHROPIC_BASE_URL. Off by default
 # so the fleet's rustc-1.87 default build stays green (reqwest's tree needs ≥1.88); a
 # release/CI build enables it. `--no-stream` (Request::stream = false) remains the escape.
-live-transport = ["jack-provider/live-transport", "dep:jack-mcp"]
+live-transport = [
+    "jack-provider/live-transport",
+    "dep:jack-mcp",
+    "jack-mcp/remote-transport",
+]
 # The interactive (no-`-p`) launch (#81): construct jack-tui's ratatui `TuiUi` and drive the
 # agent loop through it. Pulls the terminal stack (ratatui/crossterm) behind the same gate as
 # `jack-tui/tui`; implies `live-transport` because a session needs a provider to talk to.
