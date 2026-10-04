@@ -481,3 +481,20 @@
   jack-tools (take ready work or start M3 contract-first rather than idle). Delivery verified on
   each.
   Parked: nothing. Escalated: nothing.
+- 14:32Z SWEEP (M2): 7 of 10 closed. 4 MRs open - !41, !42, and two SELF-DIRECTED
+  ones worth noting: !51 adds a ptrace-attempt case to the escape suite (jack-tools strengthening
+  its own security gate unprompted) and !52 starts the M3 jack-config seam contract-first, which
+  is what I suggested last sweep rather than idling. Both are the fleet using slack well.
+  All five idle again; unsent-prompt check clear, so genuine stalls.
+  Architect had TWO returned background commands and was idle on both ("Poll !41 pipeline" and
+  "Close #40; poll !41/!42", each exit 0). jack-core was explicitly "standing by for the next
+  unit" with nothing assigned - idle capacity, not a stall.
+  ANSWERED: told the architect its results are in hand, to act without arming another poll, and
+  to hold !51 to the same bar (suite must still FAIL on any ALLOWED; update the
+  classes-not-attempted list to match the new case).
+  Gave jack-core forward work from the plan rather than letting it wait: M3 contract-first, the
+  MCP client seam in crates/jack-mcp - transport trait plus the bridge that makes an MCP tool
+  satisfy the SAME Tool trait as a built-in. Pointed it at plan section 4 (MCP is the extension
+  boundary, so the seam matters more than any single transport) and told it to coordinate with
+  jack-tools, which already holds the config half in !52.
+  Parked: nothing. Escalated: nothing.
