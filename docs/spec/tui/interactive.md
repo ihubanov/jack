@@ -96,6 +96,23 @@ With onboarding/trust pre-seeded, the main screen shows (stripped):
 
 ---
 
+## 4b. Cell-exact welcome screen *(observed, pyte)*
+
+With **`pyte`** available (Python venv), `capture_tui.py` also writes a **cell-exact**
+`rendered.txt` (spacing/layout preserved). The welcome screen (fixture `tui/pty/welcome-pyte.txt`):
+
+- a rounded **welcome box** — `Welcome back!`, the logo, the model line (`nvidia/DeepSeek-… · Local model`)
+  and the cwd;
+- a right **panel**: `Tips for getting started` / `Ask Claude to create a new app or clone a repository`
+  and `Recent activity / No recent activity`;
+- a **notice** row (`↑ Opus now defaults to 1M context · …`);
+- the **composer** (bordered) with an `❯ ` prompt and a `? for shortcuts` hint below.
+
+**Consequence:** the pyte path supersedes the stripped renderer for layout. The permission dialog
+(§5) still needs the composer to be *submitted* and a transient frame; that capture is the follow-up.
+
+---
+
 ## 5. Not reproduced (this harness) — **do not infer**
 
 The following M5 behaviors were **not** captured (crude renderer + short windows); they need a

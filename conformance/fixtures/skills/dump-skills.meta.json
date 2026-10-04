@@ -1,0 +1,27 @@
+{
+  "name": "dump-skills",
+  "kind": "cli",
+  "status": "pending",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (surface smoke)",
+  "spec": "docs/spec/skills/skill-loader.md \u00a71",
+  "reason": "awaiting jack-core !72 (`--dump-skills`) on main; then flip active. counts raw dirs (not #67 loader).",
+  "setup": {
+    "config_home": {
+      "skills/good/SKILL.md": "---\nname: good\ndescription: d\n---\nbody\n"
+    }
+  },
+  "runner": {
+    "args": [
+      "--dump-skills",
+      "--json"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "good"
+    }
+  }
+}

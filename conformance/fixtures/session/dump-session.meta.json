@@ -1,0 +1,25 @@
+{
+  "name": "dump-session",
+  "kind": "cli",
+  "status": "pending",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (surface smoke)",
+  "spec": "docs/spec/session/session-store.md \u00a71",
+  "reason": "awaiting jack-core !72 (`--dump-session`) on main.",
+  "setup": {
+    "config_home": {}
+  },
+  "runner": {
+    "args": [
+      "--dump-session",
+      "--json"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "projects"
+    }
+  }
+}
