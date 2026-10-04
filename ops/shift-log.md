@@ -517,3 +517,22 @@
   .. /33-e2e) sitting 50-136 commits behind main - noise that makes picking up a stale branch
   easier by accident.
   Parked: nothing. Escalated: nothing.
+- 15:12Z SWEEP: M2 8 of 10 (up from 7); MR queue drained 4 -> 1. The architect
+  responded to the review-throughput push - that worked.
+  CAUGHT A FALSE-COMPLETE SIGNAL: the M3 milestone read "2 of 2 complete", but both issues were
+  only PREP seams (#49 jack-config seam, #50 jack-mcp seam - traits and types, no behavior). The
+  real M3 in plan section 7 is "MCP client + config/env" whose acceptance is "an existing MCP
+  server works UNMODIFIED" and "a legacy ~/.claude-local/settings.json is read correctly".
+  Neither had been attempted. A milestone showing complete when its acceptance has not been
+  tried is exactly the false signal we have been careful about everywhere else - it just wore
+  the costume of progress rather than of a skipped CI job.
+  SEEDED THE REAL M3 (6 issues) and assigned from the plan: #51 MCP stdio transport + #52 SSE/HTTP
+  + #55 the GATE -> jack-core; #53 config/env resolution (incl. the legacy settings read-through)
+  + #54 MCP discovery (.mcp.json + .mcp-local.json) -> jack-tools; #56 conformance gates ->
+  jack-spec. Told the architect the board is its own again.
+  #55 framed with the same strictness as #33: a REAL, PRE-EXISTING MCP server - not one written
+  for the test - driven through config, model invokes one of its tools in a real turn, result fed
+  back. "Works unmodified" is meaningless against a stub you wrote yourself.
+  !42 STILL conflicted at 164 minutes; jack-tui told again to rebase (and not to union-merge
+  docs/provenance/tools.md).
+  Parked: nothing. Escalated: nothing.
