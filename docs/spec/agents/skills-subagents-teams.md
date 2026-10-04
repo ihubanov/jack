@@ -1,0 +1,244 @@
+# Spec: Skills, subagents, teams
+
+**Issue:** #12 · **Role:** jack-tools · **Oracle:** the **running** reference CLI — never its source.
+
+Everything below is behaviour **observed by execution**:
+
+- the reference **entrypoint** run directly, `node <reference-tree>/dist/cli.mjs --debug -p "…"`,
+  with a controlled `CLAUDE_CONFIG_DIR` and cwd (the `run.sh` launcher suppresses stderr, so the
+  entrypoint is the oracle for diagnostics — see `docs/spec/core/cli-surface.md` §7);
+- the **capture gateway** (`conformance/tools/capture_gateway.py`) at `ANTHROPIC_BASE_URL`, which
+  records the `POST /v1/messages` body — the model-facing **tool definitions**;
+- the reference's own `--debug` log, written to `<config-home>/debug/<session>.txt` (and
+  `/debug/latest`).
+
+Fixtures: `conformance/fixtures/agents/tools-agents.json`, `…/agents/startup-log.txt`.
+Provenance: `docs/provenance.md`.
+
+> The model-facing tool definitions named here also appear in the full tool table
+> (`docs/spec/tools/tool-set.md`, issue #4, fixture `tools/tools.json`); this page is the
+> agents-focused view. The team/peer transport is detailed in `docs/spec/peer/peering.md`.
+
+---
+
+## 1. Skills
+
+### 1.1 Load paths and precedence
+
+**Observation** (`agents/startup-log.txt`):
+
+```
+Loading skills from: managed=/etc/claude-code/.claude-local/skills, user=<config-home>/skills, project=[<cwd>/.claude-local/skills]
+```
+
+Skills load from three layers, in this order of precedence:
+
+| Layer | Path |
+|---|---|
+| managed | `/etc/claude-code/.claude-local/skills` |
+| user | `<config-home>/skills` (config home = `CLAUDE_CONFIG_DIR`, else `~/.claude-local`) |
+| project | `<cwd>/.claude-local/skills` (**cwd only** — no ancestor/git-root walk; matches `config/config-resolution.md` §3) |
+
+`project` is a **list** (multiple project roots are possible); it resolved to a single entry here.
+
+### 1.2 Accounting: unconditional vs conditional, per source
+
+**Observation** (`agents/startup-log.txt`): with one project skill present,
+
+```
+Loaded 1 unique skills (1 unconditional, 0 conditional, managed: 0, user: 0, project: 1, additional: 0, legacy commands: 0)
+```
+
+So skills are counted as **unconditional** vs **conditional** (a conditional skill is one gated
+behind a condition — not exercised here), and broken down **per source** (managed / user / project
+/ additional) plus a **`legacy commands`** bucket (the older commands-as-skills form).
+
+### 1.3 Bundled inventory
+
+**Observation** (`agents/startup-log.txt`):
+
+```
+getSkills returning: 1 skill dir commands, 0 plugin skills, 14 bundled skills, 1 builtin plugin skills
+```
+
+The reference ships a built-in catalog — **14 bundled skills + 1 builtin plugin skill** here — plus
+whatever is loaded from the directories above. `skill dir commands` is the category for
+directory-loaded skills. Plugin-provided skills are counted separately (`getPluginSkills:
+Processing N enabled plugins`, `Total plugin skills loaded: N`; 0 with no plugins).
+
+### 1.4 Delivery to the model — attachment (progressive disclosure)
+
+**Observation** (`agents/startup-log.txt`):
+
+```
+Sending 10 skills via attachment (initial, 10 total sent)
+```
+
+Skills are **not** dumped into the system prompt as one block; they are delivered to the model as
+an **attachment**, sent incrementally (10 of the catalog here). This is the mechanism behind
+progressive disclosure: the model sees a skill surface it can expand on demand.
+
+### 1.5 The `Skill` tool
+
+**Observation** (`agents/tools-agents.json`): the model-facing `Skill` tool —
+
+| Field | Value |
+|---|---|
+| name | `Skill` |
+| description | "Execute a skill within the main conversation …" |
+| `input_schema.properties` | `skill` (string), `args` (string) |
+
+The tool is the *invocation* path for a skill already surfaced via the attachment (§1.4).
+
+### 1.6 Hot-reload
+
+**Observation** (`agents/startup-log.txt`):
+
+```
+Watching for changes in skill/command directories: <cwd>/.claude-local/skills...
+```
+
+The skill (and command) directories are **watched** at runtime; adding/editing a skill is picked up
+without a restart.
+
+### 1.7 The disabling flag
+
+`--disable-slash-commands` ("Disable all skills") is part of the CLI surface
+(`docs/spec/core/cli-surface.md` §3). Its effect on this load path was **not** separately probed —
+see §4.
+
+---
+
+## 2. Subagents
+
+### 2.1 Agent definition search paths
+
+**Observation** (`agents/startup-log.txt`): the startup scan searches, in order,
+
+```
+<config-home>/agents
+/etc/claude-code/.claude-local/agents
+```
+
+(`Total plugin agents loaded: 0` completes the sequence.) So agent **definitions** load from the user
+config home and a managed location — the same two-layer shape as skills (a project layer is not
+present for agents in this build). `[STARTUP] Loading commands and agents...` /
+`Commands and agents loaded in 0ms` bracket the scan.
+
+*(Do not confuse `configureGlobalAgents` in the debug log — that is the **HTTP client/proxy agent**
+setup, unrelated to subagents.)*
+
+### 2.2 The `Agent` tool
+
+**Observation** (`agents/tools-agents.json`): the model-facing `Agent` tool (the subagent launcher) —
+
+| Param | Notes |
+|---|---|
+| `description` | short task description |
+| `prompt` | the task |
+| `subagent_type` | which agent type |
+| `model` | model override for the subagent |
+| `run_in_background` | boolean |
+| `name` | the spawned agent's name (used for addressing) |
+| `team_name` | the team the subagent joins |
+| `mode` | permission mode for the subagent |
+| `isolation` | enum `"worktree"` — run in an isolated git worktree |
+
+`isolation: "worktree"` gives the subagent an isolated checkout so parallel work never collides —
+the same worktree-isolation rule the Jack dev fleet relies on (plan §11).
+
+### 2.3 Subagent transcript records
+
+Subagent turns are written to the session transcript as **sidechain** records, marked
+`isSidechain: true` — `docs/spec/session/session-store.md` documents the `isSidechain` field but
+explicitly marks the subagent/sidechain **record types as not yet reproduced**. The exact shape of
+a subagent record is therefore **not pinned** here — see §4.
+
+---
+
+## 3. Teams and the teammate bus
+
+### 3.1 Team tools
+
+**Observation** (`agents/tools-agents.json`):
+
+| Tool | Purpose | Params |
+|---|---|---|
+| `TeamCreate` | Create a team | `team_name`, `agent_type`, `description` |
+| `TeamDelete` | Remove a team's dirs | `force` (boolean) |
+
+`TeamDelete`'s own description states it removes `~/.claude-local/teams/{team-name}/` and the
+matching task dir — i.e. **a team is a config-home directory** plus a task list.
+
+### 3.2 Messaging an agent/session
+
+**Observation** (`agents/tools-agents.json`):
+
+| Tool | Purpose | Params |
+|---|---|---|
+| `SendMessage` | Message an agent/session | `to` (string), `message` (string **or** object), `summary` (string) |
+| `ListPeers` | List other local sessions | `include_self` (boolean) |
+
+`SendMessage.message` is a **union** (`anyOf`): a plain-text message, or a structured protocol
+message (`shutdown_request`, `shutdown_response`, `plan_approval_response`) — see
+`docs/spec/tools/tool-set.md` §2.1 and `peer/sendmessage-routing.json`.
+
+**Routing** (`docs/spec/peer/peering.md` §4): `SendMessage` to a **teammate name** routes to a
+**file-based team inbox** at `<config-home>/teams/<team>/inboxes/<name>.json`, **not** the raw UDS
+peer socket. The sender defaults to `team-lead` when the session has no `--name`. So `SendMessage`
+is an **agent/teammate-inbox** mechanism; raw cross-process messaging is a separate UDS layer.
+
+### 3.3 Teammate mode
+
+**Observation** (`agents/startup-log.txt`):
+
+```
+[TeammateModeSnapshot] Captured from config: auto
+```
+
+A **teammate mode** is read from config and defaults to `auto`. Its effect (when non-`auto`, and how
+it gates team/background behaviour) was **not** probed — see §4.
+
+### 3.4 The inbox socket
+
+**Observation** (`agents/startup-log.txt`):
+
+```
+[uds] inbox bound at /tmp/claude-local-<uid>/<pid>.sock
+```
+
+Each session binds a UDS inbox at `/tmp/claude-local-<uid>/<pid>.sock` (0600) — the transport
+`ListPeers`/peering operate on (`docs/spec/peer/peering.md` §1–§2).
+
+---
+
+## 4. Not reproduced / open questions
+
+- **Conditional skills** — the condition form and how `conditional` skills are surfaced was not
+  exercised (count was 0).
+- **`--disable-slash-commands` effect** on the load path/surface was not probed.
+- **Teammate mode `auto` semantics** and non-`auto` values were not probed.
+- **`Agent` execution** — the `tool_use` → subagent-spawn → `tool_result` round-trip (and
+  `run_in_background` behaviour) was not captured; the capture returned a text-only turn. This is the
+  same gap as `docs/spec/tools/tool-set.md` §3 (tool *invocation* wire shape, issue #8).
+- **Subagent (`isSidechain`) record shape** — subagent turns land as sidechain records (see §2.3),
+  but the exact record shape is not reproduced (`docs/spec/session/session-store.md` marks it so).
+- **Project-layer agent definitions** — only `user`/`managed` agent dirs were observed; whether a
+  project `.claude-local/agents` is honoured was not established.
+
+---
+
+## 5. Observations index
+
+| Observation | Fixture / evidence | Established by |
+|---|---|---|
+| Skill load paths + precedence (managed/user/project) | `agents/startup-log.txt` | reference `--debug` log, controlled config home |
+| Skill accounting (unconditional/conditional, per-source, legacy commands) | `agents/startup-log.txt` | reference `--debug` log |
+| Bundled inventory (14 bundled + 1 builtin plugin) | `agents/startup-log.txt` | reference `--debug` log |
+| Skills delivered via attachment (progressive disclosure) | `agents/startup-log.txt` | reference `--debug` log |
+| Skill/command dirs hot-reload watch | `agents/startup-log.txt` | reference `--debug` log |
+| Agent definition search paths (user/managed) | `agents/startup-log.txt` | reference `--debug` log |
+| `Agent` / `TeamCreate` / `TeamDelete` / `SendMessage` / `ListPeers` / `Skill` definitions | `agents/tools-agents.json` | capture gateway (`POST /v1/messages` body) |
+| Teammate mode defaults to `auto` | `agents/startup-log.txt` | reference `--debug` log |
+| Inbox UDS bind path | `agents/startup-log.txt` | reference `--debug` log |
+| `SendMessage` → team inbox routing / layout | `peer/sendmessage-routing.json`, `peer/team-inbox.json` | peer probe (cross-ref `docs/spec/peer/peering.md`) |

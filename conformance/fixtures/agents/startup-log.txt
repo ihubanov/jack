@@ -1,0 +1,27 @@
+# agents/startup-log.txt — curated extract of the reference's own `--debug` startup log
+#
+# Probe: reference entrypoint (`node dist/cli.mjs --debug -p "hello"`) run with a controlled
+# CLAUDE_CONFIG_DIR=<config-home> and cwd=<cwd>, where <cwd>/.claude-local/skills/demo/SKILL.md
+# exists. `--debug` writes to <config-home>/debug/<session>.txt (and <config-home>/debug/latest),
+# NOT to stderr. Paths below are normalized: /tmp/agents-home2 -> <config-home>,
+# /tmp/agents-cwd2 -> <cwd>, the numeric pid -> <pid>. Timestamps trimmed for readability.
+#
+# Captured against claude-local @ 77c04285d2e48c3cc1f7aa08d6bd65918097e9d8.
+
+[DEBUG] Loading skills from: managed=/etc/claude-code/.claude-local/skills, user=<config-home>/skills, project=[<cwd>/.claude-local/skills]
+[DEBUG] getPluginSkills: Processing 0 enabled plugins
+[DEBUG] Total plugin skills loaded: 0
+[DEBUG] Total plugin commands loaded: 0
+[DEBUG] rg error (...): rg: <config-home>/agents: IO error for operation on <config-home>/agents: No such file or directory (os error 2)
+[DEBUG] rg error (...): rg: /etc/claude-code/.claude-local/agents: IO error for operation on /etc/claude-code/.claude-local/agents: No such file or directory (os error 2)
+[DEBUG] Total plugin agents loaded: 0
+[DEBUG] rg error (...): rg: <config-home>/commands: IO error for operation on <config-home>/commands: No such file or directory (os error 2)
+[DEBUG] rg error (...): rg: /etc/claude-code/.claude-local/commands: IO error for operation on /etc/claude-code/.claude-local/commands: No such file or directory (os error 2)
+[DEBUG] [uds] inbox bound at /tmp/claude-local-<uid>/<pid>.sock
+[DEBUG] [TeammateModeSnapshot] Captured from config: auto
+[DEBUG] Loaded 1 unique skills (1 unconditional, 0 conditional, managed: 0, user: 0, project: 1, additional: 0, legacy commands: 0)
+[DEBUG] getSkills returning: 1 skill dir commands, 0 plugin skills, 14 bundled skills, 1 builtin plugin skills
+[DEBUG] [STARTUP] Loading commands and agents...
+[DEBUG] [STARTUP] Commands and agents loaded in 0ms
+[DEBUG] Watching for changes in skill/command directories: <cwd>/.claude-local/skills...
+[DEBUG] Sending 10 skills via attachment (initial, 10 total sent)
