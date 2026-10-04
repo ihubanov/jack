@@ -106,3 +106,13 @@
   a branch there, so the shared-tree hazard I fixed for the coding sessions still applied to me.
   Recovered by cherry-picking onto main from a dedicated ops worktree (jack-wt/_ops), which is
   now where all supervisor commits go. The architect keeps the main tree.
+- 07:59Z CORRECTION + ROOT CAUSE. My "stale yaml" diagnosis of !6's CI failure was
+  WRONG - a fresh pipeline (2107) failed the same way. Real cause, from the job trace:
+  the cargo jobs now RUN (4 jobs), but fmt-clippy dies because
+    rustup component add rustfmt clippy  ->  "proxy authorization required"
+  then cargo fmt fails with "cargo-fmt is not installed"; test and build then SKIP behind it.
+  My before_script set http_proxy to the bare host:port with NO credentials. The working
+  claude-local pipeline builds an authenticated URL from CI_EGRESS_PROXY_USER/PASS/HOST.
+  Fixed: copied those three variables to project 13 (masked) and rewrote jack's before_script to
+  the same authenticated form, plus NO_PROXY so internal GitLab traffic bypasses the proxy.
+  Lints valid. This was my defect, not the agents'.

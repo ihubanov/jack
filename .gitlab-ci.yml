@@ -6,7 +6,18 @@ stages: [lint, test, conformance, build]
 default:
   tags: [rust]
   before_script:
-    - export http_proxy=http://172.30.40.254:3128 https_proxy=http://172.30.40.254:3128
+    - |
+      # Authenticated egress proxy. The bare host:port form fails with
+      # "proxy authorization required", which made `rustup component add rustfmt clippy`
+      # fail and then `cargo fmt` fail with "cargo-fmt is not installed" — the real cause
+      # of the fmt-clippy failures. Credentials come from project CI variables, matching
+      # the working claude-local pipeline.
+      if [ -n "$CI_EGRESS_PROXY_HOST" ]; then
+        export HTTP_PROXY="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
+        export HTTPS_PROXY="$HTTP_PROXY" http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
+      fi
+      export NO_PROXY="gitlab,$CI_SERVER_HOST,localhost,127.0.0.1,.infosec-consult.com"
+      export no_proxy="$NO_PROXY"
     - export CARGO_HOME="$CI_PROJECT_DIR/.cargo" CARGO_INCREMENTAL=0
   cache:
     key:
