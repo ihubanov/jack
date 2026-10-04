@@ -398,6 +398,12 @@ an MR. The existing `claude-local-runner` executes the conformance suite + `carg
 lint. (The GitLab PAT has no repo-files API scope — push branches; do not commit to `main`
 directly.)
 
+**MR ↔ issue linking (required):** reference an issue in an MR description as
+**`Relates to #N`** — **never** `Closes #N` (nor `Fixes`/`Resolves`). GitLab auto-closes the
+issue on merge for those keywords, which bypasses the Architect-only closure rule (DoD above)
+and can mark done a criterion that is unmet. Linking is informational; the **Architect**
+closes the issue, and only when the artifact proves the DoD.
+
 ---
 
 ## 11. The dev team — sessions, roles, and how they talk
