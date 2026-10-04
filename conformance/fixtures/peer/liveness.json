@@ -1,0 +1,8 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "oracle": "one reference session sharing a CLAUDE_CONFIG_DIR with two synthetic registry entries, then ListPeers: (a) `peerLiveNoSock` = a RUNNING pid (a sleeping process) with NO socket bound at its messagingSocketPath; (b) `peerDeadSock` = a DEAD pid (999999) with a LIVE socket (a listener that answers ping).",
+  "result": "ListPeers returned exactly 1 session: `peerLiveNoSock -> send to: uds:/tmp/claude-local-1000/<livepid>.sock`. The dead-pid/live-socket entry `peerDeadSock` was NOT listed, and the listener received NO connection.",
+  "conclusion": "Peer liveness is **PID-based**: a registry entry is listed iff its `pid` is a running process. A live socket without a running pid is not listed; discovery does not ping/connect the socket to decide liveness.",
+  "note": "Complements §1 of peer-message-frame.md (a DEAD-pid entry is pruned / not listed) by isolating the two signals: only process-existence matters.",
+  "raw": "peer/liveness.log"
+}
