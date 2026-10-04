@@ -1,0 +1,398 @@
+//! The interactive (no-`-p`) launch (#81): construct the ratatui `TuiUi` and drive the agent
+//! loop through it.
+//!
+//! `jack` with no prompt starts an interactive session (`docs/spec/core/cli-surface.md` §1).
+//! This module is the *launch wiring*: jack-cli owns it (not jack-tui). It
+//!
+//! 1. constructs the renderer with [`TuiUi::crossterm`],
+//! 2. reads terminal keys into the composer (the `❯` line — §4; `Enter` submits, the one
+//!    composer binding observation pinned, `docs/spec/tui/interactive.md` §6), and
+//! 3. for each submitted prompt runs one agent turn over the live provider, pushing the turn's
+//!    text and tool lifecycle to the renderer as [`UiEvent`]s, until the process is ended.
+//!
+//! ## Scope, honestly
+//!
+//! This is launch wiring, not TUI parity. Streaming *animation*, the model picker, the full
+//! status line, the permission dialogs and the observed keybindings beyond `Enter` are the
+//! TUI widgets' (#75–#77) and are **not** invented here. The permission seam
+//! ([`jack_tui::Ui::request_permission`]) is deliberately left to #75: every observed mode runs
+//! a safe command, and interactive ask/block semantics were not pinned.
+//!
+//! The live key reader lives here rather than in `jack-tui` because jack-cli owns the launch;
+//! `TuiUi`'s `next_input`/`queue_input` remain the scripted, non-interactive seam used by tests.
+//!
+//! ## Clean-room note
+//!
+//! The launch is Jack's own wiring; the interactive behaviors it targets are reproduced only
+//! from `docs/spec/tui/interactive.md`. No reference source is read.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use jack_core::session::{Session, SessionPlan, SessionStore};
+use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner, TurnOutcome};
+use jack_perm::{PermissionEngine, WorkspaceTrust};
+use jack_provider::{AnthropicWire, ContentBlock, Message, Role, ToolDefinition};
+use jack_tools::{Tool as _, ToolContext};
+use jack_tui::{InputEvent, StopReason, TuiUi, Ui, UiEvent};
+use serde_json::Value;
+
+/// Drive the interactive session to completion. Returns the process exit code.
+///
+/// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
+/// resolved session (new / resume / fork) from `main`.
+pub async fn run_interactive(
+    model: Option<&str>,
+    mcp_config: Option<&str>,
+    permission_mode: Option<&str>,
+    plan: &SessionPlan,
+) -> ExitCode {
+    // 1. The renderer. Attaching to the real terminal is the launch; a failure is fatal.
+    let ui = match TuiUi::crossterm() {
+        Ok(ui) => ui,
+        Err(err) => {
+            eprintln!("error: could not start the interactive TUI: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // The live provider (ANTHROPIC_BASE_URL) — the session cannot run without one.
+    let provider = match AnthropicWire::live_from_env() {
+        Ok(provider) => provider,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // The same built-in tools the `-p` turn advertises, gated by the permission engine.
+    let set = jack_tools::default_set();
+    let mut tools: Vec<ToolDefinition> = set
+        .names()
+        .filter_map(|name| set.get(name))
+        .map(|tool| ToolDefinition {
+            name: tool.name().to_string(),
+            description: tool.description().to_string(),
+            input_schema: tool.schema(),
+        })
+        .collect();
+    let engine: Arc<dyn PermissionEngine> = Arc::new(crate::turn::engine_from_env());
+    let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), WorkspaceTrust::Trusted);
+
+    // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
+    let (mcp_tools, mcp_defs) = match mcp_config {
+        None => (Vec::new(), Vec::new()),
+        Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
+            Ok(pair) => pair,
+            Err(msg) => {
+                eprintln!("error: --mcp-config: {msg}");
+                return ExitCode::from(1);
+            }
+        },
+    };
+    tools.extend(mcp_defs);
+
+    let model = model
+        .map(str::to_string)
+        .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
+        .unwrap_or_default();
+    let agent = Agent::new(
+        Box::new(provider),
+        AgentConfig {
+            model,
+            max_turns: 8,
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        tools,
+        Box::new(SessionRunner {
+            runtime,
+            mcp: mcp_tools,
+            cwd: cwd.clone(),
+        }),
+    );
+
+    // Open (or copy, or create) the transcript before the first model call, as `-p` does.
+    let store = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
+    let mut session: Option<Session> = if plan.persist {
+        let opened = match &plan.resume_from {
+            Some(parent) if plan.fork => store.fork(parent, &plan.id),
+            Some(parent) => store.resume(parent),
+            None => store.create(&plan.id),
+        };
+        match opened {
+            Ok(session) => Some(session),
+            Err(err) => {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+    let mut history = match session.as_ref() {
+        Some(session) => match session.history() {
+            Ok(history) => history,
+            Err(err) => {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => Vec::new(),
+    };
+
+    // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
+    // (#76). Enforcement of the interactive ask/block semantics is #75's; every observed mode
+    // allows a safe command (spec `docs/spec/perm/permission-model.md` §1), so no mode-specific
+    // engine is wired here yet.
+    let _ = permission_mode;
+
+    // 2. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
+    spawn_key_reader(tx);
+
+    // 3. One agent turn per submitted prompt.
+    let mut turn: u64 = 0;
+    while let Some(event) = rx.recv().await {
+        match event {
+            InputEvent::Submit { text } => {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                turn += 1;
+                ui.emit(UiEvent::TurnStarted { turn }).await;
+
+                let start = history.len();
+                history.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text { text: text.clone() }],
+                });
+                if let Some(session) = session.as_mut() {
+                    if let Err(err) = session.record_prompt(&text) {
+                        eprintln!("error: session: {err}");
+                    }
+                }
+
+                match agent.run(history.clone()).await {
+                    Ok(result) => {
+                        if let Some(session) = session.as_mut() {
+                            for message in &result.messages[start + 1..] {
+                                if let Err(err) = session.record_message(message) {
+                                    eprintln!("error: session: {err}");
+                                }
+                            }
+                            if let Err(err) = session.record_last_prompt(&text) {
+                                eprintln!("error: session: {err}");
+                            }
+                        }
+                        emit_messages(&ui, &result.messages[start + 1..], turn).await;
+                        ui.emit(UiEvent::TurnFinished {
+                            turn,
+                            stop_reason: stop_reason(&result.outcome),
+                        })
+                        .await;
+                        history = result.messages;
+                    }
+                    Err(err) => {
+                        eprintln!("error: provider: {err}");
+                        ui.emit(UiEvent::Error {
+                            message: format!("provider: {err}"),
+                        })
+                        .await;
+                        ui.emit(UiEvent::TurnFinished {
+                            turn,
+                            stop_reason: StopReason::Error,
+                        })
+                        .await;
+                    }
+                }
+            }
+            // The reader only emits `Quit` (EOF/error). `Interrupt` has no observed binding
+            // (#77 holds it) and is not produced; treat it as a no-op.
+            InputEvent::Interrupt => {}
+            InputEvent::Quit => break,
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+/// Map the core's [`TurnOutcome`] onto the renderer's [`StopReason`] for the status line.
+///
+/// Only `EndTurn` and `Aborted` have an unambiguous counterpart; the gate conditions and the
+/// turn cap surface as `Error` rather than being mislabeled (the exact status tokens are #76's).
+fn stop_reason(outcome: &TurnOutcome) -> StopReason {
+    match outcome {
+        TurnOutcome::EndTurn => StopReason::EndTurn,
+        TurnOutcome::Aborted => StopReason::Interrupted,
+        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) => StopReason::Error,
+    }
+}
+
+/// Replay the turn's newly-produced messages to the renderer as [`UiEvent`]s.
+///
+/// Granularity is per message, not per streamed delta: the streaming *animation* is explicitly
+/// not covered (`docs/spec/tui/interactive.md` §7), so the assembled text is emitted whole.
+async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
+    for message in messages {
+        match message.role {
+            Role::Assistant => {
+                for block in &message.content {
+                    match block {
+                        ContentBlock::Text { text } => {
+                            ui.emit(UiEvent::AssistantTextDelta {
+                                turn,
+                                text: text.clone(),
+                            })
+                            .await;
+                            ui.emit(UiEvent::AssistantTextDone { turn }).await;
+                        }
+                        ContentBlock::ToolUse { id, name, input } => {
+                            ui.emit(UiEvent::ToolCallRequested {
+                                turn,
+                                call_id: id.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                            })
+                            .await;
+                            ui.emit(UiEvent::ToolCallStarted {
+                                call_id: id.clone(),
+                            })
+                            .await;
+                        }
+                        ContentBlock::ToolResult { .. } => {}
+                    }
+                }
+            }
+            Role::User => {
+                for block in &message.content {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = block
+                    {
+                        let outcome = if *is_error {
+                            jack_tui::ToolOutcome::Error {
+                                message: content.clone(),
+                            }
+                        } else {
+                            jack_tui::ToolOutcome::Ok {
+                                content: content.clone(),
+                                data: None,
+                            }
+                        };
+                        ui.emit(UiEvent::ToolCallFinished {
+                            call_id: tool_use_id.clone(),
+                            outcome,
+                        })
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Read terminal keys on a blocking thread, translating them into [`InputEvent`]s.
+///
+/// The composer is line-edited here — printable keys append, `Backspace` deletes, `Enter`
+/// submits (the one composer binding pinned, spec §6). `Ctrl-C` is Jack's own process escape,
+/// not a reproduced reference binding (its binding was not observed; `#77` holds it). A read
+/// error (terminal gone) ends the session.
+fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
+    use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+
+    std::thread::spawn(move || {
+        let _ = crossterm::terminal::enable_raw_mode();
+        let mut line = String::new();
+        loop {
+            match crossterm::event::read() {
+                Ok(Event::Key(key)) => {
+                    // On Unix reads are presses; ignore any release/repeat delivery.
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Enter => {
+                            let text = std::mem::take(&mut line);
+                            if tx.send(InputEvent::Submit { text }).is_err() {
+                                break;
+                            }
+                        }
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            let _ = tx.send(InputEvent::Quit);
+                            break;
+                        }
+                        KeyCode::Char(c) => line.push(c),
+                        KeyCode::Backspace => {
+                            line.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                // Non-key events (resize, mouse, focus) do not affect the composer.
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = tx.send(InputEvent::Quit);
+                    break;
+                }
+            }
+        }
+        let _ = crossterm::terminal::disable_raw_mode();
+    });
+}
+
+/// The built-in + MCP tool dispatcher for the interactive session (the `-p` `McpRunner` shape).
+struct SessionRunner {
+    runtime: jack_tools::ToolRuntime,
+    mcp: crate::turn::McpTools,
+    cwd: PathBuf,
+}
+
+#[async_trait]
+impl ToolRunner for SessionRunner {
+    async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
+        let ctx = ToolContext {
+            workspace_root: self.cwd.clone(),
+            cwd: self.cwd.clone(),
+            call_id: String::new(),
+        };
+        if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
+            return match mcp.call(input.clone(), &ctx).await {
+                jack_tools::Outcome::Ok { content, .. } => ToolOutput {
+                    content,
+                    is_error: false,
+                },
+                jack_tools::Outcome::Error { message } => ToolOutput {
+                    content: message,
+                    is_error: true,
+                },
+                jack_tools::Outcome::Denied { reason } => ToolOutput {
+                    content: reason,
+                    is_error: true,
+                },
+            };
+        }
+        match self.runtime.invoke(tool, input.clone(), &ctx).await {
+            jack_tools::Outcome::Ok { content, .. } => ToolOutput {
+                content,
+                is_error: false,
+            },
+            jack_tools::Outcome::Error { message } => ToolOutput {
+                content: message,
+                is_error: true,
+            },
+            jack_tools::Outcome::Denied { reason } => ToolOutput {
+                content: reason,
+                is_error: true,
+            },
+        }
+    }
+}

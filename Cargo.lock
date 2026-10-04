@@ -896,12 +896,14 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "clap",
+ "crossterm",
  "jack-config",
  "jack-core",
  "jack-mcp",
  "jack-perm",
  "jack-provider",
  "jack-tools",
+ "jack-tui",
  "serde_json",
  "tokio",
 ]

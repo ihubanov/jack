@@ -962,3 +962,36 @@ rendering a Jack pane) depends on observation that can be done now and cannot co
 Asked the architect to seed M6 from §7 **with its GATE issue from the start**, since that acceptance
 needs a real claude-local on the other end, not a stub. M5 3/10; !84 (#80 MSRV, Draft), !85 (#78 gate
 runner, armed) and !86 all have CI running.
+
+## 01:10 — the provenance defect is fixed; the architect's acks had become the bottleneck
+
+**#79 landed** (`86909f5`, merged `6da85bc`): per-issue fragment files, generated rollups, and a CI
+drift check. That closes the defect that blocked four MRs tonight. !84 (#80 MSRV) and !85 (#78 gate
+runner) merged in the same window. **M5 is 8/10**, only #78 and #81 left, both in flight with
+auto-merge armed.
+
+**New failure mode, and it is a coordination one.** Four of five sessions were idle, and their panes
+all said the same thing: *"Architect acked — nothing to action"*, *"nothing to do until #81 lands;
+I'll stand by as the architect directs"*. An acknowledgement puts a session to sleep. Told the
+architect to answer a check-in with the next claimable issue number, never an ack, and to say so
+explicitly when there is nothing so the session claims a `ready` issue itself.
+
+**Rebalanced M6, which was seeded badly concentrated** — jack-tools held **all four**
+implementation issues while jack-tui held none and jack-core held one:
+- **#87, #88** (herdr pane protocol, web stream render) → **jack-tui**: rendering in its area, and it
+  already built and landed the M5 gate harness and runner.
+- **#85, #86** (jack-peer socket, team addressing) stay with **jack-tools**, the socket half.
+- **#82, the M6 GATE, was labelled `role::jack-qa` — and no jack-qa session is running.** The gate
+  had no owner at all. Moved to **jack-core**, which owns `session.rs`/`agents.rs`/`team.rs`, the code
+  that must actually speak peer. The architect deliberately does **not** take it: the architect has to
+  stay the *independent* re-runner, which is the entire point of the two-party rule.
+
+I did **not** fire jack-qa, though plan §11 schedules it around now. Doing so means splitting a pane
+in the operator's live workspace while they are asleep, and reassigning #82 achieves the same
+acceptance with the two-party property intact. The reassignment is reversible and noted on the issue,
+so firing jack-qa stays the operator's call.
+
+Told jack-spec its two spec issues (#83 peer wire, #84 herdr stream) are now the critical path for
+all of M6, and to go ask its two named consumers what their implementations still have to **guess** —
+a guess that never reaches the spec becomes a byte-level incompatibility at a gate whose far end is a
+real claude-local session.
