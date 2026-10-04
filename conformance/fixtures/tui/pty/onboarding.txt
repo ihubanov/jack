@@ -1,0 +1,37 @@
+WelcometoClaudeCodev1.0.0-local+g77c04285d.20261004
+…………………………………………………………………………………………………………………………………………………………
+
+*█████▓▓░
+*███▓░░░
+░░░░░░███▓░
+░░░░░░░░░░░░░███▓░
+░░░░░░░░░░░░░░░░░░░*██▓░░▓
+░▓▓███▓▓░
+ *░░░░
+ ░░░░░░░░
+ ░░░░░░░░░░░░░░░░
+ █████████*
+██▄█████▄██*
+ █████████*
+…………………████………………………………………………………………………………………………………………
+
+Let'sgetstarted.
+
+Choosethetextstylethatlooksbestwithyourterminal
+Tochangethislater,run/theme
+
+❯1.Darkmode✔
+2.Lightmode
+3.Darkmode(colorblind-friendly)
+4.Lightmode(colorblind-friendly)
+5.Darkmode(ANSIcolorsonly)
+6.Lightmode(ANSIcolorsonly)
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1 functiongreet(){
+ 2 -  console.log("Hello, World!");                                                                                    
+ 2 +  console.log("Hello, Claude!");                                                                                   
+ 3 }
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Syntaxtheme:MonokaiExtended(ctrl+ttodisable)
+[>0q

@@ -156,3 +156,66 @@ pinned here.
 - **SessionStart `source` values** beyond `"startup"` (e.g. resume/clear/compact).
 - **`--bare`** is documented (`cli-surface.md` §3) to "skip hooks"; the skip behaviour is not
   separately re-observed here.
+
+---
+
+## 8. Control contract — a PreToolUse hook can **block** a tool call *(observed, #66)*
+
+A **`PreToolUse`** command hook may emit a decision JSON on **stdout** to block the call. Observed
+with a hook `python3 hook.py` (configured under `hooks.PreToolUse`) that printed:
+
+```json
+{"decision":"block","reason":"blocked-by-hook66"}
+```
+
+For a `Bash` call (`echo hook66-test`):
+
+- the tool **did not run** — the model's `tool_result` was `is_error: true`, **content = the
+  `reason` string** (`"blocked-by-hook66"`);
+- the model reported: *"The command was **blocked** … a `PreToolUse:Bash` hook intercepted the call
+  and returned the error `blocked-by-hook66`"*.
+
+So the **deny schema is `{"decision":"block","reason":"<text>"}`**, and the `reason` becomes the
+tool_result content the model sees.
+
+**PreToolUse stdin payload (observed, confirms §3):**
+```json
+{"session_id":"…","transcript_path":"…","cwd":"…","permission_mode":"bypassPermissions",
+ "hook_event_name":"PreToolUse","tool_name":"Bash",
+ "tool_input":{"command":"echo hook66-test","description":"Echo test string"},
+ "tool_use_id":"chatcmpl-tool-…"}
+```
+
+**Observation:** fixture `hooks/hook-control.json`.
+
+### 8.1 Allow, fail-open, and the matcher *(observed, #66 follow-ups)*
+
+| Behavior | Hook | Observed outcome |
+|---|---|---|
+| **Allow** | prints `{"decision":"approve"}` | the tool **runs** (no block) — `approve` is the non-block decision |
+| **Fail-open** | exits **non-zero** (`exit 1`) | the tool **ran** — a failing hook does **not** block; the turn proceeds (matches plan §5) |
+| **Matcher** | `{"matcher":"Read","hooks":[…]}` on `PreToolUse`, then a `Bash` call | the hook **did not fire** for Bash (its log stayed empty) ⇒ `matcher` **restricts** the hook to the matching tool |
+
+**Consequence for Jack:** `{"decision":"approve"}` = allow; the command runner is **fail-open**
+(non-zero ⇒ proceed); and `matcher` is a **tool-name filter** on the outer hook element.
+
+### 8.2 PostToolUse add-context *(observed, #66)*
+
+A **`PostToolUse`** hook can deliver context to the model via the **`hookSpecificOutput`** form:
+
+```json
+{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"CTX66-B"}}
+```
+
+**Observations:**
+- With that output, the model **received `CTX66-B` as a hook-context message** ("there's a hook
+  message `CTX66-B`") — the context is delivered to the model, **not appended to the tool_result**
+  (the `tool_result` stayed `"post66"`).
+- A **bare top-level** `{"additionalContext":"CTX66-A"}` delivered **nothing** (the token never
+  appeared in the transcript). So the **nested `hookSpecificOutput.additionalContext`** is the form.
+
+**Consequence for Jack:** PostToolUse context uses `hookSpecificOutput.additionalContext` and is
+surfaced to the model as a **separate hook-context message**, leaving the tool result unchanged.
+
+**Not reproduced:** the **`ask`/modify** decision string, the `matcher` **grammar beyond an exact
+tool name** (wildcards/regex), and fail-open on a **timeout** (only non-zero exit was probed).

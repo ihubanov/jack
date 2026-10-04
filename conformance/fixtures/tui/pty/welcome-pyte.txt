@@ -1,0 +1,40 @@
+use the Bash tool to run: echo perm-dialog-probe╭─── claude-local v1.0.0-local+g77c04285d.20261004 ─────────────────────
+──────────────────────────────────╮                                                                                     
+│                                                  │ Tips for getting started                             │             
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │             
+│                                                  │ ──────────────────────────────────────────────────── │             
+│                      ▐▛███▜▌                     │ Recent activity                                      │             
+│                     ▝▜█████▛▘                    │ No recent activity                                   │             
+│                       ▘▘ ▝▝                      │                                                      │             
+│                                                  │                                                      │             
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │             
+│                  /tmp/jtui4/cwd                  │                                                      │             
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯             
+                                                                                                                        
+  ↑ Opus now defaults to 1M context · 5x more room, same pricing                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ use the Bash tool to run: echo perm-dialog-probe                                                                      
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        

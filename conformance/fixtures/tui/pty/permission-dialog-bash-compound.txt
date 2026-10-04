@@ -1,0 +1,15 @@
+● Bash(touch /var/tmp/jack-perm-probe-var && ls -la /var/tmp/jack-perm-probe-var)                                       
+  ⎿  Running…                                                                                                           
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command                                                                                                           
+                                                                                                                        
+   touch /var/tmp/jack-perm-probe-var && ls -la /var/tmp/jack-perm-probe-var                                            
+   Create probe file in /var/tmp                                                                                        
+                                                                                                                        
+ Do you want to proceed?                                                                                                
+ ❯ 1. Yes                                                                                                               
+   2. Yes, and allow access to tmp/ and touch /var/tmp/jack-perm-probe-var commands                                     
+   3. No                                                                                                                
+                                                                                                                        
+ Esc to cancel · Tab to amend · ctrl+e to explain

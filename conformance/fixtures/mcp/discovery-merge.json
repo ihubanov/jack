@@ -1,0 +1,37 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "real entrypoint, controlled cwd + CLAUDE_CONFIG_DIR; a logging stdio MCP probe server declared in competing sources; which one CONNECTED is read from its log",
+  "schema": "both files use {\"mcpServers\": { \"<name>\": {command,args,env?} }} (same shape as settings mcpServers / --mcp-config, \u00a71)",
+  "locations_read_from_cwd": [
+    "<cwd>/.mcp.json",
+    "<cwd>/.mcp-local.json"
+  ],
+  "results": [
+    {
+      "sources": ".mcp.json vs settings.mcpServers (same name)",
+      "connected": ".mcp.json (settings did NOT)",
+      "implies": ".mcp.json > settings mcpServers"
+    },
+    {
+      "sources": ".mcp.json vs .mcp-local.json (different names)",
+      "connected": "both",
+      "implies": "union by name"
+    },
+    {
+      "sources": ".mcp.json vs .mcp-local.json (same name)",
+      "connected": ".mcp-local.json (.mcp.json did NOT)",
+      "implies": ".mcp-local.json > .mcp.json"
+    }
+  ],
+  "precedence_highest_to_lowest": [
+    "<cwd>/.mcp-local.json",
+    "<cwd>/.mcp.json",
+    "settings mcpServers"
+  ],
+  "not_established": [
+    "config-home/home variants",
+    "project-settings mcpServers vs .mcp.json ordering",
+    "--mcp-config / --strict-mcp-config interaction"
+  ]
+}

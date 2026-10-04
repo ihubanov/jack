@@ -1,0 +1,40 @@
+{
+  "name": "dump-hooks",
+  "kind": "cli",
+  "status": "pending",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (surface smoke)",
+  "spec": "docs/spec/hooks/hook-events.md \u00a71",
+  "reason": "awaiting jack-core !72 (`--dump-hooks`) on main.",
+  "setup": {
+    "config_home": {
+      "settings.json": {
+        "hooks": {
+          "PreToolUse": [
+            {
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "echo x"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  },
+  "runner": {
+    "args": [
+      "--dump-hooks",
+      "--json"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "PreToolUse"
+    }
+  }
+}

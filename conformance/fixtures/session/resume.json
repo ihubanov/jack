@@ -1,0 +1,25 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "reference entrypoint: t1 plants a codeword via --session-id; t2 resumes with --resume <id> in a new process and is asked for it. Spec: docs/spec/session/resume.md",
+  "t1": {
+    "prompt": "Remember the codeword ZEBRA-42 and reply with just OK.",
+    "result": "OK"
+  },
+  "t2": {
+    "prompt": "What was the codeword I told you? Reply with just the codeword.",
+    "args": [
+      "--resume",
+      "<SID>"
+    ],
+    "result": "ZEBRA-42"
+  },
+  "verdict": "resume PRESERVES prior conversation context \u2014 t2 recalled a fact only t1 established",
+  "not_reproduced": [
+    "exactly which record fields are replayed",
+    "fork/partial reconstruction",
+    "cross-cwd resume",
+    "tool-heavy multi-turn",
+    "--continue vs --resume equivalence"
+  ]
+}
