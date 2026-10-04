@@ -155,12 +155,18 @@ async fn invoke_tool(name: &str, input_json: Option<&str>) -> ExitCode {
         Outcome::Error { message } => (
             "error",
             message.clone(),
-            Some(Value::String(format!("Error: {message}"))),
+            Some(Value::String(format!(
+                "Error: {}",
+                unwrap_tool_use_error(&message)
+            ))),
         ),
         Outcome::Denied { reason } => (
             "denied",
             reason.clone(),
-            Some(Value::String(format!("Error: {reason}"))),
+            Some(Value::String(format!(
+                "Error: {}",
+                unwrap_tool_use_error(&reason)
+            ))),
         ),
     };
     println!(
@@ -168,6 +174,15 @@ async fn invoke_tool(name: &str, input_json: Option<&str>) -> ExitCode {
         json!({ "tool": name, "status": status, "content": content, "data": data })
     );
     ExitCode::SUCCESS
+}
+
+/// The record-level `toolUseResult` string is `"Error: " + message` with the model-facing
+/// `<tool_use_error>` wrapper stripped (observed; `docs/spec/tools/edit-write.md` §4).
+fn unwrap_tool_use_error(message: &str) -> &str {
+    message
+        .strip_prefix("<tool_use_error>")
+        .and_then(|rest| rest.strip_suffix("</tool_use_error>"))
+        .unwrap_or(message)
 }
 
 /// Translate a `clap` parse failure into the reference's observable diagnostic (§6).
