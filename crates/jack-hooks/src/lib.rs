@@ -16,13 +16,14 @@
 //!
 //! ## What is deliberately NOT here
 //!
-//! - **Hook output / control decisions** — the **`{"decision":"block","reason":…}` deny** IS
-//!   implemented ([`HookOutcome::Blocked`], §8). The **`allow`/`modify`** decisions and the
-//!   **PostToolUse add-context** output are **not** established (§7 / jack-spec #70) and are
-//!   **not** parsed here (a non-`block` stdout is preserved as [`HookOutcome::Ok`]).
-//! - **Matcher semantics** — the `matcher` grammar (§7, not established). The field is preserved
-//!   but not applied; every command hook for the given event runs.
-//! - **Hook types beyond `command`** (prompt/agent/http, §7) — a non-`command` entry yields
+//! - **Hook output / control decisions** — `{"decision":"block","reason":…}` **blocks**
+//!   ([`HookOutcome::Blocked`], §8) and `{"decision":"approve"}` **runs** ([`HookOutcome::Approved`],
+//!   §8.1). The **ask/modify** decisions and the **PostToolUse add-context** output are **not**
+//!   established (§7 / jack-spec #70) and are **not** parsed (an unknown stdout → [`HookOutcome::Ok`]).
+//! - **Matcher semantics** apply as a **tool-name filter** (§8.1): a hook in a `{"matcher":"Read"}`
+//!   container fires only for `Read`. The grammar beyond an exact tool name (wildcards/regex) is
+//!   not established.
+//! - **Hook types beyond `command`** (prompt/agent/http, §7/§8) — a non-`command` entry yields
 //!   [`HookOutcome::Skipped`].
 //!
 //! ## Clean-room note
@@ -126,6 +127,9 @@ pub enum HookOutcome {
         /// The `reason` string from the hook's stdout, surfaced to the model.
         reason: String,
     },
+    /// A **PreToolUse** hook **approved** the tool call: its stdout was `{"decision":"approve"}`
+    /// (§8.1) — the tool **runs** (no block).
+    Approved,
     /// The hook was **skipped** (not a command, or no command) — warn, do not block.
     Skipped {
         /// Why it was skipped.
@@ -152,9 +156,16 @@ pub fn run_command_hooks(
     cwd: &Path,
 ) -> Vec<HookOutcome> {
     let mut out = Vec::new();
+    let tool = payload.get("tool_name").and_then(Value::as_str);
     for matcher in matchers {
-        // `matcher` (tool-scoped) grammar is not established (§7) — every hook runs.
-        let _ = &matcher.matcher;
+        // §8.1: `matcher` is a **tool-name filter** — a hook in a matcher container fires only
+        // when the call's tool matches; a non-matching container is skipped (the hook "did not
+        // fire"). The grammar beyond an exact tool name (wildcards/regex) is not established.
+        if let Some(m) = matcher.matcher.as_deref() {
+            if tool != Some(m) {
+                continue;
+            }
+        }
         for hook in &matcher.hooks {
             out.push(run_one(hook, payload, cwd));
         }
@@ -162,22 +173,24 @@ pub fn run_command_hooks(
     out
 }
 
-/// Interpret a command hook's stdout against the **one established** control decision
-/// (`hook-events.md` §8): a PreToolUse hook printing `{"decision":"block","reason":…}` blocks the
-/// call. The `allow`/`modify` decisions and PostToolUse **add-context** are **not** established
-/// (§7 / jack-spec #70) and are not parsed here.
+/// Interpret a command hook's stdout against the **established** control decisions
+/// (`hook-events.md` §8/§8.1): `{"decision":"block","reason":…}` blocks the call; `{"decision":
+/// "approve"}` runs it. The **ask/modify** decisions and PostToolUse **add-context** are **not**
+/// established (§7 / jack-spec #70) and are not parsed here (an unknown stdout → `None`).
 #[must_use]
 pub fn interpret_control(stdout: &str) -> Option<HookOutcome> {
     let value: Value = serde_json::from_str(stdout.trim()).ok()?;
-    if value.get("decision").and_then(Value::as_str) == Some("block") {
-        let reason = value
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("blocked by hook")
-            .to_string();
-        return Some(HookOutcome::Blocked { reason });
+    match value.get("decision").and_then(Value::as_str) {
+        Some("block") => Some(HookOutcome::Blocked {
+            reason: value
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("blocked by hook")
+                .to_string(),
+        }),
+        Some("approve") => Some(HookOutcome::Approved),
+        _ => None,
     }
-    None
 }
 
 /// Run a single hook entry.
@@ -355,7 +368,7 @@ mod tests {
                 },
             ],
         }];
-        let outcomes = run_command_hooks(&matchers, &json!({}), &dir);
+        let outcomes = run_command_hooks(&matchers, &json!({"tool_name": "Bash"}), &dir);
         assert!(matches!(outcomes[0], HookOutcome::Skipped { .. }));
         assert!(matches!(outcomes[1], HookOutcome::Skipped { .. }));
     }
@@ -403,6 +416,38 @@ mod tests {
                 reason: "nope".into()
             }
         );
+    }
+
+    #[test]
+    fn approve_decision_runs_the_tool() {
+        assert_eq!(
+            interpret_control(r#"{"decision":"approve"}"#),
+            Some(HookOutcome::Approved)
+        );
+        // an unknown/held decision is not parsed (→ None).
+        assert_eq!(interpret_control(r#"{"decision":"ask"}"#), None);
+    }
+
+    #[test]
+    fn matcher_is_a_tool_name_filter() {
+        let dir = tmp();
+        let matchers = vec![HookMatcher {
+            matcher: Some("Read".into()),
+            hooks: vec![Hook {
+                kind: "command".into(),
+                command: Some("true".into()),
+                timeout: Some(5),
+            }],
+        }];
+        // a Bash call does not match matcher "Read" → the hook did not fire (no outcomes).
+        let bash = run_command_hooks(&matchers, &json!({"tool_name": "Bash"}), &dir);
+        assert!(
+            bash.is_empty(),
+            "matcher Read must not fire for Bash: {bash:?}"
+        );
+        // a Read call matches → it fires.
+        let read = run_command_hooks(&matchers, &json!({"tool_name": "Read"}), &dir);
+        assert_eq!(read.len(), 1);
     }
 
     #[test]
