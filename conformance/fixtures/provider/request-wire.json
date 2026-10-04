@@ -1,0 +1,83 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "oracle": "logging forward-proxy (conformance/tools/wire_capture_proxy.py) between the reference and the real local gateway; ANTHROPIC_BASE_URL=http://127.0.0.1:8789 -> 172.30.40.9:9510",
+  "endpoint": {
+    "method": "POST",
+    "path": "/v1/messages?beta=true",
+    "content_type": "application/json"
+  },
+  "headers_observed": {
+    "user-agent": "claude-cli/1.0.0-local+g77c04285d.20261004 (external, cli)",
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24",
+    "x-app": "cli",
+    "x-claude-code-session-id": "<session uuid>",
+    "x-stainless-lang": "js",
+    "x-stainless-package-version": "0.39.0",
+    "x-stainless-os": "Linux",
+    "x-stainless-runtime": "node",
+    "anthropic-dangerous-direct-browser-access": "true",
+    "authorization": "<redacted>",
+    "x-api-key": "<redacted>"
+  },
+  "body_top_level_keys": [
+    "model",
+    "messages",
+    "system",
+    "tools",
+    "metadata",
+    "max_tokens",
+    "thinking",
+    "context_management",
+    "reasoning_effort",
+    "chat_template_kwargs",
+    "output_config",
+    "stream"
+  ],
+  "field_values": {
+    "model": "nvidia/DeepSeek-V4.1-Flash-NVFP4",
+    "stream": true,
+    "max_tokens": 32000,
+    "thinking": {
+      "type": "adaptive"
+    },
+    "context_management": {
+      "edits": [
+        {
+          "type": "clear_thinking_20251015",
+          "keep": "all"
+        }
+      ]
+    },
+    "reasoning_effort": "high",
+    "chat_template_kwargs": {
+      "reasoning_effort": "low"
+    },
+    "output_config": {
+      "effort": "high"
+    }
+  },
+  "system_block_count": 4,
+  "system_block_shapes": [
+    {
+      "type": "text",
+      "chars": 94
+    },
+    {
+      "type": "text",
+      "chars": 62
+    },
+    {
+      "type": "text",
+      "chars": 11692
+    },
+    {
+      "type": "text",
+      "chars": 15249
+    }
+  ],
+  "tools_count_in_this_env": 27,
+  "messages_count": 1,
+  "note": "tools_count is environment-dependent (plugins/MCP change it); this scratch env had no plugins/MCP."
+}

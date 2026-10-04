@@ -76,6 +76,11 @@ unclear, probe the *running* reference binary and write the observation down her
 | 2026-10-04 | `system/init` stream record carries `mcp_servers:[{name,status}]` (`connected`/`failed`) | run with a live + two unreachable servers | §4 | `mcp/discovery.json` |
 | 2026-10-04 | MCP tools are named `mcp__<server>__<tool>` and are DEFERRED (not in the top-level `tools` array; loaded via `find_tools`) | captured model request (29 tools, no mcp__); real-gateway run loaded via find_tools | §5 | `mcp/bridging.json` |
 | 2026-10-04 | `mcp__<server>__<tool>` call → MCP `tools/call {name:<tool>,arguments:<input>,_meta:{claudecode/toolUseId,progressToken}}`; result content passes back verbatim | probe server logged the tools/call it received | §6 | `mcp/bridging.json` |
+| 2026-10-04 | Model call = `POST /v1/messages?beta=true`, JSON; headers incl. `anthropic-version: 2023-06-01`, `anthropic-beta: interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24`, `user-agent: claude-cli/<ver> (external, cli)` | logging forward-proxy between reference and real gateway | `docs/spec/provider/wire-format.md` §1 | `provider/request-wire.json` |
+| 2026-10-04 | Request body keys `model,messages,system,tools,metadata,max_tokens,thinking,context_management,reasoning_effort,chat_template_kwargs,output_config,stream`; `system` is a LIST of text blocks; `stream:true`; `thinking:{type:adaptive}` | proxy-captured request body | §2 | `provider/request-wire.json` |
+| 2026-10-04 | Response is Anthropic Messages SSE: `message_start`/`content_block_start`/`content_block_delta`/`content_block_stop`/`message_delta`/`message_stop` (snake_case) | proxy-captured raw SSE | §3 | `provider/sse-frame-catalog.json` |
+| 2026-10-04 | Content-block variants: text(`text_delta`)/thinking(`thinking_delta`)/tool_use(start w/ id+name+input, `input_json_delta` partial_json) | tool-turn SSE (`input_json_delta` spelling the Bash args) | §3.1 | `provider/sse-tool-turn.sse` |
+| 2026-10-04 | Streaming returned the tool call correctly here (`stop_reason:tool_use` + `input_json_delta`); the plan's "no tool_use in stream" quirk did NOT reproduce in this env | two captured turns | §5 | `provider/sse-tool-turn.sse` |
 
 ## Attribution
 
