@@ -73,10 +73,15 @@ impl Tool for Read {
         let Some(file_path) = input.get("file_path").and_then(Value::as_str) else {
             return Outcome::error("Read: missing required `file_path`");
         };
-        let path = PathBuf::from(file_path);
-        if !path.is_absolute() {
-            return Outcome::error(format!("Read: file_path must be absolute: {file_path}"));
-        }
+        // §1: a relative path resolves against the call's cwd (the observed `Read ./f.txt`
+        // succeeds and reports the absolute `filePath`); an absolute path is used as-is.
+        let given = PathBuf::from(file_path);
+        let path = if given.is_absolute() {
+            given
+        } else {
+            ctx.cwd.join(given)
+        };
+        let display = path.display().to_string();
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -85,7 +90,7 @@ impl Tool for Read {
                     ctx.cwd.display()
                 ));
             }
-            Err(err) => return Outcome::error(format!("Read: {file_path}: {err}")),
+            Err(err) => return Outcome::error(format!("Read: {display}: {err}")),
         };
 
         // A successful read marks the file as read for this session.
@@ -106,7 +111,7 @@ impl Tool for Read {
                 content,
                 data: Some(json!({
                     "type": "text",
-                    "file": { "filePath": file_path, "content": "", "numLines": 1,
+                    "file": { "filePath": display, "content": "", "numLines": 1,
                               "startLine": 1, "totalLines": total_lines }
                 })),
             };
@@ -146,7 +151,7 @@ impl Tool for Read {
             data: Some(json!({
                 "type": "text",
                 "file": {
-                    "filePath": file_path,
+                    "filePath": display,
                     "content": raw_slice,
                     "numLines": num_lines,
                     "startLine": start,
@@ -259,12 +264,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relative_path_is_rejected() {
+    async fn relative_path_resolves_against_the_cwd() {
+        // §1: `Read ./f.txt` succeeds; the reported `filePath` is the resolved absolute path.
         let cwd = std::env::temp_dir();
+        let name = format!("jack-read-rel-{}.txt", std::process::id());
+        std::fs::write(cwd.join(&name), "hi\n").unwrap();
         let out = Read::new(new_ledger())
-            .call(json!({ "file_path": "rel.txt" }), &ctx(&cwd))
+            .call(json!({ "file_path": name }), &ctx(&cwd))
             .await;
-        assert!(matches!(out, Outcome::Error { .. }));
+        match out {
+            Outcome::Ok { data, .. } => {
+                let reported = data.unwrap()["file"]["filePath"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                assert!(reported.ends_with(&name), "{reported}");
+                assert!(std::path::Path::new(&reported).is_absolute(), "{reported}");
+            }
+            other => panic!("expected Ok for a relative path, got {other:?}"),
+        }
+        std::fs::remove_file(cwd.join(&name)).ok();
     }
 
     #[test]
