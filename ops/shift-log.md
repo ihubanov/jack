@@ -188,3 +188,15 @@
   merged MRs or whether any work is still stranded unreviewed.
   All 5 sessions idle, nothing blocked. Parked: nothing. Escalated: nothing.
   M0 not yet complete -> no operator notification.
+- 10:14Z SWEEP: NO movement - !25 still open, #20 still open, all 5 sessions idle.
+  SAME LAST-MILE STALL, now in the architect: it armed a background poll on !25's pipeline,
+  wrote "On its green I merge !25 and close #20", the poll COMPLETED (exit 0) - and it went idle
+  without acting. Second instance this shift of a session stalling on a result that had already
+  arrived (jack-tui did the same on #20 last sweep).
+  Pattern worth recording: these sessions reliably do the work, then stall at the
+  wait-for-async-result -> act handoff. The work is real; the completion step is where they drop.
+  That is exactly why the evidence rule matters - by self-report both were "done".
+  ACTED: told the architect its poll had already returned, gave it the independently verified
+  pipeline 2187 result (build/conformance/test/fmt-clippy all executed, all success), and told
+  it to merge !25 and close #20 WITHOUT arming another poll. Watching for the merge.
+  Parked: nothing. Escalated: nothing. M0 still 15/16 -> no operator notification yet.
