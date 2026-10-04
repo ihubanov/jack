@@ -735,6 +735,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jack-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jack-core"
 version = "0.1.0"
 dependencies = [
