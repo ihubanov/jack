@@ -1,0 +1,11 @@
+# Egress guard — PROVIDER base URL pointed at a denylisted host.
+# Command: ANTHROPIC_BASE_URL=https://anthropic.com claude-local -p "say hi" --verbose --output-format stream-json
+# Captured against claude-local @77c0428. Relevant lines only.
+
+# --- startup API preconnect (short form) ---
+[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)
+
+# --- the model/inference call (long form; the model client is refused) ---
+API Error: [local-only] Blocked outbound call to https://anthropic.com (purpose: inference:anthropic-sdk-client). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.
+
+# The run ends is_error:true, stop_reason "stop_sequence", 0 tokens (no request left the process).
