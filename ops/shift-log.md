@@ -1139,3 +1139,35 @@ distinguishable from "nothing to return".
 
 **#93 has been `blocked` for three sweeps**; its unblock (#91) is folded into !103 and armed, so
 jack-spec was told to announce it on #93 itself rather than wait for the architect to notice.
+
+## 03:50 — CI was the real bottleneck; raised concurrency 8 → 12 and verified it
+
+**jack-core has been idle for three sweeps "waiting for the spec", and the spec was not late —
+CI was saturated.** Measured: **18 jobs pending against 8 running**, with queued_duration up to
+**999 s**. !103 (which carries #91, the spec that unblocks #93) sat 50 minutes at `CI=pending`
+without its `fmt-clippy` job ever starting. Review was not the constraint and neither was jack-spec.
+
+Raised `concurrent` from **8 to 12** in `/opt/data/services/jack-runner/config.toml` (backup kept).
+GitLab Runner auto-reloaded — **running jobs went 8 → 12 immediately**, confirming it took. Host
+headroom holds: load ~19 of **48** cores, 117 G memory available, so KAI production keeps its margin.
+
+One measurement note for the record: the runner **container** count is point-in-time and misleading —
+it read 7, then 4, while 12 jobs ran. The **running-job** count is the honest signal. I made this
+mistake earlier in the project and nearly concluded CI had spare capacity when it did not.
+
+**Closure backlog is again the only thing misreporting the board**, and it is architect-only: #89 is
+verified green by me (`cargo build` exits 0, `rust-version = "1.75"`), and #95 merged as `084cdf6`
+yet is still labelled `state::ready`. Both want closing.
+
+**!105 (#96) had been in CONFLICT for 42 minutes with CI already SUCCESS** — nothing between it and
+main but a rebase. jack-core told to do it rather than wait.
+
+**The M5 gate is now honest in both directions.** The architect's scorer liveness landed (`4831062`,
+blank capture = INVALID), and jack-tui's renderer fix is in !108 and armed. `jack-screen.txt` is still
+**0 bytes** on main, so #78 and M5 remain genuinely open — but the next re-run will either produce a
+real screen or fail loudly, instead of scoring 23 vacuous PARITY rows.
+
+**M8 still has no real scope** — one issue, and that was only the build fix. Asked again for §7
+seeding and started the **license/IP review as a dry run now**, assigned to jack-spec by nature of the
+work: walk the per-issue provenance fragments and flag any row whose basis is the reference *source*
+rather than an observation. That is the check that actually gates open-sourcing.
