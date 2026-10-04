@@ -425,3 +425,38 @@
   Pushed the architect at the 5-MR queue with an order, and repeated that !44 must NOT merge
   until feature-linux-sandbox actually EXECUTES in its pipeline.
   Parked: nothing. Escalated: nothing.
+- 13:32Z SWEEP (M2): 3 of 10 closed (#44 sandbox v1 landed). SIX MRs open - !41, !42,
+  !44, !47, !48, !49 - and the queue is now growing faster than it drains. That is the structural
+  limit on M2: four sessions produce, one reviews.
+  Ran the unsent-prompt check on all five panes first (new standing practice after last sweep's
+  finding): all clear, so this sweep's observations are about the agents, not my channel.
+  REAL last-mile stall confirmed in jack-tui - input box empty so my previous message HAD landed,
+  yet it sat 64 minutes "awaiting completion" on a background command ("Rebuild reworked #42")
+  that had COMPLETED exit 0, with 4 uncommitted files. Told it to commit/push without re-running,
+  and added a self-correcting instruction: when it launches a background command it must come
+  back and READ the completion line rather than wait for a signal that will not come again.
+  That makes two confirmed instances for this one session - worth watching whether it is
+  session-specific rather than fleet-wide.
+  Pushed the architect at the queue with an order (!41 first - it unblocks the behavior claims
+  others cite; !44 LAST, and only once feature-linux-sandbox actually executes), and invited it
+  to say so if review is genuinely its limit so I can rebalance reviewing rather than let MRs age.
+  Noted why aging matters: a stale branch is exactly how the provenance union-driver regression
+  reached main.
+  Parked: nothing. Escalated: nothing.
+- 13:53Z SWEEP (M2): 5 of 10 closed (up from 3); MR queue drained 6 -> 4. But ALL FIVE
+  sessions idle with nothing committed for 17-26 min - a fleet-wide quiet, not one stall.
+  Unsent-prompt check first: all five clear, so these were genuine agent stalls.
+  BOTH the architect and jack-spec were stalled on RETURNED background polls ("Poll !49/!48" and
+  "Watch !41 conformance pipeline", each exit 0). Same signature as before, now in two different
+  sessions on the same sweep - so it is fleet-wide, not specific to jack-tui as I speculated last
+  sweep. Correcting that: the pattern is the model's, not one session's.
+  VERIFIED THE ARCHITECT'S RUNNER CLAIM INSTEAD OF ACCEPTING IT - and it was RIGHT.
+  jack-group-runner had concurrent=3, exactly 3 jobs running, 3 live containers, pipelines
+  2308/2310 QUEUED. CI really was the throughput ceiling.
+  FIXED: checked host capacity first (48 cores, load ~10 = ~21%, 118GB of 188GB free - KAI PROD
+  shares this box, so headroom mattered), then raised concurrent 3 -> 6 and restarted the runner.
+  Config backed up. CI throughput should roughly double.
+  Told the architect its diagnosis was right and verified, that its poll result is in hand, and
+  to resume draining without arming another poll. Told jack-spec its watch returned, to resume
+  #46, and that #47 BLOCKS the #45 gate so it should land first if close.
+  Parked: nothing. Escalated: nothing.
