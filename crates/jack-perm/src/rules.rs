@@ -1,20 +1,22 @@
-//! A minimal rules engine (M1) — [`RulesEngine`].
+//! A rules engine — [`RulesEngine`].
 //!
 //! The `ToolRuntime` call path (issue #31) needs a concrete [`PermissionEngine`] so that a
 //! **real** model-issued tool call is actually gated (not just allowed by a test double).
-//! `RulesEngine` is that engine for M1: first matching rule wins (declaration order), a rule
-//! matches by exact tool name or the wildcard `"*"`, and the default when nothing matches is
-//! [`Decision::Allow`].
+//! `RulesEngine` matches by exact tool name or the wildcard `"*"`, and among the matching rules
+//! **a `Deny` beats an `Allow`** — the one precedence relation observed on the reference
+//! (`docs/spec/perm/permission-model.md` §3.4, `perm/rule-precedence.json`). With no matching
+//! rule the default is [`Decision::Allow`].
 //!
-//! ## Scope (M1 subset — deferred, not inferred)
+//! ## Scope — what is deliberately NOT reproduced (§8)
 //!
-//! `docs/spec/perm/permission-model.md` §2/§3 observes richer behaviour that this subset does
-//! **not** reproduce yet, and which lands at M2:
-//! - the **scoped pattern** grammar (`Bash(echo:*)`) — refuses only the matching *invocation*;
-//! - the bare-name "**tool-unavailable**" *discovery* semantics (§3.1: a bare `Bash` deny
-//!   removes the tool from the set, "No such tool available") — here a bare-name deny returns a
-//!   [`Decision::Deny`], which the runtime surfaces as a denial;
-//! - rule **precedence/specificity** beyond first-match, and argument conditions.
+//! Named, not inferred (`docs/spec/perm/permission-model.md` §8):
+//! - the **scoped pattern** grammar (`Bash(echo:*)`) — this engine matches by *name*, so a scoped
+//!   rule does not match an invocation;
+//! - the bare-name "**tool-unavailable**" *discovery* semantics (§3.1: a bare `Bash` deny removes
+//!   the tool from the set) — here a bare-name deny returns a [`Decision::Deny`], surfaced as a
+//!   denial;
+//! - where **`Ask`** sits in the order, **specificity** among same-kind rules, and dangerous-pattern
+//!   **refusal strings** (never observed).
 
 use async_trait::async_trait;
 
@@ -50,13 +52,27 @@ impl RulesEngine {
 
 #[async_trait]
 impl PermissionEngine for RulesEngine {
-    /// The first rule whose `tool` is an exact match for the request's tool or the wildcard
-    /// `"*"`; [`Decision::Allow`] when no rule matches.
+    /// Judge a request against the ruleset.
+    ///
+    /// Matching is by exact tool name or the wildcard `"*"` (the scoped `Tool(pattern)` grammar
+    /// is **not** reproduced — `docs/spec/perm/permission-model.md` §8). Among the matching rules,
+    /// **a `Deny` beats an `Allow`** — the one precedence relation observed on the reference
+    /// (§3.4, `perm/rule-precedence.json`). With no matching rule the default is
+    /// [`Decision::Allow`]. Ordering among same-kind rules, and where `Ask` sits, are **not**
+    /// established (§8); first-declared wins there.
     async fn evaluate(&self, request: &PermissionRequest, _ctx: &PermissionContext) -> Decision {
-        self.rules
-            .rules
-            .iter()
-            .find(|rule| rule.tool == "*" || rule.tool == request.tool)
+        let matching = || {
+            self.rules
+                .rules
+                .iter()
+                .filter(|rule| rule.tool == "*" || rule.tool == request.tool)
+        };
+        // §3.4: deny beats allow for an overlapping call.
+        if let Some(deny) = matching().find(|rule| matches!(rule.action, Decision::Deny { .. })) {
+            return deny.action.clone();
+        }
+        matching()
+            .next()
             .map(|rule| rule.action.clone())
             .unwrap_or(Decision::Allow)
     }
@@ -133,15 +149,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_matching_rule_wins() {
-        // "*" is declared first, so it wins over the later exact "Bash" allow.
-        let allow = PermissionRule {
+    async fn deny_beats_allow_regardless_of_order() {
+        let allow = || PermissionRule {
             tool: "Bash".into(),
             action: Decision::Allow,
             note: None,
         };
+        // allow declared FIRST, deny second — deny still wins (§3.4).
         let engine = RulesEngine::new(Ruleset {
-            rules: vec![deny("*"), allow],
+            rules: vec![allow(), deny("Bash")],
+        });
+        assert!(matches!(
+            engine.evaluate(&req("Bash"), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+        // a wildcard deny still beats an exact allow.
+        let engine = RulesEngine::new(Ruleset {
+            rules: vec![allow(), deny("*")],
         });
         assert!(matches!(
             engine.evaluate(&req("Bash"), &ctx()).await,
