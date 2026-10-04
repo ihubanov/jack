@@ -9,6 +9,13 @@ entrypoint at a **local capture gateway** at `ANTHROPIC_BASE_URL` and running on
 | `tools.json` | The exact `tools` array (name, description, `input_schema`) — authoritative for the pinned commit |
 | `request-shape.json` | Request metadata: endpoint path, top-level keys, model, stream, max_tokens, system block count, tool names |
 
+Issue **#35** (`docs/spec/tools/bash-tool.md`) adds the **Bash tool execution behavior** captured
+by running real-gateway turns and reading the transcript:
+
+| File | What it is |
+|---|---|
+| `bash-tool.json` | Bash input schema + observed behavior: cwd/shell, success `toolUseResult` object, stderr-merged-into-stdout, non-zero-exit error form, and the (partially characterized) directory-containment block |
+
 ## Capture instrument
 
 `../../tools/capture_gateway.py` — a minimal Anthropic-Messages gateway that logs each request
