@@ -101,3 +101,8 @@
   Answered from evidence: told the architect to merge !6 once 2107 is green, then confirm the
   cargo jobs EXECUTE (not skip) before closing #16/#17/#18.
   Parked: nothing. Escalated: nothing.
+- 07:57Z SUPERVISOR FIX: my shift-log commits had been landing on
+  'architect/ci-yaml-quote', not main — the architect works in the MAIN tree and had checked out
+  a branch there, so the shared-tree hazard I fixed for the coding sessions still applied to me.
+  Recovered by cherry-picking onto main from a dedicated ops worktree (jack-wt/_ops), which is
+  now where all supervisor commits go. The architect keeps the main tree.
