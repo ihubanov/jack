@@ -21,16 +21,18 @@
 //! diff body. This is the TUI *presentation* of an already-observed shape; the exact colors/layout
 //! are Jack's, pending #72.
 
+use crate::permission_dialog::PermissionDialog;
 use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Terminal;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::Stdout;
 use std::sync::Mutex;
 
@@ -47,6 +49,16 @@ pub struct TuiUi<B: Backend> {
     status: Mutex<String>,
     /// `call_id` → tool name, so a result can be rendered per tool (Edit/Write → a diff, #74).
     tool_names: Mutex<HashMap<String, String>>,
+    /// The permission dialog currently awaiting an answer, if any (#75) — drawn as an overlay.
+    pending_dialog: Mutex<Option<PermissionDialog>>,
+    /// Scripted answers for [`Ui::request_permission`], drained in order (#75/#77). The live key
+    /// capture that fills this from a real keypress lands with the interactive runner; until then
+    /// a renderer can be driven deterministically by queueing decisions here (as the tests do).
+    scripted_decisions: Mutex<VecDeque<PermissionDecision>>,
+    /// Queued [`InputEvent`]s for [`Ui::next_input`] (#77). Empty in a non-interactive run.
+    input_queue: Mutex<VecDeque<InputEvent>>,
+    /// The `❯` cursor position on the open permission dialog (1-based); #77 moves it.
+    dialog_selected: Mutex<usize>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -58,7 +70,63 @@ impl<B: Backend> TuiUi<B> {
             transcript: Mutex::new(Vec::new()),
             status: Mutex::new(String::new()),
             tool_names: Mutex::new(HashMap::new()),
+            pending_dialog: Mutex::new(None),
+            scripted_decisions: Mutex::new(VecDeque::new()),
+            input_queue: Mutex::new(VecDeque::new()),
+            dialog_selected: Mutex::new(1),
         }
+    }
+
+    /// Queue an answer for the next [`Ui::request_permission`] call (see the field docs).
+    pub fn queue_permission_decision(&self, decision: PermissionDecision) {
+        self.scripted_decisions.lock().unwrap().push_back(decision);
+    }
+
+    /// Queue an [`InputEvent`] for the next [`Ui::next_input`] (#77). The live reader that fills
+    /// this from a real keypress lands with the interactive runner; this makes the seam drivable.
+    pub fn queue_input(&self, event: InputEvent) {
+        self.input_queue.lock().unwrap().push_back(event);
+    }
+
+    /// Build the permission dialog for `request` and draw it as the pending overlay (#75),
+    /// leaving it open (unlike [`Ui::request_permission`], which resolves and clears it).
+    pub fn render_permission(&self, request: &PermissionRequest) {
+        *self.pending_dialog.lock().unwrap() = Some(PermissionDialog::from_request(request));
+        *self.dialog_selected.lock().unwrap() = 1;
+        self.draw();
+    }
+
+    /// Apply a key from the observed map (spec §6) to the open permission dialog (#77 → #75).
+    ///
+    /// Returns the `PermissionDecision` when the key resolves the dialog (confirm/cancel),
+    /// `None` when the key is a non-terminal dialog intent (`Tab` amend, `ctrl+e` explain) or no
+    /// dialog is open. On a decision the dialog is cleared and the frame redrawn.
+    pub fn apply_dialog_key(&self, key: crate::Key) -> Option<PermissionDecision> {
+        use crate::DialogKey;
+        let intent = crate::dialog_key(key)?;
+
+        // Move the `❯` cursor without resolving: shift+tab selects the allow-always option.
+        if intent == DialogKey::AllowAlways {
+            *self.dialog_selected.lock().unwrap() = 2;
+            self.draw();
+            return None;
+        }
+        if matches!(intent, DialogKey::Amend | DialogKey::Explain) {
+            return None; // side-effect intents; not further observed
+        }
+
+        let selected = *self.dialog_selected.lock().unwrap();
+        let mut pending = self.pending_dialog.lock().unwrap();
+        let dialog = pending.as_ref()?;
+        let decision = match intent {
+            DialogKey::Cancel => PermissionDecision::Deny { feedback: None },
+            DialogKey::Confirm => dialog.resolve(selected),
+            _ => unreachable!("handled above"),
+        };
+        *pending = None;
+        drop(pending);
+        self.draw();
+        Some(decision)
     }
 
     /// Append a fresh plain line.
@@ -125,11 +193,14 @@ impl<B: Backend> TuiUi<B> {
         any
     }
 
-    /// Redraw the frame: transcript pane (`Min(1)`) above a one-line status bar.
+    /// Redraw the frame: transcript pane (`Min(1)`) above a one-line status bar, with the
+    /// pending permission dialog (#75) drawn as a centered overlay when one is open.
     fn draw(&self) {
         let mut term = self.terminal.lock().unwrap();
         let transcript = self.transcript.lock().unwrap().clone();
         let status = self.status.lock().unwrap().clone();
+        let dialog = self.pending_dialog.lock().unwrap().clone();
+        let selected = *self.dialog_selected.lock().unwrap();
         let _ = term.draw(|f| {
             let chunks =
                 Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(f.area());
@@ -138,8 +209,43 @@ impl<B: Backend> TuiUi<B> {
                 .block(Block::bordered().title("jack"));
             f.render_widget(body, chunks[0]);
             f.render_widget(Paragraph::new(status), chunks[1]);
+            if let Some(dialog) = &dialog {
+                render_dialog_overlay(f, dialog, selected);
+            }
         });
     }
+}
+
+/// Draw the permission dialog as a centered, bordered overlay (spec §5 framing).
+fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, selected: usize) {
+    // The dialog content: header, title, body, question, options (with the ❯ cursor), footer.
+    let mut lines = vec![dialog.header.clone(), dialog.title.clone()];
+    lines.extend(dialog.body.iter().cloned());
+    lines.push(dialog.question.clone());
+    lines.extend(dialog.options_with_cursor(selected));
+    lines.push(String::new());
+    lines.push(dialog.footer.clone());
+
+    // Size the box to the content, bounded by the frame.
+    let area = f.area();
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) + 4;
+    let width = (width as u16).min(area.width).max(1);
+    let height = (lines.len() as u16 + 2).min(area.height).max(1);
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines.join("\n"))
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title("permission")),
+        rect,
+    );
 }
 
 impl TuiUi<CrosstermBackend<Stdout>> {
@@ -201,16 +307,35 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
     }
 
     async fn next_input(&self) -> InputEvent {
-        // Keybinding handling lands with #77 (docs/spec/tui/interactive.md, #72). Until then the
-        // shell does not read the terminal — it is a renderer, not yet an input loop.
-        InputEvent::Quit
+        // Drain a queued input (#77). The live key reader that feeds this queue from a real
+        // terminal lands with the interactive runner; an empty queue is a non-interactive
+        // renderer, which quits (fail-safe, matching the shell's prior behavior).
+        self.input_queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(InputEvent::Quit)
     }
 
-    async fn request_permission(&self, _request: PermissionRequest) -> PermissionDecision {
-        // Permission dialogs land with #75. Deny by default (fail-closed) until then.
-        PermissionDecision::Deny {
-            feedback: Some("tui: permission dialogs land in #75".into()),
-        }
+    async fn request_permission(&self, request: PermissionRequest) -> PermissionDecision {
+        // Build the dialog from the observed pins (§5/§5.1) and show it as an overlay.
+        self.render_permission(&request);
+
+        // Take the answer if one is queued; the live key capture that selects an option is the
+        // input loop of #77. Until then, no queued answer is a fail-closed deny.
+        let decision = self
+            .scripted_decisions
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(PermissionDecision::Deny {
+                feedback: Some("tui: no answer (key capture lands in #77)".into()),
+            });
+
+        // Clear the dialog and redraw the transcript now that the prompt is answered.
+        *self.pending_dialog.lock().unwrap() = None;
+        self.draw();
+        decision
     }
 }
 
@@ -317,5 +442,100 @@ mod tests {
             !text.contains("[tool result] The file"),
             "the plain summary should be replaced by the diff: \n{text}"
         );
+    }
+
+    fn write_req() -> PermissionRequest {
+        PermissionRequest {
+            call_id: "c1".into(),
+            tool: "Write".into(),
+            input: serde_json::json!({
+                "file_path": "/tmp/jack-perm-probe.txt", "content": "hello"
+            }),
+            reason: "not auto-approved".into(),
+        }
+    }
+
+    /// The overlay renders the §5-pinned dialog strings (graded against interactive.md §5).
+    #[tokio::test]
+    async fn permission_dialog_overlay_renders_the_pinned_write_dialog() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_permission(&write_req());
+        let text = frame(&ui);
+        assert!(
+            text.contains("● Write(jack-perm-probe.txt)"),
+            "frame=\n{text}"
+        );
+        assert!(text.contains("Create file"), "frame=\n{text}");
+        assert!(
+            text.contains("Do you want to create jack-perm-probe.txt?"),
+            "frame=\n{text}"
+        );
+        assert!(text.contains("❯ 1. Yes"), "frame=\n{text}");
+        assert!(
+            text.contains("2. Yes, allow all edits during this session (shift+tab)"),
+            "frame=\n{text}"
+        );
+        assert!(text.contains("3. No"), "frame=\n{text}");
+        assert!(
+            text.contains("Esc to cancel · Tab to amend"),
+            "frame=\n{text}"
+        );
+    }
+
+    /// `request_permission` returns the queued answer, and clears the overlay afterward.
+    #[tokio::test]
+    async fn request_permission_returns_the_queued_answer_and_clears_the_dialog() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.queue_permission_decision(PermissionDecision::AllowAlways);
+        let decision = ui.request_permission(write_req()).await;
+        assert_eq!(decision, PermissionDecision::AllowAlways);
+        let text = frame(&ui);
+        assert!(
+            !text.contains("Do you want to create"),
+            "dialog should be cleared: \n{text}"
+        );
+    }
+
+    /// With no queued answer (no key capture yet), the dialog fails closed.
+    #[tokio::test]
+    async fn request_permission_without_an_answer_denies() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        let decision = ui.request_permission(write_req()).await;
+        assert!(!decision.permits());
+    }
+
+    /// #77: shift+tab moves the cursor to the allow-always option; a following Enter confirms it.
+    #[tokio::test]
+    async fn dialog_keys_select_then_confirm_allow_always() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_permission(&write_req());
+        assert_eq!(ui.apply_dialog_key(crate::Key::ShiftTab), None); // moves cursor only
+        assert_eq!(
+            ui.apply_dialog_key(crate::Key::Enter),
+            Some(PermissionDecision::AllowAlways)
+        );
+    }
+
+    /// #77: Esc cancels the dialog (deny).
+    #[tokio::test]
+    async fn dialog_escape_cancels() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_permission(&write_req());
+        assert_eq!(
+            ui.apply_dialog_key(crate::Key::Esc),
+            Some(PermissionDecision::Deny { feedback: None })
+        );
+    }
+
+    /// #77: queued input is drained in order by `next_input`; an empty queue quits.
+    #[tokio::test]
+    async fn queued_input_is_consumed_then_quits() {
+        let ui = TuiUi::new(TestBackend::new(40, 8));
+        ui.queue_input(InputEvent::Submit { text: "hi".into() });
+        assert_eq!(
+            ui.next_input().await,
+            InputEvent::Submit { text: "hi".into() }
+        );
+        assert_eq!(ui.next_input().await, InputEvent::Quit);
     }
 }
