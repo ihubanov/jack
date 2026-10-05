@@ -20,6 +20,16 @@ WT="$ROOT/../jack-wt/$NAME"
 if [ -d "$WT" ]; then
   cd "$WT"
   export JACK_WORKTREE="$WT"
+  # Refuse a legacy `wt/` branch (plan section 11): it is hundreds of commits behind and editing
+  # there produces a merge that silently reverts the default branch (it destroyed a commit once).
+  # Work on a feature branch under the session's own identity: jack-<role>/<issue>-<slug>.
+  _br="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '')"
+  case "$_br" in
+    wt/*)
+      echo "run-jack-session: REFUSING to start on legacy branch '$_br' (hundreds behind; editing here reverts the default branch)." >&2
+      echo "  Branch off the default branch first, e.g.:  git checkout -b $NAME/<issue>-<slug>" >&2
+      exit 1 ;;
+  esac
 fi
 
 export CLAUDE_CODE_SESSION_NAME="$NAME"
