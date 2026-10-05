@@ -47,8 +47,10 @@ pub enum ContentBlock {
     ToolResult {
         /// Id of the [`ContentBlock::ToolUse`] this answers.
         tool_use_id: String,
-        /// The result payload.
-        content: String,
+        /// The result payload: a plain string, or an array of content blocks -- the Anthropic
+        /// wire accepts either (section 2). The array form carries non-text blocks (e.g. a Read
+        /// tool's as-is `image` block, #94); a string stays a string.
+        content: serde_json::Value,
         /// Whether the tool reported failure.
         is_error: bool,
     },

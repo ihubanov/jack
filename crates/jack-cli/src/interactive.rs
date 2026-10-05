@@ -284,12 +284,14 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
                     {
                         let outcome = if *is_error {
                             jack_tui::ToolOutcome::Error {
-                                message: content.clone(),
+                                message: display_content(content),
                             }
                         } else {
+                            // The wire content may be a bare string or a block array (e.g. an
+                            // image, #94); the TUI shows text and keeps the array as `data`.
                             jack_tui::ToolOutcome::Ok {
-                                content: content.clone(),
-                                data: None,
+                                content: display_content(content),
+                                data: matches!(content, Value::Array(_)).then(|| content.clone()),
                             }
                         };
                         ui.emit(UiEvent::ToolCallFinished {
@@ -353,6 +355,35 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
     });
 }
 
+/// The human-readable text of a wire `tool_result` content, which may be a bare string or an
+/// array of content blocks (#94). Text blocks are joined; an image-only array renders `[image]`.
+fn display_content(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => {
+            let text: String = blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                );
+            if !text.is_empty() {
+                text
+            } else if blocks
+                .iter()
+                .any(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+            {
+                "[image]".into()
+            } else {
+                content.to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 /// The built-in + MCP tool dispatcher for the interactive session (the `-p` `McpRunner` shape).
 struct SessionRunner {
     runtime: jack_tools::ToolRuntime,
@@ -369,34 +400,8 @@ impl ToolRunner for SessionRunner {
             call_id: String::new(),
         };
         if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
-            return match mcp.call(input.clone(), &ctx).await {
-                jack_tools::Outcome::Ok { content, .. } => ToolOutput {
-                    content,
-                    is_error: false,
-                },
-                jack_tools::Outcome::Error { message } => ToolOutput {
-                    content: message,
-                    is_error: true,
-                },
-                jack_tools::Outcome::Denied { reason } => ToolOutput {
-                    content: reason,
-                    is_error: true,
-                },
-            };
+            return crate::turn::tool_output(mcp.call(input.clone(), &ctx).await);
         }
-        match self.runtime.invoke(tool, input.clone(), &ctx).await {
-            jack_tools::Outcome::Ok { content, .. } => ToolOutput {
-                content,
-                is_error: false,
-            },
-            jack_tools::Outcome::Error { message } => ToolOutput {
-                content: message,
-                is_error: true,
-            },
-            jack_tools::Outcome::Denied { reason } => ToolOutput {
-                content: reason,
-                is_error: true,
-            },
-        }
+        crate::turn::tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
     }
 }

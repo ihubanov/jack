@@ -131,6 +131,8 @@ fn block_json(block: &ContentBlock) -> Value {
         } => json!({
             "type": "tool_result",
             "tool_use_id": tool_use_id,
+            // `content` is a `Value`: a bare string, or an array of content blocks (e.g. an
+            // `image` block from Read, #94). `json!` embeds it verbatim either way.
             "content": content,
             "is_error": is_error,
         }),
@@ -527,6 +529,53 @@ mod tests {
             json!({ "type": "text", "text": "hi" })
         );
         assert_eq!(body["tools"][0]["name"], "Bash");
+    }
+
+    #[test]
+    fn tool_result_content_is_a_string_or_a_block_array_verbatim() {
+        // #94: the request body's `tool_result.content` must pass a string through as a string,
+        // and an image block array through as an array -- the byte shape the gateway keys on.
+        let image = json!({
+            "type": "image",
+            "source": { "type": "base64", "data": "AAAA", "media_type": "image/png" }
+        });
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "t1".into(),
+                        content: json!("plain text"),
+                        is_error: false,
+                    }],
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: "t2".into(),
+                        content: json!([image.clone()]),
+                        is_error: false,
+                    }],
+                },
+            ],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"],
+            json!("plain text"),
+            "a string tool_result must stay a string"
+        );
+        assert_eq!(
+            body["messages"][1]["content"][0]["content"],
+            json!([image]),
+            "an image tool_result must serialize as a content-block array"
+        );
     }
 
     /// A [`Transport`] that replays a fixed SSE body, for offline round-trip tests.

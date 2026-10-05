@@ -811,27 +811,18 @@ fn block_from_wire(value: &Value) -> Option<ContentBlock> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            content: stringify_content(value.get("content")),
+            // Preserve the wire shape: a string stays a string, a block array (e.g. an image,
+            // #94) stays an array, so a resumed transcript carries it back to the model intact.
+            content: value
+                .get("content")
+                .cloned()
+                .unwrap_or(Value::String(String::new())),
             is_error: value
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
         }),
         _ => None,
-    }
-}
-
-/// A tool-result `content` may be a string or an array of text blocks; flatten it to a string.
-fn stringify_content(value: Option<&Value>) -> String {
-    match value {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => other.to_string(),
-        None => String::new(),
     }
 }
 
