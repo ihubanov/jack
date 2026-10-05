@@ -2088,3 +2088,42 @@ config — that seam is the shape that produced three false passes tonight.
 **Also noted:** `architect/gate-definition` landed, so the rule is in the plan. #94's work has been on main
 with the issue open at `state::ready` for three sweeps — asked again. All four MRs armed; !159 is the oldest
 at 56 min with CI still running. Leaks 7, provenance drift-free, CI 26 running / 8 pending.
+
+## 17:20 — !163's six "publication blockers" are vendored crates; the gate is aimed at the wrong tree
+
+**The pre-publication gate is failing on dependencies, not on Jack.** From the `ip-publication` job's own
+trace:
+
+```
+SELF-TEST PASS: clean fixture clean; planted secret+redaction+third-party all caught.
+REDACTION (6):
+  .cargo/registry/.../crossterm-0.28.1/.travis.yml:27
+  .cargo/registry/.../glob-0.3.4/src/lib.rs:125,131,145,146,156   /// glob("/media/pictures/*.jpg")
+FOUND: 6 item(s) across 2 file(s)
+```
+
+Both files are third-party crates **downloaded by that same job**; `glob`'s doc comments mention
+`/media/pictures`, which matches the `/media/` path pattern. Cause: `scan.py:29` has
+`SKIP = {"target", ".git", "node_modules", ".claude-local", "__pycache__"}` — **`.cargo` is absent** — while
+the job sets `CARGO_HOME="$CI_PROJECT_DIR/.cargo"`, so dependency sources land inside the walked tree.
+
+**The gate itself is sound and I said so explicitly:** its self-test passes *with planted items caught*,
+which is the bar three other gates failed tonight. It is pointed at the wrong tree, not broken.
+
+**But the fix is not `SKIP.add(".cargo")`**, and that is the part worth carrying. A directory denylist will
+keep losing to the next tool that caches in the project directory — sccache, node, pip, a vendor dir. The
+publish surface *is* what git tracks, so scan `git ls-files`. I checked: **zero tracked files under
+`.cargo/`**, so an allowlist cannot pick up a dependency by accident and needs no maintenance as tooling
+changes.
+
+**That is now the third time this project has made the same correction**, and I pointed it out as a pattern
+rather than a one-off: the MR-arming hook enumerated creation paths and missed two, so it became a
+reconciler; the closing guard enumerated an error string and missed a shape, so it keyed on status;
+the publication scan enumerates directories to exclude and will keep missing them. **Enumerating exclusions
+loses; defining scope holds.**
+
+**Also this sweep:** `ops/publish-scope.sh` is exactly the right shape for the operator's #106 question — one
+word, one command, `exclude` (recommended default) or `redact`, no commit made. #109 now exists for the
+embedding-endpoint dependency the capture exposed, and I told jack-core the thing to get right in #108: an
+unreachable embedding endpoint must fail with a message naming *that*, not a generic recall failure, or every
+future user blames SAGE or Jack for a missing third service. M7 6/10, M8 6/8, four MRs armed, leaks 7.
