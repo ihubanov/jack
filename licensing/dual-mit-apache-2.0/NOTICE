@@ -1,0 +1,25 @@
+Jack
+Copyright 2026 The Jack authors
+
+This distribution is a CLEAN-ROOM reimplementation. It contains no source code
+taken from the reference implementation it interoperates with. All observed
+behavior was established by RUNNING that reference binary and recording the
+observation; the evidence trail is in `docs/provenance/` and is summarized in
+`docs/provenance-corpus-audit.md`. (The IP/clean-room claim is machine-checked by
+`conformance/gates/ip-provenance/run.sh`.)
+
+Third-party software
+--------------------
+Jack depends on third-party crates recorded in `Cargo.lock`; each carries its own
+license. Before distributing binaries, generate the aggregated dependency notice
+with `cargo about generate` (or an equivalent tool) and ship it alongside this
+file. No third-party notice is reproduced inline here because the dependency set
+is pinned in `Cargo.lock` and changes over time.
+
+Interoperability note
+---------------------
+Jack speaks wire protocols implemented by other projects (the Anthropic Messages
+API, the Model Context Protocol, and `herdr-agent-stream/1`). Protocol
+reimplementation is interoperability, not derivation; no third-party source was
+copied. Protocol specifications and consumer code that Jack was written against
+are credited in the corresponding `docs/spec/` pages.

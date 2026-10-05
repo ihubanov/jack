@@ -49,6 +49,18 @@ provenance:
         exit 1
       fi
 
+# IP / clean-room provenance gate (#98): fails if any provenance row's basis is the reference
+# SOURCE tree rather than an observation of the running reference. CI runs the SELF-TEST (proves
+# the scan catches a planted bad row and does not flag a clean-room negation — so a green result
+# is distinguishable from a scan that matches nothing) and then the LIVE scan of the corpus.
+# Stdlib-only python3; no Cargo.toml guard.
+ip-provenance:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash conformance/gates/ip-provenance/run.sh --self-test
+    - bash conformance/gates/ip-provenance/run.sh
+
 # Generated-artifact drift check for the M5 gate report (#78). report.md is GENERATED from the two
 # captures by `side_by_side.py --report-only` — the same pattern as the provenance rollups — so a
 # report hand-edited to look green (a non-live capture once scored 24 PARITY, bypassing the
