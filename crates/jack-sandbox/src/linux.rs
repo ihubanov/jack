@@ -1,9 +1,10 @@
-//! Native Linux confinement backend — `feature = "linux-sandbox"` (M1 spike, issue #21).
+//! Native Linux confinement backend — `feature = "linux-sandbox"` (issue #44; the M1 spike
+//! #21 is its origin).
 //!
-//! This is a **spike**, not the shipped backend: it proves the approach behind the existing
-//! [`Sandbox`] trait and produces the findings that M2's production backend will be designed
-//! from. It implements [`LinuxSandbox`], which confines a spawned child with two unprivileged,
-//! kernel-enforced mechanisms:
+//! This is jack-sandbox v1: the Landlock + seccomp approach proven by the M1 spike, hardened
+//! at M2 (#44 — the escape-syscall seccomp set, best-effort namespaces, and the
+//! `namespaces_supported` probe) rather than replaced. It implements [`LinuxSandbox`], which
+//! confines a spawned child with two unprivileged, kernel-enforced mechanisms:
 //!
 //! - **Landlock** — a filesystem ruleset restricting the child to a set of declared roots.
 //!   Any handled access (read/write/execute/…) outside an allowed root is denied by the

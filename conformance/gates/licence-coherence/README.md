@@ -38,7 +38,7 @@ Apache-text-with-dual-metadata hole — AND runs a real `cargo metadata` over a 
 containing one inheriting crate and one hard-coded crate, so the inheritance-resolution path and
 the #114 disagreement are both proven, not assumed.
 
-## CI wiring (proposed; `.gitlab-ci.yml` is architect-owned)
+## CI wiring (landed in `.gitlab-ci.yml`; the file is architect-owned — this mirrors it)
 
 ```yaml
 licence-coherence:

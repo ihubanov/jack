@@ -7,11 +7,10 @@
 //!
 //! ## What is (and is not) here
 //!
-//! This is a **contract skeleton only**. It fixes the *shape* of the permission model; it
-//! implements no matching, no pattern semantics, and no policy of its own. The concrete
-//! engine (rule matching, dangerous-pattern detection, trust persistence) lands at M2
-//! against the captured fixtures, so a denied action is denied with the same user-visible
-//! outcome as the reference.
+//! The vocabulary (the seam) plus a concrete [`RulesEngine`] (in `rules.rs`, issue #43)
+//! that matches by tool name or the wildcard `"*"` with `Deny` beating `Allow`. What is
+//! *not* reproduced is named in that module's scope: the scoped pattern grammar
+//! (`Bash(echo:*)`), specificity among same-kind rules, and the `Ask` ordering (§8).
 //!
 //! ## The boundary with `jack-tui`
 //!
@@ -90,8 +89,9 @@ pub struct PermissionContext {
 
 /// A declarative permission rule: for a tool, the verdict to apply.
 ///
-/// `tool` is an exact name or the wildcard `"*"`. Rule *matching* (precedence, specificity,
-/// argument conditions) is engine behavior and lands at M2; this is the rule's shape.
+/// `tool` is an exact name or the wildcard `"*"`. Name/wildcard matching with `Deny`
+/// beating `Allow` is implemented (`rules.rs`); specificity and argument conditions are
+/// not (see that module's scope). This is the rule's shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRule {
     /// The tool name this rule applies to, or `"*"` for all tools.

@@ -30,7 +30,8 @@ M5 gate once scored *23 rows PARITY on a zero-byte capture*, because every row w
 - An **unreachable SAGE node** (`SAGE_HEALTH`, default `http://127.0.0.1:8099/health`) invalidates
   checks 2 and 4 — you cannot judge a recall/record round-trip with no SAGE.
 - Check 2 records a **unique probe token**, then requires a **later run to recall it**. If the recall
-  returns no record for the probe, the check is **`INVALID`**, not a pass.
+  returns no record for the probe, the check is a **`FAIL`** ("empty result"), not a pass. (No output
+  at all is `INVALID`; the two are distinct — see the negative path.)
 
 Exit code is `0` **only** if every check is `PASS` (and at least one passed). `FAIL`, `BLOCKED`, or
 `INVALID` are all non-zero — an unjudgeable run can never be a pass.
@@ -56,22 +57,23 @@ bash conformance/gates/m7-crown-jewels/run.sh --self-test
 ```
 
 ```
+== #90 gate self-test (positive + negative samples) ==
   ok   positive: byte-exact refusal accepted
   ok   positive: non-empty transcript accepted
   ok   positive: staged record accepted
   ok   positive: recall round-trip accepted
+  ok   negative: prefix-only echo / NOTHING does NOT satisfy the full probe (#107)
   ok   negative: drifted refusal string rejected
   ok   negative: empty transcript => not judgeable
   ok   negative: empty recall does NOT satisfy the probe (no agreement-on-absence)
   ok   negative: absent staging rejected
-  ok   negative: FULL gate on an EMPTY SAGE store exits NON-ZERO (rc=1, empty=>INVALID)
-    --- full-run negative output (empty SAGE) ---
-    jack: <stub>   beast crate: True   SAGE DOWN
-      INVALID 1 egress — empty transcript
-      INVALID 2 recall/record — SAGE unreachable (http://127.0.0.1:1/health)
-      INVALID 4 interaction — SAGE unreachable
-    == summary: PASS=0 FAIL=0 BLOCKED=0 INVALID=4 ==
-== self-test: ok=9 fail=0 ==
+  ok   negative: staged record + up embedder + EMPTY RESULT => FAIL at the recall step
+  ok   negative: the recall branch was REACHED (not stopped at SAGE/embed/staging)
+  ok   positive: reached the recall and it returned the probe => PASS
+  ok   negative: evaluate() on an EMPTY store yields no PASS
+  ok   negative: empty store verdict is NOT-PASS
+  ok   negative: FULL gate on an EMPTY SAGE store exits NON-ZERO (rc=1)
+== self-test: ok=15 fail=0 ==
 SELF-TEST PASS: the gate cannot pass vacuously (negatives rejected)
 ```
 
@@ -87,27 +89,37 @@ empty recall) and has regressed toward agreement-on-absence.
 ## Dependencies (honest flags — checked at run time)
 
 - **#91 / #92** — the M7 beast + bridge specs. *Landed.*
-- **#93** — `jack-beast` (SAGE client, record/staging). *Landed; **recall is NOT implemented*** — see
-  non-coverage below.
+- **#93** — `jack-beast` (SAGE client: record/staging + recall). *Landed.*
 - **#95** — the egress guard. *Implemented* (`crates/jack-sandbox/src/egress.rs`, MR !106); check 1
   asserts its byte-exact refusal.
-- **#94** — the image path (check 3). *In progress (jack-tui).*
-- **#108** — the SAGE **recall** wire (jack-core). Check 2 FAILs until this lands — correctly.
+- **#94** — the image path (check 3). *Landed (jack-tui); check 3 **PASSes**.*
+- **#108** — the SAGE **recall** wire. *Landed (jack-core, `117ab56`); check 2 **PASSes** on the
+  committed captures (live re-run currently blocked by the node — see below).*
 
 The gate is **test-first**: it fails/blocks until the deps land, and it FAILS rather than passing on
 its own input (checks are non-vacuous — see below).
 
-## Check 2 — recall: reproducible once #108 lands; FAILs for the RIGHT reason until then
+## Check 2 — recall: implemented; committed captures **PASS**, live re-run **blocked by the node**
 
-The client-to-node recall wire **has now been captured** (jack-spec, MR !162 — a proxy in front of
-`SAGE_API_URL`; a 5657-byte fixture). So recall **is reproducible**; it is simply **not implemented
-yet** (jack-core #108). Until then `jack --sage-recall` reports *"SAGE node RPC is not observed"* and
-check 2 **FAILs** — correctly, and never a PASS-by-absence.
+The client-to-node recall wire is captured (jack-spec, MR !162) **and implemented** (jack-core, #108 /
+`117ab56`). **Two axes, and a reader must see both:**
+
+- **Committed captures: check 2 `PASS`**, bound to tree `d275e39`
+  (`docs/evidence/m7-crown-jewels/report.md`, row `2 | PASS`; the real recall transcript is in
+  `.../captures/recall.txt`).
+- **Live re-runs: currently `FAIL`** — the **shared SAGE node's** write path is not observing
+  inclusion right now (a direct `sage_remember` *outside jack* returns `indeterminate` and the signer
+  fence cycles), so a freshly recorded probe is **dropped before it commits**. That is
+  **environmental infrastructure, not a jack regression** — recall of *already-committed* records
+  still works.
+
+Do **not** read the committed `PASS` as the current live state, nor the live `FAIL` as a jack defect:
+the gate reports whichever the node does at run time, and never a pass-by-absence.
 
 Check 2 drives the **direct** `jack --sage-recall <prefix>` surface and asserts the **full probe** (a
 random suffix that appears only in the *record* prompt, **not** the recall cue) comes back from the
 **store**: `store never written` → FAIL; `prompt echo` → FAIL; `store with record` → PASS (self-test
-ok=12). The gate's own cue is the **prefix only**, so the assertion cannot be satisfied by the
+ok=15). The gate's own cue is the **prefix only**, so the assertion cannot be satisfied by the
 gate's input (#107).
 
 **Two things a recall actually needs (so the gate blames the right component):**
@@ -133,8 +145,9 @@ gate's input (#107).
 
 ## NOT COVERED (explicit)
 
-- A **live SAGE recall** round-trip — the wire is now captured (!162) but **not implemented** (#108);
-  until then only the *record/staging* half is exercised, and check 2 FAILs.
+- **Recall through the model-facing tool** (as opposed to the gate's direct `jack --sage-recall`
+  surface) is not separately exercised — the gate drives the direct surface, which shares the same
+  SAGE client. (Recall is covered; it is implemented, and check 2 covers it.)
 - Adaptive mid-turn **recall** injection into a turn — banner-described, not observed
   (`beast-sage-bridges.md` §6).
 - The beast **`SessionStart` memory prefetch** — the reference starts a session **warm**; Jack
@@ -147,5 +160,6 @@ gate's input (#107).
 - The **`hunch`** vision-caption protocol/endpoint (only that enabling engages provisioning).
 - The **document** bridge (PDF → extracted text) — observed in #11 §3 but not in this gate's
   three-property acceptance; a future addition.
-- Fitness reporting / curator invocation request shapes — pending #91.
+- Fitness reporting / curator invocation request shapes — in the spec (#91, landed) but not in
+  this gate's three-property acceptance.
 - Any behavior not pinned in `docs/spec/beast/` or `docs/spec/tools/webfetch.md`.

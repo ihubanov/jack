@@ -1,6 +1,7 @@
 # jack-perm — deliberately NO [workspace] key here.
 # jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate
-# is picked up as a member automatically. Until that root exists, this builds standalone.
+# is picked up as a member automatically (the root now exists; before it did, this built
+# standalone).
 # Versions are pinned locally (not inherited via `workspace = true`) so the crate can be
 # checked on its own; the root's [workspace.dependencies] may later supersede them.
 

@@ -109,7 +109,8 @@ def run(ref_cmd: str, jack_cmd: str, outdir: str, script: dict) -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     capture_tui = os.path.join(here, "capture_tui.py")
     if not os.path.exists(capture_tui):
-        sys.exit("capture_tui.py not found — it lands with #72; the gate runs once #72 has merged.")
+        sys.exit("capture_tui.py not found alongside side_by_side.py — the harness is missing "
+                 "(#72 landed; this is a broken checkout, not a pending dependency).")
 
     ref_screen = capture(capture_tui, os.path.join(outdir, "reference"), ref_cmd, script)
     jack_screen = capture(capture_tui, os.path.join(outdir, "jack"), jack_cmd, script)

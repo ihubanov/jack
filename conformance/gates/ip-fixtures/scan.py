@@ -10,9 +10,10 @@ the source-check cannot see:
                 paths, usernames) that are not the reader's business;
   * THIRD-PARTY — captured third-party content (page bodies) embedded in a fixture.
 
-Advisory today: it REPORTS findings and exits 1 if any are present, so the blockers are
-visible. Stdlib only; no network. `--self-test` plants one of each and proves the scan
-catches them (a clean result must not be a scan that matches nothing).
+Enforced: it exits 1 if any finding is present, and the `ip-publication` CI job runs the live
+scan with no allow_failure — so a finding fails the pipeline. Stdlib only; no network.
+`--self-test` plants one of each and proves the scan catches them (a clean result must not be a
+scan that matches nothing).
 """
 import os
 import re
