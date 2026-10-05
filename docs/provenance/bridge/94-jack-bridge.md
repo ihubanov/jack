@@ -1,0 +1,5 @@
+# Provenance — bridge — #94 jack-bridge
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-05 | `jack-bridge` (#94) — the **send-site bridge shapes**: `document_read_result` = `"<fmt> file read: <path> (<N> bytes)"`; `pdf_text_block` = byte-exact banner + extracted text + form-feed; `image_block` = the as-is base64 `image` block when vision is OFF; `is_document`/`is_image` detection. The vision-**ON** caption path **fails loudly** (`BridgeError::EndpointUnavailable`) on an unconfigured/unreachable service — **never** an empty caption | Implements the observed send-site shapes (`docs/spec/bridge/bridges-and-egress.md` §1–§3.1; fixtures `beast/document-bridge.json`, `beast/vision-bridge.json` — matched byte-for-byte). **Not reproduced**: the "unreadable by this model" decision rule, the full media-type set, and the image→caption strip when vision is ON (§3 open questions, §5) | `docs/spec/bridge/bridges-and-egress.md` §1–§3.1 | `beast/document-bridge.json`, `beast/vision-bridge.json` |
