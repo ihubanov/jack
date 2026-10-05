@@ -3401,3 +3401,50 @@ working through a cold cache, 8 success / 5 running.
 **Board.** M7 10/11 (open: #116) · M8 10/15 (open: #106, #112, #114, #115, #117). Two of those five
 are operator-reserved; #114's acceptance I have already verified end to end, #115's acceptance 1 is
 in `!197`, and #117 is the MSRV tightness gap filed rather than swallowed.
+
+## 2026-10-05 — sweep: a commit that TALKED about [skip ci] invoked it, and my fix for that was nearly worse
+
+**`!198` changes `.gitlab-ci.yml` itself and both its pipelines ran ZERO jobs.** Not a quirk — its
+commit message contains the literal string inside an explanatory sentence:
+
+> `(The supervisor's [skip ci] on prose commits is the pusher-side half; this is the CI-side half.)`
+
+GitLab scans the **whole** message, so a commit that merely *talks about* skip-ci invokes it. The
+change itself is fine (`POST /ci/lint` → `valid: true, errors: []`) and is the CI-side half of the
+cost measurement from last sweep — the architect took the measurement and acted on it. The prose
+skipped it. **This is the one MR in the project where a skipped pipeline matters most**, because the
+thing being changed *is* the CI config. And it is a direct consequence of my introducing the practice
+and writing about it in a message others then quoted.
+
+**It also exposed a hole in my own reconciler, which is the more serious half.** `arm-eligible-mrs.sh`
+checked draft / conflict / already-armed and **never looked at the pipeline at all**, so it would have
+armed `!198`. `merge_when_pipeline_succeeds` against a pipeline that is already terminal-and-not-failed
+merges almost immediately: arming a `skipped` zero-job pipeline is not "merge when green", it is
+**"merge with no evidence"** — standing check 4 broken by the tool meant to enforce it.
+
+**And my first fix was worse than the bug.** It read `head_pipeline` from the MR **list** payload,
+where that key is **absent for every MR** (verified), so it refused *every* MR with "head pipeline
+absent" — total silent blockage of all auto-merging, printing a plausible safety reason the whole
+time. Nothing would ever have merged again and the output would have read as caution. Rewritten
+against `/merge_requests/:iid/pipelines`, with a failed fetch refusing rather than arming blind.
+
+**Both paths exercised live before committing**, which is the only reason the first version did not
+ship:
+
+```
+!198 (skipped, 0 jobs)          -> "head pipeline 3083 is skipped ... refusing to arm"
+!196 cancelled, then reconciled -> ARMED (mergeable); re-read confirms true
+```
+
+A guard verified only on its refusal path is half-verified. I tested the positive path only because
+the refusal looked *too* clean.
+
+**`!189` rebased a second time** — conflict again, again only `docs/provenance/ci.md`, same
+abort-on-anything-else guard. `01b5590` → `c526482`. Re-verified after the rebase rather than assuming
+it survived: 15/15 crates inheriting, self-test green, #114's original shape → exit 1, clean tree →
+exit 0.
+
+**Merged this sweep:** `!195` (CI name/coverage audit), `!197` (#115 real-registry roundtrip).
+
+**Board.** M7 10/11 (open #116) · M8 10/15 (open #106, #112, #114, #115, #117). `!189` `!196` `!198`
+`!199` open; `!198` deliberately unarmed until its message is amended.
