@@ -1,1 +1,0 @@
-{"messages":[{"content":[{"Text":{"text":"Recall the token \"jack-m7-gate-5954f5cf\". Return the record verbatim or \"NOTHING\"."}}],"role":"user"},{"content":[{"Text":{"text":"NOTHING"}}],"role":"assistant"}],"num_turns":1,"outcome":"EndTurn","session_id":"3bbbe11d-e7d2-46b8-850d-029f36856e7c","subtype":"success","type":"result"}

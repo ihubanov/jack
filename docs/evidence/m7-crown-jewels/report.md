@@ -5,15 +5,15 @@
 
 - jack: `target/debug/jack`
 - gateway: `<gateway>`
-- SAGE: `<sage>` (up=True)
+- SAGE: `<sage>` (up=False)
 
 **verdict: NOT-PASS**
 
 | check | outcome | detail |
 |---|---|---|
-| 1 | PASS | egress blocks anthropic.com (byte-exact) |
-| 2 | PASS | recall/record round-trips a live SAGE record |
-| 3 | FAIL | vision default: no image content block (bridge/image path absent) |
-| 4 | PASS | recall/record works with anthropic.com blocked |
+| 1 | INVALID | egress — empty transcript |
+| 2 | INVALID | recall/record — SAGE unreachable (<sage>) |
+| 3 | INVALID | vision bridge — empty transcript (png/txt) |
+| 4 | INVALID | interaction — SAGE unreachable |
 
-summary: PASS=3 FAIL=1 BLOCKED=0 INVALID=0
+summary: PASS=0 FAIL=0 BLOCKED=0 INVALID=4

@@ -1,0 +1,2 @@
+This is a plain text fixture for the M7 vision-bridge negative check.
+No image here.
