@@ -27,6 +27,7 @@ publish = false
 jack-config = { path = "crates/jack-config" }
 jack-core = { path = "crates/jack-core" }
 jack-mcp = { path = "crates/jack-mcp" }
+jack-peer = { path = "crates/jack-peer" }
 jack-perm = { path = "crates/jack-perm" }
 jack-provider = { path = "crates/jack-provider" }
 jack-tools = { path = "crates/jack-tools" }
