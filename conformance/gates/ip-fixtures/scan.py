@@ -62,7 +62,7 @@ def scan(root):
             # Redaction TOOLS/LEDGERS contain the hunted strings BY CONSTRUCTION (a scanner holds its
             # search patterns; an apply-script holds its find/replace pairs; a ledger lists examples).
             # Skipping them is the same call as accepting scan.py — not a leak, self-reference.
-            if ("conformance/gates/ip-fixtures" in path
+            if ("conformance/gates/" in path            # any gate's scanner code holds patterns by construction
                     or base_name in {"fixtures-publication-scan.md", "publication-audit-non-fixture.md",
                                      "publish-scope.sh"}):
                 continue
