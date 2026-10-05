@@ -248,6 +248,10 @@ m8-clean-container-gate-selftest:
 m8-gate-staleness:
   image: rust:1-bookworm
   stage: lint
+  # The check does an ANCESTRY test against an older evidence sha. A shallow (depth-20) clone cannot
+  # resolve it, and would report INDETERMINATE — so this job needs the FULL history.
+  variables:
+    GIT_DEPTH: "0"
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "licensing/**/*", "docs/gates/m8-clean-container-gate.evidence", "ops/m8_gate_staleness.sh", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", ".gitlab-ci.yml"]

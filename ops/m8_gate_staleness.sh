@@ -2,44 +2,63 @@
 # Fail when the #97 clean-container gate's PASS evidence is STALE (#121, #123).
 #
 # The gate proves M8 §7 ("a clean machine installs and runs Jack from one artifact") against a
-# RELEASE ARTIFACT, and a PASS is scoped to the sha that artifact was built from. That is correct —
-# and it is also why a PASS stops being evidence the moment the tree moves under it.
-#
-# A verdict goes stale on TWO axes, and BOTH matter:
+# RELEASE ARTIFACT, and a PASS is scoped to the sha that artifact was built from. A verdict goes
+# stale on TWO axes, and BOTH matter:
 #   1. the SUBJECT moved — the release surface changed past the evidence sha, so the artifact is no
 #      longer what would ship. (found by hand: #97 note 3452; #121's four-file drift from e10e8d9.)
-#   2. the TEST moved — the GATE RUNNER itself changed after the evidence sha, so a verdict issued
-#      under the OLD assertion is no longer licensed by the new one. Hardening a gate silently
-#      downgrades every verdict it issued to PROVISIONAL — not wrong, unproven. (#123; #122 changed
-#      A5 after #97/#121's evidence, which is exactly this case, and the detector still said OK.)
+#   2. the TEST moved — the GATE RUNNER changed after the evidence sha, so a verdict issued under
+#      the OLD assertion is only PROVISIONAL. (Hardening a gate silently downgrades prior verdicts:
+#      #122 changed A5 after #97/#121's evidence.)
 #
-# So an "OK" here asserts BOTH: the artifact matches what ships, AND the current gate would still
-# issue the same verdict. Cheap — an ancestry test; no container, no gateway.
+# THREE outcomes, and they must be told apart (a wrong answer in the format of a right one is the
+# family we keep clearing):
+#   OK             — evidence sha covers BOTH the newest surface change and the newest runner change.
+#   STALE          — one or both axes is genuinely behind. Names which, with a sha.
+#   INDETERMINATE  — the question cannot be answered HERE: the evidence sha does not resolve in this
+#                    checkout (a shallow CI clone, or a sha this tree does not contain). This is NOT
+#                    "stale" — reporting it as stale is a confident wrong answer. Exit 3.
 #
-#   bash ops/m8_gate_staleness.sh             # the check (exit 1 = STALE); run from the repo root
-#   bash ops/m8_gate_staleness.sh --self-test # prove all THREE branches on a throwaway repo
+# LIMIT OF --self-test: it constructs its OWN throwaway repos, so it proves the LOGIC, never fit with
+# the environment the check RUNS in (clone depth, branch ancestry). It therefore cannot catch the
+# INDETERMINATE-by-environment class on its own; the shallow-clone case below exists precisely
+# because the real job's clone depth is a variable the other cases control away.
+#
+#   bash ops/m8_gate_staleness.sh             # OK(0) / STALE(1) / INDETERMINATE(3); run from the repo root
+#   bash ops/m8_gate_staleness.sh --self-test # prove all five branches on throwaway repos
 set -euo pipefail
 
-# Axis 1 — the SUBJECT: what the artifact is built from and what it ships/executes.
-SUBJECT=(install.sh bootstrap.sh ops/release.sh Cargo.toml licensing)
-# Axis 2 — the TEST: the gate runner. If it changes after the evidence, the verdict must be re-taken.
-TEST=(ops/m8_clean_container_gate.py ops/m8-clean-container-gate.sh)
+SUBJECT=(install.sh bootstrap.sh ops/release.sh Cargo.toml licensing)                 # axis 1
+TEST=(ops/m8_clean_container_gate.py ops/m8-clean-container-gate.sh)                   # axis 2
 EVIDENCE=docs/gates/m8-clean-container-gate.evidence
+
+_resolvable() { git cat-file -e "$1^{commit}" 2>/dev/null; }  # is $1 a commit THIS checkout can see?
 
 # Operates on $PWD (a git repo). No `cd` here so the self-test can run it in a throwaway repo.
 _check() {
   local evidence_sha subj_sha test_sha bad=0
   evidence_sha="$(sed -n 's/^gate_sha:[[:space:]]*//p' "$EVIDENCE" 2>/dev/null | head -1)"
-  [ -n "$evidence_sha" ] || { echo "STALE: no 'gate_sha:' line in $EVIDENCE"; return 1; }
+  [ -n "$evidence_sha" ] || { echo "INDETERMINATE: no 'gate_sha:' line in $EVIDENCE"; return 3; }
+  # INDETERMINATE, not STALE: if we cannot SEE the evidence commit, we cannot judge staleness.
+  if ! _resolvable "$evidence_sha"; then
+    echo "INDETERMINATE: evidence gate_sha ${evidence_sha:0:10} does not resolve in this checkout."
+    echo "  (a shallow CI clone, or a sha this tree does not contain — NOT evidence of staleness.)"
+    echo "  fix: set the job GIT_DEPTH: 0, and set gate_sha to a commit this tree CONTAINS."
+    return 3
+  fi
+  if ! git merge-base --is-ancestor "$evidence_sha" HEAD 2>/dev/null; then
+    echo "INDETERMINATE: evidence gate_sha ${evidence_sha:0:10} is not an ancestor of HEAD — it names a commit this tree does not contain."
+    echo "  fix: set gate_sha to a commit this branch has (e.g. the runner's own commit)."
+    return 3
+  fi
+  # subj/test shas are produced by `git log` on THIS tree, so they resolve by construction.
   subj_sha="$(git log -1 --format=%H -- "${SUBJECT[@]}")"
   test_sha="$(git log -1 --format=%H -- "${TEST[@]}")"
-
-  if [ -n "$subj_sha" ] && ! git merge-base --is-ancestor "$subj_sha" "$evidence_sha"; then
+  if [ -n "$subj_sha" ] && ! git merge-base --is-ancestor "$subj_sha" "$evidence_sha" 2>/dev/null; then
     echo "STALE (axis 1 — the SUBJECT moved): the release surface changed after the gate last passed."
     echo "  newest surface change:   ${subj_sha:0:10}  ($(git log -1 --format='%ci %s' "$subj_sha"))"
     bad=1
   fi
-  if [ -n "$test_sha" ] && ! git merge-base --is-ancestor "$test_sha" "$evidence_sha"; then
+  if [ -n "$test_sha" ] && ! git merge-base --is-ancestor "$test_sha" "$evidence_sha" 2>/dev/null; then
     echo "STALE (axis 2 — the TEST moved): the gate runner changed after the evidence, so a verdict taken under the OLD assertion is only PROVISIONAL under the current one."
     echo "  newest gate-runner change: ${test_sha:0:10}  ($(git log -1 --format='%ci %s' "$test_sha"))"
     bad=1
@@ -54,31 +73,45 @@ _check() {
 }
 
 _self_test() {
-  # Prove all THREE branches on a throwaway repo, so the check cannot pass vacuously. Runs _check (a
-  # function of THIS shell) inside a subshell cd'd into the temp repo — no `git -C`, so the code
-  # path the CI job takes is the one exercised here.
-  local tmp out
+  local tmp out shallow
   tmp="$(mktemp -d)"
-  out="$( cd "$tmp" \
-    && git init -q && git config user.email t@t && git config user.name t \
-    && mkdir -p docs/gates ops \
-    && printf 'install v1\n' > install.sh \
-    && printf 'runner v1\n' > ops/m8_clean_container_gate.py \
-    && git add -A && git commit -qm 'surface v1 (installer + gate runner)' \
-    && ev="$(git rev-parse HEAD)" \
-    && printf 'gate_sha: %s\n' "$ev" > docs/gates/m8-clean-container-gate.evidence \
-    && git add -A && git commit -qm 'evidence = v1' \
-    && { _check >/dev/null 2>&1 && printf '1 ' || printf '0 '; } \
-    && printf 'runner v2\n' > ops/m8_clean_container_gate.py && git add -A && git commit -qm 'gate runner v2 (after evidence)' \
-    && { _check >/dev/null 2>&1 && printf '0 ' || printf '1 '; } \
-    && printf 'install v2\n' > install.sh && git add -A && git commit -qm 'installer v2 (after evidence)' \
-    && { _check >/dev/null 2>&1 && printf '0' || printf '1'; } )"
-  rm -rf "$tmp"
-  if [ "$out" = "1 1 1" ]; then
-    echo "m8-gate-staleness --self-test: PASS (covered -> OK; gate runner moved -> STALE axis 2; surface moved -> STALE axis 1)"
+  out="$(
+    set +e
+    cd "$tmp" || exit 1
+    git init -q; git config user.email t@t; git config user.name t
+    mkdir -p docs/gates ops
+    printf 'install v1\n' > install.sh
+    printf 'runner v1\n' > ops/m8_clean_container_gate.py
+    git add -A; git commit -qm 'surface v1'
+    ev="$(git rev-parse HEAD)"
+    printf 'gate_sha: %s\n' "$ev" > docs/gates/m8-clean-container-gate.evidence
+    git add -A; git commit -qm 'evidence = v1'
+    _check >/dev/null 2>&1; [ $? -eq 0 ] && printf '1 ' || printf '0 '   # OK
+    printf 'runner v2\n' > ops/m8_clean_container_gate.py; git add -A; git commit -qm 'runner v2'
+    _check >/dev/null 2>&1; [ $? -eq 1 ] && printf '1 ' || printf '0 '   # axis-2 STALE (runner only)
+    printf 'install v2\n' > install.sh; git add -A; git commit -qm 'installer v2'
+    _check >/dev/null 2>&1; [ $? -eq 1 ] && printf '1 ' || printf '0 '   # axis-1 STALE
+    printf 'gate_sha: %s\n' 0000000000000000000000000000000000000000 > docs/gates/m8-clean-container-gate.evidence
+    git add -A; git commit -qm 'evidence = unresolvable sha'
+    _check >/dev/null 2>&1; [ $? -eq 3 ] && printf '1 ' || printf '0 '   # INDETERMINATE (bogus sha)
+    # valid evidence sha, committed at the tip, but an ANCESTOR beyond a depth-1 clone's reach
+    printf 'gate_sha: %s\n' "$ev" > docs/gates/m8-clean-container-gate.evidence
+    git add -A; git commit -qm 'evidence = valid older sha'
+  )"
+  # shallow-clone case: the evidence sha IS real and IS an ancestor, but the clone cannot see it.
+  shallow="$(
+    set +e
+    git clone -q --depth 1 "file://$tmp" "$tmp-shallow" 2>/dev/null
+    cd "$tmp-shallow" 2>/dev/null || exit 1
+    _check >/dev/null 2>&1; [ $? -eq 3 ] && printf '1' || printf '0'
+  )"
+  out="${out}${shallow}"
+  rm -rf "$tmp" "$tmp-shallow"
+  if [ "${out// /}" = "11111" ]; then
+    echo "m8-gate-staleness --self-test: PASS (OK; axis-2 STALE; axis-1 STALE; unresolvable -> INDETERMINATE; shallow clone -> INDETERMINATE)"
     return 0
   fi
-  echo "m8-gate-staleness --self-test: FAIL (got '$out', want '1 1 1' — three booleans: OK-branch, axis-2 STALE, axis-1 STALE)"
+  echo "m8-gate-staleness --self-test: FAIL (got '$out', want '11111')"
   return 1
 }
 

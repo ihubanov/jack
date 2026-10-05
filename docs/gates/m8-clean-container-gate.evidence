@@ -7,7 +7,11 @@
 #   axis 2 (TEST):    the gate runner (ops/m8_clean_container_gate.py, ops/m8-clean-container-gate.sh)
 #                     — a verdict taken under an older assertion is only PROVISIONAL.
 #
-gate_sha: 97b3b6923dae191af7ebfa66682c119b9924dd99
+# INVARIANT: gate_sha must be a commit the CHECKING TREE CONTAINS (else the check reports
+# INDETERMINATE, not STALE). So name a commit that is an ancestor of the branch — NOT a later main
+# tip the branch predates (which superseded a wrong "STALE" verdict in the first cut of #123's fix).
+#
+gate_sha: 3f8cfd92b860138b44b95d7411b3f5c7a58cf151
 artifact: jack-v0.1.0-gd1141df-linux-x64.tar.gz
 artifact_sha256: 8e9a9e5cfe6ab7f422659e7890e4b8f7bfb8b1ed9225f4aa03fb5a7acfccc289
 artifact_source_sha: d1141df14cdba7df71a7d0cbcce325d8c2bc072f
@@ -18,8 +22,8 @@ nonce: M8-6b940c32878d
 # - Taken under the FIXED A5 (#122 / !213): the response is the nonce ALONE — out/turn.txt is the
 #   16-byte nonce, not a prompt echo — so this verdict is NOT licensable by the retired containment
 #   assertion that #97/#121 rested on.
-# - The artifact was built from d1141df14c; its compiled inputs (crates/**, Cargo.lock, install.sh,
-#   bootstrap.sh, ops/release.sh, Cargo.toml) are UNCHANGED between d1141df14c and 97b3b692 (verified:
-#   no such path changed), so the binary equals what 97b3b692 would build — hence gate_sha names
-#   current main.
+# - gate_sha names the RUNNER's own commit (3f8cfd9), which this branch contains: it is >= the newest
+#   surface change (784feb022e) and equals the newest runner change — both axes covered, and CI can
+#   resolve it. The artifact was built from d1141df14c, whose compiled inputs (crates/**, Cargo.lock,
+#   install.sh, bootstrap.sh, ops/release.sh, Cargo.toml) are UNCHANGED through the tip.
 # - Re-run: one transient gateway 504 first; the retry (completions up) PASSED.
