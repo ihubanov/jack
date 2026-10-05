@@ -84,6 +84,35 @@ pub fn check(url: &str) -> Egress {
     }
 }
 
+/// Decide a URL, additionally permitting hosts the **caller declares it requires**.
+///
+/// **This is Jack's own design choice, NOT the reproduced reference contract** (spec
+/// `docs/spec/beast/sage-client.md` §2.4). The reference guard is a **denylist only**
+/// (refuse-named + fetch-otherwise), so a service on the recall path — the SAGE embedding
+/// endpoint (`POST /v1/embed`) — would be `Allowed` **only by omission**: the first tightening of
+/// [`DENYLIST`] would break recall **silently**, and it would read as a SAGE outage rather than an
+/// egress change. To turn that silent dependency into a **declared** one, a caller names the hosts
+/// it requires here; such a host is permitted *explicitly* while every other host still follows the
+/// denylist. The **denylist always wins** — a declared host that is also denylisted is refused.
+///
+/// This keeps [`check`] a pure denylist for every other caller; the allow lives with the consumer
+/// that needs it (the recall client, which passes its `SAGE_EMBEDDING_BASE_URL` host).
+#[must_use]
+pub fn check_allowing(url: &str, declared: &[&str]) -> Egress {
+    match host_of(url) {
+        // The denylist wins, even over a caller declaration.
+        Some(host) if is_denylisted(&host) => Egress::Blocked,
+        Some(host) if declared.iter().any(|d| host_is(&host, d)) => Egress::Allowed,
+        _ => check(url),
+    }
+}
+
+/// Exact host or dot-anchored subdomain match (same rule as [`is_denylisted`]).
+fn host_is(host: &str, candidate: &str) -> bool {
+    let c = candidate.trim_matches('.').to_ascii_lowercase();
+    host == c || host.ends_with(&format!(".{c}"))
+}
+
 /// Decide a URL, honoring the override env var: if `CLAUDE_LOCAL_ALLOW_ANTHROPIC` is set to a
 /// truthy value, nothing is refused.
 ///
@@ -186,5 +215,39 @@ mod tests {
         );
         assert_eq!(host_of("https://example.com"), Some("example.com".into()));
         assert_eq!(host_of("not a url"), None);
+    }
+
+    #[test]
+    fn declared_host_is_explicitly_allowed_and_denylist_still_wins() {
+        // A DECLARED host (the recall client's embed endpoint host) is Allowed — explicitly, by
+        // the caller that requires it (spec §2.4; Jack's addition, not the reference contract).
+        assert_eq!(
+            check_allowing(
+                "http://embed.internal:9501/v1/embeddings",
+                &["embed.internal"]
+            ),
+            Egress::Allowed
+        );
+        // The same host with NO declaration still passes — but only by denylist-ABSENCE; the
+        // caller path (check_allowing) is what makes the dependency explicit rather than incidental.
+        assert_eq!(
+            check("http://embed.internal:9501/v1/embeddings"),
+            Egress::Allowed
+        );
+        // A subdomain of a declared host is permitted too.
+        assert_eq!(
+            check_allowing("http://a.embed.internal/x", &["embed.internal"]),
+            Egress::Allowed
+        );
+        // The DENYLIST WINS: a declared host that is also denylisted is still refused.
+        assert_eq!(
+            check_allowing("https://anthropic.com/v1", &["anthropic.com"]),
+            Egress::Blocked
+        );
+        // A non-declared, non-denylisted host falls back to the plain denylist (Allowed).
+        assert_eq!(
+            check_allowing("https://example.com", &["embed.internal"]),
+            Egress::Allowed
+        );
     }
 }

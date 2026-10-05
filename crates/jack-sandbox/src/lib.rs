@@ -263,8 +263,9 @@ pub use linux::{namespaces_supported, LinuxSandbox};
 /// HTTP URL may be attempted and builds the observed refusal message.
 pub mod egress;
 pub use egress::{
-    check, check_with_override, host_of, is_denylisted, refusal_long, refusal_preconnect, Egress,
-    DENYLIST, OVERRIDE_ENV, PURPOSE_AXIOS_GET, PURPOSE_INFERENCE, TAG_API_PRECONNECT,
+    check, check_allowing, check_with_override, host_of, is_denylisted, refusal_long,
+    refusal_preconnect, Egress, DENYLIST, OVERRIDE_ENV, PURPOSE_AXIOS_GET, PURPOSE_INFERENCE,
+    TAG_API_PRECONNECT,
 };
 
 #[cfg(test)]

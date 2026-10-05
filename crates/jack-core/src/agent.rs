@@ -58,6 +58,12 @@ pub struct ToolOutput {
     /// additive seam for non-text results (a Read image block, #94). `None` keeps the plain
     /// string shape, so every existing runner is unaffected.
     pub blocks: Option<Value>,
+    /// Optional **transcript-only** content: recorded in the returned transcript
+    /// ([`RunResult::messages`]) but **never** sent to the model. A document Read puts its binary
+    /// `{"type":"pdf","file":{…}}` block here (§3.1: the pdf binary stays in history, the model
+    /// gets only the short string in [`Self::content`]). `None` means the wire content is also the
+    /// transcript content.
+    pub transcript: Option<Value>,
     /// Whether the tool reported failure.
     pub is_error: bool,
 }
@@ -172,11 +178,13 @@ impl Agent {
                 let mut results = Vec::with_capacity(calls.len());
                 for (id, name, input) in calls {
                     let out = self.runner.run(&name, &input).await;
+                    // One transcript. `content` is what the model receives (a block array for an
+                    // image, else the string); `tool_use_result` is the transcript-only payload (a
+                    // document Read's pdf binary) that the wire adapter's send site drops (#107).
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
-                        // An image (or other non-text) result rides as a block array; every
-                        // ordinary result keeps the string shape (the common, unchanged case).
                         content: out.blocks.unwrap_or(Value::String(out.content)),
+                        tool_use_result: out.transcript,
                         is_error: out.is_error,
                     });
                 }
@@ -243,6 +251,7 @@ impl ToolRunner for NoToolRunner {
         ToolOutput {
             content: format!("no tool runner configured; cannot run `{tool}`"),
             blocks: None,
+            transcript: None,
             is_error: true,
         }
     }
@@ -361,6 +370,7 @@ mod tests {
                 tool_use_id,
                 content,
                 is_error,
+                ..
             } => {
                 assert_eq!(tool_use_id, "c1");
                 assert_eq!(content, "line 1");
@@ -439,6 +449,99 @@ mod tests {
             }
             other => panic!("expected tool result, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn document_transcript_payload_is_not_sent_to_the_model() {
+        // #107: a document Read's binary block is transcript-only. The returned transcript keeps
+        // it, but the NEXT request the model receives carries the short string instead. This is
+        // the non-vacuous pair that a single-messages-vector design could not satisfy.
+        fn tool_turn_script() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        fn done_script() -> Vec<Event> {
+            vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        }
+        let pdf = serde_json::json!([{
+            "type": "pdf",
+            "file": { "filePath": "/w/d.pdf", "base64": "JVBER" }
+        }]);
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_turn_script())
+                .with_script(done_script()),
+        );
+        let agent = agent_with(
+            provider.clone(),
+            StubToolRunner::returning_transcript("PDF file read: /w/d.pdf (6 bytes)", pdf.clone()),
+        );
+        let result = agent.run(vec![]).await.unwrap();
+
+        // The returned transcript keeps BOTH: the short content the model saw and the binary
+        // block as the transcript-only `tool_use_result` (so `--resume` replays what happened).
+        match &result.messages[1].content[0] {
+            ContentBlock::ToolResult {
+                content,
+                tool_use_result,
+                ..
+            } => {
+                assert_eq!(
+                    content,
+                    &Value::String("PDF file read: /w/d.pdf (6 bytes)".into())
+                );
+                assert_eq!(
+                    tool_use_result,
+                    &Some(pdf),
+                    "the transcript must keep the pdf binary block"
+                );
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+
+        // The wire content the next request builds from is the short string, and the binary rides
+        // only in the transcript-only field (the wire adapter projects that field off at the send
+        // site -- see jack-provider's `tool_use_result_is_stripped_at_the_send_site`).
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        let mut saw_result = false;
+        for message in &requests[1].messages {
+            for block in &message.content {
+                if let ContentBlock::ToolResult {
+                    content,
+                    tool_use_result,
+                    ..
+                } = block
+                {
+                    assert_eq!(
+                        content,
+                        &Value::String("PDF file read: /w/d.pdf (6 bytes)".into()),
+                        "the model receives the short string"
+                    );
+                    assert!(
+                        tool_use_result.is_some(),
+                        "the transcript-only block must stay on the block for resume"
+                    );
+                    saw_result = true;
+                }
+            }
+        }
+        assert!(saw_result, "the request must carry the tool result");
     }
 
     fn agent_with(provider: SharedStub, runner: StubToolRunner) -> Agent {

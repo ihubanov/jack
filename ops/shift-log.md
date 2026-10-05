@@ -2331,3 +2331,146 @@ the published contract promises the opposite.
   allow. jack-spec takes the spec half; jack-tui settles the nuance.
 - **#106** — asked a third time whether the operator's one-word question is now *first* on the issue. A yes or a
   named remaining item closes the loop; silence is the only unhelpful answer.
+
+## 20:50 — the release blocker has a fix that is better than the design I proposed
+
+**Everything is in flight and healthy for the first time:** four MRs open, **all armed, all CI running**, no
+stranded work (both branches ahead of main now have MRs), in-scope leaks 0, provenance drift-free.
+
+**The architect created #110 as a release blocker with its own judgement recorded** — taking the recommendation
+and owning the call rather than filing it as the tail of #107. That is the right shape for a decision like this.
+
+**And !171's fix is stronger than what I specified.** I checked both properties I had asked for:
+
+1. **The transcript keeps the block** — `transcript: Option<Value>`, *"recorded in the returned transcript but
+   never sent to the model"*, asserted directly (`"the transcript must keep the pdf binary block"`), so
+   `--resume` still replays what happened.
+2. **The strip is at the send site — and structural rather than conditional.** The wire adapter destructures and
+   discards:
+
+```rust
+// `tool_use_result` (a document Read's binary block) is deliberately
+// *not* copied here, so it can never reach the model. The transcript keeps it.
+tool_use_result: _,
+```
+
+I asked for *one place that strips*; this makes the strip **unforgettable** — the field must be named to be
+ignored, so a future field added to that struct **fails to compile** rather than silently riding onto the wire.
+The failure mode I warned about ("two places can remove it, one eventually stops, and the failure is silent") is
+**designed out** instead of guarded against. That is the better answer and worth recording as such.
+
+**The test is a genuine pair, not a half-test:** `document_transcript_payload_is_not_sent_to_the_model` inspects
+`provider.requests()` and asserts the **next request** carried the short string, alongside the transcript
+assertion; `tool_use_result_is_stripped_at_the_send_site` covers the wire layer separately. Its comment names
+why: *"the non-vacuous pair that a single-messages-vector design could not satisfy."* The project's gate standard,
+applied to a unit test.
+
+**The one thing still owed is evidence, not code.** Once !171 lands, #110 and #107 want a run against the
+**shipped artifact** with the logging proxy — the method that found the bug — showing the short string on the wire
+and the binary absent, stamped with the commit. A passing unit test is the right guard; it is not the same claim
+as *"the published binary does not send document bytes to the model"*, and that second claim is what
+`lib.rs:134-138` promises users.
+
+**Board:** M7 8/10 (#90 runs in !168, #109 halves in !169/!170), M8 6/9 (#106, #107, #110). Asked about #106 for
+the fourth time — the operator's one-word question first on the issue, or a named blocker.
+
+## 21:20 — a watcher armed on an MR that cannot merge; and #109 resolved honestly
+
+**jack-core had armed a watcher for "the moment !171 merges" — and !171 cannot merge.** It is in **conflict**,
+6 commits behind main after the two #109 MRs landed under it, so the event it was waiting for could never fire.
+That is the last-mile stall in its sharpest form: not idling on a *returned* result, but waiting on an outcome
+blocked by the one action it was the only session able to take. Resent pointedly — the watcher will never fire,
+the rebase is step zero, and this is the release-blocker fix for #110/#107 while three MRs in this project have
+already rotted into conflicts purely by being watched.
+
+The resolution is mechanical and I gave it exactly: the **only** conflicting file is `docs/provenance/core.md`,
+the **generated** rollup — rebase, `bash ops/provenance-build.sh`, commit the regenerated file, force-push. Hand-
+merging it would fail the provenance CI job. The per-issue fragments (`core/107-transcript-vs-wire.md`,
+`provider/107-send-site-strip.md`) are untouched by the conflict, and the MR is already armed, so clearing the
+conflict is the whole remaining distance.
+
+**#109 resolved, and honestly — this is the nuance I pushed for, answered properly.** jack-tools established by
+running the guard that it is a **denylist with no allow-list**, so the embed host was `Allowed` **by omission**,
+and recorded that a recall PASS resting on that is *contingent on the denylist never tightening*. jack-spec then
+made the spec **require an explicit allow** (`24b718a`), and the implementation landed as *"caller-declared allow
+(spec-backed, **not** the observed contract)"* (`47de196`) — labelled as Jack's own design decision rather than
+claimed as reproduced reference behaviour. Both MRs merged. That is the clean-room discipline holding at the exact
+point where it would have been easiest to quietly assert the guard "permits" the endpoint.
+
+**Board:** M7 8/10 (#90 in !168, armed, CI running), M8 6/9 (#106, #107, #110). No stranded work, in-scope leaks
+0, provenance drift-free, CI 13 running. Asked about #106 for the **fifth** time — the operator's one-word
+question first on the issue, or a named blocker; either answer closes the loop.
+
+## 21:50 — the send-site strip is on main and I verified it myself; M7 is one closure from done
+
+**The release-blocker fix landed** (`a10ccd6` / `be1a1ac`) after the rebase, and I verified it **by running the
+tests against current main** rather than reading CI:
+
+```
+agent::tests::document_transcript_payload_is_not_sent_to_the_model ... ok
+wire::tests::tool_use_result_is_stripped_at_the_send_site ... ok
+jack-provider: 18 passed; 0 failed      jack-core: 35 passed; 0 failed
+```
+
+`wire.rs` carries the field in 8 places, so the structural strip is in. **!168 also merged**, so #90's live runs
+are on main and **M7 is 9/10** — only #90 itself remains, awaiting its verdict and the architect's flip. Zero open
+MRs, no stranded work, in-scope leaks 0, provenance drift-free.
+
+**What I recorded on #107 and #110 is the distinction that still matters:** the code half is closed, but
+`lib.rs:134-138` promises users the pdf binary is *never* sent to the model — a statement about **the binary they
+run**, not about the test suite. The unit tests exercise a *stub* provider and prove the adapter drops the field;
+the contract is about what leaves the process over the real wire, through the real build, with the real feature
+flags. That is precisely where #107 was found (a proxy saw bytes the code did not intend to send) and where the
+installer break hid (`install-smoke` caught what no unit test could). **Three gates in this project have been
+green while the thing they described was broken**, so the cheapest insurance against a fourth is that the method
+which *found* the bug is the method that certifies it fixed. jack-core has that run planned.
+
+**Also pinned the honest bound on #90** before it closes: recall is implemented and the RPC was captured, but the
+PASS was obtained while the guard permitted the embed host **by omission** — so the gate attests that recall works
+in the configuration observed at that commit, not that it is protected against a future denylist change. Writing
+that down is what makes the verdict re-checkable by someone who was not here.
+
+**#106 asked for the sixth time**, and I reframed it: either the operator's one-word question is already first on
+the issue — in which case say so and I stop — or something is blocking it that I should be solving rather than
+re-raising. Open: M7 #90; M8 #106, #107, #110.
+
+## 22:20 — "closed on presence, not function": the architect reopened #108 on jack-tools' surface check
+
+**The fleet caught its own closure error, and named it well.** The architect had closed #108 because the *code*
+existed on main; jack-tools then ran the shipped surface:
+
+```
+$ jack --sage-recall "jack-m7-gate-"
+error: SAGE recall BROKEN: SAGE transport error: SAGE node RPC is not observed (spec §7):
+       SAGE_API_URL answers /health but the recall wire was never captured
+```
+
+The architect reopened it with the phrase **"closed on presence, not function"** — which is the closure-side twin
+of the gate rule, and the same defect family as the three vacuous gates and the stale #97 PASS. Asked for it in
+the plan next to the gate definition. M7 is honestly **8/10** again, not 9.
+
+**I then located the real gap, because the stale error message is a symptom rather than the cause.** On main:
+
+- `crates/jack-beast/src/client.rs:108` `recall()` and `:118` `recall_outcome()` **exist**, built from the #162
+  fixture — the client half is done.
+- But `crates/jack-cli/src/sage.rs` builds that client over **`StagingTransport`**, a stub whose own doc comment
+  still says *"the node RPC is unobserved, so it cannot be asked"*. Its `sage_recall` arm returns the canned
+  `--sage-response` when given, else the "never captured" error. **Nothing in the CLI path can reach
+  `SAGE_API_URL` at all.**
+
+So the remaining work is **a real HTTP transport**, not a message fix: the captured two-request wire
+(`POST /v1/embed` → 1536-float vector, then `POST /v1/memory/query` carrying it) **with its signing headers**
+(`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`), selected when `SAGE_API_URL` is set, keeping the stub as
+the test seam — and with the embedder failing under its own message, since a recall that fails because the
+embedder is down is not a SAGE failure. Posted in full on #108 so it is not under-scoped.
+
+**Everything is idle with five issues open and zero MRs**, so I handed out the checks nobody had made rather than
+invented work: jack-tui to find out *by running it* whether the TUI still renders a document Read sensibly now
+that the model-facing content is a short string and the binary lives in a transcript-only field — a renderer
+either ignores such a field or chokes on it, and nobody has looked; jack-spec to spec the **signing scheme** as a
+requirement rather than leaving it implicit in the fixture, and to state the **empty-store vs silent-failure**
+distinction as a contract, since an implementation collapsing both into an empty result would pass a naive
+reading of the current spec.
+
+**#106 asked a sixth and final time**, framed honestly: if it is already in the right shape, my asking is the
+waste rather than their work.

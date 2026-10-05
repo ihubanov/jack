@@ -621,47 +621,62 @@ async fn spawn_and_connect(server: &McpServerConfig) -> Result<ServerSession, Mc
 
 /// Map a jack-tools [`Outcome`](jack_tools::Outcome) onto the loop's [`ToolOutput`].
 ///
-/// The plain-string cases are unchanged; an `Ok` whose `data` is a Read content block forwards
-/// that block as the `tool_result` content array (#94, the vision/document seam).
+/// The plain-string cases are unchanged. An `Ok` whose `data` is a bridge content block is routed
+/// by **type** (#94, #107): an `image` block is a genuine wire content block and becomes the
+/// `tool_result.content` array; a `pdf` block is **transcript-only** and rides in
+/// [`ToolOutput::transcript`] while the model gets the short string; any other structured digest
+/// (Read's `text` toolUseResult) is not content at all and is dropped, so the string stays a
+/// string.
 pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
     match outcome {
-        jack_tools::Outcome::Ok { content, data } => ToolOutput {
-            content,
-            blocks: content_blocks(data),
-            is_error: false,
-        },
+        jack_tools::Outcome::Ok { content, data } => {
+            let (blocks, transcript) = route_read_payload(data);
+            ToolOutput {
+                content,
+                blocks,
+                transcript,
+                is_error: false,
+            }
+        }
         jack_tools::Outcome::Error { message } => ToolOutput {
             content: message,
             blocks: None,
+            transcript: None,
             is_error: true,
         },
         jack_tools::Outcome::Denied { reason } => ToolOutput {
             content: reason,
             blocks: None,
+            transcript: None,
             is_error: true,
         },
     }
 }
 
-/// The `tool_result` content **array** for a Read result whose `data` is a content block, else
-/// `None` (#94).
+/// Split a Read `Outcome.data` payload into `(wire_blocks, transcript_only)` (#107).
 ///
-/// jack-bridge's Read path puts a send-site block in `Outcome.data`: the as-is
-/// `{"type":"image","source":{…}}` block for a PNG/JPEG, or the transcript
-/// `{"type":"pdf","file":{…}}` shape for a document. The Anthropic wire wants
-/// `tool_result.content` to be an array of content blocks, so a single block is wrapped in one.
-/// The block **type is not hard-coded** -- whatever `data` carries is passed through. A structured
-/// digest with no `type` (Read's text result `{"file":{…}}`) is not a content block and is left
-/// off the wire -- the string `content` is used instead.
-pub(crate) fn content_blocks(data: Option<Value>) -> Option<Value> {
+/// jack-bridge's Read path puts one of three shapes in `Outcome.data`:
+///
+/// - `{"type":"image","source":{…}}` -- the as-is image block the model **does** receive. It is
+///   wrapped into a one-block array and sent on the wire.
+/// - `{"type":"pdf","file":{…}}` -- a document's binary. Per jack-bridge's contract this is
+///   transcript-only ("never sent to the model"); it goes to [`ToolOutput::transcript`] and the
+///   model instead gets the short `content` string.
+/// - `{"type":"text","file":{…}}` -- Read's plain-text *toolUseResult* digest. It is neither a
+///   wire block nor sent history Jack models, so it is dropped: the numbered text stays a string.
+///
+/// Only the `image` and `pdf` types are recognised by name; everything else is left a plain
+/// string, which is what keeps an ordinary text Read from over-wrapping.
+pub(crate) fn route_read_payload(data: Option<Value>) -> (Option<Value>, Option<Value>) {
     match data {
-        // Already a block array: pass it through unchanged.
-        Some(blocks @ Value::Array(_)) => Some(blocks),
-        // A single content block is identified by its `type` string (image, pdf, ...).
-        Some(block @ Value::Object(_)) if block.get("type").and_then(Value::as_str).is_some() => {
-            Some(Value::Array(vec![block]))
-        }
-        _ => None,
+        // A caller-supplied block array is already wire-shaped: pass it through.
+        Some(blocks @ Value::Array(_)) => (Some(blocks), None),
+        Some(block @ Value::Object(_)) => match block.get("type").and_then(Value::as_str) {
+            Some("image") => (Some(Value::Array(vec![block])), None),
+            Some("pdf") => (None, Some(Value::Array(vec![block]))),
+            _ => (None, None),
+        },
+        _ => (None, None),
     }
 }
 
@@ -812,7 +827,9 @@ mod engine_tests {
 #[cfg(test)]
 mod tool_result_tests {
     use super::*;
+    use jack_tools::{new_ledger, Read, Tool, ToolContext};
     use serde_json::json;
+    use std::path::{Path, PathBuf};
 
     fn image() -> Value {
         json!({
@@ -825,54 +842,183 @@ mod tool_result_tests {
         json!({ "type": "pdf", "file": { "filePath": "/w/doc.pdf", "base64": "AAAA" } })
     }
 
-    /// A Read content-block `data` becomes a one-block content array -- generically, whatever
-    /// type it carries (image OR pdf) -- while a structured digest with no `type` stays off the
-    /// wire (#94).
-    #[test]
-    fn data_block_wraps_into_an_array_while_a_digest_does_not() {
-        assert_eq!(
-            content_blocks(Some(image())),
-            Some(json!([image()])),
-            "an image block must be wrapped in the content array"
-        );
-        assert_eq!(
-            content_blocks(Some(pdf())),
-            Some(json!([pdf()])),
-            "a pdf block must be wrapped too -- the type is not hard-coded"
-        );
-        assert_eq!(
-            content_blocks(Some(json!({ "file": { "totalLines": 1 } }))),
-            None,
-            "a typed-less structured payload must not become tool-result content"
-        );
-        assert_eq!(content_blocks(None), None);
+    /// A unique on-disk file for one test, so the **real** `Read` path is exercised (not a
+    /// synthetic `Outcome`). This is the non-vacuous shape the #107 note calls for.
+    fn write_tmp(name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-107-turn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
     }
 
-    /// `tool_output` forwards an image or pdf `data` on `Ok`, and leaves every string case with
-    /// no blocks.
+    fn ctx(dir: &Path) -> ToolContext {
+        ToolContext {
+            workspace_root: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
+            call_id: "turn-test".into(),
+        }
+    }
+
+    /// Invoke the **real** built-in `Read` tool and map its outcome through the wire seam.
+    async fn read_and_map(path: &Path) -> ToolOutput {
+        let cwd = path.parent().unwrap();
+        let outcome = Read::new(new_ledger())
+            .call(json!({ "file_path": path.to_str().unwrap() }), &ctx(cwd))
+            .await;
+        tool_output(outcome)
+    }
+
+    /// A genuine PDF: `%PDF-` header, five objects, and a real `xref` table pointing at their
+    /// byte offsets. Not a renamed text file.
+    fn genuine_pdf() -> Vec<u8> {
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+              /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_vec(),
+            {
+                let stream = b"BT /F1 18 Tf 20 100 Td (Hello PDF) Tj ET";
+                let mut obj = format!("<< /Length {} >>\nstream\n", stream.len()).into_bytes();
+                obj.extend_from_slice(stream);
+                obj.extend_from_slice(b"\nendstream");
+                obj
+            },
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        let mut buf: Vec<u8> = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(buf.len());
+            buf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            buf.extend_from_slice(obj);
+            buf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_off = buf.len();
+        buf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+        );
+        for off in &offsets {
+            buf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        buf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        buf
+    }
+
+    /// The classifier: image is wire, pdf is transcript-only, a text digest is dropped.
     #[test]
-    fn outcome_maps_blocks_and_leaves_text_with_none() {
-        let ok = tool_output(jack_tools::Outcome::Ok {
-            content: "image file read".into(),
-            data: Some(image()),
-        });
-        assert_eq!(ok.blocks, Some(json!([image()])));
-        assert_eq!(ok.content, "image file read");
-        assert!(!ok.is_error);
+    fn route_read_payload_routes_by_type() {
+        assert_eq!(
+            route_read_payload(Some(image())),
+            (Some(json!([image()])), None),
+            "an image block is a wire content block"
+        );
+        assert_eq!(
+            route_read_payload(Some(pdf())),
+            (None, Some(json!([pdf()]))),
+            "a pdf block is transcript-only -- never on the wire"
+        );
+        assert_eq!(
+            route_read_payload(Some(json!({ "type": "text", "file": { "totalLines": 1 } }))),
+            (None, None),
+            "a text toolUseResult digest is dropped: the result stays a string"
+        );
+        assert_eq!(route_read_payload(None), (None, None));
+    }
 
-        let doc = tool_output(jack_tools::Outcome::Ok {
-            content: "PDF file read: /w/doc.pdf (595 bytes)".into(),
-            data: Some(pdf()),
-        });
-        assert_eq!(doc.blocks, Some(json!([pdf()])));
-        assert_eq!(doc.content, "PDF file read: /w/doc.pdf (595 bytes)");
-
+    /// `tool_output` for the plain string / error cases has neither wire blocks nor transcript.
+    #[test]
+    fn outcome_string_cases_carry_no_blocks_or_transcript() {
         let text = tool_output(jack_tools::Outcome::ok("plain"));
         assert_eq!(text.blocks, None);
+        assert_eq!(text.transcript, None);
         assert_eq!(text.content, "plain");
 
         let err = tool_output(jack_tools::Outcome::error("boom"));
         assert!(err.is_error);
         assert!(err.blocks.is_none());
+        assert!(err.transcript.is_none());
+    }
+
+    /// **Real path, plain text**: the model gets the numbered string -- no content array.
+    #[tokio::test]
+    async fn plain_text_read_stays_a_string() {
+        let path = write_tmp("plain.txt", b"Hello, I am a plain text file.\n");
+        let mapped = read_and_map(&path).await;
+        assert_eq!(mapped.content, "1\tHello, I am a plain text file.\n2\t");
+        assert_eq!(
+            mapped.blocks, None,
+            "an ordinary text Read must not wrap into a content array"
+        );
+        assert_eq!(mapped.transcript, None);
+    }
+
+    /// **Real path, genuine PDF**: the model gets the short string; the binary (base64) is in the
+    /// transcript only and is absent from the wire.
+    #[tokio::test]
+    async fn genuine_pdf_read_is_short_on_the_wire_and_binary_in_the_transcript() {
+        let bytes = genuine_pdf();
+        assert!(
+            bytes.starts_with(b"%PDF-"),
+            "the fixture must be a genuine PDF"
+        );
+        assert!(
+            bytes.windows(4).any(|w| w == b"xref"),
+            "the fixture must carry a real xref table"
+        );
+        let path = write_tmp("doc.pdf", &bytes);
+        let mapped = read_and_map(&path).await;
+
+        assert_eq!(
+            mapped.content,
+            format!("PDF file read: {} ({} bytes)", path.display(), bytes.len()),
+            "the model sees the short document result"
+        );
+        assert_eq!(
+            mapped.blocks, None,
+            "the pdf binary must NOT be a wire content block"
+        );
+        let transcript = mapped
+            .transcript
+            .expect("the pdf block must be retained in the transcript");
+        assert_eq!(transcript[0]["type"], "pdf");
+        let base64 = transcript[0]["file"]["base64"].as_str().unwrap();
+        assert!(
+            base64.starts_with("JVBER"),
+            "the transcript must hold the pdf binary (base64 of %PDF-), got {base64:.8}"
+        );
+        assert_eq!(
+            transcript[0]["file"]["filePath"],
+            path.display().to_string()
+        );
+    }
+
+    /// **Real path, PNG**: the image block still reaches the wire (no regression).
+    #[tokio::test]
+    async fn png_read_yields_an_image_block_on_the_wire() {
+        let bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        let path = write_tmp("red.png", &bytes);
+        let mapped = read_and_map(&path).await;
+        let blocks = mapped
+            .blocks
+            .expect("a PNG must yield a wire content block");
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["source"]["media_type"], "image/png");
+        assert_eq!(
+            blocks[0]["source"]["data"].as_str().unwrap(),
+            "iVBORw0KGgoBAgME", // base64 of the 12 bytes above
+        );
+        assert!(mapped.transcript.is_none());
+        assert_eq!(
+            mapped.content,
+            format!("image file read: {} (12 bytes)", path.display())
+        );
     }
 }

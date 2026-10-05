@@ -539,11 +539,18 @@ impl Session {
                     let mut record = self.envelope("user", message);
                     record["promptId"] = json!(self.prompt_id);
                     if let Some(ContentBlock::ToolResult {
-                        content, is_error, ..
+                        content,
+                        tool_use_result,
+                        is_error,
+                        ..
                     }) = tools.first()
                     {
-                        record["toolUseResult"] =
-                            json!({ "content": content, "is_error": is_error });
+                        // A document Read's observed `toolUseResult` is the transcript-only pdf
+                        // block; otherwise the wire content is recorded (#107).
+                        record["toolUseResult"] = match tool_use_result {
+                            Some(tur) => tur.clone(),
+                            None => json!({ "content": content, "is_error": is_error }),
+                        };
                     }
                     if let Some(source) = &self.last_assistant_uuid {
                         record["sourceToolAssistantUUID"] = json!(source);
@@ -783,13 +790,22 @@ fn block_to_wire(block: &ContentBlock) -> Value {
         ContentBlock::ToolResult {
             tool_use_id,
             content,
+            tool_use_result,
             is_error,
-        } => json!({
-            "type": "tool_result",
-            "tool_use_id": tool_use_id,
-            "content": content,
-            "is_error": is_error,
-        }),
+        } => {
+            let mut obj = json!({
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": content,
+                "is_error": is_error,
+            });
+            // Transcript-only payload (a document Read's pdf binary): persisted so `--resume`
+            // replays what happened, but projected off by the wire adapter at every send (#107).
+            if let Some(tur) = tool_use_result {
+                obj["tool_use_result"] = tur.clone();
+            }
+            obj
+        }
     }
 }
 
@@ -817,6 +833,9 @@ fn block_from_wire(value: &Value) -> Option<ContentBlock> {
                 .get("content")
                 .cloned()
                 .unwrap_or(Value::String(String::new())),
+            // The transcript-only payload (pdf binary) rides back into history so a resumed turn
+            // replays it; the wire adapter still strips it at the send site.
+            tool_use_result: value.get("tool_use_result").cloned(),
             is_error: value
                 .get("is_error")
                 .and_then(Value::as_bool)
@@ -985,6 +1004,7 @@ mod tests {
                 content: vec![ContentBlock::ToolResult {
                     tool_use_id: "t1".into(),
                     content: "ok".into(),
+                    tool_use_result: None,
                     is_error: false,
                 }],
             })
