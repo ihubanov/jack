@@ -137,6 +137,11 @@ gate's input (#107).
   until then only the *record/staging* half is exercised, and check 2 FAILs.
 - Adaptive mid-turn **recall** injection into a turn — banner-described, not observed
   (`beast-sage-bridges.md` §6).
+- The beast **`SessionStart` memory prefetch** — the reference starts a session **warm**; Jack
+  does not: `BeastSage::session_start` has no callers and no `SessionStart` dispatch exists in
+  `jack-cli`/`jack-core` (**#116**). Declared whether or not it is ever wired. (A behaviour neither
+  covered *nor declared* is invisible to the gate's own edges; the non-coverage list is the gate's
+  promise about its edges.)
 - Verification overlay / Stop gate / judge; board curator; parallel workers; capability telemetry
   — banner-described only.
 - The **`hunch`** vision-caption protocol/endpoint (only that enabling engages provisioning).
