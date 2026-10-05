@@ -35,6 +35,8 @@ subs = [
     (r'\b172\.30\.40\.254\b', '<ci-egress-proxy>'),
     (r'\b172\.30\.40\.9\b', '<gateway>'),
     (r'gl-dcnf-rwn', '<gitlab-host>'),   # bare token (after the URL forms above)
+    (r'dreamteam%2Fjack', '<group>%2F<project>'),
+    (r'dreamteam/jack', '<group>/<project>'),
 ]
 n = 0
 for base, _d, files in os.walk(p):
