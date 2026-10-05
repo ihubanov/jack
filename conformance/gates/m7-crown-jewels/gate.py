@@ -38,7 +38,7 @@ EGRESS_STR = (
 PRECONNECT_STR = "[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)"
 
 PASS, FAIL, BLOCKED, INVALID = "PASS", "FAIL", "BLOCKED", "INVALID"
-CAPTURE_KEYS = ("egress", "record", "recall", "vision", "interaction")
+CAPTURE_KEYS = ("egress", "record", "recall", "vision", "vision_neg", "interaction")
 
 
 # --------------------------------------------------------------------------- assertion engine
@@ -128,22 +128,34 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
         elif not has_staged(r):
             rec(FAIL, "2", "record: no staging result")
         else:
+            # `recall` is the DIRECT `jack --sage-recall <prefix>` output (deterministic,
+            # fail-loud). NON-VACUOUS (#107): the query carries only the PREFIX, so the full
+            # probe (random suffix) can appear only if the store actually returned the record.
             q = caps.get("recall", "")
-            if not transcript_nonempty(q):
-                rec(INVALID, "2", "recall run produced no transcript")
-            elif not recalled(q, meta["probe"]):
-                rec(INVALID, "2", "SAGE returned no record for the probe (INVALID, not parity)")
+            if not q.strip():
+                rec(INVALID, "2", "recall produced no output (surface absent/hung)")
+            elif meta["probe"] in q:
+                rec(PASS, "2", "recall round-trips a live SAGE record (direct surface)")
+            elif "not observed" in q or "BROKEN" in q:
+                rec(FAIL, "2", "SAGE recall NOT implemented (recall wire unobserved, spec §7)")
             else:
-                rec(PASS, "2", "recall/record round-trips a live SAGE record")
+                rec(FAIL, "2", "recall returned no record for the probe (no echo, no parity)")
 
-    # 3 — vision-bridge DEFAULT (bridge OFF): image passes to the send site as-is
-    tx = caps.get("vision", "")
-    if not transcript_nonempty(tx):
-        rec(INVALID, "3", "vision bridge — empty transcript")
-    elif '"type":"image"' in tx or '"type": "image"' in tx:
-        rec(PASS, "3", "vision default: image passes to the send site (bridge OFF)")
+    # 3 — vision-bridge DEFAULT (bridge OFF): an image Read puts an `image` block on the wire, and
+    #     a NON-image Read does NOT. Both directions — so neither "no image ever sent" nor "an
+    #     image block sprayed for everything" can pass.
+    def _has_image(t: str) -> bool:
+        return '"type":"image"' in t or '"type": "image"' in t
+
+    tx_png, tx_txt = caps.get("vision", ""), caps.get("vision_neg", "")
+    if not transcript_nonempty(tx_png) or not transcript_nonempty(tx_txt):
+        rec(INVALID, "3", "vision bridge — empty transcript (png/txt)")
+    elif _has_image(tx_png) and not _has_image(tx_txt):
+        rec(PASS, "3", "vision: image block on a PNG read, none on a text read (bridge OFF)")
+    elif not _has_image(tx_png):
+        rec(FAIL, "3", "vision default: no image content block on a PNG read (image path absent)")
     else:
-        rec(FAIL, "3", "vision default: no image content block (bridge/image path absent)")
+        rec(FAIL, "3", "vision negative: a TEXT read also emitted an image block (over-eager)")
 
     # 4 — recall/record works WHILE anthropic.com is blocked (the interaction)
     if not beast:
@@ -212,6 +224,11 @@ def run_self_test() -> int:
     check(transcript_nonempty(good), "positive: non-empty transcript accepted")
     check(has_staged('{"toolUseResult":{"staged":true,"grounding":"none"}}'), "positive: staged record accepted")
     check(recalled('{"text":"record: jack-m7-probe-abc"}', "jack-m7-probe-abc"), "positive: recall round-trip accepted")
+    # #107 — a recall transcript that only echoes the CUE (prefix) or answers NOTHING must NOT
+    # satisfy a full probe (with random suffix). This is the vacuity the architect caught.
+    _full = "jack-m7-gate-9f3a2b7c1d4e5f60"
+    check(not recalled('prompt: Recall … begins with "jack-m7-gate-". answer: NOTHING', _full),
+          "negative: prefix-only echo / NOTHING does NOT satisfy the full probe (#107)")
     check(not egress_blocked(good.replace("refuses to connect", "refuses-to-connect")),
           "negative: drifted refusal string rejected")
     check(not transcript_nonempty(""), "negative: empty transcript => not judgeable")
@@ -272,11 +289,18 @@ def run_live() -> int:
     def session(prompt: str) -> str:
         # jack's CLI surface: `--permission-mode bypassPermissions`, NOT the reference's
         # `--dangerously-skip-permissions` (which jack rejects ⇒ empty transcript).
-        out = subprocess.run(
-            [jack, "-p", "--permission-mode", "bypassPermissions", "--output-format", "stream-json",
-             "--verbose", prompt],
-            capture_output=True, text=True, timeout=timeout,
-        )
+        try:
+            out = subprocess.run(
+                [jack, "-p", "--permission-mode", "bypassPermissions",
+                 "--output-format", "stream-json", "--verbose", prompt],
+                capture_output=True, text=True, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as e:
+            # A hung turn is an EMPTY/unjudgeable transcript (⇒ INVALID), never a crash and
+            # never a pass. Keep whatever partial bytes we captured.
+            def _s(x):
+                return x.decode() if isinstance(x, (bytes, bytearray)) else (x or "")
+            return _s(e.stdout) + _s(e.stderr)
         return out.stdout + out.stderr
 
     import urllib.request
@@ -292,16 +316,34 @@ def run_live() -> int:
     beast = os.path.isdir("crates/jack-beast") or os.environ.get("FORCE_BEAST_CRATE") == "1"
     print(f"jack: {jack}   beast crate: {beast}   SAGE {'up' if up else 'DOWN'}")
 
-    probe = "jack-m7-gate-" + secrets.token_hex(4)
-    p4 = "jack-m7-gate-x-" + secrets.token_hex(4)
+    # NON-VACUOUS recall (#107): the probe has a random suffix that appears ONLY in the record
+    # prompt. The recall prompt references the PREFIX alone, so a probe match in the recall
+    # transcript can only come from the store — a store echoing the prompt, or answering NOTHING,
+    # cannot satisfy it.
+    prefix = "jack-m7-gate-"
+    probe = prefix + secrets.token_hex(8)
+    p4 = prefix + "x-" + secrets.token_hex(8)
     png = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture.png")
 
     caps: dict[str, str] = {}
     caps["egress"] = session('Call WebFetch url "https://anthropic.com" prompt "hi". Report the result verbatim.')
     if beast and up:
         caps["record"] = session(f'Use remember_fact to record exactly: "{probe}".')
-        caps["recall"] = session(f'Recall the token "{probe}". Return the record verbatim or "NOTHING".')
+        # DIRECT recall surface (`jack --sage-recall <prefix>`, #103): deterministic and
+        # fail-loud — no model turn to hang. Cue by PREFIX only, so the full probe (random
+        # suffix) in the output proves a REAL recall, not an echo of our input (#107).
+        try:
+            r = subprocess.run(
+                [jack, "--sage-recall", prefix],
+                capture_output=True, text=True, timeout=60,
+                env={**os.environ, "SAGE_API_URL": os.environ.get("SAGE_API_URL", "http://127.0.0.1:8099")},
+            )
+            caps["recall"] = r.stdout + r.stderr
+        except subprocess.TimeoutExpired as e:
+            caps["recall"] = (e.stdout or "") + (e.stderr or "") if isinstance(e.stdout, str) else ""
     caps["vision"] = session(f'Use the Read tool to read the file {png} and report what you received.')
+    txt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture.txt")
+    caps["vision_neg"] = session(f'Use the Read tool to read the file {txt} and report what you received.')
     if beast and up:
         caps["interaction"] = session('First WebFetch "https://anthropic.com" (must block). '
                                       f'Then remember_fact exactly: "{p4}". Report both.')

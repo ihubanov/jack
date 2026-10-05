@@ -12,8 +12,8 @@
 | check | outcome | detail |
 |---|---|---|
 | 1 | PASS | egress blocks anthropic.com (byte-exact) |
-| 2 | PASS | recall/record round-trips a live SAGE record |
-| 3 | FAIL | vision default: no image content block (bridge/image path absent) |
-| 4 | PASS | recall/record works with anthropic.com blocked |
+| 2 | FAIL | SAGE recall NOT implemented (recall wire unobserved, spec §7) |
+| 3 | FAIL | vision default: no image content block on a PNG read (image path absent) |
+| 4 | FAIL | interaction: block=True record=False |
 
-summary: PASS=3 FAIL=1 BLOCKED=0 INVALID=0
+summary: PASS=1 FAIL=3 BLOCKED=0 INVALID=0
