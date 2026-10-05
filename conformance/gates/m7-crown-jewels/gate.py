@@ -148,7 +148,10 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
             elif meta["probe"] in q:
                 rec(PASS, "2", "recall round-trips a live SAGE record (direct surface)")
             elif "not observed" in q or "BROKEN" in q:
-                rec(FAIL, "2", "SAGE recall NOT implemented (#108: wire captured, not yet wired)")
+                # recall IS implemented (#108 landed); BROKEN here means the send itself failed
+                # (transport/egress refusal) even though the health probe said the node was up.
+                rec(FAIL, "2", "SAGE recall request failed (BROKEN) — node reported up but the "
+                                "send failed; not a missing feature")
             else:
                 # A signed recall against a store that was NEVER WRITTEN still succeeds as a
                 # request — the negative is the EMPTY RESULT (probe absent), not a transport error.

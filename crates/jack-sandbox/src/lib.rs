@@ -3,16 +3,16 @@
 //! This crate owns Jack's process-confinement contract: the [`Sandbox`] interface a tool
 //! runtime applies to every spawned child process, the [`SandboxSpec`] that describes what a
 //! given process may touch, and the [`Availability`] a backend reports for the host. The
-//! native Linux backend (namespaces + Landlock + seccomp) lands at M2 behind this trait;
-//! macOS and Windows backends can be added later without touching the call sites — see
-//! `JACK_REWRITE_PLAN.md` §5 and §6.3.
+//! native Linux backend (namespaces + Landlock + seccomp) ships behind this trait under the
+//! `linux-sandbox` feature (issue #44); macOS and Windows backends can be added later without
+//! touching the call sites — see `JACK_REWRITE_PLAN.md` §5 and §6.3.
 //!
 //! ## What is (and is not) here
 //!
-//! This is a **contract skeleton only**. It fixes the *shape* of the seam and ships a
-//! pass-through [`NoopSandbox`] so callers and tests compile before the real backend exists.
-//! It applies no confinement of its own: a sandboxed `bash` cannot yet be shown to fail to
-//! escape, because the escape-prevention *is* M2's work, done against the captured fixtures.
+//! The seam plus one pass-through [`NoopSandbox`] (the default/fallback — it confines
+//! nothing) and the native [`LinuxSandbox`], feature-gated so the default `cargo build
+//! --workspace` stays dependency-light. A **default** build therefore applies no confinement;
+//! enable `linux-sandbox` for Landlock + seccomp (`linux.rs`).
 //!
 //! ## Where policy lives
 //!
@@ -228,10 +228,10 @@ pub trait Sandbox: Send + Sync {
 
 /// A pass-through backend that applies no confinement.
 ///
-/// It exists so the seam is implementable and testable before the native Linux backend
-/// lands, and as the explicit fallback on hosts with no confinement backend. It reports
-/// [`Availability::Unsupported`] — it does not confine — even though its `apply` succeeds,
-/// so a caller that *requires* confinement can refuse to run.
+/// It is the explicit fallback on hosts with no confinement backend (and the backend a
+/// default build uses), while the native Linux backend sits behind `linux-sandbox`. It
+/// reports [`Availability::Unsupported`] — it does not confine — even though its `apply`
+/// succeeds, so a caller that *requires* confinement can refuse to run.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopSandbox;
 
@@ -251,8 +251,8 @@ impl Sandbox for NoopSandbox {
     }
 }
 
-/// The native Linux confinement backend (M1 spike, issue #21), behind `feature =
-/// "linux-sandbox"`. See the module docs for scope and the work deferred to M2.
+/// The native Linux confinement backend (issue #44; the M1 spike #21 is its origin), behind
+/// `feature = "linux-sandbox"`. See the module docs for scope.
 #[cfg(all(target_os = "linux", feature = "linux-sandbox"))]
 mod linux;
 #[cfg(all(target_os = "linux", feature = "linux-sandbox"))]

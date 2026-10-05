@@ -58,7 +58,7 @@ Full schema: [`meta.schema.json`](meta.schema.json). A minimal **active** case:
 | Field | Meaning |
 |---|---|
 | `name` | case name, unique within the category |
-| `kind` | `cli` \| `cli-cases` \| `http` \| `socket` \| `tool` (the `cli`, `cli-cases` and `tool` drivers are implemented; `http`/`socket` report unsupported) |
+| `kind` | `cli` \| `cli-cases` \| `http` \| `socket` \| `tool` (drivers exist for `cli`, `cli-cases` and `tool`; `http`/`socket` are **reserved names in `KINDS` with no driver** — no fixture uses them, and an `active` case of either kind is not dispatched as http/socket) |
 | `status` | `active` (executed + compared) \| `pending` (listed, not failed) |
 | `source` | `reference` (clean-room oracle capture) \| `jack-internal` (Jack-surface smoke) |
 | `captured_against_commit` | reference revision (hex sha) for `reference`; required always |
