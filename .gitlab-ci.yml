@@ -33,6 +33,21 @@ bootstrap-check:
     - cargo --version
     - echo "runner OK on $(hostname)"
 
+# Licence coherence (#114). `licensing/apply.sh` writes root files only and touches no Cargo
+# manifest, while 15 manifests declare `MIT OR Apache-2.0` — so `apply apache` would ship an
+# Apache-only LICENSE against manifests granting MIT, and `apply dual` passes BY ACCIDENT (which
+# is why it was invisible: a vacuous pass, the same shape as the gates). This job fails when root
+# and manifests disagree, making the operator's §9.2 pick load-bearing. Runs on licence/manifest
+# changes; the runner gate — script + `--self-test` — lands with !189.
+licence-coherence:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes: ["licensing/**/*", "Cargo.toml", "crates/*/Cargo.toml", "conformance/gates/licence-coherence/**/*"]
+  script:
+    - bash conformance/gates/licence-coherence/run.sh --self-test
+    - bash conformance/gates/licence-coherence/run.sh
+
 # MR auto-close guard. GitLab's instance issue_closing_pattern is case-insensitive and matches
 # ANYWHERE in the title/description — and it is evaluated against the MERGE COMMIT GitLab generates
 # from the MR — so a closing keyword next to an issue reference auto-closes that issue on merge,
