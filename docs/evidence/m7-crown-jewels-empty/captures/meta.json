@@ -1,12 +1,12 @@
 {
   "jack": "target/debug/jack",
-  "tree_commit": "117ab5681a633e899690ff6c78ef4de111448f3d",
+  "tree_commit": "572aa2f167bfd2393f9f9d17030d7a7956ce0e5a",
   "rustc": "rustc 1.87.0 (17067e9ac 2025-05-09)",
   "gateway": "<gateway>",
   "sage": "<sage>",
   "sage_up": false,
   "beast": true,
   "embed_up": true,
-  "probe": "jack-m7-gate-877d04f429cfe78e",
-  "p4": "jack-m7-gate-x-63dad2392c509437"
+  "probe": "jack-m7-gate-2e5a74c2290208b2",
+  "p4": "jack-m7-gate-x-74d11233b8cd571b"
 }
