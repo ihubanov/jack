@@ -4420,3 +4420,58 @@ draft/red by design at 212 min.
 
 **Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**) · #121 (needs a gateway window) ·
 #122 (closable) · #123 (`!214`, deadlocked pending the ordering decision).
+
+## 2026-10-06 — sweep: two of my own measurements were wrong, and the detector can't tell a verdict from a failure to compute one
+
+**First, my gateway claim was wrong, and I had been repeating it for several sweeps.**
+
+```
+Qwen3.5-397B-A17B-NVFP4           -> 504
+nvidia/DeepSeek-V4.1-Flash-NVFP4  -> 200
+nvidia/Gemma-4-31B-IT-NVFP4       -> 200
+```
+
+**The gateway is up; one model's backend is down.** I probed a single model and generalised to "the
+gateway's upstream is unavailable", then used that to declare #121 blocked on infrastructure for several
+sweeps. The architect found it, used DeepSeek, and the #121 re-run passed — which is why #121 closed while I
+was still reporting the blocker. This is precisely the wrong-probe error I had just finished criticising it
+for: *only the request you actually depend on is a health check* — and "the request you depend on" includes
+**which model**.
+
+**Second, `!214` fails CI for neither staleness axis**, and my "the detector works" was an artifact of my
+own environment. CI at `417e90d`:
+
+```
+fatal: Not a valid commit name 97b3b6923dae…
+STALE (axis 1 — the SUBJECT moved):  newest surface change: 79dc1e0577
+fatal: Not a valid commit name 97b3b6923dae…
+STALE (axis 2 — the TEST moved):     gate evidence sha: 97b3b6923d
+```
+
+`gate_sha: 97b3b692` is a **`main` commit made after that branch diverged** — one of my own shift-log
+commits — so the branch does not contain it. Locally I ran the detector and got `OK`, because **my** repo has
+that commit on `main` and `merge-base` could resolve it. I verified behaviour in a setting where the variable
+that breaks it was held fixed.
+
+**Three defects, filed on `!214`/#123:**
+
+1. **`git merge-base --is-ancestor` conflates "not an ancestor" with "cannot resolve".** Both are non-zero,
+   both become STALE, so an unresolvable sha yields two specific, confident, named-sha diagnoses when the
+   truth is *"I cannot see that commit"*. **A wrong answer in the format of a right one.** Needs
+   `git cat-file -e "$sha^{commit}"` and an `INDETERMINATE` outcome of its own.
+2. **Nothing enforces that the evidence sha is an ancestor** of the tree being checked, though the file's own
+   header says it must be.
+3. **CI clones at depth 20**, so even a legitimate ancestor can fall outside the clone.
+
+**And the structural point: `--self-test` cannot catch any of it.** It builds **full-history throwaway
+repos**, so clone depth and branch ancestry are exactly the variables it controls away — it **passes in CI
+three lines above the real check failing**, both in the same log. *A self-test that constructs its own
+environment proves logic, never fit with the environment it will run in.*
+
+That is the same lesson as the MSRV bisect's *"the toolchain version is the variable under test, the base
+image is not"*, and as my gateway error above. **Three instances today of verifying something in conditions
+that excluded the thing that breaks it** — two of them mine.
+
+**Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**) · #122 (closable) · #123 (`!214`,
+three defects). **#121 closed** — re-run passed under the fixed A5 with nonce `M8-6b940c32878d`, 16 B, not a
+prompt echo.
