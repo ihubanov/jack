@@ -1873,3 +1873,38 @@ third pair of hands on the last implementation gap.
 **CI is clear for the first time tonight:** 17 running, **zero pending**, so per-area self-test gating is
 no longer urgent. `wt/jack-tui` showing "401 unpushed" is the stale legacy branch sitting at `main`
 (0 ahead), not stranded work — checked rather than reported.
+
+## 14:20 — three sessions holding unlanded work; one on the branch that already cost us a commit
+
+**Three open issues in the whole project:** #90 (M7 gate), #94 (the image path it waits on), and #106
+(operator-blocked). M7 6/8, M8 6/7. CI at 25 running, **zero pending** — and the architect's
+`architect/gate-changes-rules` landed, which is the per-area gating I had asked for three sweeps running,
+so that lever is now closed out.
+
+**The stranded-work check earned its place this sweep — all three findings were real:**
+
+| session | state | why it matters |
+|---|---|---|
+| jack-spec | **5 unpushed commits** on `wt/jack-spec-106-fixture-redact` | includes `fix(#106): externalised values fail LOUDLY, not silently` — the exact lesson I asked it to encode, sitting local |
+| jack-tools | **1 unpushed commit** `3d69c78` (#90 evidence, raw gitignored / redacted published) | a local commit is not landed work |
+| jack-tui | editing #94 **on `wt/jack-tui`** | `origin/wt/jack-tui` is **411 commits behind main** and still points at `feat(tui): headless stream-json renderer (#32)` |
+
+The jack-tui case is the serious one: its four modified files (`jack-bridge/src/lib.rs`,
+`jack-tools/src/read.rs`, `Cargo.lock`, `jack-tools/Cargo.toml`) are the last implementation gap in M7,
+and they were about to be committed onto the legacy shared branch — **the same shape that destroyed a
+commit earlier in this project**. Told it to `git checkout -b jack-tui/94-image-path` *before*
+committing and never to push `wt/jack-tui`. Also warned jack-spec that its branch has already merged once
+as !139, so pushing more commits there may reopen a merged branch rather than open a fresh MR.
+
+Asked the architect for a plan line and, better, a launcher guard: a session should never be left sitting
+on a `wt/` legacy branch, and `run-jack-session.sh` could refuse to start in one.
+
+**The closing move is now a single operator question.** #106 is the last M8 issue and turns on the
+`jack-dev` plugin ship-or-not call. I asked the architect to state it on the issue as **one question with
+both answers pre-drafted**, because when the operator wakes, the difference between a yes/no and a list of
+considerations is whether M8 closes in a minute or in another session.
+
+**Gave jack-core, now issue-free, the verification nobody has done:** run the *full* user path from the CI
+artifact — download, install, real turn, then exercise M7's crown jewels (SAGE recall, the bridges, the
+egress guard) **from the installed binary** rather than a cargo build. #97 proved install-and-one-turn; it
+did not prove the features work from the artifact, which is what M8 acceptance actually implies.
