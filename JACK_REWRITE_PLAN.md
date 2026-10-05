@@ -252,6 +252,23 @@ A `conformance/` runner that replays captured fixtures against the Rust binary:
 - Tool: recorded tool invocations + expected effects → assert behavior.
 This is *also* the clean-room evidence trail (§2 rule 4).
 
+#### 6.4.1 What makes a gate a gate — it must be shown to FAIL
+A check that has only ever been seen to *pass* is not a gate; it is a claim. Three vacuous passes in
+one night proved it: an M5 report scored **parity over a zero-byte capture**; the same report was
+**hand-writable to green**; and an M7 gate check **matched its own probe**. None could fail, so none
+was evidence.
+
+**Rule.** Every gate carries a **demonstrated negative control** — a `--self-test` (or planted input)
+that makes it exit non-zero on a real defect, committed and run in CI. Two mandatory properties:
+
+1. **the gate can be shown to FAIL** — a planted bad row/byte/version is rejected (non-zero exit); and
+2. the recorded verdict is **generated and drift-checked** — it cannot be hand-edited to green
+   (the `m5-report` / `ip-provenance-report` shape).
+
+The gates that hold here hold for exactly that reason: the #98 IP gate (a planted reference-source row
+exits non-zero) and the M6 peer gate (a mutated nonce / drifted reference version is rejected). **A
+green result is only meaningful once the red is reachable.**
+
 ---
 
 ## 7. Phased plan
