@@ -6,7 +6,8 @@
         "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/clean-room-guard.sh" } ] },
       { "matcher": "Bash",
         "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/clean-room-guard.sh" },
-                   { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/main-protect.sh" } ] }
+                   { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/main-protect.sh" },
+                   { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/no-closing-keywords.sh" } ] }
     ],
     "PostToolUse": [
       { "matcher": "Write|Edit",
