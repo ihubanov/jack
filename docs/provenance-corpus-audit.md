@@ -8,10 +8,12 @@
 ## Verdict
 
 - **result: CLEAN**
-- provenance fragments scanned: **15**
-- provenance rows scanned: **195**
-- `docs/spec` lines scanned: **4392**
 - rows/lines citing the reference **source tree**: **0**
+
+(This scans every `docs/provenance/<area>/*.md` fragment and every `docs/spec/**/*.md` line.
+Exact counts are printed by a live run, **not committed here** — so this verdict changes only
+when the verdict changes, never on an unrelated merge. A committed verdict that counted every
+row would re-drift on nearly every merge, which is churn, not a gate.)
 
 ## Examined matches
 
