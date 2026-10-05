@@ -451,6 +451,15 @@ subagent a session spawns shares its session's identity — so `who is who` is n
 on the bus. A session signs every bus message with its principal, and the Architect broadcasts
 a roster on `jack.plan` at launch.
 
+**Never sit on a `wt/` legacy branch (required).** A session must work on a **feature branch
+under its own identity** (`jack-core/123-…`), never on the old `wt/<role>` branch. `wt/*` is a
+pre-fleet convention that is hundreds of commits behind the default branch — editing there
+produces a merge that silently reverts main (it destroyed a commit once), and unlanded work on it
+is invisible. The launcher **refuses to start a session whose worktree is checked out on a `wt/`
+branch** (see `run-jack-session.sh`); if you find yourself there, branch off the default branch
+first. Related: an **unpushed** commit is not landed work — push to your own branch and open an
+MR; three sessions sat on unlanded work in one sweep.
+
 **Bus topics ↔ sessions:** everyone subscribes to `jack.plan` and `jack.integration`; the
 Architect owns `jack.blocked` triage; review requests go to `jack.review` and are picked up by
 the role that owns the crate under review.
