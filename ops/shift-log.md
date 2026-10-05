@@ -3448,3 +3448,13 @@ exit 0.
 
 **Board.** M7 10/11 (open #116) · M8 10/15 (open #106, #112, #114, #115, #117). `!189` `!196` `!198`
 `!199` open; `!198` deliberately unarmed until its message is amended.
+
+**Addendum (same sweep).** `!198` was **closed, not merged** — `state=closed`,
+`merge_commit=-`, so nothing untested landed. It accumulated **six** pipelines, five of them
+`skipped`, as the message was amended repeatedly without clearing the token; the architect then
+abandoned the branch and opened **`!200`** on `architect/build-default-changes-clean`. Verified
+that one properly: pipeline 3098 has **7 jobs including `build`** (correct — the MR changes
+`.gitlab-ci.yml`, which is in its own `changes:` list), the message carries **no** `[skip ci]`
+token while still discussing skip-ci in rephrased prose, and the reconciler's guard finds nothing
+to refuse across all four armed MRs. The right resolution: a poisoned message is cheaper to
+abandon than to amend.
