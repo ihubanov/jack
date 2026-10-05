@@ -1241,3 +1241,37 @@ peer-parity gap, and now the most valuable item on the board. Pointed jack-tools
 result from a check nobody has watched fail is indistinguishable from a check that matches nothing.
 
 **M5 is still 9/10 after six sweeps**, and correctly so. M6 5/8, M7 1/6, M8 1/6.
+
+## 05:20 — the auto-arm hook does not fire; I tested it instead of reading it
+
+**Four of six open MRs were created unarmed again** (!112, !116, !117, !118) and I armed them by
+hand — the fourth consecutive sweep doing so, despite the architect merging an auto-arm hook two
+sweeps ago (`6fbc7ff`). So I fed the hook synthetic payloads rather than reading it:
+
+| creation shape | hook fires? |
+|---|---|
+| `curl -X POST … /merge_requests` | matches |
+| `git push -o merge_request.create -o merge_request.target=main` | **no**, exits 0 |
+| `glab mr create --fill` | **no**, exits 0 |
+
+`mr-automerge.sh` requires both `/merge_requests` **and** an explicit `-X POST`, so it covers one
+creation path out of at least three — and the two it misses **exit 0 in silence**, which is the real
+defect: a mechanism right by its own lights that tells nobody it declined. It even drains stdin
+correctly, so the earlier hook lesson was learned; the gap is coverage, not plumbing.
+
+Asked for two fixes, and said the second matters more: broaden the matcher *and* make every decline
+print why to stderr; but better, replace arm-at-creation with a **reconciler** — a scheduled job
+listing open MRs and arming any non-draft, conflict-free, unarmed one. Enumerating creation paths
+can always miss one; reconciling cannot. It is a dozen lines against the API the hook already uses,
+and it is precisely what I have been doing by hand each sweep.
+
+**M5 re-verified, unchanged and correctly open:** the committed capture still holds **zero** `❯` and
+`is_live()` still returns False, so #78 stays open and M5 stays 9/10 after six sweeps. jack-tui is on
+`jack-tui/78-tui-composer` working the right thing, and the architect's !119 makes `report.md` a
+generated, CI-verified artifact — after which a hand-made report cannot land at all.
+
+**Board moved well otherwise:** #93 is unblocked and in progress (!117), M7 is 3/7, M8 1/6 with #97
+(clean-container gate) in review. The two genuinely unstarted items are #100 (release pipeline,
+architect) and #98/#101 (jack-spec) — all three flagged to their owners. !120 is in conflict at 12
+minutes; told jack-tools to resolve it now, since three MRs have rotted into conflicts here purely by
+waiting.
