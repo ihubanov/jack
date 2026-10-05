@@ -77,6 +77,19 @@ for m in mrs:
     if not pls:
         skipped.append((iid, "no pipeline at all — refusing to arm an MR with no CI evidence"))
         continue
+    # A FAILED pipeline anywhere at this MR's head sha blocks arming — not just the newest one.
+    # Observed 2026-10-05 on !206: pipelines for one sha were [3150 MR success, 3137 MR success,
+    # 3149 BRANCH failed]. The MR pipeline is a gated subset; the branch push pipeline carries the
+    # full job set, and here the MR's own NEW job (msrv-tightness) failed only on the branch
+    # pipeline. Reading pls[0] — or even pls[:2] — reports green while the real verdict is red.
+    head_sha = m.get("sha")
+    same_sha = [p for p in pls if p.get("sha") == head_sha] or pls[:1]
+    failed = [p["id"] for p in same_sha if p.get("status") == "failed"]
+    if failed:
+        skipped.append((iid, "pipeline(s) %s FAILED at this sha — refusing to arm "
+                             "(an MR pipeline can be green while the branch pipeline is red)"
+                        % ",".join(str(x) for x in failed)))
+        continue
     head = pls[0]
     if head.get("status") in ("skipped", "canceled"):
         skipped.append((iid, "head pipeline %s is %s (0-job pipelines merge instantly under MWPS) "
