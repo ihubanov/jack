@@ -1,0 +1,26 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-remember-fact",
+  "spec": "docs/spec/beast/sage-client.md §3.2 (staging shape); docs/spec/beast/beast-sage-bridges.md §2",
+  "invoke": {
+    "tool": "remember_fact",
+    "input": {
+      "fact": "jack conformance remember-fact probe"
+    }
+  },
+  "expect": {
+    "status": "ok",
+    "content": {
+      "compare": "contains",
+      "value": "Staged (grounding: none). It is committed at the end of this turn"
+    },
+    "data": {
+      "compare": "json_subset",
+      "value": "{\"staged\": true, \"grounding\": \"none\"}"
+    }
+  },
+  "notes": "The observed model-facing `remember_fact` record tool (name/description/schema verbatim from fixtures/tools/tools.json); invoking it returns the staging result captured in fixtures/beast/remember-fact.json. Recording is turn-scoped and verification-gated; the staging shape is the authoritative client-side result (spec §3.2)."
+}

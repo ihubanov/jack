@@ -907,6 +907,7 @@ dependencies = [
  "async-trait",
  "clap",
  "crossterm",
+ "jack-beast",
  "jack-config",
  "jack-core",
  "jack-mcp",

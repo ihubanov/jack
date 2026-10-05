@@ -340,8 +340,11 @@ async fn prepare(
         .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
     let config_home = store.home().to_path_buf();
 
-    // The real built-in tools, gated by the permission engine before they run.
-    let set = jack_tools::default_set();
+    // The real built-in tools, gated by the permission engine before they run. The beast/SAGE
+    // `remember_fact` record tool (#103) joins them, so the model can stage a fact and the
+    // observed staging result appears in the transcript.
+    let mut set = jack_tools::default_set();
+    crate::sage::register(&mut set);
     let mut tools: Vec<ToolDefinition> = set
         .names()
         .filter_map(|name| set.get(name))

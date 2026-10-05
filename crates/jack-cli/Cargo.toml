@@ -38,6 +38,10 @@ jack-perm.workspace = true
 jack-peer.workspace = true
 # The `Ui` seam + renderer: the interactive path constructs `TuiUi` (behind `tui`).
 jack-tui.workspace = true
+# The beast/SAGE client seam (#93), wired into the CLI as the observed `remember_fact` record
+# tool and the recall surface (#103). Dep-light (serde/thiserror/jack-hooks), so it needs no
+# feature gate and stays on the fleet's rustc-1.87 default build.
+jack-beast = { path = "../jack-beast" }
 # The MCP client seam, used only by the live `-p` turn (behind `live-transport`).
 jack-mcp = { workspace = true, optional = true }
 # Terminal key input for the interactive runner, behind `tui`.

@@ -27,6 +27,9 @@ use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
 mod dump;
+// The beast/SAGE surface (#103): the observed `remember_fact` record tool + the recall surface,
+// both over jack-beast's client seam (#93).
+mod sage;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
@@ -74,13 +77,28 @@ struct Cli {
     version: bool,
 
     /// Jack's own test surface (#46): invoke a single built-in tool and print its outcome as
-    /// JSON. Hidden — not part of the reference CLI surface.
+    /// JSON. Hidden — not part of the reference CLI surface. The beast/SAGE `remember_fact`
+    /// tool (#103) is registered here too, so the record staging result is reproducible without
+    /// a live model gateway.
     #[arg(long = "invoke-tool", value_name = "name", hide = true)]
     invoke_tool: Option<String>,
 
     /// JSON input for `--invoke-tool` (defaults to `{}`).
     #[arg(long = "input", value_name = "json", hide = true)]
     input: Option<String>,
+
+    /// Jack's own test surface (#103): drive a SAGE **recall** through jack-beast and print the
+    /// classified outcome. Empty and broken are distinct (empty prints the "no memories matched"
+    /// line and exits 0 with no sentinel; broken prints an error and exits 1). Hidden — not part
+    /// of the reference CLI surface (the reference exposes no model-facing recall tool).
+    #[arg(long = "sage-recall", value_name = "query", hide = true)]
+    sage_recall: Option<String>,
+
+    /// Jack's own test surface (#103): a canned `sage_recall` node response (JSON) for
+    /// `--sage-recall`, so the empty-vs-broken discriminator is observable without a live SAGE
+    /// node. The node RPC is unobserved; without this, recall is **broken** (not empty). Hidden.
+    #[arg(long = "sage-response", value_name = "json", hide = true)]
+    sage_response: Option<String>,
 
     /// Jack's own test surface (#56): resolve a settings key and print it as a bare string.
     /// Hidden — not part of the reference CLI surface.
@@ -222,6 +240,12 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_session {
         return dump::dump_session(cli.json);
+    }
+
+    // The SAGE recall surface (#103): drive jack-beast and print the classified outcome. Kept
+    // ahead of the session plan so it needs no provider.
+    if let Some(query) = cli.sage_recall.clone() {
+        return sage_recall(&query, cli.sage_response.as_deref(), cli.json);
     }
 
     if let Some(name) = cli.invoke_tool.clone() {
@@ -381,7 +405,10 @@ async fn invoke_tool(name: &str, input_json: Option<&str>) -> ExitCode {
             }
         },
     };
-    let set = jack_tools::default_set();
+    // The built-ins plus the beast/SAGE model tools (#103) — so `--invoke-tool remember_fact`
+    // exercises the observed record surface with no gateway.
+    let mut set = jack_tools::default_set();
+    sage::register(&mut set);
     let Some(tool) = set.get(name) else {
         println!(
             "{}",
@@ -421,6 +448,46 @@ async fn invoke_tool(name: &str, input_json: Option<&str>) -> ExitCode {
         json!({ "tool": name, "status": status, "content": content, "data": data })
     );
     ExitCode::SUCCESS
+}
+
+/// Jack's own recall surface (#103): drive a SAGE recall through jack-beast and print the
+/// classified outcome. The empty-vs-broken discriminator is preserved at this layer — an empty
+/// store is a distinct `Ok` (the "no memories matched" line, **no** sentinel, exit 0) while an
+/// unreachable/unobserved node is an error (exit 1). `response` (`--sage-response`) supplies a
+/// canned node envelope so both sides are observable without a live node.
+fn sage_recall(query: &str, response: Option<&str>, json: bool) -> ExitCode {
+    let response: Option<Value> = match response {
+        None => None,
+        Some(raw) => match serde_json::from_str(raw) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                eprintln!("error: --sage-response is not valid JSON: {err}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+
+    let result = sage::SageSurface::new(response).recall(query);
+    if json {
+        println!("{}", sage::recall_json(&result));
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+
+    match result {
+        Ok(outcome) => {
+            // Empty renders its own explicit line (no sentinel); data carries the sentinel.
+            print!("{}", outcome.render());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: SAGE recall BROKEN: {err}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 /// The record-level `toolUseResult` string is `"Error: " + message` with the model-facing
