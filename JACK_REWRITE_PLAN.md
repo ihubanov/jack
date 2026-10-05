@@ -591,6 +591,19 @@ packaging all run on **GitLab runners**. Developers run at most `cargo check` / 
 for fast feedback; anything *authoritative* is CI. Slow, CPU-heavy work never lands on a local
 machine, and "green" means something verifiable.
 
+**Definition of a gate (required) — it does not count until someone has watched it FAIL.** A
+check is a gate only if its **negative control is demonstrated**: a reviewer must have seen it go
+**red** on a case that deserves red. A gate written by the implementer and validated only on its
+happy path is a screenshot, not evidence. Three times in one night a "green" gate was vacuous — M5
+scored 23 PARITY against a zero-byte capture; the M7 crown-jewels check 2 returned **PASS** on a
+run where the assistant answered `NOTHING` (it matched the probe the gate itself put in the
+prompt); the M6 harness scored an empty frame as parity. Every gate that *held* had a demonstrated
+negative: the IP scan's **planted reference-source row** exits non-zero; the M6 peer gate
+**rejects a mutated nonce**; the M8 clean-container gate **fails on a zero-byte artifact and on a
+toolchain-present run**. So each gate ships a `--self-test` (or equivalent) that **executes the
+negative and exits non-zero**, CI runs it, and the closure note **names the negative it was watched
+to fail on**. "It passed" is not a gate; "I watched it fail on X" is.
+
 **Runner (provisioned).** A **group runner** `jack-group-runner` (id 4) is registered on the
 GitLab host `kai-v2` and runs as the container `jack-runner` on the `services_web` network, with
 the docker executor (image `rust:1-bookworm`). Facts learned the hard way — keep them:
