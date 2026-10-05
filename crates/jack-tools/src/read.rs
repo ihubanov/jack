@@ -82,6 +82,25 @@ impl Tool for Read {
             ctx.cwd.join(given)
         };
         let display = path.display().to_string();
+        // §1 (document bridge): a PDF is not dumped as raw bytes. The model sees the short
+        // `"<fmt> file read: <path> (<N> bytes)"` result; the binary is retained in the transcript
+        // `toolUseResult`. (PDF text **extraction** is not reproduced — spec §3 open question — so
+        // the extracted-text sibling block is deferred, not faked.)
+        if jack_bridge::is_document_path(&path) {
+            return match std::fs::read(&path) {
+                Ok(bytes) => {
+                    ledger::record(&self.ledger, &path);
+                    Outcome::Ok {
+                        content: jack_bridge::document_read_result("PDF", &display, bytes.len()),
+                        data: Some(jack_bridge::pdf_tool_use_result(
+                            &display,
+                            &jack_bridge::base64_encode(&bytes),
+                        )),
+                    }
+                }
+                Err(err) => Outcome::error(format!("Read: {display}: {err}")),
+            };
+        }
         // §2 (bridge OFF default): an image is not read as text. Emit the **as-is base64 `image`
         // content block** the send site carries (#94) instead of failing on the binary — and fail
         // loudly if it can't be read, so a read that produced no image can never look like one.
