@@ -2051,3 +2051,40 @@ armed, and the fail-loud path still fires when no API base can be resolved.
 **Board:** M7 6/9, M8 6/8 — open: #90 (gate), #94, #108, #106, #107. All five MRs armed. jack-spec is on
 `jack-spec/108-sage-wire`, so the SAGE RPC capture is under way. #94's work is on main while the issue sits
 at `state::ready`; asked the architect to close it or say what remains. Leaks 7, provenance drift-free.
+
+## 16:50 — the SAGE capture succeeded, and it corrected the spec rather than just unblocking it
+
+**jack-spec made the capture and it worked.** !162 puts the proxy in front of `SAGE_API_URL` and pins the
+real client↔node recall wire. I verified the artifacts rather than the summary:
+
+- `conformance/fixtures/beast/sage-recall-wire.json` — **5657 bytes**, with `captured_against` and `oracle`
+  naming the exact invocation (`wire_capture_proxy.py 8879 127.0.0.1 8099`)
+- `conformance/fixtures/beast/sage-recall-wire.log` — **11538 bytes** of raw both-direction traffic
+- a provenance fragment `beast/108-sage-wire.md` citing **the capture**, never a source
+- §7 rewritten from *"not captured"* to **"(captured)"**
+
+So "unobserved, not unobservable" was the right read, and #108 needs no honest-failure clause.
+
+**The capture did more than grant access — it corrected an assumption already in the spec**, which is the
+part worth recording:
+
+1. A recall is **two** signed round-trips, not one: `POST /v1/embed {text}` → a 1536-float embedding, then
+   `POST /v1/memory/query` carrying it. **The node does not embed server-side on this path.**
+2. The wire record keys are `memory_type` / `domain_tag` / `confidence_score` (+ `initial_confidence`,
+   `committed_at`), and the §2.2 **tool** envelope (`memories`/`type`/`domain`/`confidence`) is a
+   **client-side rename** over them — with `filter_note`, `recall_mode` and `semantic_degraded`
+   **synthesised client-side**, not returned by the node.
+
+Implementing #108 from §2.2 alone — which is exactly what would have happened — would have produced a
+client that cannot parse a real response. Told jack-core to implement from the fixture, not the envelope.
+
+**And the capture surfaced a dependency nobody owns:** recall now requires a client-side call to a
+gte-Qwen2 **1536-dim embedding endpoint**. That is an external service Jack must reach, so the egress guard
+must permit it and the M7 gate must distinguish "embedding endpoint unreachable" from "Jack is broken".
+Raised it three ways: jack-spec to pin it as a spec-level required dependency with its own env var, the
+architect to decide ownership, and jack-tui to check the guard's **observed** behaviour rather than its
+config — that seam is the shape that produced three false passes tonight.
+
+**Also noted:** `architect/gate-definition` landed, so the rule is in the plan. #94's work has been on main
+with the issue open at `state::ready` for three sweeps — asked again. All four MRs armed; !159 is the oldest
+at 56 min with CI still running. Leaks 7, provenance drift-free, CI 26 running / 8 pending.
