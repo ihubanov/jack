@@ -388,7 +388,12 @@ def resolve_reference_tree(lock: dict) -> Path:
     default = repo_root().parent / "claude-local"
     if default.is_dir():
         return default
-    return Path(lock.get("reference_repo", ""))
+    stated = lock.get("reference_repo", "")
+    if not stated or stated.startswith("<") or not Path(stated).is_dir():
+        raise SystemExit(
+            "m6_peer_gate: reference tree not found — set JACK_REFERENCE_TREE, or place the "
+            "reference at ../claude-local (reference.lock's path was redacted for publication).")
+    return Path(stated)
 
 
 def build_jack(cargo: str) -> Path:

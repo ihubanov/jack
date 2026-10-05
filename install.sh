@@ -32,6 +32,12 @@ PREFIX="${PREFIX:-${HOME:-/root}/.local}"
 VERSION="${JACK_VERSION:-}"
 FROM=""
 BASE_URL="${JACK_BASE_URL:-$DEFAULT_BASE_URL}"
+case "$BASE_URL" in
+  *"<gitlab-host>"*)
+    printf 'install.sh: no package base URL — set JACK_BASE_URL or pass --base-url (the built-in\n' >&2
+    printf '            default was redacted for publication).\n' >&2
+    exit 2 ;;
+esac
 TMP=""
 BINARY=""
 
