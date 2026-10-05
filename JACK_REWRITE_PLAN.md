@@ -630,6 +630,15 @@ toolchain-present run**. So each gate ships a `--self-test` (or equivalent) that
 negative and exits non-zero**, CI runs it, and the closure note **names the negative it was watched
 to fail on**. "It passed" is not a gate; "I watched it fail on X" is.
 
+**Definition of a closure (required) — a closure is a BEHAVIOUR claim, not a presence claim.** The
+closure-side twin of the gate rule: an issue does not close because the **code exists**, a MR
+merged, or a file is on the default branch — it closes when the **behaviour the issue promised** has
+been observed. `captured ≠ wired`: #108 was closed because `sage_recall` existed, then reopened
+because `--sage-recall` still reported the wire was never captured; #97 was closed on a PASS from a
+tree the later redaction made stale. Before closing, **run the thing**: the binary, the gate, the
+installer — and state in the note **which tree and which path** the verdict came from. "The code is
+there" is not a closure; "I ran it and it did X on tree Y" is.
+
 **Runner (provisioned).** A **group runner** `jack-group-runner` (id 4) is registered on the
 GitLab host `kai-v2` and runs as the container `jack-runner` on the `services_web` network, with
 the docker executor (image `rust:1-bookworm`). Facts learned the hard way — keep them:
