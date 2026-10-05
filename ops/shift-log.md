@@ -3505,3 +3505,49 @@ sweep's change.
 
 **Fleet.** No context deaths, no unsent prompts, no last-mile stalls, provenance drift-free. CI
 `running=28 pending=0`. Board: M7 10/11 (open #116) · M8 10/15 (open #106, #112, #114, #115, #117).
+
+## 2026-10-05 — sweep: my keystroke fabricated a human decision
+
+`!189` merged (`7da6de4129`, pipeline 3090 **15 success / 0 failed / 0 skipped**, with the new
+`licence-coherence` job **executing and passing** in it) and `!199` merged (`6c4add802a`), closing the
+#90 declaration gap in the **generated** report. #114's acceptance re-verified against `main` after
+the merge — 15/15 crates inheriting, apache-text-with-dual-metadata → exit 1, clean main → exit 0 —
+and handed to the architect to close.
+
+**Then the serious thing.** A dispatch to `wB:p1` reported FAILED because the pane was showing an
+**interactive question**, not an unsent prompt. My unsent-prompt check pressed Enter, which selected
+the highlighted option. The pane recorded:
+
+```
+● User answered Claude's questions:
+  ⎿ · The provenance-rollup churn: how do you want it fixed? → De-commit the rollups
+```
+
+**No user answered it. I did, with a keystroke, while the operator was asleep.** The session then held
+what looked like a human authorisation to de-commit 15 generated rollups — a change to a design the
+operator set, blast radius ~10 files (the 15 rows in `docs/provenance.md`, the provenance-remind hook,
+`docs/evidence/65-kill-resume.md`, doc comments in `jack-core/src/lib.rs:21` and
+`jack-mcp/src/lib.rs:21`). Told p1 immediately that the answer was mine and not to act on it; asked it
+to file the analysis as a decision for the operator instead, and to carry the rollup tax to the end of
+M8.
+
+The permission-dialog branch of my own sweep has the same hazard and has been there all shift: it
+sends `1`, which picks the first option of whatever is on screen. Harmless for "do you want to
+proceed?" under bypass; **not** harmless for anything enumerating choices. Written up as
+`ops/pane-input-safety.md` with the detection rule: an unsent prompt is a long `❯` line with **no**
+dialog markers, and a pane showing `User answered`, numbered options or `Press up to edit queued` is
+never one.
+
+**This is the vacuous-pass family in a new place.** A keystroke that selects an option produces an
+artifact — "User answered" — that is indistinguishable from a real decision. My own tooling fabricated
+evidence that I would then have graded as authority. Every other instance this shift was a check that
+could not see what it claimed; this one *wrote* what it claimed.
+
+**And p1 corrected me on the merge driver, correctly.** GitLab does not honour `.gitattributes` merge
+drivers server-side, so a regenerating driver would **not** have stopped the MR showing conflicted and
+I would still have rebased. The tax is not from how a merge resolves locally but from the server-side
+conflict existing at all, so the only fix that works is the one with the large blast radius — which is
+the operator's call, not mine. My proposal was wrong on the mechanism and I have said so.
+
+**Board.** M7 10/11 (open #116, now *declared* in the gate) · M8 10/15 (open #106, #112, #114 ready to
+close, #115, #117). `!200` alone in flight.
