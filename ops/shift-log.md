@@ -4086,3 +4086,51 @@ reference has, omitted deliberately because the selection query is unobserved an
 breach clean-room §2.
 
 **M8: 13/17.** Nothing further the fleet may do without an answer.
+
+## 2026-10-05 — sweep: the fleet had nothing permitted to do, so I went looking — M8's gate evidence is stale
+
+With all four remaining M8 items reserved to the operator, the live risk was the fleet idling at the
+boundary. Two pieces of real work existed, both **measurements** rather than decisions, so neither needs
+an answer first.
+
+**#121 — M8's gate evidence has gone stale, and this is the second occurrence of the same failure.**
+#97 closed honestly: *"RE-RUN on the FIXED tree — PASS, commit-scoped. Artifact
+`jack-v0.1.0-ge10e8d9-linux-x64.tar.gz` (built from **`e10e8d9`**)"*. That scoping was right — and it is
+precisely what makes the PASS expire, because **a commit-scoped PASS stops being evidence when those
+commits are no longer what ships.** Measured between `e10e8d9` and current `main`:
+
+```
+install.sh      what the gate EXECUTES inside the container
+bootstrap.sh    the operator-facing fetch path
+ops/release.sh  builds the artifact the gate CONSUMES
+Cargo.toml      carries rust-version and the workspace license apply.sh now writes
+```
+
+The gate could pass on `e10e8d9` and fail today with nobody having done anything wrong. M8's §7 clause is
+*"a clean machine installs and runs Jack from one artifact"*, and the last demonstration of that used an
+artifact built four release-surface files ago.
+
+**#97 note 3452 is already a *"Closure-evidence scope note (stale-evidence fix)"*** — a PASS found to
+predate the #106 redaction of `install.sh`. Same failure, twice. So the acceptance I care most about on
+#121 is the **structural** one: the full gate needs a container and a live gateway and may be too heavy
+for every release-surface MR, but **detecting that it is overdue is free** — a check that fails when the
+newest gate evidence predates the newest change to `install.sh`/`bootstrap.sh`/`ops/release.sh`/
+`Cargo.toml`/`licensing/**` would have caught both occurrences for the price of a timestamp comparison.
+
+Verified the tooling before filing, so the issue is about evidence and not about the runner:
+`ops/m8_clean_container_gate.py --self-test` → **SELF-TEST PASS**, including *"artifact without 'jack' is
+rejected"* and *"artifact without an installer is rejected"*.
+
+**Second task: bisect the TRUE MSRV floor.** Decision #4 can currently only offer the operator *"lower it
+to something at most 1.86"*, which is a direction rather than an answer, because nothing has looked below
+1.86. Dispatched to jack-core: walk the toolchain down with `--ignore-rust-version` at **every** step and
+both feature sets, report the lowest version where both still build and the first failure with its error.
+Warned about the trap in its own shape — *if 1.80 builds, keep going*, because "it builds at the oldest
+version I bothered to test" is the same upper-bound mistake in a new place.
+
+**Fleet.** All five idle at sweep start, no stranded work, CI empty, provenance drift-free. `!206` at 112
+minutes, draft, disarmed, red by design — the known-correct state recorded two sweeps ago. One pane had a
+completed background command; told it the result is in hand.
+
+**Board.** M0–M7 closed. M8 13/18 (#121 new). Open: #106, #112, #117, #118 (**operator**) and #121
+(**architect**, and the only one that can close without an answer).
