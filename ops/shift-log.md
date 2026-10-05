@@ -3856,3 +3856,57 @@ jack-tools moved its rescued README work off the closed branch, so the closed-br
 
 **Board.** M7 10/12 (open #116, #120) · M8 12/17 (open #106, #112, #117, #118, #119). Of the seven open
 items, **three are the operator's** (#106, #112, #118) and four are one merge each from closing.
+
+## 2026-10-05 — sweep: the job built to prove the floor is tight cannot detect a floor that isn't
+
+**`!206`'s `msrv-tightness` job is tautological, and I had already reviewed it and missed why.**
+
+It went green at 1.86 (job `18522`) on this:
+
+```
+rustc 1.86.0 (05f9846f8 2025-03-31)
+error: rustc 1.86.0 is not supported by the following packages:
+  jack-beast@0.1.0 requires rustc 1.87
+  jack-cli@0.1.0   requires rustc 1.87
+```
+
+That is **cargo refusing on our own `rust-version` metadata**, before compiling anything — not the
+compiler rejecting the code. With `rust-version = "1.87"` in the manifests, cargo refuses at 1.86
+**regardless of what the code needs**. If Jack's true MSRV were 1.80 the job would still be green. The
+one branch it exists to detect — *"the declared floor is too high"* — is **unreachable**.
+
+Measured rather than argued:
+
+```
+$ cargo build -p jack-cli --ignore-rust-version     # same tree, declaration bypassed
+   Finished `dev` profile in 28.90s                 # the CODE builds fine
+```
+
+Fix sent: use `--ignore-rust-version` so the **toolchain** judges instead of the declaration. And I
+told the architect to **expect the verdict to change** — if the code does build at 1.86 once the
+declaration is bypassed, the honest outcome of #117 is *"the declared floor is higher than the code
+requires, lower it"*, not *"1.87 confirmed tight"*. A red `msrv-tightness` would be **the measurement,
+not a failure to fix**.
+
+**I own missing it.** I reviewed this job body twice — once as `!206`, once as `!207` when picking
+between duplicates — and both times I checked that it would *fail the pipeline on unexpected success*
+without asking whether unexpected success was **reachable**. Verifying that a check reports correctly is
+not the same as verifying it can observe the thing it reports on. Of every vacuous pass cleared this
+shift, this is the most ironic: the job built to prove a floor is tight cannot detect a floor that is
+not.
+
+**And I nearly made a second error on the same MR.** `msrv-tightness` was absent from `!206`'s pipeline,
+which looked exactly like "the MR that adds the job does not run it" — the #111 shape. It was the gated
+MR subset: the **branch push** pipeline (3136) has both `msrv-floor` and `msrv-tightness`, green. I
+caught it by following the rule I had written into `ops/runner-concurrency.md` after `!191` — *a merged
+MR's pipeline may be a gated subset, so a job missing from it is not evidence it never ran*. The note
+paid for itself.
+
+**Fleet.** Clean: no context deaths, no stranded work, no closed-branch parking, provenance drift-free,
+CI fully drained (`pending=0`, 61 done/15min). `!201` merged — the operator brief is on `main` with
+`ip-publication` **passing** on the file that previously failed it, all five corrections verified
+present.
+
+**Board.** M7 11/12 (open #120) · M8 12/17 (open #106, #112, #117, #118, #119). Fleet-doable: #117
+(`!206`, now needs the `--ignore-rust-version` fix), #119 (`!208`), #120 (`!209` + the `gate.py:18` line).
+Operator-reserved: #106, #112, #118.
