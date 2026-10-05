@@ -2611,3 +2611,40 @@ alone**: it will fold in when the turn ends, and resending would duplicate it. N
 **Board:** M7 8/10 (#90 awaiting verdict, #108 on the landing capture), M8 **8/9** — #106 is the operator's one-word
 decision and the only thing in it. No stranded work (both ahead-of-main branches carry MRs), provenance drift-free,
 CI busy at 26 running / 15 pending.
+
+## 00:50 — the §2 scope fix landed; and two of this hour's fixes now collide
+
+**Four of the five MRs merged** — !175 (signing observed), !176 (agent-id pseudonymised), !177 (§2 scope), !178
+(#90's bounds). Only !179 remains open. **#108 is in-review.** The §2 clarification reads exactly as argued:
+lines 105-109 now state it does **not** forbid reading a third-party project's public source to interoperate, name
+SAGE as separate, and keep the two real duties (provenance labelling, licence).
+
+**But two fixes from the same hour now collide, and the dangerous resolution is the obvious one.** !176 removed the
+agent-id from the recall log and !179 adds an **IDENTITY** rule to catch bare hex identities — while !175's new
+fixture `conformance/fixtures/beast/sage-signing-observed.json` **contains that identity by design**, with real
+signatures:
+
+```
+"note": "Signatures are produced with the private seed at ~/.sage-beast/beast-agent.key (not committed).
+         Verification needs only the public key, which is the X-Agent-Id header."
+"x_agent_id": "e2c9e2af…cabdcc"   "signature": "37ae510a…912203"
+```
+
+**That is not a leak** — the private seed is not committed and the note says so accurately. The public key plus
+signatures are what make the goldens **non-circular**: a reader can verify the recorded signatures validate under
+that key, which is what turns *"one canonicalisation reproduces 48/48"* from an assertion into something checkable.
+
+**The risk is the cheapest fix.** Once !179 lands the scan will flag that fixture, and the easiest way to green a
+publication gate is to delete the offending bytes — silently destroying the verifiability while the gate goes green.
+All three vacuous passes tonight had exactly that shape: the check satisfied, the thing it protected gone. So I
+asked for an **explicit accept entry with its reason**, as `scan.py` and `publish-scope.sh` already have. An accept
+entry is a decision; a deletion that greens a gate is an accident.
+
+**And one part of this is genuinely the operator's, not ours:** publishing a real identity plus signatures
+permanently records that this agent made those requests at those timestamps on their node. Attribution, not
+compromise — but their deployment. Put on #106 as a visible choice: **keep the goldens verifiable, or pseudonymise
+consistently and accept that the canonicalisation can then only be re-derived by repeating the capture.**
+
+**#90's independent re-run returned (exit 0) and sat unrecorded** — the architect's own pre-run note says check 2
+is now passable and 1/3/4 passed last time, so if it reads PASS 4 / FAIL 0 then #90 closes and **M7 is done**.
+Nudged. M7 8/10, M8 **8/9**; CI 26 running.
