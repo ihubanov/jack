@@ -1,6 +1,6 @@
  ▐▛███▜▌ClaudeCodev1.0.0-local+g77c04285d.20261004
 ▝▜█████▛▘nvidia/DeepSeek-V4.1-Flash-NVFP4·Localmodel
- ▘▘▝▝/media/data/fun-noSync/tools/jack-wt/jack-tui
+ ▘▘▝▝<repo>/tools/jack-wt/jack-tui
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯  
