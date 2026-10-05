@@ -82,6 +82,24 @@ impl Tool for Read {
             ctx.cwd.join(given)
         };
         let display = path.display().to_string();
+        // §2 (bridge OFF default): an image is not read as text. Emit the **as-is base64 `image`
+        // content block** the send site carries (#94) instead of failing on the binary — and fail
+        // loudly if it can't be read, so a read that produced no image can never look like one.
+        if jack_bridge::is_image_path(&path) {
+            return match jack_bridge::read_image(&path) {
+                Ok(block) => {
+                    ledger::record(&self.ledger, &path);
+                    let size = std::fs::metadata(&path)
+                        .map(|m| m.len() as usize)
+                        .unwrap_or(0);
+                    Outcome::Ok {
+                        content: format!("image file read: {display} ({size} bytes)"),
+                        data: Some(block),
+                    }
+                }
+                Err(err) => Outcome::error(format!("Read: {err}")),
+            };
+        }
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
