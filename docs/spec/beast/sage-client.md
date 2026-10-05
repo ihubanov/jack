@@ -89,6 +89,31 @@ present in a record — ranking is conveyed by **array position only**, and the 
 not observed; the full `recall_mode` enum; how a caller's `min_confidence` interacts with the node's
 `confidence_floor`; the full `status` and `source_kind` enumerations.
 
+### 2.4 Required dependency — the embedding endpoint (do not omit)
+
+Recall is **two round-trips**: the query is **vectorised before it is searched**. The first call is
+`POST /v1/embed` (captured — `beast/sage-recall-wire.json`); the resulting **1536-dim** vector
+(`gte-Qwen2-1.5B-instruct`, `openai-compatible`) is what `/v1/memory/query` then carries. So recall
+**requires a reachable embedding provider**, configured by env (observed):
+
+| Env | Value (observed; host redacted) |
+|---|---|
+| `SAGE_EMBEDDING_BASE_URL` | `http://<embed-host>:9501` |
+| `SAGE_EMBEDDING_MODEL` | `Alibaba-NLP/gte-Qwen2-1.5B-instruct` |
+| `SAGE_EMBEDDING_DIMENSION` | `1536` |
+| `SAGE_EMBEDDING_PROVIDER` | `openai-compatible` |
+| `BEAST_SAGE_EMBED_URL` | `http://<embed-host>:9501/v1/embeddings` |
+
+**Consequences — pin these, they bite:**
+- Jack ships recall that **silently cannot work wherever this endpoint is absent** unless it (a) reads
+  its own embed-endpoint env, and (b) **fails loudly** when it is unset/unreachable (the #106 rule —
+  never a placeholder the code actually uses).
+- The **egress guard must permit** this endpoint — it is an external service on the recall path,
+  distinct from the model gateway. A denylist that omits it, or a default-deny egress posture, breaks
+  recall.
+- The **M7 gate must account for it**: a recall check that passes only because the embed endpoint
+  happened to be up is a pass on an incidental, not on the capability. Declare it a **dependency**.
+
 ---
 
 ## 3. Record — request + staged commit
@@ -169,15 +194,88 @@ Observed in a running session (this one), the beast layer is wired through hooks
 
 ---
 
-## 7. Not reproduced / open questions
+## 7. The wire between the client and the SAGE node (captured)
 
-- **The wire between the client and the SAGE node** — not captured (no proxy in front of
-  `SAGE_API_URL`); the shapes here are the **tool** request/response, which is the client's
-  observable surface. `SAGE_API_URL` (`:8099`) answers `/health` and `/ui/`, but `/v1/recall` etc.
-  are **404** — the client does not use a flat REST path (exact RPC not captured).
+Captured with a forward-proxy in front of `SAGE_API_URL` (`conformance/tools/wire_capture_proxy.py
+8879 127.0.0.1 8099`) while a reference session exercised `sage_recall`. A recall is **two signed
+HTTP round-trips** — the client vectorises the query itself, then asks the node:
+
+**Step 1 — embed** (`POST /v1/embed`):
+
+```
+request  POST /v1/embed   {"text": "<the query text>"}
+response 200              {"embedding": [1536 floats]}
+```
+
+**Step 2 — query** (`POST /v1/memory/query`):
+
+```
+request  POST /v1/memory/query
+{
+  "domain_tag": "",                       // "" = no domain restriction
+  "embedding": [1536 floats],             // the vector from /v1/embed
+  "embedding_provider": "openai-compatible:Alibaba-NLP/gte-Qwen2-1.5B-instruct:1536",
+  "min_confidence": 0.7,
+  "provider": "beast-sage",
+  "query": "jack",
+  "status_filter": "committed",
+  "top_k": 25
+}
+response 200
+{ "results": [ <memory record> ... ],
+  "total_count": 25,
+  "filtered": { "by": ["confidence_floor"], "confidence_floor": 0.7,
+                "hidden_by_confidence_floor": 1928 } }
+```
+
+Both requests are **signed**: headers `X-Agent-Id` (64-hex), `X-Nonce`, `X-Timestamp`,
+`X-Signature` (ed25519 over the request). The recall response also carries the header
+`X-Sage-Filter-Applied: confidence_floor`.
+
+**The wire record shape differs from the tool envelope of §2.2** — the client renames/re-wraps:
+
+| wire key | tool envelope key (§2.2) |
+|---|---|
+| `results[]` | `memories[]` |
+| `memory_type` | `type` |
+| `domain_tag` | `domain` |
+| `confidence_score` | `confidence` |
+| `filtered.confidence_floor` | `confidence_floor` (top level) |
+| `filtered.hidden_by_confidence_floor` | `hidden_by_confidence_floor` (top level) |
+| — (not sent) | `filter_note`, `recall_mode`, `semantic_degraded` (synthesised client-side) |
+
+Per-record wire keys observed: `memory_id`, `submitting_agent`, `content`, `content_hash`,
+`memory_type`, `domain_tag`, `confidence_score`, `initial_confidence`, `corroboration_count`,
+`challenge_count`, `evidence_counts_available`, `classification`, `status`, `created_at`,
+`committed_at`, `source_kind`. (`initial_confidence`/`committed_at` are dropped by the tool layer.)
+
+Other endpoints seen on the same wire (context warming / writes, not the recall path): `GET
+/v1/agent/me`, `GET /v1/agent/me?view=standing`, `POST /v1/agent/register`, `GET
+/v1/memory/list?domain=…&limit=…&offset=…&provider=beast-sage&sort=newest&status=committed` (paged),
+`GET /v1/dashboard/settings/{recall,memory-mode,boot-instructions}`, `GET /v1/embed/info`,
+`POST /v1/memory/submit`, `POST /v1/memory/links`, `POST /v1/memory/pre-validate`; `GET
+/v1/dashboard/health` is operator-only. Fixtures: `beast/sage-recall-wire.json` (shapes) +
+`beast/sage-recall-wire.log` (raw bytes).
+
+> **Reproduction note:** the capture proxy must sit in front of `SAGE_API_URL`, but the beast client
+> **refuses to wire a node it did not start** (it compares the listener PID against
+> `~/.sage-beast/node.pid` and logs *"serving a node we did NOT start"*). Set
+> `BEAST_SAGE_TRUST_NODE=1` for the capture session, or the `sage_*` tools stay absent and no recall
+> traffic flows. With the flag unset the proxy still sees the startup/registry/dashboard traffic but
+> **no** `/v1/memory/query`.
+
+---
+
+## 7b. Remaining open questions
+
+- **Federation** — `scope`/`federated`/`federate_chains` params exist; the cross-node wire was not
+  exercised (a single-node recall was captured).
+- **`filter_note` / `recall_mode` / `semantic_degraded` derivation** — these tool-envelope fields are
+  client-side; the exact conditions that produce each `recall_mode` value were not observed.
+- **The ordering rule** — wire `results[]` carries no similarity score; rank is array position only,
+  and the node's sort was not separately observed.
 - **Fitness aggregate / ratchet** — only per-task `reflect` observed (§4).
 - **Curator decision logic** — banner-described (§5).
-- **Federation** — `scope`/`federated` params exist; cross-node recall not exercised here.
 - **Commit-vs-drop after a turn** — the staging contract is observed; the exact commit trigger
   (what "the turn verifies" means operationally) is not.
 
@@ -185,5 +283,6 @@ Observed in a running session (this one), the beast layer is wired through hooks
 
 ## 8. Fixtures
 
-`beast/sage-recall-envelope.json` (live recall request+response), `beast/remember-fact.json` (M0
-staging), `beast/startup-banner.txt` (feature toggles), `beast/beast-sage-flags.json` (env wiring).
+`beast/sage-recall-envelope.json` (live recall request+response, **tool** envelope), `beast/remember-fact.json` (M0
+staging), `beast/startup-banner.txt` (feature toggles), `beast/beast-sage-flags.json` (env wiring),
+`beast/sage-recall-wire.json` + `beast/sage-recall-wire.log` (the **wire** RPC, captured via proxy).

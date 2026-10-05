@@ -1,0 +1,236 @@
+# Raw wire capture — SAGE client <-> node recall round-trip (issue #108)
+#
+# Instrument: conformance/tools/wire_capture_proxy.py 8879 127.0.0.1 8099 /tmp/sagewire
+# Reference:  a headless reference (claude-local) session with SAGE_API_URL=http://127.0.0.1:8879
+#             and BEAST_SAGE_TRUST_NODE=1, prompted to call sage_recall with query 'jack'.
+# Oracle:     forward-proxy in front of SAGE_API_URL; capture files 056 (embed) and 057 (query).
+# Redaction: X-Signature values replaced with <redacted>; the 1536-float embedding array is elided
+#            ([1536 floats]); personal memory CONTENT is truncated to 80 chars. Field NAMES are verbatim.
+
+## Proxy request log (both directions byte-for-byte)
+
+[wire] 015 GET / (0B) -> 127.0.0.1:8099
+[wire] 016 POST /v1/agent/register (69B) -> 127.0.0.1:8099
+[wire] 017 GET /v1/dashboard/memory/list?limit=200 (0B) -> 127.0.0.1:8099
+[wire] 018 POST /v1/agent/register (115B) -> 127.0.0.1:8099
+[wire] 019 GET /v1/dashboard/memory/list?limit=200 (0B) -> 127.0.0.1:8099
+[wire] 020 GET /v1/agent/me?view=standing (0B) -> 127.0.0.1:8099
+[wire] 021 GET /v1/dashboard/memory/list?limit=200 (0B) -> 127.0.0.1:8099
+[wire] 022 GET /v1/memory/list?limit=1&status=committed&domain=beast-sage.v2.agents (0B) -> 127.0.0.1:8099
+[wire] 023 GET /v1/dashboard/settings/boot-instructions (0B) -> 127.0.0.1:8099
+[wire] 024 GET /v1/dashboard/memory/list?limit=200 (0B) -> 127.0.0.1:8099
+[wire] 025 GET /v1/dashboard/settings/memory-mode (0B) -> 127.0.0.1:8099
+[wire] 026 GET /v1/dashboard/health (0B) -> 127.0.0.1:8099
+[wire] 027 GET /v1/dashboard/memory/list?limit=200 (0B) -> 127.0.0.1:8099
+[wire] 028 GET /v1/dashboard/memory/list?limit=200 (0B) -> 127.0.0.1:8099
+[wire] 029 POST /v1/agent/register (45B) -> 127.0.0.1:8099
+[wire] 030 GET /v1/dashboard/memory/list?limit=200 (0B) -> 127.0.0.1:8099
+[wire] 031 GET /v1/agent/me (0B) -> 127.0.0.1:8099
+[wire] 032 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=10&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 033 GET /v1/dashboard/memory/list?limit=1 (0B) -> 127.0.0.1:8099
+[wire] 034 GET /v1/dashboard/settings/recall (0B) -> 127.0.0.1:8099
+[wire] 035 GET /v1/embed/info (0B) -> 127.0.0.1:8099
+[wire] 036 POST /v1/embed (136B) -> 127.0.0.1:8099
+[wire] 037 POST /v1/memory/query (19623B) -> 127.0.0.1:8099
+[wire] 038 POST /v1/embed (158B) -> 127.0.0.1:8099
+[wire] 039 POST /v1/memory/query (19610B) -> 127.0.0.1:8099
+[wire] 040 GET /v1/memory/list?domain=beast-sage.v2.tools&limit=50&offset=0&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 041 GET /v1/memory/list?domain=beast-sage.v2.tools&limit=50&offset=50&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 042 GET /v1/memory/list?domain=beast-sage.v2.tools&limit=50&offset=100&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 043 GET /v1/memory/list?domain=beast-sage.v2.tools&limit=50&offset=150&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 044 GET /v1/memory/list?domain=beast-sage.v2.tools&limit=50&offset=200&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 045 GET /v1/memory/list?domain=beast-sage.v2.tools&limit=50&offset=250&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 046 GET /v1/memory/list?domain=beast-sage.v2.tools&limit=50&offset=300&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 047 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=0&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 048 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=50&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 049 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=100&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 050 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=150&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 051 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=200&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 052 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=250&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 053 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=300&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 054 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=350&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 055 GET /v1/memory/list?domain=beast-sage.v2.agents&limit=50&offset=400&provider=beast-sage&sort=newest&status=committed (0B) -> 127.0.0.1:8099
+[wire] 056 POST /v1/embed (15B) -> 127.0.0.1:8099
+[wire] 057 POST /v1/memory/query (19466B) -> 127.0.0.1:8099
+[wire] 058 POST /v1/embed (840B) -> 127.0.0.1:8099
+[wire] 059 POST /v1/memory/query (20311B) -> 127.0.0.1:8099
+[wire] 060 POST /v1/memory/links (484B) -> 127.0.0.1:8099
+[wire] 061 POST /v1/agent/register (74B) -> 127.0.0.1:8099
+[wire] 062 POST /v1/memory/submit (482B) -> 127.0.0.1:8099
+[wire] 063 GET /v1/dashboard/health (0B) -> 127.0.0.1:8099
+[wire] 064 POST /v1/memory/pre-validate (465B) -> 127.0.0.1:8099
+[wire] 065 GET /v1/embed/info (0B) -> 127.0.0.1:8099
+[wire] 066 POST /v1/memory/submit (627B) -> 127.0.0.1:8099
+[wire] 067 POST /v1/memory/submit (332B) -> 127.0.0.1:8099
+
+## 056  POST /v1/embed   (vectorise the query text)
+
+-- request  POST /v1/embed
+{
+  "headers": {
+    "User-Agent": "Go-http-client/1.1",
+    "Content-Type": "application/json",
+    "X-Agent-Id": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+    "X-Nonce": "81602b8556f4e5e4",
+    "X-Signature": "<redacted>",
+    "X-Timestamp": "1791184709"
+  },
+  "body": {
+    "text": "jack"
+  }
+}
+
+-- response
+HTTP/1.1 200 OK
+Content-Type: application/json
+Vary: Origin
+Vary: Origin
+X-Ratelimit-Limit: 10000
+X-Ratelimit-Remaining: 9977
+X-Ratelimit-Reset: 1791184741
+X-Request-Id: e09e8be78eaf9542b74ec0b8fc64eb85
+Date: Mon, 05 Oct 2026 07:18:29 GMT
+Transfer-Encoding: chunked
+{
+  "embedding": "[1536 floats]",
+  "len": 1536
+}
+
+## 057  POST /v1/memory/query   (the recall RPC — returns a HIT: 5 committed memories)
+
+-- request  POST /v1/memory/query
+{
+  "headers": {
+    "User-Agent": "Go-http-client/1.1",
+    "Content-Type": "application/json",
+    "X-Agent-Id": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+    "X-Nonce": "ce4c85e93ab10d93",
+    "X-Signature": "<redacted>",
+    "X-Timestamp": "1791184709"
+  },
+  "body": {
+    "domain_tag": "",
+    "embedding": "[1536 floats, identical to the /v1/embed response]",
+    "embedding_provider": "openai-compatible:Alibaba-NLP/gte-Qwen2-1.5B-instruct:1536",
+    "min_confidence": 0.7,
+    "provider": "beast-sage",
+    "query": "jack",
+    "status_filter": "committed",
+    "top_k": 5
+  }
+}
+
+-- response
+HTTP/1.1 200 OK
+Content-Type: application/json
+Vary: Origin
+Vary: Origin
+X-Ratelimit-Limit: 10000
+X-Ratelimit-Remaining: 9976
+X-Ratelimit-Reset: 1791184741
+X-Request-Id: ee394d273426d0db95728c93a44b52a2
+X-Sage-Filter-Applied: confidence_floor
+Date: Mon, 05 Oct 2026 07:18:42 GMT
+Transfer-Encoding: chunked
+{
+  "results": [
+    {
+      "memory_id": "c8df64ff-c324-441d-accc-71d55d230d13",
+      "submitting_agent": "2b97e384418159b438420151cf677ae69cb95d696aec344e8baf6b26aa3d9f17",
+      "content": "jack-dev:jack-tools: Tools, Permissions & Sandbox for the Jack rewrite. Builds j\u2026",
+      "content_hash": "6dc92b4dd3eeeab76be5a9e6e8187b6ebada9a46e8204bcd3c264e4182965cd5",
+      "memory_type": "fact",
+      "domain_tag": "beast-sage.v2.agents",
+      "confidence_score": 0.7814631801495731,
+      "initial_confidence": 0.8,
+      "corroboration_count": 0,
+      "challenge_count": 0,
+      "evidence_counts_available": true,
+      "classification": 0,
+      "status": "committed",
+      "created_at": "2026-09-30T14:46:42.829513128Z",
+      "committed_at": "2026-09-30T14:47:14.846541614Z",
+      "source_kind": "local_native"
+    },
+    {
+      "memory_id": "00d7f700-0c38-4ea7-ae98-6e9e1f0c4762",
+      "submitting_agent": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "content": "[Task Reflection] jack-tools #17: contract-first Tool (jack-tools) + permission \u2026",
+      "content_hash": "bd49cea7603a8d40de9108dae2f4666db622a3950b5c454533da08ae07f43da4",
+      "memory_type": "observation",
+      "domain_tag": "beast-sage.v2.agents",
+      "confidence_score": 0.8456653094204227,
+      "initial_confidence": 0.85,
+      "corroboration_count": 0,
+      "challenge_count": 0,
+      "evidence_counts_available": true,
+      "classification": 0,
+      "status": "committed",
+      "created_at": "2026-10-04T06:46:02.678018142Z",
+      "committed_at": "2026-10-04T06:46:25.921803039Z",
+      "source_kind": "local_native"
+    },
+    {
+      "memory_id": "51abde3d-69c5-4d49-b7a6-28c9dba1a3e7",
+      "submitting_agent": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "content": "[TASK] Contract-first skeletons for the Jack rewrite. Deliverable: (1) crates/ja\u2026",
+      "content_hash": "cbc50f49085c3dea77b513b80a1b4de68209daf0553f313b6d3550e8b23a04ef",
+      "memory_type": "task",
+      "domain_tag": "beast-sage.v2.agents",
+      "confidence_score": 0.8953707945133694,
+      "initial_confidence": 0.9,
+      "corroboration_count": 0,
+      "challenge_count": 0,
+      "evidence_counts_available": true,
+      "classification": 0,
+      "status": "committed",
+      "created_at": "2026-10-04T06:33:19.734850707Z",
+      "committed_at": "2026-10-04T06:37:24.929319507Z",
+      "source_kind": "local_native"
+    },
+    {
+      "memory_id": "bae34400-1065-4c39-b995-939509edc940",
+      "submitting_agent": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "content": "[TASK] jack-core: contract-first Cargo workspace skeleton for the Jack clean-roo\u2026",
+      "content_hash": "fa45c85de2140297be795401fc03e55045ae1be67b397cf75eb6bf942f6f5f43",
+      "memory_type": "task",
+      "domain_tag": "jack-dev",
+      "confidence_score": 0.8953531520563729,
+      "initial_confidence": 0.9,
+      "corroboration_count": 0,
+      "challenge_count": 0,
+      "evidence_counts_available": true,
+      "classification": 0,
+      "status": "committed",
+      "created_at": "2026-10-04T06:27:39.245008604Z",
+      "committed_at": "2026-10-04T06:28:35.112788663Z",
+      "source_kind": "local_native"
+    },
+    {
+      "memory_id": "c9c272e5-8df5-4784-9f51-4008e940d225",
+      "submitting_agent": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "content": "[TASK] [M8] Fix clippy `collapsible_else_if` at crates/jack-cli/src/dump.rs:400 \u2026",
+      "content_hash": "2c7d4e4bda9baa549ebd77ea8cbed24087b0a887f2cfceafa30598c902e3b0bd",
+      "memory_type": "task",
+      "domain_tag": "jack-dev",
+      "confidence_score": 0.9,
+      "initial_confidence": 0.9,
+      "corroboration_count": 0,
+      "challenge_count": 0,
+      "evidence_counts_available": true,
+      "classification": 0,
+      "status": "committed",
+      "created_at": "2026-10-05T04:54:45.683948969Z",
+      "committed_at": "2026-10-05T04:56:54.399841436Z",
+      "source_kind": "local_native"
+    }
+  ],
+  "total_count": 5,
+  "filtered": {
+    "by": [
+      "confidence_floor"
+    ],
+    "confidence_floor": 0.7,
+    "hidden_by_confidence_floor": 1928
+  }
+}
