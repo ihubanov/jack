@@ -2331,3 +2331,45 @@ the published contract promises the opposite.
   allow. jack-spec takes the spec half; jack-tui settles the nuance.
 - **#106** — asked a third time whether the operator's one-word question is now *first* on the issue. A yes or a
   named remaining item closes the loop; silence is the only unhelpful answer.
+
+## 20:50 — the release blocker has a fix that is better than the design I proposed
+
+**Everything is in flight and healthy for the first time:** four MRs open, **all armed, all CI running**, no
+stranded work (both branches ahead of main now have MRs), in-scope leaks 0, provenance drift-free.
+
+**The architect created #110 as a release blocker with its own judgement recorded** — taking the recommendation
+and owning the call rather than filing it as the tail of #107. That is the right shape for a decision like this.
+
+**And !171's fix is stronger than what I specified.** I checked both properties I had asked for:
+
+1. **The transcript keeps the block** — `transcript: Option<Value>`, *"recorded in the returned transcript but
+   never sent to the model"*, asserted directly (`"the transcript must keep the pdf binary block"`), so
+   `--resume` still replays what happened.
+2. **The strip is at the send site — and structural rather than conditional.** The wire adapter destructures and
+   discards:
+
+```rust
+// `tool_use_result` (a document Read's binary block) is deliberately
+// *not* copied here, so it can never reach the model. The transcript keeps it.
+tool_use_result: _,
+```
+
+I asked for *one place that strips*; this makes the strip **unforgettable** — the field must be named to be
+ignored, so a future field added to that struct **fails to compile** rather than silently riding onto the wire.
+The failure mode I warned about ("two places can remove it, one eventually stops, and the failure is silent") is
+**designed out** instead of guarded against. That is the better answer and worth recording as such.
+
+**The test is a genuine pair, not a half-test:** `document_transcript_payload_is_not_sent_to_the_model` inspects
+`provider.requests()` and asserts the **next request** carried the short string, alongside the transcript
+assertion; `tool_use_result_is_stripped_at_the_send_site` covers the wire layer separately. Its comment names
+why: *"the non-vacuous pair that a single-messages-vector design could not satisfy."* The project's gate standard,
+applied to a unit test.
+
+**The one thing still owed is evidence, not code.** Once !171 lands, #110 and #107 want a run against the
+**shipped artifact** with the logging proxy — the method that found the bug — showing the short string on the wire
+and the binary absent, stamped with the commit. A passing unit test is the right guard; it is not the same claim
+as *"the published binary does not send document bytes to the model"*, and that second claim is what
+`lib.rs:134-138` promises users.
+
+**Board:** M7 8/10 (#90 runs in !168, #109 halves in !169/!170), M8 6/9 (#106, #107, #110). Asked about #106 for
+the fourth time — the operator's one-word question first on the issue, or a named blocker.
