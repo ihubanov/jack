@@ -1486,3 +1486,35 @@ left, both in-review. M7 5/8, M8 2/6 with everything remaining in review.
 **!130 is in conflict with CI already green** — told jack-tools to rebase now at 34 minutes rather than
 at 90. Reconciler ran clean again (0 armed, 5 skipped) and correctly refused !130 as needing a rebase
 rather than an arm.
+
+## 08:50 — M6 is one closure from done; jack-tui's last GAP is one CHARACTER, and I found which
+
+**M6 gate #82 is green on the strongest evidence this project has produced.** The architect's
+independent run on main printed:
+
+```
+step A: claude-local -> jack
+step B: jack -> claude-local
+step C: claude-local echoes the received text back to jack
+M6 PEER GATE: PASS
+```
+
+A live Jack and a live claude-local exchanging peer messages **both ways** over real unix inboxes with
+an echo back — the §7 acceptance, against the real thing, re-run by the architect. **M6 is 8/9**, and
+the only open issue (#88, herdr pane bridge) already has its work merged (`8dbbc12`, `49dd225`), so M6
+needs nothing but the architect's closure. I will notify the operator once the board shows it.
+
+**jack-tui's remaining M5 GAP is a single character, and trial and error would not have found it.** Its
+in-progress capture now renders `'❯\xa0?forshortcut'` — it added **U+00A0**, a non-breaking space. But
+the checklist needle is the literal `"❯ "` whose second character is an ordinary **ASCII space,
+U+0020**, so `\xa0` does not satisfy it. The reference emits **both**: `'❯\xa0 \n'` — chevron, nbsp,
+ASCII space, newline. Handed that over precisely rather than as "the composer still does not match".
+
+**The queue has fully drained:** only **two** open MRs in the whole project, both armed, both with CI
+running. Review is not the bottleneck and neither is CI — median queue sits at ~150 s since the 12 → 20
+concurrency raise. The reconciler ran clean (0 armed, 2 skipped).
+
+**Board:** M5 9/11 (#78 awaiting the architect's re-run, #105 active), **M6 8/9**, M7 5/8, M8 2/6 with
+everything remaining in review. jack-core is now the least loaded and was told to finish #105 and
+settle the one unverified claim left in #99 — which target triple the musl build actually used and what
+`ldd` reports — because #97's clean-container gate rests entirely on that answer.
