@@ -22,16 +22,20 @@ bash ops/m8-clean-container-gate.sh
 
 From a clean checkout of the jack repo. The architect re-runs exactly this and nothing else. It:
 
-1. resolves a container engine (`docker`, else `podman`), a stock base image, and the **#99
-   release artifact** (§3);
-2. records the artifact's SHA-256 and the base image's **resolved digest**;
-3. runs ONE container built from that image, with **no host filesystem mounted except a scratch
+1. resolves a container engine (`docker`, else `podman`), a stock base image, the **#99 release
+   artifact** (§3), and the **model endpoint**;
+2. **pre-flights the endpoint (A0):** `M8_GATEWAY_URL`/`ANTHROPIC_BASE_URL` must be **set** and
+   **reachable** (TCP connect). An unset or dead endpoint is a hard `FAIL` **before any container
+   run** — the gate never runs a turn that cannot have happened (the #106 lesson);
+3. records the artifact's SHA-256 and the base image's **resolved digest**;
+4. runs ONE container built from that image, with **no host filesystem mounted except a scratch
    directory holding the artifact** — no toolchain, no cargo cache, no bind of the host's
    `$HOME`/`PATH`;
-4. inside that container: **proves cargo/rustc/rustup are absent** (§2), extracts the tarball,
+5. inside that container: **proves cargo/rustc/rustup are absent** (§2), extracts the tarball,
    runs the artifact's own installer, then runs the **installed** `jack` by PATH — `jack --version`
-   plus one real `-p` turn that must echo a fresh nonce minted by the runner;
-5. on the host, evaluates the recorded probe + outputs against the assert set (§5) and prints
+   plus one real `-p` turn that must echo a fresh nonce minted by the runner (the container also
+   refuses a blank endpoint var: it exits 31 rather than run a silent no-op);
+6. on the host, evaluates the recorded probe + outputs against the assert set (§5) and prints
    `M8 CLEAN-CONTAINER GATE: PASS` or `FAIL: <first failing assertion>`. Exit 0 = PASS.
 
 | Var | Default | Meaning |
@@ -40,8 +44,9 @@ From a clean checkout of the jack repo. The architect re-runs exactly this and n
 | `JACK_ARTIFACT_URL` | — | if set and `JACK_ARTIFACT` unset, `curl` the tarball to scratch |
 | `M8_IMAGE` | `debian:bookworm-slim` | stock base image; its **resolved digest** is recorded and judged against |
 | `CONTAINER_ENGINE` | auto (`docker`, else `podman`) | the engine the architect re-runs with |
-| `M8_GATEWAY_URL` | `$ANTHROPIC_BASE_URL` | gateway for the one real `-p` turn |
-| `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | inherited | passed into the container for the turn |
+| `M8_GATEWAY_URL` | `$ANTHROPIC_BASE_URL` | model endpoint for the one real `-p` turn; **must be set AND reachable** (A0) |
+| `ANTHROPIC_BASE_URL` | *(required if `M8_GATEWAY_URL` unset)* | model endpoint; **must be set AND reachable** (A0) |
+| `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | inherited | passed into the container for the turn |
 | `M8_GATE_TIMEOUT` | `240` | seconds for the container run |
 | `M8_PREFIX` | `/work/prefix` | install prefix handed to the artifact's installer |
 
@@ -56,6 +61,21 @@ and echoes no nonce (§5.1), and both are rejected.
 container engine; no gateway): it crafts an artifact whose `jack` passes the static-ELF check but
 whose run shells out to `cargo`, runs the full gate against it, and exits 0 **iff the gate FAILS
 it for the right reason** (§5.1).
+
+**Endpoint pre-flight (A0, the #106 lesson).** A redaction that moves an endpoint into an env var
+nothing supplies can leave a gate reporting PASS over a run that did nothing. The gate therefore
+refuses to run at all unless the endpoint is **set** and **reachable**:
+
+```
+FAIL: no model endpoint: set M8_GATEWAY_URL or ANTHROPIC_BASE_URL to the gateway base URL.
+      Refusing to run a turn against an unset endpoint -- that would be a silent no-op, not a PASS
+FAIL: model endpoint gw.internal:9510 (from 'http://gw.internal:9510') is SET but UNREACHABLE:
+      [Errno 111] Connection refused. Refusing to run a turn that cannot have happened
+```
+
+The container independently refuses a blank `ANTHROPIC_BASE_URL` (exit 31) rather than run the
+turn, and **A5 makes a missing nonce a hard FAIL** — a turn that never executed cannot pass. All
+three are exercised by `--self-test`.
 
 ---
 
@@ -120,6 +140,7 @@ violation is a **FAIL, never a skip** (this is where the gate and #99 are couple
 | install | `PREFIX=<prefix> sh <install.sh>` | `out/install.txt` |
 | resolve | `command -v jack` (PATH, after install) | `out/jack.path` |
 | version | `jack --version` | `out/version.txt` |
+| endpoint guard | `[ -n "$ANTHROPIC_BASE_URL" ]` else `exit 31` | `out/endpoint.txt` |
 | turn | `jack -p "<prompt with fresh nonce>"` | `out/turn.txt`, `out/turn.err` |
 | sentinel | `echo OK` | `out/ran` |
 
@@ -129,6 +150,10 @@ violation is a **FAIL, never a skip** (this is where the gate and #99 are couple
 
 Nonce is `M8-<secrets.token_hex(6)>`, minted per run; `sha256` is the artifact digest.
 
+- **A0 — endpoint set and reachable.** Exactly one of `M8_GATEWAY_URL`/`ANTHROPIC_BASE_URL` is
+  non-empty, and a TCP connection to its host:port succeeds **before any container run**. Unset or
+  unreachable is a hard FAIL (no silent no-op); the container's own blank-var guard (exit 31) is a
+  second line of defence.
 - **A1 — artifact.** `JACK_ARTIFACT` exists, is non-zero bytes, is a readable tar, and contains
   a `jack` file and an install script; its SHA-256 `sha256` is recorded. **A 0-byte or absent
   artifact FAILS.** (This is the M5 zero-byte-capture lesson made an assertion.)
@@ -139,12 +164,13 @@ Nonce is `M8-<secrets.token_hex(6)>`, minted per run; `sha256` is the artifact d
 - **A4 — installed.** `out/install.txt` exists (the installer ran), `out/jack.path` resolves to a
   path, and `out/version.txt` matches `^jack .+`. The runner runs the **installed** binary via
   PATH, never the extracted path.
-- **A5 — one real turn.** `out/ran` contains `OK` and `out/turn.txt` contains the fresh nonce.
-  Only a real model call to the gateway can produce it.
+- **A5 — one real turn.** `out/ran` contains `OK` **and** `out/turn.txt` contains the fresh nonce.
+  Only a real model call to the asserted endpoint can produce it. A **missing nonce is a hard
+  FAIL, never a skip** — if the turn never executed, the gate fails here.
 - **A6 — provenance of the run.** The base image's resolved **digest** and the engine version are
   printed in the verdict; both are recorded so the architect can reproduce.
 
-PASS = A1–A6. Failure prints the first miss plus the offending recorded line and the scratch
+PASS = A0–A6. Failure prints the first miss plus the offending recorded line and the scratch
 paths (kept on failure) so the architect can cite the observation.
 
 ### 5.1 Negative control — proving the FAILURE branch
@@ -202,9 +228,10 @@ mirrored in CI via `--self-test` (no container needed).
 - **One libc.** The container is `debian:bookworm-slim` (glibc userspace, for the installer's
   `sh`); the jack binary is asserted static (no libc at run time), but **no musl/alpine base and
   no other libc/distro** is exercised.
-- **No cross-compile unless demonstrated.** The gate proves the *artifact* runs without a
-  toolchain; it does **not** demonstrate cross-compilation, nor that a native build equals the
-  shipped one.
+- **No cross-compilation was exercised (say it plainly).** The gate proves the *artifact* runs
+  without a toolchain; it does **not** cross-compile anything, does not use a cross toolchain or
+  foreign target, and does not compare a native build to the shipped one. Whether the artifact was
+  cross-compiled is neither asserted nor demonstrated.
 - **No OS matrix.** No macOS, no Windows, no other Linux distro/architecture; Linux only.
 - **No toolchain absence beyond this container.** It proves *this* stock image lacks
   cargo/rustc; it does not audit the artifact for shelling out to other build tools, nor scan for
