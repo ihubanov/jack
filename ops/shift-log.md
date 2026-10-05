@@ -2207,3 +2207,32 @@ be mistaken for a statement about a tree it never saw. Gave jack-tools the same 
 
 **Board:** M7 **8/10** (#94 and #108 closed — only #90 and #109 open), M8 6/8. **In-scope leaks: 0.** The
 conditional-green note landed as `b19ce87`. CI almost idle at 1 running.
+
+## 18:50 — installer fix verified by running it; and my own first test proved nothing
+
+**!166 fixes the installer the right way**, and I ran it rather than reading the diff. `require_base_url()` is
+now a function called **only on the network path**, with a comment naming #97's clean-container path — that is
+"check the value where it is consumed", implemented rather than worked around. Four cases under `env -i`:
+
+| case | result |
+|---|---|
+| sibling binary, **no** `JACK_BASE_URL` (the break) | **installs** — `installed jack 0.1.0-fake to …/bin/jack` |
+| same layout, **main's** `install.sh` | fails `no package base URL` — confirms the fix is what changed |
+| **no** sibling, `--version v0.1.0`, no base URL | **fails loudly** — the guard is reachable, not dead code |
+| no sibling, no `--version` | correct `no binary found next to this script` message |
+
+**My first network-path test was worthless and looked like a pass.** I passed `--version v0.1.0` while a
+sibling binary was still present, so install.sh used the sibling and `require_base_url()` was never reached —
+a clean exit that said nothing about the network path. Only after removing the sibling did I learn the guard
+still fires. That is the same trap as the vacuous gates, in my own method this time: **a test that cannot
+reach the code it claims to exercise reports success either way.** Recorded it on !166 and passed it to
+jack-tools as a constraint for #90's negative run — assert the gate *reached* the recall, not merely that it
+exited non-zero, because an exit code can come from anywhere.
+
+**Sequencing is clean and I told the architect not to disturb it:** !163 is rebased, CI running, armed — it
+lands itself. !164's `install-smoke` stays red until !166 merges because its failure *is* that bug; it needs a
+rebase afterwards and nothing else. Nobody should "fix" !164 by setting `JACK_BASE_URL`.
+
+**Board:** M7 **8/10** (#90, #109), M8 6/8 (#106, #107), **in-scope leaks 0**, provenance drift-free, three
+MRs open and all armed. Still owed from the architect: #97's re-run after !166 **with the commit named in the
+closure note**, and #106 reduced so the operator's one question is the first thing a reader sees.
