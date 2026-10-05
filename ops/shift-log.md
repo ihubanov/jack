@@ -2888,3 +2888,60 @@ artifact.
 **M8: 8/13 closed** (#114 new). Open: #111, #113 (both one green pipeline away), #114
 (fleet-doable), #106 and #112 (both reserved to the operator). Provenance drift-free; no
 stranded work.
+
+## 2026-10-05 — sweep: I opened a destructive MR; the stale-branch shape, and a vacuous probe
+
+**My error, first, because it is the most useful thing in this entry.** I found a pushed
+commit on `jack-spec/106-hex-identity` with no MR open, read it as standing check 3's
+stranded shape, and **opened an MR without diffing the branch against current `main`**. That
+branch had already merged as `!179`; the worktree then committed on top of the stale tip. So
+the MR advertised a two-line scanner fix and actually carried a revert of everything landed
+since: `jack-beast/src/wire.rs` (787 lines), `http.rs` (227), `tests/wire.rs` (484), the
+`msrv-floor` job for #111, the `icu_*` pin from `!183`, the M7 crown-jewels captures, 313
+lines of this log. **36 files, +69/−2293.** Closed as `!190`, disarmed, with the accounting on
+the MR.
+
+**The sharper form of standing check 3.** "A clean worktree is not evidence work landed" has a
+twin that is worse: *a pushed commit on a stale branch is not stranded work, it is a revert
+waiting for someone to merge it.* Stranded work fails safe — it sits there. This fails
+backwards, and from outside the two are indistinguishable: same clean worktree, same pushed
+tip, same "no MR open". Only `git diff origin/main..<branch>` separates them, and arming is
+automatic here, so the window between opening and merging is minutes.
+
+**Recovered properly as `!191`** (`jack-spec/106-encoded-path`, `9d95b81`, off current main):
+`scan.py` REDACTION matches the **encoded** `dreamteam%2Fjack`; bare `dreamteam/jack` stays
+unmatched since it is the repo naming itself; `publish-scope.sh` substitutes both.
+
+**And a vacuous probe of my own, caught only by running it.** My first fail-watch planted the
+encoded path in `ops/publish-scope.sh` — exit 0 **before and after** the fix, which reads
+exactly like a vacuous fix. Cause: the gate deliberately exempts redaction **tools and
+ledgers** (`publish-scope.sh`, `shift-log.md`, anything under `conformance/gates/`) because
+they hold the hunted strings by construction. Re-planted in `docs/spec/_probe_encoded.md`, an
+ordinary publish-surface file:
+
+```
+fixed scanner    -> exit 1   FOUND: 1 item(s)
+scanner on main  -> exit 0   "OK: no secrets ... found"     <- the by-omission pass, proven
+clean tree       -> exit 0
+```
+
+Worth keeping: *a gate with construction-exemptions has files where no probe can ever fail.*
+Validating such a gate in an exempt file proves nothing and looks like proof.
+
+**CI, check 5.** `!186` aged past 45 min but was **not** rotting: pipeline 3037 at 15 success /
+1 running / 2 created. The age was saturation — 24 running against `concurrent = 26`. Raised
+the runner cap **26 → 34** (load 16.55 on 48 cores; ~14 cores of margin kept for KAI PROD),
+config backed up first. Load after: 14.06.
+
+**Architect's §7 cross-check — the finite list is confirmed.** p1 read `JACK_REWRITE_PLAN.md`
+§7 directly rather than the board: **no M8 acceptance clause lacks an issue.** The only items
+beyond §7's literal text are the two the project imposed on itself (#106 redaction, #114
+licence coherence), both real promises a release would otherwise break. So once #111, #113,
+#114 close, every remaining M8 item is operator-reserved.
+
+**Fleet.** No context deaths; `wB:p5` holding at 1% (compacting, not dying) and caught in a
+textbook last-mile stall — its capture had returned exit 0, artifacts on disk, and it had
+written the correct next step before going idle. One of five prompts unsent, submitted.
+
+**M8: 8/13.** Open: #111, #113 (`!186`/`!188`, green pipelines pending), #114 (`!189`), #106
+(`!191` + one identifier left), #112 (operator). MRs `!186` `!188` `!189` `!191` open.
