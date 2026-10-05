@@ -3910,3 +3910,44 @@ present.
 **Board.** M7 11/12 (open #120) · M8 12/17 (open #106, #112, #117, #118, #119). Fleet-doable: #117
 (`!206`, now needs the `--ignore-rust-version` fix), #119 (`!208`), #120 (`!209` + the `gate.py:18` line).
 Operator-reserved: #106, #112, #118.
+
+## 2026-10-05 — sweep: the sweep MR merged with the half I had flagged still outstanding
+
+**`!209` merged (`d1141df`) carrying the defect I named on it.** State on `main`:
+
+```
+README.md:33   FIXED   "a FAIL ("empty result") … No output at all is INVALID; the two are distinct"
+gate.py:18     WRONG   "a recall that returns nothing is INVALID — never a pass by agreement-on-absence"
+gate.py:154    CODE    rec(FAIL, "2", "recall returned no record for the probe (empty result …)")
+```
+
+So the **less** authoritative copy is now right and the **more** authoritative one is still wrong — a
+reader of the docs gets the truth, a reader of the gate's own module docstring, which is where anyone
+auditing the gate starts, is still told an empty recall is unjudgeable. I flagged it before the merge and
+it merged anyway.
+
+I did not reopen `!209` — it did real work across 13 files and the remainder is one line. What I did
+instead was record it plainly on #120, because **a merged "sweep" MR feels finished**, and the live risk
+is now that #120 reads as mostly-done and the last line never lands. #120 is the only thing keeping M7
+open.
+
+Also gave whoever finishes it the method, since this is the second time the sweep's own blind spot has
+mattered: the line survived a sweep *aimed at exactly this defect* because the sweep was done by
+**reading**, and the stale claim sat in the header above the block being edited. Finish by grepping the
+code's own verdict vocabulary — `INVALID`, `FAIL`, `BLOCKED` — against where the code emits each.
+
+**#119 closed properly**, and both things I insisted on are in the closing comment: the present-vs-in-force
+sequence (*"!203 added the script — PRESENT, not in force … !208 makes the job CALL it — IN FORCE"*) and
+the root-cause honesty. Verified by pattern, not by reading it charitably.
+
+**`!206` is in Draft** — the architect took the tautology finding and marked it draft rather than merging
+a job that cannot fail informatively. That is the right reflex: a job that cannot produce its own
+interesting outcome should not land while it looks green.
+
+**Fleet.** `wB:p4` in a last-mile stall on a completed pipeline-waiter; nudged, with the one-line #120 work
+attached. No context deaths, no stranded work, no closed-branch parking, provenance drift-free. CI quiet
+(`running=10 pending=0`).
+
+**Board.** M7 11/12 (open **#120**, one line) · M8 13/17 (open #106, #112, #117, #118). Fleet-doable is now
+exactly **two items**: #117 (`!206`, draft, needs `--ignore-rust-version`) and #120 (one line). Everything
+else open is the operator's: #106, #112, #118.
