@@ -4134,3 +4134,43 @@ completed background command; told it the result is in hand.
 
 **Board.** M0–M7 closed. M8 13/18 (#121 new). Open: #106, #112, #117, #118 (**operator**) and #121
 (**architect**, and the only one that can close without an answer).
+
+**Addendum (same sweep): the model gateway's upstream is down — #121 is blocked on infrastructure.**
+
+The architect's #121 gate re-run got as far as **installing and running the binary**, then its live `-p`
+turn died on a 504. Measured:
+
+```
+GET  /v1/models            -> 200   Qwen3.5-397B, Qwen3-Coder-480B, Gemma-4-31B listed
+POST /v1/chat/completions  -> 504 Gateway Time-out (nginx/1.24.0)
+POST /v1/messages          -> 504 {"detail":"Upstream service is unavailable"}
+```
+
+On the host: nginx up on `:9510`/`:9501`; the only locally-running vLLM is the **gte embedding** model
+(hence `:9501` healthy); the GPU is an **NVIDIA A2, 15 GiB, 0% utilisation** — incapable of hosting a 397B
+model. So `/v1/models` is answered from the gateway's own configuration while completions proxy to a
+**remote backend that is down**.
+
+**Not touched.** The gateway and its upstream are outside this repo and outside the runner host. No
+restart, no reconfiguration. Reviving that backend is the operator's call.
+
+**The methodological catch, which is the part worth keeping.** The architect's health probe was
+`GET / -> 504`. That cannot distinguish *"the root path is not served"* from *"the upstream is down"* —
+this gateway 504s on `/` whatever its health. And `/v1/models` returning **200 is actively misleading**,
+because it is served locally rather than proxied. The architect reached the right conclusion on evidence
+that did not support it, which is luck, and next time the same probe would point the other way.
+**For a proxy, only the request you actually depend on is a health check.**
+
+**What survives:** A1–A4 of the gate are unaffected, and the run reaching "installed and ran the binary"
+is itself evidence the install path works on current `main`. Only A5 — the live turn echoing a nonce — is
+unverified. Told the architect explicitly **not to soften A5**: a gate passing without the live turn is the
+agreement-on-absence failure the gate exists to prevent.
+
+**Redirected to work that needs no gateway:** #121's acceptance point 3, the structural overdue-detector
+(fail when the newest gate evidence predates the newest change to `install.sh`/`bootstrap.sh`/
+`ops/release.sh`/`Cargo.toml`/`licensing/**`). No container, no live turn, and it would have caught both
+occurrences of this staleness.
+
+**Not escalated.** The fleet is not dead — jack-core's MSRV-floor bisect needs no gateway and is running —
+and the operator cannot revive a remote model backend while asleep. It is recorded here and on #121 for
+when they wake.
