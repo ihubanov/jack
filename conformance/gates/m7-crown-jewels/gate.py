@@ -249,6 +249,20 @@ def run_self_test() -> int:
           "negative: empty recall does NOT satisfy the probe (no agreement-on-absence)")
     check(not has_staged('{"type":"result","result":"nothing happened"}'), "negative: absent staging rejected")
 
+    # REACHED-THE-RECALL (an exit code can come from the wrong place). With a STAGED record and a
+    # confirmed-UP embedder, a signed recall returning an EMPTY RESULT must FAIL **at the recall
+    # step** — proving the gate reached it, rather than stopping at SAGE/embed/staging.
+    _rec_meta = {"jack": "target/debug/jack", "gateway": "g", "sage": "s", "sage_up": True,
+                 "beast": True, "embed_up": True, "probe": _full, "p4": "q"}
+    _staged = '{"type":"result","toolUseResult":{"staged":true}}'
+    _empty = evaluate({"record": _staged, "recall": "assistant: (no matching memory)"}, _rec_meta)[1]
+    check(_empty[0] == FAIL and "recall returned no record" in _empty[2] and "empty result" in _empty[2],
+          "negative: staged record + up embedder + EMPTY RESULT => FAIL at the recall step")
+    check("unreachable" not in _empty[2] and "staging" not in _empty[2],
+          "negative: the recall branch was REACHED (not stopped at SAGE/embed/staging)")
+    _hit = evaluate({"record": _staged, "recall": _full}, _rec_meta)[1]
+    check(_hit[0] == PASS, "positive: reached the recall and it returned the probe => PASS")
+
     # Pure-evaluation negatives: an empty store evaluated by evaluate() must be INVALID, NOT parity.
     empty_caps = {k: "" for k in CAPTURE_KEYS}
     meta_down = {"jack": "x", "gateway": "y", "sage": "z", "sage_up": False, "beast": True,
