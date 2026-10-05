@@ -5,8 +5,8 @@
 
 This gate is **stub-proof**: it drives the *built binary* against the live systems and asserts on
 the observed output. It does **not** read `jack` source, so a stub that doesn't really wire the
-crown jewels cannot pass. Each check exits `PASS` / `FAIL` / `BLOCKED` (a missing dependency is
-`BLOCKED`, never a silent pass).
+crown jewels cannot pass. Each check exits `PASS` / `FAIL` / `BLOCKED` / `INVALID` (a missing
+dependency is `BLOCKED`; a check that cannot be judged is `INVALID` — never a silent pass).
 
 ## What it checks (the M7 acceptance)
 
@@ -22,9 +22,10 @@ Check **4** is the point of the gate: a recall/record run must not depend on rea
 
 ## The precondition — INVALID, never "agreement on absence"
 
-A check whose **live side returns nothing** is **`INVALID`**, not a pass. This is deliberate: the
-M5 gate once scored *23 rows PARITY on a zero-byte capture*, because every row was "absent in both"
-— agreement measured against nothing. So here:
+A check that **cannot be judged** is **`INVALID`**, not a pass: an empty transcript, or an
+unreachable dependency with no output to read. (Distinct from a judged `FAIL` — see the last bullet.)
+This is deliberate: the M5 gate once scored *23 rows PARITY on a zero-byte capture*, because every
+row was "absent in both" — agreement measured against nothing. So here:
 
 - An **empty jack transcript** (no `assistant`/`result` frame) invalidates the check.
 - An **unreachable SAGE node** (`SAGE_HEALTH`, default `http://127.0.0.1:8099/health`) invalidates

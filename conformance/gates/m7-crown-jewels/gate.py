@@ -15,8 +15,9 @@ Modes:
                                # the CI job (m7-crown-jewels-report) gates drift with git diff --exit-code
   bash .../run.sh --self-test  # CI-safe: positive AND negative samples incl. a full empty-store run
 
-Outcomes: PASS | FAIL | BLOCKED | INVALID. An empty transcript / unreachable SAGE / a recall that
-returns nothing is INVALID — never a pass by agreement-on-absence.
+Outcomes: PASS | FAIL | BLOCKED | INVALID. INVALID means "could not judge": an empty transcript, an
+unreachable SAGE, or a recall that produced no output at all. A reachable store that returns no
+record for the probe is FAIL ("empty result") — judged and wrong, never a pass by agreement-on-absence.
 
 Env: JACK_BIN, ANTHROPIC_BASE_URL, SAGE_HEALTH (http://127.0.0.1:8099/health), JACK_TIMEOUT (120),
      M7_GATE_OUT (output dir; default conformance/out/m7-crown-jewels).
