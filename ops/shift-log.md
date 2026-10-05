@@ -1908,3 +1908,39 @@ considerations is whether M8 closes in a minute or in another session.
 artifact — download, install, real turn, then exercise M7's crown jewels (SAGE recall, the bridges, the
 egress guard) **from the installed binary** rather than a cargo build. #97 proved install-and-one-turn; it
 did not prove the features work from the artifact, which is what M8 acceptance actually implies.
+
+## 14:50 — the closing guard is correct and has never fired; MR pipelines use the SOURCE branch's CI
+
+**Tested both halves of the architect's new `mr-closing-guard` rather than accepting it.**
+
+*The logic is right.* Fed it the actual incident phrase and three controls:
+
+```
+"...is authoritative and closes #78"        -> MATCH (would fail CI)
+"fixes #90"                                  -> MATCH
+"Fixed #97 by hardening the endpoint"        -> MATCH
+"Relates to #78"                             -> no match
+```
+
+*But it has executed **zero** times in the last 100 jobs*, and the reason is structural rather than a
+bug: an **MR pipeline uses the source branch's `.gitlab-ci.yml`, not main's**. I checked both open MRs —
+!156 (`architect/wt-branch-guard`) and !150 (`wt/jack-spec-106-fixture-redact`) — and **neither branch
+config contains the job**, because both branched before `5d3e5fa`. MR pipelines do run here (8 of the last
+30), so the job will fire; it simply cannot protect any MR that predates it, which is every MR open right
+now. Told the architect to rebase the open MRs so the job appears and to record that limitation on the
+issue. I scanned both MRs manually in the meantime: **neither carries a trigger**.
+
+**Both guards I asked for have now landed**, which is worth recording: the CI-side closing check, and
+!156 — the launcher refusing to start on a `wt/` legacy branch, which is the structural answer to
+yesterday's near-miss. Per-area gating is in too: `rules: changes:` on the provenance job, with CI at 10
+running and 1 pending.
+
+**Progress elsewhere:** jack-spec pushed its five commits (!150) and **leaking files fell 10 → 7**;
+jack-tools' #90 evidence merged; jack-tui took the branch redirect and is on `jack-tui/94-image-path`,
+though still uncommitted with its verify run already returned. Three issues remain in the whole project:
+**#90** (gate), **#94** (the image path it waits on), **#106** (operator-blocked).
+
+**Gave jack-core the gap nobody has closed:** exercise M7's crown jewels — SAGE recall/record, the
+bridges, the egress guard — **from the installed artifact** rather than a cargo build. #97 proved
+install-and-one-turn; nothing has proven the features work from what actually ships, and a feature that
+passes under cargo but fails from the artifact is a release blocker better found now than after publication.
