@@ -15,12 +15,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exec python3 - "$@" <<'PY'
-import sys, subprocess, json
+import sys, subprocess, json, os
 sys.path.insert(0, "ops")
 import jack_ops as j
 
 DRY = "--dry-run" in sys.argv
-TOKEN, API, PROJ = j.token(), j.API, j.PROJECT
+# In CI (a scheduled pipeline), use the job's variable + GitLab's own constants; locally fall back
+# to jack_ops (the ~/.git-credentials token + the hardcoded project).
+TOKEN = os.environ.get("ARM_MRS_TOKEN") or j.token()
+API = os.environ.get("CI_API_V4_URL") or j.API
+PROJ = os.environ.get("CI_PROJECT_ID") or j.PROJECT
 
 
 def arm(iid):
