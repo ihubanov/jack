@@ -1042,6 +1042,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "crossterm",
+ "jack-herdr",
  "ratatui",
  "serde",
  "serde_json",
