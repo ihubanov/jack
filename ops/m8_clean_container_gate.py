@@ -148,9 +148,21 @@ def assert_version(version: str) -> None:
 
 
 def assert_nonce(turn: str, nonce: str) -> None:
-    """A5: the one real -p turn echoed the fresh nonce only a gateway call could know."""
-    if nonce not in turn:
-        raise GateFail(f"one real -p turn did not echo the fresh nonce {nonce!r}")
+    """A5: the one real -p turn returned the fresh nonce, and ONLY the nonce (#122).
+
+    Containment is NOT enough. The gate puts the nonce IN the prompt, so a binary that merely
+    echoes its input — a stub, a shell wrapper, a jack with the model call ripped out — would
+    satisfy `nonce in turn`, and the gate would report that the release installs and runs. That is
+    the agreement-on-absence shape this gate exists to prevent; M7's gate fixed the identical hole
+    in #107 ("a prefix-only echo does NOT satisfy the full probe"). The prompt commands the model
+    to "reply with exactly this token and nothing else", so we require the response to BE the nonce
+    modulo surrounding whitespace: any prompt echo, or a nonce embedded in other text, is a FAIL.
+    """
+    got = turn.strip()
+    if got != nonce:
+        raise GateFail(
+            f"one real -p turn did not return the fresh nonce {nonce!r} alone — got {got[:80]!r} "
+            f"(a prompt echo / nonce-in-other-text does NOT satisfy A5; #122)")
 
 
 def assert_installed(path_output: str) -> None:
@@ -262,11 +274,22 @@ def run_self_test() -> int:
     # 3. Run / version / nonce assertions, positive then negative.
     assert_ran("OK\n")
     assert_version("jack 1.0.0-local+gdeadbeef.20261004\n")
-    assert_nonce("hello M8-abc123 world", "M8-abc123")
+    # A5 positive: the response IS the nonce (modulo surrounding whitespace). The former positive
+    # here was `assert_nonce("hello M8-abc123 world", "M8-abc123")` — that BLESSED the #122 defect
+    # (a nonce inside other text passed), so it is removed, not merely supplemented.
+    assert_nonce("M8-abc123\n", "M8-abc123")
     assert_installed("/work/prefix/bin/jack\n")
     check(True, "version/nonce/installed positive samples pass")
     expect_fail(lambda: assert_version("error: no such option\n"), "non-version output is rejected")
     expect_fail(lambda: assert_nonce("hello M8-zzz999", "M8-abc123"), "a mutated nonce is rejected")
+    # #122 — a turn that CONTAINS the prompt (or the nonce inside any other text) must NOT satisfy
+    # A5. Mirrors M7's #107 "prefix-only echo does NOT satisfy the full probe". Samples are the
+    # real shapes observed in gate scratch: a bare prompt echo, and a nonce embedded in prose.
+    expect_fail(lambda: assert_nonce(
+        "echo: Reply with exactly this token and nothing else: M8-abc123", "M8-abc123"),
+        "negative: a PROMPT ECHO does NOT satisfy A5 (#122)")
+    expect_fail(lambda: assert_nonce("hello M8-abc123 world", "M8-abc123"),
+        "negative: the nonce inside other text does NOT satisfy A5 (#122)")
     expect_fail(lambda: assert_installed(" \n"), "an empty PATH resolution is rejected")
 
     # 3b. The needs-cargo FAILURE branch (not just the 0-byte case): an artifact whose run shells
