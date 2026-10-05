@@ -11,12 +11,15 @@
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
-use jack_core::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner, TurnOutcome};
+use jack_core::{
+    send_message_tool_definition, Agent, AgentConfig, RunResult, SendMessageRunner, TeammateBus,
+    ToolOutput, ToolRunner, TurnOutcome, DEFAULT_SENDER, DEFAULT_TEAM,
+};
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
     TransportConfig,
@@ -126,14 +129,60 @@ pub async fn run_held(
     // M6 peer gate precondition (C2, #82): a held session binds a unix-socket inbox and
     // publishes `<config-home>/sessions/<pid>.json` for as long as it runs. The socket is taken
     // from the observed per-uid dir and served for the process lifetime (#85).
-    let peer = match crate::peer::SessionPeer::bind(&prep.config_home, &prep.session_id, &prep.cwd)
-    {
+    //
+    // C3 (#104): every inbound `message` frame is journaled to this session's transcript as the
+    // observed `<peer-message …>` user record. The peer thread needs its own append handle
+    // (the turn loop is blocked on stdin while a message arrives), so clone the session writer.
+    let peer_journal = match prep.session.as_ref() {
+        Some(session) => match session.peer_writer() {
+            Ok(writer) => Some(writer),
+            Err(err) => {
+                eprintln!("error: peer journal: cannot open transcript for writing: {err}");
+                None
+            }
+        },
+        None => {
+            eprintln!("warning: peer messages will not be journaled (session persistence is off)");
+            None
+        }
+    };
+    let peer = match crate::peer::SessionPeer::bind(
+        &prep.config_home,
+        &prep.session_id,
+        &prep.cwd,
+        move |frame| {
+            let jack_peer::Frame::Message {
+                from,
+                text,
+                reply_to,
+                ..
+            } = frame
+            else {
+                return;
+            };
+            match &peer_journal {
+                Some(journal) => {
+                    if let Err(err) = journal.record_peer_message(&from, &text, &reply_to) {
+                        // The transport still acked; surface why the transcript is empty.
+                        eprintln!("error: peer journal: {err}");
+                    }
+                }
+                None => eprintln!("error: peer journal: no transcript to write the message to"),
+            }
+        },
+    ) {
         Ok(peer) => peer,
         Err(err) => {
             eprintln!("error: peer inbox: {err}");
             return ExitCode::from(1);
         }
     };
+    // Resolve this session's peering identity now that the inbox is bound, so outbound
+    // `SendMessage to:"uds:…"` frames carry our name and our `replyTo` (#104, C4).
+    let _ = prep.peer_identity.set(crate::peer::PeerIdentity {
+        name: peer_name(&prep.cwd, &prep.session_id),
+        socket_path: peer.socket_path().to_path_buf(),
+    });
     spawn_peer_cleanup(peer.clone());
 
     let mut messages = match prep.session.as_ref() {
@@ -263,6 +312,9 @@ struct Prepared {
     model: String,
     session_id: String,
     tool_names: Vec<String>,
+    /// This session's peering identity, set once the inbox binds (run_held); read by the
+    /// outbound `SendMessage to:"uds:…"` transport.
+    peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>>,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -279,6 +331,12 @@ async fn prepare(
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
+    // The config home is resolved before the tool runners because the teammate bus
+    // (`SendMessage`) writes under it (the file inbox, `peering.md` §4).
+    let store = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
+    let config_home = store.home().to_path_buf();
+
     // The real built-in tools, gated by the permission engine before they run.
     let set = jack_tools::default_set();
     let mut tools: Vec<ToolDefinition> = set
@@ -290,6 +348,9 @@ async fn prepare(
             input_schema: tool.schema(),
         })
         .collect();
+    // `SendMessage` is not a jack-tools built-in; it is the teammate/peer tool (#104) and is
+    // advertised here so the model can address a peer with `to: "uds:<path>"`.
+    tools.push(send_message_tool_definition());
     let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env());
     let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), WorkspaceTrust::Trusted);
     let permitted = PermittedRunner {
@@ -308,10 +369,18 @@ async fn prepare(
     tools.extend(mcp_defs);
     let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
 
-    let runner = McpRunner {
+    // The `uds:` transport is resolved after the inbox binds (run_held fills `peer_identity`),
+    // so the runner is built with an empty OnceLock here.
+    let peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>> = Arc::new(OnceLock::new());
+    let bus = TeammateBus::new(config_home.clone(), DEFAULT_SENDER, DEFAULT_TEAM)
+        .with_uds_transport(Arc::new(crate::peer::SessionUdsTransport::new(
+            peer_identity.clone(),
+        )));
+    let inner = McpRunner {
         permitted,
         mcp: mcp_tools,
     };
+    let runner = SendMessageRunner::new(bus).with_inner(Box::new(inner));
 
     let model = model
         .map(str::to_string)
@@ -329,9 +398,6 @@ async fn prepare(
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).
-    let store = SessionStore::from_env(cwd.clone())
-        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
-    let config_home = store.home().to_path_buf();
     let session: Option<Session> = if plan.persist {
         let opened = match &plan.resume_from {
             Some(parent) if plan.fork => store.fork(parent, &plan.id),
@@ -354,7 +420,26 @@ async fn prepare(
         model,
         session_id: plan.id.clone(),
         tool_names,
+        peer_identity,
     })
+}
+
+/// The sender name this session puts on the wire when it has no `--name`: the observed
+/// cwd-basename + 2-char-suffix form (`peerC-yj` for cwd `/tmp/peerC`,
+/// `peer-message-frame.md` §2). The exact suffix rule is **held** (spec §5); Jack derives a
+/// stable, session-unique 2-hex suffix so two sessions in one cwd do not collide.
+fn peer_name(cwd: &std::path::Path, session_id: &str) -> String {
+    let base = cwd
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("jack");
+    let suffix: String = session_id
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .take(2)
+        .collect();
+    format!("{base}-{suffix}")
 }
 
 /// The final assistant text of a transcript (the run's answer).

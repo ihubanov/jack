@@ -41,5 +41,6 @@ pub use agents::{
 };
 pub use stop::{StopCondition, TurnOutcome};
 pub use team::{
-    Address, Clock, FixedClock, SendMessageRunner, SystemClock, TeamInbox, TeamMessage, TeammateBus,
+    send_message_tool_definition, Address, Clock, FixedClock, SendMessageRunner, SystemClock,
+    TeamInbox, TeamMessage, TeammateBus, UdsTransport, DEFAULT_SENDER, DEFAULT_TEAM,
 };

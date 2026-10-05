@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use jack_provider::ToolDefinition;
 use serde_json::{json, Value};
 
 use crate::agent::{ToolOutput, ToolRunner};
@@ -34,6 +35,66 @@ pub const DEFAULT_SENDER: &str = "team-lead";
 
 /// The model-facing name of the teammate-messaging tool.
 pub const SEND_MESSAGE_TOOL_NAME: &str = "SendMessage";
+
+/// The `SendMessage` tool as advertised to the model.
+///
+/// The `to` / `summary` / `message` parameter set and the required list mirror the observed
+/// reference schema (`conformance/fixtures/agents/tools-agents.json`); the per-property prose
+/// is a concise stand-in, and the `message` union keeps only the plain-text branch (the
+/// structured `*_request`/`*_response` branches are protocol responses not exercised here).
+pub fn send_message_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: SEND_MESSAGE_TOOL_NAME.into(),
+        description: "Send a message to another agent. `to` is a teammate name, \"*\" for \
+                      broadcast, \"uds:<socket-path>\" for a local peer, or \"bridge:<session-id>\" \
+                      for a Remote Control peer (use ListPeers to discover). Address a local peer \
+                      with the exact `uds:<path>` form; a bare name is NOT the wire address."
+            .into(),
+        input_schema: json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "to": {
+                    "description": "Recipient: teammate name, \"*\" for broadcast, \
+                                    \"uds:<socket-path>\" for a local peer, or \
+                                    \"bridge:<session-id>\" for a Remote Control peer",
+                    "type": "string"
+                },
+                "summary": {
+                    "description": "A 5-10 word summary shown as a preview in the UI",
+                    "type": "string"
+                },
+                "message": {
+                    "anyOf": [
+                        { "description": "Plain text message content", "type": "string" },
+                        { "type": "object" }
+                    ]
+                }
+            },
+            "required": ["to", "message"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// The `uds:<path>` half of `SendMessage`, injected by the embedder.
+///
+/// The raw peering socket is `jack-peer`; this crate owns the addressing and the observed
+/// result shape, not the socket. An embedder with a bound peer inbox (the held session)
+/// supplies an implementation; without one a `uds:` address fails cleanly rather than
+/// pretending. See `docs/spec/peer/peer-message-frame.md` §1–§4.
+pub trait UdsTransport: Send + Sync {
+    /// Deliver `text` to the inbox at `socket_path` (the path **without** the `uds:` prefix),
+    /// returning `Ok(())` iff the peer acked the `delivered` receipt.
+    ///
+    /// The sender name and `replyTo` are the transport's own identity (the bound session's).
+    ///
+    /// # Errors
+    ///
+    /// A human-readable reason when no inbox is bound, the peer is unreachable, or it did not
+    /// ack delivery.
+    fn deliver(&self, socket_path: &str, text: &str) -> Result<(), String>;
+}
 
 /// A parsed `SendMessage.to` address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,12 +286,19 @@ impl TeamInbox {
 /// reported as not handled here; broadcasts are likewise not implemented.
 pub struct SendMessageRunner {
     bus: TeammateBus,
+    inner: Option<Box<dyn ToolRunner>>,
 }
 
 impl SendMessageRunner {
     /// Build a runner over `bus`.
     pub fn new(bus: TeammateBus) -> Self {
-        Self { bus }
+        Self { bus, inner: None }
+    }
+
+    /// Hand every non-`SendMessage` tool to `inner`, so this runner can front a full tool set.
+    pub fn with_inner(mut self, inner: Box<dyn ToolRunner>) -> Self {
+        self.inner = Some(inner);
+        self
     }
 }
 
@@ -238,9 +306,12 @@ impl SendMessageRunner {
 impl ToolRunner for SendMessageRunner {
     async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
         if tool != SEND_MESSAGE_TOOL_NAME {
-            return ToolOutput {
-                content: format!("no tool runner configured; cannot run `{tool}`"),
-                is_error: true,
+            return match &self.inner {
+                Some(inner) => inner.run(tool, input).await,
+                None => ToolOutput {
+                    content: format!("no tool runner configured; cannot run `{tool}`"),
+                    is_error: true,
+                },
             };
         }
         let to = match input.get("to").and_then(Value::as_str) {
@@ -278,6 +349,7 @@ pub struct TeammateBus {
     sender: String,
     team: String,
     clock: Box<dyn Clock>,
+    uds: Option<std::sync::Arc<dyn UdsTransport>>,
 }
 
 impl TeammateBus {
@@ -292,12 +364,20 @@ impl TeammateBus {
             sender: sender.into(),
             team: team.into(),
             clock: Box::new(SystemClock),
+            uds: None,
         }
     }
 
     /// Override the clock (for deterministic tests/replay).
     pub fn with_clock(mut self, clock: Box<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Route `uds:<path>` addresses through `transport` (the raw peering socket). Without one,
+    /// a `uds:` address fails cleanly (the file inbox is a different layer — `peering.md` §4).
+    pub fn with_uds_transport(mut self, transport: std::sync::Arc<dyn UdsTransport>) -> Self {
+        self.uds = Some(transport);
         self
     }
 
@@ -341,11 +421,30 @@ impl TeammateBus {
                 content: "broadcast is not implemented".into(),
                 is_error: true,
             },
-            Address::Uds(path) => ToolOutput {
-                content: format!(
-                    "uds peer routing is handled by jack-peer, not the team bus: {path}"
-                ),
-                is_error: true,
+            Address::Uds(path) => match &self.uds {
+                None => ToolOutput {
+                    content: format!(
+                        "no peer inbox is bound; cannot route `uds:{path}` from this session"
+                    ),
+                    is_error: true,
+                },
+                Some(transport) => match transport.deliver(&path, message) {
+                    // The observed sender-side success result for a `uds:` target
+                    // (`docs/provenance/peer/82-m6-peer-gate.md`, 2026-10-05): the ack is what
+                    // makes it `true` — an unreachable socket yields `{"success":false,…}`.
+                    Ok(()) => ToolOutput {
+                        content: json!({
+                            "success": true,
+                            "message": format!("“{summary}” → uds:{path}"),
+                        })
+                        .to_string(),
+                        is_error: false,
+                    },
+                    Err(err) => ToolOutput {
+                        content: json!({ "success": false, "message": err }).to_string(),
+                        is_error: true,
+                    },
+                },
             },
             Address::Bridge(id) => ToolOutput {
                 content: format!("bridge routing is handled by the peer transport: {id}"),
@@ -483,6 +582,76 @@ mod tests {
         let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM);
         assert!(bus.send("uds:/tmp/x.sock", "s", "m").is_error);
         assert!(bus.send("*", "s", "m").is_error);
+    }
+
+    /// A transport that records what it was asked to deliver and scripts the outcome.
+    struct FakeUds {
+        delivered: std::sync::Mutex<Vec<(String, String)>>,
+        ok: bool,
+    }
+
+    impl UdsTransport for FakeUds {
+        fn deliver(&self, socket_path: &str, text: &str) -> Result<(), String> {
+            self.delivered
+                .lock()
+                .unwrap()
+                .push((socket_path.to_string(), text.to_string()));
+            if self.ok {
+                Ok(())
+            } else {
+                Err("peer unreachable".into())
+            }
+        }
+    }
+
+    #[test]
+    fn uds_routes_through_the_transport_and_reports_the_observed_success() {
+        let transport = std::sync::Arc::new(FakeUds {
+            delivered: std::sync::Mutex::new(Vec::new()),
+            ok: true,
+        });
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
+            .with_uds_transport(transport.clone());
+
+        let out = bus.send("uds:/tmp/claude-local-1000/42.sock", "hello", "NONCE-abc");
+        assert!(!out.is_error);
+        let value: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(value["success"], json!(true));
+        assert_eq!(
+            value["message"],
+            json!("“hello” → uds:/tmp/claude-local-1000/42.sock")
+        );
+
+        let delivered = transport.delivered.lock().unwrap();
+        assert_eq!(
+            delivered.as_slice(),
+            &[(
+                "/tmp/claude-local-1000/42.sock".to_string(),
+                "NONCE-abc".to_string()
+            )]
+        );
+
+        // An unreachable peer is the observed `{"success":false,…}`, and a failed send is an error.
+        let down = std::sync::Arc::new(FakeUds {
+            delivered: std::sync::Mutex::new(Vec::new()),
+            ok: false,
+        });
+        let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM).with_uds_transport(down);
+        let out = bus.send("uds:/tmp/x.sock", "s", "m");
+        assert!(out.is_error);
+        assert!(out.content.contains("\"success\":false"));
+    }
+
+    #[test]
+    fn send_message_schema_has_the_observed_required_fields() {
+        let def = send_message_tool_definition();
+        assert_eq!(def.name, "SendMessage");
+        assert_eq!(
+            def.input_schema["required"],
+            json!(["to", "message"]),
+            "the observed required set"
+        );
+        assert_eq!(def.input_schema["additionalProperties"], json!(false));
     }
 
     #[test]
