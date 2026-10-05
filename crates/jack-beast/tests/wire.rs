@@ -1,0 +1,484 @@
+//! Offline contract tests for the observed SAGE recall wire (#108, fixture
+//! `beast/sage-recall-wire.json`): the two-step embed→query path, the request signing, the
+//! client-side rename onto the §2.2 envelope, and the empty/broken/embedding error taxonomy.
+//!
+//! A std-only TCP mock stands in for the node so the wire framing is exercised end-to-end with
+//! no network and no gateway.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use jack_beast::{
+    signed_message, HttpSageConfig, HttpSageTransport, RecallOutcome, RecallRequest, SageError,
+    SageTransport,
+};
+
+/// A scripted HTTP response keyed by a path substring.
+struct Route {
+    path: &'static str,
+    status: u16,
+    body: &'static str,
+}
+
+fn spawn_mock(routes: Vec<Route>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for route in routes {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            handle(stream, &route);
+        }
+    });
+    format!("http://127.0.0.1:{}", addr.port())
+}
+
+fn handle(mut stream: TcpStream, route: &Route) {
+    // Read the request head, honouring Content-Length so the whole body is consumed before we
+    // answer (the client waits for a response and we must not reply mid-request).
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find(&buf, b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let req_head = String::from_utf8_lossy(&buf);
+    assert!(
+        req_head.contains(route.path),
+        "mock expected `{}` but saw `{}`",
+        route.path,
+        req_head.lines().next().unwrap_or("")
+    );
+    let body = match route.status {
+        200 => route.body.as_bytes().to_vec(),
+        _ => route.body.as_bytes().to_vec(),
+    };
+    let response = format!(
+        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        route.status,
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(&body);
+    let _ = stream.flush();
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn config(endpoint: String) -> HttpSageConfig {
+    HttpSageConfig {
+        endpoint: endpoint.clone(),
+        embed_endpoint: endpoint,
+        agent_seed: vec![7u8; 32],
+        embedding_provider: "openai-compatible:test:3".into(),
+        min_confidence: 0.7,
+        top_k: 5,
+        provider: "beast-sage".into(),
+        domain_tag: None,
+        commit_on_remember: false,
+    }
+}
+
+const EMBED_OK: &str = r#"{"embedding":[0.1,0.2,0.3],"len":3}"#;
+
+fn record_json() -> &'static str {
+    r#"{"memory_id":"11111111-1111-1111-1111-111111111111",
+        "submitting_agent":"aa","content":"jack-m7-gate-deadbeef the full value",
+        "content_hash":"cc","memory_type":"fact","domain_tag":"jack-dev",
+        "confidence_score":0.91,"initial_confidence":0.8,"corroboration_count":0,
+        "challenge_count":0,"evidence_counts_available":true,"classification":0,
+        "status":"committed","created_at":"2026-10-05T00:00:00Z",
+        "committed_at":"2026-10-05T00:01:00Z","source_kind":"local_native"}"#
+}
+
+fn call(t: &HttpSageTransport, query: &str) -> Result<serde_json::Value, SageError> {
+    let input = serde_json::to_value(RecallRequest::new(query)).unwrap();
+    t.call("sage_recall", &input)
+}
+
+#[test]
+fn signed_message_reproduces_the_captured_embed_request() {
+    // Payload captured in sage-recall-wire.log (056): the scheme must reproduce these exact bytes.
+    let msg = signed_message(
+        "POST",
+        "/v1/embed",
+        br#"{"text":"jack"}"#,
+        1_791_184_709,
+        &hex("81602b8556f4e5e4"),
+    );
+    assert_eq!(
+        msg_hex(&msg),
+        "2201ced3cab3104dbe35a7f7d931d8f7e0d047cc31f55c6f0b552749135699a7000000006ac34f4581602b8556f4e5e4"
+    );
+}
+
+#[test]
+fn recall_round_trips_and_renames_the_wire_shape() {
+    let endpoint = spawn_mock(vec![
+        Route { path: "/v1/embed", status: 200, body: EMBED_OK },
+        Route {
+            path: "/v1/memory/query",
+            status: 200,
+            body: r#"{"results":[RECORD],"total_count":1,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#
+                .replace("RECORD", record_json())
+                .leak(),
+        },
+    ]);
+    let t = HttpSageTransport::new(config(endpoint)).unwrap();
+    let value = call(&t, "jack-m7-gate-").unwrap();
+    let envelope: jack_beast::RecallEnvelope = serde_json::from_value(value).unwrap();
+    // The rename: wire `memory_type`/`domain_tag`/`confidence_score` → §2.2 `type`/`domain`/`confidence`.
+    assert_eq!(envelope.memories.len(), 1);
+    let r = &envelope.memories[0];
+    assert_eq!(r.memory_type, "fact");
+    assert_eq!(r.domain, "jack-dev");
+    assert_eq!(r.confidence, 0.91);
+    // `initial_confidence`/`committed_at` are dropped; `foreign`/`trust` are synthesised.
+    assert!(!r.foreign);
+    assert!(r.trust.is_empty());
+    let outcome = RecallOutcome::from_envelope(envelope);
+    assert!(outcome.has_data());
+    assert_eq!(outcome.sentinel(), Some(jack_beast::MEMORY_SENTINEL));
+    assert!(outcome
+        .render()
+        .contains("jack-m7-gate-deadbeef the full value"));
+}
+
+#[test]
+fn empty_store_is_ok_empty_not_broken() {
+    let endpoint = spawn_mock(vec![
+        Route {
+            path: "/v1/embed",
+            status: 200,
+            body: EMBED_OK,
+        },
+        Route {
+            path: "/v1/memory/query",
+            status: 200,
+            body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
+        },
+    ]);
+    let t = HttpSageTransport::new(config(endpoint)).unwrap();
+    let envelope: jack_beast::RecallEnvelope =
+        serde_json::from_value(call(&t, "nothing").unwrap()).unwrap();
+    let outcome = RecallOutcome::from_envelope(envelope);
+    assert_eq!(outcome.status(), jack_beast::RecallStatus::Empty);
+    assert!(outcome.sentinel().is_none());
+}
+
+#[test]
+fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
+    let endpoint = spawn_mock(vec![
+        Route {
+            path: "/v1/embed",
+            status: 200,
+            body: EMBED_OK,
+        },
+        Route {
+            path: "/v1/memory/query",
+            status: 200,
+            body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":1853}}"#,
+        },
+    ]);
+    let t = HttpSageTransport::new(config(endpoint)).unwrap();
+    let envelope: jack_beast::RecallEnvelope =
+        serde_json::from_value(call(&t, "nothing").unwrap()).unwrap();
+    assert_eq!(envelope.hidden_by_confidence_floor, 1853);
+    assert_eq!(envelope.confidence_floor, 0.7);
+    assert!(envelope
+        .filter_note
+        .as_deref()
+        .unwrap()
+        .contains("1853 candidate(s)"));
+    // Synthesised client-side fields carry the observed defaults.
+    assert_eq!(envelope.recall_mode, "semantic_only");
+    assert!(!envelope.semantic_degraded);
+    assert_eq!(
+        RecallOutcome::from_envelope(envelope).status(),
+        jack_beast::RecallStatus::Withheld
+    );
+}
+
+#[test]
+fn embed_endpoint_error_is_named_as_the_embedding_dependency() {
+    let endpoint = spawn_mock(vec![Route {
+        path: "/v1/embed",
+        status: 503,
+        body: r#"{"detail":"embedding backend down"}"#,
+    }]);
+    let t = HttpSageTransport::new(config(endpoint)).unwrap();
+    let err = call(&t, "anything").unwrap_err();
+    assert!(err.is_embedding_unavailable(), "got {err:?}");
+    let text = err.to_string();
+    assert!(text.contains("embedding service unavailable"), "{text}");
+    assert!(
+        text.contains("SAGE_EMBEDDING_BASE_URL") || text.contains("JACK_EMBED_URL"),
+        "{text}"
+    );
+    assert!(
+        !err.is_transport(),
+        "embedding down must not masquerade as node-down"
+    );
+}
+
+#[test]
+fn node_unreachable_is_a_transport_error_naming_sage() {
+    // Bind then drop to get a definitely-closed port.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let t = HttpSageTransport::new(config(format!("http://127.0.0.1:{port}"))).unwrap();
+    let err = call(&t, "anything").unwrap_err();
+    assert!(err.is_transport(), "got {err:?}");
+    assert!(err.to_string().contains("SAGE node unreachable"), "{err}");
+}
+
+#[test]
+fn query_error_is_rejected_not_transport() {
+    let endpoint = spawn_mock(vec![
+        Route {
+            path: "/v1/embed",
+            status: 200,
+            body: EMBED_OK,
+        },
+        Route {
+            path: "/v1/memory/query",
+            status: 403,
+            body: r#"{"title":"Access denied"}"#,
+        },
+    ]);
+    let t = HttpSageTransport::new(config(endpoint)).unwrap();
+    let err = call(&t, "anything").unwrap_err();
+    assert!(matches!(err, SageError::Rejected { .. }), "got {err:?}");
+    assert!(!err.is_transport());
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+fn msg_hex(m: &[u8]) -> String {
+    m.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Goldens: the signing INPUT observed from the running reference (issue #108).
+//
+// These verify the RECORDED Ed25519 signatures over `signed_message(...)` with the recorded public
+// key. That is non-circular: a signature that fits many canonicalisations cannot be produced by
+// the canonicalisation alone — this is the observation, replayed offline.
+// ---------------------------------------------------------------------------
+
+const SIGNING_FIXTURE: &str =
+    include_str!("../../../conformance/fixtures/beast/sage-signing-observed.json");
+
+#[derive(serde::Deserialize)]
+struct SigningFixture {
+    vectors: Vec<SigningVector>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+struct SigningVector {
+    id: String,
+    method: String,
+    path: String,
+    body: String,
+    nonce: String,
+    timestamp: i64,
+    agent_id: String,
+    signature: String,
+}
+
+fn signing_vectors() -> Vec<SigningVector> {
+    serde_json::from_str::<SigningFixture>(SIGNING_FIXTURE)
+        .expect("signing fixture parses")
+        .vectors
+}
+
+fn message_of(v: &SigningVector) -> Vec<u8> {
+    signed_message(
+        &v.method,
+        &v.path,
+        v.body.as_bytes(),
+        v.timestamp,
+        &hex(&v.nonce),
+    )
+}
+
+/// Ed25519-verify `sig` over `msg` under the recorded public key.
+fn verifies(public_key_hex: &str, msg: &[u8], sig_hex: &str) -> bool {
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, hex(public_key_hex))
+        .verify(msg, &hex(sig_hex))
+        .is_ok()
+}
+
+#[test]
+fn observed_canonicalisation_reproduces_every_recorded_signature() {
+    let vectors = signing_vectors();
+    assert!(vectors.len() >= 5, "need the recorded controlled pairs");
+    for v in &vectors {
+        assert!(
+            verifies(&v.agent_id, &message_of(v), &v.signature),
+            "vector {} does not verify under signed_message",
+            v.id
+        );
+    }
+}
+
+#[test]
+fn observed_message_has_the_recorded_order_and_separators() {
+    // Vector 027: `POST /v1/embed` body `{"text":"jack"}`. Pins method + " " + path + "\n" + body,
+    // then BE64(timestamp), then the raw nonce — exactly.
+    let msg = signed_message(
+        "POST",
+        "/v1/embed",
+        br#"{"text":"jack"}"#,
+        1_791_202_641,
+        &hex("9b98cfc14a864bce"),
+    );
+    assert_eq!(
+        msg_hex(&msg),
+        "2201ced3cab3104dbe35a7f7d931d8f7e0d047cc31f55c6f0b552749135699a7\
+         000000006ac395519b98cfc14a864bce"
+    );
+    // ...and that the RECORDED signature verifies over exactly those bytes.
+    let v = signing_vectors()
+        .into_iter()
+        .find(|v| v.id == "027")
+        .unwrap();
+    assert!(verifies(&v.agent_id, &msg, &v.signature));
+}
+
+#[test]
+fn a_covered_field_changes_the_signature() {
+    let vectors = signing_vectors();
+    let get = |id: &str| vectors.iter().find(|v| v.id == id).unwrap().clone();
+
+    // Identical method/path/body, different nonce + timestamp: signatures differ and neither
+    // verifies over the other's message — so nonce and timestamp are covered.
+    let a = get("062");
+    let b = get("067");
+    assert_eq!(
+        (a.method.as_str(), a.path.as_str(), a.body.as_str()),
+        (b.method.as_str(), b.path.as_str(), b.body.as_str())
+    );
+    assert_ne!(a.nonce, b.nonce);
+    assert_ne!(a.timestamp, b.timestamp);
+    assert_ne!(a.signature, b.signature);
+    assert!(verifies(&a.agent_id, &message_of(&a), &a.signature));
+    assert!(
+        !verifies(&a.agent_id, &message_of(&b), &a.signature),
+        "a signature must not verify once the nonce/timestamp are swapped"
+    );
+
+    // One-field body change (027 -> 029): signature differs, cross-verification fails -> body covered.
+    let one = get("027");
+    let two = get("029");
+    assert_ne!(one.body, two.body);
+    assert_ne!(one.signature, two.signature);
+    assert!(!verifies(&one.agent_id, &message_of(&two), &one.signature));
+
+    // Mutate each covered field individually against vector 027's recorded signature.
+    let base = &one;
+    let good = base.signature.clone();
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "different method",
+            signed_message(
+                "PUT",
+                &base.path,
+                base.body.as_bytes(),
+                base.timestamp,
+                &hex(&base.nonce),
+            ),
+        ),
+        (
+            "different path",
+            signed_message(
+                &base.method,
+                "/v1/memory/query",
+                base.body.as_bytes(),
+                base.timestamp,
+                &hex(&base.nonce),
+            ),
+        ),
+        (
+            "one body byte changed",
+            signed_message(
+                &base.method,
+                &base.path,
+                br#"{"text":"jAck"}"#,
+                base.timestamp,
+                &hex(&base.nonce),
+            ),
+        ),
+        (
+            "timestamp +1",
+            signed_message(
+                &base.method,
+                &base.path,
+                base.body.as_bytes(),
+                base.timestamp + 1,
+                &hex(&base.nonce),
+            ),
+        ),
+        (
+            "different nonce",
+            signed_message(
+                &base.method,
+                &base.path,
+                base.body.as_bytes(),
+                base.timestamp,
+                &hex("0000000000000001"),
+            ),
+        ),
+    ];
+    for (what, msg) in cases {
+        assert_ne!(
+            msg_hex(&msg),
+            msg_hex(&message_of(base)),
+            "{what} must change the input"
+        );
+        assert!(
+            !verifies(&base.agent_id, &msg, &good),
+            "recorded signature must reject {what}"
+        );
+    }
+}
+
+#[test]
+fn agent_id_is_not_part_of_the_signed_bytes() {
+    // The public key appears in X-Agent-Id but NOT in the message: appending it breaks verification.
+    let v = signing_vectors()
+        .into_iter()
+        .find(|v| v.id == "027")
+        .unwrap();
+    let mut with_key = message_of(&v);
+    with_key.extend_from_slice(&hex(&v.agent_id));
+    assert!(
+        !verifies(&v.agent_id, &with_key, &v.signature),
+        "X-Agent-Id must not be a signed field"
+    );
+}

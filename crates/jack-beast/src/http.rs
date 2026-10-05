@@ -1,0 +1,227 @@
+//! A minimal blocking HTTP/1.1 client for the SAGE node (spec `docs/spec/beast/sage-client.md` §7).
+//!
+//! The recall wire is a plain REST call (`POST /v1/embed`, `POST /v1/memory/query`), but
+//! `jack-beast`'s [`SageTransport`](crate::SageTransport) is **synchronous** and is called from
+//! within the live turn's async task. A `reqwest` *blocking* client starts its own runtime and
+//! panics inside an existing one, and an async client would force an async transport. So this
+//! module speaks just enough HTTP/1.1 over [`std::net`] for the node: request line + headers +
+//! body in, status + headers + (content-length or chunked) body out. No TLS — the observed
+//! endpoint is `http://`, and `https://` is refused explicitly rather than half-supported.
+//!
+//! This is transport plumbing, not observed reference behavior: the node's framing
+//! (`Transfer-Encoding: chunked`, `Content-Length`, `Content-Type: application/problem+json`) is
+//! pinned by the capture (`conformance/fixtures/beast/sage-recall-wire.log`).
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+/// A parsed response: status code and decoded body bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HttpResponse {
+    /// The HTTP status code.
+    pub status: u16,
+    /// The decoded body (chunked transfer-decoded if needed).
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// The body as UTF-8 (lossy), for error details.
+    pub(crate) fn body_text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// A parsed `http://host[:port]/path` URL (no TLS).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Url {
+    host: String,
+    port: u16,
+    /// The request target (`/path[?query]`), never empty.
+    path: String,
+    host_header: String,
+}
+
+fn parse_url(url: &str) -> Result<Url, String> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| {
+        format!(
+            "unsupported URL scheme in `{url}`: only http:// is observed for the SAGE node \
+                 (https is held, not half-supported)"
+        )
+    })?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(format!("URL `{url}` has no host"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>()
+                .map_err(|e| format!("bad port in `{url}`: {e}"))?,
+        ),
+        None => (authority.to_string(), 80),
+    };
+    Ok(Url {
+        host,
+        port,
+        path: path.to_string(),
+        host_header: authority.to_string(),
+    })
+}
+
+/// Perform one HTTP/1.1 round-trip. `extra_headers` are written after the fixed ones; a
+/// `Content-Length` is always derived from `body`.
+///
+/// # Errors
+///
+/// A human-readable transport error (connect/read/write/framing). The caller maps it onto the
+/// SAGE error taxonomy.
+pub(crate) fn request(
+    url: &str,
+    method: &str,
+    extra_headers: &[(String, String)],
+    body: &[u8],
+) -> Result<HttpResponse, String> {
+    let url = parse_url(url)?;
+    let mut stream = TcpStream::connect((url.host.as_str(), url.port))
+        .map_err(|e| format!("connect {}:{}: {e}", url.host, url.port))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(60)))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+
+    let mut head = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        url.path, url.host_header
+    );
+    for (k, v) in extra_headers {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("write request: {e}"))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response: {e}"))?;
+    parse_response(&raw)
+}
+
+fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed response: no header terminator".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or_default();
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed status line: `{status_line}`"))?;
+
+    let mut chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    let raw_body = &raw[sep + 4..];
+    let body = if chunked {
+        decode_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok(HttpResponse { status, body })
+}
+
+fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let nl = raw
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "malformed chunked body: missing size line".to_string())?;
+        let size_line = String::from_utf8_lossy(&raw[..nl]);
+        let size_hex = size_line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| format!("malformed chunk size `{size_hex}`: {e}"))?;
+        let start = nl + 2;
+        if size == 0 {
+            break;
+        }
+        if start + size > raw.len() {
+            return Err("malformed chunked body: chunk overruns buffer".into());
+        }
+        out.extend_from_slice(&raw[start..start + size]);
+        raw = &raw[start + size..];
+        // Trailing CRLF after the chunk data.
+        if raw.len() >= 2 && &raw[..2] == b"\r\n" {
+            raw = &raw[2..];
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn serve_once(response: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{}/x", addr.port())
+    }
+
+    #[test]
+    fn parses_content_length_response() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        let r = request(&url, "GET", &[], b"").unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"{}");
+    }
+
+    #[test]
+    fn parses_chunked_response() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        );
+        let r = request(&url, "GET", &[], b"").unwrap();
+        assert_eq!(r.body, b"hello");
+    }
+
+    #[test]
+    fn https_is_refused_not_half_supported() {
+        let err = request("https://127.0.0.1:1/x", "GET", &[], b"").unwrap_err();
+        assert!(err.contains("unsupported URL scheme"), "{err}");
+    }
+}

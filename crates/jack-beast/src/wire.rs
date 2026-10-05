@@ -1,0 +1,723 @@
+//! The **observed** SAGE client↔node recall wire (spec `docs/spec/beast/sage-client.md` §7;
+//! fixture `conformance/fixtures/beast/sage-recall-wire.json` + `.log`).
+//!
+//! ## What the capture forces (do not build on the §2.2 envelope)
+//!
+//! 1. **A recall is two signed round-trips.** The client vectorises the query itself with
+//!    `POST /v1/embed {"text": q}` → `{"embedding": [1536 floats]}`, then sends that vector to
+//!    `POST /v1/memory/query`. The node does **not** embed server-side on this path.
+//! 2. **The wire keys differ from the tool envelope.** The node returns
+//!    `{results, total_count, filtered:{by, confidence_floor, hidden_by_confidence_floor}}`, and a
+//!    record carries `memory_type`/`domain_tag`/`confidence_score` (plus `initial_confidence`/
+//!    `committed_at`). §2.2's `memories`/`type`/`domain`/`confidence` and its `filter_note`,
+//!    `recall_mode`, `semantic_degraded` are a **client-side rename + synthesis** over this shape.
+//! 3. **Both requests are signed** (`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`).
+//!
+//! ## The signature scheme — OBSERVED, not inferred
+//!
+//! The signing input is
+//! `SHA-256(METHOD + " " + path + "\n" + body) || BigEndian(timestamp: int64) || raw_nonce_bytes`,
+//! and the signature is Ed25519 over those bytes. The path is the request target **including** any
+//! query string.
+//!
+//! This is **observed**, not inferred. A forward-proxy that does not redact `X-Signature` captured
+//! fresh signed requests from the running reference while ONE field was varied at a time (issue
+//! #108): an identical method/path/body pair with a different nonce/timestamp yields a different
+//! signature, and a one-field body change likewise. The canonicalisation that reproduces those
+//! RECORDED signatures was then found offline with the agent seed: the recorded pairs are the
+//! golden vectors in `conformance/fixtures/beast/sage-signing-observed.json`, and verifying all 48
+//! beast-signed requests leaves exactly one candidate in the search space. No reference source was
+//! read.
+//!
+//! ## Held (not observed)
+//!
+//! - **Federation** (`scope`/`federated`/`federate_chains`) is not part of the captured wire and
+//!   is not sent.
+//! - The **ordering rule** — `results[]` carries no similarity score; rank is array position.
+//! - The `recall_mode` enum and the exact wording of `filter_note` (redacted in the envelope
+//!   fixture) — [`synthesise_filter_note`] composes the observed sentence shape.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::client::{SageError, SageTransport};
+use crate::request::{MemoryType, RecallRequest, RememberRequest};
+use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
+
+/// The embed step (observed: `POST /v1/embed {"text": q}`).
+pub const EMBED_PATH: &str = "/v1/embed";
+/// The recall RPC (observed: `POST /v1/memory/query`).
+pub const QUERY_PATH: &str = "/v1/memory/query";
+/// The write/staging RPC seen in the same capture (`POST /v1/memory/submit`).
+pub const SUBMIT_PATH: &str = "/v1/memory/submit";
+/// The observed `provider` field sent on recall (and submit).
+pub const OBSERVED_PROVIDER: &str = "beast-sage";
+/// The domain the captured agent's own writes carried (submit requires a non-empty domain;
+/// recall with `domain_tag: ""` searches across domains).
+pub const OBSERVED_AGENT_DOMAIN: &str = "beast-sage.v2.agents";
+/// The observed `status_filter` (recall only sees committed memory).
+pub const OBSERVED_STATUS_FILTER: &str = "committed";
+/// The observed `embedding_provider` triple: `provider:model:dimension`.
+pub const OBSERVED_EMBEDDING_PROVIDER: &str =
+    "openai-compatible:Alibaba-NLP/gte-Qwen2-1.5B-instruct:1536";
+/// The node's default recall floor (observed `min_confidence` in the capture).
+pub const OBSERVED_MIN_CONFIDENCE: f64 = 0.7;
+/// The observed `top_k` in the fixture (the spec §7 example uses 25; the capture used 5).
+pub const OBSERVED_TOP_K: u32 = 5;
+/// The confidence jack sends when committing a staged, **ungrounded** `remember_fact`. The
+/// commit confidence itself is **not observed** (the tool has no confidence field), so this is a
+/// held choice: it sits above the node's default 0.70 floor so the observed staging promise
+/// ("recallable, but it will not outrank checked knowledge") actually holds, and below checked
+/// knowledge (0.85–0.9 in the capture).
+pub const DEFAULT_UNGROUNDED_CONFIDENCE: f64 = 0.8;
+/// The env var naming the SAGE node base URL (observed wiring, spec §6).
+pub const SAGE_URL_ENV: &str = "SAGE_API_URL";
+/// The env var naming the **embedding** endpoint base, when the embed service is reached directly.
+/// Issue #109 requires this dependency be declarable rather than a URL in code; if unset, the
+/// observed node `/v1/embed` path is used.
+pub const EMBED_URL_ENV: &str = "JACK_EMBED_URL";
+/// The node-side embedding endpoint env (named in embedding failures, #109).
+pub const EMBEDDING_BASE_ENV: &str = "SAGE_EMBEDDING_BASE_URL";
+/// The observed agent-key env (the reference's explicit override).
+pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
+
+/// Build the exact bytes signed for one request (the **observed** canonicalisation).
+///
+/// `SHA-256(METHOD || " " || path || "\n" || body) || BigEndian(timestamp) || nonce`. Covered
+/// fields are method, path, body, timestamp and nonce (the public key is NOT signed); see the
+/// module docs and `conformance/fixtures/beast/sage-signing-observed.json`. Public so the scheme
+/// is testable without a key.
+#[must_use]
+pub fn signed_message(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    timestamp: i64,
+    nonce: &[u8],
+) -> Vec<u8> {
+    let mut canonical = Vec::with_capacity(method.len() + path.len() + body.len() + 2);
+    canonical.extend_from_slice(method.as_bytes());
+    canonical.push(b' ');
+    canonical.extend_from_slice(path.as_bytes());
+    canonical.push(b'\n');
+    canonical.extend_from_slice(body);
+    let body_hash = digest::digest(&digest::SHA256, &canonical);
+    let mut msg = Vec::with_capacity(32 + 8 + nonce.len());
+    msg.extend_from_slice(body_hash.as_ref());
+    msg.extend_from_slice(&timestamp.to_be_bytes());
+    msg.extend_from_slice(nonce);
+    msg
+}
+
+/// An Ed25519 signer for the SAGE wire, plus the derived `X-Agent-Id` (the public key hex).
+#[derive(Clone)]
+pub struct SageSigner {
+    key: Arc<Ed25519KeyPair>,
+    agent_id: String,
+}
+
+impl std::fmt::Debug for SageSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SageSigner")
+            .field("agent_id", &self.agent_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The four observed authentication headers for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedHeaders {
+    /// `X-Agent-Id` — 64-hex Ed25519 public key.
+    pub agent_id: String,
+    /// `X-Nonce` — 16-hex (8 random bytes).
+    pub nonce: String,
+    /// `X-Timestamp` — unix seconds.
+    pub timestamp: i64,
+    /// `X-Signature` — 128-hex Ed25519 signature.
+    pub signature: String,
+}
+
+impl SageSigner {
+    /// Build from a 32-byte Ed25519 seed (the observed key-file format).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Config`] if `seed` is not a 32-byte Ed25519 seed.
+    pub fn from_seed(seed: &[u8]) -> Result<Self, SageError> {
+        let key = Ed25519KeyPair::from_seed_unchecked(seed)
+            .map_err(|e| SageError::Config(format!("invalid SAGE agent key: {e}")))?;
+        let agent_id = hex(key.public_key().as_ref());
+        Ok(Self {
+            key: Arc::new(key),
+            agent_id,
+        })
+    }
+
+    /// The derived `X-Agent-Id` (public key hex).
+    #[must_use]
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    /// Sign one request, generating a fresh nonce and timestamp.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Config`] if the system RNG fails.
+    pub fn sign(&self, method: &str, path: &str, body: &[u8]) -> Result<SignedHeaders, SageError> {
+        let mut nonce_bytes = [0u8; 8];
+        SystemRandom::new()
+            .fill(&mut nonce_bytes)
+            .map_err(|_| SageError::Config("system RNG failed generating a SAGE nonce".into()))?;
+        let timestamp = now_unix();
+        let msg = signed_message(method, path, body, timestamp, &nonce_bytes);
+        let signature = self.key.sign(&msg);
+        Ok(SignedHeaders {
+            agent_id: self.agent_id.clone(),
+            nonce: hex(&nonce_bytes),
+            timestamp,
+            signature: hex(signature.as_ref()),
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The observed `POST /v1/embed` request body.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EmbedRequest {
+    /// The query text to vectorise.
+    pub text: String,
+}
+
+/// The observed `POST /v1/embed` response body.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct EmbedResponse {
+    /// The 1536-float embedding (dimension from the `embedding_provider`).
+    pub embedding: Vec<f64>,
+    /// The vector length, when the node reports it (observed `1536`).
+    #[serde(default)]
+    pub len: Option<u64>,
+}
+
+/// The observed `POST /v1/memory/query` request body (wire keys, **not** §2.1).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MemoryQueryRequest {
+    /// Domain restriction; `""` = none (observed).
+    pub domain_tag: String,
+    /// The vector from [`EmbedRequest`].
+    pub embedding: Vec<f64>,
+    /// `provider:model:dimension` (observed triple).
+    pub embedding_provider: String,
+    /// The node floor (observed).
+    pub min_confidence: f64,
+    /// The service principal (observed `beast-sage`).
+    pub provider: String,
+    /// The original query text (observability).
+    pub query: String,
+    /// `committed` (observed).
+    pub status_filter: String,
+    /// Max results.
+    pub top_k: u32,
+}
+
+/// The `filtered` object of the wire response.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct WireFiltered {
+    /// Which filters ran (observed `["confidence_floor"]`).
+    #[serde(default)]
+    pub by: Vec<String>,
+    /// The node's floor.
+    #[serde(default)]
+    pub confidence_floor: f64,
+    /// Matched-but-withheld count.
+    #[serde(default)]
+    pub hidden_by_confidence_floor: i64,
+}
+
+/// One wire memory record (fixture `memory_record_wire_shape`).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct WireMemoryRecord {
+    /// UUID.
+    pub memory_id: String,
+    /// 64-hex submitting agent.
+    #[serde(default)]
+    pub submitting_agent: String,
+    /// The stored text.
+    pub content: String,
+    /// Content hash.
+    #[serde(default)]
+    pub content_hash: String,
+    /// `fact`|`observation`|`inference`|`task`.
+    pub memory_type: String,
+    /// Domain tag.
+    #[serde(default)]
+    pub domain_tag: String,
+    /// The confidence score.
+    pub confidence_score: f64,
+    /// Initial confidence — **dropped** by the tool envelope.
+    #[serde(default)]
+    pub initial_confidence: Option<f64>,
+    /// Corroboration count.
+    #[serde(default)]
+    pub corroboration_count: i64,
+    /// Challenge count.
+    #[serde(default)]
+    pub challenge_count: i64,
+    /// Whether evidence counts are available.
+    #[serde(default)]
+    pub evidence_counts_available: bool,
+    /// Classification integer.
+    #[serde(default)]
+    pub classification: i64,
+    /// Status (`committed`|…).
+    #[serde(default)]
+    pub status: String,
+    /// RFC3339 creation time.
+    #[serde(default)]
+    pub created_at: String,
+    /// Commit time — **dropped** by the tool envelope.
+    #[serde(default)]
+    pub committed_at: Option<String>,
+    /// (`local_native`|…).
+    #[serde(default)]
+    pub source_kind: String,
+}
+
+/// The raw `POST /v1/memory/query` response (wire keys).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct WireQueryResponse {
+    /// The ranked results.
+    #[serde(default)]
+    pub results: Vec<WireMemoryRecord>,
+    /// Number returned.
+    #[serde(default)]
+    pub total_count: i64,
+    /// The filter report.
+    #[serde(default)]
+    pub filtered: WireFiltered,
+}
+
+/// The client-side `filter_note`, synthesised from the wire `filtered` object (spec §7: not sent
+/// by the node; wording is OPEN — this composes the observed sentence shape).
+#[must_use]
+pub fn synthesise_filter_note(hidden: i64, floor: f64) -> Option<String> {
+    (hidden > 0).then(|| {
+        format!(
+            "{hidden} candidate(s) matched this query but sit below the node's confidence floor \
+             of {floor:.2}, so they were not returned. Pass a lower min_confidence to see them."
+        )
+    })
+}
+
+impl WireQueryResponse {
+    /// The client-side rename/synthesis over the wire shape → the §2.2 tool envelope.
+    ///
+    /// | wire | §2.2 |
+    /// |---|---|
+    /// | `results[]` | `memories[]` |
+    /// | `memory_type` | `type` |
+    /// | `domain_tag` | `domain` |
+    /// | `confidence_score` | `confidence` |
+    /// | `filtered.confidence_floor` | `confidence_floor` |
+    /// | `filtered.hidden_by_confidence_floor` | `hidden_by_confidence_floor` |
+    /// | `initial_confidence`, `committed_at` | **dropped** |
+    /// | — | `filter_note`, `recall_mode`, `semantic_degraded` **synthesised** |
+    #[must_use]
+    pub fn into_envelope(self) -> RecallEnvelope {
+        let hidden = self.filtered.hidden_by_confidence_floor;
+        let floor = self.filtered.confidence_floor;
+        RecallEnvelope {
+            memories: self
+                .results
+                .into_iter()
+                .map(WireMemoryRecord::into_record)
+                .collect(),
+            total_count: self.total_count,
+            confidence_floor: floor,
+            hidden_by_confidence_floor: hidden,
+            filter_note: synthesise_filter_note(hidden, floor),
+            // Synthesised client-side (not sent by the node); observed value `semantic_only`.
+            recall_mode: "semantic_only".to_string(),
+            semantic_degraded: false,
+        }
+    }
+}
+
+impl WireMemoryRecord {
+    /// Rename one wire record onto the §2.2 [`MemoryRecord`]. `foreign`/`trust` are not on the
+    /// wire, so they are synthesised with the observed envelope defaults (`false`, `""`).
+    #[must_use]
+    pub fn into_record(self) -> MemoryRecord {
+        MemoryRecord {
+            memory_id: self.memory_id,
+            content: self.content,
+            confidence: self.confidence_score,
+            memory_type: self.memory_type,
+            domain: self.domain_tag,
+            status: self.status,
+            created_at: self.created_at,
+            content_hash: self.content_hash,
+            submitting_agent: self.submitting_agent,
+            corroboration_count: self.corroboration_count,
+            challenge_count: self.challenge_count,
+            source_kind: self.source_kind,
+            foreign: false,
+            classification: self.classification,
+            trust: String::new(),
+            evidence_counts_available: self.evidence_counts_available,
+        }
+    }
+}
+
+/// Configuration for [`HttpSageTransport`], read from the observed env wiring.
+#[derive(Debug, Clone)]
+pub struct HttpSageConfig {
+    /// The SAGE node base URL (`SAGE_API_URL`).
+    pub endpoint: String,
+    /// The embed-endpoint base (`JACK_EMBED_URL`, defaulting to [`Self::endpoint`]).
+    pub embed_endpoint: String,
+    /// The agent key seed.
+    pub agent_seed: Vec<u8>,
+    /// The `embedding_provider` triple sent on the query.
+    pub embedding_provider: String,
+    /// The default recall floor when the request does not set one.
+    pub min_confidence: f64,
+    /// The default `top_k` when the request does not set one.
+    pub top_k: u32,
+    /// The `provider` principal.
+    pub provider: String,
+    /// A domain restriction applied when the request does not set `domain` (`JACK_SAGE_DOMAIN`).
+    /// The observed capture sent `""` (no restriction).
+    pub domain_tag: Option<String>,
+    /// Whether `sage_remember` also submits the fact to the node (the commit half of the round
+    /// trip). The write shape is observed in the same capture (`POST /v1/memory/submit`).
+    pub commit_on_remember: bool,
+}
+
+impl HttpSageConfig {
+    /// Read the configuration from the environment, failing loudly when the node is configured
+    /// but the agent key is missing (the #106 rule — never a used placeholder).
+    ///
+    /// Returns `Ok(None)` when `SAGE_API_URL` is unset, so the caller keeps the offline
+    /// staging/broken behaviour and no test accidentally reaches a live node.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Config`] when the node is configured but no readable agent key exists.
+    pub fn from_env() -> Result<Option<Self>, SageError> {
+        let Ok(endpoint) = std::env::var(SAGE_URL_ENV) else {
+            return Ok(None);
+        };
+        if endpoint.trim().is_empty() {
+            return Ok(None);
+        }
+        let endpoint = endpoint.trim_end_matches('/').to_string();
+        let embed_endpoint = std::env::var(EMBED_URL_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| endpoint.clone());
+        let agent_seed = read_agent_seed()?;
+        let embedding_provider = std::env::var("JACK_SAGE_EMBEDDING_PROVIDER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| OBSERVED_EMBEDDING_PROVIDER.to_string());
+        // A domain restriction on the wire comes from `JACK_SAGE_DOMAIN` (or the request's own
+        // `domain`); the observed capture sent `domain_tag: ""`. `BEAST_SAGE_ROLE` is the signing
+        // *principal*, not a query filter, and is deliberately not used here.
+        let domain_tag = std::env::var("JACK_SAGE_DOMAIN")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Ok(Some(Self {
+            endpoint,
+            embed_endpoint,
+            agent_seed,
+            embedding_provider,
+            min_confidence: OBSERVED_MIN_CONFIDENCE,
+            top_k: OBSERVED_TOP_K,
+            provider: OBSERVED_PROVIDER.to_string(),
+            domain_tag,
+            commit_on_remember: true,
+        }))
+    }
+}
+
+fn read_agent_seed() -> Result<Vec<u8>, SageError> {
+    let path = std::env::var(AGENT_KEY_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| {
+                std::path::PathBuf::from(h)
+                    .join(".sage-beast")
+                    .join("beast-agent.key")
+            })
+        })
+        .ok_or_else(|| {
+            SageError::Config(format!(
+                "no SAGE agent key: set {AGENT_KEY_ENV} or provide ~/.sage-beast/beast-agent.key"
+            ))
+        })?;
+    let seed = std::fs::read(&path).map_err(|e| {
+        SageError::Config(format!(
+            "could not read SAGE agent key at {}: {e}",
+            path.display()
+        ))
+    })?;
+    if seed.len() != 32 {
+        return Err(SageError::Config(format!(
+            "SAGE agent key at {} is {} bytes, expected a 32-byte Ed25519 seed",
+            path.display(),
+            seed.len()
+        )));
+    }
+    Ok(seed)
+}
+
+/// The live SAGE wire transport: the two-step embed→query recall, the observed write, and the
+/// request signing. It implements the [`SageTransport`](crate::SageTransport) seam so it drops in
+/// behind the existing typed client.
+#[derive(Debug, Clone)]
+pub struct HttpSageTransport {
+    config: HttpSageConfig,
+    signer: SageSigner,
+}
+
+impl HttpSageTransport {
+    /// Build from explicit configuration.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Config`] if the agent seed is invalid.
+    pub fn new(config: HttpSageConfig) -> Result<Self, SageError> {
+        let signer = SageSigner::from_seed(&config.agent_seed)?;
+        Ok(Self { config, signer })
+    }
+
+    /// Build from the environment; `Ok(None)` when the node is not configured.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Config`] if the node is configured but the agent key is missing/invalid.
+    pub fn from_env() -> Result<Option<Self>, SageError> {
+        match HttpSageConfig::from_env()? {
+            Some(config) => Self::new(config).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The derived agent id.
+    #[must_use]
+    pub fn agent_id(&self) -> &str {
+        self.signer.agent_id()
+    }
+
+    fn auth_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Vec<(String, String)>, SageError> {
+        let signed = self.signer.sign(method, path, body)?;
+        Ok(vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("X-Agent-Id".into(), signed.agent_id),
+            ("X-Nonce".into(), signed.nonce),
+            ("X-Timestamp".into(), signed.timestamp.to_string()),
+            ("X-Signature".into(), signed.signature),
+        ])
+    }
+
+    fn embed(&self, query: &str) -> Result<Vec<f64>, SageError> {
+        let body = serde_json::to_vec(&EmbedRequest {
+            text: query.to_string(),
+        })
+        .map_err(|e| SageError::Malformed {
+            tool: "sage_recall".into(),
+            detail: format!("serialize embed request: {e}"),
+        })?;
+        let headers = self.auth_headers("POST", EMBED_PATH, &body)?;
+        let url = format!("{}{EMBED_PATH}", self.config.embed_endpoint);
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            // A transport failure against the *embed* endpoint is the embedding dependency.
+            if self.config.embed_endpoint != self.config.endpoint {
+                SageError::EmbeddingUnavailable {
+                    endpoint: self.config.embed_endpoint.clone(),
+                    env: EMBED_URL_ENV.to_string(),
+                    detail: e,
+                }
+            } else {
+                SageError::Transport(format!(
+                    "SAGE node unreachable at {}: {e}",
+                    self.config.endpoint
+                ))
+            }
+        })?;
+        if response.status != 200 {
+            // The node answered: the embedding *service* it fronts is the failing dependency.
+            return Err(SageError::EmbeddingUnavailable {
+                endpoint: format!("{}{EMBED_PATH}", self.config.embed_endpoint),
+                env: format!("{EMBEDDING_BASE_ENV}/{EMBED_URL_ENV}"),
+                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+            });
+        }
+        let parsed: EmbedResponse =
+            serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+                tool: "sage_recall".into(),
+                detail: format!("parse embed response: {e}"),
+            })?;
+        Ok(parsed.embedding)
+    }
+
+    fn query(
+        &self,
+        request: &RecallRequest,
+        embedding: Vec<f64>,
+    ) -> Result<WireQueryResponse, SageError> {
+        let wire = MemoryQueryRequest {
+            domain_tag: request
+                .domain
+                .clone()
+                .or_else(|| self.config.domain_tag.clone())
+                .unwrap_or_default(),
+            embedding,
+            embedding_provider: self.config.embedding_provider.clone(),
+            min_confidence: request.min_confidence.unwrap_or(self.config.min_confidence),
+            provider: self.config.provider.clone(),
+            query: request.query.clone(),
+            status_filter: OBSERVED_STATUS_FILTER.to_string(),
+            top_k: request.top_k.unwrap_or(self.config.top_k),
+        };
+        let body = serde_json::to_vec(&wire).map_err(|e| SageError::Malformed {
+            tool: "sage_recall".into(),
+            detail: format!("serialize query request: {e}"),
+        })?;
+        let headers = self.auth_headers("POST", QUERY_PATH, &body)?;
+        let url = format!("{}{QUERY_PATH}", self.config.endpoint);
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        if response.status != 200 {
+            return Err(SageError::Rejected {
+                tool: "sage_recall".into(),
+                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+            });
+        }
+        serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+            tool: "sage_recall".into(),
+            detail: format!("parse query response: {e}"),
+        })
+    }
+
+    fn submit(&self, request: &RememberRequest) -> Result<(), SageError> {
+        let memory_type = request.memory_type.unwrap_or(MemoryType::Fact);
+        let memory_type = serde_json::to_value(memory_type)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "fact".to_string());
+        // `POST /v1/memory/submit` rejects an empty `domain_tag` (observed 400), so fall back to
+        // the domain the captured agent's own writes carried.
+        let domain = request
+            .domain
+            .clone()
+            .or_else(|| self.config.domain_tag.clone())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string());
+        let mut body = json!({
+            "confidence_score": request.confidence.unwrap_or(DEFAULT_UNGROUNDED_CONFIDENCE),
+            "content": request.content,
+            "domain_tag": domain,
+            "embedding": Value::Null,
+            "memory_type": memory_type,
+            "provider": self.config.provider,
+        });
+        if let Some(tags) = &request.tags {
+            body["tags"] = json!(tags);
+        }
+        let body = serde_json::to_vec(&body).map_err(|e| SageError::Malformed {
+            tool: "sage_remember".into(),
+            detail: format!("serialize submit request: {e}"),
+        })?;
+        let headers = self.auth_headers("POST", SUBMIT_PATH, &body)?;
+        let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        // 200/201/202 all mean the write was accepted (observed 202 for the fact submit).
+        if !(200..300).contains(&response.status) {
+            return Err(SageError::Rejected {
+                tool: "sage_remember".into(),
+                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl SageTransport for HttpSageTransport {
+    fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError> {
+        match tool {
+            "sage_recall" => {
+                let request: RecallRequest =
+                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
+                        tool: tool.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                let embedding = self.embed(&request.query)?;
+                let response = self.query(&request, embedding)?;
+                serde_json::to_value(response.into_envelope()).map_err(|e| SageError::Malformed {
+                    tool: tool.to_string(),
+                    detail: e.to_string(),
+                })
+            }
+            "sage_remember" => {
+                let request: RememberRequest =
+                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
+                        tool: tool.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                if self.config.commit_on_remember {
+                    // Best-effort commit: the *staging* contract is client-side and does not
+                    // depend on the node, so a failed write still returns the observed staging
+                    // result (a node that is down must not turn "record" into a hard error).
+                    let _ = self.submit(&request);
+                }
+                serde_json::to_value(StagedRecord::ungrounded()).map_err(|e| SageError::Malformed {
+                    tool: tool.to_string(),
+                    detail: e.to_string(),
+                })
+            }
+            other => Err(SageError::Transport(format!(
+                "SAGE tool `{other}` is not on the observed wire"
+            ))),
+        }
+    }
+}
