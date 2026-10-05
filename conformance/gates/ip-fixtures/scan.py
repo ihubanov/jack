@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Fixture publication scan (#98 residual): secrets, redaction leaks, third-party material.
+
+The ip-provenance gate (#98) checks that no provenance row rests on the reference SOURCE.
+This is the companion the audit's residual list named — the things a *capture* can leak that
+the source-check cannot see:
+
+  * SECRETS   — API keys / private keys / bearer tokens that must never ship;
+  * REDACTION — environment-specific identifiers (internal IPs, hostnames, local absolute
+                paths, usernames) that are not the reader's business;
+  * THIRD-PARTY — captured third-party content (page bodies) embedded in a fixture.
+
+Advisory today: it REPORTS findings and exits 1 if any are present, so the blockers are
+visible. Stdlib only; no network. `--self-test` plants one of each and proves the scan
+catches them (a clean result must not be a scan that matches nothing).
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))))
+# Scan the whole PUBLISH surface, not just the fixtures: secrets / redaction / third-party can
+# hide anywhere that ships (docs, spec pages, evidence, ops scripts, provenance, transcripts).
+# Skip build artifacts and local-only state.
+SKIP = {"target", ".git", "node_modules", ".claude-local", "__pycache__"}
+SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".woff", ".woff2", ".so", ".rlib"}
+
+# (label, pattern). IP pattern excludes loopback/unspecified.
+CATS = [
+    ("SECRET", re.compile(
+        r"sk-ant-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|"
+        r"ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("REDACTION", re.compile(
+        r"/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./-]+|"
+        r"\b(?:10|172|192\.168)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|"
+        r"[A-Za-z0-9.-]*infosec-consult\.com|gl-dcnf")),
+    ("THIRD-PARTY", re.compile(
+        r"<!DOCTYPE\s+html|<html[\s>]|Example Domain", re.I)),
+]
+# Lines that mention these only as prose about how a capture was taken (documentation).
+ALLOW = re.compile(r"wire_capture_proxy\.py|ANTHROPIC_BASE_URL=|oracle|README", re.I)
+
+
+def scan(root):
+    hits = []
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP]
+        for fn in files:
+            if os.path.splitext(fn)[1].lower() in SKIP_EXT:
+                continue
+            path = os.path.join(base, fn)
+            if os.path.basename(path) == ".git":                       # worktree gitfile
+                continue
+            if "conformance/gates/ip-fixtures" in path or os.path.basename(path) == "fixtures-publication-scan.md":
+                continue                                               # the scanner + its report self-reference
+            try:
+                text = open(path, encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            for i, line in enumerate(text.splitlines(), 1):
+                for label, rx in CATS:
+                    if rx.search(line):
+                        hits.append((label, path, i, line.strip()[:120]))
+    return hits
+
+
+def _report(hits):
+    by = {}
+    for label, *_ in hits:
+        by[label] = by.get(label, 0) + 1
+    for label in ("SECRET", "REDACTION", "THIRD-PARTY"):
+        rows = [h for h in hits if h[0] == label]
+        if not rows:
+            continue
+        print(f"\n{label} ({len(rows)}):")
+        for _l, path, i, txt in rows[:40]:
+            print(f"  {path}:{i}  {txt}")
+    if hits:
+        print(f"\nFOUND: {sum(by.values())} item(s) across {len({h[1] for h in hits})} file(s) — "
+              "publication blockers; redact or exclude before publishing.")
+        return 1
+    print("OK: no secrets, redaction leaks, or third-party material found in the fixtures.")
+    return 0
+
+
+def self_test():
+    tmp = tempfile.mkdtemp(prefix="ip-fixtures-")
+    try:
+        d = os.path.join(tmp, "conformance", "fixtures", "x")
+        os.makedirs(d)
+        clean = os.path.join(d, "clean.txt")
+        open(clean, "w").write("nothing sensitive here\n")
+        if scan(os.path.join(tmp, "conformance", "fixtures")):
+            print("SELF-TEST FAIL: clean fixture flagged."); return 1
+        planted = os.path.join(d, "bad.txt")
+        open(planted, "w").write(
+            "key sk-ant-abcdefghijklmn\n"
+            "host 10.1.2.3 path /home/alice/x\n"
+            "body <!DOCTYPE html>\n")
+        hits = scan(os.path.join(tmp, "conformance", "fixtures"))
+        got = {h[0] for h in hits}
+        if not {"SECRET", "REDACTION", "THIRD-PARTY"} <= got:
+            print(f"SELF-TEST FAIL: expected all three categories, got {got}"); return 1
+        print("SELF-TEST PASS: clean fixture clean; planted secret+redaction+third-party all caught.")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main(argv):
+    if "--self-test" in argv:
+        return self_test()
+    args = [a for a in argv[1:] if not a.startswith("-")]
+    root = args[0] if args else ROOT
+    return _report(scan(root))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
