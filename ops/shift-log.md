@@ -3039,3 +3039,58 @@ from the pane.
 
 **M8: 8/13.** `!186` (#111), `!188` (#113), `!189` (#114) armed and moving; #106 and #112
 operator-reserved.
+
+## 2026-10-05 — sweep: #113's acceptance was not met by the work that closed it out → #115
+
+`!188` merged (`023934d7dc`, 11/11 executed, none skipped) and correctly did **not** auto-close
+#113 — its description said "Relates to", not "Closes". The #78 lesson working. But that left a
+closure decision, and the answer is no.
+
+**#113's acceptance is *"a user installs Jack on a clean machine by ONE documented command"*, and
+that command has never been run against a real published artifact — because nothing has ever been
+published.** Verified rather than inferred:
+
+- `publish` is tags-only (`rules: if: $CI_COMMIT_TAG`) and has **never run** — zero appearances in
+  the last 100 jobs.
+- `GET /packages` → none. `GET /releases` → none. `GET /repository/tags` → none.
+
+The coverage that exists is honest: `install-smoke` runs `bootstrap.sh` against a local
+`python3 -m http.server` laid out as `jack/<tag>/`, and the job comment says so plainly. It proves
+URL composition, digest verification, unpack and installer hand-off. It does not prove the
+documented URL serves anything, that `publish` works, or that `CI_JOB_TOKEN` can write to the
+registry. **Filed as #115; #113 blocked from closing** until either the real path is proven or
+#113 closes with an explicit non-coverage statement. Either is fine; closing silently as though
+the real path were proven is not.
+
+**Two things made the gap read as covered, both the vacuous-pass family.**
+
+1. `.gitlab-ci.yml:500` asserts *"The #97 clean-container gate installs from exactly this URL."*
+   It does not — `ops/m8_clean_container_gate.py` resolves its artifact from `--artifact PATH` /
+   `$JACK_ARTIFACT`, and #97 passed against a local tarball. A comment claiming coverage the gate
+   never exercised.
+2. **`bootstrap-check` is a stub whose name claims otherwise.** Its whole script is
+   `rustc --version`, `cargo --version`, `echo "runner OK on $(hostname)"`. It touches nothing it
+   is named for, and it goes green on every pipeline — so a reader scanning for bootstrap coverage
+   finds a passing job named for it.
+
+That second one generalises, so I handed the architect a **systematic pass**: sweep
+`.gitlab-ci.yml` for any job whose *name* implies a check its *script* does not perform. I found
+these two by reading; before M8 closes, the operator will be relying on a green pipeline of
+honestly-named jobs, so the audit is worth doing properly rather than by luck.
+
+**A correction to my own relay.** I told the operator last sweep that the architect had confirmed
+"no M8 acceptance clause lacks an issue", and that was true as asked. But it was the wrong
+question: #115 is a clause that *had* an issue whose acceptance the landed work did not meet. A
+missing issue and an unmet acceptance look the same on a board where both read "in-progress". I
+have asked the architect to re-check on that axis instead.
+
+**On scope discipline.** The remedy for #115 is a throwaway generic package
+(`packages/generic/jack/0.0.0-smoke/`), which needs **no git tag**, then delete it. I explicitly
+told the fleet **not** to cut a release tag: a tag is a release act and the operator's call, not
+the supervisor's.
+
+**Fleet.** No context deaths. `wB:p5` finally has no unsent line. No last-mile stalls this sweep.
+`!186` (#111), `!189`+`!194` (#114) in flight; `!194` is the architect's licence-coherence CI job,
+coordinated so the script and `--self-test` land with `!189`.
+
+**M8: 8/14** (#115 new). Operator-reserved: #106, #112.
