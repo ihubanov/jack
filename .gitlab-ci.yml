@@ -74,6 +74,20 @@ provenance:
         exit 1
       fi
 
+# Pre-publication scan (#106): fails if the fixtures/evidence surface carries a secret, an internal
+# hostname/IP, a local absolute path, or embedded third-party material — the publication-blocker
+# class the IP-review (which is about provenance *basis*) does not cover. CI runs the SELF-TEST
+# (proves the scan FAILS on a planted item and does not flag a redactor's own needles) then the
+# live scan. Mirrors ip-provenance. Stdlib-only python3; no Cargo.toml guard.
+ip-publication:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes: ["conformance/**/*", "docs/**/*", "ops/**/*", "crates/**/*", "install.sh", ".gitlab-ci.yml"]
+  script:
+    - bash conformance/gates/ip-fixtures/run.sh --self-test
+    - bash conformance/gates/ip-fixtures/run.sh
+
 # IP / clean-room provenance gate (#98): fails if any provenance row's basis is the reference
 # SOURCE tree rather than an observation of the running reference. CI runs the SELF-TEST (proves
 # the scan catches a planted bad row and does not flag a clean-room negation — so a green result
