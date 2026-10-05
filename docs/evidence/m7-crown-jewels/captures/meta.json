@@ -1,9 +1,11 @@
 {
   "jack": "target/debug/jack",
+  "tree_commit": "805f6e8182c1225b68e3346558b0d47c2a4f5fc0",
   "gateway": "<gateway>",
   "sage": "<sage>",
-  "sage_up": false,
+  "sage_up": true,
   "beast": true,
-  "probe": "jack-m7-gate-4d29fdfc25942f60",
-  "p4": "jack-m7-gate-x-7cd9409c68e6f734"
+  "embed_up": true,
+  "probe": "jack-m7-gate-d275f54413186f3b",
+  "p4": "jack-m7-gate-x-084d0edf586b1913"
 }

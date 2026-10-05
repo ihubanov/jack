@@ -97,26 +97,35 @@ empty recall) and has regressed toward agreement-on-absence.
 The gate is **test-first**: it fails/blocks until the deps land, and it FAILS rather than passing on
 its own input (checks are non-vacuous — see below).
 
-## Check 2 — recall is NOT-REPRODUCED (honest non-coverage)
+## Check 2 — recall: reproducible once #108 lands; FAILs for the RIGHT reason until then
 
-**The client-to-node recall RPC was never captured** (`beast-sage-bridges.md` §6/§7; `jack
---sage-recall` reports *"SAGE node RPC is not observed"*). So a **real** recall round-trip cannot be
-exercised, and the gate **does not score it**: check 2 drives the **direct** `jack --sage-recall`
-surface and asserts the **full probe** (a random suffix that appears only in the *record* prompt, not
-the recall cue) comes back from the **store**. A store that was **never written**, echoes the prompt,
-or answers `NOTHING` **FAILs** (verified: `store never written` → FAIL; `prompt echo` → FAIL;
-`store with record` → PASS; self-test ok=12).
+The client-to-node recall wire **has now been captured** (jack-spec, MR !162 — a proxy in front of
+`SAGE_API_URL`; a 5657-byte fixture). So recall **is reproducible**; it is simply **not implemented
+yet** (jack-core #108). Until then `jack --sage-recall` reports *"SAGE node RPC is not observed"* and
+check 2 **FAILs** — correctly, and never a PASS-by-absence.
 
-- If jack-spec's capture of the recall wire does **not** succeed, #90 declares recall
-  **not-reproduced** rather than scoring a round-trip — i.e. check 2 stays `FAIL`/`BLOCKED`, never a
-  PASS-by-absence.
-- The gate's own recall cue is the **prefix only**; the probe's random suffix is never in a prompt
-  the gate writes, so the assertion cannot be satisfied by the gate's input (#107).
+Check 2 drives the **direct** `jack --sage-recall <prefix>` surface and asserts the **full probe** (a
+random suffix that appears only in the *record* prompt, **not** the recall cue) comes back from the
+**store**: `store never written` → FAIL; `prompt echo` → FAIL; `store with record` → PASS (self-test
+ok=12). The gate's own cue is the **prefix only**, so the assertion cannot be satisfied by the
+gate's input (#107).
+
+**Two things a recall actually needs (so the gate blames the right component):**
+- **A recall is TWO round-trips:** a client-side `POST /v1/embed` (1536-float embedding) **then**
+  `POST /v1/memory/query` carrying it. So the gate depends on an **embedding endpoint** as well as
+  the SAGE node — a **declared external dependency**. If the embedder is **missing (env unset) or
+  unreachable**, recall fails for a reason that has **nothing to do with Jack**; the gate reports
+  that as **INVALID (environment)**, never `FAIL` (Jack) — the same discipline as a down SAGE node.
+  It probes `SAGE_EMBEDDING_HEALTH` (or derives it from `SAGE_EMBEDDING_BASE_URL`); only a
+  confirmed-**up** embedder lets check 2 score recall.
+- **Both requests are signed** (`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`). A recall
+  against a **store that was never written** is still a **fully signed request**, so the negative
+  case asserts on the **empty RESULT** (probe absent), **not** on a transport failure.
 
 ## NOT COVERED (explicit)
 
-- A **live SAGE recall** round-trip — the RPC is unobserved (above); only the *record/staging* half
-  is exercised.
+- A **live SAGE recall** round-trip — the wire is now captured (!162) but **not implemented** (#108);
+  until then only the *record/staging* half is exercised, and check 2 FAILs.
 - Adaptive mid-turn **recall** injection into a turn — banner-described, not observed
   (`beast-sage-bridges.md` §6).
 - Verification overlay / Stop gate / judge; board curator; parallel workers; capability telemetry

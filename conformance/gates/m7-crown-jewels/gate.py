@@ -132,14 +132,26 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
             # fail-loud). NON-VACUOUS (#107): the query carries only the PREFIX, so the full
             # probe (random suffix) can appear only if the store actually returned the record.
             q = caps.get("recall", "")
-            if not q.strip():
+            # A recall needs an EMBEDDING endpoint (POST /v1/embed) before POST /v1/memory/query.
+            # A *declared external* dependency: if it is missing OR unreachable, that is
+            # ENVIRONMENTAL, never a Jack miss — report INVALID, exactly as for a down SAGE node.
+            # Only proceed to score recall when the embedder is confirmed UP (#108/#109).
+            if meta.get("embed_up") is not True:
+                why = ("unreachable" if meta.get("embed_up") is False
+                       else "not configured (set SAGE_EMBEDDING_HEALTH / SAGE_EMBEDDING_BASE_URL)")
+                rec(INVALID, "2", f"embedding endpoint {why} — cannot exercise recall "
+                                   "(external dependency, not Jack)")
+            elif not q.strip():
                 rec(INVALID, "2", "recall produced no output (surface absent/hung)")
             elif meta["probe"] in q:
                 rec(PASS, "2", "recall round-trips a live SAGE record (direct surface)")
             elif "not observed" in q or "BROKEN" in q:
-                rec(FAIL, "2", "SAGE recall NOT implemented (recall wire unobserved, spec §7)")
+                rec(FAIL, "2", "SAGE recall NOT implemented (#108: wire captured, not yet wired)")
             else:
-                rec(FAIL, "2", "recall returned no record for the probe (no echo, no parity)")
+                # A signed recall against a store that was NEVER WRITTEN still succeeds as a
+                # request — the negative is the EMPTY RESULT (probe absent), not a transport error.
+                rec(FAIL, "2", "recall returned no record for the probe (empty result — no echo, "
+                                "no parity)")
 
     # 3 — vision-bridge DEFAULT (bridge OFF): an image Read puts an `image` block on the wire, and
     #     a NON-image Read does NOT. Both directions — so neither "no image ever sent" nor "an
@@ -185,6 +197,7 @@ def render_report(results: list[tuple[str, str, str]], meta: dict) -> str:
         "> drifts from them. Never hand-assembled.",
         "",
         f"- jack: `{meta['jack']}`",
+        f"- tree commit: `{meta.get('tree_commit', 'unknown')}` (the exact tree these runs saw)",
         f"- gateway: `{meta['gateway']}`",
         f"- SAGE: `{meta['sage']}` (up={meta['sage_up']})",
         "",
@@ -236,6 +249,20 @@ def run_self_test() -> int:
           "negative: empty recall does NOT satisfy the probe (no agreement-on-absence)")
     check(not has_staged('{"type":"result","result":"nothing happened"}'), "negative: absent staging rejected")
 
+    # REACHED-THE-RECALL (an exit code can come from the wrong place). With a STAGED record and a
+    # confirmed-UP embedder, a signed recall returning an EMPTY RESULT must FAIL **at the recall
+    # step** — proving the gate reached it, rather than stopping at SAGE/embed/staging.
+    _rec_meta = {"jack": "target/debug/jack", "gateway": "g", "sage": "s", "sage_up": True,
+                 "beast": True, "embed_up": True, "probe": _full, "p4": "q"}
+    _staged = '{"type":"result","toolUseResult":{"staged":true}}'
+    _empty = evaluate({"record": _staged, "recall": "assistant: (no matching memory)"}, _rec_meta)[1]
+    check(_empty[0] == FAIL and "recall returned no record" in _empty[2] and "empty result" in _empty[2],
+          "negative: staged record + up embedder + EMPTY RESULT => FAIL at the recall step")
+    check("unreachable" not in _empty[2] and "staging" not in _empty[2],
+          "negative: the recall branch was REACHED (not stopped at SAGE/embed/staging)")
+    _hit = evaluate({"record": _staged, "recall": _full}, _rec_meta)[1]
+    check(_hit[0] == PASS, "positive: reached the recall and it returned the probe => PASS")
+
     # Pure-evaluation negatives: an empty store evaluated by evaluate() must be INVALID, NOT parity.
     empty_caps = {k: "" for k in CAPTURE_KEYS}
     meta_down = {"jack": "x", "gateway": "y", "sage": "z", "sage_up": False, "beast": True,
@@ -256,7 +283,11 @@ def run_self_test() -> int:
         env = dict(os.environ)
         env.update({"JACK_BIN": stub, "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
                     "SAGE_HEALTH": "http://127.0.0.1:1/health", "FORCE_BEAST_CRATE": "1",
-                    "M7_GATE_OUT": os.path.join(td, "out")})
+                    "M7_GATE_OUT": os.path.join(td, "out"),
+                    # ...and the PUBLIC evidence dir too: without this the self-test's empty-store
+                    # run overwrites the committed LIVE evidence in docs/evidence (turning the
+                    # drift job red). Both outputs must go to the temp dir.
+                    "M7_GATE_EVIDENCE": os.path.join(td, "ev")})
         proc = subprocess.run([sys.executable, os.path.abspath(__file__)],
                               capture_output=True, text=True, env=env, timeout=60)
         out = proc.stdout + proc.stderr
@@ -272,11 +303,23 @@ def run_self_test() -> int:
 
 
 # --------------------------------------------------------------------------- live run
+def _tree_commit() -> str:
+    """The exact commit the run was made against — recorded so the verdict binds to a tree
+    (the #106/#97 lesson: a stale PASS must not be read as a statement about a later tree)."""
+    try:
+        root = pathlib.Path(__file__).resolve().parents[3]
+        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                              cwd=str(root)).stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def run_live() -> int:
     jack = os.environ.get("JACK_BIN", "target/debug/jack")
     gateway = os.environ.get("ANTHROPIC_BASE_URL")
     sage = os.environ.get("SAGE_HEALTH", "http://127.0.0.1:8099/health")
     timeout = int(os.environ.get("JACK_TIMEOUT", "120"))
+    tree_commit = _tree_commit()
     outdir = default_outdir()
 
     if not (os.path.isfile(jack) and os.access(jack, os.X_OK)):
@@ -314,7 +357,21 @@ def run_live() -> int:
 
     up = up_now()
     beast = os.path.isdir("crates/jack-beast") or os.environ.get("FORCE_BEAST_CRATE") == "1"
-    print(f"jack: {jack}   beast crate: {beast}   SAGE {'up' if up else 'DOWN'}")
+
+    # The EMBEDDING endpoint a recall POSTs to (POST /v1/embed) before POST /v1/memory/query.
+    # Probe it so an unreachable embedder is blamed on the ENVIRONMENT, not on Jack (#108 note).
+    embed_url = os.environ.get("SAGE_EMBEDDING_HEALTH")
+    if not embed_url and os.environ.get("SAGE_EMBEDDING_BASE_URL"):
+        embed_url = os.environ["SAGE_EMBEDDING_BASE_URL"].rstrip("/") + "/health"
+    embed_up = None  # unknown / not configured
+    if embed_url:
+        try:
+            urllib.request.urlopen(embed_url, timeout=3)
+            embed_up = True
+        except Exception:
+            embed_up = False
+    print(f"jack: {jack}   beast crate: {beast}   SAGE {'up' if up else 'DOWN'}   "
+          f"embedding {'up' if embed_up else ('DOWN' if embed_up is False else '?')}")
 
     # NON-VACUOUS recall (#107): the probe has a random suffix that appears ONLY in the record
     # prompt. The recall prompt references the PREFIX alone, so a probe match in the recall
@@ -348,8 +405,9 @@ def run_live() -> int:
         caps["interaction"] = session('First WebFetch "https://anthropic.com" (must block). '
                                       f'Then remember_fact exactly: "{p4}". Report both.')
 
-    meta = {"jack": jack, "gateway": gateway, "sage": sage, "sage_up": up, "beast": beast,
-            "probe": probe, "p4": p4}
+    meta = {"jack": jack, "tree_commit": tree_commit, "gateway": gateway, "sage": sage,
+            "sage_up": up, "beast": beast,
+            "embed_up": embed_up, "probe": probe, "p4": p4}
 
     # RAW captures -> conformance/out (gitignored; may contain internal identifiers).
     capdir = outdir / "captures"
