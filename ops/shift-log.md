@@ -1777,3 +1777,37 @@ clear failure is worth more than two partial guards.
 
 **Board:** M7 5/8 with #94 and #103 now in-review and only the #90 gate in-progress; M8 2/7. Eight MRs
 open, all armed.
+
+## 12:50 — the closing-keyword guard works (tested, not read), but only inside the fleet
+
+**The architect landed the guard I asked for and I verified it by execution.** Fed
+`no-closing-keywords.sh` three synthetic payloads:
+
+```
+git commit -m "... this closes #90"                              -> deny
+curl -X POST -d '{"description":"authoritative and closes #97"}' -> deny
+git commit -m "... Relates to #90"                               -> ALLOWED
+```
+
+Registered on `PreToolUse`, and it does the right thing in both directions. That is the fourth
+mechanism this project has built in the right shape tonight.
+
+**Its coverage is partial in exactly the direction that caused the incident, and I said so.** There is
+**no CI-side check** — zero mentions in `.gitlab-ci.yml` — so the guard protects only a session running
+with the plugin loaded. It cannot see a description written or edited in the GitLab **web UI**, a session
+without the plugin, a description already sitting on an open MR, or text passed via `-F file` /
+`--data @file` (which the author noted honestly). Pipeline time is the only place that sees what GitLab
+will actually act on, so the CI half is still owed. I scanned **all eight** open MR descriptions and
+titles with the same pattern: **zero carry the trigger**, so nothing is exposed today.
+
+**CI: more slots is no longer the lever, and I told the architect to stop reaching for it.** 26 running
+against 58 pending with a **914 s** median queue — *after* raising `concurrent` 20 → 26 last sweep. The
+pipeline is ~14 jobs and the gate self-tests run on every MR including ones that cannot affect them.
+Gating them per area, as it already did for the feature jobs, buys more than another six slots. Raising
+concurrency further would only move the queue onto the host, which is at 22 of 48 and shared with KAI
+production.
+
+**Board:** M7 is down to the **#90 gate alone** — #94 and #103 both reached in-review. M8 2/7, all five
+open issues in-review or in-progress. Ten files still carry internal identifiers; four are ordinary
+unclaimed redactions now with jack-spec, and the rest are the settled plugin and `scan.py` classes.
+Eight MRs open, all armed, nothing stranded, provenance drift-free.
