@@ -1,0 +1,243 @@
+//! The SAGE client **response** shapes and the recall empty-vs-broken discriminator
+//! (spec `docs/spec/beast/sage-client.md` §2.2/§2.3/§3.2; fixture
+//! `conformance/fixtures/beast/sage-recall-envelope.json`).
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The marker emitted into rendered recall context **iff data exists**.
+///
+/// It appears for [`RecallOutcome::Records`] and [`RecallOutcome::Withheld`]; it is **absent**
+/// for [`RecallOutcome::Empty`]. A caller (or gate) that greps for it is asserting "the node
+/// has data for this query", never mistaking an empty store for a broken one.
+pub const MEMORY_SENTINEL: &str = "[[SAGE:MEMORY]]";
+
+/// One SAGE memory record (spec §2.3; fixture `sage-recall-envelope.json`).
+///
+/// The full `status` and `source_kind` enumerations are **OPEN** in the spec, so those fields
+/// are held as [`String`] rather than guessed enums.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    /// UUID string.
+    pub memory_id: String,
+    /// The stored text.
+    pub content: String,
+    /// Confidence float.
+    pub confidence: f64,
+    /// Memory tier (`fact`|`observation`|`inference`|`task`; held as a string — §2.3).
+    #[serde(rename = "type")]
+    pub memory_type: String,
+    /// Domain tag.
+    pub domain: String,
+    /// (`committed`|`proposed`|`deprecated`; held as a string — §2.3/§7).
+    pub status: String,
+    /// RFC3339 creation time.
+    pub created_at: String,
+    /// 64-hex content hash.
+    pub content_hash: String,
+    /// 64-hex submitting-agent id.
+    pub submitting_agent: String,
+    /// Corroboration count.
+    pub corroboration_count: i64,
+    /// Challenge count.
+    pub challenge_count: i64,
+    /// (`local_native`|…; held as a string — §2.3/§7).
+    pub source_kind: String,
+    /// Whether the record originated on a foreign node.
+    pub foreign: bool,
+    /// Classification integer.
+    pub classification: i64,
+    /// Trust string (observed empty).
+    pub trust: String,
+    /// Whether evidence counts are available.
+    pub evidence_counts_available: bool,
+}
+
+/// The `sage_recall` response envelope (spec §2.2; captured live).
+///
+/// `memories` are **ranked by array position only** — no per-record similarity score exists
+/// (§2.3, OPEN). `confidence_floor` is the node's floor; the count it hid is
+/// `hidden_by_confidence_floor`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecallEnvelope {
+    /// The ranked results (position = rank; the ordering rule is OPEN, §2.3).
+    #[serde(default)]
+    pub memories: Vec<MemoryRecord>,
+    /// Number **returned**.
+    pub total_count: i64,
+    /// The node's floor; records below it are withheld.
+    pub confidence_floor: f64,
+    /// Matched-but-withheld count.
+    #[serde(default)]
+    pub hidden_by_confidence_floor: i64,
+    /// Human note when records were withheld.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_note: Option<String>,
+    /// (`semantic_only`|…; held as a string — the full enum is OPEN, §7).
+    #[serde(default)]
+    pub recall_mode: String,
+    /// True if embedding recall degraded (e.g. keyword fallback).
+    #[serde(default)]
+    pub semantic_degraded: bool,
+}
+
+/// Why a recall returned what it did — the explicit empty-vs-broken signal (see crate docs).
+///
+/// A **broken** call never reaches here: it is an [`SageError`](crate::SageError). This enum
+/// only classifies a *successful* round-trip, so "no rows" can never be confused with
+/// "no answer".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RecallOutcome {
+    /// The node returned at least one memory — data **exists**.
+    Records {
+        /// The full envelope.
+        envelope: RecallEnvelope,
+    },
+    /// The node answered, returned **no** memories, but reported matches it withheld below its
+    /// confidence floor — data **exists**, the caller just cannot see it at this confidence.
+    Withheld {
+        /// The full envelope (its `filter_note` explains the withholding).
+        envelope: RecallEnvelope,
+    },
+    /// The node answered and returned nothing **and** withheld nothing — no data exists for
+    /// this query. Distinct from a broken recall.
+    Empty {
+        /// The full envelope (zero memories, zero hidden).
+        envelope: RecallEnvelope,
+    },
+}
+
+/// The coarse recall status, for callers that do not need the envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecallStatus {
+    /// Memories were returned.
+    Records,
+    /// Data exists but was withheld below the confidence floor.
+    Withheld,
+    /// No data exists for the query.
+    Empty,
+}
+
+impl RecallOutcome {
+    /// Classify an envelope (spec §2.2): records → [`RecallOutcome::Records`]; nothing returned
+    /// but `hidden_by_confidence_floor > 0` → [`RecallOutcome::Withheld`]; otherwise
+    /// [`RecallOutcome::Empty`].
+    #[must_use]
+    pub fn from_envelope(envelope: RecallEnvelope) -> Self {
+        if !envelope.memories.is_empty() {
+            Self::Records { envelope }
+        } else if envelope.hidden_by_confidence_floor > 0 {
+            Self::Withheld { envelope }
+        } else {
+            Self::Empty { envelope }
+        }
+    }
+
+    /// The full envelope, regardless of variant.
+    #[must_use]
+    pub fn envelope(&self) -> &RecallEnvelope {
+        match self {
+            Self::Records { envelope } | Self::Withheld { envelope } | Self::Empty { envelope } => {
+                envelope
+            }
+        }
+    }
+
+    /// The coarse status.
+    #[must_use]
+    pub fn status(&self) -> RecallStatus {
+        match self {
+            Self::Records { .. } => RecallStatus::Records,
+            Self::Withheld { .. } => RecallStatus::Withheld,
+            Self::Empty { .. } => RecallStatus::Empty,
+        }
+    }
+
+    /// Whether the node holds data for this query — returned ([`Records`](Self::Records)) **or**
+    /// withheld ([`Withheld`](Self::Withheld)). This is the "store is not empty" signal; it is
+    /// `false` only for a genuine [`Empty`](Self::Empty).
+    #[must_use]
+    pub fn has_data(&self) -> bool {
+        matches!(self, Self::Records { .. } | Self::Withheld { .. })
+    }
+
+    /// The non-empty sentinel — `Some` **iff** [`has_data`](Self::has_data). A gate can assert
+    /// `sentinel().is_some()` to prove the recall was not vacuous.
+    #[must_use]
+    pub fn sentinel(&self) -> Option<&'static str> {
+        self.has_data().then_some(MEMORY_SENTINEL)
+    }
+
+    /// Render the outcome for the model / session context.
+    ///
+    /// The sentinel line is prepended whenever data exists. `Empty` renders a distinct,
+    /// explicit "no memories" line (never an error), so a zero-result recall is legible as
+    /// such.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let env = self.envelope();
+        match self {
+            Self::Records { .. } => {
+                let mut out = format!("{MEMORY_SENTINEL}\n");
+                out.push_str(&format!("{} memory record(s):\n", env.memories.len()));
+                for r in &env.memories {
+                    out.push_str(&format!(
+                        "- [{}] {} ({:.3}, {})\n",
+                        r.memory_id, r.content, r.confidence, r.domain
+                    ));
+                }
+                out
+            }
+            Self::Withheld { .. } => {
+                let note = env
+                    .filter_note
+                    .clone()
+                    .unwrap_or_else(|| "records were withheld below the confidence floor".into());
+                format!(
+                    "{MEMORY_SENTINEL}\n{} memory record(s); {} withheld below floor {:.2}: {note}\n",
+                    env.memories.len(),
+                    env.hidden_by_confidence_floor,
+                    env.confidence_floor
+                )
+            }
+            Self::Empty { .. } => {
+                "SAGE: no memories matched this query (the node returned 0 and withheld 0 — the store has no such record)\n".to_string()
+            }
+        }
+    }
+}
+
+/// The **staged** result of `sage_remember` (spec §3.2; fixture `remember-fact.json`).
+///
+/// This is the authoritative client-side result. The committed-remember response is **OPEN**
+/// (§3.2) and is deliberately not modeled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StagedRecord {
+    /// Always `true` in the observed staging shape.
+    pub staged: bool,
+    /// Grounding status (`none`|…). `none` = stored without corroboration, ranks lower.
+    pub grounding: String,
+    /// The model-facing note.
+    pub note: String,
+}
+
+impl StagedRecord {
+    /// The observed model-facing staging text for an **ungrounded** fact (spec §2/§3.2).
+    pub const UNGROUNDED_NOTE: &str = "Staged (grounding: none). It is committed at the end of this turn if the turn verifies, and dropped if it does not. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Establish it from a real source (read the file, run the check) and it will rank.";
+
+    /// Build the observed `{staged:true, grounding:"none", note}` shape.
+    #[must_use]
+    pub fn ungrounded() -> Self {
+        Self {
+            staged: true,
+            grounding: "none".into(),
+            note: Self::UNGROUNDED_NOTE.into(),
+        }
+    }
+}
+
+/// The `sage_backlog` response: the open tasks. The spec observed it returns **only tasks
+/// assigned to the calling agent id** (§5); the per-task shape is **OPEN**, so tasks are held
+/// as raw [`Value`].
+pub type BacklogResponse = Vec<Value>;
