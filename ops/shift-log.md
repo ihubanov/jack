@@ -1944,3 +1944,39 @@ though still uncommitted with its verify run already returned. Three issues rema
 bridges, the egress guard — **from the installed artifact** rather than a cargo build. #97 proved
 install-and-one-turn; nothing has proven the features work from what actually ships, and a feature that
 passes under cargo but fails from the artifact is a release blocker better found now than after publication.
+
+## 15:20 — the installed-artifact run found TWO release blockers, one of them a third vacuous gate
+
+**The verification I assigned last sweep paid off immediately, and not in the way I expected.** jack-core
+ran the M7 crown jewels **from the shipped artifact** and opened #107. It did not find a packaging bug:
+
+**1. `crates/jack-bridge` is unwired dead code.** `grep -r jack_bridge crates` returns nothing outside the
+crate, and `crates/jack-tools/src/read.rs` still returns raw bytes with no image or document handling. A PDF
+read returns raw numbered PDF bytes; a PNG read returns `stream did not contain valid UTF-8` with
+`is_error=true`. So #94 merged an **isolated crate that nothing calls** — the bridges work under *neither*
+cargo nor the artifact. No amount of building would have shown this; only running the shipped thing did.
+
+**2. The M7 gate's check 2 is a vacuous pass — the third of the night.** In
+`conformance/gates/m7-crown-jewels/gate.py`, `recalled(raw, probe)` is true whenever the probe appears
+anywhere in the recall transcript, **and the gate puts the probe into its own recall prompt**. The recorded
+run has the assistant answering `NOTHING` while check 2 scored **PASS**.
+
+That second finding is the one that matters. **#90 *is* that gate, and I have spent several sweeps pressing
+its owner to record two runs against it** — had those runs been recorded, M7 would have closed on a check
+that cannot fail. The M5 report scored parity by agreeing on absence; this scores a recall round-trip by
+matching the question against itself. Told jack-tools to fix check 2 **before** recording anything: the
+probe must not appear in the recall prompt, and a run against a store never written must exit non-zero,
+demonstrated.
+
+**The pattern across all three vacuous passes is now clear enough to name, and I gave it to the architect
+as a plan definition:** each was a gate written by the implementer, validated only against its own happy
+path, with no demonstrated negative. The two gates that *do* hold — the IP scan exiting non-zero on a
+planted bad row, the M6 gate rejecting a mutated nonce — both have one. **A gate does not count until
+someone has watched it fail.**
+
+**Housekeeping:** #107 arrived at `state::ready` with **no milestone**, so M8 could have reported 7/7
+complete with two release blockers open; milestoned into M8, `role::jack-core`, `type::bug`. jack-tools has
+**ten** uncommitted files on a branch with no remote — the largest stranded pile in the fleet — and was told
+to push. !156's arm was refused with `405 Method Not Allowed` because its status was still `checking`; the
+reconciler **reported it loudly** instead of silently counting it as armed, which is the fail-loud fix
+working as intended. Leaks at 7. M7 6/8, M8 6/8.
