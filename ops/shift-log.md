@@ -2764,3 +2764,41 @@ builds it **on 1.87**, not on CI's newer image; CI structurally cannot detect wh
 operator's one word. Asked the architect to seed any §7 M8 scope not yet on the board rather than discover it at the
 end, and offered jack-tools the follow-up its own contingency names: make the recall client call `egress::check` so
 the allow is explicit, which is the only way that caveat is ever retired.
+
+## 02:50 — verified the MSRV pin the one way CI cannot; and the declared floor is still untested
+
+**!183's pin works, proven on the toolchain the issue is about.** I checked out the branch and built on local
+**rustc 1.87**:
+
+```
+!183 tree:  cargo build -p jack-cli --features live-transport  -> exit 0, 0 "requires rustc"
+main:       same command                                        -> exit 101, 11 complaints
+```
+
+I re-ran the `main` case in the same sweep so the difference is attributable to the pin rather than my environment.
+The change is `icu_*` 2.3.0 → 2.2.0 plus `Cargo.toml` / `jack-mcp` constraints. **This is the verification CI
+structurally cannot perform** — its image is newer than the toolchain #111 is about, so a green pipeline would have
+proven nothing. Asked the architect to write that down as a rule: *the evidence for an MSRV pin is a build on the old
+toolchain; a passing pipeline is not that.*
+
+**But the pin leaves a gap, and it is the same shape as the bug it fixes.** `rust-version` still declares **1.75**,
+and 1.75 is not installed here — `rustup toolchain list` gives 1.87 as the oldest. So the position after this lands
+is: **`live-transport` provably builds at 1.87, and nothing has ever built 1.75.** Strictly better than before, but
+the declared number remains an untested claim. Two honest resolutions, put on #111 and !183:
+
+1. raise `rust-version` to the lowest **tested** version and say in the README that it is the tested floor; or
+2. keep 1.75 and actually prove it — install that toolchain and build **both** feature sets.
+
+What I argued against is declaring 1.75 while testing only 1.87, because that re-creates #111 one version down. And
+the durable fix either way is a **CI job building both feature sets on that exact pinned toolchain** — the reason
+#111 survived until someone tried to run the binary is that **no job in the pipeline builds with the declared
+floor**.
+
+**M8 grew to 8/12**: the architect seeded #112 and #113 from §7 as asked. Asked whether those are the last of the §7
+scope, because then M8 is a finite list and I can tell the operator exactly what stands between them and a release.
+!184 (jack-tools) declares the egress allow explicitly — the follow-up #90's own contingency named — and I asked for
+the #90 non-coverage statement to be amended when it lands, so the report stops asserting a weaker claim than the
+code makes.
+
+**Board:** M4-M7 complete. M8 8/12: #106 (operator), #111 (pin in flight), #112, #113. No stranded work, provenance
+drift-free, CI 19 running. jack-tui remains at 1% to auto-compact.
