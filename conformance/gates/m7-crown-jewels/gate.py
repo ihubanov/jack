@@ -247,10 +247,42 @@ def run_live() -> int:
 
     n_pass = sum(1 for r in results if r[0] == PASS)
     n_bad = sum(1 for r in results if r[0] in (FAIL, BLOCKED, INVALID))
-    print(f"== summary: PASS={n_pass} FAIL={sum(1 for r in results if r[0]==FAIL)} "
-          f"BLOCKED={sum(1 for r in results if r[0]==BLOCKED)} "
-          f"INVALID={sum(1 for r in results if r[0]==INVALID)} ==")
-    return 0 if (n_bad == 0 and n_pass > 0) else 1
+    counts = {o: sum(1 for r in results if r[0] == o) for o in (PASS, FAIL, BLOCKED, INVALID)}
+    verdict = "PASS" if (n_bad == 0 and n_pass > 0) else "NOT-PASS"
+    print(f"== summary: PASS={counts[PASS]} FAIL={counts[FAIL]} "
+          f"BLOCKED={counts[BLOCKED]} INVALID={counts[INVALID]} ==")
+
+    # Generated artifact — the verdict is MACHINE-written, never hand-assembled. This is the M5
+    # lesson: a hand-assembled report printed PARITY over a dead capture; a generated one cannot.
+    import datetime
+    import pathlib
+    try:
+        root = pathlib.Path(__file__).resolve().parents[3]
+        outdir = root / "conformance" / "out" / "m7-crown-jewels"
+        outdir.mkdir(parents=True, exist_ok=True)
+        report = outdir / "report.md"
+        body = [
+            "# M7 crown-jewels gate — generated report (#90)",
+            "",
+            f"- generated: {datetime.datetime.now(datetime.timezone.utc).isoformat()}",
+            f"- jack: `{jack}`",
+            f"- gateway: `{gateway}`",
+            f"- SAGE: `{sage}` (up={up})",
+            "",
+            f"**verdict: {verdict}**",
+            "",
+            "| check | outcome | detail |",
+            "|---|---|---|",
+        ]
+        body += [f"| {c} | {o} | {d} |" for o, c, d in results]
+        body += ["", f"summary: PASS={counts[PASS]} FAIL={counts[FAIL]} "
+                     f"BLOCKED={counts[BLOCKED]} INVALID={counts[INVALID]}"]
+        report.write_text("\n".join(body) + "\n")
+        print(f"report written: {report}")
+    except OSError as err:  # a read-only checkout must not mask the verdict
+        print(f"(could not write report: {err})")
+
+    return 0 if verdict == "PASS" else 1
 
 
 def main(argv: list[str]) -> int:
