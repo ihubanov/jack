@@ -33,6 +33,29 @@ bootstrap-check:
     - cargo --version
     - echo "runner OK on $(hostname)"
 
+# MR auto-close guard. GitLab's instance issue_closing_pattern is case-insensitive and matches
+# ANYWHERE in the title/description — and it is evaluated against the MERGE COMMIT GitLab generates
+# from the MR — so a closing keyword next to an issue reference auto-closes that issue on merge,
+# bypassing architect-only closure (§10; issue #78 was closed this way). A session hook only guards
+# sessions that have the plugin loaded; the PIPELINE sees exactly the title+description GitLab will
+# act on. Fail the MR if either carries the trigger. Runs on MR pipelines (the predefined vars exist
+# only there).
+mr-closing-guard:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - |
+      if printf '%s\n%s\n' "$CI_MERGE_REQUEST_TITLE" "$CI_MERGE_REQUEST_DESCRIPTION" \
+         | grep -inE '\b(close[sd]?|closing|fix(es|ed|ing)?|resolve[sd]?|resolving)[[:space:]]*:?[[:space:]]*#[0-9]+'; then
+        echo "ERROR: this MR's title/description carries a closing keyword + an issue reference." >&2
+        echo "       GitLab will AUTO-CLOSE that issue when the MR merges (it matches" >&2
+        echo "       case-insensitively, anywhere). Use 'Relates to #N'. Fix the title or description." >&2
+        exit 1
+      fi
+    - echo "mr-closing-guard OK — no closing keyword near an issue reference."
+
 # Provenance rollup drift check (#79). Rows live ONLY in the per-issue fragments under
 # docs/provenance/<area>/<issue>-<slug>.md; docs/provenance/<area>.md is GENERATED from them
 # by ops/provenance-build.sh. Regenerate here and fail if the committed rollups drift — so a
