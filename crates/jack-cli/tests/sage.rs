@@ -8,8 +8,15 @@
 use std::process::Command;
 
 fn jack(args: &[&str]) -> (Option<i32>, String, String) {
+    // These tests exercise the OFFLINE surface (staging + the empty-vs-broken seam). Since the
+    // CLI now selects the live `HttpSageTransport` whenever `SAGE_API_URL` is configured, scrub
+    // the node/embed/key env so a developer (or CI) with a live node exported cannot make an
+    // "unasked recall" silently reach the shared store.
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args(args)
+        .env_remove("SAGE_API_URL")
+        .env_remove("JACK_EMBED_URL")
+        .env_remove("SAGE_AGENT_KEY")
         .output()
         .expect("run jack");
     (

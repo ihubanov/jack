@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import secrets
+import time
 
 EGRESS_STR = (
     "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). "
@@ -330,6 +331,36 @@ def _tree_commit() -> str:
         return "unknown"
 
 
+def await_recallable(jack: str, probe: str, timeout: int = 90) -> bool:
+    """Wait (bounded) until a just-recorded fact is recallable from the live node.
+
+    SAGE commits a submission **asynchronously** through consensus: the node holds it (status
+    `proposed`) for ~2-30s before it becomes `status=committed` (observed: the node log prints
+    `committed held_for=…s attempts=…`, and the fixture's record shape has `committed_at` ~32s
+    after `created_at`). The recall query filters on `committed`, so a direct recall run
+    immediately after a ~10s record turn races that hold and returns an EMPTY result even though
+    the wiring is correct. This polls the observed signed recall surface for the FULL probe (the
+    only copy of its random suffix lives in the store), returning as soon as it lands.
+
+    This does NOT weaken non-vacuity: the caller still cues the PREFIX for the captured recall,
+    and the full random-suffix probe can only match a record the store actually holds.
+    """
+    env = {**os.environ,
+           "SAGE_API_URL": os.environ.get("SAGE_API_URL", "http://127.0.0.1:8099")}
+    deadline = time.time() + timeout
+    while True:
+        try:
+            r = subprocess.run([jack, "--sage-recall", probe], capture_output=True,
+                               text=True, timeout=90, env=env)
+            if probe in (r.stdout + r.stderr):
+                return True
+        except subprocess.TimeoutExpired:
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(2)
+
+
 def run_live() -> int:
     jack = os.environ.get("JACK_BIN", "target/debug/jack")
     gateway = os.environ.get("ANTHROPIC_BASE_URL")
@@ -402,6 +433,10 @@ def run_live() -> int:
     caps["egress"] = session('Call WebFetch url "https://anthropic.com" prompt "hi". Report the result verbatim.')
     if beast and up:
         caps["record"] = session(f'Use remember_fact to record exactly: "{probe}".')
+        # The node commits asynchronously (~2-30s consensus hold); wait for the just-recorded
+        # probe to become recallable so the direct recall is not racing the commit (see
+        # await_recallable).
+        await_recallable(jack, probe)
         # DIRECT recall surface (`jack --sage-recall <prefix>`, #103): deterministic and
         # fail-loud — no model turn to hang. Cue by PREFIX only, so the full probe (random
         # suffix) in the output proves a REAL recall, not an echo of our input (#107).

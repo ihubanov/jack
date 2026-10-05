@@ -467,7 +467,13 @@ fn sage_recall(query: &str, response: Option<&str>, json: bool) -> ExitCode {
         },
     };
 
-    let result = sage::SageSurface::new(response).recall(query);
+    // A canned `--sage-response` drives the offline surface; otherwise the live SAGE wire
+    // (configured by `SAGE_API_URL`) is used, and an unconfigured node keeps the broken signal.
+    let surface = match &response {
+        Some(_) => sage::SageSurface::new(response.clone()),
+        None => sage::SageSurface::for_session(),
+    };
+    let result = surface.recall(query);
     if json {
         println!("{}", sage::recall_json(&result));
         return if result.is_ok() {
