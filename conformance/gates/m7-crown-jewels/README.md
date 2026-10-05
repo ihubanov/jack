@@ -113,9 +113,11 @@ gate's input (#107).
 **Two things a recall actually needs (so the gate blames the right component):**
 - **A recall is TWO round-trips:** a client-side `POST /v1/embed` (1536-float embedding) **then**
   `POST /v1/memory/query` carrying it. So the gate depends on an **embedding endpoint** as well as
-  the SAGE node. If the embedding endpoint is unreachable, recall fails for a reason that has
-  **nothing to do with Jack** — the gate must report that as **INVALID (environment)**, not `FAIL`
-  (Jack). It checks `SAGE_EMBEDDING_HEALTH` (or derives it from `SAGE_EMBEDDING_BASE_URL`) for this.
+  the SAGE node — a **declared external dependency**. If the embedder is **missing (env unset) or
+  unreachable**, recall fails for a reason that has **nothing to do with Jack**; the gate reports
+  that as **INVALID (environment)**, never `FAIL` (Jack) — the same discipline as a down SAGE node.
+  It probes `SAGE_EMBEDDING_HEALTH` (or derives it from `SAGE_EMBEDDING_BASE_URL`); only a
+  confirmed-**up** embedder lets check 2 score recall.
 - **Both requests are signed** (`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`). A recall
   against a **store that was never written** is still a **fully signed request**, so the negative
   case asserts on the **empty RESULT** (probe absent), **not** on a transport failure.

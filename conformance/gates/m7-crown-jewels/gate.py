@@ -133,11 +133,14 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
             # probe (random suffix) can appear only if the store actually returned the record.
             q = caps.get("recall", "")
             # A recall needs an EMBEDDING endpoint (POST /v1/embed) before POST /v1/memory/query.
-            # If that endpoint is unreachable the failure is ENVIRONMENTAL, not Jack — report
-            # INVALID, never a Jack FAIL. (#108 wiring note.)
-            if meta.get("embed_up") is False:
-                rec(INVALID, "2", "embedding endpoint unreachable — cannot exercise recall "
-                                   "(environment, not Jack)")
+            # A *declared external* dependency: if it is missing OR unreachable, that is
+            # ENVIRONMENTAL, never a Jack miss — report INVALID, exactly as for a down SAGE node.
+            # Only proceed to score recall when the embedder is confirmed UP (#108/#109).
+            if meta.get("embed_up") is not True:
+                why = ("unreachable" if meta.get("embed_up") is False
+                       else "not configured (set SAGE_EMBEDDING_HEALTH / SAGE_EMBEDDING_BASE_URL)")
+                rec(INVALID, "2", f"embedding endpoint {why} — cannot exercise recall "
+                                   "(external dependency, not Jack)")
             elif not q.strip():
                 rec(INVALID, "2", "recall produced no output (surface absent/hung)")
             elif meta["probe"] in q:
