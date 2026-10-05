@@ -54,7 +54,7 @@ mr-closing-guard:
         echo "       case-insensitively, anywhere). Use 'Relates to #N'. Fix the title or description." >&2
         exit 1
       fi
-    - echo "mr-closing-guard: no closing keyword near an issue reference."
+    - echo "mr-closing-guard OK — no closing keyword near an issue reference."
 
 # Provenance rollup drift check (#79). Rows live ONLY in the per-issue fragments under
 # docs/provenance/<area>/<issue>-<slug>.md; docs/provenance/<area>.md is GENERATED from them
