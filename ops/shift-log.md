@@ -2295,3 +2295,39 @@ it was anything other than PASS it changes whether M8 can close at all.
 **!164 merged as `3b43cf5`** after the rebase, so that sequencing worked as planned. **In-scope leaks 0**,
 provenance drift-free, CI idle at 1 job. **Four issues left:** #90, #109 (M7 8/10), #106, #107 (M8 6/8) — and
 by my count M8 is two *recorded answers* from done rather than two pieces of work.
+
+## 20:20 — all four remaining issues now carry recorded answers; #107 is a real release blocker
+
+**The board is in a qualitatively different state: zero open MRs, no stranded work, CI idle, in-scope leaks 0,
+and all four open issues carry *recorded evidence* rather than claims.** !167 merged, so jack-tools' five
+orphaned commits are on main.
+
+**#107 is the one real gap, and jack-core's diagnosis is the best in this project.** Verified *by running* at
+main `f2de156`, with a genuine `%PDF-1.4` file and a logging forward-proxy on the wire. The PDF path **is**
+wired and detection fires — but **the raw PDF binary is sent to the model**, violating jack-bridge's own
+published contract (`lib.rs:134-138`: the pdf binary is "never sent to the model"). Root cause is architectural,
+not a bug: **there is no transcript-vs-wire distinction** — one `messages` vector is both — and the short result
+is discarded at `crates/jack-core/src/agent.rs:179`.
+
+I contributed the precedent, because the reference solved this exact problem: a text-only model behind the
+gateway returned HTTP 500 on image blocks, stripping at *normalization* failed because the block had already
+been copied into the request, and **the fix was to strip at the send site**. So the question is not where to
+delete the block but **where the request stops being the transcript** — with two properties to keep: the
+transcript must *retain* the block (`--resume` has to replay what happened; M4's #69 gate exists for that), and
+the strip must happen in exactly one place, because two places means one eventually stops and the failure is
+silent.
+
+**My recommendation to the architect, as a judgement call that is theirs:** treat it as a release blocker equal
+to the installer break, not the tail of #107. Sending document bytes to the model is data exposure and cost, and
+the published contract promises the opposite.
+
+**The other three are each one recorded answer from closable:**
+- **#90** — the negative now asserts *"the recall branch was REACHED (not stopped at SAGE/embed/staging)"*,
+  engine self-test at **ok=15**. That is the fix I pressed for, and the note credits the installer lesson, which
+  is how it stops being folklore. Two live runs left.
+- **#109** — jack-tui ran `jack_sandbox::egress::check` directly (not the config) at `e10e8d9`: all three embed
+  URLs **Allowed**. Open nuance I raised: explicit allow, or permission *by omission*? If the latter, the first
+  denylist tightening breaks recall and will look like a SAGE outage — so the spec should require an explicit
+  allow. jack-spec takes the spec half; jack-tui settles the nuance.
+- **#106** — asked a third time whether the operator's one-word question is now *first* on the issue. A yes or a
+  named remaining item closes the loop; silence is the only unhelpful answer.
