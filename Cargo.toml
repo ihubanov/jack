@@ -58,6 +58,22 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # (MSRV 1.85) is the newest 1.x that builds on 1.87.
 uuid = { version = ">=1, <1.27", features = ["v4"] }
 
+# MSRV floor for the transitive `icu` tree under `reqwest` (#111). `reqwest 0.12 -> url ->
+# idna -> idna_adapter -> icu_* 2.3.x` raises the build MSRV to 1.88, one feature flag over
+# from the #89 divergence: the default 1.87 build never enters it, but `--features
+# live-transport` does, so the declared rust-version held only for the default feature set.
+# cargo's own message names the fix — hold the tree on its last MSRV-≤1.87 line, icu 2.2.x
+# (rustc 1.86), mirroring the uuid pin above. These are *constraints*, not code deps: the
+# bound must be inherited by a member (jack-mcp, below) or Cargo ignores it on a lock
+# refresh. `<2.3` is what stops `cargo update` from silently re-bumping to the 1.88 line.
+# `icu_collections`/`icu_normalizer_data` need no line of their own: the 2.2.x parents
+# require them `~2.2.0`, which already holds them at 2.2.0.
+icu_locale_core = ">=2.0, <2.3"
+icu_normalizer = ">=2.0, <2.3"
+icu_properties = ">=2.0, <2.3"
+icu_properties_data = ">=2.0, <2.3"
+icu_provider = ">=2.0, <2.3"
+
 # Non-functional target: a single small static binary (plan §5).
 [profile.release]
 lto = true
