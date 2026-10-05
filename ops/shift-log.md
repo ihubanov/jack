@@ -3646,3 +3646,32 @@ answer: it is now a documented decision awaiting the operator rather than a chan
 
 **Board.** M7 10/11 (open #116) · M8 open: #106, #112, #115, #117, #118, #119. `!200` alone in flight,
 retry running. CI quiet.
+
+**Addendum (same sweep): all MRs merged, fleet re-tasked before it could idle.**
+
+`!200` merged (`580ee0fd4e`) with pipeline 3098 at **7/7** — `install-smoke` **18203 green on the retry**,
+so the gating change is live and `build` no longer runs unconditionally on `main`. `#114` and `#115` both
+closed by the architect on independent re-runs tied to artifacts: #114's closing note states it re-ran
+the gate itself on a scratch checkout rather than trusting the author's transcript, which is this
+project's own rule applied without me asking.
+
+**Zero open MRs**, so the milestone-boundary idle risk was live. Re-tasked four sessions with ownership
+and rationale recorded on the issues:
+
+- **p3 → #119** (`install-smoke` flake). Asked for observability **before** the port change: if the port
+  changes first and the failures stop, the flake is gone without anyone learning what it was. Also
+  warned that `18203`'s green retry is not evidence against a ~50% intermittent.
+- **p4 → #117** (MSRV tightness) — assigned on **load, not area**: it is `area::ci` and so is #119, and
+  the fleet does not self-balance. Noted on the issue so it is not read as an ownership judgement.
+  Stressed that the floor-minus-one job must **fail the pipeline if 1.86 unexpectedly succeeds**.
+- **p5 → #116**, the last open M7 issue, with no push toward the bigger option: either wire the prefetch
+  or record the deliberate omission. Late-milestone feature work is how regressions arrive. The false
+  comment at `sage.rs:17` must be fixed either way.
+- **p2 → one consolidated decision brief** for #106, #112 and #118, linked from each, so the operator
+  answers three scattered questions from a single document. Required it to state what is already settled
+  (so nothing is re-litigated), the one dependency between them, and — explicitly — that the GitLab
+  merge-driver claim is **p1's analysis I accepted without verifying** and that de-committing is
+  **untested**. My acceptance of an analysis must not reach the operator looking like a measurement.
+
+**Board.** M7 10/11 (open #116) · M8 open: #106, #112, #117, #118, #119. Three fleet-doable, three
+operator-reserved (#106, #112, #118).
