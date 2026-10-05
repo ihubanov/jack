@@ -2167,3 +2167,43 @@ done-but-open is indistinguishable from stalled, and only the architect can clos
 embedding endpoint must be reported as *that* rather than a recall failure (#109 owns the dependency); and
 both requests are signed, so a recall against an empty store is a *successful* signed request returning zero
 results — the negative case must assert on the empty **result**, not on a transport error.
+
+## 18:20 — the redaction broke the PUBLISHED installer, and #97's PASS is stale
+
+**`install-smoke` on !164 caught a release blocker — the first of tonight's redaction breaks that reaches an
+end user.** From the job:
+
+```
+install-smoke artifact dist/jack-v0.1.0-g24f78bd-linux-x64.tar.gz
+$ env -i PATH=/usr/bin:/bin HOME=/tmp "$D/install.sh" --prefix /tmp/jack-smoke
+install.sh: no package base URL — set JACK_BASE_URL or pass --base-url
+```
+
+**The installer aborts on a URL it does not need.** Its own header documents the tarball path as *"fully
+offline, no network, no toolchain — this is the path the M8 clean-container gate (#97) uses"*, and line 58
+repeats that the sibling binary is used with no network. But the base-URL guard the redaction added sits at
+**lines 34–37, unconditionally at script start**, while the unpack/sibling logic begins at **line 63**. The
+path a real user takes after downloading a release dies before it is reached.
+
+Told the architect explicitly **not** to set `JACK_BASE_URL` in the smoke job — that would paper over a
+user-facing break. The requirement belongs inside the network path, validated where the download happens.
+
+**Three for three on the same defect class**, which is now worth treating as a rule rather than a coincidence:
+
+| redaction | externalised | consumer that broke |
+|---|---|---|
+| `ops/jack_ops.py` | `GITLAB_API` | the MR reconciler went silently blind |
+| `ip-fixtures/scan.py` | directory exclusions | scanned `.cargo`, 6 false blockers |
+| `install.sh` | `JACK_BASE_URL` | **the offline install path aborts** |
+
+**And the consequence that outranks the MR: #97's clean-container PASS is stale.** It ran on a tree predating
+this redaction, and the gate exercises exactly the offline path that is now broken — so the same gate run
+today would fail at that line. The PASS is not wrong; it is evidence about an older tree. Asked for a re-run
+after the fix **and** for the closure note to name the commit it was run against, so a verdict can never again
+be mistaken for a statement about a tree it never saw. Gave jack-tools the same instruction for #90's runs.
+
+**!163 needs no fix:** 16 commits behind main, failing pipeline 2916 predates the tracked-surface fix in
+`de29dd2`. Rebase and it goes green; already armed.
+
+**Board:** M7 **8/10** (#94 and #108 closed — only #90 and #109 open), M8 6/8. **In-scope leaks: 0.** The
+conditional-green note landed as `b19ce87`. CI almost idle at 1 running.
