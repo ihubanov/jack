@@ -2727,3 +2727,40 @@ sends a user looking for a capture that already exists.
 
 **Board:** M7 8/10 (#90, #108 both in-progress), M8 8/9 + #111. Zero open MRs, no stranded work, provenance
 drift-free, CI idle. jack-tui is at 1% to auto-compact.
+
+## 02:20 — M7 COMPLETE (10/10); the gate closure is the best-documented in the project
+
+**M7 closed 10/10 and I verified it on artifacts before notifying.** `#90 VERDICT: PASS` — live, against tree
+`117ab56`:
+
+```
+PASS 1 egress blocks anthropic.com (byte-exact)
+PASS 2 recall round-trips a live SAGE record (direct surface)
+PASS 3 vision: image block on a PNG read, none on a text read (bridge OFF)
+PASS 4 recall/record works with anthropic.com blocked
+== verdict: PASS ==  exit 0
+```
+
+On main: `jack-beast` ~1900 lines across 7 files (`wire.rs` 723, `response.rs` 243, `request.rs` 233, `http.rs` 227,
+`hooks.rs` 225, `client.rs` 194), `jack-bridge` 319, plus `jack-sandbox`. I re-ran the gate's self-test myself:
+**ok=15 fail=0**, including *"FULL gate on an EMPTY SAGE store exits NON-ZERO (rc=1)"* — it cannot pass vacuously.
+
+**What makes this closure the best in the project is that it is re-checkable by a stranger**, and each of its four
+recorded properties is a failure mode that bit us earlier tonight, now closed by construction:
+
+| recorded | the failure it forecloses |
+|---|---|
+| tree commit `117ab56` | #97's stale PASS, obtained on a tree that no longer existed |
+| **toolchain** `rustc 1.96.1`, with #111 named inline | a PASS read as valid on a toolchain the project does not promise |
+| empty signed result = `FAIL`, no output = `INVALID` | the three vacuous passes, where absence read as agreement |
+| by-omission contingency **not** claimed as protection | a guard that permits by accident looking like one that permits by design |
+
+**Notified the operator** with the evidence *and* those bounds — including that the PASS was built with rustc 1.96.1
+while `Cargo.toml` declares 1.75, and that recall passed while the embed host is permitted by omission.
+
+**M8 is the last milestone, 8/10.** #111 (the MSRV pin) has !183 in flight — and I re-checked this sweep that
+`--features live-transport` still fails on 1.87 with 11 rustc complaints, so the pin is unverified until someone
+builds it **on 1.87**, not on CI's newer image; CI structurally cannot detect what #111 is about. #106 remains the
+operator's one word. Asked the architect to seed any §7 M8 scope not yet on the board rather than discover it at the
+end, and offered jack-tools the follow-up its own contingency names: make the recall client call `egress::check` so
+the allow is explicit, which is the only way that caveat is ever retired.
