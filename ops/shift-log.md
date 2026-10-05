@@ -4001,3 +4001,37 @@ path is half-verified.
 **Board.** M7 11/12 (open #120, on `!210` — reviewed and verified, fixes a third taxonomy error nobody had
 filed) · M8 13/17 (open #106, #112, #117, #118). After `!210`, **every open item is a decision**: #106,
 #112, #117, #118.
+
+## 2026-10-05 — sweep: quiet, and one MR is now permanently "STUCK" by design
+
+Nothing needed intervention. Recording the state so the next sweep does not re-investigate what is
+already correct.
+
+**`!206` will keep tripping check 5 and must not be treated as rot.** It is 92 minutes old,
+`draft=True`, `armed=False`, with `[(3150 success MR), (3149 FAILED branch)]` at its head sha. All three
+of those are *intended*:
+
+- the **red branch pipeline is the deliverable** — `msrv-tightness` reporting that both feature sets build
+  on 1.86, so the declared floor of 1.87 is too high;
+- the **Draft** flag is the architect refusing to merge a job that cannot pass while the floor stands;
+- `armed=False` because **I disarmed it** last sweep, and the reconciler now keeps it that way.
+
+So it is blocked on an operator decision (`.gitlab-ci.yml:280` reserves the MSRV number), not on work.
+Check 5's threshold cannot distinguish "aged because nobody looked" from "aged because it is correctly
+waiting on a human" — the distinguishing evidence is `draft` plus *why* the pipeline is red, and both are
+on the MR. **An MR waiting on a reserved decision has no bounded age**, and that is the third variant of
+check 5 firing on a healthy MR this shift (after `!189`'s rebase resets and `!201`'s correction cycles).
+
+**My disarm fix held under its first real exposure:** the reconciler saw `!206` as `draft` and skipped it
+without re-arming, and `!211`/`!210` armed normally. The failure path remains logic-tested only (5/5
+shapes) — a Draft is skipped before the disarm branch, so the live path still has not run, and I have not
+manufactured one by un-drafting someone else's MR.
+
+**Fleet.** No context deaths, no stranded work (both ahead-of-main branches have open MRs), provenance
+drift-free, CI quiet (`running=15 pending=0`). `!210` (#120, the gate taxonomy docstring) and `!211`
+(decision #4, the MSRV floor) both armed and progressing.
+
+**Board.** M7 11/12 (open #120 → `!210`) · M8 13/17 (open #106, #112, #117, #118). When `!210` and `!211`
+merge, **every open item is a decision reserved to the operator** — #106 (`exclude`/`redact` + the
+identity question), #112 (LICENSE pick + publish authorisation), #117 (the MSRV number), #118 (rollups:
+keep or de-commit) — all four in one brief at `docs/operator-decisions.md`.
