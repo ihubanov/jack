@@ -23,13 +23,16 @@ import subprocess
 import sys
 import tempfile
 
-# A row's basis FLAGS if it grounds the claim in the reference SOURCE tree.
+# A row's basis FLAGS if it grounds the claim in the reference SOURCE tree — including a
+# citation of a *recon inventory* (the M0 inventories were built by READING the reference and
+# must never become spec content; citing one is the same defect).
 FLAG = re.compile(
     r"claude-local/(src|tools|crates|dist|Cargo\.toml|package\.json)\b"  # a path into the tree
     r"|read the (reference|claude-local)\s+source"                       # explicit reading
     r"|reference source tree"
     r"|from the (reference )?source\b"
-    r"|src/ink/",
+    r"|src/ink/"
+    r"|recon[ -]?inventor|source[ -]recon|reconnaissance\s+inventor",   # source-derived inventory
     re.I,
 )
 # Clean-room attestations that must NOT flag (negations are the opposite of a citation).
@@ -218,10 +221,14 @@ def generate(root):
         "source read\", \"never from the reference source\", \"not the `claude-local` reference tree\")",
         "are explicitly not flagged — they are the attestation, not a citation.",
         "",
+        "## Also checked",
+        "",
+        "- **recon-inventory containment**: no source-derived recon inventory is cited in `docs/spec`",
+        "  (the scan flags any reference to a recon / source inventory, and the M0 inventories were",
+        "  built by reading the reference and never became spec content).",
+        "",
         "## Not covered by this scan (a green verdict must not be read as covering)",
         "",
-        "- recon-inventory containment (the source-derived M0 inventories must never appear in",
-        "  `docs/spec/`) — a spot-check is clean, a full pass is owed;",
         "- the secret / redaction scan of the fixtures — see `docs/fixtures-publication-scan.md`",
         "  (`conformance/gates/ip-fixtures/`);",
         "- third-party material in captured fixtures;",

@@ -26,10 +26,14 @@ source", "reference source tree", `src/ink/`). Clean-room **negations** ("no ref
 source read", "never from the reference source", "not the `claude-local` reference tree")
 are explicitly not flagged — they are the attestation, not a citation.
 
+## Also checked
+
+- **recon-inventory containment**: no source-derived recon inventory is cited in `docs/spec`
+  (the scan flags any reference to a recon / source inventory, and the M0 inventories were
+  built by reading the reference and never became spec content).
+
 ## Not covered by this scan (a green verdict must not be read as covering)
 
-- recon-inventory containment (the source-derived M0 inventories must never appear in
-  `docs/spec/`) — a spot-check is clean, a full pass is owed;
 - the secret / redaction scan of the fixtures — see `docs/fixtures-publication-scan.md`
   (`conformance/gates/ip-fixtures/`);
 - third-party material in captured fixtures;
