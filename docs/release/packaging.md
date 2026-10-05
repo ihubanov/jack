@@ -1,0 +1,127 @@
+# Release artifact + install contract (M8)
+
+**Owner:** jack-core (#99 static binary + installers; #100 artifact pipeline)
+**Consumers:** #97 clean-container install gate, #100 release pipeline
+**Status:** M8. Reproduces **no reference behavior** — packaging is Jack's own (plan §6.2, §13).
+
+This page is the single pinned contract between the thing that **builds** the release
+artifact (#99/#100) and the gate that **installs and runs it** (#97). Nothing else is
+assumed; if a builder or gate needs a name, path, or digest, it is written here.
+
+## 1. Artifact
+
+One file, one tarball:
+
+```
+jack-<version>-linux-x64.tar.gz        # the artifact
+jack-<version>-linux-x64.tar.gz.sha256 # its digest (sha256sum format)
+```
+
+`<version>` is the release tag (e.g. `v0.1.0`) when building a tag; on a branch it is
+`v0.1.0-g<short-sha>`. The filename shape matches plan §6.2/§13
+(`jack-<tag>-linux-x64.tar.gz`). `<version>` never contains `/`.
+
+### 1.1 Contents (flat, no top-level directory)
+
+| Path | What |
+|---|---|
+| `jack` | the statically-linked Linux x86-64 binary |
+| `install.sh` | the installer (same file as repo-root `install.sh`) |
+| `LICENSE`, `NOTICE` | included when present at the repo root |
+
+### 1.2 Static-linkage contract
+
+`file jack` reports an ELF 64-bit executable; `ldd jack` reports
+`not a dynamic executable` (or `statically linked`); `readelf -d` shows **no `NEEDED`,
+`RPATH`/`RUNPATH` or `SONAME`**; and `readelf -l` shows **no `PT_INTERP`** segment. The
+binary starts on any Linux x86-64 with **no program interpreter, no dynamic loader, and
+no Rust toolchain** on the host. `ops/release.sh` **fails the build** if a `PT_INTERP`
+segment is present, so the contract cannot pass vacuously.
+
+**"No interpreter" is not the same as "self-contained" — the libc matters.**
+
+- Default route: `x86_64-unknown-linux-gnu` + `-C target-feature=+crt-static`, which is
+  **glibc-static** (observed: Debian GLIBC 2.36). It has no loader to start, but it still
+  carries glibc's `dlopen` machinery and resolves names/locales at runtime through the
+  host: `getaddrinfo` on a **hostname** `dlopen`s `libnss_files.so.2`/`libnss_dns.so.2`
+  **from the same glibc version** (the embedded warning reads *"Using 'dlopen' in
+  statically linked applications requires at runtime the shared libraries from the glibc
+  version used for linking"*), and iconv uses host `gconv` modules. A **numeric-IP** target
+  (what #97 uses) needs no NSS and works; a hostname target in a non-glibc container does
+  not.
+- Fully self-contained route: `x86_64-unknown-linux-musl` (`ops/release.sh --target
+  x86_64-unknown-linux-musl`). musl has its own resolver and `iconv` and never `dlopen`s
+  NSS, so the binary depends on **no** host shared object. It needs a musl C
+  cross-compiler (`musl-tools` / `x86_64-linux-musl-gcc`) on the runner for `ring`'s
+  C/asm — `rust:1-bookworm` does not ship one, so CI would add `apt-get install musl-tools`.
+
+The filename's `linux-x64` is OS+arch and is independent of libc; **the artifact does not
+currently encode which libc it is**. The M8 plan says only "static binary" and does not
+pin libc — see §5 *Held*.
+
+## 2. How to build it
+
+```
+ops/release.sh [--version V] [--target TRIPLE] [--out DIR]
+```
+
+- `--version` defaults to `$CI_COMMIT_TAG`, else `v0.1.0-g<short-sha>`.
+- writes `dist/jack-<version>-linux-x64.tar.gz` and `.sha256`.
+- building runs `cargo build --release --workspace --all-features --target $TRIPLE` with
+  the static flag; the shipped binary is the **all-features** build (same feature set the
+  conformance gate uses), so `--invoke-tool`, WebFetch/Grep and the `tui` shell are present.
+
+## 3. How to install it (#97 handoff)
+
+Offline, from the unpacked artifact — no network, no cargo, no rustc:
+
+```
+tar -xzf jack-<version>-linux-x64.tar.gz -C jack-art
+JACK_VERSION=<version> ./jack-art/install.sh --prefix /usr/local
+jack --version          # -> jack 0.1.0
+```
+
+`install.sh` installs the **sibling** `jack` binary when it sits next to the script (the
+tarball layout), so the clean-container gate needs only `tar` + the artifact. With
+`--from <url|tarball>` or `--version` + a network it fetches from the generic package
+registry instead.
+
+Online, one line:
+
+```
+JACK_VERSION=<version> \
+  sh -c "$(curl -fsSL https://gl-dcnf-rwn.infosec-consult.com/api/v4/projects/13/packages/generic/jack/<version>/install.sh)"
+```
+
+(The published generic-package layout and the URL form are #100's deliverable; this page
+pins the names so #100 and #97 agree. Until #100 publishes, #97 should consume the
+`build` CI job artifact — same file, same contents.)
+
+## 4. Digest handoff to #97
+
+The gate consumes exactly:
+
+- **name:** `jack-<version>-linux-x64.tar.gz`
+- **digest:** the contents of `jack-<version>-linux-x64.tar.gz.sha256`
+  (`sha256sum -c jack-<version>-linux-x64.tar.gz.sha256` must pass)
+- **CI artifact:** job `build`, path `dist/*.tar.gz` (+ `.sha256`)
+- **run proof (in-CI):** job `install-smoke` extracts the artifact, runs `install.sh`, and
+  asserts `jack --version` plus static linkage **under `env -i`** (cargo/rustc absent from
+  `PATH`) — the in-repo proxy for #97's out-of-band clean-container run.
+
+## 5. Held / not covered
+
+- **libc is not pinned by the spec.** The default artifact is **glibc-static** (observed:
+  Debian GLIBC 2.36). It satisfies #97 (starts with no loader; the gateway is a numeric IP,
+  which needs no NSS). It is **not** fully self-contained: hostname resolution and iconv
+  `dlopen` the host's matching glibc NSS/gconv objects. If M8 intends "no host shared
+  objects at all" (portable to musl containers, hostname-based egress), the spec should say
+  so and the shipped artifact should switch to **musl** (`--target x86_64-unknown-linux-musl`
+  + `musl-tools` in CI). Held pending that spec decision; glibc-static is not a silent
+  substitute for musl.
+- `cargo-dist` / `cargo-binstall` (plan §6.2 names them as alternatives) are **not** wired:
+  they target GitHub Releases, while the plan's CI row pins the GitLab generic package
+  (`jack-<tag>-linux-x64.tar.gz`). `install.sh` is the chosen installer. Held until a spec
+  pins `cargo-dist`.
+- macOS/Windows artifacts, aarch64, and code signing are out of scope for M8 (plan §6.3
+  targets Linux first).
