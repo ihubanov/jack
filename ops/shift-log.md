@@ -2996,3 +2996,46 @@ earlier, giving #111 its `msrv-floor` job.
 **M8: 8/13.** Open MRs `!186` `!188` `!189` `!192` `!193`, all armed, all pipelines moving.
 Issues: #111, #113 (pipelines pending), #114 (`!189`), #106 (`!192`, bare product name — the
 second invisible identifier), #112 (operator).
+
+## 2026-10-05 — sweep: three MRs long but provably alive; two false alarms declined
+
+Quiet sweep. The interesting work was refusing to act on two things that looked wrong.
+
+**Check 5 fired on `!186` (87 min) and `!188` (77 min), and both were fine.** Rather than
+re-read the ages as rot, I trace-tested **every** running job across the three open MRs over a
+60-second window: all seven grew. `!186`'s `build` had already succeeded and was mid cache
+archive; `!188`'s `install-smoke` and `!189`'s five feature builds were in `prepare`/`Restoring
+cache`. Using the liveness rule written down after the orphan incident (phase-aware, past
+`step_script`, never a bare 30s sample) this came out unambiguous: **no orphans, no stall.** The
+ages are the orphan recovery's ~25 minutes plus genuinely long pipelines.
+
+**`!186`'s build "uploading 4325 artifact files from `target/`" is not what it looks like.** I
+nearly filed it as a CI-waste defect. Those lines — 4325 from `target/`, 10559 from
+`.cargo/registry/` — are **cache archiving**, which happens just before the artifact upload and
+reads almost identically in the trace. The `artifacts:` block is correctly scoped to
+`dist/*.tar.gz, dist/*.sha256`, and deliberately so: a comment records that `target/release/`
+once blew the coordinator's limit and 413'd every Rust MR. The large cache push is a real
+latency cost and a legitimate future lever (`cache: policy: pull` for jobs that do not change
+deps), but it is a tradeoff, not a bug, and M8's tail is the wrong moment to churn CI config.
+
+**Landed since last entry.** `!193` (`83c8149c92`, 8/8 executed) — #90's non-coverage amendment,
+and it is substantive rather than a word change: the evidence report now states the allow is
+**explicit** via `egress::check_allowing(url, [node_host, embed_host])`, that the denylist still
+wins so a future tightening surfaces as a reasoned refusal rather than a silent SAGE outage, and
+that this retires the by-omission contingency. That clears a follow-up that had been pending on
+`!184` for several sweeps.
+
+**Board hygiene.** M0–M7 were each 100% closed on issues while all eight milestone *objects*
+were still `state=active`, so the board misreported eight finished milestones. Closed them;
+M8 is now the only active milestone. Reversible.
+
+**Fleet.** No context deaths. `wB:p5` still at 1% and still parked on its completed capture —
+third sweep running, re-dispatched with the explicit instruction to read the files rather than
+re-capture. `wB:p4` stalled on a background command named "Run last-mile watcher", which is the
+failure mode watching itself. One prompt unsent, submitted. One of my dispatches failed to send
+at all on an unescaped apostrophe in a single-quoted shell string (`couldn't`) — re-sent via
+files; worth remembering that a quoting error and a silently-undelivered prompt look identical
+from the pane.
+
+**M8: 8/13.** `!186` (#111), `!188` (#113), `!189` (#114) armed and moving; #106 and #112
+operator-reserved.
