@@ -283,7 +283,11 @@ def run_self_test() -> int:
         env = dict(os.environ)
         env.update({"JACK_BIN": stub, "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
                     "SAGE_HEALTH": "http://127.0.0.1:1/health", "FORCE_BEAST_CRATE": "1",
-                    "M7_GATE_OUT": os.path.join(td, "out")})
+                    "M7_GATE_OUT": os.path.join(td, "out"),
+                    # ...and the PUBLIC evidence dir too: without this the self-test's empty-store
+                    # run overwrites the committed LIVE evidence in docs/evidence (turning the
+                    # drift job red). Both outputs must go to the temp dir.
+                    "M7_GATE_EVIDENCE": os.path.join(td, "ev")})
         proc = subprocess.run([sys.executable, os.path.abspath(__file__)],
                               capture_output=True, text=True, env=env, timeout=60)
         out = proc.stdout + proc.stderr
