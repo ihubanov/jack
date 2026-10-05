@@ -583,7 +583,7 @@ machine, and "green" means something verifiable.
 GitLab host `kai-v2` and runs as the container `jack-runner` on the `services_web` network, with
 the docker executor (image `rust:1-bookworm`). Facts learned the hard way — keep them:
 - **Register against the internal URL `http://gitlab/`** (the docker-network name), **not** the
-  public `gl-dcnf-rwn.infosec-consult.com`. The public hostname resolves to Cloudflare, and the
+  public `<internal-gitlab-host>`. The public hostname resolves to Cloudflare, and the
   runner host cannot egress to it (`dial tcp …:443: i/o timeout`).
 - **Also set `clone_url = "http://gitlab/"`** in `config.toml`. Without it the job's `git clone`
   uses the public URL and fails identically — the runner is online but every job dies at
@@ -593,7 +593,7 @@ the docker executor (image `rust:1-bookworm`). Facts learned the hard way — ke
 - `pull_policy = ["if-not-present"]`; `rust:1-bookworm` and the helper are pre-pulled on the host.
 - **`run_untagged=false` with `tag_list=[rust,jack]`** — so **jack CI jobs must declare
   `tags: [rust]`**, and the runner will not steal other group projects' untagged jobs.
-- crates.io egress goes through the existing ci-egress proxy (`172.30.40.254:3128`) in
+- crates.io egress goes through the existing ci-egress proxy (`<ci-egress-proxy>`) in
   `before_script`, as claude-local CI already does.
 
 **Pipeline** (`.gitlab-ci.yml`) — stages:

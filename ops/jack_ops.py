@@ -13,7 +13,24 @@ import json, os, subprocess, sys, time, urllib.request, urllib.parse, ssl
 
 WS = "wB"
 PROJECT = "13"
-API = "https://gl-dcnf-rwn.infosec-consult.com/api/v4"
+# No internal host baked in: the operator's GitLab API base comes from the environment.
+API = os.environ.get("GITLAB_API", "https://gitlab.example.com/api/v4")
+API_HOST = urllib.parse.urlsplit(API).hostname or ""
+# The #106 redaction replaced a baked-in host with this placeholder. Every fetch against the
+# placeholder fails, and a caller that coerces a failed fetch to an empty list then reports a
+# confident "nothing to do" while completely blind — which is exactly how the MR reconciler went
+# silently dead. So refuse the placeholder at the point the value is CONSUMED, loudly.
+API_CONFIGURED = "example.com" not in API_HOST
+
+
+def require_api():
+    """Abort with a usable message instead of returning an empty result set."""
+    if not API_CONFIGURED:
+        raise SystemExit(
+            "GITLAB_API is not set — ops/jack_ops.py is falling back to the "
+            f"{API_HOST} placeholder left by the #106 redaction, so every API call fails. "
+            "Export GITLAB_API=<https://host/api/v4> (run.sh / CI must supply it)."
+        )
 ROLES = ["jack-architect", "jack-spec", "jack-core", "jack-tools", "jack-tui"]
 STATE = os.path.expanduser("~/.claude-local/jack-ops-state.json")
 CTX = ssl._create_unverified_context()
@@ -33,7 +50,7 @@ def herdr(*args):
 def token():
     try:
         for line in open(os.path.expanduser("~/.git-credentials")):
-            if "gl-dcnf-rwn" in line:
+            if API_HOST and API_HOST in line:
                 return line.split("://", 1)[1].split("@")[0].split(":", 1)[1].strip()
     except Exception:
         pass

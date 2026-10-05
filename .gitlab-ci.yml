@@ -16,7 +16,7 @@ default:
         export HTTP_PROXY="http://${CI_EGRESS_PROXY_USER}:${CI_EGRESS_PROXY_PASS}@${CI_EGRESS_PROXY_HOST}"
         export HTTPS_PROXY="$HTTP_PROXY" http_proxy="$HTTP_PROXY" https_proxy="$HTTP_PROXY"
       fi
-      export NO_PROXY="gitlab,$CI_SERVER_HOST,localhost,127.0.0.1,.infosec-consult.com"
+      export NO_PROXY="gitlab,$CI_SERVER_HOST,localhost,127.0.0.1"
       export no_proxy="$NO_PROXY"
     - export CARGO_HOME="$CI_PROJECT_DIR/.cargo" CARGO_INCREMENTAL=0
   cache:
@@ -121,22 +121,24 @@ arm-mrs:
       fi
     - bash ops/arm-eligible-mrs.sh
 
-# M7 crown-jewels report drift (#90). Regenerate report.md from each artifact dir's committed
+# M7 crown-jewels report drift (#90). Regenerate report.md from each evidence dir's committed
 # captures and fail if it drifts — so nobody can commit a pass the run did not produce (the M5
-# structural fix, generalized). Dirs are skipped until they exist (they land with !120).
+# structural fix, generalized). Evidence is committed DELIBERATELY under docs/evidence/ (#106):
+# `conformance/out/` is gitignored — a local run leaks whatever it captured, and committing
+# generated gate output is the same drift hazard these jobs exist to prevent.
 m7-crown-jewels-report:
   image: rust:1-bookworm
   stage: lint
   script:
     - |
       dirs=""
-      for d in conformance/out/m7-crown-jewels conformance/out/m7-crown-jewels-empty; do
+      for d in docs/evidence/m7-crown-jewels docs/evidence/m7-crown-jewels-empty; do
         [ -d "$d" ] || continue
         dirs="$dirs $d"
         bash conformance/gates/m7-crown-jewels/run.sh --report-only "$d"
       done
       if [ -z "$dirs" ]; then
-        echo "no M7 artifact dirs yet (they land with !120) — nothing to check"
+        echo "no M7 evidence dirs yet — nothing to check"
         exit 0
       fi
       if ! git diff --exit-code -- $dirs; then

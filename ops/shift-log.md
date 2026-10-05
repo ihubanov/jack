@@ -1588,3 +1588,158 @@ ratatui draws by diffing against the previous buffer and skips blank cells, so a
 chevron never reached the wire; styling the span forces the cell to be written. It is uncommitted for a
 third sweep. I told it plainly that if it is still unpushed next sweep I will commit and push from its
 worktree with credit to it, because a finished fix nobody can see is the same as no fix.
+
+## 10:20 — the fleet partitioned #106 itself; measured the gap it could not see
+
+**jack-tui pushed the M5 fix and it is correct on the remote.** `origin/jack-tui/78-composer-row`
+carries a capture containing a real **chevron + ASCII space** and a generated report with **ZERO GAP
+rows** — a passing M5 gate. !138 is open, armed, CI running. The architect's independent re-run with
+`--features tui` is all that stands between this and M5 closing.
+
+**The fleet self-organised on #106, which contradicts my standing assumption that it does not.** Three
+sessions took the issue I created an hour ago and partitioned it with **zero file overlap**:
+
+| MR | owner | scope | files |
+|---|---|---|---|
+| !139 | jack-spec | fixtures | 22 |
+| !140 | jack-core | `ops/jack_ops.py` — the highest-severity item | 1 (+docs) |
+| !142 | architect | `.gitlab-ci.yml`, `JACK_REWRITE_PLAN.md` | 2 |
+
+Together they cover **22 of the 31** files on main carrying an internal hostname, internal IP or local
+absolute path. jack-spec's branch alone takes the count from 31 to 11.
+
+**One correction I caught before reporting it:** my first measurement showed jack-core's branch reducing
+nothing, because my own pattern had *excluded* `ops/jack_ops.py`. I read its diff before saying anything
+— it removes exactly the internal API base URL. The measurement was wrong, not the work.
+
+**Measured the gap no partition would have caught** and posted it on #106: **nine files covered by no
+branch**, in three classes wanting different answers:
+
+1. **The five `jack-dev` plugin files** — they hardcode the reference tree path and the internal gateway.
+   The question is not how to redact them but whether that plugin ships at all; if not, excluding it from
+   the publish surface removes five files at once.
+2. **`conformance/gates/ip-fixtures/scan.py`** — flagged by its own scanner, because a scanner contains
+   the strings it hunts for. A false positive *by construction*; accept it explicitly rather than
+   redacting the scanner into uselessness.
+3. **`conformance/out/` is not in `.gitignore` and 14 files under it are committed** — including the M7
+   gate's report and captures. This is the real find: generated gate output, committed by hand, leaking
+   whatever a local run captured. It is the same hazard the `m5-report` and `provenance` drift jobs exist
+   to prevent, one directory over. The answer is `.gitignore` plus removing the 14 files, with the M7 gate
+   publishing its evidence somewhere deliberate.
+
+All three branches worked from the scan's inventory, and the scan skips its own report and does not reason
+about whether a path should be *tracked* at all — which is exactly why the gap sat in the blind spot.
+
+## 10:50 — M5 shows 11/11 but its GATE was closed by a commit keyword, not by the re-run
+
+**I did not notify the operator of M5 completion, and the reason is the finding of this sweep.** The
+board reads M5 11/11. The gate issue #78 did not close on a verdict:
+
+```
+02:13:44  HUMAN (architect): "AUTHORITATIVE RE-RUN ... FAIL, 1 GAP — #78 stays OPEN"
+03:35:09  SYSTEM: "mentioned in commit 3fb4b3c"   (the !138 merge)
+03:35:10  closed_at                                — one second later
+```
+
+The last **human** verdict on #78 is still the FAIL. No note records an independent re-run on post-!138
+`main`, and the architect's own pane said that re-run was *still running* when the issue closed. So the
+two-party requirement — "re-run independently by the architect" — has **no recorded verdict**, while the
+milestone reads complete.
+
+**The mechanism, measured rather than guessed.** !138's *description* honours plan §10 line 402
+(*"`Relates to #N` — never `Closes #N`"*) and says `Relates to #78`. The generated **merge commit** says:
+
+```
+fix(tui): composer row flips the last M5 GAP — gate PASSES (#78)
+Closes #78
+```
+
+So the rule is obeyed where authors write and defeated where GitLab generates. Every remaining gate —
+M7 #90, M8 #97, #98 — can be auto-closed by its own feature MR. I warned each gate owner to check their
+gate is still open after any of their MRs merges, and asked the architect to find whether the cause is
+the project merge-commit template or the instance `issue_closing_pattern`.
+
+**The artifact does look like a genuine pass, which is why this is a process failure and not a false
+one:** `main`'s committed report is **25 PARITY, 0 GAP, 0 INVALID**, and I verified it is non-forgeable —
+regenerating from the two captures reproduces the committed file byte-for-byte with `rc=0`. But that is
+the **author's** run. The entire point of two-party is that the author passing is not the verdict.
+Suggested resolution on the issue: run it, record it, and the closure becomes correct retroactively.
+
+**Also this sweep:** jack-tools' !144 (M7 evidence — raw gitignored, public redacted) is the right answer
+to the `conformance/out/` finding, so that class is settled. jack-spec had reported "nothing claimable",
+so it now owns the two #106 classes needing judgement: accepting `scan.py` as a false positive *by
+construction*, and preparing both answers to the plugin ship-or-not decision so the operator's call is
+one word. Six MRs open, all armed, none aged past 31 minutes.
+
+## 11:20 — M5 COMPLETE on a real two-party verdict; my auto-close diagnosis was wrong
+
+**The architect answered last sweep's flag properly and M5 is genuinely done.** It reopened #78, ran
+the gate on its own build of post-!138 `main` (`3fb4b3c`), and recorded:
+
+```
+liveness: OK — reference 6771 bytes, Jack 1242 bytes; both show the composer.
+OK: no parity gaps among covered items.
+26 PARITY   0 GAP   0 INVALID   4 UNCOVERED (§7)
+```
+
+Independent of the committed author artifact. I separately verified that artifact is non-forgeable —
+regenerating the report from the two captures reproduces the committed file byte-for-byte. **M4, M5 and
+M6 are all complete.** Operator notified with the evidence and with the caught-en-route closure story.
+
+**My diagnosis of the auto-close was wrong, and the architect's is right.** I blamed the generated
+merge-commit template, because the merge commit said `Closes #78` while the description said
+`Relates to #78`. The real trigger was **prose in the MR description** — *"…is authoritative and closes
+#78…"* — matched by GitLab's **case-insensitive, match-anywhere** closing pattern. The merge commit said
+`Closes #78` *because* GitLab had already recorded the closure; the template was a symptom.
+
+**I had changed a project setting on that wrong premise and have reverted it.** I set
+`merge_commit_template` to omit `%{issues}`; it is back to `None`, GitLab's default, as before. It would
+not have prevented anything, and leaving it would imply a protection that does not exist — worse than the
+original gap.
+
+**So the hole is open and §10 line 402 cannot close it.** That rule tells authors to write `Relates to #N`
+rather than `Closes #N`, but the pattern matches any closing verb *anywhere* — including ordinary prose
+nobody reads as a directive. Proposed the mechanism this project has used successfully three times
+(generated rollups, the `m5-report` drift check, the MR reconciler): a CI job on merge requests that fails
+when a closing verb appears within a few words of a `#N` reference, naming the phrase. I scanned the three
+open MRs with that pattern — **no hits**, so nothing is exposed right now, and the gate owners' manual
+check stands until the job exists.
+
+**Board:** M7 5/8 is the frontier (#90 gate with jack-tools, #94 and #103 with jack-tui); M8 2/7 with
+#97/#99 (jack-core), #98/#101/#106 (jack-spec). Leaking files down from 31 to **28** as the redaction MRs
+land.
+
+## 11:50 — the #106 redaction silently killed the MR reconciler; found and fixed
+
+**`ops/arm-eligible-mrs.sh` reported "0 armed, 0 skipped" while FOUR merge requests were open.** I
+caught it because the number looked wrong, then traced it end to end:
+
+1. #106 correctly removed the baked-in GitLab host from `ops/jack_ops.py`, leaving
+   `API = os.environ.get("GITLAB_API", "https://gitlab.example.com/api/v4")`.
+2. **Nothing supplies `GITLAB_API`** — not `run.sh`, not CI, not a shell profile — so every call
+   resolved to the placeholder and `j.gl()` returned `None`.
+3. The reconciler did `... or []`, turning a **failed** fetch into an empty list, and printed a
+   confident `0 skipped` over a dead API.
+
+Two lessons this repo has already paid for, both re-learned: **check a config value where it is
+consumed**, not where it is declared; and **never let an empty or failed fetch stand in for a valid
+result** — "nothing to do" and "I cannot see" must not print the same thing.
+
+Fixed and verified both directions: `jack_ops.require_api()` now refuses the placeholder host with an
+actionable message, and the reconciler aborts non-zero on a `None` fetch instead of coercing to `[]`.
+Without the variable it exits with the message; with it, `0 would arm, 4 skipped` — it sees all four.
+No MR was left unarmed by this (all four happened to be armed), but the only mechanism that arms them
+unattended was dead.
+
+**The generalisation is the point, and I pushed it to three sessions.** Every redaction in #106 has
+this shape: a value that used to be baked in now comes from an environment nobody has delivered. Asked
+jack-spec, who holds the inventory, to walk its own redaction list and for each externalised value name
+the **consumer** and show it can still run — or make it fail loudly when the variable is missing. Warned
+jack-tools (#90 reads a SAGE endpoint) and jack-tui (#94 is the gateway-facing bridge) that a gate or a
+bridge reading an unset endpoint can report a clean run over nothing, which is the same vacuous-pass
+family as the M5 report. This is the **third** mechanism tonight that was right by its own lights and
+told nobody, so I asked the architect for a line in the plan making it a rule.
+
+**Board:** M7 5/8 (#90 gate, #94, #103), M8 2/7, four MRs open and all armed, none aged past the median.
+28 files still carry internal identifiers, the five `jack-dev` plugin files among them — those turn on
+the operator's ship-or-not call, which jack-spec has drafted both ways.
