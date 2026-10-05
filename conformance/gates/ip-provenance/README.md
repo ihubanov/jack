@@ -32,9 +32,15 @@ they are the attestation, not a citation.
 ## Why `--self-test` matters
 
 A green run is worthless if the scan matches nothing. `--self-test` copies the corpus to a scratch
-tree and proves three things: (1) the copied **clean** corpus does not flag (the scan is not
-over-broad); (2) a **planted** row whose basis is `claude-local/src/foo.ts` **is caught**; (3) a
-clean-room **negation** row is **not** caught. CI runs this so the gate can never pass vacuously.
+tree and runs **the script itself**, asserting its **exit code** — so it proves the gate CAN FAIL, not
+just that the pattern compiles:
+
+1. a **clean** corpus → **exit 0** (the scan is not over-broad);
+2. a **planted** row whose basis is `claude-local/src/foo.ts` → **exit NON-ZERO** (the gate fails on a
+   real defect — without this, 0-of-169 is indistinguishable from a scan that matches nothing);
+3. a clean-room **negation** row → **exit 0** (attestations are not citations).
+
+CI runs `--self-test` before the live scan, so the gate can never pass vacuously.
 
 ## What it does NOT cover (a green result must not be read as covering these)
 

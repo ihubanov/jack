@@ -19,6 +19,7 @@ Stdlib only. No network, no Cargo.
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -115,41 +116,47 @@ def _report(flags, spec_flags):
 
 
 def self_test():
-    """Plant a bad row in a scratch copy; prove the scan catches it. Also prove a
-    clean corpus scans clean (so a green result is not a scan that matches nothing)."""
+    """Prove the GATE CAN FAIL: run the *script* (exit code, like the m6 gate's negatives)
+    over a scratch copy that is (1) clean -> exit 0, (2) planted with a reference-source row
+    -> exit NON-ZERO, (3) planted with a clean-room negation -> exit 0. Without (2) a clean
+    169-of-169 result is indistinguishable from a scan whose pattern never matches."""
     here = os.path.abspath(__file__)                                    # .../conformance/gates/ip-provenance/scan.py
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(here))))
     tmp = tempfile.mkdtemp(prefix="ip-gate-")
+
+    def rc(path):
+        return subprocess.run([sys.executable, here, path],
+                              capture_output=True, text=True).returncode
+
     try:
         shutil.copytree(os.path.join(root, "docs", "provenance"),
                         os.path.join(tmp, "docs", "provenance"))
-        # negative control: the copied (clean) corpus must NOT flag
-        if scan(tmp):
-            print("SELF-TEST FAIL: the copied clean corpus flagged (scan is over-broad).")
-            return 1
-        # positive control: plant a row whose BASIS is the reference source
         victim = None
         for a in sorted(os.listdir(os.path.join(tmp, "docs", "provenance"))):
             d = os.path.join(tmp, "docs", "provenance", a)
             if os.path.isdir(d):
                 victim = os.path.join(d, "999-selftest.md")
                 break
+        # (1) clean corpus -> exit 0 (the scan is not over-broad)
+        if rc(tmp) != 0:
+            print("SELF-TEST FAIL: clean corpus exited non-zero (scan is over-broad).")
+            return 1
+        # (2) planted reference-source row -> exit NON-ZERO (the gate CAN fail)
         with open(victim, "w", encoding="utf-8") as fh:
             fh.write("| 2026-01-01 | planted bad row | read the reference source "
                      "`claude-local/src/foo.ts` to establish this | §0 | — |\n")
-        caught = scan(tmp)
-        if not any("999-selftest" in p for p, *_ in caught):
-            print("SELF-TEST FAIL: planted reference-source row was NOT caught.")
+        if rc(tmp) == 0:
+            print("SELF-TEST FAIL: planted reference-source row did NOT exit non-zero.")
             return 1
-        # and the negation must NOT flag
+        # (3) clean-room negation -> exit 0 (attestations are not citations)
         with open(victim, "w", encoding="utf-8") as fh:
             fh.write("| 2026-01-01 | attestation row | observed by running the reference; "
                      "no reference source read | §0 | — |\n")
-        if scan(tmp):
-            print("SELF-TEST FAIL: a clean-room negation row flagged.")
+        if rc(tmp) != 0:
+            print("SELF-TEST FAIL: a clean-room negation row exited non-zero.")
             return 1
-        print("SELF-TEST PASS: clean corpus clean; planted reference-source row caught; "
-              "negation not caught.")
+        print("SELF-TEST PASS: clean corpus exit 0; planted reference-source row exit "
+              "NON-ZERO; clean-room negation exit 0.")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
