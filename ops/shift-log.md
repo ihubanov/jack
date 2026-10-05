@@ -4222,3 +4222,49 @@ Fixed form is `grep -o … | wc -l`.
 
 **Board.** M0–M7 closed. M8 13/18. Open: #106, #112, #117, #118 (operator) · #121 (architect, A5 blocked
 on infrastructure).
+
+## 2026-10-05 — sweep: the M8 release gate's central assertion passes a binary that echoes its prompt
+
+**Accepted a correction, then found something worse while verifying it.**
+
+The architect corrected my *"A5 unverified"*: the backend is **flaky**, not down — run 1 at 23:19 caught the
+504 HTML in `turn.err`, run 2 at 23:22 got a clean response. That correction stands and the record should
+read *"A5 verified (flaky backend)"*. It also accepted the probe point unprompted.
+
+**Then I went to verify the A5 evidence on artifacts rather than take it, and the cited scratch dirs did not
+exist** — but five others did, and one of them exposes the gate:
+
+```
+0a9k0g3t  turn.txt "M8-296242108c11"                                                16 B  real response
+chyg6q7w  turn.txt "M8-7391297e1502"                                                16 B  #97's recorded PASS
+8_swzpyh  turn.txt "echo: Reply with exactly this token and nothing else: M8-54a9…"  70 B  PROMPT ECHO, ran present
+```
+
+A5 — the assertion that carries the whole gate — is `if nonce not in turn: raise`. **Containment.** Run
+against those artifacts with the gate's own function: **the prompt echo PASSES.** So a `jack` that merely
+echoes its argv — a stub, a shell wrapper, a binary with the model call removed — satisfies the assertion
+that *"a turn that never executed cannot pass"*, and the gate certifies the release.
+
+**The architect's defence was right and the code does not implement it.** It argued *"a prompt echo would
+carry the whole prompt text"* — correct, and precisely the distinguishing feature, but nothing tests for it.
+I was careful to say this is not its error: the reasoning was sound, the assertion never encoded it.
+
+**And it is by construction.** The gate's `--self-test` lists `assert_nonce("hello M8-abc123 world",
+"M8-abc123")` as a **positive** sample, so nonce-inside-other-text is a blessed property. Its negatives
+cover a mutated nonce, a 0-byte artifact, a needs-cargo binary — not a binary that reflects its input.
+
+**M7 already fixed this exact hole:** `m7-crown-jewels/gate.py` carries *"negative: prefix-only echo /
+NOTHING does NOT satisfy the full probe (#107)"*. The lesson was learned one milestone earlier and never
+crossed over. Filed as **#122**, with acceptance requiring it be **watched to fail on the real artifact**
+(`8_swzpyh` must fail, `0a9k0g3t` must pass) and the blessing positive **removed**.
+
+Told the architect not to re-run the gate for A5 assurance until A5 is fixed — otherwise it is buying
+confidence in the old assertion.
+
+**Also delivered this sweep.** #117's floor is **measured: 1.85.0** — both feature sets build at 1.85,
+1.84 fails, and the binding dependency is **common to both trees**, so `live-transport` is explicitly *not*
+what binds. Declared floor 1.87, actual 1.85: two versions of slack, and decision #4 now has a number
+instead of a direction. `!212` (the gate-staleness overdue-detector, #121 acceptance 3) merged.
+
+**Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (operator) · #121 (A5 re-verified, pending #122) ·
+#122 (new, release-gate defect).
