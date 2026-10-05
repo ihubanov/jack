@@ -217,7 +217,7 @@ m8-clean-container-gate-selftest:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["ops/m8-clean-container-gate.sh", "ops/m8_clean_container_gate.py", "install.sh", "ops/release.sh"]
+    - changes: ["ops/m8-clean-container-gate.sh", "ops/m8_clean_container_gate.py", "install.sh", "bootstrap.sh", "ops/release.sh"]
   script:
     - bash ops/m8-clean-container-gate.sh --self-test
 
@@ -408,7 +408,7 @@ build:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG'
-    - changes: ["install.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
+    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
   script:
     # SHIPPED libc is musl-static (M8 decision, #99): `ops/release.sh` defaults to
     # x86_64-unknown-linux-musl. That needs the rust target plus a musl C cross-compiler for
@@ -438,7 +438,7 @@ install-smoke:
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG'
-    - changes: ["install.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
+    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
   before_script: []
   # No compilation here — do not restore the (heavy) default target/ + registry cache.
   cache: { key: "install-smoke", paths: [] }
@@ -461,6 +461,24 @@ install-smoke:
         exit 1
       fi
       echo "install-smoke: no glibc NSS/ld-linux reference (musl-static)"
+    # The operator-facing ONE command (#113): bootstrap.sh must build the published-layout URL,
+    # download the artifact + its .sha256, verify the digest, unpack it, and hand off to the
+    # installer inside the tarball. Serve dist/ under the registry's <tag>/ layout locally so the
+    # URL composition and checksum path run end-to-end with no external network.
+    - |
+      set -eu
+      TAG=$(basename "$ART" | sed -E 's/^jack-(.*)-linux-x64\.tar\.gz$/\1/')
+      ROOT=$(mktemp -d)
+      mkdir -p "$ROOT/jack/$TAG"
+      cp "$ART" "$ART.sha256" "$ROOT/jack/$TAG/"
+      python3 -m http.server 8731 --directory "$ROOT" >/dev/null 2>&1 &
+      SRV=$!
+      sleep 1
+      env -i PATH=/usr/bin:/bin HOME=/tmp sh ./bootstrap.sh \
+        --base-url "http://127.0.0.1:8731/jack" --version "$TAG" --prefix /tmp/jack-boot
+      env -i PATH=/usr/bin:/bin HOME=/tmp /tmp/jack-boot/bin/jack --version
+      kill "$SRV"
+      echo "install-smoke: bootstrap.sh fetched+verified+installed the published-layout artifact"
 
 # Publish the release artifact to the generic package registry on a tag (#100) — the "one
 # artifact" a consumer installs from, versioned by the tag, fetchable by URL:

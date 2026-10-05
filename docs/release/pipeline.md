@@ -28,6 +28,23 @@ $CI_API_V4_URL/projects/:id/packages/generic/jack/<tag>/jack-<tag>-linux-x64.tar
 `CI_JOB_TOKEN` authorises package publishing, so no extra token variable is required. The
 artifact is versioned by the git tag — the tag is the release.
 
+## Operator install path (#113)
+
+A user installs Jack on a clean machine with **one command** against the published artifact —
+`bootstrap.sh` (repo root) fetches the URL above, verifies its `.sha256`, unpacks it, and runs
+the installer inside the tarball:
+
+```
+curl -fsSL https://<gitlab-host>/dreamteam/jack/-/raw/<tag>/bootstrap.sh | \
+  JACK_BASE_URL=https://<gitlab-host>/api/v4/projects/<project-id>/packages/generic/jack \
+  sh -s -- --version <tag>
+```
+
+`bootstrap.sh` assumes **no** layout beyond this page: it builds `$JACK_BASE_URL/<tag>/jack-<tag>-linux-x64.tar.gz`
+and delegates to the artifact's own `install.sh`. Installed on a clean machine, this is exactly
+the path the **#97 clean-container gate** re-runs; `install-smoke` drives `bootstrap.sh` against a
+local server exposing `dist/` in this same `<tag>/` layout on every packaging MR.
+
 ## Relationship to #97 and #99
 
 - **#99** owns the *packaging* (`install.sh`, `ops/release.sh`, the tarball layout). This
