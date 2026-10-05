@@ -1,6 +1,6 @@
 # M7 crown-jewels gate — generated report (#90)
 
-- generated: 2026-10-05T00:53:16.181884+00:00
+- generated: 2026-10-05T01:13:03.503047+00:00
 - jack: `target/debug/jack`
 - gateway: `http://172.30.40.9:9510`
 - SAGE: `http://127.0.0.1:8099/health` (up=True)
