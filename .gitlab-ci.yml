@@ -61,6 +61,29 @@ ip-provenance:
     - bash conformance/gates/ip-provenance/run.sh --self-test
     - bash conformance/gates/ip-provenance/run.sh
 
+# Generated-artifact drift check for the M5 gate report (#78). report.md is GENERATED from the two
+# captures by `side_by_side.py --report-only` — the same pattern as the provenance rollups — so a
+# report hand-edited to look green (a non-live capture once scored 24 PARITY, bypassing the
+# liveness precondition) fails CI instead of standing. Stdlib-only python3; no Cargo.toml guard.
+m5-report:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - |
+      for rpt in docs/evidence/*/report.md; do
+        d="$(dirname "$rpt")"
+        [ -f "$d/reference-screen.txt" ] && [ -f "$d/jack-screen.txt" ] || continue
+        python3 conformance/tools/side_by_side.py --report-only \
+          --ref-screen "$d/reference-screen.txt" \
+          --jack-screen "$d/jack-screen.txt" \
+          --outfile "$rpt"
+      done
+    - |
+      if ! git diff --exit-code -- docs/evidence/; then
+        echo "ERROR: a generated M5 report drifted from its captures — regenerate with side_by_side.py --report-only and commit the result"
+        exit 1
+      fi
+
 # M6 peer gate runner self-test (#82). The LIVE gate needs the pinned reference + the local
 # gateway + a jack-peer-capable binary, so it is run by the architect out-of-band; CI EXECUTES
 # `--self-test`, which exercises the runner's wire codec (byte-identical to the #83 frame), the
