@@ -1,7 +1,7 @@
 - 06:23Z BLOCKER FOUND + FIXED: all 5 sessions shared ONE working tree and branch
   (repo was sitting on jack-tui/ui-trait because one `git checkout -b` switches it for everyone).
   The plan mandates worktree isolation (section 11) and I had not set it up. Created
-  /media/data/fun-noSync/tools/jack-wt/{jack-spec,jack-core,jack-tools,jack-tui} on branches
+  <repo>/../jack-wt/{jack-spec,jack-core,jack-tools,jack-tui} on branches
   wt/<role>; launcher now cds into the session's worktree. jack-architect stays in the main
   tree (board work, not code). jack-tui's 3 in-flight files preserved and restored.
 - 06:33Z Remaining permission prompts diagnosed: commands reaching OUTSIDE the
@@ -275,7 +275,7 @@
   Parked: nothing. Escalated: nothing.
 - 11:32Z SWEEP (M1): 21 of 22 closed. THE M1 GATE (#33) IS MET, and met properly.
   The architect closed it on an INDEPENDENT live run rather than the author's transcript:
-  real endpoint (ANTHROPIC_BASE_URL=172.30.40.9:9510, DeepSeek-V4.1-Flash-NVFP4), binary built
+  real endpoint (ANTHROPIC_BASE_URL=<gateway>:9510, DeepSeek-V4.1-Flash-NVFP4), binary built
   with --features live-transport, EXIT=0, exactly one Bash tool_use (echo jack-m1-gate) that
   ACTUALLY RAN, tool_result matched by tool_use_id and fed back (is_error:false), outcome EndTurn,
   num_turns 2, subtype success, pipeline 2238 green on all six jobs. m1_gate.rs pins the shape in
