@@ -289,8 +289,12 @@ def run_live() -> int:
         print(f"  {color}{o}\033[0m {c} {d}")
     report = render_report(results, meta)
     (outdir / "report.md").write_text(report)
-    n_pass = sum(1 for r in results if r[0] == PASS)
-    print(f"== verdict: {verdict_of(results)}  (PASS={n_pass}) ==")
+    counts = {o: sum(1 for r in results if r[0] == o) for o in (PASS, FAIL, BLOCKED, INVALID)}
+    # A machine-readable summary line — the self-test's full-run negative greps it, and it makes
+    # the counts self-describing. (Missing this line is what turned main red once.)
+    print(f"== summary: PASS={counts[PASS]} FAIL={counts[FAIL]} "
+          f"BLOCKED={counts[BLOCKED]} INVALID={counts[INVALID]} ==")
+    print(f"== verdict: {verdict_of(results)} ==")
     print(f"captures: {capdir}   report: {outdir / 'report.md'}")
     return 0 if verdict_of(results) == "PASS" else 1
 
