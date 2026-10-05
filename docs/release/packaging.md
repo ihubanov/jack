@@ -92,12 +92,22 @@ tarball layout), so the clean-container gate needs only `tar` + the artifact. Wi
 `--from <url|tarball>` or `--version` + a network it fetches from the generic package
 registry instead.
 
-Online, one line:
+Online, **one command** (#113) — `bootstrap.sh` fetches the *published* artifact, verifies its
+digest, unpacks it, and runs the `install.sh` **inside** the artifact (so the offline sibling
+path above is the one that actually installs):
 
 ```
-JACK_VERSION=<version> \
-  sh -c "$(curl -fsSL https://<gitlab-host>/api/v4/projects/13/packages/generic/jack/<version>/install.sh)"
+curl -fsSL https://<gitlab-host>/dreamteam/jack/-/raw/<tag>/bootstrap.sh | \
+  JACK_BASE_URL=https://<gitlab-host>/api/v4/projects/13/packages/generic/jack \
+  sh -s -- --version <tag>
 ```
+
+`bootstrap.sh` (repo root) adds only the fetch step: the URL it builds is exactly #100's
+generic-package layout (see `pipeline.md`), and the installer it runs is the one #99 ships in
+the tarball — no second registry layout, no re-implementation. The base URL is
+`JACK_BASE_URL`/`--base-url` because the built-in default is redacted for publication (#106);
+`--from <tarball|dir|url>` installs a local artifact with **no network and no base URL**, which
+is the path `install-smoke` exercises in CI.
 
 (The published generic-package layout and the URL form are #100's deliverable; this page
 pins the names so #100 and #97 agree. Until #100 publishes, #97 should consume the
