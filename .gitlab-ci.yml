@@ -432,14 +432,15 @@ conformance:
 build:
   extends: .cargo-job
   stage: build
-  # The musl release build is a PACKAGING artifact and the heaviest job (~9 min). Run it on the
-  # default branch / tags and on an MR only when a packaging or dependency input changes — NOT on
-  # every MR (a docs-only or src-only MR should not wait ~9 min for it; per-MR correctness is
-  # fmt-clippy/test/conformance). This is the per-MR cost lever the operator asked for.
+  # The musl release build is a PACKAGING artifact and the heaviest job (~9 min). Run it on a TAG
+  # (a release always builds) and whenever a packaging/dependency/crate input changes — NOT on a
+  # docs-only or ops-only merge, even on the default branch: the supervisor measured ~96 jobs of
+  # bookkeeping from markdown shift-log commits competing for the same slots as MR pipelines. The
+  # artifact from the last code-changing merge remains the current binary; a tag always rebuilds.
+  # Per-MR correctness is fmt-clippy/test/conformance.
   rules:
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG'
-    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
+    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
   script:
     # SHIPPED libc is musl-static (M8 decision, #99): `ops/release.sh` defaults to
     # x86_64-unknown-linux-musl. That needs the rust target plus a musl C cross-compiler for
@@ -467,9 +468,8 @@ install-smoke:
   needs: [build]
   # Same rules as `build` — it consumes build's artifact, so it must not be created without it.
   rules:
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG'
-    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", ".gitlab-ci.yml"]
+    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
   before_script: []
   # No compilation here — do not restore the (heavy) default target/ + registry cache.
   cache: { key: "install-smoke", paths: [] }
