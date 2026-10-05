@@ -208,13 +208,28 @@ impl<B: Backend> TuiUi<B> {
         let dialog = self.pending_dialog.lock().unwrap().clone();
         let selected = *self.dialog_selected.lock().unwrap();
         let _ = term.draw(|f| {
-            let chunks =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(f.area());
+            // Panes: transcript (fills), the composer `❯` line, and a status row (§4).
+            let chunks = Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(f.area());
             let body = Paragraph::new(transcript)
                 .wrap(Wrap { trim: false })
                 .block(Block::bordered().title("jack"));
             f.render_widget(body, chunks[0]);
-            f.render_widget(Paragraph::new(status), chunks[1]);
+            // The composer prompt (spec §4: `❯ ` prefixes the input line) — its own row, which is
+            // the liveness needle (`is_live` looks for `❯`). Without it the TUI paints an empty box.
+            f.render_widget(Paragraph::new("\u{276f} "), chunks[1]);
+            // Status row: the shortcuts hint + the effort token (§4; token is #76's status widget).
+            let effort = crate::status::effort_status_token("high");
+            let status_row = if status.is_empty() {
+                format!("? for shortcuts   {effort}")
+            } else {
+                format!("{status}   ? for shortcuts   {effort}")
+            };
+            f.render_widget(Paragraph::new(status_row), chunks[2]);
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
@@ -368,17 +383,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_fresh_renderer_paints_an_initial_frame() {
-        // Liveness: a newly-constructed TuiUi must draw SOMETHING, before any event. Without this
-        // the #78 PTY capture was zero bytes and the report scored agreement on absence.
-        let ui = TuiUi::new(TestBackend::new(40, 6));
+        // Liveness: a newly-constructed TuiUi must render the *composer prompt* (`❯`) before any
+        // event — the exact needle `is_live()` looks for. A bordered-but-empty box is NOT alive.
+        let ui = TuiUi::new(TestBackend::new(40, 8));
         let text = frame(&ui);
         assert!(
-            !text.trim().is_empty(),
-            "startup frame must not be blank: {text:?}"
+            text.contains('\u{276f}'),
+            "the composer prompt `❯` must be drawn: {text:?}"
         );
+        assert!(text.contains("jack"), "the pane border is drawn: {text:?}");
         assert!(
-            text.contains("jack"),
-            "the pane's border title is drawn: {text:?}"
+            text.contains("? for shortcuts"),
+            "the status hint is drawn: {text:?}"
         );
     }
 
