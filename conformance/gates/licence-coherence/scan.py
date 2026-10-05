@@ -11,6 +11,14 @@ This gate resolves each member's *effective* licence the same way Cargo does (``
 --no-deps``) and fails if any of them disagrees with the root. Before #114 the default (dual)
 path agreed by accident while the apache path could not — this makes the disagreement visible.
 
+It also checks the *shipped* licence FILES against the declared expression, closing the second
+half of the same hole: manifests can all say ``MIT OR Apache-2.0`` while the ``LICENSE`` shipped
+is Apache-only (a hand edit, a bad merge, or setting the workspace field without re-running
+``apply.sh``). The expression ``MIT OR Apache-2.0`` requires BOTH ``LICENSE-MIT`` and
+``LICENSE-APACHE``; ``Apache-2.0`` requires the Apache text present AND ``LICENSE-MIT`` absent.
+When no licence file is present at all the pick has not been applied yet, so only the
+manifest-vs-workspace check governs (the pre-pick default tree stays coherent).
+
   conformance/gates/licence-coherence/run.sh              # scan the repo; exit 1 on any disagreement
   conformance/gates/licence-coherence/run.sh --self-test  # prove the check catches the #114 shape
 
@@ -29,6 +37,10 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+
+DUAL = "MIT OR Apache-2.0"
+APACHE = "Apache-2.0"
+LICENSE_FILES = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE")
 
 
 def read_workspace_license(root):
@@ -108,6 +120,53 @@ def check(packages, root_license):
     return violations
 
 
+def _read(path):
+    try:
+        return open(path, encoding="utf-8", errors="replace").read().lower()
+    except OSError:
+        return None
+
+
+def check_files(root, root_license):
+    """Return violations for the SHIPPED licence files vs the declared expression (pure).
+
+    [] also means "no pick applied yet" (none of the licence files exist) — there is nothing
+    shipped to contradict, so the manifest-vs-workspace check governs.
+    """
+    present = {name: os.path.exists(os.path.join(root, name)) for name in LICENSE_FILES}
+    if not any(present.values()):
+        return []
+
+    violations = []
+    if root_license == DUAL:
+        for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            if not present[name]:
+                violations.append(
+                    "%s absent while [workspace.package].license = %r — the dual grant needs "
+                    "BOTH texts (Apache text alone does not grant MIT)" % (name, DUAL)
+                )
+    elif root_license == APACHE:
+        text = _read(os.path.join(root, "LICENSE"))
+        if text is None:
+            violations.append("LICENSE absent while [workspace.package].license = %r" % APACHE)
+        elif "apache license" not in text or "version 2.0" not in text:
+            violations.append(
+                "LICENSE does not contain the Apache-2.0 text while "
+                "[workspace.package].license = %r" % APACHE
+            )
+        if present["LICENSE-MIT"]:
+            violations.append(
+                "LICENSE-MIT present while [workspace.package].license = %r — the shipped "
+                "files still grant MIT" % APACHE
+            )
+    else:
+        violations.append(
+            "licence files are shipped but [workspace.package].license = %r is not one of the "
+            "two known picks (%r, %r)" % (root_license, DUAL, APACHE)
+        )
+    return violations
+
+
 def live(root):
     root_license = read_workspace_license(root)
     packages = effective_licenses(cargo_metadata(root))
@@ -115,13 +174,18 @@ def live(root):
     for name, lic in packages:
         mark = "ok " if lic == root_license else "BAD"
         print("  [%s] %-14s %s" % (mark, name, lic))
-    violations = check(packages, root_license)
+    shipped = [n for n in LICENSE_FILES if os.path.exists(os.path.join(root, n))]
+    print("  [files] shipped: %s" % (", ".join(shipped) if shipped else "(none — pick not applied)"))
+    violations = check(packages, root_license) + check_files(root, root_license)
     if violations:
-        print("\nFAIL: root licence and %d manifest(s) disagree:" % len(violations))
+        print("\nFAIL: the licence is incoherent (%d problem(s)):" % len(violations))
         for v in violations:
             print("  - " + v)
         return 1
-    print("\nOK: all %d member manifests resolve to %r" % (len(packages), root_license))
+    print(
+        "\nOK: all %d member manifests resolve to %r and the shipped licence files agree"
+        % (len(packages), root_license)
+    )
     return 0
 
 
@@ -138,12 +202,40 @@ def self_test():
             )
 
     # Pure check() cases.
-    expect("coherent dual", check([("a", "MIT OR Apache-2.0")], "MIT OR Apache-2.0"), False)
-    expect("coherent apache", check([("a", "Apache-2.0")], "Apache-2.0"), False)
-    expect("mixed (#114)", check([("a", "Apache-2.0"), ("b", "MIT OR Apache-2.0")], "Apache-2.0"), True)
-    expect("missing crate licence", check([("a", None)], "Apache-2.0"), True)
-    expect("empty package set", check([], "Apache-2.0"), True)
-    expect("no root licence", check([("a", "Apache-2.0")], None), True)
+    expect("coherent dual", check([("a", DUAL)], DUAL), False)
+    expect("coherent apache", check([("a", APACHE)], APACHE), False)
+    expect("mixed (#114)", check([("a", APACHE), ("b", DUAL)], APACHE), True)
+    expect("missing crate licence", check([("a", None)], APACHE), True)
+    expect("empty package set", check([], APACHE), True)
+    expect("no root licence", check([("a", APACHE)], None), True)
+
+    # Pure check_files() cases — the shipped-files half of the hole.
+    fdir = tempfile.mkdtemp(prefix="licence-coherence-files-")
+    try:
+        def write(name, text):
+            open(os.path.join(fdir, name), "w").write(text)
+
+        expect("no pick applied", check_files(fdir, DUAL), False)
+        write("LICENSE-MIT", "MIT License")
+        write("LICENSE-APACHE", "Apache License\nVersion 2.0")
+        expect("dual both texts", check_files(fdir, DUAL), False)
+        # The supervisor's hole: Apache-only LICENSE shipped, LICENSE-MIT absent, workspace dual.
+        os.remove(os.path.join(fdir, "LICENSE-MIT"))
+        write("LICENSE", "Apache License\nVersion 2.0")
+        expect("dual with apache-only LICENSE (#114 hole)", check_files(fdir, DUAL), True)
+        # Apache pick: Apache text present, MIT absent -> coherent.
+        os.remove(os.path.join(fdir, "LICENSE-APACHE"))
+        expect("apache text, no LICENSE-MIT", check_files(fdir, APACHE), False)
+        write("LICENSE-MIT", "MIT License")
+        expect("apache with LICENSE-MIT present", check_files(fdir, APACHE), True)
+        # A non-Apache LICENSE under the apache expression.
+        write("LICENSE", "MIT License")
+        os.remove(os.path.join(fdir, "LICENSE-MIT"))
+        expect("apache expr with MIT text", check_files(fdir, APACHE), True)
+        # Unknown expression with files shipped.
+        expect("unknown expression with files", check_files(fdir, "BSD-3-Clause"), True)
+    finally:
+        shutil.rmtree(fdir, ignore_errors=True)
 
     # Live-path case: a temp workspace proves Cargo resolves `license.workspace = true` and the
     # gate catches a hard-coded crate — the exact #114 shape, with no reliance on the repo state.
@@ -186,7 +278,10 @@ def self_test():
         for f in failures:
             print("  - " + f)
         return 1
-    print("licence-coherence self-test OK: flags the #114 disagreement, accepts the inheritance.")
+    print(
+        "licence-coherence self-test OK: flags the #114 disagreement (manifests AND shipped "
+        "files), accepts the coherent picks."
+    )
     return 0
 
 

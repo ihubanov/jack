@@ -21,9 +21,22 @@ The gate reads the effective licence of every member the way Cargo does (`cargo 
 if any differs from the root expression — or if a crate declares none, or if no packages are found
 (so it cannot pass vacuously). Stdlib-only python3; needs `cargo` on PATH.
 
-`--self-test` exercises the pure check against positive and negative samples AND runs a real
-`cargo metadata` over a temp workspace containing one inheriting crate and one hard-coded crate,
-so the inheritance-resolution path and the #114 disagreement are both proven, not assumed.
+It also checks the **shipped licence files** against the declared expression, closing the half of
+the same hole the manifest check alone misses:
+
+| `[workspace.package].license` | required shipped files |
+|---|---|
+| `MIT OR Apache-2.0` | both `LICENSE-MIT` and `LICENSE-APACHE` present |
+| `Apache-2.0` | Apache text in `LICENSE` present, `LICENSE-MIT` **absent** |
+
+So Apache-only `LICENSE` text with `MIT OR Apache-2.0` metadata fails even when every manifest
+agrees. When **no** licence file exists the pick has not been applied yet, so only the
+manifest-vs-workspace check governs (the pre-pick default tree stays coherent).
+
+`--self-test` exercises the pure checks against positive and negative samples — including the
+Apache-text-with-dual-metadata hole — AND runs a real `cargo metadata` over a temp workspace
+containing one inheriting crate and one hard-coded crate, so the inheritance-resolution path and
+the #114 disagreement are both proven, not assumed.
 
 ## CI wiring (proposed; `.gitlab-ci.yml` is architect-owned)
 
