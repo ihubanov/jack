@@ -10,6 +10,8 @@
 #
 #   bash ops/m8-clean-container-gate.sh              # the gate (needs a container engine + gateway)
 #   bash ops/m8-clean-container-gate.sh --self-test  # CI-safe: assertion engine + negatives, no deps
+#   bash ops/m8-clean-container-gate.sh --negative-control  # prove the FAILURE branch: a
+#                                                    # cargo-needing artifact must be REJECTED
 #
 # Env: JACK_ARTIFACT (the #99 tarball) / JACK_ARTIFACT_URL, M8_IMAGE (default debian:bookworm-slim),
 #      CONTAINER_ENGINE (docker|podman), ANTHROPIC_BASE_URL (gateway for the one -p turn).

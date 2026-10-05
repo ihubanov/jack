@@ -47,8 +47,15 @@ From a clean checkout of the jack repo. The architect re-runs exactly this and n
 
 `bash ops/m8-clean-container-gate.sh --self-test` is the CI-safe mode: it executes the runner's
 ELF reader, probe parser, artifact validator and assert engine against **positive AND negative**
-samples (including a **0-byte / absent artifact**, §5 non-vacuity), and exits non-zero if the
-gate could be satisfied vacuously. It needs no container, no gateway, and no artifact.
+samples and exits non-zero if the gate could be satisfied vacuously. It needs no container, no
+gateway, and no artifact. The negatives include the **0-byte / absent artifact** (§5 non-vacuity)
+and the **needs-cargo** failure branch — a cargo-needing artifact leaves no completion sentinel
+and echoes no nonce (§5.1), and both are rejected.
+
+`bash ops/m8-clean-container-gate.sh --negative-control` is the **failure-branch proof** (needs a
+container engine; no gateway): it crafts an artifact whose `jack` passes the static-ELF check but
+whose run shells out to `cargo`, runs the full gate against it, and exits 0 **iff the gate FAILS
+it for the right reason** (§5.1).
 
 ---
 
@@ -140,6 +147,37 @@ Nonce is `M8-<secrets.token_hex(6)>`, minted per run; `sha256` is the artifact d
 PASS = A1–A6. Failure prints the first miss plus the offending recorded line and the scratch
 paths (kept on failure) so the architect can cite the observation.
 
+### 5.1 Negative control — proving the FAILURE branch
+
+A gate that passes only against a good artifact is half a gate: what makes this one real is that
+the container has **no Rust toolchain and no cargo cache**, so an artifact that *secretly needs
+cargo* must **FAIL**, loudly (exit ≠ 0), rather than pass. The runner proves that branch:
+
+```
+bash ops/m8-clean-container-gate.sh --negative-control
+```
+
+This crafts a deliberately bad artifact and runs the ordinary gate against it:
+
+- `jack` is a **static x86-64 ELF** (so it passes A2 — the failure must come from the missing
+  toolchain, not the ELF check) that, on `-p`, `execlp`s `cargo` and exits 127 when it is absent;
+- a normal `install.sh`, so A1/A4 proceed exactly as with a good artifact;
+- the toolchain-absence probe is clean (A3 passes) — the container genuinely has no `cargo`.
+
+The container therefore aborts at the run step and never writes the `ran` sentinel. The gate
+FAILS at A5 with the container's own stderr, e.g.:
+
+```
+FAIL: container sentinel 'ran' missing: install/run did not complete (exit 127;
+      turn.err tail: execlp cargo: No such file or directory)
+```
+
+`--negative-control` exits **0 only if the gate FAILED for the right reason** (run-stage
+sentinel/nonce, or non-static ELF if no C compiler is available for the static control); it exits
+1 if the gate wrongly passed, or rejected the artifact for an unrelated reason. This is the
+discriminating evidence that the clean-container condition is real. The same negatives are
+mirrored in CI via `--self-test` (no container needed).
+
 ---
 
 ## 6. Independence — why the architect gets the same verdict
@@ -160,12 +198,13 @@ paths (kept on failure) so the architect can cite the observation.
 
 ## 7. Does NOT cover
 
-- **One architecture: `x86_64` only.** No `aarch64`, no cross-arch.
-- **One libc / one base image.** The container is `debian:bookworm-slim` (glibc userspace, for the
-  installer's `sh`); the jack binary is asserted static (no libc at run time) but **no musl/alpine
-  base and no other distro** is exercised.
-- **No cross-compile proof.** The gate proves the *artifact* runs without a toolchain; it does not
-  prove the artifact was cross-compiled, nor that a native build equals the shipped one.
+- **One architecture.** `x86_64` only — no `aarch64`, no other machine.
+- **One libc.** The container is `debian:bookworm-slim` (glibc userspace, for the installer's
+  `sh`); the jack binary is asserted static (no libc at run time), but **no musl/alpine base and
+  no other libc/distro** is exercised.
+- **No cross-compile unless demonstrated.** The gate proves the *artifact* runs without a
+  toolchain; it does **not** demonstrate cross-compilation, nor that a native build equals the
+  shipped one.
 - **No OS matrix.** No macOS, no Windows, no other Linux distro/architecture; Linux only.
 - **No toolchain absence beyond this container.** It proves *this* stock image lacks
   cargo/rustc; it does not audit the artifact for shelling out to other build tools, nor scan for
