@@ -550,6 +550,27 @@ impl HttpSageTransport {
         ])
     }
 
+    /// Declare the hosts this client **requires** (its node + embedding endpoints) and refuse
+    /// loudly if the egress guard blocks one — so the recall path's permission is **explicit**
+    /// (`check_allowing`), not permitted by denylist-**omission** (spec `sage-client.md` §2.4,
+    /// #109). Without this call the endpoints are `Allowed` only because nothing denylists them,
+    /// so the first tightening of the denylist would break recall silently, reading as a SAGE
+    /// outage rather than an egress change. The denylist still wins over a declaration.
+    fn ensure_egress(&self, url: &str) -> Result<(), SageError> {
+        let declared: Vec<String> = [&self.config.endpoint, &self.config.embed_endpoint]
+            .iter()
+            .filter_map(|u| jack_sandbox::egress::host_of(u))
+            .collect();
+        let refs: Vec<&str> = declared.iter().map(String::as_str).collect();
+        if jack_sandbox::egress::check_allowing(url, &refs) == jack_sandbox::egress::Egress::Blocked
+        {
+            return Err(SageError::Config(format!(
+                "egress guard refused the SAGE call to `{url}`: the host is on the denylist"
+            )));
+        }
+        Ok(())
+    }
+
     fn embed(&self, query: &str) -> Result<Vec<f64>, SageError> {
         let body = serde_json::to_vec(&EmbedRequest {
             text: query.to_string(),
@@ -560,6 +581,7 @@ impl HttpSageTransport {
         })?;
         let headers = self.auth_headers("POST", EMBED_PATH, &body)?;
         let url = format!("{}{EMBED_PATH}", self.config.embed_endpoint);
+        self.ensure_egress(&url)?;
         let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
             // A transport failure against the *embed* endpoint is the embedding dependency.
             if self.config.embed_endpoint != self.config.endpoint {
@@ -616,6 +638,7 @@ impl HttpSageTransport {
         })?;
         let headers = self.auth_headers("POST", QUERY_PATH, &body)?;
         let url = format!("{}{QUERY_PATH}", self.config.endpoint);
+        self.ensure_egress(&url)?;
         let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
             SageError::Transport(format!(
                 "SAGE node unreachable at {}: {e}",
@@ -665,6 +688,7 @@ impl HttpSageTransport {
         })?;
         let headers = self.auth_headers("POST", SUBMIT_PATH, &body)?;
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
+        self.ensure_egress(&url)?;
         let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
             SageError::Transport(format!(
                 "SAGE node unreachable at {}: {e}",
@@ -719,5 +743,45 @@ impl SageTransport for HttpSageTransport {
                 "SAGE tool `{other}` is not on the observed wire"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    use super::*;
+
+    fn transport(endpoint: &str) -> HttpSageTransport {
+        let config = HttpSageConfig {
+            endpoint: endpoint.to_string(),
+            embed_endpoint: endpoint.to_string(),
+            agent_seed: vec![0u8; 32],
+            embedding_provider: "openai-compatible:test:1536".into(),
+            min_confidence: 0.0,
+            top_k: 5,
+            provider: "test".into(),
+            domain_tag: None,
+            commit_on_remember: false,
+        };
+        HttpSageTransport::new(config).unwrap()
+    }
+
+    #[test]
+    fn ensure_egress_declares_and_allows_its_own_host() {
+        // A host the client declares is permitted explicitly (spec §2.4) — not by omission.
+        let t = transport("http://embed.internal:9501");
+        assert!(t
+            .ensure_egress("http://embed.internal:9501/v1/embed")
+            .is_ok());
+    }
+
+    #[test]
+    fn ensure_egress_refuses_a_denylisted_host_even_when_declared() {
+        // The denylist wins over a declaration: a SAGE node pointed at a denylisted host is
+        // refused LOUDLY (so an egress change can never silently break recall).
+        let t = transport("https://anthropic.com");
+        let err = t
+            .ensure_egress("https://anthropic.com/v1/memory/query")
+            .unwrap_err();
+        assert!(err.to_string().contains("egress guard refused"), "{err}");
     }
 }
