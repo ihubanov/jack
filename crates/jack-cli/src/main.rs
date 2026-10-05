@@ -121,6 +121,16 @@ struct Cli {
     #[arg(long = "permission-mode", value_name = "mode")]
     permission_mode: Option<String>,
 
+    /// Bypass all permission checks (docs/spec/core/cli-surface.md §3). The observed flag the
+    /// M7 gate launches with; when set, the engine is allow-all even if `JACK_PERM_DENY` is set.
+    #[arg(long = "dangerously-skip-permissions", action = ArgAction::SetTrue)]
+    dangerously_skip_permissions: bool,
+
+    /// Enable bypassing all permission checks as an available option, without it being enabled
+    /// by default (§3). Accepted; it does not itself bypass checks.
+    #[arg(long = "allow-dangerously-skip-permissions", action = ArgAction::SetTrue)]
+    allow_dangerously_skip_permissions: bool,
+
     /// Continue the most recent conversation in the current directory.
     #[arg(short = 'c', long = "continue", action = ArgAction::SetTrue)]
     continue_: bool,
@@ -233,6 +243,10 @@ async fn run(cli: Cli) -> ExitCode {
     let model = cli.model.clone();
     let mcp_config = cli.mcp_config.clone();
     let permission_mode = cli.permission_mode.clone();
+    // `--dangerously-skip-permissions` (§3) bypasses the engine for the run; the M7 gate
+    // launches a session with it.
+    let skip_permissions = cli.dangerously_skip_permissions;
+    let _ = cli.allow_dangerously_skip_permissions;
 
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
@@ -248,12 +262,20 @@ async fn run(cli: Cli) -> ExitCode {
                 mcp_config.as_deref(),
                 permission_mode.as_deref(),
                 &plan,
+                skip_permissions,
             )
             .await;
         }
         #[cfg(not(feature = "live-transport"))]
         {
-            let _ = (format, model, mcp_config, permission_mode, plan);
+            let _ = (
+                format,
+                model,
+                mcp_config,
+                permission_mode,
+                plan,
+                skip_permissions,
+            );
             eprintln!(
                 "error: this build was compiled without the live provider transport; \
                  rebuild with `--features live-transport`"
@@ -274,12 +296,13 @@ async fn run(cli: Cli) -> ExitCode {
                 mcp_config.as_deref(),
                 permission_mode.as_deref(),
                 &plan,
+                skip_permissions,
             )
             .await;
         }
         #[cfg(not(feature = "tui"))]
         {
-            let _ = (&permission_mode, &plan);
+            let _ = (&permission_mode, &plan, skip_permissions);
             eprintln!(
                 "error: this build was compiled without the interactive TUI; \
                  rebuild with `--features tui`"
@@ -297,6 +320,7 @@ async fn run(cli: Cli) -> ExitCode {
             model.as_deref(),
             mcp_config.as_deref(),
             &plan,
+            skip_permissions,
         )
         .await
     }
@@ -311,6 +335,7 @@ async fn run(cli: Cli) -> ExitCode {
             mcp_config,
             permission_mode,
             plan,
+            skip_permissions,
         );
         eprintln!(
             "error: this build was compiled without the live provider transport; \

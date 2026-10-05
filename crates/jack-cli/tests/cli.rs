@@ -127,3 +127,22 @@ fn valid_output_formats_are_accepted_by_the_parser() {
         assert!(!stderr.contains("is invalid"), "{fmt}: {stderr:?}");
     }
 }
+
+#[test]
+fn dangerously_skip_permissions_is_an_accepted_flag() {
+    // §3: the M7 gate launches a session with `--dangerously-skip-permissions`. It must parse
+    // (the turn then needs a provider, which the gated build may not have).
+    for flag in [
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+    ] {
+        let (_, _, stderr) = run(&[flag, "-p", "hi"]);
+        assert!(!stderr.contains("unknown option"), "{flag}: {stderr:?}");
+    }
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains("--dangerously-skip-permissions"),
+        "the flag is visible in help (§3): {stdout:?}"
+    );
+}
