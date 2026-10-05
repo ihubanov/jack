@@ -1,0 +1,17 @@
+# #97 clean-container gate — last PASS evidence. Updated on each independent re-run.
+#
+# Read by ops/m8_gate_staleness.sh (CI job `m8-gate-staleness`). If the RELEASE SURFACE
+# (install.sh, bootstrap.sh, ops/release.sh, Cargo.toml, licensing/**) changes after `gate_sha`,
+# the check FAILS until the gate is re-run against a fresh artifact and this file is updated —
+# so a commit-scoped PASS can no longer silently predate the tree that ships (#97 note 3452, #121).
+#
+# gate_sha: the MAIN commit whose tree the PASS artifact was built from. It must CONTAIN the
+# current release surface (the newest surface change must be an ancestor of it).
+gate_sha: d1141df14cdba7df71a7d0cbcce325d8c2bc072f
+artifact: jack-v0.1.0-gd1141df-linux-x64.tar.gz
+artifact_sha256: 8e9a9e5cfe6ab7f422659e7890e4b8f7bfb8b1ed9225f4aa03fb5a7acfccc289
+container_image: debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
+nonce: M8-9e06e4c8ed45
+# Note: d1141df14c's tree includes the current release surface — the newest surface change
+# (c340f52, #111 msrv-floor) is an ancestor of d1141df14c, and the commits after it are
+# docs/ops/reconciler only. Re-run the gate before any release-surface merge lands without one.
