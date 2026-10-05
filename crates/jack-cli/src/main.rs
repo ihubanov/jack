@@ -31,6 +31,8 @@ mod dump;
 #[cfg(feature = "tui")]
 mod interactive;
 #[cfg(feature = "live-transport")]
+mod peer;
+#[cfg(feature = "live-transport")]
 mod turn;
 
 /// Jack — a clean-room, provider-agnostic agentic CLI.

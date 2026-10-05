@@ -32,6 +32,10 @@ jack-core.workspace = true
 jack-provider.workspace = true
 jack-tools.workspace = true
 jack-perm.workspace = true
+# The peer transport (#85): a held session binds its unix-socket inbox and publishes the
+# `sessions/<pid>.json` registry entry (the M6 gate, #82). Dep-light (serde only), so it is an
+# unconditional dependency — the gate's `--features live-transport` build needs no extra flag.
+jack-peer.workspace = true
 # The `Ui` seam + renderer: the interactive path constructs `TuiUi` (behind `tui`).
 jack-tui.workspace = true
 # The MCP client seam, used only by the live `-p` turn (behind `live-transport`).
@@ -41,4 +45,6 @@ crossterm = { workspace = true, optional = true }
 clap.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+# `signal` (unix) lets the held session unlink its peer socket/registry on SIGTERM, reproducing
+# the reference's observed exit behavior (the M6 gate teardown asserts the socket is gone).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
