@@ -75,10 +75,19 @@ it. Keep them, or **de-commit** the rollups and re-point the ~10 consumers to th
 | **De-commit the rollups** | remove `docs/provenance/<area>.md`; ~10 consumers re-point at `docs/provenance/<area>/*.md` | **the "generated + drift-checked" property is lost** — the rollup is no longer a committed artifact CI can verify. That property is exactly what makes a clean IP result *mean* something (a hand-edit can't green it). |
 
 **We are honest about two things here:**
-- GitLab **ignoring `.gitattributes` merge drivers server-side** is **p1's analysis, which the supervisor
-  accepted but has NOT independently verified** — treat it as a hypothesis, not a measurement.
-- **De-committing is UNTESTED as a fix.** It has not been tried; the conflict-tax reduction is expected,
-  not observed.
+- **GitLab ignoring `.gitattributes` merge drivers server-side is now MEASURED, not hypothesised — the
+  merge-driver option is ELIMINATED.** A throwaway probe: branch A with `.gitattributes`
+  `experiment/merge.txt merge=union` (**the built-in `union` driver**) plus a change to that file; branch B
+  changing the same file; MR B→A reported `detailed_merge_status=conflict, has_conflicts=true`. Union would
+  have concatenated both sides with **no** conflict, so the directive was ignored. Using the **built-in**
+  driver was the sharp choice: if GitLab will not honour one it ships with, a custom regenerating driver is
+  refuted *a fortiori*. A **second, independent** ground buries it: at driver time the incoming side's
+  **fragments are not in the tree**, so a regenerating driver is unsound locally too. Attribution: the
+  supervisor proposed it, p1 refuted the server-side half, a probe then refuted **both** halves with
+  evidence. Probe closed, branches deleted, main untouched.
+- **De-committing remains UNTESTED as a fix** — and it is now the **only remaining candidate**, a stronger
+  position than one-of-two guesses, but **only-remaining-candidate is not known-to-work**. Eliminating the
+  middle option is *not* validation of this one.
 
 **Recommendation: keep** until de-committing is **tested** — the drift-check is a load-bearing safety
 property (it is why the IP verdict is trustworthy), and trading it for a *hypothesised* conflict saving is
