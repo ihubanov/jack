@@ -250,7 +250,7 @@ m8-gate-staleness:
   stage: lint
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "licensing/**/*", "docs/gates/m8-clean-container-gate.evidence", "ops/m8_gate_staleness.sh", ".gitlab-ci.yml"]
+    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "licensing/**/*", "docs/gates/m8-clean-container-gate.evidence", "ops/m8_gate_staleness.sh", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", ".gitlab-ci.yml"]
   script:
     - bash ops/m8_gate_staleness.sh --self-test
     - bash ops/m8_gate_staleness.sh
