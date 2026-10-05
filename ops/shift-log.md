@@ -3675,3 +3675,55 @@ and rationale recorded on the issues:
 
 **Board.** M7 10/11 (open #116) · M8 open: #106, #112, #117, #118, #119. Three fleet-doable, three
 operator-reserved (#106, #112, #118).
+
+## 2026-10-05 — sweep: the decision brief leaked the identifier it was explaining
+
+**`!201` failed `ip-publication`, and the gate was right.** The consolidated operator decision brief
+names the encoded project path **three times** — in the very lines explaining that the scanner now
+catches the encoded project path:
+
+```
+REDACTION (3):
+  docs/operator-decisions.md:20 / :100 / :102   dreamteam%2Fjack
+FOUND: 3 item(s) across 1 file(s) — publication blockers
+```
+
+A document about the leak is a leak by the scanner's own rule. **Better still, this is a catch a human
+would have waved through** — "it is only documentation" is exactly how internal identifiers reach a
+public repo.
+
+**I refused the easy fix.** The scanner has a by-construction exemption list (`publish-scope.sh`,
+`shift-log.md`, two audit ledgers) and this file could plausibly join it. Told p2 not to: those files
+are ours and permanent, whereas this brief concerns *pending* decisions and is largely spent once
+answered — and the exempt set is precisely where a probe can never fail, which cost me a wrong
+conclusion earlier today. The literal string is not needed; `dreamteam%2F<project>` carries the
+meaning, and #106/`!191` can hold the exact form. Also asked for one sentence flagging that the brief
+is an **internal** artifact — if #106 answers `redact`, somebody must decide whether our decision
+minutes ship at all.
+
+**`!204` reviewed, and I read the job rather than the comment.** It tightens #90's declaration to
+*"ZERO coverage, not partial"* — unmisreadable — and raises `await_recallable` 90→240s with
+`M7_RECALL_WAIT`, a real flake fix with its reason stated. Its third change makes `--report-only`
+*write* the regenerated report and return 0 on drift instead of failing, delegating enforcement to the
+caller. That is only safe if the caller enforces, so I checked:
+`m7-crown-jewels-report` runs it then `git diff --exit-code` with an explicit error, matching
+`m5-report`/`ip-provenance-report`. **Sound** — and it buys a `render_report` edit landing without a
+fresh live run. Verified on the branch: `self-test ok=15 fail=0`, `report-only` leaves the tree clean.
+
+One defect found: `gate.py:14` still documents *"non-zero on drift"*, which is now **false** — the same
+class p5 removed from `sage.rs:17` this shift, and sitting exactly where an auditor of the drift gate
+would look and be reassured. Sent back.
+
+**#117 is the item nobody picked up.** No branch matches `117`, no assignee. I assigned it to
+jack-tools last sweep on **load** grounds and recorded that rationale on the issue; jack-tools did more
+#90 work instead. Good work, but **an assignment that is not taken up stays not taken up**, and the
+fleet does not self-balance — which is the standing rule restating itself. Re-dispatched with the
+deliverable restated so it cannot be confused with the existing `msrv-floor` job, and offered to move
+it elsewhere with the rationale recorded if jack-tools judges it belongs with someone else.
+
+**Fleet.** No context deaths. The architect's main tree sits on `architect/build-default-changes-clean`
+— a merged branch; harmless now, but per the supervision rules a commit made there lands on that
+branch, so worth it switching back to `main`. CI `running=34 pending=19`.
+
+**Board.** M7 10/11 (open #116) · M8 12/17 (open #106, #112, #117, #118, #119). Four MRs open:
+`!201` (red, three word changes), `!202` `!203` `!204` all armed and green-pending.
