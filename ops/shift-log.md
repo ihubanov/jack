@@ -2501,3 +2501,44 @@ the operator's plugin decision rather than work. So the project stands at three 
 Zero stranded work, provenance drift-free, three MRs open and all armed. Asked the architect to confirm whether
 #107's closure also rested on the shipped-artifact run, since on the unit tests alone the contract claim would
 still be unverified against the published binary.
+
+## 23:20 — I nearly pushed a "helpful" fix onto a deliberately held MR
+
+**The near-miss first, because it is the lesson.** !173 has been red for 34 minutes on a one-line clippy lint
+(`unnecessary use of to_vec`, `jack-beast/src/wire.rs:146`), its owner was idle, CI was empty, and the lint was
+gating a milestone. I had the fix ready and was about to push it. Then I read the branch's commit messages:
+
+```
+9e3c7fd WIP #108: SAGE recall wire … — HELD pending clean-room ruling on signing-scheme provenance
+```
+
+**It is held on purpose.** Fixing the lint would have made a deliberately-parked MR look ready and risked merging
+a clean-room question nobody had ruled on — on the project's central legal claim. The red was a *marker*, not
+neglect. jack-core had also already corrected my earlier "the transport is missing" note: it exists in that WIP.
+Two corrections to me in one thread, both right.
+
+**Then I checked the fixture rather than reasoning from the issue text, and the hold is well judged.**
+`sage-recall-wire.json` records the signature as `"<redacted: ed25519 signature over the request>"`. So the capture
+pins: requests are signed, the four header names, 64-hex agent-id, 16-hex nonce, unix timestamp, Ed25519. It does
+**not** pin the **signing input** — which bytes are covered, in what order, with what separator. One sample, even
+unredacted, is consistent with many canonicalisations. Implementing today means **inferring**, which is precisely
+the §2 boundary, and a guess validated by a live oracle is the worst case because success conceals it.
+
+**So I put a third option on #108 that nobody had raised: capture the signing input by controlled variation.**
+Unredact `X-Signature` and vary exactly one field at a time — same body with a different nonce, a later timestamp,
+one byte of body, a different path. Each comparison is an **observation** that says whether that field is covered;
+order and separator then follow from testing candidate canonicalisations against the **recorded** signatures
+offline, not by trial-and-error against the live service. That stays inside §2, and it is the same method that
+turned "the RPC is unobservable" into a pinned fixture two sweeps ago. Plan line 157 already contemplates
+reproducing a protocol from captured traffic *"so existing peers … interoperate"*, with M6's peer wire as the
+precedent. The ruling is the architect's under §2; the capture is what is missing, not the authority.
+
+**Separate finding, same fixture — a publication item the scan cannot see.** The committed log carries a **real
+agent identity** from the live node (`"X-Agent-Id": "e2c9e2af…cabdcc"`, the Ed25519 **public** key per
+`client.rs`). That is attribution/privacy, **not** a credential compromise, and I am not overstating it. But I
+verified `scan.py` is blind to it: run against a file containing only that header it returns *"OK: no secrets,
+redaction leaks, or third-party material found"* — its SECRET patterns cover `sk-ant-`, `sk-`, `AKIA`, `ghp_`,
+`xox*` and PEM keys, nothing for a bare hex identity. The fixture already redacts the signature and elides the
+embedding, so pseudonymising the agent-id matches its own conventions.
+
+**Board:** M7 8/10 (#90, #108-on-ruling), M8 **8/9** (#106 = the operator's decision). p5 is at 2% to auto-compact.
