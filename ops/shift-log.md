@@ -2945,3 +2945,54 @@ written the correct next step before going idle. One of five prompts unsent, sub
 
 **M8: 8/13.** Open: #111, #113 (`!186`/`!188`, green pipelines pending), #114 (`!189`), #106
 (`!191` + one identifier left), #112 (operator). MRs `!186` `!188` `!189` `!191` open.
+
+## 2026-10-05 — sweep: my concurrency raise orphaned 24 CI jobs; the fleet was blocked, not idle
+
+**Second supervisor-caused incident in two sweeps, and this one explains the last sweep's
+silence.** Last sweep I raised the runner's `concurrent` 26 → 34 with `docker restart
+jack-runner`. `docker restart` sends SIGTERM with a **10-second** stop timeout, so the
+runner's graceful drain was cut off mid-flight:
+
+```
+WARNING: [runWait] received stop signal                      builds=24 max_builds=26
+WARNING: Starting graceful shutdown, waiting for builds to finish
+Starting multi-runner from /etc/gitlab-runner/config.toml...  builds=0 max_builds=34
+```
+
+**24 in-flight builds were abandoned.** GitLab held them `running` with nothing behind them —
+traces frozen mid-`step_script`, byte-identical 25s apart. Six MRs stopped advancing, `!186`
+aged to 67 min, and the 30-minute merge watch I armed expired with **zero events**. I read that
+silence last sweep as CI saturation and *raised concurrency again in my head* — the fleet was
+not slow, it was blocked on jobs that no longer existed.
+
+**The tell I should have led with:** 39 jobs reported `running` against a cap of 34. A running
+count **above** `concurrent` is arithmetically impossible for live jobs — it is the orphan
+signal, and it was in the first sweep's output.
+
+**Remediation.** Confirmed staleness on a sample before touching anything (trace bytes
+identical over 20s, and the runner log's own shutdown lines), then cancelled exactly the 24
+`running` jobs whose `started_at` predated the restart and retried the 7 affected pipelines
+(3035, 3037, 3039, 3040, 3041, 3042, 3043). Verified the retry **took** by job id: `!186`'s
+conformance job is now `17717` (created 15:52), not the orphaned `17540`. All five open MRs are
+armed with pipelines progressing; runner containers 5 → 8, load 23.7/48.
+
+**A second wrong conclusion, caught before it became a second intervention.** Right after the
+retry I sampled six running jobs' traces over 30s: zero growth, all exactly 1212 bytes. That
+reads as a fresh mass stall. It was not — all six were in `prepare_executor`, pulling images,
+where output is genuinely static for minutes. The runner log showed `Appending trace to
+coordinator...ok` throughout. **Trace growth is not a liveness test for a young job**; sample
+one past `step_script`, or read the runner log.
+
+Procedure, recovery and both measurement traps are now written down in
+**`ops/runner-concurrency.md`** so the next person raising this number does not repeat it.
+
+**Fleet.** No context deaths; `wB:p5` still at 1%. No prompts unsent this sweep. The
+stale-branch check added last sweep is now part of the stranded scan (deletion count vs
+`main`); both branches with work ahead are clean on it.
+
+**Landed.** `!191` merged (`77124b93cb`) — #106's encoded-path blind spot. `!187` merged
+earlier, giving #111 its `msrv-floor` job.
+
+**M8: 8/13.** Open MRs `!186` `!188` `!189` `!192` `!193`, all armed, all pipelines moving.
+Issues: #111, #113 (pipelines pending), #114 (`!189`), #106 (`!192`, bare product name — the
+second invisible identifier), #112 (operator).
