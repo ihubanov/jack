@@ -2,8 +2,8 @@
   "jack": "target/debug/jack",
   "gateway": "<gateway>",
   "sage": "<sage>",
-  "sage_up": true,
+  "sage_up": false,
   "beast": true,
-  "probe": "jack-m7-gate-1575fa53a90cbe14",
-  "p4": "jack-m7-gate-x-7f12704d8ca90e22"
+  "probe": "jack-m7-gate-4d29fdfc25942f60",
+  "p4": "jack-m7-gate-x-7cd9409c68e6f734"
 }

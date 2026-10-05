@@ -1,1 +1,0 @@
-error: SAGE recall BROKEN: SAGE transport error: SAGE node RPC is not observed (spec §7): SAGE_API_URL answers /health but the recall wire was never captured
