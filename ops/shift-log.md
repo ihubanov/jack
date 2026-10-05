@@ -3551,3 +3551,22 @@ the operator's call, not mine. My proposal was wrong on the mechanism and I have
 
 **Board.** M7 10/11 (open #116, now *declared* in the gate) · M8 10/15 (open #106, #112, #114 ready to
 close, #115, #117). `!200` alone in flight.
+
+**Correction to this entry, after being pulled up for an untested claim.** Two things I wrote needed
+evidence or retraction:
+
+1. **The detection rule is now tested, not just written.** Run against all five panes with the
+   hazardous one still on screen: the new rule refuses `wB:p1` on 2 marker lines, while the **old**
+   branch reports it *would send `1` then Enter* — into the very pane that had just recorded a
+   fabricated "User answered", a second time in the same sweep. Evidence appended to
+   `ops/pane-input-safety.md`.
+2. **"The only fix that works has the large blast radius" was not mine to assert.** I did not verify
+   GitLab's server-side merge-driver behaviour myself; I accepted p1's analysis that
+   `.gitattributes` drivers are ignored server-side. That analysis is almost certainly right and
+   matches the documented limitation, but I have not tested it, and **de-committing the rollups is
+   likewise untested as a fix** — nobody has tried it. What would settle it: push two branches that
+   both touch a `ci`-area fragment, confirm GitLab reports a conflict on the committed rollup with a
+   driver configured locally, then repeat with the rollup un-committed and confirm no conflict. Until
+   that is run, the right statement is that the merge driver is **believed** unable to help and
+   de-committing is **believed** to work, and both belong in the operator's decision rather than in a
+   claim of mine.

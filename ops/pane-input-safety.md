@@ -45,3 +45,31 @@ A keystroke that selects an option produces an artifact — "User answered" — 
 real decision. It is the vacuous-pass family in a new place: the record says a human chose, and
 nothing in the record can tell you otherwise. The supervisor's own tooling fabricated the evidence
 it then would have graded.
+
+## The rule, exercised against the live fleet (2026-10-05)
+
+Run immediately after writing it, against all five panes, with the hazardous pane still on screen:
+
+```
+pane     longPrompt  markers  verdict
+wB:p1    no          2        DIALOG/QUEUED present — NEVER press
+wB:p2    no          0        leave alone
+wB:p3    no          0        leave alone
+wB:p4    no          0        leave alone
+wB:p5    no          0        leave alone
+
+same panes, OLD logic:
+wB:p1    would press: YES (sends `1` then Enter)
+wB:p2-5  would press: no
+```
+
+The old branch was about to fire into `wB:p1` **a second time in the same sweep** — the pane that had
+just recorded a fabricated "User answered". The new rule refuses it on the marker count. That is the
+demonstration; the rule is not merely written down.
+
+## What is NOT fixed by this
+
+This governs the **supervisor's** keystrokes only. It does not stop a pane from asking a question
+nobody can answer while the operator is away: a session genuinely blocked on a design decision stays
+blocked, and the right outcome is to file the decision, not to unblock it. The document changes who
+may answer, not whether an answer exists.
