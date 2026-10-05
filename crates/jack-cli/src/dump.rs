@@ -397,18 +397,16 @@ pub fn dump_hooks(json_out: bool) -> ExitCode {
     let value = Value::Object(object);
     if json_out {
         println!("{value}");
-    } else {
-        if let Value::Object(events) = &value {
-            for (event, hooks) in events {
-                if let Value::Array(hooks) = hooks {
-                    for hook in hooks {
-                        println!(
-                            "{}\t{}\t{}",
-                            event,
-                            hook.get("matcher").and_then(Value::as_str).unwrap_or(""),
-                            hook.get("command").and_then(Value::as_str).unwrap_or("")
-                        );
-                    }
+    } else if let Value::Object(events) = &value {
+        for (event, hooks) in events {
+            if let Value::Array(hooks) = hooks {
+                for hook in hooks {
+                    println!(
+                        "{}\t{}\t{}",
+                        event,
+                        hook.get("matcher").and_then(Value::as_str).unwrap_or(""),
+                        hook.get("command").and_then(Value::as_str).unwrap_or("")
+                    );
                 }
             }
         }
