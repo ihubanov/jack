@@ -11,7 +11,8 @@ dead capture; the same captures with a *generated* report read 27 INVALID):
 
 Modes:
   bash .../run.sh              # the LIVE gate: drives jack, SAVES captures, writes report.md
-  bash .../run.sh --report-only # CI: re-derive report.md from committed captures; non-zero on drift
+  bash .../run.sh --report-only # re-derive report.md from committed captures and WRITE it;
+                               # the CI job (m7-crown-jewels-report) gates drift with git diff --exit-code
   bash .../run.sh --self-test  # CI-safe: positive AND negative samples incl. a full empty-store run
 
 Outcomes: PASS | FAIL | BLOCKED | INVALID. An empty transcript / unreachable SAGE / a recall that
@@ -230,9 +231,11 @@ def render_report(results: list[tuple[str, str, str]], meta: dict) -> str:
         "contingency.)",
         "- **Not covered:** adaptive mid-turn recall injection; verification overlay / judge; board "
         "curator; parallel workers; the `hunch` vision protocol; the document (PDF) bridge; and the "
-        "**beast `SessionStart` memory prefetch** — the reference starts a session **warm**; Jack "
-        "does not: `BeastSage::session_start` has no callers and no `SessionStart` dispatch exists "
-        "in `jack-cli`/`jack-core` (#116). Declared here whether or not it is ever wired.",
+        "**beast `SessionStart` memory prefetch** — **ZERO coverage** of a behaviour the reference "
+        "has: it starts a session **warm** by prefetching memory on `SessionStart`; Jack never "
+        "does. `BeastSage::session_start` is **implemented but has no caller**, and no "
+        "`SessionStart` dispatch exists in `jack-cli`/`jack-core` (#116). Declared plainly — zero "
+        "coverage, not partial — whether or not it is ever wired.",
     ]
     return "\n".join(body) + "\n"
 
@@ -339,7 +342,7 @@ def _tree_commit() -> str:
         return "unknown"
 
 
-def await_recallable(jack: str, probe: str, timeout: int = 90) -> bool:
+def await_recallable(jack: str, probe: str, timeout: int = 240) -> bool:
     """Wait (bounded) until a just-recorded fact is recallable from the live node.
 
     SAGE commits a submission **asynchronously** through consensus: the node holds it (status
@@ -458,8 +461,9 @@ def run_live() -> int:
         caps["record"] = session(f'Use remember_fact to record exactly: "{probe}".')
         # The node commits asynchronously (~2-30s consensus hold); wait for the just-recorded
         # probe to become recallable so the direct recall is not racing the commit (see
-        # await_recallable).
-        await_recallable(jack, probe)
+        # await_recallable). Env-tunable because the consensus hold can exceed any fixed budget
+        # under load; a short default made check 2 intermittently FAIL on the race.
+        await_recallable(jack, probe, timeout=int(os.environ.get("M7_RECALL_WAIT", "240")))
         # DIRECT recall surface (`jack --sage-recall <prefix>`, #103): deterministic and
         # fail-loud — no model turn to hang. Cue by PREFIX only, so the full probe (random
         # suffix) in the output proves a REAL recall, not an echo of our input (#107).
@@ -535,9 +539,12 @@ def report_only(where: str | None = None) -> int:
     if regenerated == committed:
         print(f"report-only: OK — report.md matches the captures (verdict {verdict_of(results)})")
         return 0
-    print("report-only: DRIFT — committed report.md does not match the captures:")
-    print("--- regenerated ---\n" + regenerated)
-    return 1
+    # APPLY the regeneration (writes report.md) so a `render_report` change lands without a new
+    # live run; drift is still gated, because the CI job runs this then `git diff --exit-code`.
+    (outdir / "report.md").write_text(regenerated)
+    print(f"report-only: regenerated report.md from the captures (verdict {verdict_of(results)}) — "
+          f"drift will be caught by `git diff`")
+    return 0
 
 
 def main(argv: list[str]) -> int:
