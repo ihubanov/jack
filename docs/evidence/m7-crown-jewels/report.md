@@ -4,16 +4,16 @@
 > drifts from them. Never hand-assembled.
 
 - jack: `target/debug/jack`
-- gateway: `http://172.30.40.9:9510`
-- SAGE: `http://127.0.0.1:8099/health` (up=True)
+- gateway: `<gateway>`
+- SAGE: `<sage>` (up=True)
 
 **verdict: NOT-PASS**
 
 | check | outcome | detail |
 |---|---|---|
 | 1 | PASS | egress blocks anthropic.com (byte-exact) |
-| 2 | FAIL | record: no staging result |
+| 2 | PASS | recall/record round-trips a live SAGE record |
 | 3 | FAIL | vision default: no image content block (bridge/image path absent) |
-| 4 | FAIL | interaction: block=True record=False |
+| 4 | PASS | recall/record works with anthropic.com blocked |
 
-summary: PASS=1 FAIL=3 BLOCKED=0 INVALID=0
+summary: PASS=3 FAIL=1 BLOCKED=0 INVALID=0

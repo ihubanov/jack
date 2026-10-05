@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import secrets
@@ -61,6 +62,38 @@ def default_outdir() -> pathlib.Path:
     if os.environ.get("M7_GATE_OUT"):
         return pathlib.Path(os.environ["M7_GATE_OUT"])
     return pathlib.Path(__file__).resolve().parents[3] / "conformance" / "out" / "m7-crown-jewels"
+
+
+def evidence_dir() -> pathlib.Path:
+    """The COMMITTED, redacted public evidence dir (where M5's report lives). Raw output stays
+    under conformance/out (gitignored); only redacted evidence is published."""
+    if os.environ.get("M7_GATE_EVIDENCE"):
+        return pathlib.Path(os.environ["M7_GATE_EVIDENCE"])
+    return pathlib.Path(__file__).resolve().parents[3] / "docs" / "evidence" / "m7-crown-jewels"
+
+
+# Publication redaction: the committed evidence must not carry internal hostnames/IPs, the
+# internal gateway, or local absolute paths (issue #106 / M8 redaction).
+_REDACTIONS = (
+    (re.compile(r"https?://\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?"), "<gateway>"),
+    (re.compile(r"https?://(?:localhost|127\.0\.0\.1)(?::\d+)?"), "<local>"),
+    (re.compile(r"/media/data/[^\s\"'\\]*"), "<repo>"),
+    (re.compile(r"/home/[^\s\"'\\]*"), "<home>"),
+)
+
+
+def redact(text: str) -> str:
+    for pat, rep in _REDACTIONS:
+        text = pat.sub(rep, text)
+    return text
+
+
+def redact_meta(meta: dict) -> dict:
+    m = dict(meta)
+    m["gateway"] = "<gateway>"
+    m["sage"] = "<sage>"
+    m["jack"] = "target/debug/jack"
+    return m
 
 
 # --------------------------------------------------------------------------- pure evaluation
@@ -276,12 +309,19 @@ def run_live() -> int:
     meta = {"jack": jack, "gateway": gateway, "sage": sage, "sage_up": up, "beast": beast,
             "probe": probe, "p4": p4}
 
-    # SAVE captures (committed) so the report is reproducible + drift-checked in CI.
+    # RAW captures -> conformance/out (gitignored; may contain internal identifiers).
     capdir = outdir / "captures"
     capdir.mkdir(parents=True, exist_ok=True)
     for k in CAPTURE_KEYS:
         (capdir / f"{k}.txt").write_text(caps.get(k, ""))
     (capdir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    # PUBLIC evidence -> docs/evidence (COMMITTED, redacted, drift-checked by CI).
+    ev = evidence_dir()
+    (ev / "captures").mkdir(parents=True, exist_ok=True)
+    for k in CAPTURE_KEYS:
+        (ev / "captures" / f"{k}.txt").write_text(redact(caps.get(k, "")))
+    (ev / "captures" / "meta.json").write_text(json.dumps(redact_meta(meta), indent=2) + "\n")
 
     results = evaluate(caps, meta)
     for o, c, d in results:
@@ -289,6 +329,10 @@ def run_live() -> int:
         print(f"  {color}{o}\033[0m {c} {d}")
     report = render_report(results, meta)
     (outdir / "report.md").write_text(report)
+    # Public report: re-evaluate against the REDACTED meta so per-check detail strings carry no
+    # raw endpoint (evaluate embeds meta["sage"] in a detail), matching --report-only exactly.
+    rmeta = redact_meta(meta)
+    (ev / "report.md").write_text(render_report(evaluate(caps, rmeta), rmeta))
     counts = {o: sum(1 for r in results if r[0] == o) for o in (PASS, FAIL, BLOCKED, INVALID)}
     # A machine-readable summary line — the self-test's full-run negative greps it, and it makes
     # the counts self-describing. (Missing this line is what turned main red once.)
@@ -301,8 +345,9 @@ def run_live() -> int:
 
 # --------------------------------------------------------------------------- report-only (CI)
 def report_only(where: str | None = None) -> int:
-    """Re-derive report.md from the COMMITTED captures at `where`; exit non-zero if it DRIFTS."""
-    outdir = pathlib.Path(where) if where else default_outdir()
+    """Re-derive report.md from the COMMITTED captures at `where` (default: the public evidence
+    dir); exit non-zero if it DRIFTS."""
+    outdir = pathlib.Path(where) if where else evidence_dir()
     capdir = outdir / "captures"
     if not (capdir / "meta.json").exists():
         print(f"report-only: no committed captures at {capdir}; nothing to check")
