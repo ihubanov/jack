@@ -219,9 +219,15 @@ impl<B: Backend> TuiUi<B> {
                 .wrap(Wrap { trim: false })
                 .block(Block::bordered().title("jack"));
             f.render_widget(body, chunks[0]);
-            // The composer prompt (spec §4: `❯ ` prefixes the input line) — its own row, which is
-            // the liveness needle (`is_live` looks for `❯`). Without it the TUI paints an empty box.
-            f.render_widget(Paragraph::new("\u{276f} "), chunks[1]);
+            // The composer prompt on its OWN row with the input area after the chevron (spec §4).
+            // ratatui's draw is a *diff* against the previous buffer and skips blank cells, so a
+            // plain ASCII space after `❯` is never emitted (the row glued to the status as
+            // "❯?…"). Styling the prompt span gives that space cell a non-default style, so the
+            // diff writes it and the wire carries a real `"❯ "` (chevron + U+0020) — the needle.
+            f.render_widget(
+                Paragraph::new("\u{276f} ").style(Style::default().fg(Color::Green)),
+                chunks[1],
+            );
             // Status row: the shortcuts hint + the effort token (§4; token is #76's status widget).
             let effort = crate::status::effort_status_token("high");
             let status_row = if status.is_empty() {
