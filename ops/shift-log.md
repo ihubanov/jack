@@ -4268,3 +4268,47 @@ instead of a direction. `!212` (the gate-staleness overdue-detector, #121 accept
 
 **Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (operator) · #121 (A5 re-verified, pending #122) ·
 #122 (new, release-gate defect).
+
+## 2026-10-06 — sweep: #122's fix verified, and it retroactively weakens #121's evidence
+
+**#122 landed and the fix is complete**, verified on `main` against the exact artifacts the issue cited:
+
+```
+assert_nonce:  got = turn.strip();  if got != nonce: GateFail
+
+PROMPT ECHO   8_swzpyh  "echo: Reply with exactly this token…: M8-54a9ab3f8b15"  -> FAILS
+real response 0a9k0g3t  "M8-296242108c11"                                       -> PASSES
+#97's PASS    chyg6q7w  "M8-7391297e1502"                                       -> PASSES
+--self-test                                                                     -> PASS
+```
+
+Two things done better than asked. The blessing positive was not deleted but **inverted** — a comment at
+line 278 records that `assert_nonce("hello M8-abc123 world", …)` *blessed* the defect and line 291 now
+`expect_fail`s it, so the next reader learns why it is a negative instead of finding a gap. And acceptance 4
+was **answered rather than assumed**: `chyg6q7w`, #97's recorded PASS, still passes under equality, so #97's
+conclusion stands on its own evidence.
+
+**The consequence nobody had drawn, which is this sweep's finding.** #121's record says *"A5 verified (flaky
+backend)"* — and that pass was judged by the assertion #122 has just retired. Two problems with it:
+
+1. **Not reconstructible.** The cited scratch dirs (`m8-gate-ld41ipvz`, `m8-gate-v0kmflyh`) are **gone** —
+   0 of 2 present; the five survivors have timestamps matching none of those runs. Nobody can re-examine the
+   artifacts behind the claim.
+2. **Judged by a retired assertion.** A pass obtained under *containment* is not evidence under *equality* —
+   not because the run was wrong, but because the test it passed did not distinguish the case that mattered.
+
+So the record should now read **"A5 verified under the pre-#122 assertion; needs one clean re-run under the
+strict assertion"**. I was careful not to reverse the correction I had accepted: the backend **is** flaky,
+run 1 genuinely caught a 504, run 2 genuinely got a response. That stands. It is the *record* that needs the
+re-run, not the confidence — and `chyg6q7w` passing equality unchanged says a real `jack` returning a bare
+nonce is the normal output, so the re-run is a formality rather than a doubt.
+
+**Generalisable:** *when a gate's assertion is strengthened, every verdict it previously issued drops to
+provisional.* Not wrong — unproven. Strengthening a test invalidates its own history, and a project that
+tightens gates without revisiting prior passes accumulates conclusions no current check would license.
+
+**Still blocked:** completions `504`. `!212`'s overdue-detector is in place, so a forgotten re-run will be
+flagged by the pipeline rather than going quietly stale — the structural half I argued for, delivered.
+
+**Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**) · #121 (needs a re-run window) ·
+#122 (fix verified, closable). `!206` draft/red by design at 172 min.
