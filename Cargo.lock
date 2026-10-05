@@ -895,6 +895,7 @@ name = "jack-beast"
 version = "0.1.0"
 dependencies = [
  "jack-hooks",
+ "jack-sandbox",
  "ring",
  "serde",
  "serde_json",
