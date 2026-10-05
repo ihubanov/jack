@@ -40,24 +40,28 @@ segment is present, so the contract cannot pass vacuously.
 
 **"No interpreter" is not the same as "self-contained" — the libc matters.**
 
-- Default route: `x86_64-unknown-linux-gnu` + `-C target-feature=+crt-static`, which is
+- **Shipped route (M8 decision, #99): `x86_64-unknown-linux-musl` — musl-static.** musl has
+  its own resolver and `iconv` and never `dlopen`s NSS, so the binary references **no host
+  shared object**: `libnss_*` and `ld-linux` are **absent**, `ldd` reports `statically
+  linked`, and `readelf -d` shows no `NEEDED`. `ops/release.sh` defaults to this target and
+  **fails the build** if a musl artifact still contains a `libnss_*`/`ld-linux` string.
+- Non-default option: `x86_64-unknown-linux-gnu` + `-C target-feature=+crt-static` —
   **glibc-static** (observed: Debian GLIBC 2.36). It has no loader to start, but it still
-  carries glibc's `dlopen` machinery and resolves names/locales at runtime through the
-  host: `getaddrinfo` on a **hostname** `dlopen`s `libnss_files.so.2`/`libnss_dns.so.2`
-  **from the same glibc version** (the embedded warning reads *"Using 'dlopen' in
-  statically linked applications requires at runtime the shared libraries from the glibc
-  version used for linking"*), and iconv uses host `gconv` modules. A **numeric-IP** target
-  (what #97 uses) needs no NSS and works; a hostname target in a non-glibc container does
-  not.
-- Fully self-contained route: `x86_64-unknown-linux-musl` (`ops/release.sh --target
-  x86_64-unknown-linux-musl`). musl has its own resolver and `iconv` and never `dlopen`s
-  NSS, so the binary depends on **no** host shared object. It needs a musl C
-  cross-compiler (`musl-tools` / `x86_64-linux-musl-gcc`) on the runner for `ring`'s
-  C/asm — `rust:1-bookworm` does not ship one, so CI would add `apt-get install musl-tools`.
+  carries glibc's `dlopen` machinery and resolves names/locales at runtime through the host:
+  `getaddrinfo` on a **hostname** `dlopen`s `libnss_files.so.2`/`libnss_dns.so.2` from the
+  same glibc version (embedded warning: *"Using 'dlopen' in statically linked applications
+  requires at runtime the shared libraries from the glibc version used for linking"*), and
+  iconv uses host `gconv` modules. That is why it is **not** the shipped artifact — the #97
+  clean-container gate must measure a binary that depends on no host shared object. Select it
+  explicitly with `--target x86_64-unknown-linux-gnu`.
 
-The filename's `linux-x64` is OS+arch and is independent of libc; **the artifact does not
-currently encode which libc it is**. The M8 plan says only "static binary" and does not
-pin libc — see §5 *Held*.
+The filename's `linux-x64` is OS+arch and is independent of libc. **The shipped default is
+musl**; the gnu route is opt-in only.
+
+Build gap: the musl route needs the rust target (`rustup target add
+x86_64-unknown-linux-musl`) and a musl C cross-compiler for `ring`'s C/asm (`musl-tools` /
+`x86_64-linux-musl-gcc`). `rust:1-bookworm` does not ship one; the CI `build` job installs
+`musl-tools` (`apt-get`) and the target before calling `ops/release.sh`.
 
 ## 2. How to build it
 
@@ -66,10 +70,12 @@ ops/release.sh [--version V] [--target TRIPLE] [--out DIR]
 ```
 
 - `--version` defaults to `$CI_COMMIT_TAG`, else `v0.1.0-g<short-sha>`.
+- **default `$TRIPLE` is `x86_64-unknown-linux-musl`** (the shipped libc); pass
+  `--target x86_64-unknown-linux-gnu` for the non-default glibc-static route.
 - writes `dist/jack-<version>-linux-x64.tar.gz` and `.sha256`.
-- building runs `cargo build --release --workspace --all-features --target $TRIPLE` with
-  the static flag; the shipped binary is the **all-features** build (same feature set the
-  conformance gate uses), so `--invoke-tool`, WebFetch/Grep and the `tui` shell are present.
+- building runs `cargo build --release --workspace --all-features --target $TRIPLE`; the
+  shipped binary is the **all-features** build (same feature set the conformance gate uses),
+  so `--invoke-tool`, WebFetch/Grep and the `tui` shell are present.
 
 ## 3. How to install it (#97 handoff)
 
@@ -106,19 +112,17 @@ The gate consumes exactly:
   (`sha256sum -c jack-<version>-linux-x64.tar.gz.sha256` must pass)
 - **CI artifact:** job `build`, path `dist/*.tar.gz` (+ `.sha256`)
 - **run proof (in-CI):** job `install-smoke` extracts the artifact, runs `install.sh`, and
-  asserts `jack --version` plus static linkage **under `env -i`** (cargo/rustc absent from
-  `PATH`) — the in-repo proxy for #97's out-of-band clean-container run.
+  asserts `jack --version`, static linkage, and **no `libnss_*`/`ld-linux` reference** — all
+  **under `env -i`** (cargo/rustc absent from `PATH`) — the in-repo proxy for #97's
+  out-of-band clean-container run.
 
 ## 5. Held / not covered
 
-- **libc is not pinned by the spec.** The default artifact is **glibc-static** (observed:
-  Debian GLIBC 2.36). It satisfies #97 (starts with no loader; the gateway is a numeric IP,
-  which needs no NSS). It is **not** fully self-contained: hostname resolution and iconv
-  `dlopen` the host's matching glibc NSS/gconv objects. If M8 intends "no host shared
-  objects at all" (portable to musl containers, hostname-based egress), the spec should say
-  so and the shipped artifact should switch to **musl** (`--target x86_64-unknown-linux-musl`
-  + `musl-tools` in CI). Held pending that spec decision; glibc-static is not a silent
-  substitute for musl.
+- **libc pinned by decision (M8): musl-static is shipped.** The `--gnu` + `crt-static`
+  glibc-static route remains available non-default (its NSS/`dlopen` caveat is documented in
+  §1.2) but is **not** the artifact #97 measures. Build gap: the musl route requires
+  `rustup target add x86_64-unknown-linux-musl` and `musl-tools` (C cross-compiler for
+  `ring`); the CI `build` job installs both. A developer building locally needs the same.
 - `cargo-dist` / `cargo-binstall` (plan §6.2 names them as alternatives) are **not** wired:
   they target GitHub Releases, while the plan's CI row pins the GitLab generic package
   (`jack-<tag>-linux-x64.tar.gz`). `install.sh` is the chosen installer. Held until a spec
