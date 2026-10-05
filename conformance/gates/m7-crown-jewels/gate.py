@@ -229,7 +229,10 @@ def render_report(results: list[tuple[str, str, str]], meta: dict) -> str:
         "reasoned egress refusal, not a silent SAGE outage. (Retires the earlier by-omission "
         "contingency.)",
         "- **Not covered:** adaptive mid-turn recall injection; verification overlay / judge; board "
-        "curator; parallel workers; the `hunch` vision protocol; the document (PDF) bridge.",
+        "curator; parallel workers; the `hunch` vision protocol; the document (PDF) bridge; and the "
+        "**beast `SessionStart` memory prefetch** — the reference starts a session **warm**; Jack "
+        "does not: `BeastSage::session_start` has no callers and no `SessionStart` dispatch exists "
+        "in `jack-cli`/`jack-core` (#116). Declared here whether or not it is ever wired.",
     ]
     return "\n".join(body) + "\n"
 
