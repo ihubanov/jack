@@ -3611,3 +3611,38 @@ clearing from the product all milestone.
 **Board.** `!200` alone in flight (27 min, 5 success). M7 10/11 (open #116) · M8 10/15 (open #106,
 #112, #114 ready to close, #115, #117). CI `running=10 pending=0`. No context deaths, no stranded
 work, provenance drift-free.
+
+## 2026-10-05 — sweep: !200 red on a flake whose cause the job deliberately discards
+
+**The tightened monitor earned itself.** It fired once, on a real signal — `!200=failed` — after several
+sweeps of silence, which is what the filter rewrite was for.
+
+**`install-smoke` failed on `!200`, and I could not determine root cause because the job throws the
+evidence away.** Everything before the bootstrap step passes (install, `--version`, `statically
+linked`, no glibc NSS); then `curl: (7) Failed to connect to 127.0.0.1 port 8731 after 0 ms`.
+
+```
+python3 -m http.server 8731 --directory "$ROOT" >/dev/null 2>&1 &
+sleep 1
+```
+
+Server output **and** stderr are discarded and nothing checks that it came up, so "Address already in
+use", a traceback, a missing interpreter and a bad `--directory` all present as the same unrelated
+curl error. Filed as **#119** with acceptance that keeps the output, polls for readiness with a
+distinct failure message, and uses a job-derived port.
+
+**What the evidence does and does not support, stated honestly.** Distribution is `main 6/0`, branch+MR
+`2 success / 2 failed`. One failure overlapped a concurrent `install-smoke` (`18165` vs `18173`); the
+other overlapped nothing. The runner uses `network_mode = "services_web"`, a user-defined network where
+each container keeps its own loopback — which argues *against* a cross-job collision on
+`127.0.0.1:8731`. So I have a suggestive asymmetry and **no** root cause, and I have said so on the
+issue rather than picking the theory that fits half the data. Retried `18165` as `18203` to unblock
+`!200`: a workaround, not a fix.
+
+**p1 filed #118** — the provenance-rollup churn written up as a decision for the operator, with the
+mechanism (GitLab ignores `.gitattributes` merge drivers server-side), the consumer inventory, the two
+options and the measured cost. That is the right disposal of a question I should never have appeared to
+answer: it is now a documented decision awaiting the operator rather than a change made on a keystroke.
+
+**Board.** M7 10/11 (open #116) · M8 open: #106, #112, #115, #117, #118, #119. `!200` alone in flight,
+retry running. CI quiet.
