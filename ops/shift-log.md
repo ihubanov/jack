@@ -3331,3 +3331,35 @@ closed" is not the same as "nothing left" — the milestone object tracks issues
 
 **M8: 10/15** (#117 new, #111 closed). `!189` `!195` `!196` `!197` running; `!194` merged. Open:
 #106, #112, #114, #115, #117, plus unmilestoned #116.
+
+## 2026-10-05 — sweep: the supervisor was a third of the CI load it kept diagnosing
+
+No fleet changes this sweep; four MRs running, nothing failed, nothing in conflict. The finding is
+about me.
+
+**12 of the 19 most recent `main` pipelines were my own ops-only shift-log commits**, 8 jobs each —
+about 96 jobs of pure bookkeeping competing for the same 34 slots as the MR pipelines I have twice
+diagnosed as "saturated", attributing the backlog to "five MRs x 18 jobs" without once counting my
+own contribution. On `main` these run with no `changes:` guard: `default`, `bootstrap-check`,
+`fmt-clippy`, `msrv-floor`, `build`, `install-smoke` — and `build` is the ~9-minute musl release
+build with `install-smoke` needing it. **Every shift-log entry was triggering a release build for a
+markdown-only change.**
+
+Checked before changing anything: `arm-mrs` is `schedule`-only, so skipping a push pipeline does not
+stop MR arming, and nothing that runs on `main` can be affected by a markdown file under `ops/`. So
+the cost is removable with no config change and no one else's design touched — **this entry is the
+first committed with `[skip ci]`**, and that is now the rule for prose-only ops commits, with the
+explicit caveat that it must not become a blanket habit: the moment such a commit also touches a
+script or anything under `conformance/`, `crates/` or `docs/provenance/`, it runs CI like anything
+else. Written up in `ops/runner-concurrency.md`.
+
+`build` running on every `main` commit is the architect's deliberate choice — main should always
+have a current artifact — so the fix belongs on the pusher's side rather than in the job's rules. I
+am telling them the measurement, not asking for a change.
+
+**The habit worth keeping from this:** when diagnosing contention, count your own traffic first. I
+raised runner concurrency, orphaned 24 jobs, wrote a document about it, and pushed that document —
+through the very queue I was trying to relieve — six more times before thinking to measure myself.
+
+**M8: 10/15.** `!189` `!195` `!196` `!197` running; `!194` merged. Open: #106, #112, #114, #115,
+#117, plus unmilestoned #116 awaiting architect triage.

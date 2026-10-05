@@ -73,3 +73,24 @@ MRs are still **open**, and leave branch pipelines for merged MRs alone.
 Related: a merged MR's own pipeline may be a small **gated subset** (per-area rules), so the
 absence of `build` from it is not evidence the build was never run — the branch push pipeline
 usually carries the full job set. Check that one before claiming a job was skipped.
+
+## The supervisor is a CI load source too
+
+Every push to `main` starts a pipeline, and on `main` these run **unconditionally** (no `changes:`
+guard): `default`, `bootstrap-check`, `fmt-clippy`, `msrv-floor`, `build`, `install-smoke`. `build`
+is the ~9-minute musl release build and `install-smoke` `needs:` it. So a **shift-log-only commit
+triggers a release build.**
+
+Measured on 2026-10-05: **12 of the 19 most recent `main` pipelines were supervisor ops-only
+commits**, 8 jobs each — roughly 96 jobs of pure bookkeeping, competing for the same 34 slots as the
+MR pipelines whose slowness was being diagnosed. The saturation was blamed twice on "five MRs x 18
+jobs" without counting this.
+
+**Rule: a commit that touches nothing but `ops/shift-log.md` (or similar prose) gets `[skip ci]`.**
+Nothing that runs on `main` can be affected by a markdown file in `ops/`, and `arm-mrs` is
+`schedule`-only so it is unaffected. Do **not** make this a blanket habit: the moment such a commit
+also touches a script (`ops/arm-eligible-mrs.sh`, `ops/provenance-build.sh`) or anything under
+`conformance/`, `crates/` or `docs/provenance/`, it must run CI like anything else.
+
+`build` running on every `main` commit is a deliberate choice — main should always have a current
+artifact — so the fix belongs on the pusher's side, not in the job's rules.
