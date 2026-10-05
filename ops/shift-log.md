@@ -3727,3 +3727,49 @@ branch, so worth it switching back to `main`. CI `running=34 pending=19`.
 
 **Board.** M7 10/11 (open #116) · M8 12/17 (open #106, #112, #117, #118, #119). Four MRs open:
 `!201` (red, three word changes), `!202` `!203` `!204` all armed and green-pending.
+
+## 2026-10-05 — sweep: I caused duplicate work on #117, and the merge-driver claim got measured
+
+**My coordination failure, first.** Last sweep I found #117 unstarted (no branch matching `117`, no
+assignee) and re-dispatched it to jack-tools on load grounds. The architect had independently taken it.
+Both delivered: **`!206`** and **`!207`**, *functionally identical* — same `rust:1.86-bookworm`, same
+bare `rustc --version` before the assertion, same loop over `""` and `--features live-transport`, same
+fail-on-unexpected-success, same instruction to **lower** `rust-version` rather than delete the job.
+
+I checked for a branch before dispatching, but did not re-check at dispatch time and did not announce
+the reassignment — so two sessions each did the right thing with what they knew. **I treated
+"unassigned" as "unclaimed" without looking twice.** Closed `!207`, keeping `!206` because
+`.gitlab-ci.yml` is architect-owned by this project's own convention (jack-core deferred a job block to
+the architect on `!203` for exactly that reason). File ownership, not quality — and I said so on both.
+
+Cost: ~15 duplicated CI jobs in a 74-deep queue, no lost work. And the closed MR's **comments were the
+better of the two** —
+
+> *"same readable-evidence rule as `msrv-floor` (#111/!196): an assertion that records nothing about
+> what it checked is indistinguishable from one that never ran"*
+
+versus `!206`'s bare *"the log must record what was checked"*. Asked the architect to carry the closed
+MR's wording over, so the thing jack-tools got right outlives the MR I closed.
+
+**The merge-driver claim is now measured, and the experiment is better designed than I would have
+specified.** Somebody took my "unverified" flag and ran a probe (`!205`, closed, branches deleted, main
+untouched): branch A carrying `.gitattributes` `merge=union` — the **built-in** driver — plus a change
+to a file, branch B changing the same file, MR B→A → `detailed_merge_status: conflict`,
+`has_conflicts: true`. Union would have concatenated with no conflict, so the directive was ignored.
+Probing the **built-in** driver settles the general case: if GitLab will not honour one it ships with, a
+custom regenerating driver is refuted *a fortiori*.
+
+And a second refutation I had not thought of: **at driver time the incoming side's fragments are not in
+the tree**, so a regenerating driver is unsound *locally* too. My proposal was wrong on two independent
+grounds — I proposed it, p1 refuted the server-side half, the probe refuted both with evidence.
+
+Told p2 to upgrade the brief's §3 from *hypothesis* to *measured* (the option is **eliminated**, one
+fewer thing for the operator to weigh) while **keeping** "de-committing is UNTESTED" — only-remaining-
+candidate is not known-to-work, and the elimination of one option must not read as validation of the
+other.
+
+**CI.** `running=34 pending=74`, 54 jobs completed in 15 minutes — a deep queue with healthy throughput,
+not a stall. Runner untouched.
+
+**Board.** M7 10/11 (open #116) · M8 12/17 (open #106, #112, #117, #118, #119). Five MRs open:
+`!201` (brief, being corrected), `!202` `!203` `!204` `!206`.
