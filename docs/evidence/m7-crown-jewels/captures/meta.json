@@ -1,11 +1,12 @@
 {
   "jack": "target/debug/jack",
-  "tree_commit": "d27a034e4ddb7af603249d2c7bf4b268caf562f8",
+  "tree_commit": "117ab5681a633e899690ff6c78ef4de111448f3d",
+  "rustc": "rustc 1.96.1 (cargo +1.96.1; live-transport needs >=1.88, Cargo.toml declares 1.75 - #111)",
   "gateway": "<gateway>",
   "sage": "<sage>",
   "sage_up": true,
   "beast": true,
   "embed_up": true,
-  "probe": "jack-m7-gate-e92c3090b53277c6",
-  "p4": "jack-m7-gate-x-38cb3cc0b1673965"
+  "probe": "jack-m7-gate-7ba7105460ef5e1b",
+  "p4": "jack-m7-gate-x-3d11233df602222c"
 }

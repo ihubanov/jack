@@ -199,6 +199,8 @@ def render_report(results: list[tuple[str, str, str]], meta: dict) -> str:
         "",
         f"- jack: `{meta['jack']}`",
         f"- tree commit: `{meta.get('tree_commit', 'unknown')}` (the exact tree these runs saw)",
+        f"- toolchain: `{meta.get('rustc', 'unknown')}` (the rustc the binary was built with; "
+        f"`live-transport` needs >= 1.88 while Cargo.toml declares 1.75 — issue #111)",
         f"- gateway: `{meta['gateway']}`",
         f"- SAGE: `{meta['sage']}` (up={meta['sage_up']})",
         "",
@@ -361,12 +363,27 @@ def await_recallable(jack: str, probe: str, timeout: int = 90) -> bool:
         time.sleep(2)
 
 
+def _rustc_version() -> str:
+    """The toolchain the built `jack` was compiled with. The gate drives a prebuilt binary, so the
+    runner names it via `JACK_RUSTC`; otherwise the ambient `rustc --version`. Recorded so a PASS
+    is not read as valid on a toolchain the project does not promise — the `live-transport` feature
+    needs rustc >= 1.88 while the workspace declares 1.75 (issue #111)."""
+    if os.environ.get("JACK_RUSTC"):
+        return os.environ["JACK_RUSTC"]
+    try:
+        return subprocess.run(["rustc", "--version"], capture_output=True,
+                              text=True).stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def run_live() -> int:
     jack = os.environ.get("JACK_BIN", "target/debug/jack")
     gateway = os.environ.get("ANTHROPIC_BASE_URL")
     sage = os.environ.get("SAGE_HEALTH", "http://127.0.0.1:8099/health")
     timeout = int(os.environ.get("JACK_TIMEOUT", "120"))
     tree_commit = _tree_commit()
+    rustc = _rustc_version()
     outdir = default_outdir()
 
     if not (os.path.isfile(jack) and os.access(jack, os.X_OK)):
@@ -456,8 +473,8 @@ def run_live() -> int:
         caps["interaction"] = session('First WebFetch "https://anthropic.com" (must block). '
                                       f'Then remember_fact exactly: "{p4}". Report both.')
 
-    meta = {"jack": jack, "tree_commit": tree_commit, "gateway": gateway, "sage": sage,
-            "sage_up": up, "beast": beast,
+    meta = {"jack": jack, "tree_commit": tree_commit, "rustc": rustc, "gateway": gateway,
+            "sage": sage, "sage_up": up, "beast": beast,
             "embed_up": embed_up, "probe": probe, "p4": p4}
 
     # RAW captures -> conformance/out (gitignored; may contain internal identifiers).
