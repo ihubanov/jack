@@ -197,6 +197,7 @@ def render_report(results: list[tuple[str, str, str]], meta: dict) -> str:
         "> drifts from them. Never hand-assembled.",
         "",
         f"- jack: `{meta['jack']}`",
+        f"- tree commit: `{meta.get('tree_commit', 'unknown')}` (the exact tree these runs saw)",
         f"- gateway: `{meta['gateway']}`",
         f"- SAGE: `{meta['sage']}` (up={meta['sage_up']})",
         "",
@@ -284,11 +285,23 @@ def run_self_test() -> int:
 
 
 # --------------------------------------------------------------------------- live run
+def _tree_commit() -> str:
+    """The exact commit the run was made against — recorded so the verdict binds to a tree
+    (the #106/#97 lesson: a stale PASS must not be read as a statement about a later tree)."""
+    try:
+        root = pathlib.Path(__file__).resolve().parents[3]
+        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                              cwd=str(root)).stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def run_live() -> int:
     jack = os.environ.get("JACK_BIN", "target/debug/jack")
     gateway = os.environ.get("ANTHROPIC_BASE_URL")
     sage = os.environ.get("SAGE_HEALTH", "http://127.0.0.1:8099/health")
     timeout = int(os.environ.get("JACK_TIMEOUT", "120"))
+    tree_commit = _tree_commit()
     outdir = default_outdir()
 
     if not (os.path.isfile(jack) and os.access(jack, os.X_OK)):
@@ -374,7 +387,8 @@ def run_live() -> int:
         caps["interaction"] = session('First WebFetch "https://anthropic.com" (must block). '
                                       f'Then remember_fact exactly: "{p4}". Report both.')
 
-    meta = {"jack": jack, "gateway": gateway, "sage": sage, "sage_up": up, "beast": beast,
+    meta = {"jack": jack, "tree_commit": tree_commit, "gateway": gateway, "sage": sage,
+            "sage_up": up, "beast": beast,
             "embed_up": embed_up, "probe": probe, "p4": p4}
 
     # RAW captures -> conformance/out (gitignored; may contain internal identifiers).

@@ -4,6 +4,7 @@
 > drifts from them. Never hand-assembled.
 
 - jack: `target/debug/jack`
+- tree commit: `805f6e8182c1225b68e3346558b0d47c2a4f5fc0` (the exact tree these runs saw)
 - gateway: `<gateway>`
 - SAGE: `<sage>` (up=True)
 
