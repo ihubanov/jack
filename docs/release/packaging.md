@@ -96,7 +96,7 @@ Online, one line:
 
 ```
 JACK_VERSION=<version> \
-  sh -c "$(curl -fsSL https://gl-dcnf-rwn.infosec-consult.com/api/v4/projects/13/packages/generic/jack/<version>/install.sh)"
+  sh -c "$(curl -fsSL https://<gitlab-host>/api/v4/projects/13/packages/generic/jack/<version>/install.sh)"
 ```
 
 (The published generic-package layout and the URL form are #100's deliverable; this page

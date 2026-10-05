@@ -1,5 +1,5 @@
 {
-  "reference_repo": "/media/data/fun-noSync/tools/claude-local",
+  "reference_repo": "<reference-repo>",
   "commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "pinned_at": "2026-10-04T00:00:00Z",
   "version_string": "1.0.0-local+g77c04285d.20261004",
