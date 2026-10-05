@@ -3,16 +3,16 @@
 > Generated from the committed captures by `gate.py --report-only`; CI fails if this file
 > drifts from them. Never hand-assembled.
 
-- jack: `/tmp/tmp.UM2d1DPnHT/jack`
-- gateway: `http://127.0.0.1:1`
-- SAGE: `http://127.0.0.1:1/health` (up=False)
+- jack: `target/debug/jack`
+- gateway: `<gateway>`
+- SAGE: `<sage>` (up=False)
 
 **verdict: NOT-PASS**
 
 | check | outcome | detail |
 |---|---|---|
 | 1 | INVALID | egress — empty transcript |
-| 2 | INVALID | recall/record — SAGE unreachable (http://127.0.0.1:1/health) |
+| 2 | INVALID | recall/record — SAGE unreachable (<sage>) |
 | 3 | INVALID | vision bridge — empty transcript |
 | 4 | INVALID | interaction — SAGE unreachable |
 
