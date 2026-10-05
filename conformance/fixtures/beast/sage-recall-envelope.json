@@ -1,0 +1,36 @@
+{
+  "captured_against": "the beast/SAGE client of a running claude-local session (SAGE_API_URL=http://127.0.0.1:8099)",
+  "oracle": "live invocation of the sage_recall tool in a running session; response envelope captured verbatim (content fields redacted to a shape)",
+  "request": {
+    "tool": "sage_recall",
+    "input": {"query": "<semantic query>", "top_k": 2, "min_confidence": "<optional float>"}
+  },
+  "response_envelope_keys": {
+    "memories": "[memory record, see memory_record_shape]",
+    "total_count": 2,
+    "confidence_floor": 0.7,
+    "hidden_by_confidence_floor": 1853,
+    "filter_note": "…1853 candidate(s) matched this query but sit below the node's confidence floor of 0.70, so they were not returned. Pass a lower min_confidence to see them…",
+    "recall_mode": "semantic_only",
+    "semantic_degraded": false
+  },
+  "memory_record_shape": {
+    "memory_id": "<uuid>",
+    "content": "<text>",
+    "confidence": 0.8476102963256433,
+    "type": "observation",
+    "domain": "jack-dev",
+    "status": "committed",
+    "created_at": "2026-10-04T09:01:11.504115431Z",
+    "content_hash": "<64-hex>",
+    "submitting_agent": "<64-hex agent id>",
+    "corroboration_count": 0,
+    "challenge_count": 0,
+    "source_kind": "local_native",
+    "foreign": false,
+    "classification": 0,
+    "trust": "",
+    "evidence_counts_available": true
+  },
+  "consequence_for_jack": "recall returns a RANKED memory list PLUS the node's confidence_floor and hidden_by_confidence_floor count — a client that ignores the floor shows a misleading 'nothing found' when the node withheld matches."
+}

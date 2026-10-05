@@ -1,0 +1,20 @@
+# jack-beast — deliberately NO [workspace] key here.
+# jack-core owns the root workspace Cargo.toml (members = ["crates/*"]), so this crate is
+# picked up as a member automatically.
+
+[package]
+name = "jack-beast"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's beast/SAGE client seam: recall/record, fitness, and the board curator, wired through the jack-hooks lifecycle (docs/spec/beast/sage-client.md, #93)."
+
+[dependencies]
+# The lifecycle event names this client is wired through (SESSION_START / USER_PROMPT_SUBMIT /
+# STOP). A path dep — jack-hooks is a leaf crate with no runtime of its own.
+jack-hooks = { path = "../jack-hooks" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

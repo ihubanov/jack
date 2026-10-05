@@ -1,5 +1,5 @@
 {
-  "description": "Jack dev guards: clean-room enforcement, main-protection, provenance nudge.",
+  "description": "Jack dev guards: clean-room enforcement, main-protection, provenance regen, MR auto-arm.",
   "hooks": {
     "PreToolUse": [
       { "matcher": "Read|Grep|Glob|NotebookRead",
@@ -10,7 +10,9 @@
     ],
     "PostToolUse": [
       { "matcher": "Write|Edit",
-        "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/provenance-remind.sh" } ] }
+        "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/provenance-remind.sh" } ] },
+      { "matcher": "Bash",
+        "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/mr-automerge.sh" } ] }
     ]
   }
 }

@@ -20,15 +20,52 @@ crown jewels cannot pass. Each check exits `PASS` / `FAIL` / `BLOCKED` (a missin
 Check **4** is the point of the gate: a recall/record run must not depend on reaching
 `anthropic.com`. The egress guard and the SAGE client must coexist.
 
+## The precondition — INVALID, never "agreement on absence"
+
+A check whose **live side returns nothing** is **`INVALID`**, not a pass. This is deliberate: the
+M5 gate once scored *23 rows PARITY on a zero-byte capture*, because every row was "absent in both"
+— agreement measured against nothing. So here:
+
+- An **empty jack transcript** (no `assistant`/`result` frame) invalidates the check.
+- An **unreachable SAGE node** (`SAGE_HEALTH`, default `http://127.0.0.1:8099/health`) invalidates
+  checks 2 and 4 — you cannot judge a recall/record round-trip with no SAGE.
+- Check 2 records a **unique probe token**, then requires a **later run to recall it**. If the recall
+  returns no record for the probe, the check is **`INVALID`**, not a pass.
+
+Exit code is `0` **only** if every check is `PASS` (and at least one passed). `FAIL`, `BLOCKED`, or
+`INVALID` are all non-zero — an unjudgeable run can never be a pass.
+
 ## How to run
 
 ```sh
-# from the repo root, on a machine with the local gateway
+# from the repo root, on a machine with the local gateway AND a live SAGE node
 JACK_BIN=target/debug/jack ANTHROPIC_BASE_URL=<local gateway> \
+SAGE_HEALTH=http://127.0.0.1:8099/health \
   conformance/gates/m7-crown-jewels/run.sh
 ```
 
-Exit code is `0` only if every check is `PASS`. Any `FAIL` or `BLOCKED` is non-zero.
+## Self-test — the precondition must be SEEN to fire
+
+A precondition nobody has watched fire is not evidence (that's how the M5 gate shipped 23 vacuous
+PARITY rows). So the gate ships a self-test that **makes the gate fail on purpose**:
+
+```sh
+conformance/gates/m7-crown-jewels/run.sh --self-test
+```
+
+It runs the gate against a **stub `jack` that prints an empty transcript** and an unreachable SAGE,
+then asserts the gate reports **`INVALID`** and exits **non-zero**. Expected output:
+
+```
+INVALID 1 egress — empty transcript (cannot judge)
+INVALID 2 recall/record — SAGE node unreachable …; cannot judge
+INVALID 4 interaction — SAGE node unreachable; cannot judge
+== summary: PASS=0 FAIL=0 BLOCKED=0 INVALID=4 ==
+SELF-TEST PASS: gate refuses to pass on an empty SAGE/transcript
+```
+
+Exit `0` means the precondition fired. If the self-test ever returns `SELF-TEST FAIL`, the gate has
+regressed toward agreement-on-absence.
 
 ## Dependencies (honest flags — checked at run time)
 
@@ -36,7 +73,8 @@ Exit code is `0` only if every check is `PASS`. Any `FAIL` or `BLOCKED` is non-z
   `state::ready` (undelivered).* Until it lands, checks 2/4 assert against the M0 observations
   (#11) only, and will report `BLOCKED` if the shapes differ.
 - **#93** — `jack-beast` (SAGE recall/record client). *No such crate exists yet.*
-- **#95** — the egress guard. *Not implemented yet.* Check 1 `BLOCKED` until it lands.
+- **#95** — the egress guard. *Implemented* (`crates/jack-sandbox/src/egress.rs`, MR !106); check 1
+  asserts its byte-exact refusal. If the guard is absent the check `FAIL`s (not `BLOCKED`).
 
 The gate is authored **test-first**: it will fail/block until those land, which is the intended
 signal, not a defect of the gate.

@@ -28,6 +28,8 @@ hand-written index over those rollups.
 |---|---|
 | `agents` | [`provenance/agents.md`](provenance/agents.md) |
 | `beast` | [`provenance/beast.md`](provenance/beast.md) |
+| `bridge` | [`provenance/bridge.md`](provenance/bridge.md) |
+| `ci` | [`provenance/ci.md`](provenance/ci.md) |
 | `config` | [`provenance/config.md`](provenance/config.md) |
 | `core` | [`provenance/core.md`](provenance/core.md) |
 | `herdr` | [`provenance/herdr.md`](provenance/herdr.md) |

@@ -1171,3 +1171,145 @@ real screen or fail loudly, instead of scoring 23 vacuous PARITY rows.
 seeding and started the **license/IP review as a dry run now**, assigned to jack-spec by nature of the
 work: walk the per-issue provenance fragments and flag any row whose basis is the reference *source*
 rather than an observation. That is the check that actually gates open-sourcing.
+
+## 04:20 — the IP review came back CLEAN; the LICENSE decision is now the real blocker
+
+**M8 is properly seeded** — 6 issues with both acceptance halves gated: #97 (clean-container
+install), #98 (license/IP review), #99 (static binary + installers), #100 (release artifact
+pipeline), #101 (public-repo scaffolding).
+
+**jack-spec's license/IP dry run is the most important result of the night, and it is clean.**
+Walked **169 rows across 24 per-issue fragments and 14 areas**: **0 rows cite the reference source
+tree.** The 4 source-pattern matches and 8 high-risk-token matches were each examined and explained
+— Jack's own in-crate tests, jack-cli's own `dump.rs`, the separate `herdr-web-jack` consumer, and
+"no reference source read" attestations — rather than waved through. `docs/spec/` itself: 0 citations.
+Residual items it names honestly: recon-inventory containment, a secret/redaction scan of the
+fixtures, third-party material in fixtures.
+
+I asked for one hardening before it becomes the #98 gate: **plant a bad row in a scratch copy and
+prove the scan fails on it.** A clean result from a scan nobody has seen fire is indistinguishable
+from a scan that matches nothing — the same defect class as the M5 gate's 23 vacuous PARITY rows.
+Told jack-tools the same about #90's precondition: run it against an empty SAGE store on purpose and
+prove it exits non-zero.
+
+**Notified the operator.** #101 is explicitly blocked on the §9.2 LICENSE decision, which is on the
+reserved list, and M8 is now in flight — so the decision is genuinely needed rather than theoretical.
+jack-spec is drafting **both** variants in full with NOTICE and CONTRIBUTING complete either way, so
+the answer is one word and no drafting waits. The clean IP result went with it, since that is what
+makes the decision real.
+
+**CI after the raise:** 12 running against 10 pending, max queue 782 s — the full 12 slots are in use
+and the backlog is draining rather than growing. Host load 22–25 of 48 with 118 G free, so I left
+concurrency at 12 rather than pushing toward 16 and eating KAI production's margin.
+
+**M5 has been one issue from done for five sweeps.** !108 (startup frame) merged, but
+`jack-screen.txt` is still 0 bytes on main and jack-tui was idle holding 2 uncommitted files on
+`jack-tui/78-tui-startup-frame` — the re-run evidence, unpushed. Told it to push even if the capture
+is still empty: the scorer now calls a blank capture INVALID, so a loud failure is a real result.
+
+## 04:50 — the M5 liveness gate was BYPASSED by the next commit; the M6 gate is the model
+
+**The M5 report now scores 24 PARITY over a capture its own scorer rejects.** I ran the committed
+scorer against the committed artifacts rather than trusting either:
+
+```
+is_live(docs/evidence/m5-author-run/jack-screen.txt) -> False
+jack capture: 0 occurrences of '❯'    reference capture: 7
+report.md: 0 mentions of INVALID, 24 PARITY, 2 GAP, 4 UNCOVERED
+```
+
+The 934 bytes are a single **empty bordered box** — `┌jack───┐`, rows of `│`, `└───┘` — with no
+content at all. `LIVENESS_NEEDLES` is exactly `["❯"]`, so re-running `side_by_side.py` on that file
+today prints INVALID. And the report landed in **`b91dce5`, after** the liveness fix `ad65b83`, with a
+commit message treating *"real bytes (934)"* as the criterion. Byte count was never the criterion.
+PARITY went **up**, from 23 on a zero-byte capture to 24 on an empty box.
+
+So the defect is no longer "the gate is vacuous" — the gate is correct and was **bypassed**, and the
+bypass reads as progress. Asked the architect for the structural fix rather than another correction:
+make `report.md` a **generated artifact verified in CI**, exactly as he did for the provenance
+rollups — regenerate from the captures, fail if the committed report drifts. A gate whose report can
+be hand-assembled is not a gate. Told jack-tui to commit whatever `m5_gate.sh` outputs, INVALID
+included, and that the renderer draws its border but never puts the composer on the surface — which is
+precisely what its own two GAP rows say.
+
+**The M6 gate is the counter-example and the standard to copy.** I ran
+`ops/m6-peer-gate.sh --self-test` myself: **9 of 9 pass, including the negatives** — a mutated nonce is
+rejected, a drifted reference version is rejected — and CI runs it as `m6-peer-gate-selftest`. It
+genuinely cannot pass vacuously. Its **real** run exits 1, which is the gate *working*: a true
+peer-parity gap, and now the most valuable item on the board. Pointed jack-tools (#90) and jack-spec
+(#98) at that shape — a `--self-test` with demonstrated negative samples in CI — because a clean
+result from a check nobody has watched fail is indistinguishable from a check that matches nothing.
+
+**M5 is still 9/10 after six sweeps**, and correctly so. M6 5/8, M7 1/6, M8 1/6.
+
+## 05:20 — the auto-arm hook does not fire; I tested it instead of reading it
+
+**Four of six open MRs were created unarmed again** (!112, !116, !117, !118) and I armed them by
+hand — the fourth consecutive sweep doing so, despite the architect merging an auto-arm hook two
+sweeps ago (`6fbc7ff`). So I fed the hook synthetic payloads rather than reading it:
+
+| creation shape | hook fires? |
+|---|---|
+| `curl -X POST … /merge_requests` | matches |
+| `git push -o merge_request.create -o merge_request.target=main` | **no**, exits 0 |
+| `glab mr create --fill` | **no**, exits 0 |
+
+`mr-automerge.sh` requires both `/merge_requests` **and** an explicit `-X POST`, so it covers one
+creation path out of at least three — and the two it misses **exit 0 in silence**, which is the real
+defect: a mechanism right by its own lights that tells nobody it declined. It even drains stdin
+correctly, so the earlier hook lesson was learned; the gap is coverage, not plumbing.
+
+Asked for two fixes, and said the second matters more: broaden the matcher *and* make every decline
+print why to stderr; but better, replace arm-at-creation with a **reconciler** — a scheduled job
+listing open MRs and arming any non-draft, conflict-free, unarmed one. Enumerating creation paths
+can always miss one; reconciling cannot. It is a dozen lines against the API the hook already uses,
+and it is precisely what I have been doing by hand each sweep.
+
+**M5 re-verified, unchanged and correctly open:** the committed capture still holds **zero** `❯` and
+`is_live()` still returns False, so #78 stays open and M5 stays 9/10 after six sweeps. jack-tui is on
+`jack-tui/78-tui-composer` working the right thing, and the architect's !119 makes `report.md` a
+generated, CI-verified artifact — after which a hand-made report cannot land at all.
+
+**Board moved well otherwise:** #93 is unblocked and in progress (!117), M7 is 3/7, M8 1/6 with #97
+(clean-container gate) in review. The two genuinely unstarted items are #100 (release pipeline,
+architect) and #98/#101 (jack-spec) — all three flagged to their owners. !120 is in conflict at 12
+minutes; told jack-tools to resolve it now, since three MRs have rotted into conflicts here purely by
+waiting.
+
+## 05:50 — the M5 renderer fix WORKS; the remaining gap is now characterised to two characters
+
+**jack-tui's composer fix did it, and the gate reported it honestly in both directions.** I read its
+own run output in `conformance/out/m5/` rather than its summary:
+
+```
+jack capture: needles=1  is_live=True     (was 0 / False every sweep since)
+report:       24 PARITY   1 GAP   4 UNCOVERED   (GAP was 2)
+```
+
+So the capture is live for the first time, `keys/shortcuts-hint` flipped to parity, and the gate
+neither hid the progress nor inflated it. **But the result is sitting in an untracked
+`conformance/out/` directory while the session idles on a background command that already returned** —
+the same last-mile stall, this time holding the one artifact M5 has waited six sweeps for.
+
+**The single remaining GAP is now pinned to two characters.** The checklist needle for
+`main/composer-prompt` is `"❯ "` — chevron *followed by a space*. Comparing the captures directly:
+
+```
+reference:  '❯\xa0 \n'        -> an empty composer INPUT ROW of its own
+jack:       '❯?forshortcuts'  -> chevron concatenated onto the status row
+```
+
+Jack has no composer line at all; it glues the chevron to the shortcuts hint. That is a small,
+concrete renderer fix, and I gave jack-tui the exact bytes rather than a hypothesis — worth noting
+because the gate's own NOT-COVERED list warns that the stripped renderer loses inter-span spacing, so
+"lost space in capture" was the plausible wrong answer. The reference's spacing survives the same
+pipeline, which rules it out.
+
+**Carried the demonstration, not the lecture, to the other gate owners.** jack-tools (#90) and
+jack-spec (#98) were both told what jack-tui's run just proved: a gate that can move from FALSE to
+TRUE is worth running, and a check never seen to fail cannot show movement at all — jack-spec's
+169-of-169 clean result is still indistinguishable from a pattern that matches nothing.
+
+**Board:** M7 jumped to **5/7** (#93 and #102 merged). M6 5/8, M8 1/6 with jack-spec now the M8
+critical path, since #98 and #101 are the only unstarted issues left. !112 had aged to 75 minutes
+unarmed — armed; only one MR needed it this sweep, down from four.

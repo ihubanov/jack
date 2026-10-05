@@ -1,0 +1,170 @@
+//! The transport seam and the typed SAGE client (spec `docs/spec/beast/sage-client.md` §1–§5).
+//!
+//! ## Why the wire is a trait, not an HTTP call
+//!
+//! Spec §7 pins the *observed* client surface — the `sage_*` tool **request/response** — but
+//! explicitly does **not** pin the wire to the node: `SAGE_API_URL` answers `/health` + `/ui/`,
+//! flat `/v1/recall` is 404, and "the exact RPC [is] not captured". Inventing a REST path here
+//! would be inventing unobserved behavior, so the node call is the [`SageTransport`] seam. A
+//! caller supplies the real transport once the RPC is observed; every test supplies a scripted
+//! one.
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::request::{
+    BacklogRequest, RecallRequest, ReflectRequest, RememberRequest, TaskRequest, TurnRequest,
+};
+use crate::response::{BacklogResponse, RecallEnvelope, RecallOutcome, StagedRecord};
+
+/// A failure asking SAGE. Crucially, a recall that returns **nothing** is *not* an error — it
+/// is `Ok(RecallOutcome::Empty)`; only a call that could not be completed is [`SageError`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SageError {
+    /// The node could not be reached / the transport failed. **This is the "BROKEN" signal.**
+    #[error("SAGE transport error: {0}")]
+    Transport(String),
+    /// The node answered, but the response did not match the observed shape.
+    #[error("SAGE response for `{tool}` was malformed: {detail}")]
+    Malformed {
+        /// The tool whose response failed to parse.
+        tool: String,
+        /// What went wrong.
+        detail: String,
+    },
+    /// The node answered with an explicit rejection/error.
+    #[error("SAGE node rejected `{tool}`: {detail}")]
+    Rejected {
+        /// The tool that was rejected.
+        tool: String,
+        /// The node's error detail.
+        detail: String,
+    },
+}
+
+impl SageError {
+    /// Whether this is the **unreachable/broken** signal (as opposed to a shape error).
+    #[must_use]
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
+}
+
+/// The node RPC seam: `call(tool, input) → output`, keyed by the observed `sage_*` tool name.
+///
+/// The tool name and input JSON are the observed client request shape (spec §1); the wire below
+/// it is the caller's. A transport that cannot reach the node returns [`SageError::Transport`],
+/// which is what makes "broken" distinguishable from "empty".
+pub trait SageTransport {
+    /// Perform one round-trip. `tool` is one of the observed `sage_*` names; `input` is the
+    /// serialized request; the return value is the node's response object.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] if the node cannot be reached; [`SageError::Rejected`] if the
+    /// node answers with an error.
+    fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError>;
+}
+
+/// A typed SAGE client over a [`SageTransport`].
+#[derive(Debug, Clone)]
+pub struct SageClient<T> {
+    transport: T,
+}
+
+impl<T: SageTransport> SageClient<T> {
+    /// Wrap a transport.
+    pub fn new(transport: T) -> Self {
+        Self { transport }
+    }
+
+    /// The underlying transport.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    fn call_typed<I, O>(&self, tool: &str, input: &I) -> Result<O, SageError>
+    where
+        I: Serialize,
+        O: DeserializeOwned,
+    {
+        let input = serde_json::to_value(input).map_err(|e| SageError::Malformed {
+            tool: tool.to_string(),
+            detail: format!("could not serialize request: {e}"),
+        })?;
+        let out = self.transport.call(tool, &input)?;
+        serde_json::from_value(out).map_err(|e| SageError::Malformed {
+            tool: tool.to_string(),
+            detail: e.to_string(),
+        })
+    }
+
+    /// `sage_recall` (spec §2): the raw envelope.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable or the envelope is malformed.
+    pub fn recall(&self, request: &RecallRequest) -> Result<RecallEnvelope, SageError> {
+        self.call_typed("sage_recall", request)
+    }
+
+    /// `sage_recall`, classified for the empty-vs-broken contract — see [`RecallOutcome`].
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] iff the recall is **broken** (unreachable/malformed); an empty store is
+    /// **not** an error.
+    pub fn recall_outcome(&self, request: &RecallRequest) -> Result<RecallOutcome, SageError> {
+        Ok(RecallOutcome::from_envelope(self.recall(request)?))
+    }
+
+    /// `sage_remember` (spec §3): stage a fact. Returns the observed **staging** result; the
+    /// committed shape is OPEN (§3.2).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable or the response is malformed.
+    pub fn remember(&self, request: &RememberRequest) -> Result<StagedRecord, SageError> {
+        self.call_typed("sage_remember", request)
+    }
+
+    /// `sage_reflect` (spec §4): submit a per-task fitness reflection.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable. The response shape is OPEN, so the raw value
+    /// is returned.
+    pub fn reflect(&self, request: &ReflectRequest) -> Result<Value, SageError> {
+        self.call_typed("sage_reflect", request)
+    }
+
+    /// `sage_turn` (spec §1/§6): the mid-turn recall+store cycle.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable. The response shape is OPEN.
+    pub fn turn(&self, request: &TurnRequest) -> Result<Value, SageError> {
+        self.call_typed("sage_turn", request)
+    }
+
+    /// `sage_backlog` (spec §5): open tasks. The node returns **only the calling agent's**
+    /// tasks; the per-task shape is OPEN, so the raw values are returned.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable or the response is not an array.
+    pub fn backlog(&self, request: &BacklogRequest) -> Result<BacklogResponse, SageError> {
+        self.call_typed("sage_backlog", request)
+    }
+
+    /// `sage_task` (spec §5): create/update a kanban task (idempotent on
+    /// `idempotency_key`).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable. The response shape is OPEN.
+    pub fn task(&self, request: &TaskRequest) -> Result<Value, SageError> {
+        self.call_typed("sage_task", request)
+    }
+}

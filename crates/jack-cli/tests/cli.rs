@@ -75,6 +75,51 @@ fn a_leading_token_is_a_prompt_not_a_subcommand_error() {
 }
 
 #[test]
+fn help_exposes_the_held_session_surface() {
+    // #96 / M6 gate contract C1: the long-lived session needs both flags visible.
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("--input-format"), "{stdout:?}");
+    assert!(stdout.contains("--print"), "{stdout:?}");
+}
+
+#[test]
+fn invalid_input_format_is_the_documented_diagnostic() {
+    let (code, stdout, stderr) = run(&["--input-format", "xml", "-p", "hi"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "error: option '--input-format <format>' argument 'xml' is invalid. \
+         Allowed choices are text, stream-json.\n"
+    );
+}
+
+#[test]
+fn missing_input_format_argument_is_the_documented_diagnostic() {
+    let (code, stdout, stderr) = run(&["--input-format"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "error: option '--input-format <format>' argument missing\n"
+    );
+}
+
+#[test]
+fn stream_json_input_requires_stream_json_output() {
+    // Observed reference contract (entrypoint, stdin closed): the requirement is on
+    // `--output-format`, not on `--print`.
+    let (code, stdout, stderr) = run(&["--input-format", "stream-json"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "Error: --input-format=stream-json requires output-format=stream-json.\n"
+    );
+}
+
+#[test]
 fn valid_output_formats_are_accepted_by_the_parser() {
     // The three documented choices parse without the invalid-choice diagnostic.
     for fmt in ["text", "json", "stream-json"] {

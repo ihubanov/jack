@@ -18,6 +18,7 @@
 
 #![deny(missing_docs)]
 
+mod egress;
 mod event;
 #[cfg(feature = "live-transport")]
 mod live;
@@ -25,6 +26,7 @@ mod quirks;
 mod turn;
 mod wire;
 
+pub use egress::{check_inference, preconnect_notice};
 pub use event::{ContentBlock, Event, Message, Request, Role, StopReason, ToolDefinition};
 #[cfg(feature = "live-transport")]
 pub use live::ReqwestTransport;
@@ -84,4 +86,9 @@ pub enum ProviderError {
     /// The requested capability is not supported by this adapter or model.
     #[error("unsupported by provider: {0}")]
     Unsupported(String),
+
+    /// The client-level egress guard refused the request (issue #102). Carries the **byte-exact**
+    /// observed refusal sentence, so it is surfaced verbatim rather than wrapped.
+    #[error("{0}")]
+    Egress(String),
 }

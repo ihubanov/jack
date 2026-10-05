@@ -112,12 +112,23 @@ impl Transport for ReqwestTransport {
 impl AnthropicWire {
     /// Build the live provider: `ANTHROPIC_BASE_URL` plus a real `reqwest`+`rustls` transport.
     ///
+    /// This is the **startup preconnect** call site of the client-level egress guard (#102): when
+    /// the base URL is denylisted, the observed short-form refusal
+    /// `[local-only] Blocked egress <url> (apiPreconnect:HEAD)` is written to stderr — then the
+    /// constructor still succeeds, so the inference call reaches [`AnthropicWire::stream`] and is
+    /// refused in turn with the long form (the reference emits both, in this order). The guard
+    /// opens no socket; an allowed host emits nothing here.
+    ///
     /// # Errors
     ///
     /// [`ProviderError::Unsupported`] if the variable is unset/empty; [`ProviderError::Transport`]
     /// if the HTTP client cannot be constructed.
     pub fn live_from_env() -> Result<Self, ProviderError> {
-        Self::from_env(Box::new(ReqwestTransport::new()?))
+        let wire = Self::from_env(Box::new(ReqwestTransport::new()?))?;
+        if let Some(line) = wire.preconnect() {
+            eprintln!("{line}");
+        }
+        Ok(wire)
     }
 }
 

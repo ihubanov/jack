@@ -22,3 +22,9 @@ Observation-backed provenance for the **tui** area (spec: `docs/spec/tui/`). App
 
 | 2026-10-04 | jack-tui keybindings (#77) realizes the **observed** keys of §6: `dialog_key` → `Enter`=Confirm, `Esc`=Cancel, `Tab`=Amend, `shift+tab`=AllowAlways (option 2), `ctrl+e`=Explain; `composer_key` → `Enter`=Submit (established by the PTY capture — a single `\r` submitted the prompt); `toggles_theme` = `ctrl+t` (§2). `TuiUi::apply_dialog_key` drives the #75 dialog (shift+tab moves the `❯` cursor, a following Enter resolves). **Held, not invented**: `Ctrl-C` interrupt and quit were **not** observed in §6 → they map to nothing. **Not reproduced**: the live terminal key reader (interactive runner) | Design realization of the observed §6 contract, graded by in-crate unit tests (`keymap::tests::*`, `tui::tests::dialog_*`, `tui::tests::queued_input_*`); no reference source read | `docs/spec/tui/interactive.md` §6 | `tui/pty/permission-dialog.txt` |
 
+# Provenance — tui — #78 startup frame
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-05 | `TuiUi` paints an **initial frame on construction** (#78): `TuiUi::new` now calls `draw()` once, so a freshly-started interactive session shows its chrome **before the first event**. Before this, a fresh session painted nothing and the #78 PTY gate captured `jack-screen.txt` = **0 bytes**, so the parity table scored 23 rows of "reference: no, jack: no" — agreement on **absence** | Design/liveness fix — reproduces no reference behavior (a real TUI paints before input). Graded by the in-crate test `a_fresh_renderer_paints_an_initial_frame` **and** the #78 gate re-run: `jack-screen.txt` went 0 → **934 bytes** with the fix | `docs/spec/tui/interactive.md` (#72) | — |
+
