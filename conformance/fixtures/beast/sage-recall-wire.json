@@ -1,0 +1,106 @@
+{
+  "captured_against": "the beast/SAGE client of a running reference (claude-local) session, with SAGE_API_URL=http://127.0.0.1:8879 (the capture proxy) forwarding to the wired SAGE node at http://127.0.0.1:8099",
+  "oracle": "FORWARD-PROXY IN FRONT OF SAGE_API_URL. conformance/tools/wire_capture_proxy.py 8879 127.0.0.1 8099 /tmp/sagewire ran in the background; a headless reference session (run-jack-session.sh … -p \"Call the sage_recall tool … query 'jack'\" with BEAST_SAGE_TRUST_NODE=1) issued the sage_recall tool, which drove a POST /v1/embed then a POST /v1/memory/query; the node answered 200 with 5 committed memories (a HIT). Raw byte capture: conformance/fixtures/beast/sage-recall-wire.log (proxy outdir files 056/057).",
+  "note_on_port": "The issue text suggested listen port 8799; that port was already held by a stale process, so the proxy was run on 8879 → 8099. Upstream is unchanged (the wired node).",
+  "recall_is_two_requests": "A recall is TWO HTTP round-trips: the client first vectorises the query text via POST /v1/embed, then sends the resulting vector to POST /v1/memory/query. The node does NOT embed server-side for this path.",
+
+  "recall_step": {
+    "request": {
+      "method": "POST",
+      "path": "/v1/memory/query",
+      "headers": {
+        "Content-Type": "application/json",
+        "User-Agent": "Go-http-client/1.1",
+        "X-Agent-Id": "<64-hex agent id>",
+        "X-Nonce": "<16-hex nonce>",
+        "X-Signature": "<redacted: ed25519 signature over the request>",
+        "X-Timestamp": "<unix seconds>"
+      },
+      "body": {
+        "domain_tag": "",
+        "embedding": "<1536 float array — elided; same vector returned by /v1/embed>",
+        "embedding_provider": "openai-compatible:Alibaba-NLP/gte-Qwen2-1.5B-instruct:1536",
+        "min_confidence": 0.7,
+        "provider": "beast-sage",
+        "query": "jack",
+        "status_filter": "committed",
+        "top_k": 5
+      }
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Sage-Filter-Applied": "confidence_floor",
+        "Transfer-Encoding": "chunked"
+      },
+      "body": {
+        "results": "[array of memory record, see memory_record_wire_shape]",
+        "total_count": 5,
+        "filtered": {
+          "by": ["confidence_floor"],
+          "confidence_floor": 0.7,
+          "hidden_by_confidence_floor": 1928
+        }
+      }
+    }
+  },
+
+  "embed_step": {
+    "request": {
+      "method": "POST",
+      "path": "/v1/embed",
+      "headers": {
+        "Content-Type": "application/json",
+        "User-Agent": "Go-http-client/1.1",
+        "X-Agent-Id": "<64-hex agent id>",
+        "X-Nonce": "<16-hex nonce>",
+        "X-Signature": "<redacted>",
+        "X-Timestamp": "<unix seconds>"
+      },
+      "body": {"text": "jack"}
+    },
+    "response": {
+      "status": 200,
+      "headers": {"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+      "body": {"embedding": "<1536 float array>"}
+    }
+  },
+
+  "memory_record_wire_shape": {
+    "memory_id": "<uuid>",
+    "submitting_agent": "<64-hex agent id>",
+    "content": "<text — truncated in the .log>",
+    "content_hash": "<base64 sha256>",
+    "memory_type": "fact|observation|inference|task",
+    "domain_tag": "<string>",
+    "confidence_score": 0.7814631801495731,
+    "initial_confidence": 0.8,
+    "corroboration_count": 0,
+    "challenge_count": 0,
+    "evidence_counts_available": true,
+    "classification": 0,
+    "status": "committed",
+    "created_at": "2026-09-30T14:46:42.829513128Z",
+    "committed_at": "2026-09-30T14:47:14.846541614Z",
+    "source_kind": "local_native"
+  },
+
+  "client_rewrite_the_tool_layer_applies": {
+    "comment": "The WIRE response keys differ from the TOOL envelope in docs/spec/beast/sage-client.md §2.2 — the client re-wraps/renames. Wire -> tool: results[] -> memories[]; the per-record keys memory_type -> type, confidence_score -> confidence, domain_tag -> domain (committed_at/initial_confidence are dropped); and filtered.{confidence_floor,hidden_by_confidence_floor} are lifted to the envelope top level alongside a synthesised filter_note; recall_mode/semantic_degraded are added by the client, not sent by the node.",
+    "wire_keys": ["results", "total_count", "filtered"],
+    "tool_envelope_keys": ["memories", "total_count", "confidence_floor", "hidden_by_confidence_floor", "filter_note", "recall_mode", "semantic_degraded"]
+  },
+
+  "other_wire_endpoints_seen_in_the_same_capture": [
+    "GET  /health                         -> 200 {\"status\":\"healthy\"}",
+    "GET  /                               -> 302 Location: /ui/",
+    "POST /v1/agent/register              -> 202 {tx_hash, nonce, committed, message}",
+    "GET  /v1/agent/me                    -> 200 {agent_id, display_name, domains[…]…}",
+    "GET  /v1/memory/list?domain=…&limit=…&offset=…&provider=beast-sage&sort=newest&status=committed -> 200 {memories[], has_more, …} (paginated; used to warm context)",
+    "POST /v1/memory/submit               -> staging write (503 when the signing key is held)",
+    "POST /v1/memory/links, POST /v1/memory/pre-validate, POST /v1/embed, GET /v1/embed/info, GET /v1/dashboard/health, GET /v1/dashboard/memory/list (403 — operator/dashboard-only)"
+  ],
+
+  "consequence_for_jack": "jack-beast's SageTransport must issue POST /v1/embed then POST /v1/memory/query with a SIGNED request (X-Agent-Id/X-Nonce/X-Timestamp/X-Signature) and parse `results`/`total_count`/`filtered`, NOT a flat `memories` envelope. The tool-facing envelope in §2.2 is a client-side transform over this wire shape."
+}
