@@ -41,6 +41,8 @@ bootstrap-check:
 provenance:
   image: rust:1-bookworm
   stage: lint
+  rules:
+    - changes: ["docs/provenance/**/*", "ops/provenance-build.sh"]
   script:
     - bash ops/provenance-build.sh
     - |
@@ -57,6 +59,8 @@ provenance:
 ip-provenance:
   image: rust:1-bookworm
   stage: lint
+  rules:
+    - changes: ["docs/provenance/**/*", "conformance/gates/ip-provenance/**/*"]
   script:
     - bash conformance/gates/ip-provenance/run.sh --self-test
     - bash conformance/gates/ip-provenance/run.sh
@@ -68,6 +72,8 @@ ip-provenance:
 ip-provenance-report:
   image: rust:1-bookworm
   stage: lint
+  rules:
+    - changes: ["docs/provenance/**/*", "conformance/gates/ip-provenance/**/*", "docs/provenance-corpus-audit.md"]
   script:
     - python3 conformance/gates/ip-provenance/scan.py --report-only --outfile docs/provenance-corpus-audit.md
     - |
@@ -83,6 +89,8 @@ ip-provenance-report:
 m5-report:
   image: rust:1-bookworm
   stage: lint
+  rules:
+    - changes: ["docs/evidence/**/*", "conformance/tools/side_by_side.py", "conformance/tools/m5_checklist.py"]
   script:
     - |
       for rpt in docs/evidence/*/report.md; do
@@ -129,6 +137,8 @@ arm-mrs:
 m7-crown-jewels-report:
   image: rust:1-bookworm
   stage: lint
+  rules:
+    - changes: ["docs/evidence/**/*", "conformance/gates/m7-crown-jewels/**/*"]
   script:
     - |
       dirs=""
@@ -154,6 +164,8 @@ m7-crown-jewels-report:
 m6-peer-gate-selftest:
   image: rust:1-bookworm
   stage: lint
+  rules:
+    - changes: ["ops/m6_peer_gate.py", "ops/m6-peer-gate.sh", "crates/jack-peer/**/*", "conformance/fixtures/peer/**/*"]
   script:
     - bash ops/m6-peer-gate.sh --self-test
 
@@ -167,6 +179,8 @@ m6-peer-gate-selftest:
 m8-clean-container-gate-selftest:
   image: rust:1-bookworm
   stage: lint
+  rules:
+    - changes: ["ops/m8-clean-container-gate.sh", "ops/m8_clean_container_gate.py", "install.sh", "ops/release.sh"]
   script:
     - bash ops/m8-clean-container-gate.sh --self-test
 
@@ -177,6 +191,8 @@ m8-clean-container-gate-selftest:
 m7-crown-jewels-selftest:
   image: rust:1-bookworm
   stage: lint
+  rules:
+    - changes: ["conformance/gates/m7-crown-jewels/**/*", "crates/jack-beast/**/*", "crates/jack-hooks/**/*"]
   script:
     - bash conformance/gates/m7-crown-jewels/run.sh --self-test
 
