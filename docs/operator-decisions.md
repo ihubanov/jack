@@ -5,6 +5,10 @@
 and why.** Everything already settled is listed at the end so nothing is re-litigated. Sources are the
 issue threads; this brief is the single entry point.
 
+> **A related flag (not a decision):** this brief is an **internal artifact**. If the answer to
+> #106 is `redact` and the plugin ships, someone should also decide whether
+> `docs/operator-decisions.md` **ships too** — a public reader does not need our decision minutes.
+
 ---
 
 ## 1. #106 — does the `.claude-local/**` dev plugin ship in the public repo?
@@ -17,7 +21,7 @@ internal identifiers (the GitLab host, the reference-tree path); does it ship, o
 | Option | What it does | Cost |
 |---|---|---|
 | **`exclude`** (recommended) | drops `.claude-local/**` from the publish surface (the scanner's SKIP already covers it) | the dev-fleet tooling is simply **not published**. Nothing else changes; the gate is green as-is. |
-| **`redact`** | ships the plugin with its identifiers replaced (reference path, GitLab host, gateway IPs, **and the encoded project path `dreamteam%2Fjack`**) and un-skips `.claude-local` so the gate actually covers it | the plugin **ships**; its hooks are the fleet's *build* tooling, not the product, so a public reader gets 27 files of dev harness. The scanner verifies the redaction (watched to fail on a planted leak). |
+| **`redact`** | ships the plugin with its identifiers replaced (reference path, GitLab host, gateway IPs, **and the encoded project path** (the URL-encoded group/project form — see #106)) and un-skips `.claude-local` so the gate actually covers it | the plugin **ships**; its hooks are the fleet's *build* tooling, not the product, so a public reader gets 27 files of dev harness. The scanner verifies the redaction (watched to fail on a planted leak). |
 
 **Recommendation: `exclude`.** The public repo is the Rust product, not the dev fleet's harness; excluding
 removes the whole leak class at once and keeps the gate unconditional. `redact` is fully safe and verified
@@ -97,9 +101,9 @@ as long as the rollup is committed** — a hook does not remove it.
 - **#115 — the real registry install path was proved ONCE**, against the actual generic-package URL. What it
   found: the documented one-command install **needs auth on a private instance** — it is unauthenticated
   only once the registry is public.
-- **#106 — the scanner is stronger.** It now catches the **encoded project path** (`dreamteam%2Fjack`) and a
+- **#106 — the scanner is stronger.** It now catches the **encoded project path** (URL-encoded group/project — see #106) and a
   bare **64-hex identity** in identity context (without flagging digests); the **bare project/product name was ruled NOT a leak** (it is the reference's
-  public name — distinct from the *encoded* project path `dreamteam%2Fjack`, which **is** a leak the
+  public name — distinct from the *encoded* project path (URL-encoded group/project), which **is** a leak the
   scanner now catches) and recorded.
 
 ## The one dependency between the three
