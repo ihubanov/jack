@@ -22,6 +22,12 @@ Observation-backed provenance for the **tui** area (spec: `docs/spec/tui/`). App
 
 | 2026-10-04 | jack-tui keybindings (#77) realizes the **observed** keys of §6: `dialog_key` → `Enter`=Confirm, `Esc`=Cancel, `Tab`=Amend, `shift+tab`=AllowAlways (option 2), `ctrl+e`=Explain; `composer_key` → `Enter`=Submit (established by the PTY capture — a single `\r` submitted the prompt); `toggles_theme` = `ctrl+t` (§2). `TuiUi::apply_dialog_key` drives the #75 dialog (shift+tab moves the `❯` cursor, a following Enter resolves). **Held, not invented**: `Ctrl-C` interrupt and quit were **not** observed in §6 → they map to nothing. **Not reproduced**: the live terminal key reader (interactive runner) | Design realization of the observed §6 contract, graded by in-crate unit tests (`keymap::tests::*`, `tui::tests::dialog_*`, `tui::tests::queued_input_*`); no reference source read | `docs/spec/tui/interactive.md` §6 | `tui/pty/permission-dialog.txt` |
 
+# Provenance — tui — #78 composer prompt
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-05 | `TuiUi::draw` renders the **composer prompt** `❯ ` and a status row (`? for shortcuts · ● high · /effort`) under the transcript pane (#78). Before this the TUI painted only a **bordered empty box** — `is_live(jack-screen.txt)` (needle `["❯"]`) returned **FALSE** and a re-run scored INVALID, not a pass. The **liveness criterion is rendering the UI, not byte count** | Implements the observed main-UI tokens (`docs/spec/tui/interactive.md` §4: composer `❯ `, the `? for shortcuts` hint, the `● high · /effort` effort token — the token via #76's `status::effort_status_token`). Graded by the strengthened test `a_fresh_renderer_paints_an_initial_frame` (asserts `❯`) **and** a run through the merged scorer | `docs/spec/tui/interactive.md` §4 | — |
+
 # Provenance — tui — #78 startup frame
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
