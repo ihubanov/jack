@@ -4,14 +4,17 @@
 # clean-container gate (#97) installs from and that the release pipeline (#100) publishes
 # to the GitLab generic package registry.
 #
-# Static link, two supported routes:
-#   * x86_64-unknown-linux-gnu with `-C target-feature=+crt-static` (default) — links the
-#     glibc it is built against into the binary; needs only the HOST C compiler, so it
-#     works on the stock `rust:1-bookworm` runner with no extra packages.
-#   * x86_64-unknown-linux-musl — needs a musl C cross-compiler (`musl-tools`) for `ring`'s
-#     C/asm; pass `--target x86_64-unknown-linux-musl` once that is installed.
-# Either way `ldd`/`file` report a statically-linked executable and it runs with no libc,
-# no interpreter and no Rust toolchain on the host.
+# Static link, two supported routes (they are NOT equivalent):
+#   * x86_64-unknown-linux-gnu with `-C target-feature=+crt-static` (default) — GLIBC-STATIC:
+#     no PT_INTERP, so it starts with no loader, but glibc still dlopen()s the host's matching
+#     NSS/gconv objects (libnss_*.so.2) for hostname resolution and iconv. Needs only the HOST
+#     C compiler, so it works on the stock `rust:1-bookworm` runner with no extra packages.
+#   * x86_64-unknown-linux-musl — SELF-CONTAINED: musl has its own resolver/iconv and never
+#     dlopen()s NSS. Needs a musl C cross-compiler (`musl-tools`) for `ring`'s C/asm; pass
+#     `--target x86_64-unknown-linux-musl` once that is installed.
+# Either way `ldd`/`file` report a statically-linked executable and it runs with no interpreter
+# and no Rust toolchain on the host. libc is NOT pinned by the M8 spec — see
+# docs/release/packaging.md §1.2/§5.
 #
 # Usage:
 #   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256]
@@ -74,17 +77,26 @@ RUSTFLAGS="${RUSTFLAGS:-} ${RUSTFLAGS_EXTRA}" \
 if command -v file >/dev/null 2>&1; then
     file "$BINARY"
 fi
-# HARD gate: a statically-linked binary has no PT_INTERP segment and no `ld-linux` reference.
-# If either check fails the artifact is not static, so the build fails loudly — the M8
-# contract (#99/#97) is "runs with no dynamic loader", not "probably static".
+# HARD gate: a statically-linked binary has no PT_INTERP segment, so it starts with no
+# dynamic loader. Fail loudly if it has one — the M8 contract (#99/#97) is "runs with no
+# interpreter", not "probably static".
+# NOTE on the fallback: do NOT scan for the string `ld-linux`. A glibc-static binary
+# contains that path (its bundled dlopen machinery) while still having no PT_INTERP, so a
+# string scan would reject a valid artifact. `ldd` is the correct discriminator: a dynamic
+# binary prints `name => path` lines, a static one prints "statically linked" / "not a
+# dynamic executable" and nothing else.
 if command -v readelf >/dev/null 2>&1; then
     if readelf -l "$BINARY" 2>/dev/null | grep -q 'INTERP'; then
         echo "release: ERROR: $BINARY has a dynamic interpreter (PT_INTERP) — not static" >&2
         exit 1
     fi
-elif grep -qa 'ld-linux' "$BINARY"; then
-    echo "release: ERROR: $BINARY references ld-linux — not static" >&2
-    exit 1
+elif command -v ldd >/dev/null 2>&1; then
+    if ldd "$BINARY" 2>&1 | grep -q '=>'; then
+        echo "release: ERROR: $BINARY is dynamically linked (ldd shows dependencies)" >&2
+        exit 1
+    fi
+else
+    echo "release: WARNING: neither readelf nor ldd present — static linkage unverified" >&2
 fi
 
 # --- stage ----------------------------------------------------------------------------

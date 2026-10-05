@@ -31,15 +31,33 @@ jack-<version>-linux-x64.tar.gz.sha256 # its digest (sha256sum format)
 
 ### 1.2 Static-linkage contract
 
-`file jack` reports an ELF 64-bit executable and `ldd jack` reports
-`not a dynamic executable` (or `statically linked`). The binary carries **no**
-`PT_INTERP` and needs **no** libc, no interpreter and no Rust toolchain on the host.
-`ops/release.sh` fails the build if a `PT_INTERP` segment is present, so the contract
-cannot pass vacuously.
+`file jack` reports an ELF 64-bit executable; `ldd jack` reports
+`not a dynamic executable` (or `statically linked`); `readelf -d` shows **no `NEEDED`,
+`RPATH`/`RUNPATH` or `SONAME`**; and `readelf -l` shows **no `PT_INTERP`** segment. The
+binary starts on any Linux x86-64 with **no program interpreter, no dynamic loader, and
+no Rust toolchain** on the host. `ops/release.sh` **fails the build** if a `PT_INTERP`
+segment is present, so the contract cannot pass vacuously.
 
-Link route: `x86_64-unknown-linux-gnu` + `-C target-feature=+crt-static` (default), or
-`x86_64-unknown-linux-musl` when a musl C cross-compiler is installed. Both produce a
-static binary; the filename's `linux-x64` is OS+arch and is independent of libc.
+**"No interpreter" is not the same as "self-contained" — the libc matters.**
+
+- Default route: `x86_64-unknown-linux-gnu` + `-C target-feature=+crt-static`, which is
+  **glibc-static** (observed: Debian GLIBC 2.36). It has no loader to start, but it still
+  carries glibc's `dlopen` machinery and resolves names/locales at runtime through the
+  host: `getaddrinfo` on a **hostname** `dlopen`s `libnss_files.so.2`/`libnss_dns.so.2`
+  **from the same glibc version** (the embedded warning reads *"Using 'dlopen' in
+  statically linked applications requires at runtime the shared libraries from the glibc
+  version used for linking"*), and iconv uses host `gconv` modules. A **numeric-IP** target
+  (what #97 uses) needs no NSS and works; a hostname target in a non-glibc container does
+  not.
+- Fully self-contained route: `x86_64-unknown-linux-musl` (`ops/release.sh --target
+  x86_64-unknown-linux-musl`). musl has its own resolver and `iconv` and never `dlopen`s
+  NSS, so the binary depends on **no** host shared object. It needs a musl C
+  cross-compiler (`musl-tools` / `x86_64-linux-musl-gcc`) on the runner for `ring`'s
+  C/asm — `rust:1-bookworm` does not ship one, so CI would add `apt-get install musl-tools`.
+
+The filename's `linux-x64` is OS+arch and is independent of libc; **the artifact does not
+currently encode which libc it is**. The M8 plan says only "static binary" and does not
+pin libc — see §5 *Held*.
 
 ## 2. How to build it
 
@@ -87,12 +105,20 @@ The gate consumes exactly:
 - **digest:** the contents of `jack-<version>-linux-x64.tar.gz.sha256`
   (`sha256sum -c jack-<version>-linux-x64.tar.gz.sha256` must pass)
 - **CI artifact:** job `build`, path `dist/*.tar.gz` (+ `.sha256`)
-- **run proof (in-CI):** job `install-smoke` extracts the artifact on a **no-Rust** image
-  (`debian:bookworm-slim`), runs `install.sh`, and asserts `jack --version` plus
-  static linkage — the in-repo proxy for #97's out-of-band clean-container run.
+- **run proof (in-CI):** job `install-smoke` extracts the artifact, runs `install.sh`, and
+  asserts `jack --version` plus static linkage **under `env -i`** (cargo/rustc absent from
+  `PATH`) — the in-repo proxy for #97's out-of-band clean-container run.
 
 ## 5. Held / not covered
 
+- **libc is not pinned by the spec.** The default artifact is **glibc-static** (observed:
+  Debian GLIBC 2.36). It satisfies #97 (starts with no loader; the gateway is a numeric IP,
+  which needs no NSS). It is **not** fully self-contained: hostname resolution and iconv
+  `dlopen` the host's matching glibc NSS/gconv objects. If M8 intends "no host shared
+  objects at all" (portable to musl containers, hostname-based egress), the spec should say
+  so and the shipped artifact should switch to **musl** (`--target x86_64-unknown-linux-musl`
+  + `musl-tools` in CI). Held pending that spec decision; glibc-static is not a silent
+  substitute for musl.
 - `cargo-dist` / `cargo-binstall` (plan §6.2 names them as alternatives) are **not** wired:
   they target GitHub Releases, while the plan's CI row pins the GitLab generic package
   (`jack-<tag>-linux-x64.tar.gz`). `install.sh` is the chosen installer. Held until a spec
