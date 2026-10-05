@@ -53,3 +53,23 @@ Retry allocates **new job ids**; same id still running means the retry did not t
   runner log for `Appending trace to coordinator` instead, or sample a job past `step_script`.
 - **`running` job count can exceed `concurrent`.** 39 jobs reported running against a cap of
   34 because the orphans were counted. A count above the cap is itself the orphan signal.
+
+## One more trap in the recovery itself
+
+Retrying **branch** pipelines en masse generates spurious failures. A retried job re-clones its
+ref, so if the branch merged and was auto-deleted (`remove_source_branch`) in the meantime, the
+job dies with:
+
+```
+fatal: couldn't find remote ref refs/heads/<branch>
+ERROR: Job failed: exit code 1
+```
+
+That red sits in the project's failed-jobs list looking like a broken build. It is not — it is a
+job whose branch no longer exists. Before concluding a failure is real, check the trace for a
+missing-ref fatal and whether the MR has since merged. Prefer retrying only the pipelines whose
+MRs are still **open**, and leave branch pipelines for merged MRs alone.
+
+Related: a merged MR's own pipeline may be a small **gated subset** (per-area rules), so the
+absence of `build` from it is not evidence the build was never run — the branch push pipeline
+usually carries the full job set. Check that one before claiming a job was skipped.
