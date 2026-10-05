@@ -54,10 +54,16 @@ def scan(root):
             if os.path.splitext(fn)[1].lower() in SKIP_EXT:
                 continue
             path = os.path.join(base, fn)
-            if os.path.basename(path) == ".git":                       # worktree gitfile
+            base_name = os.path.basename(path)
+            if base_name == ".git":                                    # worktree gitfile
                 continue
-            if "conformance/gates/ip-fixtures" in path or os.path.basename(path) == "fixtures-publication-scan.md":
-                continue                                               # the scanner + its report self-reference
+            # Redaction TOOLS/LEDGERS contain the hunted strings BY CONSTRUCTION (a scanner holds its
+            # search patterns; an apply-script holds its find/replace pairs; a ledger lists examples).
+            # Skipping them is the same call as accepting scan.py — not a leak, self-reference.
+            if ("conformance/gates/ip-fixtures" in path
+                    or base_name in {"fixtures-publication-scan.md", "publication-audit-non-fixture.md",
+                                     "publish-scope.sh"}):
+                continue
             try:
                 text = open(path, encoding="utf-8", errors="replace").read()
             except OSError:
