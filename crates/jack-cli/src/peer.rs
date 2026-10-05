@@ -19,12 +19,56 @@
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jack_core::UdsTransport;
 use jack_peer::registry::write_entry;
 use jack_peer::{default_socket_dir, Frame, PeerInbox, RegistryEntry};
 
 use std::io;
+
+/// The held session's own peering identity: the sender name it puts on the wire and the
+/// `uds:<path>` a peer should reply to. Resolved when the inbox binds, then read by
+/// [`SessionUdsTransport`] on each outbound `SendMessage to:"uds:…"`.
+#[derive(Clone, Debug)]
+pub struct PeerIdentity {
+    /// The sender's session name (`Frame.from`).
+    pub name: String,
+    /// This session's bound inbox socket path.
+    pub socket_path: PathBuf,
+}
+
+/// The `uds:<path>` transport for `SendMessage`, backed by [`jack_peer`] (#85).
+///
+/// Holds the [`PeerIdentity`] in a [`OnceLock`] because the runner is built before the inbox
+/// binds; after binding, every outbound message uses this session's own name and `replyTo`.
+pub struct SessionUdsTransport {
+    identity: Arc<OnceLock<PeerIdentity>>,
+}
+
+impl SessionUdsTransport {
+    /// A transport that reads its identity from `identity` once the inbox has bound.
+    pub fn new(identity: Arc<OnceLock<PeerIdentity>>) -> Self {
+        Self { identity }
+    }
+}
+
+impl UdsTransport for SessionUdsTransport {
+    fn deliver(&self, socket_path: &str, text: &str) -> Result<(), String> {
+        let identity = self.identity.get().ok_or_else(|| {
+            "no peer inbox is bound for this session; cannot route a uds: message".to_string()
+        })?;
+        let addr = format!("uds:{socket_path}");
+        let reply_to = format!("uds:{}", identity.socket_path.display());
+        // The #83 message frame, written immediately; wait for the single receipt reply.
+        match jack_peer::send_message(&addr, &identity.name, text, &reply_to) {
+            Ok(reply) if reply.is_delivered() => Ok(()),
+            Ok(reply) => Err(format!("peer did not ack delivery: {reply:?}")),
+            Err(err) => Err(format!("peer unreachable at {addr}: {err}")),
+        }
+    }
+}
 
 /// A held session's bound peer inbox plus the registry entry that points at it.
 ///
@@ -42,7 +86,17 @@ impl SessionPeer {
     ///
     /// `session_id` is the session UUID (`RegistryEntry.sessionId`); `cwd` is the launch working
     /// directory. The socket dir is the observed per-uid `/tmp/claude-local-<uid>`.
-    pub fn bind(config_home: &Path, session_id: &str, cwd: &Path) -> io::Result<Self> {
+    ///
+    /// `on_message` is called for every inbound `message` frame after the transport ack — the
+    /// observed receive path acknowledges `delivered` **and** journals the frame as a
+    /// `<peer-message …>` user record. The ack is written regardless, so a journaling failure is
+    /// reported by `on_message` (to stderr) rather than silently masquerading as a lost peer.
+    pub fn bind(
+        config_home: &Path,
+        session_id: &str,
+        cwd: &Path,
+        on_message: impl Fn(Frame) + Send + 'static,
+    ) -> io::Result<Self> {
         let pid = std::process::id();
         let socket_path = PeerInbox::socket_path(default_socket_dir(current_uid()), pid);
         let inbox = PeerInbox::bind(&socket_path)?;
@@ -62,12 +116,22 @@ impl SessionPeer {
 
         // Serve for the process lifetime. The returned handle is dropped: the thread detaches and
         // keeps the listener (and its socket file) alive; `cleanup` removes the name on exit.
-        inbox.serve(|_message| Frame::delivered());
+        // Only `message` frames reach `on_message` (the inbox answers ping/unknown itself).
+        inbox.serve(move |frame| {
+            on_message(frame);
+            Frame::delivered()
+        });
 
         Ok(Self {
             socket_path,
             registry_path,
         })
+    }
+
+    /// This session's bound inbox socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
     }
 
     /// Unlink the socket and the registry entry (the observed exit behavior).
@@ -93,4 +157,59 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn scratch_socket(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("jack-cli-peer-{tag}-{}.sock", std::process::id()))
+    }
+
+    #[test]
+    fn uds_transport_sends_the_frame_and_requires_the_delivered_receipt() {
+        let target = scratch_socket("target");
+        let own = scratch_socket("own");
+        let inbox = PeerInbox::bind(&target).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = inbox.serve(move |frame| {
+            tx.send(frame).unwrap();
+            Frame::delivered()
+        });
+
+        let identity = Arc::new(OnceLock::new());
+        identity
+            .set(PeerIdentity {
+                name: "peerC-yj".into(),
+                socket_path: own.clone(),
+            })
+            .unwrap();
+        let transport = SessionUdsTransport::new(identity);
+
+        transport
+            .deliver(target.to_str().unwrap(), "HELLO-FROM-A-PROBE")
+            .expect("delivered");
+
+        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            got,
+            Frame::message(
+                "peerC-yj",
+                "HELLO-FROM-A-PROBE",
+                &format!("uds:{}", own.display())
+            )
+        );
+
+        // No identity bound => a clean failure, never a silent drop.
+        let unbound = SessionUdsTransport::new(Arc::new(OnceLock::new()));
+        assert!(unbound.deliver("/tmp/whatever.sock", "x").is_err());
+
+        // Unreachable socket => an error, not a fake success.
+        assert!(transport.deliver("/nonexistent/nope.sock", "x").is_err());
+
+        drop(handle); // socket file is unlinked by the inbox's Drop
+    }
 }
