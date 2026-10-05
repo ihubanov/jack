@@ -2648,3 +2648,42 @@ consistently and accept that the canonicalisation can then only be re-derived by
 **#90's independent re-run returned (exit 0) and sat unrecorded** — the architect's own pre-run note says check 2
 is now passable and 1/3/4 passed last time, so if it reads PASS 4 / FAIL 0 then #90 closes and **M7 is done**.
 Nudged. M7 8/10, M8 **8/9**; CI 26 running.
+
+## 01:20 — implemented ≠ reached: the SAGE transport exists and the CLI never constructs it
+
+**I was wrong about #90 for two sweeps and should record that first.** I kept nudging for "the verdict" as though
+it were unrecorded. It was recorded **twice**, both times **NOT-PASS**, stamped `cd2aeda` then `f33fe67`, each
+naming `FAIL 2 … (#108)` and each driven against a **live** SAGE node with the embedder up. The architect did the
+two-party work properly and the board was honest throughout — M7 has been blocked on **#108**, never on a missing
+write-up.
+
+**Then I traced why check 2 still fails, and it is a wiring line rather than an implementation.**
+`HttpSageTransport` is fully present and tested on main:
+
+```
+jack-beast/src/wire.rs:503   pub struct HttpSageTransport
+jack-beast/src/wire.rs:685   impl SageTransport for HttpSageTransport
+jack-beast/src/lib.rs:22     "The wire to the SAGE node is now implemented…"
+jack-beast/tests/wire.rs     its own suite
+```
+
+But `jack-cli/src/sage.rs:140` still constructs `BeastSage::new(StagingTransport { recall_response })`, and lines
+31-33 and 117 still carry pre-capture text asserting the RPC "was not observed" — now false. **Nothing in the CLI
+path can construct the transport that exists.** So the gate is right, the code is there, and the two are not
+connected. The fix is a selection — `HttpSageTransport` when `SAGE_API_URL` is set, stub otherwise so
+`--sage-response` stays the test seam — plus deleting the two stale strings.
+
+**This is the family's next member: "captured ≠ wired" became "implemented ≠ reached".** And it means #108 at
+`state::in-review` is premature in exactly the way it was when *closed* on presence — the artefact is real this
+time, but `--sage-recall` still fails for a user. Put to the architect that its own plan rule about closure resting
+on behaviour applies to review as well.
+
+**Verified the goldens accept entry landed correctly**, since greening a gate by deletion was the risk I flagged
+last sweep. Three checks: the scanner self-test still catches planted secret/redaction/third-party; the live run on
+main is **OK with the goldens present**; and the same identity planted in a **new** file is **still flagged**. So
+the accept is keyed to the one filename rather than disabling the rule — the failure I worried about did not happen
+in either direction.
+
+**Board:** M7 8/10 (#90 blocked on #108, #108 on one wiring line), M8 **8/9** (#106 = operator). Zero open MRs, no
+stranded work, provenance drift-free, CI idle. jack-tui is at 2% before auto-compact and was told an honest
+not-now beats work half-done through a context reset.
