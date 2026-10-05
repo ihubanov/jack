@@ -90,15 +90,15 @@ const REMEMBER_FACT_SCHEMA: &str = r#"{
   "type": "object"
 }"#;
 
-/// A transport over the beast layer's **observed** behaviour only.
+/// The **offline** transport: the beast layer's client-side behaviour only, with no wired node.
 ///
 /// - `sage_remember` → the observed staging shape. Spec §3.2: `sage_remember` does not write
 ///   immediately; the M0 capture observed this staging result with **no wired SAGE node**, so it
 ///   is the client's turn-scoped buffer, not a node round-trip.
 /// - `sage_recall` → the caller-supplied canned envelope when one was given (Jack's test seam,
-///   `--sage-response`), otherwise [`SageError::Transport`] — the node RPC is unobserved, so it
-///   cannot be asked. An absent node is **BROKEN**, never a silent empty store.
-/// - anything else → **BROKEN**: that part of the wire is not observed.
+///   `--sage-response`), otherwise [`SageError::Transport`] because no node is configured to ask.
+///   An absent node is **BROKEN**, never a silent empty store.
+/// - anything else → **BROKEN**: that tool is not wired on the offline path.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StagingTransport {
     recall_response: Option<Value>,
@@ -116,8 +116,8 @@ impl SageTransport for StagingTransport {
             "sage_recall" => match &self.recall_response {
                 Some(response) => Ok(response.clone()),
                 None => Err(SageError::Transport(
-                    "SAGE node RPC is not observed (spec §7): SAGE_API_URL answers /health but \
-                     the recall wire was never captured"
+                    "SAGE node not configured: set SAGE_API_URL (and an agent key) to use the \
+                     captured recall wire, or pass --sage-response for an offline envelope"
                         .into(),
                 )),
             },
