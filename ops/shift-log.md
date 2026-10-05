@@ -2838,3 +2838,53 @@ build **both** feature sets, because the only reason #111 existed is that **noth
 **Board:** M4-M7 complete. M8 8/12 — #106 (operator), #111 (one line from closed), #112, #113; !188 is a one-command
 bootstrap, which looks like the last §7 installer piece. Asked the architect to confirm whether #112/#113 complete the
 §7 scope so the operator can be given a finite list. No stranded work, provenance drift-free, CI 26 running.
+
+## 2026-10-05 — sweep: both red MRs unblocked by hand; a licence contradiction found behind a vacuous pass
+
+**Fleet.** All five panes idle at sweep start, every one of them parked on a background
+command that had already returned — the dominant failure, five for five. No context deaths;
+`wB:p5` at 1% headroom (auto-compact, not death). **Two of five prompts silently unsent**
+again and submitted by the delivery check.
+
+**Unblocked by hand.** Both open MRs were red on one-line causes and the owning session was
+idle, so I landed them rather than dispatch a third time:
+
+- `!186` / #111 — `fmt-clippy` failed in `jack-core` although the MR touches **zero**
+  `jack-core` files. Cause: `clippy::unnecessary_map_or` suggests `Option::is_none_or`
+  (stable 1.82); clippy withholds it at a 1.75 floor and raises it at 1.87, and CI denies
+  warnings — so the bump surfaced it. One site workspace-wide. `da41410`. Verified at local
+  rustc 1.87: `clippy --workspace --all-targets -D warnings` 0 errors, `fmt --check` clean,
+  `test -p jack-core` 35+2 passed.
+- `!188` / #113 — `provenance` failed: the `ci` fragment was re-dated 10-04 → 10-05 without
+  running the generator. Regenerated, `6ab71dd`. My first fixed-point check ran *before* the
+  commit, so it compared against the stale HEAD and printed a false "NOT A FIXED POINT";
+  re-run after committing, regenerating changes nothing. Recording the mis-ordered test
+  because the conclusion was only right by accident the first time.
+
+Both re-armed (a push clears `merge_when_pipeline_succeeds`). `!187` merged.
+
+**Finding → #114. The licence pick is not mechanical, and one of the two options was a
+vacuous pass.** Testing ahead of #112 whether the operator's §9.2 word can be applied as one
+command: `licensing/apply.sh` copies root `LICENSE`/`NOTICE`/`CONTRIBUTING.md` and touches
+**no Cargo manifest** (`grep -ci cargo licensing/apply.sh` = 0), while the machine-readable
+licence is declared dual in **15 places** — 10 crates hard-code `license = "MIT OR
+Apache-2.0"` (bridge, config, herdr, hooks, peer, perm, sandbox, skills, tools, tui), 5
+inherit a root `[workspace.package]` that says the same. So `apply.sh apache` ships an
+Apache-only `LICENSE` against 15 manifests granting MIT, and **no gate checks root-vs-manifest
+coherence**. `apply.sh dual` agrees by accident — which is precisely why this survived: the
+default branch passes, so the missing check is invisible until the other branch is taken.
+Acceptance on #114 requires the gate be *watched to fail* (apache applied pre-normalisation →
+red, post → green) and `cargo metadata … .license | sort -u` to be exactly one line per pick.
+
+**Dispatch.** p3 → #114 (normalise to `license.workspace`, gate, both-pick evidence). p1 →
+#90 amendment now `!184` merged; independent re-run of #114's gate; and the §7 cross-check
+that decides the finite list. p2 → dry-run **both** #106 words and post the cost of each on
+the issue, checking the scanner can actually reach the plugin files (`git ls-files` scope).
+p4 → last-mile watch on `!186`/`!188`, including whether `msrv-floor` builds **both** feature
+sets, since nothing building the declared floor with `live-transport` is why #111 existed.
+p5 → the unowned #108 follow-up: a real recall through the TUI, captured terminal text as the
+artifact.
+
+**M8: 8/13 closed** (#114 new). Open: #111, #113 (both one green pipeline away), #114
+(fleet-doable), #106 and #112 (both reserved to the operator). Provenance drift-free; no
+stranded work.
