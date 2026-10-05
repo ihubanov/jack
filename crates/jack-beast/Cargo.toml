@@ -15,6 +15,10 @@ description = "Jack's beast/SAGE client seam: recall/record, fitness, and the bo
 # The lifecycle event names this client is wired through (SESSION_START / USER_PROMPT_SUBMIT /
 # STOP). A path dep — jack-hooks is a leaf crate with no runtime of its own.
 jack-hooks = { path = "../jack-hooks" }
+# The client-level egress guard (#95/#109): the SAGE client DECLARES the hosts it requires
+# (its node + embedding endpoints) via `egress::check_allowing`, so the recall path's permission
+# is explicit rather than permitted by denylist-omission (spec sage-client.md §2.4).
+jack-sandbox.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
