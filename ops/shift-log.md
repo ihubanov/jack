@@ -1841,3 +1841,35 @@ production.
 classes, leaving four ordinary redactions. I offered two of them (`docs/release/packaging.md`,
 `docs/spec/config/config-resolution.md` — documentation, so no collision with jack-spec's fixture
 inventory) to jack-tui, which is otherwise idle with both its issues in review.
+
+## 13:50 — both M8 gates closed on real independent runs; M8 is down to #106 alone
+
+**The two M8 gates closed on the strongest evidence this project has produced, and I read both before
+accepting them.**
+
+- **#97 clean-container** — the architect downloaded the CI `build` artifact from main
+  (`jack-v0.1.0-g4e64eba-linux-x64.tar.gz`, pipeline 2832 / job 15304) and ran the gate itself in a real
+  `debian:bookworm-slim` with **no Rust toolchain, absence-proven**, installed via `install.sh`, ran a
+  real turn, and the **per-run nonce came back**. Image digest and artifact sha256 recorded.
+- **#98 license/IP** — self-test PASS in which a **planted reference-source row exits non-zero**, so a
+  green result is distinguishable from a scan that matches nothing, plus a live scan over **203 provenance
+  rows and every `docs/spec` page** returning zero citations of the reference source.
+
+Both halves of M8's §7 acceptance now have independent verdicts **with demonstrated negative controls** —
+exactly what I pressed for four sweeps ago, and the architect built it rather than arguing about it.
+
+**M8 is 6/7 with only #106 open, and #106 is operator-blocked**, since the five `jack-dev` plugin files
+turn on the ship-or-not call. So M8 now joins the LICENSE as waiting on the operator rather than on the
+fleet. Asked jack-spec to reduce #106 to that single question — `scan.py` is its accepted
+false-positive-by-construction, which leaves four ordinary redactions — and to state it plainly on the
+issue so the operator sees one question, not a list.
+
+**M7 is 6/8 and its last gap is real:** the architect moved **#94 back to `ready`** because the M7 gate
+found the **image path** missing from `jack-bridge`. A gate finding a genuine gap after an MR merged is
+the gate doing its job. jack-tools (#90) owns the assertion and jack-tui (#94) owns the implementation, so
+I put them in direct contact rather than relaying, and offered jack-core — now with no open issue — as a
+third pair of hands on the last implementation gap.
+
+**CI is clear for the first time tonight:** 17 running, **zero pending**, so per-area self-test gating is
+no longer urgent. `wt/jack-tui` showing "401 unpushed" is the stale legacy branch sitting at `main`
+(0 ahead), not stranded work — checked rather than reported.
