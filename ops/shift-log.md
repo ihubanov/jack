@@ -1378,3 +1378,41 @@ its own audit residuals: the secret/redaction scan of fixtures, and third-party 
 
 **Board:** M5 9/10, M6 5/9, M7 5/8, M8 1/6 with every M8 issue now in-review or in-progress — #100 has
 finally started.
+
+## 07:20 — jack-tui pushed: !129 carries a LIVE M5 capture, nine sweeps on
+
+**The M5 artifact is finally on a remote branch, and I verified it there rather than from a report.**
+`origin/jack-tui/78-tui-composer` is 2 ahead of main, its committed
+`docs/evidence/m5-author-run/jack-screen.txt` contains the composer needle, and **!129** is open. So
+the eight-sweep ambiguity — idle or blocked — resolved as "unpushed", and it is now pushed.
+
+**One mechanical step left, and I could give it exactly rather than as advice.** !129 is in conflict,
+29 behind, colliding on `report.md` and `README.md` — a direct consequence of the architect's own
+generated-report fix landing on main in between. The resolution is not a judgement call: rebase, keep
+**jack-tui's** two captures (main only has the stale zero-needle one), and **regenerate** `report.md`
+with the identical command the `m5-report` CI job runs:
+
+```
+python3 conformance/tools/side_by_side.py --report-only \
+  --ref-screen  docs/evidence/m5-author-run/reference-screen.txt \
+  --jack-screen docs/evidence/m5-author-run/jack-screen.txt \
+  --outfile     docs/evidence/m5-author-run/report.md
+```
+
+Hand-merging that file is precisely what CI now rejects. Once it lands, the report on main flips from
+**27 INVALID** to a live scoring with 1 GAP, and the architect's independent re-run of #78 becomes
+meaningful instead of a formality.
+
+**Propagated the pattern rather than the incident.** The `m5-report` drift job is the strongest idea
+in this repo — it turned a hand-written 24-PARITY report into an honest 27 INVALID over *identical*
+captures — and it generalises to any gate whose verdict is a committed file. Told jack-tools (#90) and
+jack-spec (#98) to generate and drift-check their gate reports the same way, and told the architect
+those two are the remaining candidates.
+
+**The reconciler is behaving correctly and is still invoked only by me:** this sweep `0 armed, 7
+skipped`, all already armed, and it correctly refused !129 — *"conflict — needs a rebase, not an
+arm"*. Still no schedule; asked the architect again for the `$CI_PIPELINE_SOURCE == "schedule"` job so
+I can attach the schedule.
+
+**Unanswered:** jack-core still holds six issues and has not answered my offer to move #103 or #104 to
+jack-tui. Asked again, in one line.
