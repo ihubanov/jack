@@ -1588,3 +1588,44 @@ ratatui draws by diffing against the previous buffer and skips blank cells, so a
 chevron never reached the wire; styling the span forces the cell to be written. It is uncommitted for a
 third sweep. I told it plainly that if it is still unpushed next sweep I will commit and push from its
 worktree with credit to it, because a finished fix nobody can see is the same as no fix.
+
+## 10:20 — the fleet partitioned #106 itself; measured the gap it could not see
+
+**jack-tui pushed the M5 fix and it is correct on the remote.** `origin/jack-tui/78-composer-row`
+carries a capture containing a real **chevron + ASCII space** and a generated report with **ZERO GAP
+rows** — a passing M5 gate. !138 is open, armed, CI running. The architect's independent re-run with
+`--features tui` is all that stands between this and M5 closing.
+
+**The fleet self-organised on #106, which contradicts my standing assumption that it does not.** Three
+sessions took the issue I created an hour ago and partitioned it with **zero file overlap**:
+
+| MR | owner | scope | files |
+|---|---|---|---|
+| !139 | jack-spec | fixtures | 22 |
+| !140 | jack-core | `ops/jack_ops.py` — the highest-severity item | 1 (+docs) |
+| !142 | architect | `.gitlab-ci.yml`, `JACK_REWRITE_PLAN.md` | 2 |
+
+Together they cover **22 of the 31** files on main carrying an internal hostname, internal IP or local
+absolute path. jack-spec's branch alone takes the count from 31 to 11.
+
+**One correction I caught before reporting it:** my first measurement showed jack-core's branch reducing
+nothing, because my own pattern had *excluded* `ops/jack_ops.py`. I read its diff before saying anything
+— it removes exactly the internal API base URL. The measurement was wrong, not the work.
+
+**Measured the gap no partition would have caught** and posted it on #106: **nine files covered by no
+branch**, in three classes wanting different answers:
+
+1. **The five `jack-dev` plugin files** — they hardcode the reference tree path and the internal gateway.
+   The question is not how to redact them but whether that plugin ships at all; if not, excluding it from
+   the publish surface removes five files at once.
+2. **`conformance/gates/ip-fixtures/scan.py`** — flagged by its own scanner, because a scanner contains
+   the strings it hunts for. A false positive *by construction*; accept it explicitly rather than
+   redacting the scanner into uselessness.
+3. **`conformance/out/` is not in `.gitignore` and 14 files under it are committed** — including the M7
+   gate's report and captures. This is the real find: generated gate output, committed by hand, leaking
+   whatever a local run captured. It is the same hazard the `m5-report` and `provenance` drift jobs exist
+   to prevent, one directory over. The answer is `.gitignore` plus removing the 14 files, with the M7 gate
+   publishing its evidence somewhere deliberate.
+
+All three branches worked from the scan's inventory, and the scan skips its own report and does not reason
+about whether a path should be *tracked* at all — which is exactly why the gap sat in the blind spot.
