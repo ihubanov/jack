@@ -1629,3 +1629,44 @@ branch**, in three classes wanting different answers:
 
 All three branches worked from the scan's inventory, and the scan skips its own report and does not reason
 about whether a path should be *tracked* at all — which is exactly why the gap sat in the blind spot.
+
+## 10:50 — M5 shows 11/11 but its GATE was closed by a commit keyword, not by the re-run
+
+**I did not notify the operator of M5 completion, and the reason is the finding of this sweep.** The
+board reads M5 11/11. The gate issue #78 did not close on a verdict:
+
+```
+02:13:44  HUMAN (architect): "AUTHORITATIVE RE-RUN ... FAIL, 1 GAP — #78 stays OPEN"
+03:35:09  SYSTEM: "mentioned in commit 3fb4b3c"   (the !138 merge)
+03:35:10  closed_at                                — one second later
+```
+
+The last **human** verdict on #78 is still the FAIL. No note records an independent re-run on post-!138
+`main`, and the architect's own pane said that re-run was *still running* when the issue closed. So the
+two-party requirement — "re-run independently by the architect" — has **no recorded verdict**, while the
+milestone reads complete.
+
+**The mechanism, measured rather than guessed.** !138's *description* honours plan §10 line 402
+(*"`Relates to #N` — never `Closes #N`"*) and says `Relates to #78`. The generated **merge commit** says:
+
+```
+fix(tui): composer row flips the last M5 GAP — gate PASSES (#78)
+Closes #78
+```
+
+So the rule is obeyed where authors write and defeated where GitLab generates. Every remaining gate —
+M7 #90, M8 #97, #98 — can be auto-closed by its own feature MR. I warned each gate owner to check their
+gate is still open after any of their MRs merges, and asked the architect to find whether the cause is
+the project merge-commit template or the instance `issue_closing_pattern`.
+
+**The artifact does look like a genuine pass, which is why this is a process failure and not a false
+one:** `main`'s committed report is **25 PARITY, 0 GAP, 0 INVALID**, and I verified it is non-forgeable —
+regenerating from the two captures reproduces the committed file byte-for-byte with `rc=0`. But that is
+the **author's** run. The entire point of two-party is that the author passing is not the verdict.
+Suggested resolution on the issue: run it, record it, and the closure becomes correct retroactively.
+
+**Also this sweep:** jack-tools' !144 (M7 evidence — raw gitignored, public redacted) is the right answer
+to the `conformance/out/` finding, so that class is settled. jack-spec had reported "nothing claimable",
+so it now owns the two #106 classes needing judgement: accepting `scan.py` as a false positive *by
+construction*, and preparing both answers to the plugin ship-or-not decision so the operator's call is
+one word. Six MRs open, all armed, none aged past 31 minutes.
