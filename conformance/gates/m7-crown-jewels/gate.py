@@ -222,9 +222,12 @@ def render_report(results: list[tuple[str, str, str]], meta: dict) -> str:
         "- **Negative path:** a signed recall against a store that was never written is asserted "
         "**at the recall step** (`recall returned no record … empty result`), not on a transport "
         "error; the self-test asserts the recall branch was **reached**.",
-        "- **Contingency:** a recall PASS rests on the embed host being permitted **by omission** "
-        "(the reproduced guard is a denylist with **no allow-list**); it is protected only once the "
-        "recall client declares its host via `egress::check_allowing(url, [host])` (spec §2.4).",
+        "- **Allow is EXPLICIT (not by omission):** the recall client declares its host via "
+        "`egress::check_allowing(url, [node_host, embed_host])` before every outbound SAGE request, "
+        "so the embed endpoint is permitted **explicitly** rather than only because nothing "
+        "denylists it (spec §2.4). The denylist still wins, so a future tightening surfaces as a "
+        "reasoned egress refusal, not a silent SAGE outage. (Retires the earlier by-omission "
+        "contingency.)",
         "- **Not covered:** adaptive mid-turn recall injection; verification overlay / judge; board "
         "curator; parallel workers; the `hunch` vision protocol; the document (PDF) bridge.",
     ]

@@ -121,14 +121,15 @@ gate's input (#107).
 - **Both requests are signed** (`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`). A recall
   against a **store that was never written** is still a **fully signed request**, so the negative
   case asserts on the **empty RESULT** (probe absent), **not** on a transport failure.
-- **A recall PASS is contingent on the embed host being permitted *explicitly*, not by omission.**
-  The reproduced guard is a denylist with **no allow-list**, so an embed host is `Allowed` only
-  until the denylist is tightened — which would break recall **silently** and read as a SAGE
-  outage. The recall client must **declare** its embed host via
-  `egress::check_allowing(url, [host])` (`crates/jack-sandbox/src/egress.rs`; spec
-  `beast/sage-client.md` §2.4 — a spec'd Jack choice beyond the observed contract). Until #108 wires
-  that call, check 2's eventual PASS rests on permission-by-omission, and the gate records that as a
-  **contingency** rather than resting on it.
+- **The embed host is permitted *explicitly*, not by omission (caveat retired).** The reproduced
+  guard is a denylist with **no allow-list**, so an embed host would be `Allowed` only until the
+  denylist tightened — which would break recall **silently** and read as a SAGE outage. That is no
+  longer the case: the recall client now **declares** its host via
+  `egress::check_allowing(url, [node_host, embed_host])` before every outbound SAGE request
+  (`crates/jack-beast/src/wire.rs`; guard in `crates/jack-sandbox/src/egress.rs`; spec
+  `beast/sage-client.md` §2.4). The denylist still wins, so a future tightening surfaces as a
+  **reasoned egress refusal**, not a silent outage. The earlier *by-omission* contingency is
+  therefore **retired** on `main`.
 
 ## NOT COVERED (explicit)
 

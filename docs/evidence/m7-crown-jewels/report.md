@@ -4,8 +4,8 @@
 > drifts from them. Never hand-assembled.
 
 - jack: `target/debug/jack`
-- tree commit: `117ab5681a633e899690ff6c78ef4de111448f3d` (the exact tree these runs saw)
-- toolchain: `rustc 1.96.1 (cargo +1.96.1; live-transport needs >=1.88, Cargo.toml declares 1.75 - #111)` (the rustc the binary was built with; `live-transport` needs >= 1.88 while Cargo.toml declares 1.75 — issue #111)
+- tree commit: `572aa2f167bfd2393f9f9d17030d7a7956ce0e5a` (the exact tree these runs saw)
+- toolchain: `rustc 1.96.1 (cargo +1.96.1; live-transport needs >=1.88 until #111 lands, Cargo.toml declares 1.75)` (the rustc the binary was built with; `live-transport` needs >= 1.88 while Cargo.toml declares 1.75 — issue #111)
 - gateway: `<gateway>`
 - SAGE: `<sage>` (up=True)
 
@@ -22,7 +22,7 @@ summary: PASS=4 FAIL=0 BLOCKED=0 INVALID=0
 
 ## Bounds (generated)
 
-- **Bound to tree** `117ab5681a633e899690ff6c78ef4de111448f3d` — this verdict attests the behaviour observed at that commit, not a lesser or later tree.
+- **Bound to tree** `572aa2f167bfd2393f9f9d17030d7a7956ce0e5a` — this verdict attests the behaviour observed at that commit, not a lesser or later tree.
 - **Negative path:** a signed recall against a store that was never written is asserted **at the recall step** (`recall returned no record … empty result`), not on a transport error; the self-test asserts the recall branch was **reached**.
-- **Contingency:** a recall PASS rests on the embed host being permitted **by omission** (the reproduced guard is a denylist with **no allow-list**); it is protected only once the recall client declares its host via `egress::check_allowing(url, [host])` (spec §2.4).
+- **Allow is EXPLICIT (not by omission):** the recall client declares its host via `egress::check_allowing(url, [node_host, embed_host])` before every outbound SAGE request, so the embed endpoint is permitted **explicitly** rather than only because nothing denylists it (spec §2.4). The denylist still wins, so a future tightening surfaces as a reasoned egress refusal, not a silent SAGE outage. (Retires the earlier by-omission contingency.)
 - **Not covered:** adaptive mid-turn recall injection; verification overlay / judge; board curator; parallel workers; the `hunch` vision protocol; the document (PDF) bridge.
