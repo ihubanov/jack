@@ -1275,3 +1275,41 @@ generated, CI-verified artifact — after which a hand-made report cannot land a
 architect) and #98/#101 (jack-spec) — all three flagged to their owners. !120 is in conflict at 12
 minutes; told jack-tools to resolve it now, since three MRs have rotted into conflicts here purely by
 waiting.
+
+## 05:50 — the M5 renderer fix WORKS; the remaining gap is now characterised to two characters
+
+**jack-tui's composer fix did it, and the gate reported it honestly in both directions.** I read its
+own run output in `conformance/out/m5/` rather than its summary:
+
+```
+jack capture: needles=1  is_live=True     (was 0 / False every sweep since)
+report:       24 PARITY   1 GAP   4 UNCOVERED   (GAP was 2)
+```
+
+So the capture is live for the first time, `keys/shortcuts-hint` flipped to parity, and the gate
+neither hid the progress nor inflated it. **But the result is sitting in an untracked
+`conformance/out/` directory while the session idles on a background command that already returned** —
+the same last-mile stall, this time holding the one artifact M5 has waited six sweeps for.
+
+**The single remaining GAP is now pinned to two characters.** The checklist needle for
+`main/composer-prompt` is `"❯ "` — chevron *followed by a space*. Comparing the captures directly:
+
+```
+reference:  '❯\xa0 \n'        -> an empty composer INPUT ROW of its own
+jack:       '❯?forshortcuts'  -> chevron concatenated onto the status row
+```
+
+Jack has no composer line at all; it glues the chevron to the shortcuts hint. That is a small,
+concrete renderer fix, and I gave jack-tui the exact bytes rather than a hypothesis — worth noting
+because the gate's own NOT-COVERED list warns that the stripped renderer loses inter-span spacing, so
+"lost space in capture" was the plausible wrong answer. The reference's spacing survives the same
+pipeline, which rules it out.
+
+**Carried the demonstration, not the lecture, to the other gate owners.** jack-tools (#90) and
+jack-spec (#98) were both told what jack-tui's run just proved: a gate that can move from FALSE to
+TRUE is worth running, and a check never seen to fail cannot show movement at all — jack-spec's
+169-of-169 clean result is still indistinguishable from a pattern that matches nothing.
+
+**Board:** M7 jumped to **5/7** (#93 and #102 merged). M6 5/8, M8 1/6 with jack-spec now the M8
+critical path, since #98 and #101 are the only unstarted issues left. !112 had aged to 75 minutes
+unarmed — armed; only one MR needed it this sweep, down from four.
