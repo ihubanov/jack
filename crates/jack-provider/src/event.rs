@@ -47,10 +47,17 @@ pub enum ContentBlock {
     ToolResult {
         /// Id of the [`ContentBlock::ToolUse`] this answers.
         tool_use_id: String,
-        /// The result payload: a plain string, or an array of content blocks -- the Anthropic
-        /// wire accepts either (section 2). The array form carries non-text blocks (e.g. a Read
-        /// tool's as-is `image` block, #94); a string stays a string.
+        /// The result payload the **model** receives: a plain string, or an array of content
+        /// blocks -- the Anthropic wire accepts either (section 2). The array form carries
+        /// non-text blocks (e.g. a Read tool's as-is `image` block, #94); a string stays a string.
         content: serde_json::Value,
+        /// **Transcript-only** payload, never sent to the model: a document Read's binary
+        /// `{"type":"pdf","file":{…}}` block. The transcript keeps it (so `--resume` replays what
+        /// happened) while the wire carries only [`Self::content`]; the single place that projects
+        /// it off the request is the wire adapter's block encoder (#107). `None` for ordinary
+        /// results, whose wire content is also their transcript content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_use_result: Option<serde_json::Value>,
         /// Whether the tool reported failure.
         is_error: bool,
     },

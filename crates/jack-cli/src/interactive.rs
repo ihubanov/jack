@@ -280,6 +280,7 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
                         tool_use_id,
                         content,
                         is_error,
+                        ..
                     } = block
                     {
                         let outcome = if *is_error {

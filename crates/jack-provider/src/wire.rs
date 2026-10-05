@@ -127,6 +127,10 @@ fn block_json(block: &ContentBlock) -> Value {
         ContentBlock::ToolResult {
             tool_use_id,
             content,
+            // THE SEND SITE (#107): this is the one and only place the request stops being the
+            // transcript. `tool_use_result` (a document Read's binary block) is deliberately
+            // *not* copied here, so it can never reach the model. The transcript keeps it.
+            tool_use_result: _,
             is_error,
         } => json!({
             "type": "tool_result",
@@ -548,6 +552,7 @@ mod tests {
                     content: vec![ContentBlock::ToolResult {
                         tool_use_id: "t1".into(),
                         content: json!("plain text"),
+                        tool_use_result: None,
                         is_error: false,
                     }],
                 },
@@ -556,6 +561,7 @@ mod tests {
                     content: vec![ContentBlock::ToolResult {
                         tool_use_id: "t2".into(),
                         content: json!([image.clone()]),
+                        tool_use_result: None,
                         is_error: false,
                     }],
                 },
@@ -575,6 +581,45 @@ mod tests {
             body["messages"][1]["content"][0]["content"],
             json!([image]),
             "an image tool_result must serialize as a content-block array"
+        );
+    }
+
+    #[test]
+    fn tool_use_result_is_stripped_at_the_send_site() {
+        // #107: the document Read's binary lives in `tool_use_result` (transcript-only). The
+        // request body must carry the short string and must NOT carry the block -- this block
+        // encoder is the single place that projects it off the wire.
+        let pdf = json!({
+            "type": "pdf",
+            "file": { "filePath": "/w/d.pdf", "base64": "JVBERi0xLjQ=" }
+        });
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: json!("PDF file read: /w/d.pdf (8 bytes)"),
+                    tool_use_result: Some(json!([pdf.clone()])),
+                    is_error: false,
+                }],
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
+        assert_eq!(
+            body["messages"][0]["content"][0]["content"],
+            json!("PDF file read: /w/d.pdf (8 bytes)"),
+            "the model must receive the short document result"
+        );
+        let serialized = body["messages"][0]["content"][0].to_string();
+        assert!(
+            !serialized.contains("tool_use_result") && !serialized.contains("base64"),
+            "the pdf block must never reach the wire, got {serialized}"
         );
     }
 
