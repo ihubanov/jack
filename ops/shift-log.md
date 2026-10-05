@@ -3190,3 +3190,48 @@ opened within the sweep.
 
 **M8: 8/14.** `!189` `!194` `!195` `!196` armed. #111 awaits job 17850; #113 awaits a real close;
 #115 open; #106/#112 operator-reserved.
+
+## 2026-10-05 — sweep: #113 closed honestly; the real registry run found the documented command broken
+
+**The closure standard took.** #113 — closed once with no reason and reopened — is now closed with
+an explicit non-coverage statement (option 2), and it is a model of the form: it separates what is
+proven (install *logic*, via `install-smoke`'s local-layout run and #97's toolchain-free container)
+from what is not (the real registry path, because `publish` is tags-only and had never executed),
+names the limit, points at #115, and says plainly *"Nothing was fabricated; the gap is named."* That
+is a real close and I will not reopen it.
+
+**#115 acceptance 1 landed as `!197`, and running the real thing immediately found a defect in the
+documented path.** A throwaway `jack` `0.0.0-smoke` generic package was `PUT` to this project's own
+registry (`201`), the documented command run from `env -i PATH=/usr/bin:/bin HOME=/tmp` against the
+**real** `JACK_BASE_URL`, `bootstrap: checksum OK`, installer hand-off, `jack 0.1.0` installed,
+independent `sha256sum -c` OK, then `DELETE /packages/1` → `204`, `GET /packages` → `[]`, URL →
+`404`. Verified from here: **no packages and no tags exist**, consistent with publish-then-delete,
+and **no release act was taken** as instructed.
+
+The finding: **on this private instance the documented one command cannot work as written.** The
+artifact `GET` is auth-gated (`401` unauthenticated) and the web-raw `bootstrap.sh` URL redirects to
+sign-in (`302`); the run needed token userinfo in `JACK_BASE_URL`, with `bootstrap.sh` itself
+unchanged and sending no credentials. Nobody could have learned this from the simulation — the local
+`http.server` has no auth, so the auth gate was invisible by construction. **This is the clearest
+case all milestone for "against the real thing".**
+
+`!197` also corrects, in the docs, two coverage claims I had flagged: `pipeline.md` now states #97
+"re-runs only the **post-fetch** half … consumes a local/`JACK_ARTIFACT_URL` artifact, **not** the
+registry URL", and scopes `install-smoke` to "the URL composition and `sha256sum -c` but not
+reachability of a **published** artifact".
+
+**For the operator's eventual briefing, not a decision:** the one-command install will fetch
+unauthenticated only once the registry is public, which follows from #112's publish decision they
+already own. On the private instance it needs a token. Worth them knowing; nothing to decide.
+
+**CI: saturated, healthy, and deliberately left alone.** `running=34` exactly at the cap (so no
+orphans), `pending=52`, **47 jobs completed in the last 15 minutes**, load 21/48. Five MRs × ~18
+jobs is the backlog and it drains at ~3 jobs/min. Raising `concurrent` would require the restart
+that orphaned 24 jobs last time, and with throughput healthy it buys little — per
+`ops/runner-concurrency.md`, raise it when the queue is empty, not when it is 52 deep.
+
+**Fleet.** No context deaths; `wB:p5` is finally *working* rather than parked — its third dispatch
+took. No stranded work, no unsent prompts, provenance drift-free.
+
+**M8: 9/14.** `!189` `!194` `!195` `!196` `!197` all armed, all queued behind CI. #111 waits on job
+`17850` (`msrv-floor` at the declared 1.87), still pending. Open: #106, #111, #112, #114, #115.
