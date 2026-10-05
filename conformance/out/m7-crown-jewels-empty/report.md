@@ -1,7 +1,9 @@
 # M7 crown-jewels gate — generated report (#90)
 
-- generated: 2026-10-05T01:11:10.276683+00:00
-- jack: `/tmp/tmp.N96kEZqwMn/jack`
+> Generated from the committed captures by `gate.py --report-only`; CI fails if this file
+> drifts from them. Never hand-assembled.
+
+- jack: `/tmp/tmp.UM2d1DPnHT/jack`
 - gateway: `http://127.0.0.1:1`
 - SAGE: `http://127.0.0.1:1/health` (up=False)
 
