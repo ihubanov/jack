@@ -324,6 +324,13 @@ build:
   extends: .cargo-job
   stage: build
   script:
+    # SHIPPED libc is musl-static (M8 decision, #99): `ops/release.sh` defaults to
+    # x86_64-unknown-linux-musl. That needs the rust target plus a musl C cross-compiler for
+    # `ring`'s C/asm (`musl-gcc`). apt honors the proxy exported by default.before_script.
+    - |
+      rustup target add x86_64-unknown-linux-musl
+      apt-get update -qq
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq musl-tools
     - bash ops/release.sh --out dist
   artifacts:
     # Scope to the tarball + digest, not the release tree — `target/release/` grew past the
@@ -355,6 +362,14 @@ install-smoke:
     # other outcome (a real dynamic executable) fails the job.
     - 'out=$(ldd /tmp/jack-smoke/bin/jack 2>&1 || true); echo "install-smoke $out"'
     - echo "$out" | grep -qE 'not a dynamic executable|statically linked'
+    # Self-contained check: a glibc-static binary would contain libnss_*/ld-linux; the shipped
+    # musl artifact must not. This is what distinguishes "truly static" from "glibc static".
+    - |
+      if grep -qaE 'libnss_|ld-linux' /tmp/jack-smoke/bin/jack; then
+        echo "install-smoke FAIL: binary references glibc NSS/ld-linux (not musl-static)"
+        exit 1
+      fi
+      echo "install-smoke: no glibc NSS/ld-linux reference (musl-static)"
 
 # Publish the release artifact to the generic package registry on a tag (#100) — the "one
 # artifact" a consumer installs from, versioned by the tag, fetchable by URL:

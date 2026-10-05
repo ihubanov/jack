@@ -5,16 +5,18 @@
 # to the GitLab generic package registry.
 #
 # Static link, two supported routes (they are NOT equivalent):
-#   * x86_64-unknown-linux-gnu with `-C target-feature=+crt-static` (default) — GLIBC-STATIC:
-#     no PT_INTERP, so it starts with no loader, but glibc still dlopen()s the host's matching
-#     NSS/gconv objects (libnss_*.so.2) for hostname resolution and iconv. Needs only the HOST
-#     C compiler, so it works on the stock `rust:1-bookworm` runner with no extra packages.
-#   * x86_64-unknown-linux-musl — SELF-CONTAINED: musl has its own resolver/iconv and never
-#     dlopen()s NSS. Needs a musl C cross-compiler (`musl-tools`) for `ring`'s C/asm; pass
-#     `--target x86_64-unknown-linux-musl` once that is installed.
+#   * x86_64-unknown-linux-musl (DEFAULT, the SHIPPED artifact per the M8 decision) —
+#     SELF-CONTAINED: musl has its own resolver/iconv and never dlopen()s NSS, so the binary
+#     references no host shared object at all (`libnss_*`/`ld-linux` absent). Needs a musl C
+#     cross-compiler (`musl-tools` / `x86_64-linux-musl-gcc`) for `ring`'s C/asm, and the
+#     target added (`rustup target add x86_64-unknown-linux-musl`).
+#   * x86_64-unknown-linux-gnu with `-C target-feature=+crt-static` — GLIBC-STATIC, kept as a
+#     NON-DEFAULT option: no PT_INTERP, so it starts with no loader, but glibc still dlopen()s
+#     the host's matching NSS/gconv objects (libnss_*.so.2) for hostname resolution and iconv,
+#     so it is not portably static. Needs only the HOST C compiler.
 # Either way `ldd`/`file` report a statically-linked executable and it runs with no interpreter
-# and no Rust toolchain on the host. libc is NOT pinned by the M8 spec — see
-# docs/release/packaging.md §1.2/§5.
+# and no Rust toolchain on the host. The musl route is additionally asserted to carry no glibc
+# NSS/ld-linux reference. See docs/release/packaging.md §1.2.
 #
 # Usage:
 #   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256]
@@ -31,7 +33,9 @@ cd "$(dirname "$0")/.."
 ROOT=$PWD
 
 VERSION="${CI_COMMIT_TAG:-}"
-TRIPLE="x86_64-unknown-linux-gnu"
+# SHIPPED default: musl-static (M8 decision, #99). Override with --target x86_64-unknown-linux-gnu
+# for the non-default glibc-static route.
+TRIPLE="x86_64-unknown-linux-musl"
 OUT="$ROOT/dist"
 DO_SHA=1
 
@@ -44,7 +48,7 @@ while [ $# -gt 0 ]; do
         --out)      OUT=$2; shift 2 ;;
         --out=*)    OUT=${1#*=}; shift ;;
         --no-sha256) DO_SHA=0; shift ;;
-        -h|--help)  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "release: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -60,7 +64,16 @@ BINARY="target/${TRIPLE}/release/jack"
 BUILD_FLAGS=(--release --workspace --all-features --target "$TRIPLE")
 RUSTFLAGS_EXTRA=""
 case "$TRIPLE" in
-    *-musl) ;;                                   # musl targets link statically by default
+    *-musl)
+        # musl targets link statically by default. cc-rs (ring's C/asm) looks for the exact
+        # `<triple>-gcc` name; Debian's musl-tools ships it as plain `musl-gcc`, so point
+        # cc-rs at that when the triple-named wrapper is absent.
+        if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1 \
+           && command -v musl-gcc >/dev/null 2>&1; then
+            export CC_x86_64_unknown_linux_musl=musl-gcc
+            echo "release: C cross-compiler -> musl-gcc"
+        fi
+        ;;
     *)      RUSTFLAGS_EXTRA="-C target-feature=+crt-static" ;;
 esac
 # $CARGO may carry a toolchain selector (e.g. `CARGO="cargo +1.96.1"`); word-split on purpose
@@ -98,6 +111,18 @@ elif command -v ldd >/dev/null 2>&1; then
 else
     echo "release: WARNING: neither readelf nor ldd present — static linkage unverified" >&2
 fi
+
+# The shipped (musl) artifact must be SELF-CONTAINED, not merely interpreter-less: a
+# glibc-static binary passes the PT_INTERP gate yet still references libnss_* / ld-linux.
+# Fail if the musl build carries those — that would mean it is not really the musl route.
+case "$TRIPLE" in
+    *-musl)
+        if grep -qaE 'libnss_|ld-linux' "$BINARY"; then
+            echo "release: ERROR: musl target but $BINARY references glibc NSS/ld-linux — not self-contained" >&2
+            exit 1
+        fi
+        ;;
+esac
 
 # --- stage ----------------------------------------------------------------------------
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/jack-release.XXXXXX")
