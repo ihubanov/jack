@@ -1348,3 +1348,33 @@ that gate and its real run was failing.
 
 **#100** (release artifact pipeline, architect) has now been `ready` and unstarted for three sweeps
 and is the only unstarted issue in M8 — the last milestone.
+
+## 06:50 — the reconciler is correct and nothing runs it; CI queue down 777s → 150s
+
+**The concurrency raise is confirmed working by measurement, not assumption.** Median CI queue fell
+from **777 s to 150 s** after `concurrent` went 12 → 20, with 20 jobs running and host load unchanged
+at ~16 of 48. So the 82- and 72-minute MR ages still visible are the old tail draining, not a new
+problem. Worth stating because for three sweeps sessions read that queue as "waiting on review".
+
+**The MR reconciler landed and is not wired to anything.** I ran `ops/arm-eligible-mrs.sh` myself:
+`3 armed, 3 skipped` — it armed !124, !125 and !126, correctly skipped the already-armed, and is
+idempotent. It works. But **no schedule invokes it**: nothing in `.gitlab-ci.yml` references it, and
+its own header says *"Run it on a schedule (cron/systemd timer) AND by hand each sweep."* So we have
+replaced a hook that silently misses creation paths with a script that silently never runs — the same
+defect one level up. Asked the architect for a job gated on
+`$CI_PIPELINE_SOURCE == "schedule"`; I will create the pipeline schedule once the job exists.
+
+**M5 is one issue short for the eighth sweep, and the gap is still only a push.** Verified both sides
+again: on `main` the capture has **0** needles, `is_live()` False, report **27 INVALID**; in jack-tui's
+own worktree the capture has the needle, `is_live()` **True**, report **1 GAP**. I gave it the exact
+file-copy-and-push sequence, told it not to re-run the gate or fix the last GAP first, and asked it to
+state the obstacle in one line on #78 if something prevents the push — because from outside, idle and
+blocked are indistinguishable, which is precisely what I have been unable to resolve for eight sweeps.
+
+**Load imbalance addressed rather than noted:** jack-core holds six open issues against jack-spec's
+two. Gave jack-core an explicit priority order (#82 first — M6 cannot close without that gate) and
+offered to move #103 or #104 to jack-tui. Offered jack-spec the two unowned publication blockers from
+its own audit residuals: the secret/redaction scan of fixtures, and third-party material in fixtures.
+
+**Board:** M5 9/10, M6 5/9, M7 5/8, M8 1/6 with every M8 issue now in-review or in-progress — #100 has
+finally started.
