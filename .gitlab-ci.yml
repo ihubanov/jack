@@ -255,6 +255,19 @@ test:
   script:
     - cargo test --workspace
 
+# MSRV floor (#111). A declared `rust-version` is only true if a job BUILDS ON IT — CI's default
+# image is newer than the floor, so it cannot see a >floor transitive (that is exactly how #111
+# survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins the
+# floor and builds BOTH feature sets, so the next regression fails CI instead of waiting for
+# someone to run the binary. The declared NUMBER is operator-reserved; this job enforces it.
+msrv-floor:
+  stage: test
+  image: rust:1.87-bookworm
+  script:
+    - rustc --version | grep -q '1\.87' || { echo "msrv-floor image is not 1.87 — fix the image tag"; exit 1; }
+    - cargo build -p jack-cli
+    - cargo build -p jack-cli --features live-transport
+
 # Feature-gated build (#27): the live HTTP transport pulls reqwest+rustls, whose tree needs
 # rustc >= 1.88 — heavier than the workspace's declared 1.75 floor and the local default
 # toolchain (1.87). So it lives behind a `live-transport` feature: the core stays dep-light
