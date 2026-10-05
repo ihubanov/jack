@@ -108,9 +108,12 @@ Recall is **two round-trips**: the query is **vectorised before it is searched**
 - Jack ships recall that **silently cannot work wherever this endpoint is absent** unless it (a) reads
   its own embed-endpoint env, and (b) **fails loudly** when it is unset/unreachable (the #106 rule —
   never a placeholder the code actually uses).
-- The **egress guard must permit** this endpoint — it is an external service on the recall path,
-  distinct from the model gateway. A denylist that omits it, or a default-deny egress posture, breaks
-  recall.
+- **The egress guard must EXPLICITLY allow this endpoint — today it is permitted only by omission.**
+  Observed (jack-tui, real check against `jack_sandbox::egress::check` @ `e10e8d9`): the guard returns
+  `Allowed` for the embed URLs via a **default fall-through — there is no allow branch**, so
+  "permitted" is currently the *absence of a deny*. A later denylist tightening would silently break
+  recall and present as a **SAGE outage, not an egress-policy change**. Jack must add an **explicit
+  allow entry at the SAGE call site**, not rely on the denylist not covering it.
 - The **M7 gate must account for it**: a recall check that passes only because the embed endpoint
   happened to be up is a pass on an incidental, not on the capability. Declare it a **dependency**.
 
