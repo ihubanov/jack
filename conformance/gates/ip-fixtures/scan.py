@@ -38,7 +38,7 @@ CATS = [
     ("REDACTION", re.compile(
         r"/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./-]+|"
         r"\b(?:10|172|192\.168)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|"
-        r"[A-Za-z0-9.-]*infosec-consult\.com|gl-dcnf")),
+        r"[A-Za-z0-9.-]*infosec-consult\.com|gl-dcnf|dreamteam%2Fjack")),
     ("THIRD-PARTY", re.compile(
         # a captured third-party HTML BODY. Prose that merely NAMES a page (e.g. a spec line
         # describing the observed "Example Domain" response) is not the material itself.
