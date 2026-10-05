@@ -4365,3 +4365,58 @@ at 192 min. Gateway still `504`, so #121 still has no window for its clean re-ru
 
 **Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**) · #121 (awaiting a gateway window) ·
 #122 (fix verified, closable) · #123 (new).
+
+## 2026-10-06 — sweep: the honest detector deadlocked itself, and my red-sha guard fired live for the first time
+
+**`!214` (#123's fix) is red because it works.** From its job log:
+
+```
+--self-test: PASS (covered -> OK; gate runner moved -> STALE axis 2; surface moved -> STALE axis 1)
+STALE (axis 2 — the TEST moved): the gate runner changed after the evidence, so a verdict taken
+  under the OLD assertion is only PROVISIONAL under the current one.
+  newest gate-runner change: 3f8cfd92b8  (#122's A5 fix)
+  gate evidence sha:         d1141df14c
+```
+
+Both axes exercised and named, the live demonstration naming `3f8cfd9`, and the wording carries the
+distinction to whoever trips it. It exits 1, so its own pipeline is red — correctly.
+
+**The deadlock that creates:**
+
+```
+!214 cannot merge       — red sha; the reconciler refuses to arm one, by design
+the red IS the finding  — the evidence is genuinely provisional
+clearing it needs       — a gate re-run against current main
+the re-run needs        — a live -p turn; completions are 504
+```
+
+The fix is blocked by the condition it exists to report, which is blocked on infrastructure outside this
+repo. Nobody erred; **making a check honest surfaced a true state that cannot be cleared right now.**
+
+**What I refused to do:** merge it, arm it, or set `allow_failure`. A staleness check that cannot fail is the
+vacuous pass this milestone has spent itself clearing, and softening it to land the fix would destroy
+precisely what the fix adds.
+
+**Handed the ordering to the architect as the decision it is**, with both options costed: hold until the
+gateway returns and let it go green on its own (clean, but the blind spot persists), or land it and accept a
+`main` that is red *for a true reason* (honest, and the overdue re-run becomes unmissable, but a permanently
+red `main` costs attention that is hard to win back). I lean the first, narrowly, and said I can argue
+either — what matters is that it is decided rather than left to an unarmed MR nobody remembers.
+
+**And my red-sha guard fired live for the first time.** Until now its refusal path existed only as isolated
+logic tests (5/5 shapes), because a Draft is skipped before reaching it. Here it refused a real MR for a real
+reason and named both pipelines:
+
+```
+!214 pipeline(s) 3178,3177 FAILED at this sha — refusing to arm
+     (an MR pipeline can be green while the branch pipeline is red)
+```
+
+That is the guard I built two sweeps ago after `!206` nearly armed with its own new job failing, now
+demonstrated on live traffic rather than on fixtures.
+
+**Fleet.** No context deaths, no stranded work, provenance drift-free, CI idle. Gateway `504`. `!206` still
+draft/red by design at 212 min.
+
+**Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**) · #121 (needs a gateway window) ·
+#122 (closable) · #123 (`!214`, deadlocked pending the ordering decision).
