@@ -2018,3 +2018,36 @@ only after a failed attempt.
 sits open at `state::ready`, so I asked the architect to close it or say what remains — and warned jack-tui
 not to conflate the image path (wired) with the document path (a PDF read still returned raw bytes in
 jack-core's run). Leaks at 7, provenance drift-free, CI 26 running / 12 pending.
+
+## 16:20 — the reconciler gave up permanently on a transient refusal; nearly shipped the wrong fix
+
+**Two MRs had been silently excluded from auto-merge.** !159 and !161 were declined with
+`405 Method Not Allowed` while GitLab was still computing mergeability, then reached
+`detailed_merge_status=mergeable` minutes later and **sat unarmed** — the single attempt had been given
+up on, and nothing retried. Because the reconciler only runs when invoked, a refusal at the wrong moment
+means that MR never auto-merges at all. I armed both by hand and fixed the retry.
+
+I had dismissed the same 405 last sweep as "transient, not a defect". It *was* transient; the defect was
+that the reconciler treated a transient condition as final. Declining loudly is right — declining
+permanently is not.
+
+**And I nearly shipped the wrong fix, which is the more useful part.** My first version gated the retry on
+the error text containing `405`. Testing it against a real refusal:
+
+```
+PUT .../merge_requests/138/merge  ->  {"message": "Branch cannot be merged"}
+  "405" in message?  False
+```
+
+`arm()` never captures the HTTP status code, so one refusal shape carries `"405 Method Not Allowed"` in the
+message and another carries `"Branch cannot be merged"` with no code at all. String-matching would have
+caught one and missed the other — a retry that looks correct and silently does nothing for half the cases,
+which is precisely the failure family I have been cataloguing all night. Rewrote it to key on the MR's own
+`detailed_merge_status == "checking"`, the actual transient condition, bounded to three extra attempts.
+
+Verified three ways rather than assumed: the embedded python compiles, a live run reports 5 of 5 already
+armed, and the fail-loud path still fires when no API base can be resolved.
+
+**Board:** M7 6/9, M8 6/8 — open: #90 (gate), #94, #108, #106, #107. All five MRs armed. jack-spec is on
+`jack-spec/108-sage-wire`, so the SAGE RPC capture is under way. #94's work is on main while the issue sits
+at `state::ready`; asked the architect to close it or say what remains. Leaks 7, provenance drift-free.
