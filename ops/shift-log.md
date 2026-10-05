@@ -3458,3 +3458,50 @@ that one properly: pipeline 3098 has **7 jobs including `build`** (correct — t
 token while still discussing skip-ci in rephrased prose, and the reconciler's guard finds nothing
 to refuse across all four armed MRs. The right resolution: a poisoned message is cheaper to
 abandon than to amend.
+
+## 2026-10-05 — sweep: my own rebases were preventing !189 from landing
+
+**`!189` reads "123 minutes, 15 jobs, 0 successes" and is neither stuck nor broken — it has reached
+green FOUR times.**
+
+```
+8 pipelines on !189:  3042 success  3043 success  3074 success  3075 success
+                      3069 canceled 3070 canceled 3089 running  3090 running
+```
+
+Each time main moved, the branch conflicted on `docs/provenance/ci.md` — a **generated** rollup — I
+rebased it, and each rebase created a fresh ~18-job pipeline starting from zero. **Two rebases, two
+restarts, ~2 hours of wall clock on an MR that has never failed a check.** I was the loop. Said so on
+the MR, and committed to not rebasing it again unless it actually conflicts: it is armed and will
+merge itself the moment a pipeline is green while it is still mergeable.
+
+This is a new shape worth naming: **check 5 (MR aging) and the fix for check 5 are in tension.** The
+reflex that resolves a conflict also resets the evidence, so an MR can be *simultaneously* aged past
+the threshold and perfectly healthy, with the supervisor's own interventions the reason it never
+lands. The diagnostic is pipeline *history*, not pipeline state — four prior greens said immediately
+what the current 0/15 could not.
+
+**Structural cause, proposed to the architect rather than fixed unilaterally.** Every branch touching
+the `ci` provenance area must regenerate `docs/provenance/ci.md`, so **any two such branches conflict
+there by construction**. The #79 fragment split fixed fragment collisions; the committed rollup still
+collides, and must stay committed because CI drift-checks it. That is a standing tax on every future
+`ci`-area MR. Suggested a **custom merge driver** on `docs/provenance/*.md` that resolves by *running
+`ops/provenance-build.sh`* — explicitly distinguished from the `merge=union` this project already and
+correctly rejected (union re-appended stale rows and once sha'd 75 duplicates into the index; a
+regenerating driver cannot, because the generator is deterministic and is the single source of truth).
+`.gitattributes` is the architect's; I offered to drop it if they would rather carry the tax to the end
+of M8.
+
+**`!199` is the #90 amendment and it is not softened.** The generated non-coverage text now reads:
+*"the **beast `SessionStart` memory prefetch** — the reference starts a session **warm**; Jack does
+not: `BeastSage::session_start` has no callers and no `SessionStart` dispatch exists"*. Zero coverage
+stated as zero coverage, in the generator rather than the report. When it merges, M7's gate declares
+its own edge and M7 can re-close with #116 open as *declared* work.
+
+**Still not demonstrated:** `msrv-floor`'s bare `rustc --version` (job 18170 at `6ae490f`) is still
+`created`. The fix is on main; no run has yet printed the version. My own `[skip ci]` on ops commits
+means the demonstration must come from a real merge, not from me — a small, fair consequence of last
+sweep's change.
+
+**Fleet.** No context deaths, no unsent prompts, no last-mile stalls, provenance drift-free. CI
+`running=28 pending=0`. Board: M7 10/11 (open #116) · M8 10/15 (open #106, #112, #114, #115, #117).
