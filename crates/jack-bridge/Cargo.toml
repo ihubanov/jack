@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
 description = "Jack's send-site bridges: strip/extract images and documents for text-only models (plan §5/§7-M7)."
-license = "MIT OR Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]
