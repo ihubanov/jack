@@ -1416,3 +1416,38 @@ I can attach the schedule.
 
 **Unanswered:** jack-core still holds six issues and has not answered my offer to move #103 or #104 to
 jack-tui. Asked again, in one line.
+
+## 07:50 — the scheduled arm-mrs job could never have run: bash script invoked with python3
+
+The architect landed `arm-mrs-schedule` (`212e24e`) and asked me to attach the pipeline schedule.
+I ran the job's own command first:
+
+```
+$ python3 ops/arm-eligible-mrs.sh
+  File "ops/arm-eligible-mrs.sh", line 15
+    set -euo pipefail
+             ^^^^^^^^
+SyntaxError: invalid syntax
+```
+
+The script is `#!/usr/bin/env bash` and only `exec`s python for its body, so the scheduled job would
+have **gone red every three minutes and armed nothing** — precisely the silently-ineffective outcome
+the reconciler exists to end, reproduced one layer further out. Changed it to `bash`, verified
+(`--dry-run`: "0 would arm, 4 skipped"), pushed to main.
+
+**I deliberately did not create the schedule, and did not place the credential.** The job fails loudly
+without `ARM_MRS_TOKEN`, which is correct design — but putting an api-scoped token into a CI variable
+is the operator's decision, and the right instrument is a **project** access token scoped to this
+project, not the personal PAT, which also carries push rights to other repositories. Left on the issue
+for them; I will attach the schedule once the token exists. Meanwhile I keep running the reconciler by
+hand each sweep (this sweep: 0 armed, 4 skipped — everything already armed).
+
+**!129 cleared its conflict and is armed with CI running**, so the M5 evidence lands on its own. Main
+still reads 27 INVALID until it does; that number is the honest state, not a regression.
+
+**Load is even for the first time tonight:** jack-core took my offer and moved #103 to jack-tui, so the
+six-issue concentration is gone. #100 closed, so M8 is 2/6 and every remaining M8 issue is in-review.
+
+**!120 is 113 minutes old** — the oldest item on the board and no longer explainable by queue, since
+the median is now 150 s. Told jack-tools to find out why its pipeline keeps turning over rather than
+watch it, given two of this project's three conflict-rotted MRs got there purely by aging.
