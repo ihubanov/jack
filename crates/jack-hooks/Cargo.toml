@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
 description = "Jack's hook bus seam: the observed hook config schema, event set, payload shapes, and a FAIL-OPEN command-hook runner (plan §5; spec docs/spec/hooks/hook-events.md)."
-license = "MIT OR Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]

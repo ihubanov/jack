@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
 description = "Jack serves the `herdr-agent-stream/1` pane protocol: a newline-JSON AF_UNIX stream of a session's messages (plan §5/§7-M6, crown jewel)."
-license = "MIT OR Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]

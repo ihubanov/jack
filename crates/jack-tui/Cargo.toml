@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true
 description = "Jack's Ui contract + headless renderer. The ratatui TUI lands behind the `tui` feature (M5)."
-license = "MIT OR Apache-2.0"
+license.workspace = true
 publish = false
 
 [dependencies]
