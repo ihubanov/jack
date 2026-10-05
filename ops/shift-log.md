@@ -3363,3 +3363,41 @@ through the very queue I was trying to relieve — six more times before thinkin
 
 **M8: 10/15.** `!189` `!195` `!196` `!197` running; `!194` merged. Open: #106, #112, #114, #115,
 #117, plus unmilestoned #116 awaiting architect triage.
+
+## 2026-10-05 — sweep: a stale task list almost cost a session its correct work
+
+**The near-miss is the entry.** `wB:p4`'s spinner read *"Building the full permission model (#43)"* —
+#43 is an **M2** issue that closed on 2026-10-04. On the face of it, a session burning tokens on
+work finished a day ago, and the obvious move was to redirect it.
+
+It was not that. The spinner draws its label from the session's own **task list**, which is stale and
+still shows `◼ #43` as in-progress; p4 was actually on `jack-tools/90-declare-prefetch` doing the #90
+non-coverage amendment I asked for. I came within one dispatch of pulling a session off correct work
+because its *display* lied. The only thing that prevented it was checking #43's state before acting
+— `state=closed, closed_at=2026-10-04T13:43:36Z` — which took one API call.
+
+This sharpens the standing rule "an agent's own task list goes stale": the stale list does not just
+mislead the agent, **it drives the status line the supervisor reads.** So a pane's spinner is not
+evidence of what a session is doing, any more than "done" is evidence that work landed. Told p4 to
+prune the list before it costs something, and to treat the live set as #106/#112/#114/#115/#117 on
+M8 plus #116 on M7.
+
+**p4 also found the right source for the #90 fix, which is the opposite of the usual mistake.** The
+"Not covered" line is **generated** from `conformance/gates/m7-crown-jewels/gate.py:231-232`;
+`docs/evidence/m7-crown-jewels/report.md:28` is output. Editing the report would have passed review
+and failed the drift check. I restated the ask so it cannot be softened: the prefetch is **zero**
+coverage of a behaviour the reference has, not "partial", and M7 must not re-close without the
+declaration.
+
+**No duplicate work between p1 and p4.** p1 is at 1% headroom and visibly routing the amendment
+rather than doing it (`"The milestone lesson is mine to own. Let me route the owed #90 amendment…"`);
+the only `90`-matching branch on the remote is the long-merged `jack-core/90-recall-wired`. Delegation,
+not collision — and the right call for a session about to compact.
+
+**CI fully drained**: `pending=0`, `running=20`, and `main=skipped` on my own pushes now. The four
+open MRs are each on their last jobs. `!189` at 104 minutes is still the rebase-plus-gate-fix pipeline
+working through a cold cache, 8 success / 5 running.
+
+**Board.** M7 10/11 (open: #116) · M8 10/15 (open: #106, #112, #114, #115, #117). Two of those five
+are operator-reserved; #114's acceptance I have already verified end to end, #115's acceptance 1 is
+in `!197`, and #117 is the MSRV tightness gap filed rather than swallowed.
