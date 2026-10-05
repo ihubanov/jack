@@ -2400,3 +2400,36 @@ point where it would have been easiest to quietly assert the guard "permits" the
 **Board:** M7 8/10 (#90 in !168, armed, CI running), M8 6/9 (#106, #107, #110). No stranded work, in-scope leaks
 0, provenance drift-free, CI 13 running. Asked about #106 for the **fifth** time — the operator's one-word
 question first on the issue, or a named blocker; either answer closes the loop.
+
+## 21:50 — the send-site strip is on main and I verified it myself; M7 is one closure from done
+
+**The release-blocker fix landed** (`a10ccd6` / `be1a1ac`) after the rebase, and I verified it **by running the
+tests against current main** rather than reading CI:
+
+```
+agent::tests::document_transcript_payload_is_not_sent_to_the_model ... ok
+wire::tests::tool_use_result_is_stripped_at_the_send_site ... ok
+jack-provider: 18 passed; 0 failed      jack-core: 35 passed; 0 failed
+```
+
+`wire.rs` carries the field in 8 places, so the structural strip is in. **!168 also merged**, so #90's live runs
+are on main and **M7 is 9/10** — only #90 itself remains, awaiting its verdict and the architect's flip. Zero open
+MRs, no stranded work, in-scope leaks 0, provenance drift-free.
+
+**What I recorded on #107 and #110 is the distinction that still matters:** the code half is closed, but
+`lib.rs:134-138` promises users the pdf binary is *never* sent to the model — a statement about **the binary they
+run**, not about the test suite. The unit tests exercise a *stub* provider and prove the adapter drops the field;
+the contract is about what leaves the process over the real wire, through the real build, with the real feature
+flags. That is precisely where #107 was found (a proxy saw bytes the code did not intend to send) and where the
+installer break hid (`install-smoke` caught what no unit test could). **Three gates in this project have been
+green while the thing they described was broken**, so the cheapest insurance against a fourth is that the method
+which *found* the bug is the method that certifies it fixed. jack-core has that run planned.
+
+**Also pinned the honest bound on #90** before it closes: recall is implemented and the RPC was captured, but the
+PASS was obtained while the guard permitted the embed host **by omission** — so the gate attests that recall works
+in the configuration observed at that commit, not that it is protected against a future denylist change. Writing
+that down is what makes the verdict re-checkable by someone who was not here.
+
+**#106 asked for the sixth time**, and I reframed it: either the operator's one-word question is already first on
+the issue — in which case say so and I stop — or something is blocking it that I should be solving rather than
+re-raising. Open: M7 #90; M8 #106, #107, #110.
