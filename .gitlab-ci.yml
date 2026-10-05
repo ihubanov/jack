@@ -121,6 +121,29 @@ arm-mrs:
       fi
     - bash ops/arm-eligible-mrs.sh
 
+# M7 crown-jewels report drift (#90). Regenerate report.md from each artifact dir's committed
+# captures and fail if it drifts — so nobody can commit a pass the run did not produce (the M5
+# structural fix, generalized). Dirs are skipped until they exist (they land with !120).
+m7-crown-jewels-report:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - |
+      dirs=""
+      for d in conformance/out/m7-crown-jewels conformance/out/m7-crown-jewels-empty; do
+        [ -d "$d" ] || continue
+        dirs="$dirs $d"
+        bash conformance/gates/m7-crown-jewels/run.sh --report-only "$d"
+      done
+      if [ -z "$dirs" ]; then
+        echo "no M7 artifact dirs yet (they land with !120) — nothing to check"
+        exit 0
+      fi
+      if ! git diff --exit-code -- $dirs; then
+        echo "ERROR: an M7 crown-jewels report drifted from its captures — regenerate with run.sh --report-only and commit"
+        exit 1
+      fi
+
 # M6 peer gate runner self-test (#82). The LIVE gate needs the pinned reference + the local
 # gateway + a jack-peer-capable binary, so it is run by the architect out-of-band; CI EXECUTES
 # `--self-test`, which exercises the runner's wire codec (byte-identical to the #83 frame), the
