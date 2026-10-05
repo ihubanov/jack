@@ -26,21 +26,23 @@
 //! `main` renders a **broken** recall as an error (exit 1) and an **empty** recall as a distinct
 //! `Ok` (exit 0, no sentinel). See `docs/provenance/core/103-beast-cli.md`.
 //!
-//! ## Held — the wire to the SAGE node
+//! ## The wire to the SAGE node
 //!
-//! Spec §7: the exact node RPC was **not observed** (`SAGE_API_URL` answers `/health` + `/ui/`,
-//! flat `/v1/recall` is 404). So no HTTP transport is invented here. The shipped
-//! [`StagingTransport`] reproduces only the **observed, client-side record staging** — the M0
-//! capture shows the staging result with **no wired SAGE node** (`docs/spec/beast/
-//! beast-sage-bridges.md` §2), i.e. it is the beast layer's turn-scoped local buffer, not a
-//! node response. Every other tool (incl. `sage_recall`) reports the node as **BROKEN** (it
-//! cannot be asked) until the RPC is observed and a real transport is supplied.
+//! Spec §7 is now **(captured)** (fixture `beast/sage-recall-wire.json`): a recall is the live
+//! two-step embed→query path, signed. [`SageSurface::from_env`] uses `jack-beast`'s
+//! [`HttpSageTransport`] when `SAGE_API_URL` is configured; otherwise the offline
+//! [`StagingTransport`] reproduces only the **observed, client-side record staging** (the M0
+//! capture shows the staging result with **no wired SAGE node** — `docs/spec/beast/
+//! beast-sage-bridges.md` §2) and reports recall as **BROKEN** (the node cannot be asked). The
+//! empty-vs-broken discriminator therefore survives both the live and offline paths, and a
+//! missing/broken **embedding** dependency (#109) is named distinctly from the node.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use jack_beast::{
-    BeastSage, RecallOutcome, RecallStatus, RememberRequest, SageError, SageTransport, StagedRecord,
+    BeastSage, HttpSageTransport, RecallOutcome, RecallStatus, RememberRequest, SageError,
+    SageTransport, StagedRecord,
 };
 use jack_tools::{Outcome, Tool, ToolContext, ToolSet};
 use serde_json::{json, Value};
@@ -126,18 +128,48 @@ impl SageTransport for StagingTransport {
     }
 }
 
-/// The beast/SAGE surface: one [`BeastSage`] client over the [`StagingTransport`].
+/// The transport selected for a CLI run: the offline staging surface, the live SAGE wire, or a
+/// loud configuration failure (the node is configured but no agent key is readable — #106).
+#[derive(Debug, Clone)]
+enum CliTransport {
+    /// Offline: record stages locally; recall is broken unless a canned response was supplied.
+    Staging(StagingTransport),
+    /// The live, signed SAGE recall wire (`sage-recall-wire.json`).
+    Live(HttpSageTransport),
+    /// Configuration failed before any call could succeed; every recall carries the reason.
+    Broken(SageError),
+}
+
+impl SageTransport for CliTransport {
+    fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError> {
+        match self {
+            Self::Staging(t) => t.call(tool, input),
+            Self::Live(t) => t.call(tool, input),
+            Self::Broken(err) => {
+                // Record staging is client-side and node-independent (M0 capture): a missing key
+                // must not turn a stage into an error. Recall, however, must name the failure.
+                if tool == "sage_remember" {
+                    StagingTransport::default().call(tool, input)
+                } else {
+                    Err(err.clone())
+                }
+            }
+        }
+    }
+}
+
+/// The beast/SAGE surface: one [`BeastSage`] client over a [`CliTransport`].
 #[derive(Debug, Clone)]
 pub(crate) struct SageSurface {
-    beast: BeastSage<StagingTransport>,
+    beast: BeastSage<CliTransport>,
 }
 
 impl SageSurface {
-    /// Build the surface. `recall_response` is the optional canned `sage_recall` node response
-    /// (`--sage-response`), used only to make the empty-vs-broken distinction caller-observable
-    /// without a live node.
+    /// Build the surface over the **offline** staging transport. `recall_response` is the optional
+    /// canned `sage_recall` node response (`--sage-response`), used only to make the
+    /// empty-vs-broken distinction caller-observable without a live node.
     pub(crate) fn new(recall_response: Option<Value>) -> Self {
-        let mut beast = BeastSage::new(StagingTransport { recall_response });
+        let mut beast = BeastSage::new(CliTransport::Staging(StagingTransport { recall_response }));
         // The observed role wiring (`BEAST_SAGE_ROLE`, spec §6) is applied to outgoing requests.
         if let Ok(role) = std::env::var("BEAST_SAGE_ROLE") {
             if !role.is_empty() {
@@ -145,6 +177,40 @@ impl SageSurface {
             }
         }
         Self { beast }
+    }
+
+    /// Build the surface over the **live** SAGE wire when `SAGE_API_URL` is configured; otherwise
+    /// the offline staging transport (a session with no SAGE keeps the broken-not-empty signal).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Config`] when the node is configured but the agent key is missing/invalid.
+    pub(crate) fn from_env() -> Result<Self, SageError> {
+        let transport = match HttpSageTransport::from_env()? {
+            Some(live) => CliTransport::Live(live),
+            None => CliTransport::Staging(StagingTransport::default()),
+        };
+        Ok(Self::wrap(transport))
+    }
+
+    /// A surface whose recall reports `err` (used when a live transport could not be built).
+    pub(crate) fn broken(err: SageError) -> Self {
+        Self::wrap(CliTransport::Broken(err))
+    }
+
+    /// The surface used for a live session / the record tool: live when configured, staging
+    /// otherwise, and a loud broken surface when the configuration is invalid.
+    pub(crate) fn for_session() -> Self {
+        match Self::from_env() {
+            Ok(surface) => surface,
+            Err(err) => Self::broken(err),
+        }
+    }
+
+    fn wrap(transport: CliTransport) -> Self {
+        Self {
+            beast: BeastSage::new(transport),
+        }
     }
 
     /// Record a fact through `jack-beast`, returning the observed staging result.
@@ -195,10 +261,11 @@ pub(crate) struct RememberFactTool {
 }
 
 impl RememberFactTool {
-    /// Build the record tool over the shipped surface (record staging only).
+    /// Build the record tool over the session surface (live SAGE when `SAGE_API_URL` is
+    /// configured, otherwise offline staging).
     pub(crate) fn new() -> Self {
         Self {
-            surface: SageSurface::new(None),
+            surface: SageSurface::for_session(),
         }
     }
 }
