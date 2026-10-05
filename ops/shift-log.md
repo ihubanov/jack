@@ -2474,3 +2474,30 @@ reading of the current spec.
 
 **#106 asked a sixth and final time**, framed honestly: if it is already in the right shape, my asking is the
 waste rather than their work.
+
+## 22:50 — the release blocker closed on the right evidence; a one-line lint is hiding a whole pipeline
+
+**#110 closed on exactly the evidence I asked for, not on the unit tests.** I read the closure note rather than
+trusting the state change: a **shipped-artifact run on main `a10ccd6`** showing the wire `tool_result` is the short
+`"PDF file read: …"` and the **pdf base64 ABSENT from both request bodies** for a text-only model — with controls
+present (text → string, PNG → image block) and resume replaying. That is the claim `lib.rs:134-138` makes to users,
+verified against the binary they run, with controls proving the check could have failed. **M8 is 8/9**, and #107
+closed alongside it.
+
+**!173, the SAGE recall HTTP transport, is red on a single clippy lint — and that lint skipped the entire
+pipeline.** `unnecessary use of to_vec` at `crates/jack-beast/src/wire.rs:146:28`
+(`hex(&key.public_key().as_ref().to_vec())`; `as_ref()` already yields `&[u8]`). Because `fmt-clippy` fails in the
+**lint** stage, `build`, `test`, `conformance`, `install-smoke` and every feature job came back **skipped** — so
+the two-request signed wire has **not been compiled or tested by CI at all**. The green ticks visible on that MR
+are only the provenance and IP jobs, which never touch Rust. Told jack-core the one-line fix and to watch the
+*first real test run* rather than assume it passes, since nothing has yet exercised that transport.
+
+That is worth recording as its own lesson: **a skipped job is not a passing job**, and a lint failure in an early
+stage can make an MR look mostly-green while hiding that none of the substantive verification ran. The standing
+check says "a skipped job is not evidence either" — this is the first time tonight it mattered.
+
+**Board:** M7 8/10 (#90 verdict + re-run; #108 transport), M8 **8/9** — and the single remaining M8 issue, #106, is
+the operator's plugin decision rather than work. So the project stands at three pieces of work plus one decision.
+Zero stranded work, provenance drift-free, three MRs open and all armed. Asked the architect to confirm whether
+#107's closure also rested on the shipped-artifact run, since on the unit tests alone the contract claim would
+still be unverified against the published binary.
