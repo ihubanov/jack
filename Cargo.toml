@@ -17,7 +17,11 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+# The lowest rustc we actually build and test on — not an aspiration. 1.75 was declared but
+# never installed or exercised here, so it was a false floor (#111: an untested claim is the
+# same shape of green as a hidden regression). Members inherit this; keep it equal to the
+# toolchain the MSRV CI job (.gitlab-ci.yml, owned by jack-architect) pins.
+rust-version = "1.87"
 license = "MIT OR Apache-2.0"
 publish = false
 

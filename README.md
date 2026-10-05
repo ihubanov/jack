@@ -29,6 +29,18 @@ bash conformance/run.sh                 # replay the golden fixtures against the
 Heavier or non-default-toolchain features are gated and off by default (e.g. `live-transport`,
 `linux-sandbox`, `webfetch`, `grep-tool`, `tui`); CI builds them on its newer toolchain.
 
+**MSRV: rustc 1.87.** `rust-version` names the lowest toolchain Jack is actually built and
+tested on, for **both** the default build and the gated `--features live-transport` set — e.g.
+
+```bash
+cargo build -p jack-cli
+cargo build -p jack-cli --features live-transport
+```
+
+A bounded transitive `icu` pin (root `[workspace.dependencies]`) holds `reqwest`'s tree on its
+last rustc-≤1.87 line; see the comment there and issue #111. The number is a promise CI checks,
+not an aspiration.
+
 ## Install (from a release artifact)
 
 Release builds publish a musl-static tarball (`jack-<version>-linux-x64.tar.gz`) with an

@@ -6,7 +6,7 @@
 name = "jack-config"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version.workspace = true
 description = "Jack's config & environment seam: config-dir resolution, the layered settings-file paths, and the env-lookup fallback shape (plan §4.4; spec docs/spec/config/config-resolution.md)."
 license = "MIT OR Apache-2.0"
 publish = false
