@@ -23,7 +23,11 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
-FIX = os.path.join("conformance", "fixtures")
+# Scan the whole PUBLISH surface, not just the fixtures: secrets / redaction / third-party can
+# hide anywhere that ships (docs, spec pages, evidence, ops scripts, provenance, transcripts).
+# Skip build artifacts and local-only state.
+SKIP = {"target", ".git", "node_modules", ".claude-local", "__pycache__"}
+SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".woff", ".woff2", ".so", ".rlib"}
 
 # (label, pattern). IP pattern excludes loopback/unspecified.
 CATS = [
@@ -42,11 +46,18 @@ CATS = [
 ALLOW = re.compile(r"wire_capture_proxy\.py|ANTHROPIC_BASE_URL=|oracle|README", re.I)
 
 
-def scan(fixdir):
+def scan(root):
     hits = []
-    for base, _d, files in os.walk(fixdir):
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIP]
         for fn in files:
+            if os.path.splitext(fn)[1].lower() in SKIP_EXT:
+                continue
             path = os.path.join(base, fn)
+            if os.path.basename(path) == ".git":                       # worktree gitfile
+                continue
+            if "conformance/gates/ip-fixtures" in path or os.path.basename(path) == "fixtures-publication-scan.md":
+                continue                                               # the scanner + its report self-reference
             try:
                 text = open(path, encoding="utf-8", errors="replace").read()
             except OSError:
@@ -104,7 +115,9 @@ def self_test():
 def main(argv):
     if "--self-test" in argv:
         return self_test()
-    return _report(scan(FIX))
+    args = [a for a in argv[1:] if not a.startswith("-")]
+    root = args[0] if args else ROOT
+    return _report(scan(root))
 
 
 if __name__ == "__main__":
