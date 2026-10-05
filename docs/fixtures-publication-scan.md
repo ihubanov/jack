@@ -102,11 +102,12 @@ dispositioned below. One owner per file (jack-core takes the architect-owned non
   (hostname + proxy IP `172.30.40.254:3128`), `.gitlab-ci.yml` (`.infosec-consult.com` in `NO_PROXY`).
   jack-core rebases !137 and takes these; the architect merges that half.
 
-### MINE — remaining redactions (follow-up on this issue)
-`conformance/tools/wire_capture_proxy.py`, `conformance/tools/m5_gate.sh` (gateway-IP defaults →
-`<gateway>`/env), `reference.lock` (`<reference-repo>`), `install.sh`, `STATE.md`,
-`docs/spec/config/config-resolution.md`, `docs/release/packaging.md`, `docs/provenance/core.md`
-(+ `core/105-skip-permissions.md`) — local paths → placeholders.
+### MINE — REDACTED (this branch)
+`conformance/tools/wire_capture_proxy.py` + `m5_gate.sh` (gateway IP → `<gateway>`, reference path →
+`<reference-repo>`), `reference.lock` (`<reference-repo>`), `STATE.md`,
+`docs/spec/config/config-resolution.md`, `docs/release/packaging.md` + `install.sh` (GitLab host →
+`<gitlab-host>`), `docs/provenance/core/105-skip-permissions.md` (+ regenerated rollup) — internal
+host → `<gitlab-host>`.
 
 ### Not covered by this scan (the third #106 requirement)
 - Not a **secret** scanner for high-entropy strings (only known key *shapes*: `sk-`, `AKIA`, PEM…).
@@ -128,4 +129,19 @@ ip-publication:
     - python3 conformance/gates/ip-fixtures/scan.py --self-test
     - python3 conformance/gates/ip-fixtures/scan.py
 ```
+
+### ACCEPTED — scanner self-reference (recorded reason)
+- `conformance/gates/ip-fixtures/scan.py` contains the very patterns it hunts (necessarily — a
+  scanner holds its own search strings). **False positive by construction**, like the `/home/u`
+  call: the scanner **excludes its own directory and this report by path**, so a live run flags
+  neither (verified: 0 self-hits). Accepted, **not** redacted — redacting the scanner would neuter it.
+
+### PUBLISH-SCOPE, not redaction — the jack-dev dev harness (decision: operator)
+- `.claude-local/**` — including the five `plugins/jack-marketplace/plugins/jack-dev/**` files that
+  hardcode the reference-tree path + the internal gateway. This is the **dev fleet's tooling, not the
+  Jack product**; the recommended disposition is to **exclude `.claude-local/` from the publish
+  surface** (the scanner already skips it), which removes all five at once. **If the operator decides
+  `.claude-local/` DOES ship**, these become redactions instead — `hooks/clean-room-guard.sh`
+  (reference path env-driven), `README.md` + `tasks/probe-reference.sh` (placeholders). Recorded so the
+  choice is explicit, not implicit in a skip-list.
 
