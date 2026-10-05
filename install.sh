@@ -26,7 +26,7 @@ set -eu
 
 PROG=jack
 HOST_TRIPLE=linux-x64
-DEFAULT_BASE_URL="https://gl-dcnf-rwn.infosec-consult.com/api/v4/projects/13/packages/generic/jack"
+DEFAULT_BASE_URL="https://<gitlab-host>/api/v4/projects/13/packages/generic/jack"
 
 PREFIX="${PREFIX:-${HOME:-/root}/.local}"
 VERSION="${JACK_VERSION:-}"

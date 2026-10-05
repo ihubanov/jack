@@ -149,7 +149,7 @@ A run against a fresh config home creates (observed, E1) at least:
 **.claude.json is written atomically** — the debug log shows a temp file
 `<home>/.claude.json.tmp.<pid>.<ts>` being renamed to `<home>/.claude.json`. **Observation E1.**
 
-**Project slug.** `/media/data/fun-noSync/tools/jack-wt/jack-spec` →
+**Project slug.** `<repo>` →
 `projects/-media-data-fun-noSync-tools-jack-wt-jack-spec` (each `/` → `-`). **Observation E1.**
 
 ---

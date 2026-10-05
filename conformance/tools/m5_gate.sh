@@ -15,7 +15,7 @@
 #   ANTHROPIC_BASE_URL=http://127.0.0.1:PORT/v1 \
 #     conformance/tools/m5_gate.sh
 # Env overrides:
-#   REF_TREE        reference tree              (default /media/data/fun-noSync/tools/claude-local)
+#   REF_TREE        reference tree              (default <reference-repo>)
 #   REF_CMD         command that launches the reference TUI (default: node <tree>/dist/cli.mjs)
 #   JACK_CMD        command that launches the Jack TUI (default: the built `jack` binary)
 #   JACK_BUILD_CMD  how to build Jack with the TUI (default: cargo build -p jack-tui --features tui
@@ -24,7 +24,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.." # repo root
 
-REF_TREE="${REF_TREE:-/media/data/fun-noSync/tools/claude-local}"
+REF_TREE="${REF_TREE:-<reference-repo>}"
 # The reference side is a COMMAND (not just the tree): the entrypoint run directly, so the PTY
 # captures the reference's real TUI. run.sh is avoided — it suppresses stderr (cli-surface §7).
 REF_CMD="${REF_CMD:-node $REF_TREE/dist/cli.mjs}"

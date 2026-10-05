@@ -6,7 +6,7 @@
   "sample": {
     "pid": 3644793,
     "sessionId": "d92fd3fa-d148-47a9-8bbd-fe663e0d90c3",
-    "cwd": "/media/data/fun-noSync/tools/jack-wt/jack-tui",
+    "cwd": "<repo>/tools/jack-wt/jack-tui",
     "startedAt": 1791099342648,
     "kind": "interactive",
     "entrypoint": "cli",

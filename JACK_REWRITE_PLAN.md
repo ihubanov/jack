@@ -404,6 +404,15 @@ issue on merge for those keywords, which bypasses the Architect-only closure rul
 and can mark done a criterion that is unmet. Linking is informational; the **Architect**
 closes the issue, and only when the artifact proves the DoD.
 
+**This binds the MERGE COMMIT, not just the description.** GitLab evaluates the closing keywords
+against the **merge-commit message** — which it generates from the MR — so a `Closes`/`Fixes`/
+`Resolves #N` that reaches the merge commit auto-closes the issue **even when the description
+correctly said `Relates to`**. The rule as first written was being followed and defeated at the same
+time: issue #78 was auto-closed this way. Concretely: before merging, read the **generated
+merge-commit text** (and any custom merge-commit template in project settings) and confirm it
+carries no closing keyword; if it does, merge with a hand-set merge message instead. The check is on
+the bytes GitLab will evaluate, not on the field you typed.
+
 ---
 
 ## 11. The dev team — sessions, roles, and how they talk

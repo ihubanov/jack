@@ -25,7 +25,7 @@
   },
   "allowed_host": {
     "host": "example.com",
-    "result": "NOT blocked — the provider call connected and returned HTTP 405 with the Example Domain HTML (the guard let it through)"
+    "result": "NOT blocked — the provider call connected and returned HTTP 405 with the example.com placeholder HTML body (102 bytes omitted; the guard let it through)"
   },
   "notes": [
     "The long-form message ('Blocked outbound call to <url> (purpose: <tag>). This fork refuses…') is the SAME shape for WebFetch and the model client; only the purpose tag differs.",

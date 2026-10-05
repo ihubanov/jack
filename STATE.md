@@ -14,7 +14,7 @@ Handoff for whoever picks this up next. Read `JACK_REWRITE_PLAN.md` first.
 
 ## Launch (one session per herdr pane; workspace jack-OSS = wB)
 Open panes wB:p1..p5 (labels jack-architect…jack-tui), run in each:
-    cd /media/data/fun-noSync/tools/jack && ./run-jack-session.sh <name>
+    cd <repo>/tools/jack && ./run-jack-session.sh <name>
 Architect first. Startup takes ~1–2 min (beast-sage brings up SAGE). jack-spec then /next → M0.
 
 ## Open threads
