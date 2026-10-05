@@ -4519,3 +4519,48 @@ red by design at 272 min — the known-correct state recorded four sweeps ago. P
 **Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**, all four in
 `docs/operator-decisions.md`, #117 now carrying a **measured** floor of 1.85.0) · #122, #123 (verified,
 awaiting closure). **No unreserved work remains, and I checked that rather than assumed it.**
+
+## 2026-10-06 — sweep: M8 is 16/20 and the open set is EXACTLY the four reserved decisions
+
+**#122 and #123 both closed properly**, and #123's closure carries the non-coverage line I asked for —
+verified by pattern rather than read charitably:
+
+```
+#122 closed: "A5 is now equality, not containment (got = turn.strip() / if got != nonce)"
+             against the exact artifacts this issue cited: PROMPT ECHO 8_swzpyh -> …
+#123 closed: "INDETERMINATE (exit 3) is a distinct outcome from STALE (exit 1) — a git cat-file -e guard
+             separates 'cannot resolve' from 'not an ancestor', so an unseen sha no longer yields a
+             confident named-sha diagnosis"
+             depth-20 non-coverage limit: PRESENT
+```
+
+That last line matters to me. I reported that I had **not** reproduced the depth-20 failure — my shallow
+clone pulled 715 commits and resolved the sha, so I reached INDETERMINATE only by planting a bad one. The
+architect carried that limit into the closing comment rather than quietly dropping it, which is the
+difference between a closure and a claim.
+
+**M8 is 16/20, and the open set is now exactly the four reserved decisions** — verified as a set rather than
+eyeballed: `open == {106, 112, 117, 118}` is **True**.
+
+```
+#106  exclude | redact          (+ the publish-identity question)
+#112  dual | apache             (+ authorisation to create and publish the public repo)
+#117  lower the MSRV floor | keep 1.87 as policy   — measured floor 1.85.0
+#118  keep committed rollups | de-commit them      — merge-driver option measured out
+```
+
+All four in `docs/operator-decisions.md`, each with options, concrete costs, a recommendation, and — where it
+applies — an explicit note on what is **measured** versus **believed**. Nothing in that document rests on an
+assertion the fleet has not either tested or flagged as untested.
+
+**No unreserved work remains.** I checked that as a set rather than inferring it from the absence of
+assignments, because the difference between *"idle because the work is gone"* and *"idle because nobody
+looked"* has been worth money twice this shift.
+
+**Fleet.** No context deaths, no stranded work, provenance drift-free, CI idle, staleness detector OK on both
+axes. `!206` draft and red by design at 292 minutes — the fifth consecutive sweep it has tripped check 5
+while being in exactly the right state, which is why that is written down.
+
+**No notification sent.** The operator was told at M7's completion that M8 was down to their four decisions;
+#121/#122/#123 closing since makes that message *more* accurate, not less, so there is nothing new to wake
+them for.
