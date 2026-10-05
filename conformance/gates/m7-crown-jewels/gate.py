@@ -99,6 +99,35 @@ def run_self_test() -> int:
     check(not has_staged('{"type":"result","result":"nothing happened"}'),
           "negative: absent staging rejected")
 
+    # --- FULL-RUN negative (the real thing, not just the engine): run the WHOLE gate against a
+    # stub jack that prints an EMPTY transcript, pointed at an EMPTY/unreachable SAGE store. It
+    # must exit NON-ZERO (INVALID) — never a vacuous pass. This is the M5 lesson: a liveness
+    # precondition that is only asserted, never watched to fire, is indistinguishable from one
+    # that never fires. ---
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        stub = os.path.join(td, "stub-jack")
+        with open(stub, "w") as fh:
+            fh.write("#!/usr/bin/env bash\nexit 0\n")   # prints nothing => empty transcript
+        os.chmod(stub, 0o755)
+        env = dict(os.environ)
+        env.update({
+            "JACK_BIN": stub,
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",   # no real gateway; stub ignores it
+            "SAGE_HEALTH": "http://127.0.0.1:1/health",   # EMPTY / unreachable SAGE store
+            "FORCE_BEAST_CRATE": "1",                     # reach the SAGE-dependent checks
+        })
+        proc = subprocess.run([sys.executable, os.path.abspath(__file__)],
+                              capture_output=True, text=True, env=env, timeout=60)
+        out = proc.stdout + proc.stderr
+        invalids = "INVALID=" in out and "INVALID=0" not in out
+        check(proc.returncode != 0 and invalids,
+              f"negative: FULL gate on an EMPTY SAGE store exits NON-ZERO (rc={proc.returncode}, "
+              f"empty=>INVALID)")
+        print("    --- full-run negative output (empty SAGE) ---")
+        for line in out.splitlines()[-6:]:
+            print("    " + line.replace("\033", "\\e"))
+
     print(f"== self-test: ok={ok} fail={bad} ==")
     if bad == 0 and ok > 0:
         print("SELF-TEST PASS: the gate cannot pass vacuously (negatives rejected)")

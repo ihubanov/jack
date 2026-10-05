@@ -64,9 +64,21 @@ bash conformance/gates/m7-crown-jewels/run.sh --self-test
   ok   negative: empty transcript => not judgeable
   ok   negative: empty recall does NOT satisfy the probe (no agreement-on-absence)
   ok   negative: absent staging rejected
-== self-test: ok=8 fail=0 ==
+  ok   negative: FULL gate on an EMPTY SAGE store exits NON-ZERO (rc=1, empty=>INVALID)
+    --- full-run negative output (empty SAGE) ---
+    jack: <stub>   beast crate: True   SAGE DOWN
+      INVALID 1 egress — empty transcript
+      INVALID 2 recall/record — SAGE unreachable (http://127.0.0.1:1/health)
+      INVALID 4 interaction — SAGE unreachable
+    == summary: PASS=0 FAIL=0 BLOCKED=0 INVALID=4 ==
+== self-test: ok=9 fail=0 ==
 SELF-TEST PASS: the gate cannot pass vacuously (negatives rejected)
 ```
+
+The last sample is the real thing, not just the engine: it runs the **whole gate** against a stub
+jack and an **empty SAGE store** and requires a **non-zero exit** (`INVALID`). A liveness
+precondition that is only asserted, never watched to fire, is indistinguishable from one that never
+fires.
 
 Exit `0` means every negative was rejected — the gate **cannot** pass vacuously. A `SELF-TEST FAIL`
 means it accepted a negative (e.g. a mutated refusal string, or an empty store agreeing with an
