@@ -193,3 +193,19 @@ deleting the goldens, leaving the canonicalisation unverifiable while the check 
 **This is the operator's deployment choice (on the issue):** keep the goldens **verifiable** (accept the
 public identity, as here), **or** pseudonymise consistently and accept that the canonicalisation can
 then only be re-derived by **repeating the capture**.
+
+---
+
+## Decision — the bare product name `claude-local` is NOT a leak (no scan rule)
+
+The exclude/redact dry run surfaced a second "invisible" string: the bare **`claude-local`** in the
+plugin (`README.md`, `tasks/probe-reference.sh`, the marketplace `settings.json` path). Decision:
+**it is the project naming its own subject, not an internal identifier.** `claude-local` is the name
+of the reference CLI Jack clean-room reimplements — stated **publicly** in the README ("reproduces the
+observable behavior of the `claude-local` fork"), in the plan, and in every spec's "Reference under
+test". Flagging it would flag the entire public surface, making the scan useless — the false-positive
+cost to design against. So: **accepted, recorded, no rule.** (Any *path* to it —
+`/home/…/.claude-local/…` — is already caught by the REDACTION path pattern.)
+
+Contrast the two that ARE leaks and now have rules: `dreamteam%2Fjack` (the encoded private project
+path, in the plugin's API calls) and a bare 64-hex **identity** in identity context.
