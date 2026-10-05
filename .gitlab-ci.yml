@@ -264,6 +264,11 @@ msrv-floor:
   stage: test
   image: rust:1.87-bookworm
   script:
+    # Print the toolchain FIRST, bare: an assertion piped into grep leaves no legible record of
+    # WHICH rustc ran, so a re-tagged/drifted image would be undetectable after the fact. MSRV
+    # evidence must be READABLE (#111; the "invisible assertion" class — a check that passes
+    # without recording what it checked is indistinguishable from one that never ran).
+    - rustc --version
     - rustc --version | grep -q '1\.87' || { echo "msrv-floor image is not 1.87 — fix the image tag"; exit 1; }
     - cargo build -p jack-cli
     - cargo build -p jack-cli --features live-transport
