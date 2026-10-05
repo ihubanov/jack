@@ -4035,3 +4035,54 @@ drift-free, CI quiet (`running=15 pending=0`). `!210` (#120, the gate taxonomy d
 merge, **every open item is a decision reserved to the operator** — #106 (`exclude`/`redact` + the
 identity question), #112 (LICENSE pick + publish authorisation), #117 (the MSRV number), #118 (rollups:
 keep or de-commit) — all four in one brief at `docs/operator-decisions.md`.
+
+## 2026-10-05 — OPERATOR NOTIFIED: M7 complete, M8 down to four reserved decisions
+
+**The one notification of the shift, sent** (ntfy id `oiEyNLMO7i39`). It fired on a condition I had to
+fix first, which is the interesting part.
+
+**The trigger was wrong and would have made me lie.** My `FLEET-DONE` watch keyed on the **board** — all
+remaining M8 issues being operator-reserved — which was true. But the message promises *"four decisions
+in one brief"*, and at that moment the brief on `main` had **three** sections and the string `msrv`
+appeared **zero** times; `!211` was still open. The operator would have opened a document that did not
+contain the decision they were woken for. **A signal that measures a proxy instead of the deliverable** —
+the same defect class cleared from the product all milestone, in my own tooling.
+
+Retriggered on the deliverable: the brief on `main` carrying four `^## N. #(106|112|117|118)` sections
+**and** mentioning MSRV. Tested on **both** sides before trusting it, because a gate that can never fire
+is as useless as one that always does:
+
+```
+main          sections=3 msrv=0 -> ready=false   (correctly holds)
+!211's branch sections=4 msrv=3 -> ready=true    (§4 "#117 — is rust-version = "1.87" the right floor?")
+```
+
+**Verified before sending, not after:**
+
+```
+main 532dba4 · !211 merged 532dba4786, 5/5 jobs, none skipped
+brief: 4/4 sections, msrv x3
+milestones: M0–M7 ALL closed · M8 active
+open issues, whole project: #106 #112 #117 #118 — exactly the reserved four
+open MRs: !206 only (Draft, deliberately red)
+ip-publication scan: exit 0 · provenance: drift-free
+```
+
+**And one board inconsistency caught in that pass:** **M5 was `active`** with zero open issues and both its
+gate issues (#78, #81) closed — my earlier bulk close had not taken for it. The message says "M0–M7
+closed", so a reader checking the board would have found M5 open and the claim wrong. Closed it; the
+milestone table now reads M0–M7 closed, M8 active.
+
+**What the notification says, and deliberately does not.** It names the four decisions with the
+recommendation each, and states plainly: *nothing destructive done — no repo published, no tag cut, no
+licence applied*, and *`!206` is deliberately red and draft because its failure **is** the MSRV
+measurement*. That last line matters: the operator's first instinct on seeing a red MR would otherwise be
+to treat it as breakage to clear.
+
+**M7's completion, for the record:** 12 issues, 0 open, both gate issues closed (#90 crown-jewels parity,
+#120 the taxonomy docstring), the gate's prose now matching its behaviour, self-test `ok=15 fail=0`, and
+its non-coverage declared — including the `SessionStart` prefetch as **ZERO coverage** of a behaviour the
+reference has, omitted deliberately because the selection query is unobserved and inventing one would
+breach clean-room §2.
+
+**M8: 13/17.** Nothing further the fleet may do without an answer.
