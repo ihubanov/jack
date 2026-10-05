@@ -38,6 +38,20 @@ def arm(iid):
         return {}
 
 
+def disarm(iid):
+    """Cancel merge-when-pipeline-succeeds. Mirrors arm()'s own curl pattern deliberately:
+    jack_ops.gl() is GET-only (signature is gl(path)), so routing a POST through it raises
+    TypeError and takes the whole reconciler down."""
+    r = subprocess.run(["curl", "-sk", "-X", "POST", "-H", f"PRIVATE-TOKEN: {TOKEN}",
+                        f"{API}/projects/{PROJ}/merge_requests/{iid}"
+                        "/cancel_merge_when_pipeline_succeeds"],
+                       capture_output=True, text=True)
+    try:
+        return json.loads(r.stdout or "{}")
+    except Exception:
+        return {}
+
+
 j.require_api()
 mrs = j.gl("/merge_requests?state=opened&per_page=100")
 if mrs is None:
@@ -53,7 +67,24 @@ for m in mrs:
     if m.get("has_conflicts"):
         skipped.append((iid, "conflict — needs a rebase, not an arm"))
         continue
+    # An MR can be ARMED and later acquire a red pipeline (a new push, or a branch pipeline
+    # finishing after the MR pipeline). Refusing to arm does not help then — it is already armed,
+    # and a Draft flag being lifted is all that stands between that and a merge. So also DISARM.
+    # Observed 2026-10-05 on !206: armed=True, draft=True, MR pipeline green, branch pipeline RED.
     if m.get("merge_when_pipeline_succeeds"):
+        _pls = j.gl("/merge_requests/%s/pipelines" % iid)
+        if _pls is None:
+            skipped.append((iid, "already armed; pipeline fetch FAILED — left as-is"))
+            continue
+        _bad = [p["id"] for p in _pls if p.get("sha") == m.get("sha") and p.get("status") == "failed"]
+        if _bad:
+            disarm(iid)
+            fresh = j.gl("/merge_requests/%s" % iid) or {}
+            still = fresh.get("merge_when_pipeline_succeeds")
+            skipped.append((iid, "DISARMED — pipeline(s) %s failed at this sha%s"
+                            % (",".join(str(x) for x in _bad),
+                               "" if not still else " (cancel did NOT take — check by hand)")))
+            continue
         skipped.append((iid, "already armed"))
         continue
     # NEVER arm an MR whose head pipeline did not RUN. `merge_when_pipeline_succeeds` against a
