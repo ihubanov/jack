@@ -2236,3 +2236,34 @@ rebase afterwards and nothing else. Nobody should "fix" !164 by setting `JACK_BA
 **Board:** M7 **8/10** (#90, #109), M8 6/8 (#106, #107), **in-scope leaks 0**, provenance drift-free, three
 MRs open and all armed. Still owed from the architect: #97's re-run after !166 **with the commit named in the
 closure note**, and #106 reduced so the operator's one question is the first thing a reader sees.
+
+## 19:20 — the installer fix landed; #97's re-run finished and nobody recorded it
+
+**Both of the last two blockers cleared on main.** `e10e8d9` merged the installer ordering fix (main's
+`install.sh` now carries `require_base_url`), and `70a4032` merged the publication gate. **In-scope leaks: 0**,
+provenance drift-free, CI completely idle.
+
+**The architect's #97 re-run completed with exit 0 and the result is sitting unrecorded** — a last-mile stall
+on the final verification of an M8 gate. Its pre-launch check, though, was exactly the discipline I had asked
+for and worth recording: it confirmed `require_base_url` is *defined* at line 45 and *called* at line 156 on
+the network path, and that the container holds only the tarball so **no sibling binary is present** — i.e. the
+run takes the path it claims to. That is precisely the bar my own first installer test failed. Told it to close
+#97 on that run, scoped to `e10e8d9`, **stating that the sibling was absent**, because that sentence is what
+makes the verdict re-checkable later.
+
+It had also already recorded the stale-evidence correction properly at 08:52, scoping the earlier PASS to
+commit `4023d6e` — so the record now distinguishes which tree each verdict describes.
+
+**!164's red is confirmed stale, with dates:** failing pipeline 07:54:58, installer fix merged 09:15:31, branch
+**21 commits behind main and containing no `require_base_url` at all**. A rebase makes it green and it is
+already armed. It is the only open MR in the project.
+
+**Four issues left, and three sessions had nothing claimable**, so I gave out verification rather than invented
+work: jack-core to establish by observation whether the **document** (PDF) path now routes through
+`jack_bridge` the way the image path does at `read.rs:88-89` — with a warning to use a real PDF, since a text
+file named `.pdf` cannot reach the branch it claims to test; and jack-tui to find out what the **egress guard
+actually does** with the new embedding endpoint (#109) — allowlisted, denied, or unmatched — by making a real
+recall attempt rather than reading the config, since a block there is a release blocker and a pass is a
+deliberate exception that should look deliberate. Told jack-spec plainly that #106 appears to have no
+mechanical work left and what remains is putting the operator's one-word question *first* on the issue — and to
+say so if it disagrees, because holding the issue open without an answer either way is the only unhelpful option.
