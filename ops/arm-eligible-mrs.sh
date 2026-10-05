@@ -15,7 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 exec python3 - "$@" <<'PY'
-import sys, subprocess, json, os
+import sys, subprocess, json, time, os
 sys.path.insert(0, "ops")
 import jack_ops as j
 
@@ -59,11 +59,31 @@ for m in mrs:
     if DRY:
         arm2d.append((iid, "WOULD ARM", ds))
         continue
+    # A decline is only worth retrying while GitLab is still COMPUTING mergeability
+    # (detailed_merge_status == "checking"). Observed 2026-10-05: !159 and !161 were declined
+    # in that window, reached "mergeable" minutes later, and sat UNARMED because the single
+    # attempt had already been given up on. Declining loudly is right; declining permanently
+    # is not.
+    #
+    # The condition is the MR's own status, NOT the error text: a real decline returns
+    # {"message": "Branch cannot be merged"} with no status code in the body (arm() does not
+    # capture the HTTP code), while another returns "405 Method Not Allowed" — verified, so
+    # string-matching the message would catch one form and miss the other.
     d = arm(iid)
+    tries = 1
+    while not d.get("merge_when_pipeline_succeeds") and tries < 4:
+        fresh = j.gl("/merge_requests/%s" % iid) or {}
+        if fresh.get("detailed_merge_status") != "checking":
+            break
+        time.sleep(5)
+        d = arm(iid)
+        tries += 1
     if d.get("merge_when_pipeline_succeeds"):
-        arm2d.append((iid, "ARMED", ds))
+        arm2d.append((iid, "ARMED" + ("" if tries == 1 else " (after %d tries)" % tries), ds))
     else:
-        skipped.append((iid, "arm declined: " + (d.get("message") or ds or "?")))
+        skipped.append((iid, "arm declined after %d tr%s: %s"
+                        % (tries, "y" if tries == 1 else "ies",
+                           (d.get("message") or ds or "?"))))
 
 print("reconciler: %d %s, %d skipped" % (len(arm2d), "would arm" if DRY else "armed", len(skipped)))
 for iid, what, ds in arm2d:
