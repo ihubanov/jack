@@ -149,3 +149,19 @@ ip-publication:
   (reference path env-driven), `README.md` + `tasks/probe-reference.sh` (placeholders). Recorded so the
   choice is explicit, not implicit in a skip-list.
 
+
+---
+
+## #106 conditionality — the green is conditional on `exclude`
+
+The gate's `SKIP` includes `.claude-local`, which **encodes the recommended default** that the
+jack-dev plugin does **not** ship. So "clean" holds under **one of two pending operator answers**:
+
+- **`exclude`** (recommended) → the skip stands; green is unconditional. `ops/publish-scope.sh exclude`.
+- **`redact`** → the five plugin files **re-enter scope**; `ops/publish-scope.sh redact` redacts them
+  **and un-skips `.claude-local`** so the gate actually covers them. Until that runs, the gate is
+  **red** — the clean result above is the `exclude` case only.
+
+**Accepted self-reference:** `ops/publish-scope.sh` (the redaction table, ~lines 32–37) lists the
+internal identifiers because it *is* what performs the replacement — a tool necessarily names what it
+replaces, the same class as `scan.py`. Skipped by name; **not** an oversight.

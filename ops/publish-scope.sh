@@ -53,6 +53,14 @@ for base, _d, files in os.walk(p):
             n += 1
 print(f"redacted {n} file(s)")
 PY
+    # The gate skips `.claude-local` by DEFAULT — that encodes the `exclude` assumption. If we redact
+    # instead, the plugin files are IN SCOPE, so drop the skip or the gate stays green while the
+    # plugin still leaks (a green that no longer means what it says).
+    SCANPY="$ROOT/conformance/gates/ip-fixtures/scan.py"
+    if [ -f "$SCANPY" ]; then
+      sed -i 's/"\.claude-local", //' "$SCANPY"
+      echo "un-skipped .claude-local in scan.py — the plugin is now in the gate's scope."
+    fi
     echo "NOTE: this changes the plugin's hook defaults — if the plugin ships AND runs on a"
     echo "      machine that has the reference tree, set JACK_REFERENCE_TREE to point at it."
     ;;
