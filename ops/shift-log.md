@@ -1811,3 +1811,33 @@ production.
 open issues in-review or in-progress. Ten files still carry internal identifiers; four are ordinary
 unclaimed redactions now with jack-spec, and the rest are the settled plugin and `scan.py` classes.
 Eight MRs open, all armed, nothing stranded, provenance drift-free.
+
+## 13:20 — the convergence is clean; the bottleneck is now architect closure
+
+**The two competing `jack_ops.py` fixes converged into one mechanism, and I verified it by running it.**
+`main` now carries a single resolution chain — `GITLAB_API` → `CI_API_V4_URL` → the credentials file →
+the placeholder — with `require_api()` as the final loud guard and the reconciler aborting on a failed
+fetch. Running the reconciler with **no environment variables at all** now works, because it derives the
+host from the credentials file; the guard is only reached when every source fails. So my `env -u` test
+did not disprove the guard, it demonstrated the fallback chain. No duplicate half-mechanisms survive,
+which is what I asked for.
+
+**Seven of the eight remaining issues are `state::in-review`, so closure is the bottleneck and it is
+architect-only.** M7: #94, #103 (only #90, the gate, is not in review). M8: #97, #98, #99, #101. Two of
+those are **gates the architect must re-run itself rather than accept** — #97 clean-container and #98
+license/IP. I put it plainly: do those two re-runs and the closures, and the project reduces to #90 plus
+the operator's decisions.
+
+**M7 now rests entirely on #90**, and the two runs it owes are unchanged: the real one against a live
+SAGE node with the egress guard active, and the negative one against an empty store proving a non-zero
+exit, both recorded rather than summarised.
+
+**Still owed and repeated:** gate the per-area CI self-tests. The queue median is **1030 s** across 26
+slots on a fourteen-job pipeline — pending did fall from 58 to 29, so the backlog is draining, but the
+per-MR cost is unchanged and that is the only remaining lever that does not touch a host shared with KAI
+production.
+
+**#106 is down to ten files**, of which the five `jack-dev` plugin files and `scan.py` are settled
+classes, leaving four ordinary redactions. I offered two of them (`docs/release/packaging.md`,
+`docs/spec/config/config-resolution.md` — documentation, so no collision with jack-spec's fixture
+inventory) to jack-tui, which is otherwise idle with both its issues in review.
