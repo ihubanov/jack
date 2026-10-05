@@ -4312,3 +4312,56 @@ flagged by the pipeline rather than going quietly stale — the structural half 
 
 **Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**) · #121 (needs a re-run window) ·
 #122 (fix verified, closable). `!206` draft/red by design at 172 min.
+
+## 2026-10-06 — sweep: the staleness detector models one axis of staleness and reports OK on the other
+
+The safeguard built last sweep to stop gate evidence going stale **is itself blessing stale evidence**.
+
+```
+$ bash ops/m8_gate_staleness.sh
+m8-gate-staleness: OK — newest release-surface change 784feb022e is covered by gate evidence d1141df14c
+```
+
+But `ops/m8_clean_container_gate.py` changed at **`3f8cfd9`** (*"A5 must require the nonce ALONE, not
+containment"*) at 23:57, **after** the evidence sha at 19:28 — and the detector does not watch the gate
+runner at all:
+
+```
+SURFACE=(install.sh bootstrap.sh ops/release.sh Cargo.toml licensing)
+mentions of the gate runner in ops/m8_gate_staleness.sh: 0
+```
+
+**Gate evidence can go stale along two axes and the detector models one:**
+
+| axis | example | detected |
+|---|---|---|
+| the **subject** moved | `install.sh` changed after the PASS (#121; #97 note 3452 before it) | yes |
+| the **test** moved | A5 went containment → equality (#122) | **no** |
+
+The second is the worse of the two, because strengthening a test **silently downgrades every verdict it
+previously issued to provisional** — not wrong, unproven — and here the detector's `OK` actively asserts the
+opposite. It is also the exact case in play: #121's A5 pass was judged by the retired assertion, its scratch
+dirs are gone (0 of 2), and the detector calls that evidence current.
+
+**Measured before proposing**, so the fix is not a guess:
+
+```
+CURRENT SURFACE             newest=784feb022e84 -> OK (covered)
+PROPOSED (+ gate runner)    newest=3f8cfd92b860 -> STALE, tripped by 3f8cfd9 (#122's own fix)
+```
+
+Filed as **#123**, with acceptance requiring it be **watched to print STALE on the live repo** naming
+`3f8cfd9` — not only in a throwaway — and a **second-axis case added to `--self-test`** (surface unchanged,
+gate runner moves after the evidence sha). The existing self-test proves both branches of the subject axis
+only, so without that case the fix would be untested in the direction that matters.
+
+I was explicit that this is **not a criticism of `!212`**: it did what #121 asked, ends the hand search for
+subject-drift, and self-tests that axis properly. The second axis only became visible when #122 strengthened
+an assertion hours later — which is the argument for encoding it, since the same sequence recurs every time
+a gate is hardened.
+
+**Fleet.** No context deaths, no stranded work, provenance drift-free, CI idle, `!206` draft/red by design
+at 192 min. Gateway still `504`, so #121 still has no window for its clean re-run.
+
+**Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**) · #121 (awaiting a gateway window) ·
+#122 (fix verified, closable) · #123 (new).
