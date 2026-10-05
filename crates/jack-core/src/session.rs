@@ -164,7 +164,7 @@ impl SessionStore {
             let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
                 continue;
             };
-            if best.as_ref().map_or(true, |(t, _)| modified > *t) {
+            if best.as_ref().is_none_or(|(t, _)| modified > *t) {
                 best = Some((modified, stem.to_string()));
             }
         }
