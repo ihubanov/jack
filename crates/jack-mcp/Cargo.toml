@@ -17,7 +17,16 @@ default = []
 # Off by default: reqwest's tree (url -> idna -> idna_adapter -> icu_* 2.3.x) raises the build
 # MSRV to 1.88, so an unconditional dep turned the fleet's DEFAULT rustc 1.87 whole-workspace
 # build red (#89). Enabled by jack-cli's `live-transport` and by CI's `--all-features` on 1.98.
-remote-transport = ["dep:reqwest"]
+# The bounded `icu_*` entries are version pins, not code deps: inheriting the root's bounds
+# here is what holds the tree on its MSRV-≤1.87 line (2.2.x) when reqwest activates it (#111).
+remote-transport = [
+    "dep:reqwest",
+    "dep:icu_locale_core",
+    "dep:icu_normalizer",
+    "dep:icu_properties",
+    "dep:icu_properties_data",
+    "dep:icu_provider",
+]
 
 [dependencies]
 jack-tools.workspace = true
@@ -30,3 +39,10 @@ tokio = { version = "1", features = ["rt", "process", "io-util", "sync", "macros
 # The SSE/HTTP transports speak JSON-RPC over HTTP (rustls, no OpenSSL host dep). Optional so
 # the default (stdio-only) build stays off reqwest's rustc-≥1.88 tree — see `remote-transport`.
 reqwest = { workspace = true, optional = true }
+# Transitive MSRV pins (#111): no code names these; they exist so the root bounds are part of
+# the resolved graph and a `cargo update` cannot re-bump icu to the rustc-1.88 2.3.x line.
+icu_locale_core = { workspace = true, optional = true }
+icu_normalizer = { workspace = true, optional = true }
+icu_properties = { workspace = true, optional = true }
+icu_properties_data = { workspace = true, optional = true }
+icu_provider = { workspace = true, optional = true }
