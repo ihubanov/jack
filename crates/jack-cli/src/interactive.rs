@@ -48,6 +48,7 @@ pub async fn run_interactive(
     mcp_config: Option<&str>,
     permission_mode: Option<&str>,
     plan: &SessionPlan,
+    skip_permissions: bool,
 ) -> ExitCode {
     // 1. The renderer. Attaching to the real terminal is the launch; a failure is fatal.
     let ui = match TuiUi::crossterm() {
@@ -80,7 +81,8 @@ pub async fn run_interactive(
             input_schema: tool.schema(),
         })
         .collect();
-    let engine: Arc<dyn PermissionEngine> = Arc::new(crate::turn::engine_from_env());
+    let engine: Arc<dyn PermissionEngine> =
+        Arc::new(crate::turn::engine_from_env(skip_permissions));
     let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), WorkspaceTrust::Trusted);
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).

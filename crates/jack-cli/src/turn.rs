@@ -46,8 +46,9 @@ pub async fn run_turn(
     model: Option<&str>,
     mcp_config: Option<&str>,
     plan: &SessionPlan,
+    skip_permissions: bool,
 ) -> ExitCode {
-    let mut prep = match prepare(model, mcp_config, plan).await {
+    let mut prep = match prepare(model, mcp_config, plan, skip_permissions).await {
         Ok(prep) => prep,
         Err(code) => return code,
     };
@@ -118,10 +119,11 @@ pub async fn run_held(
     mcp_config: Option<&str>,
     permission_mode: Option<&str>,
     plan: &SessionPlan,
+    skip_permissions: bool,
 ) -> ExitCode {
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
     let _ = format;
-    let mut prep = match prepare(model, mcp_config, plan).await {
+    let mut prep = match prepare(model, mcp_config, plan, skip_permissions).await {
         Ok(prep) => prep,
         Err(code) => return code,
     };
@@ -323,6 +325,7 @@ async fn prepare(
     model: Option<&str>,
     mcp_config: Option<&str>,
     plan: &SessionPlan,
+    skip_permissions: bool,
 ) -> Result<Prepared, ExitCode> {
     let provider = AnthropicWire::live_from_env().map_err(|err| {
         eprintln!("error: {err}");
@@ -351,7 +354,7 @@ async fn prepare(
     // `SendMessage` is not a jack-tools built-in; it is the teammate/peer tool (#104) and is
     // advertised here so the model can address a peer with `to: "uds:<path>"`.
     tools.push(send_message_tool_definition());
-    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env());
+    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(skip_permissions));
     let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), WorkspaceTrust::Trusted);
     let permitted = PermittedRunner {
         runtime,
@@ -709,7 +712,14 @@ impl ToolRunner for PermittedRunner {
 /// A denied tool is refused by the runtime **before** it runs
 /// (`docs/spec/perm/permission-model.md`): the call surfaces as a `tool_result` with
 /// `is_error: true`, and the tool never executes.
-pub(crate) fn engine_from_env() -> RulesEngine {
+///
+/// `skip_permissions` (`--dangerously-skip-permissions`, §3) short-circuits to allow-all.
+pub(crate) fn engine_from_env(skip_permissions: bool) -> RulesEngine {
+    // `--dangerously-skip-permissions` bypasses every check, including `JACK_PERM_DENY`
+    // (docs/spec/core/cli-surface.md §3: "Bypass all permission checks").
+    if skip_permissions {
+        return RulesEngine::allow_all();
+    }
     let rules: Vec<PermissionRule> = std::env::var("JACK_PERM_DENY")
         .unwrap_or_default()
         .split(',')
@@ -727,5 +737,51 @@ pub(crate) fn engine_from_env() -> RulesEngine {
         RulesEngine::allow_all()
     } else {
         RulesEngine::new(Ruleset { rules })
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use jack_perm::{PermissionContext, PermissionRequest};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn request(tool: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool: tool.into(),
+            input: json!({}),
+        }
+    }
+
+    fn ctx() -> PermissionContext {
+        PermissionContext {
+            workspace_root: PathBuf::from("/w"),
+            trust: WorkspaceTrust::Trusted,
+        }
+    }
+
+    /// `--dangerously-skip-permissions` is allow-all, overriding `JACK_PERM_DENY` (§3: "Bypass
+    /// all permission checks"). Without the flag, the deny from the environment is in force.
+    #[tokio::test]
+    async fn skip_permissions_overrides_jack_perm_deny() {
+        std::env::set_var("JACK_PERM_DENY", "Bash");
+        assert!(
+            matches!(
+                engine_from_env(false)
+                    .evaluate(&request("Bash"), &ctx())
+                    .await,
+                Decision::Deny { .. }
+            ),
+            "JACK_PERM_DENY must deny Bash when the flag is absent"
+        );
+        assert_eq!(
+            engine_from_env(true)
+                .evaluate(&request("Bash"), &ctx())
+                .await,
+            Decision::Allow,
+            "the bypass flag must allow every check"
+        );
+        std::env::remove_var("JACK_PERM_DENY");
     }
 }
