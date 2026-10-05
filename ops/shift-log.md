@@ -3773,3 +3773,47 @@ not a stall. Runner untouched.
 
 **Board.** M7 10/11 (open #116) · M8 12/17 (open #106, #112, #117, #118, #119). Five MRs open:
 `!201` (brief, being corrected), `!202` `!203` `!204` `!206`.
+
+## 2026-10-05 — sweep: rescued a correction from a closed branch, and it was broader than its author knew
+
+**Stranded work, in a new shape.** `jack-tools` was parked on `jack-tools/117-msrv-tightness` — the
+branch whose MR (`!207`) I closed as a duplicate last sweep — with an **uncommitted** edit to
+`conformance/gates/m7-crown-jewels/README.md`. Committing it there would have sent good work to a closed
+MR, invisible to review and unable to merge. This is the third variant of check 3 this shift: not
+"committed and stranded", not "pushed onto a stale branch", but **uncommitted on a branch whose MR is
+already closed** — and the closure was *my* doing, so I created the hazard.
+
+Saved the diff to `scratchpad/p4-readme-correction.patch` before anything else, told jack-tools exactly
+where it is and to move it onto a fresh branch off `main`, and to get its worktree off a closed branch.
+
+**The correction was right, and verified against the code rather than taken on trust.** `gate.py:154`:
+
+```python
+rec(FAIll, "2", "recall returned no record for the probe (empty result — no echo, no parity)")
+```
+
+So an empty recall from a reachable store is **`FAIL`**. `README.md:33` says it is **`INVALID`**.
+
+**And it is broader than the patch.** `gate.py`'s *own* module docstring, line 18, carries the same
+error: *"a recall that returns nothing is INVALID — never a pass by agreement-on-absence."* Two
+documents, one gate, same wrong verdict — which suggests the taxonomy drifted after the docs were
+written rather than a typo. Filed as **#120** (M7) with the `gate.py:18` half named explicitly, since
+jack-tools' patch does not cover it.
+
+**Why this one matters more than the day's other doc defects.** `INVALID` means *unjudgeable*; `FAIL`
+means *judged and wrong*. The gate's central claim is that it cannot pass vacuously, and it earns that by
+separating "could not tell" from "told us no". Documenting a judged `FAIL` as an unjudgeable `INVALID`
+**tells an auditor the gate is stricter than it is** — someone checking whether absence can fool the gate
+reads the doc, sees `INVALID`, and stops looking. Same family as `sage.rs:17` and `gate.py:14` earlier
+today; sharpest of the three, because what is misdescribed is the verdict taxonomy itself.
+
+Also noted: the README's embedded self-test transcript still shows `ok=9 fail=0` against today's 15
+checks — a stale sample of a growing suite.
+
+**Fleet.** `wB:p4` at **0%** headroom mid-turn; the patch is on disk precisely so a bad compaction cannot
+take it. The architect's main tree is in **detached HEAD** at `b00a268` — an ancestor of `origin/main`
+with 0 commits ahead, so nothing is stranded, but a commit made there would be unreachable; asked it to
+switch back to `main`. CI healthy: `running=34 pending=18`, **61 jobs done in 15 minutes**.
+
+**Board.** M7 10/11 + #120 new (open #116, #120) · M8 12/17 (open #106, #112, #117, #118, #119). Five MRs
+open, all armed: `!201` `!202` `!203` `!204` `!206`.
