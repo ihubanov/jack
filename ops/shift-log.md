@@ -2127,3 +2127,43 @@ word, one command, `exclude` (recommended default) or `redact`, no commit made. 
 embedding-endpoint dependency the capture exposed, and I told jack-core the thing to get right in #108: an
 unreachable embedding endpoint must fail with a message naming *that*, not a generic recall failure, or every
 future user blames SAGE or Jack for a missing third service. M7 6/10, M8 6/8, four MRs armed, leaks 7.
+
+## 17:50 — the scan fix works; the gate's green is CONDITIONAL on the operator's pending answer
+
+**!165 fixes the scoping and I executed it rather than reading it:**
+
+```
+run.sh --self-test  ->  SELF-TEST PASS: planted secret+redaction+third-party all caught
+run.sh              ->  OK: no secrets, redaction leaks, or third-party material found
+```
+
+Enumeration is now `git ls-files --cached` with a walk fallback for the non-git self-test tree, `SKIP` kept
+as a belt. The negative control still fires *and* the live run passes — the six vendored-crate false
+positives are gone. **!163's red is stale**, not a finding: its pipeline predates !165, so it needs a rebase
+once !165 lands.
+
+**But the green is conditional, and that was implicit in a `SKIP` set.** I split the 7 files my broader scan
+still matches by how the gate treats them:
+
+| class | files | status |
+|---|---|---|
+| excluded by `SKIP` (`.claude-local/`) | the 5 `jack-dev` plugin files | **conditional** |
+| self-reference | `conformance/gates/ip-fixtures/scan.py` | accepted by construction |
+| self-reference | `ops/publish-scope.sh:32–37` | accepted — it *is* the redaction table |
+
+The gate passes **because** `.claude-local` is skipped, which encodes `publish-scope.sh`'s recommended
+default that the plugin is the dev fleet's tooling and does not ship. I agree with that default — but it
+means **exclude** keeps the green correct while **redact** puts five files back in scope and should turn the
+gate red until they are redacted. A reader seeing green today would reasonably conclude the publish surface
+is unconditionally clean; it is clean under *one of two pending answers*. Asked jack-spec to state that at the
+top of #106 beside the one-word question, and to record `publish-scope.sh` as an accepted self-reference class
+alongside `scan.py` so a later reader does not read it as an oversight.
+
+**Raised #94 for the fourth sweep.** `jack-core/94-tool-result-blocks` merged as `6b7f3d1`, yet #94 sits open
+at `state::ready`. Told the architect plainly: close it or put a line on it saying what remains, because
+done-but-open is indistinguishable from stalled, and only the architect can close.
+
+**Fed the captured wire into #90's design constraints:** recall is two round-trips, so an unreachable
+embedding endpoint must be reported as *that* rather than a recall failure (#109 owns the dependency); and
+both requests are signed, so a recall against an empty store is a *successful* signed request returning zero
+results — the negative case must assert on the empty **result**, not on a transport error.
