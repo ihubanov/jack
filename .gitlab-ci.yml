@@ -24,8 +24,11 @@ default:
       files: [Cargo.lock]
     paths: [.cargo/registry/, target/]
 
-# Always-on smoke job: proves the runner executes jobs end-to-end.
-bootstrap-check:
+# Always-on smoke job: proves the runner EXECUTES jobs end-to-end. Named `runner-smoke` for what
+# it does — it is NOT a bootstrap check (it installs nothing, touches no bootstrap.sh); a job name
+# that implies a check its script does not perform is its own defect (#115), the same family as the
+# vacuous passes cleared this milestone: "the check exists by name, not by function."
+runner-smoke:
   image: rust:1-bookworm
   stage: lint
   script:
@@ -511,8 +514,10 @@ install-smoke:
 # Publish the release artifact to the generic package registry on a tag (#100) — the "one
 # artifact" a consumer installs from, versioned by the tag, fetchable by URL:
 #   $CI_API_V4_URL/projects/:id/packages/generic/jack/<tag>/jack-<tag>-linux-x64.tar.gz
-# `CI_JOB_TOKEN` authorises package publishing, so no extra token variable is needed. The #97
-# clean-container gate installs from exactly this URL. Tags-only: nothing here runs on an MR.
+# `CI_JOB_TOKEN` authorises package publishing, so no extra token variable is needed. #97 CAN
+# install from this URL (it takes `JACK_ARTIFACT_URL`), but has NEVER BEEN RUN AGAINST IT —
+# publish is tags-only and has never executed, so no tags/releases/packages exist yet (#115). Do
+# not read the URL as verified until #115 runs the install against the real registry. Tags-only.
 publish:
   image: rust:1-bookworm
   stage: build
