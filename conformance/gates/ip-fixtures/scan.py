@@ -92,7 +92,8 @@ def scan(root):
             # Skipping them is the same call as accepting scan.py — not a leak, self-reference.
             if ("conformance/gates/" in path            # any gate's scanner code holds patterns by construction
                     or base_name in {"fixtures-publication-scan.md", "publication-audit-non-fixture.md",
-                                     "publish-scope.sh", "shift-log.md"}):  # shift-log quotes findings
+                                     "publish-scope.sh", "shift-log.md",
+                                     "sage-signing-observed.json"}):  # goldens carry the PUBLIC identity BY DESIGN
                 continue
             try:
                 text = open(path, encoding="utf-8", errors="replace").read()
