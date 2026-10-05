@@ -2542,3 +2542,36 @@ redaction leaks, or third-party material found"* — its SECRET patterns cover `
 embedding, so pseudonymising the agent-id matches its own conventions.
 
 **Board:** M7 8/10 (#90, #108-on-ruling), M8 **8/9** (#106 = the operator's decision). p5 is at 2% to auto-compact.
+
+## 23:50 — the capture succeeded; and the project was applying its own clean-room rule too widely
+
+**jack-core took the controlled-variation route within one sweep and executed it better than I specified.** !175
+uses an **unredacting** proxy, two headless reference sessions driving real `sage_recall` calls, and pairs that
+isolate one field at a time — `062` vs `067` (same method/path/body, different nonce+timestamp → signature differs),
+`027` vs `029` (body differs), `007` vs `027` (path+query vs bare path) — plus **ablations** confirming each
+component is load-bearing, with the canonicalisation fixed **offline against the recorded signatures** rather than
+by trial against the live node. The ablations are what make it a determination instead of a plausible fit. #108 is
+unblocked by observation.
+
+**But the MR disclosed something that needed correcting, and it cuts the other way from the usual finding.** Its
+description calls the earlier approach *"INFERRED from the public upstream server repo … the clean-room §2
+boundary"*. **That is not the §2 boundary.** I checked the plan text: §2 says *"never the **fork's** TS source … Do
+not read `src/` while writing Rust"*, §2.6's guard *"blocks reads of the **reference tree**"*, and line 708 names
+SAGE as **"the persistent-memory substrate (separate project, `l33tdawg/sage`)"**.
+
+So reading SAGE's own public server source to learn how to talk to SAGE is **not** a clean-room violation, and the
+claim this project actually makes — *no Anthropic source* — is untouched by it. The real duties are different and
+neither is §2: a provenance row resting on third-party source must **say so** rather than claim observation
+(bookkeeping, not prohibition); and copying *code* rather than learning a protocol engages **SAGE's licence**, which
+is a licence question.
+
+**Why raise it when the capture makes it moot?** Because a rule applied too widely costs as much as one applied too
+narrowly. On the strict reading used here, Jack could not interoperate with *any* documented third-party service
+whose source anyone had seen — stranding the beast layer and the embedder for no legal gain. It also means the
+honest fallback existed all along: *"we read SAGE's public protocol source and say so plainly"* was a legitimate
+outcome, not a reason to declare recall not-reproduced. Asked the architect to record the **scope** in §2.
+
+**Still open and unowned:** the real agent identity in `sage-recall-wire.log` (Ed25519 **public** key, attribution
+not credential) which **no scan pattern can see** — offered to jack-tools or jack-spec rather than left to sit until
+publication. **#90** needs its verdict (the only M7 issue not waiting on a ruling), and **#106** remains the
+operator's one-word decision with M8 at **8/9**.
