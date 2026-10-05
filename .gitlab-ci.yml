@@ -84,6 +84,28 @@ m5-report:
         exit 1
       fi
 
+# Scheduled MR-arm reconciler. GitLab CI has no "MR created" event, so a SCHEDULED pipeline is the
+# reliable trigger: this job arms every non-draft, conflict-free, unarmed open MR — the work the
+# Architect did by hand each sweep. A reconciler cannot miss a creation path a hook does not
+# enumerate (a creation-time hook declined the curl/push/glab shapes silently once). Requires a
+# MASKED project CI variable `ARM_MRS_TOKEN` with `api` scope — `CI_JOB_TOKEN` cannot merge MRs —
+# and FAILS LOUDLY (non-zero) if it is absent, so a schedule that silently does nothing is
+# impossible. Create the pipeline schedule (e.g. every 3 min) pointing at the default branch.
+arm-mrs:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  before_script: []
+  cache: { key: "arm-mrs", paths: [] }
+  script:
+    - |
+      if [ -z "${ARM_MRS_TOKEN:-}" ]; then
+        echo "ERROR: ARM_MRS_TOKEN (masked, api scope) is not set — cannot arm MRs from CI." >&2
+        exit 1
+      fi
+    - python3 ops/arm-eligible-mrs.sh
+
 # M6 peer gate runner self-test (#82). The LIVE gate needs the pinned reference + the local
 # gateway + a jack-peer-capable binary, so it is run by the architect out-of-band; CI EXECUTES
 # `--self-test`, which exercises the runner's wire codec (byte-identical to the #83 frame), the
