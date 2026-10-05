@@ -2687,3 +2687,43 @@ in either direction.
 **Board:** M7 8/10 (#90 blocked on #108, #108 on one wiring line), M8 **8/9** (#106 = operator). Zero open MRs, no
 stranded work, provenance drift-free, CI idle. jack-tui is at 2% before auto-compact and was told an honest
 not-now beats work half-done through a context reset.
+
+## 01:50 — the transport is wired; trying to RUN it found an MSRV regression CI cannot see
+
+**#108's wiring landed and the design is better than I specified.** `jack-cli/src/sage.rs` now has a three-variant
+enum — `Staging` / `Live(HttpSageTransport)` / `Broken(SageError)` carrying its reason — selected by
+`SageSurface::from_env` on `SAGE_API_URL`, with the empty-vs-broken discriminator preserved on **both** paths and
+the doc comment updated to say §7 is "(captured)". Config failure as its own variant is a nicer answer than the
+fallback I asked for.
+
+**Then I tried to verify it by running `--sage-recall`, and could not build it — which is the finding.**
+
+```
+cargo build -p jack-cli                            -> exit 0
+cargo build -p jack-cli --features live-transport   -> exit 101
+    icu_properties_data@2.3.0 requires rustc 1.88
+    icu_provider@2.3.1       requires rustc 1.88
+  local rustc 1.87.0 · Cargo.toml declares rust-version = "1.75"
+```
+
+So the declared MSRV holds **only for the default feature set**. Every live gate builds with `live-transport`, and
+**CI never notices because `rust:1-bookworm` is newer than both** — the exact divergence #89 closed, returning one
+feature flag over. Traced the chain rather than guessing: `icu_properties_data → icu_properties → idna_adapter →
+idna → url 2.5.8 → reqwest 0.12.28 → jack-mcp / jack-provider → jack-cli`.
+
+Filed **#111** in M8 (`role::jack-core`) with three options, preferring a **pin of the transitive crates** since that
+keeps the declared promise true; raising `rust-version` is honest but silently raises the bar; leaving CI to hide it
+is the one unacceptable choice. **Why it is M8 and not a nuisance:** `rust-version` is published, #97's
+clean-container gate and every live gate build with that feature, and a contributor on 1.87 cannot reproduce any of
+them. A release whose declared MSRV cannot build its own gates is not ready to publish.
+
+**And I asked jack-tools for one line that makes its verdicts reproducible:** record the **rustc version** beside the
+tree commit, because its gate runs build with `live-transport` and are therefore implicitly on a toolchain newer than
+the project claims to support. Without it, a future reader cannot tell whether a PASS held on a supported toolchain.
+
+**Smaller, same file:** line 31 says §7 is "(captured)" while lines 119-120 still emit *"the recall wire was never
+captured"* on the offline path. The honest offline message is that no `SAGE_API_URL` is configured — as written it
+sends a user looking for a capture that already exists.
+
+**Board:** M7 8/10 (#90, #108 both in-progress), M8 8/9 + #111. Zero open MRs, no stranded work, provenance
+drift-free, CI idle. jack-tui is at 1% to auto-compact.
