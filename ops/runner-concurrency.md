@@ -1,0 +1,55 @@
+# Raising the CI runner's `concurrent` — do NOT `docker restart`
+
+`concurrent` in `/opt/data/services/jack-runner/config.toml` is a global gitlab-runner
+setting: it is read at startup and is **not** picked up by a config reload. So raising it
+needs a restart — and that is where the trap is.
+
+## What went wrong (2026-10-05)
+
+Raised `concurrent` 26 → 34 while the queue was full and ran `docker restart jack-runner`.
+The runner began a graceful shutdown, but `docker restart` sends SIGTERM with a **10 second**
+stop timeout and then kills the container, so the drain never finished:
+
+```
+WARNING: [runWait] received stop signal                       builds=24 max_builds=26
+WARNING: Starting graceful shutdown, waiting for builds to finish
+Starting multi-runner from /etc/gitlab-runner/config.toml...   builds=0 max_builds=34
+```
+
+**24 in-flight builds were abandoned.** GitLab kept them in `running` with no process behind
+them: traces frozen mid-`step_script`, byte-identical minutes apart, and they would have sat
+there until the job timeout. Six MRs stopped advancing and a 30-minute merge watch recorded
+zero events — the fleet looked idle when it was actually blocked on jobs that no longer
+existed.
+
+## The procedure
+
+Raise it when the queue is **empty**, or drain explicitly with a stop timeout longer than the
+longest job:
+
+```bash
+cp config.toml config.toml.bak-$(date +%s)
+sed -i 's/^concurrent = .*/concurrent = N/' config.toml
+docker stop -t 3600 jack-runner && docker start jack-runner   # -t must exceed the longest job
+```
+
+## If it has already happened
+
+A job is orphaned if its trace does not grow. Confirm, then cancel and retry the pipelines —
+cancelling is reversible, the retry re-runs the work:
+
+```bash
+# cancel every `running` job whose started_at predates the restart, then:
+#   POST /projects/:id/pipelines/:pipeline_id/retry   for each affected pipeline
+```
+
+Retry allocates **new job ids**; same id still running means the retry did not take.
+
+## Two measurement cautions, both of which cost a wrong conclusion here
+
+- **Trace growth is not a liveness test for a young job.** A job in `prepare_executor`
+  (pulling an image, restoring cache) sits at a constant ~1.2 KB for minutes. Six such jobs
+  sampled over 30s all showed zero growth and looked like a second mass stall. Check the
+  runner log for `Appending trace to coordinator` instead, or sample a job past `step_script`.
+- **`running` job count can exceed `concurrent`.** 39 jobs reported running against a cap of
+  34 because the orphans were counted. A count above the cap is itself the orphan signal.
