@@ -28,6 +28,16 @@ export JACK_SESSION="$NAME"
 export BEAST_SAGE_MSG_BUS=1
 export JACK_REFERENCE_TREE="${JACK_REFERENCE_TREE:-$ROOT/../claude-local}"
 
+# The #106 redaction externalised the GitLab host out of ops/jack_ops.py. run.sh is a CONSUMER:
+# supply GITLAB_API here (derived from the unpublished credential file) so the ops tooling never
+# falls back to the placeholder. RULE (plan): every value a redaction externalises must be named
+# with its consumer and that consumer proven to still run.
+if [ -z "${GITLAB_API:-}" ]; then
+  _gl_host="$(grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null | sed 's/^@//' \
+              | grep -E 'gitlab|^gl-' | head -1)"
+  [ -n "$_gl_host" ] && export GITLAB_API="https://${_gl_host}/api/v4"
+fi
+
 # Attach to a shared node if one is already listening (avoids 5x `sage serve`).
 if [[ "${JACK_SHARED_SAGE:-1}" == "1" ]] && curl -sf -m 2 http://127.0.0.1:8099/health >/dev/null 2>&1; then
   export BEAST_SAGE_AUTOSTART=0

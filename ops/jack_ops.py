@@ -13,8 +13,37 @@ import json, os, subprocess, sys, time, urllib.request, urllib.parse, ssl
 
 WS = "wB"
 PROJECT = "13"
-# No internal host baked in: the operator's GitLab API base comes from the environment.
-API = os.environ.get("GITLAB_API", "https://gitlab.example.com/api/v4")
+
+
+def _credentials():
+    """(host, token) from ~/.git-credentials — the operator's GitLab line (not github/other).
+
+    The internal host is NEVER baked into the source (#106 redaction): it is read at runtime from
+    the (unpublished) credential file, which already carries both. Both credential shapes are
+    accepted: `https://user:token@host` and `https://token@host`.
+    """
+    try:
+        for line in open(os.path.expanduser("~/.git-credentials")):
+            line = line.strip()
+            if "://" not in line or "@" not in line:
+                continue
+            host = line.split("@", 1)[1].split("/", 1)[0]
+            if "gitlab" in host or host.startswith("gl-"):
+                cred = line.split("://", 1)[1].split("@", 1)[0]
+                return host, (cred.split(":", 1)[1] if ":" in cred else cred).strip()
+    except Exception:
+        pass
+    return "", ""
+
+
+_CRED_HOST, _CRED_TOKEN = _credentials()
+# Resolution order so NO consumer is left on the placeholder: an explicit GITLAB_API (run.sh), then
+# CI_API_V4_URL (the runner supplies it), then the credential file (a local cron has no env). The
+# placeholder is only the final fallback, and require_api() refuses it loudly.
+API = (os.environ.get("GITLAB_API")
+       or os.environ.get("CI_API_V4_URL")
+       or (f"https://{_CRED_HOST}/api/v4" if _CRED_HOST else "")
+       or "https://gitlab.example.com/api/v4")
 API_HOST = urllib.parse.urlsplit(API).hostname or ""
 # The #106 redaction replaced a baked-in host with this placeholder. Every fetch against the
 # placeholder fails, and a caller that coerces a failed fetch to an empty list then reports a
@@ -27,9 +56,9 @@ def require_api():
     """Abort with a usable message instead of returning an empty result set."""
     if not API_CONFIGURED:
         raise SystemExit(
-            "GITLAB_API is not set — ops/jack_ops.py is falling back to the "
-            f"{API_HOST} placeholder left by the #106 redaction, so every API call fails. "
-            "Export GITLAB_API=<https://host/api/v4> (run.sh / CI must supply it)."
+            "No GitLab API base: GITLAB_API is unset, CI_API_V4_URL is absent, and no GitLab host "
+            "is in ~/.git-credentials — ops/jack_ops.py fell back to the "
+            f"{API_HOST} placeholder, so every API call fails. Export GITLAB_API=<https://host/api/v4>."
         )
 ROLES = ["jack-architect", "jack-spec", "jack-core", "jack-tools", "jack-tui"]
 STATE = os.path.expanduser("~/.claude-local/jack-ops-state.json")
@@ -48,13 +77,10 @@ def herdr(*args):
 
 
 def token():
-    try:
-        for line in open(os.path.expanduser("~/.git-credentials")):
-            if API_HOST and API_HOST in line:
-                return line.split("://", 1)[1].split("@")[0].split(":", 1)[1].strip()
-    except Exception:
-        pass
-    return ""
+    # Read alongside the host (one parse); prefer GITLAB_TOKEN. Handles both credential shapes —
+    # the file was rewritten to `https://token@host` (no colon) and the old form-only split then
+    # returned "" for everyone, 401-ing every call (including the reconciler).
+    return os.environ.get("GITLAB_TOKEN") or _CRED_TOKEN
 
 
 def gl(path):
