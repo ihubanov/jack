@@ -402,7 +402,19 @@ directly.)
 **`Relates to #N`** — **never** `Closes #N` (nor `Fixes`/`Resolves`). GitLab auto-closes the
 issue on merge for those keywords, which bypasses the Architect-only closure rule (DoD above)
 and can mark done a criterion that is unmet. Linking is informational; the **Architect**
-closes the issue, and only when the artifact proves the DoD.
+closes the issue, and only when the artifact proves the DoD. Note: GitLab's closing pattern is
+**case-insensitive and matches anywhere**, so even prose like "…and this closes #78" triggers it —
+never write a closing verb next to an issue reference, in a description, a commit, or a merge
+message.
+
+**Redaction must not remove function (required).** When a published-surface redaction replaces a
+baked-in value with an environment variable, the value is now **externalised** and *someone must
+supply it to every consumer*. For each such value: **name the consumers and prove each still
+runs** before the redaction lands. A redaction that is correct about the *leak* but silent about
+the *dependency* turns a working mechanism into a dead one that still reports success — the MR
+reconciler went "0 armed" over a live API this way (#106), and the API token returned `""` for
+every caller. Supply the variable at every entry point (the session launcher `run.sh`, CI, the
+cron), and make the tool **refuse a placeholder loudly** rather than fall back to it.
 
 **This binds the MERGE COMMIT, not just the description.** GitLab evaluates the closing keywords
 against the **merge-commit message** — which it generates from the MR — so a `Closes`/`Fixes`/
