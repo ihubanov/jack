@@ -19,13 +19,14 @@
 //!
 //! ## What is deliberately NOT here
 //!
-//! - **The wire to the SAGE node.** Spec §7: the exact RPC is *not captured* — `SAGE_API_URL`
-//!   answers `/health` + `/ui/`, but flat `/v1/recall` is 404 and "the client does not use a
-//!   flat REST path". So there is **no invented HTTP transport** here. The node RPC is the
-//!   [`SageTransport`] seam: a caller injects the real transport once the RPC is observed.
+//! - **The wire to the SAGE node** is now implemented: [`HttpSageTransport`] reproduces the
+//!   captured recall RPC (two signed round-trips — `POST /v1/embed` then `POST /v1/memory/query`
+//!   — with the client-side rename onto the §2.2 envelope). See the crate module
+//!   [`wire`](crate) docs and fixture `beast/sage-recall-wire.json`. Any tool not on that wire
+//!   still reports the node as unreachable.
 //! - **The committed `sage_remember` response.** Only the *staging* shape is observed (§3); a
-//!   real commit mutates shared memory and was deliberately not exercised. [`StagedRecord`] is
-//!   the authoritative client-side result; the commit response is held.
+//!   real commit mutates shared memory. [`StagedRecord`] is the authoritative client-side
+//!   result; the commit *response* is still held (the write request shape is observed).
 //! - **The fitness aggregate / ratchet**, the **curator sub-agent's decision logic**, and
 //!   **federation** — banner-described or schema-only, not observed (§4–§7).
 //!
@@ -49,8 +50,10 @@
 
 mod client;
 mod hooks;
+mod http;
 mod request;
 mod response;
+mod wire;
 
 pub use client::{SageClient, SageError, SageTransport};
 pub use hooks::{BeastSage, StopReport, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
@@ -60,4 +63,12 @@ pub use request::{
 };
 pub use response::{
     MemoryRecord, RecallEnvelope, RecallOutcome, RecallStatus, StagedRecord, MEMORY_SENTINEL,
+};
+pub use wire::{
+    signed_message, EmbedRequest, EmbedResponse, HttpSageConfig, HttpSageTransport,
+    MemoryQueryRequest, SageSigner, SignedHeaders, WireFiltered, WireMemoryRecord,
+    WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE, EMBEDDING_BASE_ENV, EMBED_PATH,
+    EMBED_URL_ENV, OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE,
+    OBSERVED_PROVIDER, OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, SAGE_URL_ENV,
+    SUBMIT_PATH,
 };

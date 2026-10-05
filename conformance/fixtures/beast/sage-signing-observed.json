@@ -1,0 +1,81 @@
+{
+  "fixture": "SAGE request-signing — signing INPUT determined by CONTROLLED OBSERVATION (issue #108)",
+  "captured_against": "the beast/SAGE client of a running reference (claude-local) session, driven headless with SAGE_API_URL=http://127.0.0.1:8891 forwarding to the wired SAGE node at http://127.0.0.1:8099",
+  "oracle": "conformance/tools/wire_capture_proxy.py 8891 127.0.0.1 8099 /tmp/sageobs — a forward-proxy in front of SAGE_API_URL that does NOT redact X-Signature. Two headless reference sessions were prompted to call sage_recall (queries 'jack', 'jack-x1', 'jack-x2'; then 'jack-repeat' twice). Raw unredacted requests: proxy outdir 001..068.",
+  "why_this_exists": "The recall wire was previously implemented with the signing scheme INFERRED (from the public upstream server repo + checked against signatures that had been REDACTED in the committed fixture). That is the clean-room §2 boundary. This fixture is the observed replacement: multiple signed requests were captured fresh from the RUNNING reference; the signing input is the candidate canonicalisation that reproduces their recorded Ed25519 signatures.",
+  "agent_key": {
+    "note": "Signatures are produced with the private seed at ~/.sage-beast/beast-agent.key (not committed). Verification needs only the public key, which is the X-Agent-Id header.",
+    "x_agent_id": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc"
+  },
+  "observed_canonicalisation": {
+    "message": "SHA-256(method || \" \" || path || \"\\n\" || body) || BigEndian64(timestamp) || raw_nonce_bytes",
+    "covered_fields": ["method", "path", "body", "timestamp", "nonce"],
+    "not_covered_fields": ["X-Agent-Id (the public key itself is not in the signed bytes)"],
+    "order": "body-digest, then timestamp, then nonce",
+    "separators": "single space between method and path; single LF between path and body; no separator before timestamp or nonce",
+    "timestamp_encoding": "int64 big-endian (8 bytes)",
+    "nonce_encoding": "raw 8 bytes (the X-Nonce header is the 16-hex encoding of these bytes)",
+    "method": "the four observed headers are X-Agent-Id (64-hex Ed25519 public key), X-Nonce (16-hex), X-Timestamp (unix seconds), X-Signature (128-hex Ed25519)"
+  },
+  "how_determined": {
+    "controlled_pairs": [
+      "062 vs 067: identical method (POST), path (/v1/embed) and body ({\"text\":\"jack-repeat\"}); nonce and timestamp differ -> X-Signature DIFFERS, so nonce/timestamp are covered (ablation below separates them).",
+      "027 vs 029: identical method and path, body differs by one byte range ({\"text\":\"jack\"} vs {\"text\":\"jack-x1\"}) -> X-Signature DIFFERS, so the body is covered.",
+      "007 vs 027: empty body and path with a query string vs JSON body and bare path -> X-Signature differs; method/path/body all enter the digest."
+    ],
+    "offline_ablation": "With the agent seed, signing each recorded request under candidate canonicalisations and comparing to the RECORDED signature: omitting the nonce, omitting the timestamp, omitting the path, omitting the method, hex-encoding the nonce, decimal-encoding the timestamp, or changing the order/separator all fail (0/48); the scheme above reproduces 48/48 of the beast-signed requests.",
+    "uniqueness": "A search over prefix field-order (M,P,B permutations), separators {space, empty, LF, colon, pipe, slash}, sha256-hashed vs raw prefix, timestamp encodings {be64, le64, decimal}, nonce encodings {raw, hex}, and both digests-first / timestamp-first tail orders found EXACTLY ONE candidate that verifies all 48 recorded signatures: the scheme above."
+  },
+  "vectors": [
+    {
+      "id": "007",
+      "method": "GET",
+      "path": "/v1/agent/me?view=standing",
+      "body": "",
+      "nonce": "eff10899f5f75d76",
+      "timestamp": 1791202606,
+      "agent_id": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "signature": "37ae510a2e630ea321b64f522f6564a9f53eae8a30ff56c80dd62cc06d0327d97f13ea7c484d286595df1e39cb75e902fdc770794117bf4ac210203e10912203"
+    },
+    {
+      "id": "027",
+      "method": "POST",
+      "path": "/v1/embed",
+      "body": "{\"text\":\"jack\"}",
+      "nonce": "9b98cfc14a864bce",
+      "timestamp": 1791202641,
+      "agent_id": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "signature": "d4a98dffd0b60c5b4c8b83df24447cc22c0602883db86dd31278b9bf5bd461274caaf02859296372e1ddb20df8adb2998cf69c00ef34ce5de22bfe1875dbba08"
+    },
+    {
+      "id": "029",
+      "method": "POST",
+      "path": "/v1/embed",
+      "body": "{\"text\":\"jack-x1\"}",
+      "nonce": "98c1757d45ad2d2f",
+      "timestamp": 1791202649,
+      "agent_id": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "signature": "3754c00608da4627dea964abdd836f4de5991ccd5d6c992efb65dad810a4b4dc53cbad054bf67b1352afb5a772d9d8858c934c46abd556312d2c6e0eca18db03"
+    },
+    {
+      "id": "062",
+      "method": "POST",
+      "path": "/v1/embed",
+      "body": "{\"text\":\"jack-repeat\"}",
+      "nonce": "f1ae1841c3de5c24",
+      "timestamp": 1791202751,
+      "agent_id": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "signature": "9571fbad4001d3e20c94ba353b43a8ecb4daf78585d05fd96533517ccda4cf445383594341aecd526e8fab9d174c729a3d95dc72c3420a703026f591ef263a0a"
+    },
+    {
+      "id": "067",
+      "method": "POST",
+      "path": "/v1/embed",
+      "body": "{\"text\":\"jack-repeat\"}",
+      "nonce": "33bd92d62b75d5dc",
+      "timestamp": 1791202776,
+      "agent_id": "e2c9e2afbe74521510d09f7b952efbeed298be1663fc7c2f0701fa6c2fcabdcc",
+      "signature": "7a511eed839e059abc2de0f4620fdf991b8e012c9f5e18e427629139a9e6bda58f16e91fe6cc9a534eb8a3f944f6e240524d8f4ea0d25ddd530bd29403583104"
+    }
+  ]
+}

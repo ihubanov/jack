@@ -18,3 +18,7 @@ jack-hooks = { path = "../jack-hooks" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Ed25519 signing + SHA-256 for the observed SAGE request-auth scheme. `ring` is already in the
+# lockfile (via rustls), so this adds no new resolved dependency; it gives the recall wire its
+# signature without pulling an async runtime into this synchronous transport.
+ring = "0.17"

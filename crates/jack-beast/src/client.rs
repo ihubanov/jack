@@ -41,6 +41,23 @@ pub enum SageError {
         /// The node's error detail.
         detail: String,
     },
+    /// The **embedding service** the recall depends on (issue #109) is unreachable or answered
+    /// with an error. This is distinct from [`SageError::Transport`] on purpose: recall cannot
+    /// run without the client-side `POST /v1/embed` (gte-Qwen2, 1536-dim), so a missing embedding
+    /// provider must NOT be reported as "SAGE is down" or a generic recall failure.
+    #[error("SAGE embedding service unavailable at {endpoint} (configure {env}): {detail}")]
+    EmbeddingUnavailable {
+        /// The embed endpoint that failed.
+        endpoint: String,
+        /// The env var(s) that name/configure the embedding endpoint.
+        env: String,
+        /// What went wrong.
+        detail: String,
+    },
+    /// Jack is misconfigured (e.g. the node is set but no agent key is readable). Failing loudly
+    /// here is the #106 rule: never fall back to a placeholder the code actually uses.
+    #[error("SAGE configuration error: {0}")]
+    Config(String),
 }
 
 impl SageError {
@@ -48,6 +65,13 @@ impl SageError {
     #[must_use]
     pub fn is_transport(&self) -> bool {
         matches!(self, Self::Transport(_))
+    }
+
+    /// Whether this is specifically the **embedding dependency** failing (#109), as opposed to
+    /// the SAGE node or the request shape.
+    #[must_use]
+    pub fn is_embedding_unavailable(&self) -> bool {
+        matches!(self, Self::EmbeddingUnavailable { .. })
     }
 }
 
