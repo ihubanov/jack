@@ -48,15 +48,38 @@ CATS = [
 ALLOW = re.compile(r"wire_capture_proxy\.py|ANTHROPIC_BASE_URL=|oracle|README", re.I)
 
 
-def scan(root):
-    hits = []
+def _publish_files(root):
+    """The PUBLISH surface is what git TRACKS. Enumerate via `git ls-files --cached`, not a filesystem
+    walk, so the scan never descends vendored/build trees (e.g. a CI `CARGO_HOME` inside the project
+    dir — untracked, so invisible here) and there is no allowlist to maintain. Walk fallback for a
+    non-git scratch tree (the `--self-test`)."""
+    try:
+        out = subprocess.run(["git", "-C", root, "ls-files", "--cached"],
+                             capture_output=True, text=True, check=True)
+        rels = [ln for ln in out.stdout.splitlines() if ln]
+        if rels:
+            return rels
+    except Exception:
+        pass
+    rels = []
     for base, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP]
         for fn in files:
+            rels.append(os.path.relpath(os.path.join(base, fn), root))
+    return rels
+
+
+def scan(root):
+    hits = []
+    for _rel in _publish_files(root):
+        _parts = _rel.split("/")
+        if any(p in SKIP for p in _parts[:-1]):        # belt: never descend vendored/build dirs
+            continue
+        for fn in [_parts[-1]]:
             if os.path.splitext(fn)[1].lower() in SKIP_EXT:
                 continue
-            path = os.path.join(base, fn)
-            base_name = os.path.basename(path)
+            path = os.path.join(root, _rel)
+            base_name = fn
             if base_name == ".git":                                    # worktree gitfile
                 continue
             # Redaction TOOLS/LEDGERS contain the hunted strings BY CONSTRUCTION (a scanner holds its
@@ -64,7 +87,7 @@ def scan(root):
             # Skipping them is the same call as accepting scan.py — not a leak, self-reference.
             if ("conformance/gates/" in path            # any gate's scanner code holds patterns by construction
                     or base_name in {"fixtures-publication-scan.md", "publication-audit-non-fixture.md",
-                                     "publish-scope.sh"}):
+                                     "publish-scope.sh", "shift-log.md"}):  # shift-log quotes findings
                 continue
             try:
                 text = open(path, encoding="utf-8", errors="replace").read()
