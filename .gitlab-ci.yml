@@ -239,6 +239,22 @@ m8-clean-container-gate-selftest:
   script:
     - bash ops/m8-clean-container-gate.sh --self-test
 
+# #97/#121 GATE-STALENESS. The #97 clean-container gate's PASS is commit-scoped; it stops being
+# evidence the moment the RELEASE SURFACE (install.sh, bootstrap.sh, ops/release.sh, Cargo.toml,
+# licensing/**) moves past the sha the gate passed against — found by hand twice. This fails when
+# the newest surface change is NOT an ancestor of the sha in docs/gates/m8-clean-container-gate.evidence.
+# Cheap: an ancestry test, no container. Runs on the default branch (the loop that keeps the gate
+# honest between the architect's out-of-band re-runs); --self-test proves BOTH branches.
+m8-gate-staleness:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "licensing/**/*", "docs/gates/m8-clean-container-gate.evidence", "ops/m8_gate_staleness.sh", ".gitlab-ci.yml"]
+  script:
+    - bash ops/m8_gate_staleness.sh --self-test
+    - bash ops/m8_gate_staleness.sh
+
 # M7 crown-jewels gate runner self-test (#90). The LIVE gate needs a built jack + a live SAGE
 # node + the local gateway; CI runs `--self-test`, which exercises the assertion engine against
 # POSITIVE AND NEGATIVE samples (a drifted refusal string is rejected; an empty store + empty
