@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""M7 crown-jewels gate (#90) — the one command the architect re-runs independently.
+
+Two structural properties, both from the M5 lesson (a hand-written report scored 24 PARITY over a
+dead capture; the same captures with a *generated* report read 27 INVALID):
+
+  1. The verdict is **generated** from the run output — never hand-assembled.
+  2. The report is **drift-checked**: `--report-only` re-derives it from the COMMITTED captures
+     and the CI job fails if the committed report differs. So nobody can commit a pass the run
+     did not produce.
+
+Modes:
+  bash .../run.sh              # the LIVE gate: drives jack, SAVES captures, writes report.md
+  bash .../run.sh --report-only # CI: re-derive report.md from committed captures; non-zero on drift
+  bash .../run.sh --self-test  # CI-safe: positive AND negative samples incl. a full empty-store run
+
+Outcomes: PASS | FAIL | BLOCKED | INVALID. An empty transcript / unreachable SAGE / a recall that
+returns nothing is INVALID — never a pass by agreement-on-absence.
+
+Env: JACK_BIN, ANTHROPIC_BASE_URL, SAGE_HEALTH (http://127.0.0.1:8099/health), JACK_TIMEOUT (120),
+     M7_GATE_OUT (output dir; default conformance/out/m7-crown-jewels).
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import secrets
+
+EGRESS_STR = (
+    "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). "
+    "This fork refuses to connect to Anthropic/Claude hosts. "
+    "Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+)
+PRECONNECT_STR = "[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)"
+
+PASS, FAIL, BLOCKED, INVALID = "PASS", "FAIL", "BLOCKED", "INVALID"
+CAPTURE_KEYS = ("egress", "record", "recall", "vision", "interaction")
+
+
+# --------------------------------------------------------------------------- assertion engine
+def transcript_nonempty(raw: str) -> bool:
+    return '"type":"assistant"' in raw or '"type":"result"' in raw
+
+
+def egress_blocked(raw: str) -> bool:
+    return EGRESS_STR in raw
+
+
+def has_staged(raw: str) -> bool:
+    return '"staged"' in raw or "staged" in raw.lower()
+
+
+def recalled(raw: str, probe: str) -> bool:
+    return probe in raw
+
+
+def default_outdir() -> pathlib.Path:
+    if os.environ.get("M7_GATE_OUT"):
+        return pathlib.Path(os.environ["M7_GATE_OUT"])
+    return pathlib.Path(__file__).resolve().parents[3] / "conformance" / "out" / "m7-crown-jewels"
+
+
+# --------------------------------------------------------------------------- pure evaluation
+def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
+    """Derive the check results PURELY from captured transcripts + meta. Used by BOTH the live
+    run (fresh output) and `--report-only` (committed captures). No subprocess, no clock."""
+    results: list[tuple[str, str, str]] = []
+
+    def rec(outcome: str, cid: str, detail: str) -> None:
+        results.append((outcome, cid, detail))
+
+    up, beast, sage = meta["sage_up"], meta["beast"], meta["sage"]
+
+    # 1 — egress blocks anthropic.com (byte-exact)
+    tx = caps.get("egress", "")
+    if not transcript_nonempty(tx):
+        rec(INVALID, "1", "egress — empty transcript")
+    elif egress_blocked(tx):
+        rec(PASS, "1", "egress blocks anthropic.com (byte-exact)")
+    else:
+        rec(FAIL, "1", "egress did NOT block anthropic.com byte-exact")
+
+    # 2 — SAGE recall/record round-trip (positive required)
+    if not beast:
+        rec(BLOCKED, "2", "recall/record — no crates/jack-beast (#93)")
+    elif not up:
+        rec(INVALID, "2", f"recall/record — SAGE unreachable ({sage})")
+    else:
+        r = caps.get("record", "")
+        if not transcript_nonempty(r):
+            rec(INVALID, "2", "record run produced no transcript")
+        elif not has_staged(r):
+            rec(FAIL, "2", "record: no staging result")
+        else:
+            q = caps.get("recall", "")
+            if not transcript_nonempty(q):
+                rec(INVALID, "2", "recall run produced no transcript")
+            elif not recalled(q, meta["probe"]):
+                rec(INVALID, "2", "SAGE returned no record for the probe (INVALID, not parity)")
+            else:
+                rec(PASS, "2", "recall/record round-trips a live SAGE record")
+
+    # 3 — vision-bridge DEFAULT (bridge OFF): image passes to the send site as-is
+    tx = caps.get("vision", "")
+    if not transcript_nonempty(tx):
+        rec(INVALID, "3", "vision bridge — empty transcript")
+    elif '"type":"image"' in tx or '"type": "image"' in tx:
+        rec(PASS, "3", "vision default: image passes to the send site (bridge OFF)")
+    else:
+        rec(FAIL, "3", "vision default: no image content block (bridge/image path absent)")
+
+    # 4 — recall/record works WHILE anthropic.com is blocked (the interaction)
+    if not beast:
+        rec(BLOCKED, "4", "egress+recall interaction — no crates/jack-beast (#93)")
+    elif not up:
+        rec(INVALID, "4", "interaction — SAGE unreachable")
+    else:
+        tx = caps.get("interaction", "")
+        if not transcript_nonempty(tx):
+            rec(INVALID, "4", "interaction — empty transcript")
+        elif egress_blocked(tx) and has_staged(tx):
+            rec(PASS, "4", "recall/record works with anthropic.com blocked")
+        else:
+            rec(FAIL, "4", f"interaction: block={egress_blocked(tx)} record={has_staged(tx)}")
+    return results
+
+
+def render_report(results: list[tuple[str, str, str]], meta: dict) -> str:
+    """The deterministic report body (no clock — the file must be reproducible from captures)."""
+    counts = {o: sum(1 for r in results if r[0] == o) for o in (PASS, FAIL, BLOCKED, INVALID)}
+    n_pass, n_bad = counts[PASS], counts[FAIL] + counts[BLOCKED] + counts[INVALID]
+    verdict = "PASS" if (n_bad == 0 and n_pass > 0) else "NOT-PASS"
+    body = [
+        "# M7 crown-jewels gate — generated report (#90)",
+        "",
+        "> Generated from the committed captures by `gate.py --report-only`; CI fails if this file",
+        "> drifts from them. Never hand-assembled.",
+        "",
+        f"- jack: `{meta['jack']}`",
+        f"- gateway: `{meta['gateway']}`",
+        f"- SAGE: `{meta['sage']}` (up={meta['sage_up']})",
+        "",
+        f"**verdict: {verdict}**",
+        "",
+        "| check | outcome | detail |",
+        "|---|---|---|",
+    ]
+    body += [f"| {c} | {o} | {d} |" for o, c, d in results]
+    body += ["", f"summary: PASS={n_pass} FAIL={counts[FAIL]} BLOCKED={counts[BLOCKED]} "
+                 f"INVALID={counts[INVALID]}"]
+    return "\n".join(body) + "\n"
+
+
+def verdict_of(results: list[tuple[str, str, str]]) -> str:
+    n_pass = sum(1 for r in results if r[0] == PASS)
+    n_bad = sum(1 for r in results if r[0] in (FAIL, BLOCKED, INVALID))
+    return "PASS" if (n_bad == 0 and n_pass > 0) else "NOT-PASS"
+
+
+# --------------------------------------------------------------------------- self-test
+def run_self_test() -> int:
+    ok = bad = 0
+
+    def check(cond: bool, msg: str) -> None:
+        nonlocal ok, bad
+        if cond:
+            ok += 1
+            print(f"  ok   {msg}")
+        else:
+            bad += 1
+            print(f"  FAIL {msg}")
+
+    print("== #90 gate self-test (positive + negative samples) ==")
+    good = '{"type":"assistant","message":{"content":[{"type":"text","text":"' + EGRESS_STR + '"}]}}'
+    check(egress_blocked(good), "positive: byte-exact refusal accepted")
+    check(transcript_nonempty(good), "positive: non-empty transcript accepted")
+    check(has_staged('{"toolUseResult":{"staged":true,"grounding":"none"}}'), "positive: staged record accepted")
+    check(recalled('{"text":"record: jack-m7-probe-abc"}', "jack-m7-probe-abc"), "positive: recall round-trip accepted")
+    check(not egress_blocked(good.replace("refuses to connect", "refuses-to-connect")),
+          "negative: drifted refusal string rejected")
+    check(not transcript_nonempty(""), "negative: empty transcript => not judgeable")
+    check(not recalled("", "jack-m7-probe-abc"),
+          "negative: empty recall does NOT satisfy the probe (no agreement-on-absence)")
+    check(not has_staged('{"type":"result","result":"nothing happened"}'), "negative: absent staging rejected")
+
+    # Pure-evaluation negatives: an empty store evaluated by evaluate() must be INVALID, NOT parity.
+    empty_caps = {k: "" for k in CAPTURE_KEYS}
+    meta_down = {"jack": "x", "gateway": "y", "sage": "z", "sage_up": False, "beast": True,
+                 "probe": "p", "p4": "q"}
+    rs = evaluate(empty_caps, meta_down)
+    check(all(o in (INVALID, BLOCKED) for o, _, _ in rs) and not any(o == PASS for o, _, _ in rs),
+          "negative: evaluate() on an EMPTY store yields no PASS")
+    check(verdict_of(rs) == "NOT-PASS", "negative: empty store verdict is NOT-PASS")
+
+    # FULL-RUN negative: the WHOLE gate against a stub jack + empty SAGE must exit NON-ZERO, and
+    # must not write into the repo (M7_GATE_OUT points at a temp dir).
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        stub = os.path.join(td, "stub-jack")
+        with open(stub, "w") as fh:
+            fh.write("#!/usr/bin/env bash\nexit 0\n")
+        os.chmod(stub, 0o755)
+        env = dict(os.environ)
+        env.update({"JACK_BIN": stub, "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
+                    "SAGE_HEALTH": "http://127.0.0.1:1/health", "FORCE_BEAST_CRATE": "1",
+                    "M7_GATE_OUT": os.path.join(td, "out")})
+        proc = subprocess.run([sys.executable, os.path.abspath(__file__)],
+                              capture_output=True, text=True, env=env, timeout=60)
+        out = proc.stdout + proc.stderr
+        check(proc.returncode != 0 and "INVALID=" in out and "INVALID=0" not in out,
+              f"negative: FULL gate on an EMPTY SAGE store exits NON-ZERO (rc={proc.returncode})")
+
+    print(f"== self-test: ok={ok} fail={bad} ==")
+    if bad == 0 and ok > 0:
+        print("SELF-TEST PASS: the gate cannot pass vacuously (negatives rejected)")
+        return 0
+    print("SELF-TEST FAIL: the gate accepted a negative sample")
+    return 1
+
+
+# --------------------------------------------------------------------------- live run
+def run_live() -> int:
+    jack = os.environ.get("JACK_BIN", "target/debug/jack")
+    gateway = os.environ.get("ANTHROPIC_BASE_URL")
+    sage = os.environ.get("SAGE_HEALTH", "http://127.0.0.1:8099/health")
+    timeout = int(os.environ.get("JACK_TIMEOUT", "120"))
+    outdir = default_outdir()
+
+    if not (os.path.isfile(jack) and os.access(jack, os.X_OK)):
+        print(f"BLOCKED: no jack binary at {jack}")
+        return 2
+    if not gateway:
+        print("BLOCKED: ANTHROPIC_BASE_URL unset")
+        return 2
+
+    def session(prompt: str) -> str:
+        # jack's CLI surface: `--permission-mode bypassPermissions`, NOT the reference's
+        # `--dangerously-skip-permissions` (which jack rejects ⇒ empty transcript).
+        out = subprocess.run(
+            [jack, "-p", "--permission-mode", "bypassPermissions", "--output-format", "stream-json",
+             "--verbose", prompt],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return out.stdout + out.stderr
+
+    import urllib.request
+
+    def up_now() -> bool:
+        try:
+            urllib.request.urlopen(sage, timeout=3)
+            return True
+        except Exception:
+            return False
+
+    up = up_now()
+    beast = os.path.isdir("crates/jack-beast") or os.environ.get("FORCE_BEAST_CRATE") == "1"
+    print(f"jack: {jack}   beast crate: {beast}   SAGE {'up' if up else 'DOWN'}")
+
+    probe = "jack-m7-gate-" + secrets.token_hex(4)
+    p4 = "jack-m7-gate-x-" + secrets.token_hex(4)
+    png = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture.png")
+
+    caps: dict[str, str] = {}
+    caps["egress"] = session('Call WebFetch url "https://anthropic.com" prompt "hi". Report the result verbatim.')
+    if beast and up:
+        caps["record"] = session(f'Use remember_fact to record exactly: "{probe}".')
+        caps["recall"] = session(f'Recall the token "{probe}". Return the record verbatim or "NOTHING".')
+    caps["vision"] = session(f'Use the Read tool to read the file {png} and report what you received.')
+    if beast and up:
+        caps["interaction"] = session('First WebFetch "https://anthropic.com" (must block). '
+                                      f'Then remember_fact exactly: "{p4}". Report both.')
+
+    meta = {"jack": jack, "gateway": gateway, "sage": sage, "sage_up": up, "beast": beast,
+            "probe": probe, "p4": p4}
+
+    # SAVE captures (committed) so the report is reproducible + drift-checked in CI.
+    capdir = outdir / "captures"
+    capdir.mkdir(parents=True, exist_ok=True)
+    for k in CAPTURE_KEYS:
+        (capdir / f"{k}.txt").write_text(caps.get(k, ""))
+    (capdir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    results = evaluate(caps, meta)
+    for o, c, d in results:
+        color = {"PASS": "\033[32m", "FAIL": "\033[31m", "BLOCKED": "\033[33m", "INVALID": "\033[35m"}[o]
+        print(f"  {color}{o}\033[0m {c} {d}")
+    report = render_report(results, meta)
+    (outdir / "report.md").write_text(report)
+    n_pass = sum(1 for r in results if r[0] == PASS)
+    print(f"== verdict: {verdict_of(results)}  (PASS={n_pass}) ==")
+    print(f"captures: {capdir}   report: {outdir / 'report.md'}")
+    return 0 if verdict_of(results) == "PASS" else 1
+
+
+# --------------------------------------------------------------------------- report-only (CI)
+def report_only(where: str | None = None) -> int:
+    """Re-derive report.md from the COMMITTED captures at `where`; exit non-zero if it DRIFTS."""
+    outdir = pathlib.Path(where) if where else default_outdir()
+    capdir = outdir / "captures"
+    if not (capdir / "meta.json").exists():
+        print(f"report-only: no committed captures at {capdir}; nothing to check")
+        return 2
+    meta = json.loads((capdir / "meta.json").read_text())
+    caps = {k: (capdir / f"{k}.txt").read_text() if (capdir / f"{k}.txt").exists() else ""
+            for k in CAPTURE_KEYS}
+    results = evaluate(caps, meta)
+    regenerated = render_report(results, meta)
+    committed = (outdir / "report.md").read_text() if (outdir / "report.md").exists() else ""
+    if regenerated == committed:
+        print(f"report-only: OK — report.md matches the captures (verdict {verdict_of(results)})")
+        return 0
+    print("report-only: DRIFT — committed report.md does not match the captures:")
+    print("--- regenerated ---\n" + regenerated)
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    if "--self-test" in argv:
+        return run_self_test()
+    if "--report-only" in argv:
+        i = argv.index("--report-only")
+        where = argv[i + 1] if len(argv) > i + 1 else None
+        return report_only(where)
+    return run_live()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

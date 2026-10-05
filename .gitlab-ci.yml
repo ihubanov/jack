@@ -130,6 +130,16 @@ m8-clean-container-gate-selftest:
   script:
     - bash ops/m8-clean-container-gate.sh --self-test
 
+# M7 crown-jewels gate runner self-test (#90). The LIVE gate needs a built jack + a live SAGE
+# node + the local gateway; CI runs `--self-test`, which exercises the assertion engine against
+# POSITIVE AND NEGATIVE samples (a drifted refusal string is rejected; an empty store + empty
+# recall is NOT parity) — proving the gate cannot pass vacuously. Stdlib-only python3; no guard.
+m7-crown-jewels-selftest:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash conformance/gates/m7-crown-jewels/run.sh --self-test
+
 .cargo-job:
   image: rust:1-bookworm
   rules:

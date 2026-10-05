@@ -1,0 +1,9 @@
+{
+  "jack": "/tmp/tmp.UM2d1DPnHT/jack",
+  "gateway": "http://127.0.0.1:1",
+  "sage": "http://127.0.0.1:1/health",
+  "sage_up": false,
+  "beast": true,
+  "probe": "jack-m7-gate-56ca4f16",
+  "p4": "jack-m7-gate-x-6a851192"
+}
