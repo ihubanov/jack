@@ -104,7 +104,7 @@ arm-mrs:
         echo "ERROR: ARM_MRS_TOKEN (masked, api scope) is not set — cannot arm MRs from CI." >&2
         exit 1
       fi
-    - python3 ops/arm-eligible-mrs.sh
+    - bash ops/arm-eligible-mrs.sh
 
 # M6 peer gate runner self-test (#82). The LIVE gate needs the pinned reference + the local
 # gateway + a jack-peer-capable binary, so it is run by the architect out-of-band; CI EXECUTES
