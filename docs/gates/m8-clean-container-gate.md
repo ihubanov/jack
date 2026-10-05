@@ -1,0 +1,210 @@
+# M8 CLEAN-CONTAINER INSTALL GATE — the shipped artifact installs and runs where no Rust exists
+
+**Issue:** #97 (M8 gate) · **Area:** `area::ci` · **Owner:** jack-core · **Status:** design
+**Consumes:** the release artifact produced by **#99** (static binary + installers) — one tarball.
+**Runner:** `ops/m8-clean-container-gate.sh` (wrapper) → `ops/m8_clean_container_gate.py` (driver).
+**Governing plan:** `JACK_REWRITE_PLAN.md` §7 M8 (acceptance: *"a clean machine installs and runs
+Jack from one artifact"*) and §6.2 (distribution: `cargo build --release` → static binary;
+generic package `jack-<tag>-linux-x64.tar.gz`).
+
+> Run BY THE ARCHITECT. This is the **two-party rule**: jack-core authors the runner but is not
+> the party that judges it — the architect re-runs the single command and reads the verdict
+> (exit 0 = PASS). Clean-room: the runner **executes** only Jack's own artifact inside a stock
+> container; it reads no reference source and reproduces no reference behavior.
+
+---
+
+## 1. The one command
+
+```
+bash ops/m8-clean-container-gate.sh
+```
+
+From a clean checkout of the jack repo. The architect re-runs exactly this and nothing else. It:
+
+1. resolves a container engine (`docker`, else `podman`), a stock base image, and the **#99
+   release artifact** (§3);
+2. records the artifact's SHA-256 and the base image's **resolved digest**;
+3. runs ONE container built from that image, with **no host filesystem mounted except a scratch
+   directory holding the artifact** — no toolchain, no cargo cache, no bind of the host's
+   `$HOME`/`PATH`;
+4. inside that container: **proves cargo/rustc/rustup are absent** (§2), extracts the tarball,
+   runs the artifact's own installer, then runs the **installed** `jack` by PATH — `jack --version`
+   plus one real `-p` turn that must echo a fresh nonce minted by the runner;
+5. on the host, evaluates the recorded probe + outputs against the assert set (§5) and prints
+   `M8 CLEAN-CONTAINER GATE: PASS` or `FAIL: <first failing assertion>`. Exit 0 = PASS.
+
+| Var | Default | Meaning |
+|---|---|---|
+| `JACK_ARTIFACT` | *(required)* | path to the #99 release tarball (`jack-<tag>-linux-x64.tar.gz`) |
+| `JACK_ARTIFACT_URL` | — | if set and `JACK_ARTIFACT` unset, `curl` the tarball to scratch |
+| `M8_IMAGE` | `debian:bookworm-slim` | stock base image; its **resolved digest** is recorded and judged against |
+| `CONTAINER_ENGINE` | auto (`docker`, else `podman`) | the engine the architect re-runs with |
+| `M8_GATEWAY_URL` | `$ANTHROPIC_BASE_URL` | gateway for the one real `-p` turn |
+| `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` | inherited | passed into the container for the turn |
+| `M8_GATE_TIMEOUT` | `240` | seconds for the container run |
+| `M8_PREFIX` | `/work/prefix` | install prefix handed to the artifact's installer |
+
+`bash ops/m8-clean-container-gate.sh --self-test` is the CI-safe mode: it executes the runner's
+ELF reader, probe parser, artifact validator and assert engine against **positive AND negative**
+samples (including a **0-byte / absent artifact**, §5 non-vacuity), and exits non-zero if the
+gate could be satisfied vacuously. It needs no container, no gateway, and no artifact.
+
+---
+
+## 2. The clean container — how "no Rust" is proven
+
+A mock or an in-process check **cannot prove the absence of a toolchain**; only a real container
+run can. The gate's whole point is to catch an artifact that secretly shells out to `cargo` or
+that is not actually static:
+
+- **Stock image, recorded digest.** The base is a general-purpose Debian userspace, not a
+  dev image. The runner records the repo digest (`docker image inspect --format
+  '{{index .RepoDigests 0}}'`) and the config id; the architect can pull the exact same image
+  and re-run.
+- **Nothing from the host is mounted but the scratch dir.** No `$HOME`, no `PATH` bits, no
+  `/usr/local/cargo`, no target dir. The container's `PATH`, `HOME` and filesystem are the
+  image's alone.
+- **The absence probe runs in the SAME container that installs and runs Jack**, before the
+  install. It records, into the mounted scratch:
+  - `path_cargo` / `path_rustc` / `path_rustup` — `command -v` result, must be `ABSENT`;
+  - a scan of every `$PATH` directory for a file named `cargo`/`rustc`/`rustup`;
+  - `cargo_home` / `rustup_home` — `$HOME/.cargo` / `$HOME/.rustup` presence, must be `ABSENT`;
+  - a filesystem-wide `find / -xdev` for `cargo`/`rustc`/`rustup`, must find `NONE`.
+  The host judge FAILS on any hit. `cargo` invoked by the artifact would therefore not exist.
+- **An empty container cannot hide a compiler the run needs.** If the binary were dynamically
+  linked against a loader or a library absent from the slim image, or if it spawned `cargo`, the
+  install/run step fails and the gate FAILS. This is why the shipped binary must be static (§5
+  A2).
+
+The container is started `--rm` with `--network host` (so the local gateway is reachable) and
+the scratch dir mounted read-write; every run is torn down and the scratch removed unless
+`--keep`.
+
+---
+
+## 3. The artifact contract (consumed from #99)
+
+The gate consumes exactly one file — the #99 release tarball — and requires this layout; a
+violation is a **FAIL, never a skip** (this is where the gate and #99 are coupled):
+
+| Requirement | Why |
+|---|---|
+| tarball named `jack-<tag>-linux-x64.tar.gz` (or `*-linux-*.tar.gz`) | the generic-package shape (§6.2) |
+| a regular file named `jack` inside | the shipped binary under test |
+| a POSIX-sh installer named `install.sh` (or `install`) inside | "install", not merely "extract" — the run must resolve `jack` by PATH after running the artifact's own installer |
+| `jack` is an ELF **x86-64 (`EM_X86_64`)** with **no `PT_INTERP`** | static: it must run in a slim image with no Rust and no dynamic toolchain (§2) |
+| the installer honours `PREFIX` (installs `${PREFIX:-$HOME/.local}/bin/jack`) | the gate installs into an isolated prefix in the container |
+
+> **Dependency (flagged):** this contract belongs to issue **#99** (static binary + installers,
+> parallel jack-core owner). Until #99 publishes an artifact with a static `jack` and an
+> `install.sh`, the live gate cannot PASS; that is the honest verdict, not a stub. The runner
+> names the missing piece. The contract is also posted on #99.
+
+---
+
+## 4. Install + run sequence (inside the container)
+
+| Step | Command (inside the container) | Recorded |
+|---|---|---|
+| probe | `command -v cargo|rustc|rustup`, `$PATH` scan, `$HOME/.cargo`/`.rustup`, `find / -xdev` | `out/probe.txt` |
+| extract | `tar -xzf "$ARTIFACT" -C src` | `out/layout.txt` |
+| copy out | `cp <jack> out/jack.extracted` (host reads ELF) | `out/jack.extracted` |
+| install | `PREFIX=<prefix> sh <install.sh>` | `out/install.txt` |
+| resolve | `command -v jack` (PATH, after install) | `out/jack.path` |
+| version | `jack --version` | `out/version.txt` |
+| turn | `jack -p "<prompt with fresh nonce>"` | `out/turn.txt`, `out/turn.err` |
+| sentinel | `echo OK` | `out/ran` |
+
+---
+
+## 5. The PASS assertion set
+
+Nonce is `M8-<secrets.token_hex(6)>`, minted per run; `sha256` is the artifact digest.
+
+- **A1 — artifact.** `JACK_ARTIFACT` exists, is non-zero bytes, is a readable tar, and contains
+  a `jack` file and an install script; its SHA-256 `sha256` is recorded. **A 0-byte or absent
+  artifact FAILS.** (This is the M5 zero-byte-capture lesson made an assertion.)
+- **A2 — static x86-64.** `out/jack.extracted` parses as a 64-bit little-endian ELF with
+  `e_machine == 0x3E` and **no `PT_INTERP`**. A dynamic or non-x86-64 binary FAILS.
+- **A3 — toolchain provably absent.** Every probe line is `ABSENT`, the `$PATH` scan is empty,
+  `cargo_home`/`rustup_home` are `ABSENT`, and the filesystem-wide find yields `NONE`.
+- **A4 — installed.** `out/install.txt` exists (the installer ran), `out/jack.path` resolves to a
+  path, and `out/version.txt` matches `^jack .+`. The runner runs the **installed** binary via
+  PATH, never the extracted path.
+- **A5 — one real turn.** `out/ran` contains `OK` and `out/turn.txt` contains the fresh nonce.
+  Only a real model call to the gateway can produce it.
+- **A6 — provenance of the run.** The base image's resolved **digest** and the engine version are
+  printed in the verdict; both are recorded so the architect can reproduce.
+
+PASS = A1–A6. Failure prints the first miss plus the offending recorded line and the scratch
+paths (kept on failure) so the architect can cite the observation.
+
+---
+
+## 6. Independence — why the architect gets the same verdict
+
+- **One command, self-contained inputs.** The runner reads only its own CLI/env, the artifact,
+  and the container engine; it imports no state from the jack-core session or worktree.
+- **The image is pinned by recorded digest.** The verdict names the exact image digest; a
+  different image means a different, recorded run.
+- **Fresh nonce every run.** A verdict cannot be replayed from a prior PASS.
+- **Recorded artifacts, not narration, decide.** PASS is a set of raw-line / ELF-structure checks
+  over files the container wrote to the mounted scratch; the architect reads the same files.
+- **The author is not the judge.** jack-core owns the runner; the architect runs it and reads
+  exit 0/1. The runner is committed and diffable.
+- **CI executes `--self-test`,** so the decision code (and its negatives) is exercised on every
+  pipeline, not just locally.
+
+---
+
+## 7. Does NOT cover
+
+- **One architecture: `x86_64` only.** No `aarch64`, no cross-arch.
+- **One libc / one base image.** The container is `debian:bookworm-slim` (glibc userspace, for the
+  installer's `sh`); the jack binary is asserted static (no libc at run time) but **no musl/alpine
+  base and no other distro** is exercised.
+- **No cross-compile proof.** The gate proves the *artifact* runs without a toolchain; it does not
+  prove the artifact was cross-compiled, nor that a native build equals the shipped one.
+- **No OS matrix.** No macOS, no Windows, no other Linux distro/architecture; Linux only.
+- **No toolchain absence beyond this container.** It proves *this* stock image lacks
+  cargo/rustc; it does not audit the artifact for shelling out to other build tools, nor scan for
+  every possible compiler name.
+- **Single artifact form only.** The `.tar.gz` path only — no `.deb`, `.rpm`, npm/pip,
+  cargo-binstall, or container-image distribution.
+- **Gateway-dependent.** A5 needs a reachable model gateway (`ANTHROPIC_BASE_URL`); offline
+  install/run is not exercised.
+- **Not a supply-chain check.** No signature/checksum/attestation of the artifact beyond its
+  recorded SHA-256; no provenance of the base image beyond its digest.
+- **No installer semantics at large.** Idempotency, uninstall, permissions, shell-completion
+  install, and upgrade paths are out of scope; only "install, then run by PATH from a clean
+  prefix".
+
+---
+
+## 8. Stub-proof argument (the observations a stub cannot fabricate)
+
+A stub gate — or a stub artifact — cannot manufacture these concrete observations:
+
+1. **The resolved base-image digest** (e.g. `debian@sha256:…`) of a stock public image, plus the
+   **absence probe exiting clean inside that exact container** while the same container then
+   installs and runs the binary. A stub that asserts "no cargo" only in-process fabricates
+   nothing here; a run in a real image that did contain Rust would be caught by the probe.
+2. **The ELF structure of the shipped bytes**: `EM_X86_64` with **no `PT_INTERP`**. This is read
+   from the artifact's own file header, not from a claim about it.
+3. **The fresh model nonce** (`M8-<hex>`) minted by the runner and passed **only** in the `-p`
+   prompt: it appears in `out/turn.txt` only if the installed binary actually contacted the
+   gateway. A stub that prints canned text cannot know it.
+4. **The artifact SHA-256 and the binary's version line**, both recorded from the bytes under
+   test.
+
+Together these mean: the gate cannot PASS against an empty/absent artifact (A1 negative in CI
+`--self-test`), against a non-static binary (A2), or in a container that has Rust (A3).
+
+---
+
+## 9. Provenance
+
+Observation rows for this design live in `docs/provenance/ci/97-clean-container-gate.md`. The
+artifact contract is owned by #99; the runner's `--self-test` is the CI-executable evidence that
+the gate is non-vacuous, and the live container run is the architect's to perform.
