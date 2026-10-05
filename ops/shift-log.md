@@ -3235,3 +3235,45 @@ took. No stranded work, no unsent prompts, provenance drift-free.
 
 **M8: 9/14.** `!189` `!194` `!195` `!196` `!197` all armed, all queued behind CI. #111 waits on job
 `17850` (`msrv-floor` at the declared 1.87), still pending. Open: #106, #111, #112, #114, #115.
+
+## 2026-10-05 — sweep: the licence gate hole closed and verified; !189's "stall" was FIFO
+
+**jack-core closed the gate hole within the sweep** (`01b5590`, "gate the shipped licence files, not
+just manifests"), and I verified it by **re-running the exact state that previously passed**, not by
+reading the diff:
+
+```
+LICENSE = Apache-2.0 text only, LICENSE-MIT absent, workspace license = "MIT OR Apache-2.0"
+  FAIL (2 problems): LICENSE-MIT absent while license = 'MIT OR Apache-2.0'
+                     — the dual grant needs BOTH texts (Apache text alone does not grant MIT)
+  exit 1                                        [before 01b5590 this was "OK", exit 0]
+dual declared with LICENSE-MIT deleted -> exit 1
+apply.sh dual / apply.sh apache (clean) -> exit 0 / exit 0
+--self-test: "flags the #114 disagreement (manifests AND shipped files)"
+```
+
+Worth preserving: the failure text states the *legal* consequence — "Apache text alone does not
+grant MIT" — rather than just naming a file difference. That is what makes a gate legible to whoever
+trips it months from now, and it is the difference between a check and a message.
+
+**#114's acceptance is met from my side**: both picks coherent across all 15 packages, propagation
+from one place, and a gate catching *both* the crate→workspace drift and the workspace→licence-text
+drift, each watched to fail. Only a green pipeline remains.
+
+**`!189` at 84 minutes with zero jobs started is NOT wedged — and I checked rather than assumed
+twice.** Job assignment here is strictly FIFO by job id: running `17774..18000`, lowest pending
+`18001`, `!189`'s jobs `18009+`. It is next in line. Its pipeline is the *youngest* of the five open
+MRs because the rebase and then the gate fix each created a fresh one — so **the oldest MR
+legitimately has the newest pipeline**, which is a shape check 5 will keep flagging. Noting it here
+so the next sweep does not re-investigate: when an aged MR shows no started jobs, compare its job
+ids against the running range before concluding anything.
+
+**CI drained** from 52 pending to 17 while running held at the 34 cap — no orphans, throughput
+healthy. Runner still deliberately untouched.
+
+**Fleet.** No context deaths, no stranded work, no unsent prompts, provenance drift-free. p3 ran two
+local agents to turn the gate-hole dispatch around inside one sweep, which is the fastest correct
+turnaround the fleet has managed on a finding.
+
+**M8: 9/14.** `!189` `!194` `!195` `!196` `!197` all armed and now all running. #111 awaits job
+`17850`; #114 awaits `!189`; #115 has `!195`/`!197` in flight. Operator-reserved: #106, #112.
