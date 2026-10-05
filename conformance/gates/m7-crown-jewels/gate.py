@@ -217,8 +217,17 @@ def run_live() -> int:
             else:
                 record(PASS, "2", "recall/record round-trips a live SAGE record")
 
-    # Check 3 — vision bridge default (needs a fixture image + text-only gateway assertion).
-    record(INVALID if beast else BLOCKED, "3", "vision bridge — harness TODO")
+    # Check 3 — vision bridge DEFAULT (bridge OFF): reading a PNG sends the image to the send
+    # site AS-IS (an `image` content block), per beast-sage-bridges.md §4. The strip-on-enable
+    # (hunch caption) path was NOT observed, so only the default is asserted here.
+    png = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture.png")
+    tx = session(f'Use the Read tool to read the file {png} and report what you received.')
+    if not transcript_nonempty(tx):
+        record(INVALID, "3", "vision bridge — empty transcript")
+    elif '"type":"image"' in tx or '"type": "image"' in tx:
+        record(PASS, "3", "vision default: image passes to the send site (bridge OFF)")
+    else:
+        record(FAIL, "3", "vision default: no image content block (bridge/image path absent)")
 
     # Check 4 — recall/record still works WHILE anthropic.com is blocked (the interaction).
     if not beast:
