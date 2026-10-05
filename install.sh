@@ -32,17 +32,24 @@ PREFIX="${PREFIX:-${HOME:-/root}/.local}"
 VERSION="${JACK_VERSION:-}"
 FROM=""
 BASE_URL="${JACK_BASE_URL:-$DEFAULT_BASE_URL}"
-case "$BASE_URL" in
-  *"<gitlab-host>"*)
-    printf 'install.sh: no package base URL — set JACK_BASE_URL or pass --base-url (the built-in\n' >&2
-    printf '            default was redacted for publication).\n' >&2
-    exit 2 ;;
-esac
 TMP=""
 BINARY=""
 
 say() { printf '%s\n' "$*" >&2; }
 die() { say "$PROG install: $*"; exit 1; }
+
+# require_base_url — called only on the network path, where BASE_URL is actually consulted.
+# The built-in default was redacted for publication (#106), so an offline install (sibling
+# binary or --from PATH) must never reach this check; validating it at parse time broke the
+# #97 clean-container path, which needs no network at all.
+require_base_url() {
+    case "$BASE_URL" in
+      *"<gitlab-host>"*)
+        printf 'install.sh: no package base URL — set JACK_BASE_URL or pass --base-url (the built-in\n' >&2
+        printf '            default was redacted for publication).\n' >&2
+        exit 2 ;;
+    esac
+}
 
 usage() {
     cat >&2 <<EOF
@@ -146,6 +153,7 @@ if [ -n "$FROM" ]; then
 elif [ -n "$SRCDIR" ] && [ -x "$SRCDIR/$PROG" ] && [ ! -d "$SRCDIR/$PROG" ]; then
     BINARY="$SRCDIR/$PROG"
 elif [ -n "$VERSION" ]; then
+    require_base_url
     TMP=$(mktemp -d)
     ART="jack-${VERSION}-${HOST_TRIPLE}.tar.gz"
     URL="${BASE_URL%/}/${VERSION}/${ART}"
