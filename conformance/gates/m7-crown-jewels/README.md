@@ -86,18 +86,37 @@ empty recall) and has regressed toward agreement-on-absence.
 
 ## Dependencies (honest flags — checked at run time)
 
-- **#91** — the M7 beast spec (recall/record request+response shapes). *Status at authoring:
-  `state::ready` (undelivered).* Until it lands, checks 2/4 assert against the M0 observations
-  (#11) only, and will report `BLOCKED` if the shapes differ.
-- **#93** — `jack-beast` (SAGE recall/record client). *No such crate exists yet.*
+- **#91 / #92** — the M7 beast + bridge specs. *Landed.*
+- **#93** — `jack-beast` (SAGE client, record/staging). *Landed; **recall is NOT implemented*** — see
+  non-coverage below.
 - **#95** — the egress guard. *Implemented* (`crates/jack-sandbox/src/egress.rs`, MR !106); check 1
-  asserts its byte-exact refusal. If the guard is absent the check `FAIL`s (not `BLOCKED`).
+  asserts its byte-exact refusal.
+- **#94** — the image path (check 3). *In progress (jack-tui).*
+- **#108** — the SAGE **recall** wire (jack-core). Check 2 FAILs until this lands — correctly.
 
-The gate is authored **test-first**: it will fail/block until those land, which is the intended
-signal, not a defect of the gate.
+The gate is **test-first**: it fails/blocks until the deps land, and it FAILS rather than passing on
+its own input (checks are non-vacuous — see below).
+
+## Check 2 — recall is NOT-REPRODUCED (honest non-coverage)
+
+**The client-to-node recall RPC was never captured** (`beast-sage-bridges.md` §6/§7; `jack
+--sage-recall` reports *"SAGE node RPC is not observed"*). So a **real** recall round-trip cannot be
+exercised, and the gate **does not score it**: check 2 drives the **direct** `jack --sage-recall`
+surface and asserts the **full probe** (a random suffix that appears only in the *record* prompt, not
+the recall cue) comes back from the **store**. A store that was **never written**, echoes the prompt,
+or answers `NOTHING` **FAILs** (verified: `store never written` → FAIL; `prompt echo` → FAIL;
+`store with record` → PASS; self-test ok=12).
+
+- If jack-spec's capture of the recall wire does **not** succeed, #90 declares recall
+  **not-reproduced** rather than scoring a round-trip — i.e. check 2 stays `FAIL`/`BLOCKED`, never a
+  PASS-by-absence.
+- The gate's own recall cue is the **prefix only**; the probe's random suffix is never in a prompt
+  the gate writes, so the assertion cannot be satisfied by the gate's input (#107).
 
 ## NOT COVERED (explicit)
 
+- A **live SAGE recall** round-trip — the RPC is unobserved (above); only the *record/staging* half
+  is exercised.
 - Adaptive mid-turn **recall** injection into a turn — banner-described, not observed
   (`beast-sage-bridges.md` §6).
 - Verification overlay / Stop gate / judge; board curator; parallel workers; capability telemetry
