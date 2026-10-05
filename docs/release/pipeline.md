@@ -1,0 +1,44 @@
+# Release artifact pipeline (#100)
+
+The CI that turns a tagged commit into **one shippable artifact**, and the jobs that prove it.
+
+```
+build ──▶ dist/jack-<version>-linux-x64.tar.gz (+ .sha256)      [packaging: ops/release.sh, #99]
+           │
+           ├─▶ install-smoke   installs + runs it with NO cargo/rustc on PATH, ldd = static
+           └─▶ publish         (tags only) uploads it to the generic package registry
+```
+
+## Jobs
+
+| Job | When | What |
+|---|---|---|
+| `build` | default branch, tags, or an MR that changes a packaging input | `bash ops/release.sh --out dist` → the tarball + digest |
+| `install-smoke` | same rules as `build` | extracts the tarball, runs `install.sh`, runs `jack --version` under `env -i` (no toolchain), asserts `ldd` = not dynamic |
+| `publish` | **tags only** | uploads the tarball + `.sha256` to the **generic package registry** |
+
+## The one artifact
+
+A consumer (and the **#97 clean-container gate**) installs from a stable URL:
+
+```
+$CI_API_V4_URL/projects/:id/packages/generic/jack/<tag>/jack-<tag>-linux-x64.tar.gz
+```
+
+`CI_JOB_TOKEN` authorises package publishing, so no extra token variable is required. The
+artifact is versioned by the git tag — the tag is the release.
+
+## Relationship to #97 and #99
+
+- **#99** owns the *packaging* (`install.sh`, `ops/release.sh`, the tarball layout). This
+  pipeline consumes it — it does not reimplement it.
+- **#97** is the authoritative clean-container gate (a real `debian:bookworm-slim`, no
+  toolchain ever installed). `install-smoke` is the cheap in-repo proxy so a broken tarball is
+  caught on the MR that breaks it, not only at the out-of-band gate.
+
+## Notes / non-goals
+
+- **Static means musl.** A `x86_64-unknown-linux-gnu` + `crt-static` build still references
+  `libnss_files.so.2` and dlopen/ld-linux machinery, so it is not *portably* static; only a
+  `--target …-musl` build makes the clean-container gate meaningful (see #99).
+- No cross-compile matrix, no OS matrix, no code signing / attestation.
