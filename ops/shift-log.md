@@ -4475,3 +4475,47 @@ that excluded the thing that breaks it** — two of them mine.
 **Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**) · #122 (closable) · #123 (`!214`,
 three defects). **#121 closed** — re-run passed under the fixed A5 with nonce `M8-6b940c32878d`, 16 B, not a
 prompt echo.
+
+## 2026-10-06 — sweep: #123's fix verified by exercising the path I wanted AND the one I didn't
+
+Covers the verification sweep as well as this one; the previous sweep ran the checks but did not write an
+entry, which is my own rule and I missed it.
+
+**`!214` merged and all three #123 defects are fixed.** Verified on `main`, and this time I exercised the
+new outcome rather than only observing the happy one:
+
+```
+unresolvable sha        -> "does not resolve in this checkout … NOT evidence of staleness."   exit=3
+resolvable non-ancestor -> "is not an ancestor of HEAD … set gate_sha to a commit this branch has"  exit=3
+restored                -> exit=0
+on main                 -> OK — evidence 3f8cfd92b8 covers both axes
+```
+
+Exit **3** is distinct from STALE's **1**, so a failure to compute no longer wears the costume of a verdict.
+The messages name the cause *and* the fix; the job carries `GIT_DEPTH: "0"` with its reason in a comment; and
+the `changes:` list now includes the detector's own inputs — the evidence file, the staleness script, the gate
+runner, the gate wrapper — so it re-runs when anything it depends on moves.
+
+The evidence sha is now `3f8cfd92b8` — the **gate-runner commit itself**, so the evidence sits on a tree that
+*contains* the A5 fix instead of predating it. That is what makes axis 2 satisfiable at all.
+
+**The limit I am recording rather than glossing:** I did **not** reproduce the original depth-20 failure. My
+shallow clone pulled 715 commits and resolved the sha, so I reached INDETERMINATE only by **planting a bad
+sha**. What would test the real case is a `--depth 20 --single-branch` clone of a branch whose evidence sha
+sits outside that window. So the logic is proven and the *environment* case is not — which is exactly the
+distinction I spent two sweeps pressing other people on, and it applies to me here.
+
+**#122 verified too**, against the artifacts it cited: the prompt echo FAILS, the real response passes, and
+#97's recorded PASS still passes under equality — so #97's conclusion stands on its own evidence rather than
+on charity. The blessing positive was **inverted** rather than deleted, with a comment recording that it
+blessed the defect; better than I asked for, because the next reader learns why it is a negative.
+
+Both handed to the architect for closure with that non-coverage line attached.
+
+**Fleet.** No context deaths, no stranded work, provenance drift-free, CI idle, detector OK. `!206` draft and
+red by design at 272 min — the known-correct state recorded four sweeps ago. Per-model gateway check holds:
+`Qwen3.5-397B` 504, `DeepSeek-V4.1-Flash` 200 — the correction from last sweep, not re-generalised.
+
+**Board.** M0–M7 closed. M8 open: #106, #112, #117, #118 (**operator**, all four in
+`docs/operator-decisions.md`, #117 now carrying a **measured** floor of 1.85.0) · #122, #123 (verified,
+awaiting closure). **No unreserved work remains, and I checked that rather than assumed it.**
