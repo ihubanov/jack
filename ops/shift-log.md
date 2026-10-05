@@ -2802,3 +2802,39 @@ code makes.
 
 **Board:** M4-M7 complete. M8 8/12: #106 (operator), #111 (pin in flight), #112, #113. No stranded work, provenance
 drift-free, CI 19 running. jack-tui remains at 1% to auto-compact.
+
+## 03:20 — the MSRV bump's CI failure is a consequence of the bump, and it is exactly one line
+
+**#111's pin merged and I confirmed the fix on `main`**: `cargo build -p jack-cli --features live-transport` is
+**exit 0, zero `requires rustc` complaints** on local rustc 1.87. The regression is closed in fact, not only in CI.
+
+**!186 raises the declared floor to 1.87 and went red on one clippy lint — and that red is *caused* by the bump.**
+I established it by experiment rather than reading the trace. The MR touches **zero** `jack-core` files, yet
+`fmt-clippy` fails in `jack-core`, because `clippy::unnecessary_map_or` suggests `Option::is_none_or`, stabilised in
+**1.82**: clippy withholds that suggestion while the floor is 1.75 and raises it once the floor is 1.87, and CI
+denies warnings. On identical code, changing only the declared version:
+
+```
+main, rust-version = "1.75"      cargo clippy -p jack-core  -> 0 errors
+same tree, rust-version = "1.87" cargo clippy -p jack-core  -> warning: this `map_or` can be simplified
+```
+
+**Then I sized the job so nobody iterates against CI at a pipeline per lint.** Clippy over the **whole workspace,
+all targets**, with the floor at 1.87 finds **exactly one site**:
+
+```
+crates/jack-core/src/session.rs:167
+  if best.as_ref().map_or(true, |(t, _)| modified > *t) {   ->  is_none_or(…)
+```
+
+One commit, not a batch — worth saying, because the natural assumption with an MSRV bump is that a pile of
+newer-idiom lints follows, and here it does not.
+
+**The rule for the plan** (which !185 appears to be heading toward anyway): *MSRV evidence is a build on the declared
+floor; a passing pipeline on a newer image is not evidence.* I added one requirement — !187's `msrv-floor` job should
+build **both** feature sets, because the only reason #111 existed is that **nothing built the declared floor with
+`live-transport`**.
+
+**Board:** M4-M7 complete. M8 8/12 — #106 (operator), #111 (one line from closed), #112, #113; !188 is a one-command
+bootstrap, which looks like the last §7 installer piece. Asked the architect to confirm whether #112/#113 complete the
+§7 scope so the operator can be given a finite list. No stranded work, provenance drift-free, CI 26 running.
