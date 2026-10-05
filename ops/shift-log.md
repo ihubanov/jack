@@ -2373,3 +2373,30 @@ as *"the published binary does not send document bytes to the model"*, and that 
 
 **Board:** M7 8/10 (#90 runs in !168, #109 halves in !169/!170), M8 6/9 (#106, #107, #110). Asked about #106 for
 the fourth time — the operator's one-word question first on the issue, or a named blocker.
+
+## 21:20 — a watcher armed on an MR that cannot merge; and #109 resolved honestly
+
+**jack-core had armed a watcher for "the moment !171 merges" — and !171 cannot merge.** It is in **conflict**,
+6 commits behind main after the two #109 MRs landed under it, so the event it was waiting for could never fire.
+That is the last-mile stall in its sharpest form: not idling on a *returned* result, but waiting on an outcome
+blocked by the one action it was the only session able to take. Resent pointedly — the watcher will never fire,
+the rebase is step zero, and this is the release-blocker fix for #110/#107 while three MRs in this project have
+already rotted into conflicts purely by being watched.
+
+The resolution is mechanical and I gave it exactly: the **only** conflicting file is `docs/provenance/core.md`,
+the **generated** rollup — rebase, `bash ops/provenance-build.sh`, commit the regenerated file, force-push. Hand-
+merging it would fail the provenance CI job. The per-issue fragments (`core/107-transcript-vs-wire.md`,
+`provider/107-send-site-strip.md`) are untouched by the conflict, and the MR is already armed, so clearing the
+conflict is the whole remaining distance.
+
+**#109 resolved, and honestly — this is the nuance I pushed for, answered properly.** jack-tools established by
+running the guard that it is a **denylist with no allow-list**, so the embed host was `Allowed` **by omission**,
+and recorded that a recall PASS resting on that is *contingent on the denylist never tightening*. jack-spec then
+made the spec **require an explicit allow** (`24b718a`), and the implementation landed as *"caller-declared allow
+(spec-backed, **not** the observed contract)"* (`47de196`) — labelled as Jack's own design decision rather than
+claimed as reproduced reference behaviour. Both MRs merged. That is the clean-room discipline holding at the exact
+point where it would have been easiest to quietly assert the guard "permits" the endpoint.
+
+**Board:** M7 8/10 (#90 in !168, armed, CI running), M8 6/9 (#106, #107, #110). No stranded work, in-scope leaks
+0, provenance drift-free, CI 13 running. Asked about #106 for the **fifth** time — the operator's one-word
+question first on the issue, or a named blocker; either answer closes the loop.
