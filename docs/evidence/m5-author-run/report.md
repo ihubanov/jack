@@ -12,7 +12,7 @@
 | diff/context | no | no | PARITY |
 | diff/removal | no | no | PARITY |
 | diff/addition | no | no | PARITY |
-| main/composer-prompt | yes | no | GAP |
+| main/composer-prompt | yes | yes | PARITY |
 | main/startup-notice | no | no | PARITY |
 | main/plugin-hint | no | no | PARITY |
 | main/effort-token | no | no | PARITY |
@@ -27,7 +27,7 @@
 | perm-bash/title | no | no | PARITY |
 | perm-bash/question | no | no | PARITY |
 | perm-bash/footer-explain | no | no | PARITY |
-| keys/shortcuts-hint | yes | yes | PARITY |
+| keys/shortcuts-hint | no | yes | jack-extra |
 | notrepro/streaming-render | — | — | UNCOVERED (§7) |
 | notrepro/model-picker | — | — | UNCOVERED (§7) |
 | notrepro/status-beyond-effort | — | — | UNCOVERED (§7) |

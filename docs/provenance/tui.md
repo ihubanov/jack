@@ -22,6 +22,12 @@ Observation-backed provenance for the **tui** area (spec: `docs/spec/tui/`). App
 
 | 2026-10-04 | jack-tui keybindings (#77) realizes the **observed** keys of §6: `dialog_key` → `Enter`=Confirm, `Esc`=Cancel, `Tab`=Amend, `shift+tab`=AllowAlways (option 2), `ctrl+e`=Explain; `composer_key` → `Enter`=Submit (established by the PTY capture — a single `\r` submitted the prompt); `toggles_theme` = `ctrl+t` (§2). `TuiUi::apply_dialog_key` drives the #75 dialog (shift+tab moves the `❯` cursor, a following Enter resolves). **Held, not invented**: `Ctrl-C` interrupt and quit were **not** observed in §6 → they map to nothing. **Not reproduced**: the live terminal key reader (interactive runner) | Design realization of the observed §6 contract, graded by in-crate unit tests (`keymap::tests::*`, `tui::tests::dialog_*`, `tui::tests::queued_input_*`); no reference source read | `docs/spec/tui/interactive.md` §6 | `tui/pty/permission-dialog.txt` |
 
+# Provenance — tui — #78 composer input row
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-05 | `TuiUi` renders the composer prompt on its **own row** with an input area after the chevron (`❯ ` + a non-breaking cursor cell), so **ratatui emits the space** and the row reads `"❯ <space>…"` — the checklist needle `"❯ "`. A bare `❯ ` dropped the trailing space (ratatui writes only non-blank cells), so the row glued to the status as `"❯?…"` and the last M5 **GAP** (`main/composer-prompt`) persisted | Implements the observed composer **input row** (spec §4; the reference renders `❯\xa0 \n`). Verified by the strengthened test `a_fresh_renderer_paints_an_initial_frame` (asserts `"❯ "`) **and** a run through the merged gate | `docs/spec/tui/interactive.md` §4 | — |
+
 # Provenance — tui — #78 composer prompt
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
