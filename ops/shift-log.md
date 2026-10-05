@@ -2433,3 +2433,44 @@ that down is what makes the verdict re-checkable by someone who was not here.
 **#106 asked for the sixth time**, and I reframed it: either the operator's one-word question is already first on
 the issue — in which case say so and I stop — or something is blocking it that I should be solving rather than
 re-raising. Open: M7 #90; M8 #106, #107, #110.
+
+## 22:20 — "closed on presence, not function": the architect reopened #108 on jack-tools' surface check
+
+**The fleet caught its own closure error, and named it well.** The architect had closed #108 because the *code*
+existed on main; jack-tools then ran the shipped surface:
+
+```
+$ jack --sage-recall "jack-m7-gate-"
+error: SAGE recall BROKEN: SAGE transport error: SAGE node RPC is not observed (spec §7):
+       SAGE_API_URL answers /health but the recall wire was never captured
+```
+
+The architect reopened it with the phrase **"closed on presence, not function"** — which is the closure-side twin
+of the gate rule, and the same defect family as the three vacuous gates and the stale #97 PASS. Asked for it in
+the plan next to the gate definition. M7 is honestly **8/10** again, not 9.
+
+**I then located the real gap, because the stale error message is a symptom rather than the cause.** On main:
+
+- `crates/jack-beast/src/client.rs:108` `recall()` and `:118` `recall_outcome()` **exist**, built from the #162
+  fixture — the client half is done.
+- But `crates/jack-cli/src/sage.rs` builds that client over **`StagingTransport`**, a stub whose own doc comment
+  still says *"the node RPC is unobserved, so it cannot be asked"*. Its `sage_recall` arm returns the canned
+  `--sage-response` when given, else the "never captured" error. **Nothing in the CLI path can reach
+  `SAGE_API_URL` at all.**
+
+So the remaining work is **a real HTTP transport**, not a message fix: the captured two-request wire
+(`POST /v1/embed` → 1536-float vector, then `POST /v1/memory/query` carrying it) **with its signing headers**
+(`X-Agent-Id`, `X-Nonce`, `X-Timestamp`, `X-Signature`), selected when `SAGE_API_URL` is set, keeping the stub as
+the test seam — and with the embedder failing under its own message, since a recall that fails because the
+embedder is down is not a SAGE failure. Posted in full on #108 so it is not under-scoped.
+
+**Everything is idle with five issues open and zero MRs**, so I handed out the checks nobody had made rather than
+invented work: jack-tui to find out *by running it* whether the TUI still renders a document Read sensibly now
+that the model-facing content is a short string and the binary lives in a transcript-only field — a renderer
+either ignores such a field or chokes on it, and nobody has looked; jack-spec to spec the **signing scheme** as a
+requirement rather than leaving it implicit in the fixture, and to state the **empty-store vs silent-failure**
+distinction as a contract, since an implementation collapsing both into an empty result would pass a naive
+reading of the current spec.
+
+**#106 asked a sixth and final time**, framed honestly: if it is already in the right shape, my asking is the
+waste rather than their work.
