@@ -1,0 +1,107 @@
+# Operator decision brief — Jack (M8 close-out)
+
+**Read this, answer three questions, and the remaining M8 blockers are unblocked.** Each section is:
+**the question in one sentence → the options → what each option COSTS (concretely) → our recommendation
+and why.** Everything already settled is listed at the end so nothing is re-litigated. Sources are the
+issue threads; this brief is the single entry point.
+
+---
+
+## 1. #106 — does the `.claude-local/**` dev plugin ship in the public repo?
+
+**Question:** the `jack-dev` plugin (the fleet's roles, hooks, board skills — `.claude-local/**`) carries
+internal identifiers (the GitLab host, the reference-tree path); does it ship, or is it excluded?
+**Answer with one word: `exclude` or `redact`.** Single command either way: `ops/publish-scope.sh exclude`
+/ `ops/publish-scope.sh redact`.
+
+| Option | What it does | Cost |
+|---|---|---|
+| **`exclude`** (recommended) | drops `.claude-local/**` from the publish surface (the scanner's SKIP already covers it) | the dev-fleet tooling is simply **not published**. Nothing else changes; the gate is green as-is. |
+| **`redact`** | ships the plugin with its identifiers replaced (reference path, GitLab host, gateway IPs, **and the encoded project path `dreamteam%2Fjack`**) and un-skips `.claude-local` so the gate actually covers it | the plugin **ships**; its hooks are the fleet's *build* tooling, not the product, so a public reader gets 27 files of dev harness. The scanner verifies the redaction (watched to fail on a planted leak). |
+
+**Recommendation: `exclude`.** The public repo is the Rust product, not the dev fleet's harness; excluding
+removes the whole leak class at once and keeps the gate unconditional. `redact` is fully safe and verified
+too — it is just more surface for no product value.
+
+**Beside it, a second (separate) choice:** `conformance/fixtures/beast/sage-signing-observed.json` carries
+the agent's **public identity + real signatures on purpose**, because the public key is what lets a reader
+**verify the committed goldens** (the private seed is not in the repo).
+- **Keep the goldens verifiable** → accept the public identity in the repo (the scanner exempts this file by
+  name). **Cost:** the agent's public key is public — which it is by definition.
+- **Pseudonymise consistently** → the canonicalisation can then only be re-derived by **repeating the
+  capture**. **Cost:** the committed goldens stop being independently checkable.
+**Recommendation: keep verifiable** (a public key is not a secret; a checkable golden is worth more).
+
+---
+
+## 2. #112 — the §9.2 LICENSE pick, and authorisation to create/publish the public repo
+
+**Question:** which licence — **`dual`** (MIT OR Apache-2.0) or **`apache`** (Apache-2.0 only) — and do you
+authorise creating and publishing the public repository?
+
+| Option | Cost |
+|---|---|
+| **`dual`** (MIT OR Apache-2.0) | Rust-ecosystem default; maximal adoption. The MIT half carries **no patent grant**. |
+| **`apache`** (Apache-2.0 only) | one longer file; supplies an **explicit patent grant** (§3), a trademark clause (§6), and unambiguous contribution terms (§5). |
+
+**Recommendation: `apache`.** Jack exists to **reimplement wire protocols implemented by other projects**
+(the Anthropic Messages API, MCP, `herdr-agent-stream/1`) — where a **patent grant is the material term**,
+and MIT is silent on patents. `dual` is the safe default if ecosystem familiarity outweighs that.
+
+**Already mechanical (do not re-litigate):** #114 wired the licence so the pick is **one command** —
+`licensing/apply.sh <dual|apache>` propagates the variant from one place, and a gate catches **both
+manifest drift and licence-text drift** (watched to fail in both directions). Choosing is answering, not
+drafting.
+
+**Authorisation:** creating/publishing the public repo is a release act reserved to you; the brief cannot
+be actioned into a public push without your word.
+
+---
+
+## 3. #118 — the provenance-rollup churn: keep committed rollups, or de-commit them?
+
+**Question:** the per-area provenance rollups (`docs/provenance/<area>.md`) are **generated + committed +
+drift-checked**. That is what makes the IP verdict trustworthy (it cannot be hand-edited), but it imposes a
+**conflict tax** — every branch that writes a fragment must regenerate the rollup, and merges conflict on
+it. Keep them, or **de-commit** the rollups and re-point the ~10 consumers to the fragments?
+
+| Option | What it does | Cost |
+|---|---|---|
+| **Keep committed + drift-checked** | rollups stay as generated artifacts; CI fails on drift | the **conflict tax** continues: regenerate-on-fragment-write, resolve rollup conflicts on merge |
+| **De-commit the rollups** | remove `docs/provenance/<area>.md`; ~10 consumers re-point at `docs/provenance/<area>/*.md` | **the "generated + drift-checked" property is lost** — the rollup is no longer a committed artifact CI can verify. That property is exactly what makes a clean IP result *mean* something (a hand-edit can't green it). |
+
+**We are honest about two things here:**
+- GitLab **ignoring `.gitattributes` merge drivers server-side** is **p1's analysis, which the supervisor
+  accepted but has NOT independently verified** — treat it as a hypothesis, not a measurement.
+- **De-committing is UNTESTED as a fix.** It has not been tried; the conflict-tax reduction is expected,
+  not observed.
+
+**Recommendation: keep** until de-committing is **tested** — the drift-check is a load-bearing safety
+property (it is why the IP verdict is trustworthy), and trading it for a *hypothesised* conflict saving is
+not a fair trade yet. If the conflict tax is genuinely painful, have the rollup regenerated by a hook (the
+`provenance-remind.sh` pattern, already used) so the tax is automated away without giving up the check.
+
+---
+
+## What is already DONE (do not re-decide)
+
+- **#114 — the licence pick is mechanical and gated.** `licensing/apply.sh` propagates the chosen variant
+  from one place; the gate catches **both** manifest drift and licence-text drift (watched to fail both ways).
+- **#115 — the real registry install path was proved ONCE**, against the actual generic-package URL. What it
+  found: the documented one-command install **needs auth on a private instance** — it is unauthenticated
+  only once the registry is public.
+- **#106 — the scanner is stronger.** It now catches the **encoded project path** (`dreamteam%2Fjack`) and a
+  bare **64-hex identity** in identity context (without flagging digests); the **bare product name
+  `claude-local` was ruled NOT a leak** (it is the reference's public name) and recorded.
+
+## The one dependency between the three
+
+**If the licence answer is `apache`, #114's gate is what makes it safe** (the licensed artifact and its text
+are drift-checked); **if `dual`, the repo already agrees** (both texts are present). And the **one-command
+install works unauthenticated only once the registry is public — which follows from #112** (authorising the
+public repo). So #112 is the upstream of the install story; #106 and #118 are independent of it.
+
+---
+
+*Sources: the three issue threads (#106, #112, #118) and their notes. This brief is the single entry
+point; each issue links here.*
