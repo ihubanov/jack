@@ -3139,3 +3139,54 @@ indistinguishable, in a green pipeline, from one that never ran.
 
 **M8: 8/14.** `!189`+`!194` (#114), `!195` new, #115 and #113's closure decision outstanding;
 #111 awaiting job 17850. Operator-reserved: #106, #112.
+
+## 2026-10-05 — sweep: !189 rebased out of conflict; the licence gate misses the bug it is named for
+
+**`!189` had rotted into conflict** — check 5's warning, realised. Only `docs/provenance/ci.md`
+conflicted, a **generated** rollup, so I rebased onto main and resolved it by regeneration, with a
+guard that aborts if anything outside `docs/provenance/*.md` conflicts so none of jack-core's
+content was resolved by me. Work preserved byte-for-byte: 293 added / 14 deleted across 16 files,
+identical before and after. `83b2efd` → `a2c9b42`, re-armed.
+
+**#114's acceptance verified independently** rather than from the MR description: `apply.sh dual`
+and `apply.sh apache` each yield one licence expression across all 15 packages in `cargo metadata`;
+15/15 crates inherit `license.workspace`; and the gate was **watched to fail** (apache applied with
+`jack-tui` left hard-coded dual → `[BAD] jack-tui`, `FAIL: … 1 manifest(s) disagree`, exit 1;
+restored → exit 0).
+
+**And then the real finding: the gate would not have caught the bug it is named for.** It compares
+member manifests against `[workspace.package].license` and **never reads the LICENSE file**. This
+state is green:
+
+```
+LICENSE           = Apache-2.0 text only      LICENSE-MIT = absent
+workspace license = "MIT OR Apache-2.0"       cargo metadata = 15x "MIT OR Apache-2.0"
+gate -> "OK: all 15 member manifests resolve to 'MIT OR Apache-2.0'"   exit 0
+```
+
+That is **exactly #114's original shape** — Apache text shipped with dual metadata. `!189` fixes
+propagation, so the correct path through `apply.sh` is coherent; but a hand edit, a bad merge, or a
+field bump without re-running `apply.sh` reopens the original defect in silence. Sent back to
+jack-core to land in `!189` itself, because a half-covering gate named `licence-coherence` is worse
+than no gate: it answers the question wrongly.
+
+**How it was found, which is the transferable part.** My first fail-watch was mis-set up and
+**passed where I expected red**. Rather than fix the test and move on, I chased why it passed — and
+the answer was a hole in the gate, not in the test. *When a negative control passes, the gate is a
+suspect too.*
+
+**Three process errors of my own this sweep, all caught before they mattered.**
+1. A rebase-in-progress check used `[ -d .git/rebase-merge ]`, which is **always false in a linked
+   worktree** (`.git` is a file there) — so my resolution logic silently did not run and later
+   commands operated on a conflicted tree. Aborted, redone with `git rev-parse --git-dir`.
+2. A `--force-with-lease` with a malformed ref was **rejected**, and a `|| ` fallback printed
+   "pushed:" anyway. The branch was not pushed. Caught because the reconciler still said
+   `conflict`. A success line is not evidence of success.
+3. Concluded `msrv-floor` had never succeeded from page 1 of `/jobs`; it had succeeded 11 times.
+
+**Architect moving fast on the audit:** `!195` (rename the stub, correct the overstated URL claim)
+and `!196` (`msrv-floor`: print the toolchain bare — an assertion must record what it checked) both
+opened within the sweep.
+
+**M8: 8/14.** `!189` `!194` `!195` `!196` armed. #111 awaits job 17850; #113 awaits a real close;
+#115 open; #106/#112 operator-reserved.
