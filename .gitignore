@@ -28,3 +28,7 @@ __pycache__/
 
 # Release build output (ops/release.sh) — produced by CI/tags, never committed.
 /dist/
+
+# Generated gate output — never commit (a local run leaks whatever it captured; the
+# deliberate, committed evidence lives under docs/evidence/). See #106.
+conformance/out/
