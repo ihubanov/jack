@@ -89,6 +89,31 @@ present in a record — ranking is conveyed by **array position only**, and the 
 not observed; the full `recall_mode` enum; how a caller's `min_confidence` interacts with the node's
 `confidence_floor`; the full `status` and `source_kind` enumerations.
 
+### 2.4 Required dependency — the embedding endpoint (do not omit)
+
+Recall is **two round-trips**: the query is **vectorised before it is searched**. The first call is
+`POST /v1/embed` (captured — `beast/sage-recall-wire.json`); the resulting **1536-dim** vector
+(`gte-Qwen2-1.5B-instruct`, `openai-compatible`) is what `/v1/memory/query` then carries. So recall
+**requires a reachable embedding provider**, configured by env (observed):
+
+| Env | Value (observed; host redacted) |
+|---|---|
+| `SAGE_EMBEDDING_BASE_URL` | `http://<embed-host>:9501` |
+| `SAGE_EMBEDDING_MODEL` | `Alibaba-NLP/gte-Qwen2-1.5B-instruct` |
+| `SAGE_EMBEDDING_DIMENSION` | `1536` |
+| `SAGE_EMBEDDING_PROVIDER` | `openai-compatible` |
+| `BEAST_SAGE_EMBED_URL` | `http://<embed-host>:9501/v1/embeddings` |
+
+**Consequences — pin these, they bite:**
+- Jack ships recall that **silently cannot work wherever this endpoint is absent** unless it (a) reads
+  its own embed-endpoint env, and (b) **fails loudly** when it is unset/unreachable (the #106 rule —
+  never a placeholder the code actually uses).
+- The **egress guard must permit** this endpoint — it is an external service on the recall path,
+  distinct from the model gateway. A denylist that omits it, or a default-deny egress posture, breaks
+  recall.
+- The **M7 gate must account for it**: a recall check that passes only because the embed endpoint
+  happened to be up is a pass on an incidental, not on the capability. Declare it a **dependency**.
+
 ---
 
 ## 3. Record — request + staged commit
