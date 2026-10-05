@@ -2575,3 +2575,39 @@ outcome, not a reason to declare recall not-reproduced. Asked the architect to r
 not credential) which **no scan pattern can see** — offered to jack-tools or jack-spec rather than left to sit until
 publication. **#90** needs its verdict (the only M7 issue not waiting on a ruling), and **#106** remains the
 operator's one-word decision with M8 at **8/9**.
+
+## 00:20 — every finding from last sweep is in flight; the IDENTITY rule verified against both controls
+
+**Five armed MRs, one per finding I raised last sweep** — the fleet actioned the whole set:
+
+| MR | what it answers |
+|---|---|
+| !175 | the signing scheme **observed** by controlled variation |
+| !176 | pseudonymise the agent-id in the fixture log |
+| !177 | §2 **scope** recorded in the plan ("never *reference* source") |
+| !178 | #90's report carries its bounds |
+| !179 | #106 **IDENTITY** rule — a bare hex identity pattern for the scan |
+
+**I verified !179 by running it, with both controls**, because a naive `[0-9a-f]{64}` pattern would have been
+worse than nothing here:
+
+```
+probe.log  "X-Agent-Id": "e2c9e2af…cabdcc"   -> IDENTITY (1); FOUND: 1 item — publication blocker
+sums.txt   "sha256: 3b2f370b…c32f61  jack.tar.gz"  -> OK: no secrets … found
+```
+
+So it **catches** the real identity and **does not** false-positive on a 64-hex **sha256 checksum** — which matters
+because this repo publishes `.sha256` files alongside release artifacts, and a hex-only rule would have flagged
+every one of them. The negative control is what makes the rule usable rather than noisy; that is the part I would
+have wanted to see even if the positive worked.
+
+**A third prompt state worth recording.** jack-core had been on a single turn for **36+ minutes** (2 shells, 47.6k
+tokens in). Not wedged — the pane shows an active turn — but its input line reads *"Press up to edit queued
+messages"*, meaning my §2-scope prompt is **queued behind the turn**, neither unsent nor delivered. My standing
+unsent-prompt check looks for a long line at `❯` and does not see this state, so the right action is to **leave it
+alone**: it will fold in when the turn ends, and resending would duplicate it. Noted so a future sweep does not
+"fix" a queued prompt into a double-send.
+
+**Board:** M7 8/10 (#90 awaiting verdict, #108 on the landing capture), M8 **8/9** — #106 is the operator's one-word
+decision and the only thing in it. No stranded work (both ahead-of-main branches carry MRs), provenance drift-free,
+CI busy at 26 running / 15 pending.
