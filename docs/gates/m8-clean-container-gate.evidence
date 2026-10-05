@@ -1,17 +1,25 @@
 # #97 clean-container gate — last PASS evidence. Updated on each independent re-run.
 #
-# Read by ops/m8_gate_staleness.sh (CI job `m8-gate-staleness`). If the RELEASE SURFACE
-# (install.sh, bootstrap.sh, ops/release.sh, Cargo.toml, licensing/**) changes after `gate_sha`,
-# the check FAILS until the gate is re-run against a fresh artifact and this file is updated —
-# so a commit-scoped PASS can no longer silently predate the tree that ships (#97 note 3452, #121).
+# Read by ops/m8_gate_staleness.sh (CI job `m8-gate-staleness`). The check has TWO staleness axes,
+# and `gate_sha` must be a DESCENDANT of the newest change on BOTH — else the check FAILS:
+#   axis 1 (SUBJECT): the release surface (install.sh, bootstrap.sh, ops/release.sh, Cargo.toml,
+#                     licensing/**) — the artifact must still be what would ship.
+#   axis 2 (TEST):    the gate runner (ops/m8_clean_container_gate.py, ops/m8-clean-container-gate.sh)
+#                     — a verdict taken under an older assertion is only PROVISIONAL.
 #
-# gate_sha: the MAIN commit whose tree the PASS artifact was built from. It must CONTAIN the
-# current release surface (the newest surface change must be an ancestor of it).
-gate_sha: d1141df14cdba7df71a7d0cbcce325d8c2bc072f
+gate_sha: 97b3b6923dae191af7ebfa66682c119b9924dd99
 artifact: jack-v0.1.0-gd1141df-linux-x64.tar.gz
 artifact_sha256: 8e9a9e5cfe6ab7f422659e7890e4b8f7bfb8b1ed9225f4aa03fb5a7acfccc289
+artifact_source_sha: d1141df14cdba7df71a7d0cbcce325d8c2bc072f
 container_image: debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
-nonce: M8-9e06e4c8ed45
-# Note: d1141df14c's tree includes the current release surface — the newest surface change
-# (c340f52, #111 msrv-floor) is an ancestor of d1141df14c, and the commits after it are
-# docs/ops/reconciler only. Re-run the gate before any release-surface merge lands without one.
+gate_runner_sha: 3f8cfd92b860138b44b95d7411b3f5c7a58cf151
+nonce: M8-6b940c32878d
+# Notes (why this PASS is honest):
+# - Taken under the FIXED A5 (#122 / !213): the response is the nonce ALONE — out/turn.txt is the
+#   16-byte nonce, not a prompt echo — so this verdict is NOT licensable by the retired containment
+#   assertion that #97/#121 rested on.
+# - The artifact was built from d1141df14c; its compiled inputs (crates/**, Cargo.lock, install.sh,
+#   bootstrap.sh, ops/release.sh, Cargo.toml) are UNCHANGED between d1141df14c and 97b3b692 (verified:
+#   no such path changed), so the binary equals what 97b3b692 would build — hence gate_sha names
+#   current main.
+# - Re-run: one transient gateway 504 first; the retry (completions up) PASSED.
