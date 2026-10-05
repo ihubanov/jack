@@ -2267,3 +2267,31 @@ recall attempt rather than reading the config, since a block there is a release 
 deliberate exception that should look deliberate. Told jack-spec plainly that #106 appears to have no
 mechanical work left and what remains is putting the operator's one-word question *first* on the issue — and to
 say so if it disagrees, because holding the issue open without an answer either way is the only unhelpful option.
+
+## 19:50 — five commits pushed with no MR: a stranded-work shape my checks had not caught
+
+**Zero open MRs in the project, and jack-tools has five commits sitting outside the board.** !159 merged at
+07:53; jack-tools then kept committing to the *same branch* and pushed, but never opened a new MR. So
+`origin/jack-tools/90-vision-negative` is 5 ahead of main with nothing carrying it, and the reconciler
+honestly reports "0 armed, 0 skipped" because there are no open MRs to arm.
+
+**This is a new shape of the stranded-work failure and worth naming**, because it defeats every signal I check:
+the worktree is clean, nothing is unpushed, the branch exists on the remote, and the previous MR shows merged.
+It looks finished from every angle except the only one that matters. My check does print `5 ahead-main`, so the
+data was there — I had been reading it as "unpushed or dirty", not as "ahead of main with no MR".
+
+And the content makes the loss concrete: those five commits are exactly the corrections I had asked for —
+`#90 self-test asserts the negative REACHES the recall`, `a missing/unreachable embedding endpoint is INVALID,
+not FAIL` (so the gate blames the right component), `evidence stamps the exact tree commit`, and `self-test must
+not clobber the committed LIVE evidence`. The strongest version of #90 anyone has written, invisible.
+
+**Two more results were sitting in panes rather than on issues.** jack-tui's egress-guard probe for #109
+returned with its own read as *"egress is un-gated"*; I asked it to record which of the three cases that is —
+allowlisted, denied, or **unmatched** — with the probe's actual output, because an allowlist that merely
+*happens* not to block something is weaker than one that explicitly permits it: the next denylist change
+silently breaks recall. And I asked the architect to confirm #97's re-run verdict was recorded, flagging that if
+it was anything other than PASS it changes whether M8 can close at all.
+
+**!164 merged as `3b43cf5`** after the rebase, so that sequencing worked as planned. **In-scope leaks 0**,
+provenance drift-free, CI idle at 1 job. **Four issues left:** #90, #109 (M7 8/10), #106, #107 (M8 6/8) — and
+by my count M8 is two *recorded answers* from done rather than two pieces of work.
