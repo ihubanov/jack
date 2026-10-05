@@ -103,6 +103,33 @@ as long as the rollup is committed** — a hook does not remove it.
 
 ---
 
+## 4. #117 — is `rust-version = "1.87"` the right declared MSRV floor?
+
+**Question:** the workspace declares `rust-version = "1.87"`, but the `msrv-tightness` job (run with
+`--ignore-rust-version`, so it *measures* rather than *obeys* the declaration) shows **both feature sets
+build on 1.86** — the declared floor is **higher than the code requires**. The number is
+**operator-reserved** (`.gitlab-ci.yml:280`), so the fleet measured it and must not change it. **Do you
+lower the floor, or keep 1.87 as policy?**
+
+| Option | Cost |
+|---|---|
+| **Lower the floor** to what the code supports | **the true minimum is UNMEASURED.** 1.86 is proven *buildable*; nothing has been bisected below it, so "1.86" is only an **upper bound** on the real answer. Someone must **walk it down** to find the actual floor, or accept 1.86 as a new (still possibly loose) declaration. |
+| **Keep 1.87 as a POLICY floor**, deliberately above the technical requirement | perfectly normal — but `msrv-tightness` is then **wrong by construction**: it will fail forever against a floor that is *intentionally* loose, so it must be **reframed or removed**, and the project **loses the both-sides pin** it just built (#111 was the other side: "declared 1.75, needed 1.87"). |
+
+**Recommendation: no strong view** — both are defensible, and the supervisor holds none. What must
+change: **1.87 must stop being presented as a *tested* minimum when the measurement says it is not.**
+If you keep 1.87, call it policy and reframe/remove the tightness job; if you lower it, know the floor is
+unmeasured.
+
+**Explicit, in the same spirit as #118's UNTESTED line:** **1.86 is PROVEN BUILDABLE; the true minimum
+is UNKNOWN.** "Lower it to 1.86" is **not** "the floor is 1.86".
+
+> **Do not merge !206 to make the red go away.** The red *is* the deliverable: merging as-is leaves a
+> permanently-failing job; softening it to pass returns #117 to the tautology it started as. It is in
+> **Draft** and should stay there until you answer.
+
+---
+
 ## What is already DONE (do not re-decide)
 
 - **#114 — the licence pick is mechanical and gated.** `licensing/apply.sh` propagates the chosen variant
