@@ -100,6 +100,20 @@ This is the whole point. Getting it wrong means the rewrite is as encumbered as 
    what "stick to our current version, end to end" means concretely.
    *Why:* running a program and learning its behavior is free; reading its source and deriving
    from it is what would make Jack a derivative of Anthropic's code. Observe, don't read.
+7. **Scope of "never read": the REFERENCE TREE, not every source anyone has seen.** Rule 6's
+   "never READ its files" means the **claude-local reference tree** (the Anthropic fork's TS
+   source; the `clean-room-guard` blocks it). It does **not** forbid reading a **third-party
+   project's public source in order to interoperate with that third party**. Concretely: **SAGE**
+   is a separate project (`l33tdawg/sage`, §7), *not* the reference — reading its public server
+   source to speak its wire is **allowed** and does not touch the claim "Jack contains no
+   Anthropic source". The duties that *do* apply to third-party source: (a) a provenance row
+   resting on it must **say so** — "learned the protocol from <project>'s public source", **never**
+   recorded as an observation of the reference; and (b) **learn the protocol, don't copy the
+   code** — copying engages that project's licence. *Why:* the strict reading ("never read any
+   source whose behaviour you reproduce") would forbid interoperating with any documented service
+   whose source anyone had seen, stranding the beast layer and the embedder for **no legal gain** —
+   the rule exists to keep Jack free of *Anthropic's* code, not to mandate universal
+   source-blindness.
 
 > Legal caution, stated plainly: this is engineering guidance, not legal advice. If the
 > project's release posture matters commercially, have counsel review the provenance
