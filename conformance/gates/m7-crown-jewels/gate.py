@@ -209,6 +209,22 @@ def render_report(results: list[tuple[str, str, str]], meta: dict) -> str:
     body += [f"| {c} | {o} | {d} |" for o, c, d in results]
     body += ["", f"summary: PASS={n_pass} FAIL={counts[FAIL]} BLOCKED={counts[BLOCKED]} "
                  f"INVALID={counts[INVALID]}"]
+    # Bounds — GENERATED (not hand-written), so a reader who was not present can re-check:
+    body += [
+        "",
+        "## Bounds (generated)",
+        "",
+        f"- **Bound to tree** `{meta.get('tree_commit', 'unknown')}` — this verdict attests the "
+        f"behaviour observed at that commit, not a lesser or later tree.",
+        "- **Negative path:** a signed recall against a store that was never written is asserted "
+        "**at the recall step** (`recall returned no record … empty result`), not on a transport "
+        "error; the self-test asserts the recall branch was **reached**.",
+        "- **Contingency:** a recall PASS rests on the embed host being permitted **by omission** "
+        "(the reproduced guard is a denylist with **no allow-list**); it is protected only once the "
+        "recall client declares its host via `egress::check_allowing(url, [host])` (spec §2.4).",
+        "- **Not covered:** adaptive mid-turn recall injection; verification overlay / judge; board "
+        "curator; parallel workers; the `hunch` vision protocol; the document (PDF) bridge.",
+    ]
     return "\n".join(body) + "\n"
 
 
