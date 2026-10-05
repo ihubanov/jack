@@ -2,6 +2,12 @@
 | 2026-10-05 | **Vision bridge** (#92), gated by `BEAST_SAGE_VISION_OFF`: **default OFF** → images are forwarded to the model **as-is** as a base64 `image` content block (transcript keeps `{"type":"image","file":{base64,type,originalSize}}`); **enabling** (`env -u BEAST_SAGE_VISION_OFF`) engages the `hunch` caption service (provisioning observed) before it failed at the base-URL override. The full image→caption **strip** is not reproduced | real-gateway runs through the forward-proxy, two envs; banner semantics from the launcher stderr | §2, §5 | `beast/vision-bridge.json`, `beast/startup-banner.txt` |
 | 2026-10-05 | **Egress guard** (#92, consolidated from the tools area): the fork does **not** refuse all egress — it refuses a **denylist** (`anthropic.com`/`statsig`/`sentry`) and fetches other hosts normally (e.g. `https://example.com` → `200`). The block is at the **outbound HTTP-client site** (`purpose: axios:GET`), refusal string `"[local-only] Blocked outbound call to <url> (purpose: axios:GET). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."`, with override env `CLAUDE_LOCAL_ALLOW_ANTHROPIC=1` | reference `WebFetch` runs, transcript `tool_result`/`toolUseResult` (see `docs/spec/tools/webfetch.md` §2–§5) | `docs/spec/bridge/bridges-and-egress.md` §4 | `tools/webfetch.json` |
 
+# Provenance — bridge — #94 document (PDF) path
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-05 | `Read` **document (PDF) routing** (#94): `jack-bridge::is_document_path` / `document_read_result` / `pdf_tool_use_result`. A PDF `Read` now returns the observed short `"PDF file read: <path> (<N> bytes)"` result and **retains the binary in the transcript** `toolUseResult` (`{"type":"pdf","file":{filePath,base64}}`) — instead of dumping raw numbered PDF bytes. **PDF text extraction is NOT reproduced** (spec §3 open question): the extracted-text sibling block is deferred, **not faked** | Implements the observed §1 result + transcript shapes. Basis: jack-core's #107 run found a PDF `Read` returning raw numbered bytes with no document handling | `docs/spec/bridge/bridges-and-egress.md` §1/§3.1 | `beast/document-bridge.json` |
+
 # Provenance — bridge — #94 image path
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |

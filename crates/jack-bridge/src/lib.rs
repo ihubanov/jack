@@ -123,6 +123,21 @@ pub fn is_image_path(path: &std::path::Path) -> bool {
     image_media_type(path).is_some()
 }
 
+/// Whether `path` names a **document** the bridge handles (PDF, §1).
+#[must_use]
+pub fn is_document_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// The observed transcript `toolUseResult` shape for a document (§1/§3.1) — the binary is retained
+/// for history, **never** sent to the model.
+#[must_use]
+pub fn pdf_tool_use_result(file_path: &str, data_b64: &str) -> Value {
+    json!({ "type": "pdf", "file": { "filePath": file_path, "base64": data_b64 } })
+}
+
 /// Read an image file into the **as-is `image` content block** the send site carries when vision is
 /// OFF (the default, §2/§3.1). **Fails loudly** on a non-image, an unreadable file, or an empty
 /// file — never an empty block that could look like "an image was sent" when it wasn't.

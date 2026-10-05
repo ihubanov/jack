@@ -115,6 +115,19 @@ impl StubToolRunner {
         Self {
             output: ToolOutput {
                 content: content.into(),
+                blocks: None,
+                is_error: false,
+            },
+        }
+    }
+
+    /// A runner that reports a successful result whose content is the given block **array**
+    /// (e.g. a Read image block), with `content` kept as the human-readable fallback (#94).
+    pub fn returning_blocks(content: impl Into<String>, blocks: serde_json::Value) -> Self {
+        Self {
+            output: ToolOutput {
+                content: content.into(),
+                blocks: Some(blocks),
                 is_error: false,
             },
         }

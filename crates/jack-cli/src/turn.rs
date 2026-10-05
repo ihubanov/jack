@@ -619,6 +619,52 @@ async fn spawn_and_connect(server: &McpServerConfig) -> Result<ServerSession, Mc
     }
 }
 
+/// Map a jack-tools [`Outcome`](jack_tools::Outcome) onto the loop's [`ToolOutput`].
+///
+/// The plain-string cases are unchanged; an `Ok` whose `data` is a Read content block forwards
+/// that block as the `tool_result` content array (#94, the vision/document seam).
+pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
+    match outcome {
+        jack_tools::Outcome::Ok { content, data } => ToolOutput {
+            content,
+            blocks: content_blocks(data),
+            is_error: false,
+        },
+        jack_tools::Outcome::Error { message } => ToolOutput {
+            content: message,
+            blocks: None,
+            is_error: true,
+        },
+        jack_tools::Outcome::Denied { reason } => ToolOutput {
+            content: reason,
+            blocks: None,
+            is_error: true,
+        },
+    }
+}
+
+/// The `tool_result` content **array** for a Read result whose `data` is a content block, else
+/// `None` (#94).
+///
+/// jack-bridge's Read path puts a send-site block in `Outcome.data`: the as-is
+/// `{"type":"image","source":{…}}` block for a PNG/JPEG, or the transcript
+/// `{"type":"pdf","file":{…}}` shape for a document. The Anthropic wire wants
+/// `tool_result.content` to be an array of content blocks, so a single block is wrapped in one.
+/// The block **type is not hard-coded** -- whatever `data` carries is passed through. A structured
+/// digest with no `type` (Read's text result `{"file":{…}}`) is not a content block and is left
+/// off the wire -- the string `content` is used instead.
+pub(crate) fn content_blocks(data: Option<Value>) -> Option<Value> {
+    match data {
+        // Already a block array: pass it through unchanged.
+        Some(blocks @ Value::Array(_)) => Some(blocks),
+        // A single content block is identified by its `type` string (image, pdf, ...).
+        Some(block @ Value::Object(_)) if block.get("type").and_then(Value::as_str).is_some() => {
+            Some(Value::Array(vec![block]))
+        }
+        _ => None,
+    }
+}
+
 /// A [`ToolRunner`] that dispatches a bridged MCP tool by its `mcp__…` name, and falls through
 /// to the built-in permission-gated runtime otherwise.
 struct McpRunner {
@@ -635,20 +681,7 @@ impl ToolRunner for McpRunner {
                 cwd: self.permitted.cwd.clone(),
                 call_id: String::new(),
             };
-            return match mcp.call(input.clone(), &ctx).await {
-                jack_tools::Outcome::Ok { content, .. } => ToolOutput {
-                    content,
-                    is_error: false,
-                },
-                jack_tools::Outcome::Error { message } => ToolOutput {
-                    content: message,
-                    is_error: true,
-                },
-                jack_tools::Outcome::Denied { reason } => ToolOutput {
-                    content: reason,
-                    is_error: true,
-                },
-            };
+            return tool_output(mcp.call(input.clone(), &ctx).await);
         }
         self.permitted.run(tool, input).await
     }
@@ -690,20 +723,7 @@ impl ToolRunner for PermittedRunner {
             cwd: self.cwd.clone(),
             call_id: String::new(),
         };
-        match self.runtime.invoke(tool, input.clone(), &ctx).await {
-            jack_tools::Outcome::Ok { content, .. } => ToolOutput {
-                content,
-                is_error: false,
-            },
-            jack_tools::Outcome::Error { message } => ToolOutput {
-                content: message,
-                is_error: true,
-            },
-            jack_tools::Outcome::Denied { reason } => ToolOutput {
-                content: reason,
-                is_error: true,
-            },
-        }
+        tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
     }
 }
 
@@ -786,5 +806,73 @@ mod engine_tests {
             "the bypass flag must allow every check"
         );
         std::env::remove_var("JACK_PERM_DENY");
+    }
+}
+
+#[cfg(test)]
+mod tool_result_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn image() -> Value {
+        json!({
+            "type": "image",
+            "source": { "type": "base64", "data": "AAAA", "media_type": "image/png" }
+        })
+    }
+
+    fn pdf() -> Value {
+        json!({ "type": "pdf", "file": { "filePath": "/w/doc.pdf", "base64": "AAAA" } })
+    }
+
+    /// A Read content-block `data` becomes a one-block content array -- generically, whatever
+    /// type it carries (image OR pdf) -- while a structured digest with no `type` stays off the
+    /// wire (#94).
+    #[test]
+    fn data_block_wraps_into_an_array_while_a_digest_does_not() {
+        assert_eq!(
+            content_blocks(Some(image())),
+            Some(json!([image()])),
+            "an image block must be wrapped in the content array"
+        );
+        assert_eq!(
+            content_blocks(Some(pdf())),
+            Some(json!([pdf()])),
+            "a pdf block must be wrapped too -- the type is not hard-coded"
+        );
+        assert_eq!(
+            content_blocks(Some(json!({ "file": { "totalLines": 1 } }))),
+            None,
+            "a typed-less structured payload must not become tool-result content"
+        );
+        assert_eq!(content_blocks(None), None);
+    }
+
+    /// `tool_output` forwards an image or pdf `data` on `Ok`, and leaves every string case with
+    /// no blocks.
+    #[test]
+    fn outcome_maps_blocks_and_leaves_text_with_none() {
+        let ok = tool_output(jack_tools::Outcome::Ok {
+            content: "image file read".into(),
+            data: Some(image()),
+        });
+        assert_eq!(ok.blocks, Some(json!([image()])));
+        assert_eq!(ok.content, "image file read");
+        assert!(!ok.is_error);
+
+        let doc = tool_output(jack_tools::Outcome::Ok {
+            content: "PDF file read: /w/doc.pdf (595 bytes)".into(),
+            data: Some(pdf()),
+        });
+        assert_eq!(doc.blocks, Some(json!([pdf()])));
+        assert_eq!(doc.content, "PDF file read: /w/doc.pdf (595 bytes)");
+
+        let text = tool_output(jack_tools::Outcome::ok("plain"));
+        assert_eq!(text.blocks, None);
+        assert_eq!(text.content, "plain");
+
+        let err = tool_output(jack_tools::Outcome::error("boom"));
+        assert!(err.is_error);
+        assert!(err.blocks.is_none());
     }
 }

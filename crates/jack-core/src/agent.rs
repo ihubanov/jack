@@ -49,10 +49,15 @@ impl Default for AgentConfig {
 }
 
 /// The outcome of one tool invocation, as the loop needs to feed it back.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolOutput {
-    /// The result payload sent back to the model.
+    /// The result payload sent back to the model as a plain string. Used unless [`Self::blocks`]
+    /// is set.
     pub content: String,
+    /// Optional `tool_result` content **array** to send in place of [`Self::content`] -- the
+    /// additive seam for non-text results (a Read image block, #94). `None` keeps the plain
+    /// string shape, so every existing runner is unaffected.
+    pub blocks: Option<Value>,
     /// Whether the tool reported failure.
     pub is_error: bool,
 }
@@ -169,7 +174,9 @@ impl Agent {
                     let out = self.runner.run(&name, &input).await;
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
-                        content: out.content,
+                        // An image (or other non-text) result rides as a block array; every
+                        // ordinary result keeps the string shape (the common, unchanged case).
+                        content: out.blocks.unwrap_or(Value::String(out.content)),
                         is_error: out.is_error,
                     });
                 }
@@ -235,6 +242,7 @@ impl ToolRunner for NoToolRunner {
     async fn run(&self, tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
             content: format!("no tool runner configured; cannot run `{tool}`"),
+            blocks: None,
             is_error: true,
         }
     }
@@ -364,6 +372,84 @@ mod tests {
             ContentBlock::Text { text } => assert_eq!(text, "It has one line."),
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn image_tool_output_rides_as_a_block_array_while_text_stays_a_string() {
+        // #94: a runner's `blocks` (the Read image block) must reach the transcript as a
+        // `tool_result` content ARRAY; a plain runner keeps the string shape. This is the
+        // non-vacuous pair -- the seam does not degrade the common case.
+        fn tool_turn_script() -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        fn done_script() -> Vec<Event> {
+            vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]
+        }
+        let image = serde_json::json!([{
+            "type": "image",
+            "source": { "type": "base64", "data": "AAAA", "media_type": "image/png" }
+        }]);
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_turn_script())
+                .with_script(done_script()),
+        );
+        let agent = agent_with(
+            provider,
+            StubToolRunner::returning_blocks("image file read", image.clone()),
+        );
+        let result = agent.run(vec![]).await.unwrap();
+        match &result.messages[1].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error);
+                assert_eq!(content, &image, "image blocks must serialize as an array");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+
+        // The plain (no-blocks) runner still produces a string -- no regression.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(tool_turn_script())
+                .with_script(done_script()),
+        );
+        let agent = agent_with(provider, StubToolRunner::returning("line 1"));
+        let result = agent.run(vec![]).await.unwrap();
+        match &result.messages[1].content[0] {
+            ContentBlock::ToolResult { content, .. } => {
+                assert_eq!(content, &Value::String("line 1".into()));
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+    }
+
+    fn agent_with(provider: SharedStub, runner: StubToolRunner) -> Agent {
+        Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![read_file_tool()], Box::new(runner))
     }
 
     #[tokio::test]
