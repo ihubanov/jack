@@ -1708,3 +1708,38 @@ check stands until the job exists.
 **Board:** M7 5/8 is the frontier (#90 gate with jack-tools, #94 and #103 with jack-tui); M8 2/7 with
 #97/#99 (jack-core), #98/#101/#106 (jack-spec). Leaking files down from 31 to **28** as the redaction MRs
 land.
+
+## 11:50 — the #106 redaction silently killed the MR reconciler; found and fixed
+
+**`ops/arm-eligible-mrs.sh` reported "0 armed, 0 skipped" while FOUR merge requests were open.** I
+caught it because the number looked wrong, then traced it end to end:
+
+1. #106 correctly removed the baked-in GitLab host from `ops/jack_ops.py`, leaving
+   `API = os.environ.get("GITLAB_API", "https://gitlab.example.com/api/v4")`.
+2. **Nothing supplies `GITLAB_API`** — not `run.sh`, not CI, not a shell profile — so every call
+   resolved to the placeholder and `j.gl()` returned `None`.
+3. The reconciler did `... or []`, turning a **failed** fetch into an empty list, and printed a
+   confident `0 skipped` over a dead API.
+
+Two lessons this repo has already paid for, both re-learned: **check a config value where it is
+consumed**, not where it is declared; and **never let an empty or failed fetch stand in for a valid
+result** — "nothing to do" and "I cannot see" must not print the same thing.
+
+Fixed and verified both directions: `jack_ops.require_api()` now refuses the placeholder host with an
+actionable message, and the reconciler aborts non-zero on a `None` fetch instead of coercing to `[]`.
+Without the variable it exits with the message; with it, `0 would arm, 4 skipped` — it sees all four.
+No MR was left unarmed by this (all four happened to be armed), but the only mechanism that arms them
+unattended was dead.
+
+**The generalisation is the point, and I pushed it to three sessions.** Every redaction in #106 has
+this shape: a value that used to be baked in now comes from an environment nobody has delivered. Asked
+jack-spec, who holds the inventory, to walk its own redaction list and for each externalised value name
+the **consumer** and show it can still run — or make it fail loudly when the variable is missing. Warned
+jack-tools (#90 reads a SAGE endpoint) and jack-tui (#94 is the gateway-facing bridge) that a gate or a
+bridge reading an unset endpoint can report a clean run over nothing, which is the same vacuous-pass
+family as the M5 report. This is the **third** mechanism tonight that was right by its own lights and
+told nobody, so I asked the architect for a line in the plan making it a rule.
+
+**Board:** M7 5/8 (#90 gate, #94, #103), M8 2/7, four MRs open and all armed, none aged past the median.
+28 files still carry internal identifiers, the five `jack-dev` plugin files among them — those turn on
+the operator's ship-or-not call, which jack-spec has drafted both ways.
