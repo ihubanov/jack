@@ -132,14 +132,23 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
             # fail-loud). NON-VACUOUS (#107): the query carries only the PREFIX, so the full
             # probe (random suffix) can appear only if the store actually returned the record.
             q = caps.get("recall", "")
-            if not q.strip():
+            # A recall needs an EMBEDDING endpoint (POST /v1/embed) before POST /v1/memory/query.
+            # If that endpoint is unreachable the failure is ENVIRONMENTAL, not Jack — report
+            # INVALID, never a Jack FAIL. (#108 wiring note.)
+            if meta.get("embed_up") is False:
+                rec(INVALID, "2", "embedding endpoint unreachable — cannot exercise recall "
+                                   "(environment, not Jack)")
+            elif not q.strip():
                 rec(INVALID, "2", "recall produced no output (surface absent/hung)")
             elif meta["probe"] in q:
                 rec(PASS, "2", "recall round-trips a live SAGE record (direct surface)")
             elif "not observed" in q or "BROKEN" in q:
-                rec(FAIL, "2", "SAGE recall NOT implemented (recall wire unobserved, spec §7)")
+                rec(FAIL, "2", "SAGE recall NOT implemented (#108: wire captured, not yet wired)")
             else:
-                rec(FAIL, "2", "recall returned no record for the probe (no echo, no parity)")
+                # A signed recall against a store that was NEVER WRITTEN still succeeds as a
+                # request — the negative is the EMPTY RESULT (probe absent), not a transport error.
+                rec(FAIL, "2", "recall returned no record for the probe (empty result — no echo, "
+                                "no parity)")
 
     # 3 — vision-bridge DEFAULT (bridge OFF): an image Read puts an `image` block on the wire, and
     #     a NON-image Read does NOT. Both directions — so neither "no image ever sent" nor "an
@@ -314,7 +323,21 @@ def run_live() -> int:
 
     up = up_now()
     beast = os.path.isdir("crates/jack-beast") or os.environ.get("FORCE_BEAST_CRATE") == "1"
-    print(f"jack: {jack}   beast crate: {beast}   SAGE {'up' if up else 'DOWN'}")
+
+    # The EMBEDDING endpoint a recall POSTs to (POST /v1/embed) before POST /v1/memory/query.
+    # Probe it so an unreachable embedder is blamed on the ENVIRONMENT, not on Jack (#108 note).
+    embed_url = os.environ.get("SAGE_EMBEDDING_HEALTH")
+    if not embed_url and os.environ.get("SAGE_EMBEDDING_BASE_URL"):
+        embed_url = os.environ["SAGE_EMBEDDING_BASE_URL"].rstrip("/") + "/health"
+    embed_up = None  # unknown / not configured
+    if embed_url:
+        try:
+            urllib.request.urlopen(embed_url, timeout=3)
+            embed_up = True
+        except Exception:
+            embed_up = False
+    print(f"jack: {jack}   beast crate: {beast}   SAGE {'up' if up else 'DOWN'}   "
+          f"embedding {'up' if embed_up else ('DOWN' if embed_up is False else '?')}")
 
     # NON-VACUOUS recall (#107): the probe has a random suffix that appears ONLY in the record
     # prompt. The recall prompt references the PREFIX alone, so a probe match in the recall
@@ -349,7 +372,7 @@ def run_live() -> int:
                                       f'Then remember_fact exactly: "{p4}". Report both.')
 
     meta = {"jack": jack, "gateway": gateway, "sage": sage, "sage_up": up, "beast": beast,
-            "probe": probe, "p4": p4}
+            "embed_up": embed_up, "probe": probe, "p4": p4}
 
     # RAW captures -> conformance/out (gitignored; may contain internal identifiers).
     capdir = outdir / "captures"

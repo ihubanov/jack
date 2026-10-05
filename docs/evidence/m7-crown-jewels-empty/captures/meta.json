@@ -4,6 +4,7 @@
   "sage": "<sage>",
   "sage_up": false,
   "beast": true,
-  "probe": "jack-m7-gate-c8319e1c75d9a054",
-  "p4": "jack-m7-gate-x-024d2989e96e497a"
+  "embed_up": true,
+  "probe": "jack-m7-gate-3adc725ac24a903e",
+  "p4": "jack-m7-gate-x-8f0b6706b20c019e"
 }
