@@ -4564,3 +4564,41 @@ while being in exactly the right state, which is why that is written down.
 **No notification sent.** The operator was told at M7's completion that M8 was down to their four decisions;
 #121/#122/#123 closing since makes that message *more* accurate, not less, so there is nothing new to wake
 them for.
+
+## 2026-10-06 — sweep: chased a staleness hypothesis, found nothing, and did not invent something
+
+All checks clean: no context deaths, no stranded work, provenance drift-free, CI idle, staleness detector OK
+on both axes, publication scan `exit 0` on current `main`. `!206` draft and red by design at ~300 min — sixth
+consecutive sweep tripping check 5 in exactly the right state.
+
+**With nothing unreserved left, I tested a real hypothesis rather than idling: is the #106 publication-scan
+evidence stale?** It was a dry run ~40 commits ago, and gate evidence going stale has bitten this project
+twice (#97 note 3452, then #121). The answer is no, and three of my premises were wrong:
+
+- **#106 already covers `ops/`** — it mentions `ops/` and `shift-log` explicitly. I had assumed it was scoped
+  only to `.claude-local/**`.
+- **The shift log's "absolute paths" are placeholders** — `/home/u/.claude-local`, `/media/pictures/` — prose
+  illustrations, not real internal paths.
+- **`ip-publication` is `changes:`-gated on paths that cover everything leak-bearing** (`conformance/**`,
+  `docs/**`, `ops/**`, `crates/**`, `install.sh`, `.gitlab-ci.yml`), so it runs whenever the surface moves.
+
+**So: nothing filed.** I have twice this shift argued that filing work already covered elsewhere is
+manufacturing it, and that applies to me here. A sweep that checks a real hypothesis and reports "clean" is a
+sweep that did its job.
+
+**Two measured facts put on #106 for the operator**, since they change nothing but are worth knowing before
+answering:
+
+1. `ops/shift-log.md` is **320 KB** — larger than all other supervision files combined by an order of
+   magnitude, and it is a narrative of how this fleet was run, not part of the product. It is in the publish
+   surface.
+2. It is **scanner-exempt by construction**, so its cleanliness is *unexamined* rather than *verified*. Fine
+   for a file nobody intends to publish; if it ships, the exemption becomes a hole.
+
+**And a consequence of my own `[skip ci]` practice, declared rather than left implicit:** 18 of the last 40
+`main` commits carry it, all mine, and `ip-publication` is gated on `ops/**` — so the scan ran on none of
+them. Nothing slipped through (I ran it by hand), but the honest statement is that the publish surface is
+**verified at the tip, not at each commit**. That is the cost of the optimisation I made, and it belongs on
+the record next to the saving.
+
+**Board.** M0–M7 closed. M8 **16/20**; open = `{106, 112, 117, 118}`, exactly the four reserved decisions.
