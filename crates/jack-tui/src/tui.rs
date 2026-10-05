@@ -219,8 +219,8 @@ impl<B: Backend> TuiUi<B> {
                 .wrap(Wrap { trim: false })
                 .block(Block::bordered().title("jack"));
             f.render_widget(body, chunks[0]);
-            // The composer prompt (spec §4: `❯ ` prefixes the input line). This is the liveness
-            // needle (`is_live` looks for `❯`); without it the TUI painted only an empty box.
+            // The composer prompt (spec §4: `❯ ` prefixes the input line) — its own row, which is
+            // the liveness needle (`is_live` looks for `❯`). Without it the TUI paints an empty box.
             f.render_widget(Paragraph::new("\u{276f} "), chunks[1]);
             // Status row: the shortcuts hint + the effort token (§4; token is #76's status widget).
             let effort = crate::status::effort_status_token("high");

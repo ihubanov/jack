@@ -7,11 +7,89 @@
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ?forshortcuts●high·/effort
 [>0qusetheBashtooltorunechotui-probe                
-❯ use the Bash tool to run echo tui-probe                                                                                                                  · Flambéing…                                                                                                                            
+❯ use the Bash tool to run echo tui-probe                                                                                                                  · Infusing…                                                                                                                             
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯  
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 esctointerrupt●high·/effort
+*
+
+
+
+
+
+✻In
+
+
+
+
+
+✽Ifu
+
+
+
+
+
+ns
+
+
+
+
+
+fi
+
+
+
+
+
+un
+
+
+
+
+
+✻sg
+
+
+
+
+
+in…
+
+
+
+
+
+✶g
+
+
+
+
+
+…
+
+
+
+
+
+*
+
+
+
+
+
+✢
+
+
+
+
+
+·
+
+
+
+
+
 ✢
 
 
@@ -30,49 +108,43 @@ esctointerrupt●high·/effort
 
 
 
-F
+✻I
 
 
 
 
 
-✻l
+n
 
 
 
 
 
-a
+✽Ifu
 
 
 
 
 
-✽Fm
+ns
 
 
 
 
 
-lb
+fi
 
 
 
 
 
-aé
+un
 
 
 
 
 
-mi
-
-
-
-
-
-✻béng
+✻sg
 
 
 
@@ -84,19 +156,25 @@ i…
 
 
 
-✶n
+n
 
 
 
 
 
-g…
+✶n(thinking)
 
 
 
 
 
 *
+
+
+
+
+
+i…
 
 
 
@@ -114,97 +192,13 @@ g…
 
 
 
-✢
+sg
 
 
 
 
 
-*
-
-
-
-
-
-✶
-
-
-
-
-
-✻F
-
-
-
-
-
-l
-
-
-
-
-
-✽a
-
-
-
-
-
-Fla…
-
-
-
-
-
-(thinking)
-
-
-
-
-
-g
-
-
-
-
-
-✻
-
-
-
-
-
-✶n
-
-
-
-
-
-*
-
-
-
-
-
-✢i…
-
-
-
-
-
-·
-
-
-
-
-
-ég
-
-
-
-
-
-✢bn(thinking)
+✢un(thinking)
 
 
 
@@ -222,13 +216,19 @@ g
 
 
 
-mi(thinking)
+(thinking)
 
 
 
 
 
-✶(thinking)
+✶fi(thinking)
+
+
+
+
+
+(thinking)
 
 
 
@@ -240,7 +240,7 @@ mi(thinking)
 
 
 
-aé(thinking)
+ns(thinking)
 
 
 
@@ -252,71 +252,53 @@ aé(thinking)
 
 
 
-●Bash(echo tui-probe)   ⎿  Waiting…                                                                                                                        ✽ Flambéing… (thinking)                                                                                                                        ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Iu(thinking)
+
+
+
+
+
+●Bash(echo tui-probe)  ⎿  Running…                                                                                                                        ✽ Infusing… (thinking)                                                                                                                        ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ❯  
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 esctointerrupt●high·/effort
-RunnFlambéing…(thinking)
+✻Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-✻Flambéing…(thinking)
+✶Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-✶Flambéing…(thinking)
+*Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+·Infusing…(thinking)
 
 
 
 
 
-*Flambéing…(thinking)
-
-
-
-
-
-✢Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-·Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
@@ -331,172 +313,55 @@ Flambéing…(thinking)
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+✢Infusing…(thinking)
 
 
 
 
 
-✢Flambéing…(thinking)
+*Infusing…(thinking)
 
 
 
 
 
-*Flambéing…(thinking)
+✶Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-✶Flambéing…(thinking)
+✻Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-✻Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-●✽Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-✻Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-✶Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-*Flambéing…(thinking)
-
-
-
-
-
- 
-
-
-
-
-
-
-
-
-✢
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-·Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-✢Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
-
-
-
-
-
-*Flambéing…(thinking)
-
-
-
-
-
-Flambéing…(thinking)
+✽Infusing…(thinking)
 
 
 
@@ -511,62 +376,61 @@ Flambéing…(thinking)
 
 
 
-✶Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-                
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-✻Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+✻Infusing…(thinking)
 
 
 
 
 
-✽Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+✶Infusing…(thinking)
 
 
 
 
 
-Flambéing…
+Infusing…(thinking)
 
 
 
 
 
-✻Flambéing…(thinking)
+*Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-✶Flambéing…(thinking)
+✢
 
 
 
@@ -581,183 +445,322 @@ Flambéing…(thinking)
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-*Flambéing…(thinking)
+·Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-✢Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-·Flambéing…(thinking)
+✢Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+*Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+Infusing…(thinking)
 
 
 
 
 
-●✢Flambéing…(thinking)
+                
+✶Infusing…(thinking)
 
 
 
 
 
-Flambéing…(thinking)
+●
 
 
 
 
 
-*
 
 
 
+Infusing…(thinking)
 
 
-✶Flambéing…(thinking)
 
 
 
+✻Infusing…(thinking)
 
 
-●tui-probe  ⎿  PostToolUse:Bash hook error                      ✶Flambéing… (thinking)                                                                                                                        ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────❯                                                                                                                       ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✽Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✻Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✶Infusing…(thinking)
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+*Infusing…(thinking)
+
+
+
+
+
+✢Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+·Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✢Infusing…(thinking)
+
+
+
+
+
+●
+
+
+
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+*Infusing…(thinking)
+
+
+
+
+
+✶Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✻Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✽Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✻Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✶Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+*Infusing…(thinking)
+
+
+
+
+
+Infusing…(thinking)
+
+
+
+
+
+✢Infusing…(thinking)
+
+
+
+
+
+Infusing…
+
+
+
+
+
+●tui-probe  ⎿  PostToolUse:Bash hook error                     ✢Infusing… (thinking)                                                                                                                        ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────❯                                                                                                                       ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 esctointerrupt
-✻(thinking)
-
-
-
-
-
-(thinking)
-
-
-
-
-
-(thinking)
-
-
-
-
-
-✽(thinking)
-
-
-
-
-
-(thinking)
-
-
-
-
-
-F(thinking)
-
-
-
-
-
-l(thinking)
-
-
-
-
-
-✻Fam(thinking)
-
-
-
-
-
-✶lb(thinking)
-
-
-
-
-
-aé(thinking)
-
-
-
-
-
-*mi(thinking)
-
-
-
-
-
-béng(thinking)
-
-
-
-
-
-✢i…(thinking)
-
-
-
-
-
-n
-
-
-
-
-
-·g
-
-
-
-
-
-…(thinking)
-
-
-
-
-
-(thinking)
+·(thinking)
 
 
 
@@ -805,13 +808,85 @@ n
 
 
 
-✻(thinking)
+✻I(thinking)
 
 
 
 
 
-✽(thinking)
+n(thinking)
+
+
+
+
+
+✽f(thinking)
+
+
+
+
+
+Iu(thinking)
+
+
+
+
+
+nfsi(thinking)
+
+
+
+
+
+un(thinking)
+
+
+
+
+
+✻sg
+
+
+
+
+
+✶in…(thinking)
+
+
+
+
+
+g(thinking)
+
+
+
+
+
+*…(thinking)
+
+
+
+
+
+(thinking)
+
+
+
+
+
+✢(thinking)
+
+
+
+
+
+(thinking)
+
+
+
+
+
+·(thinking)
 
 
 
@@ -829,13 +904,34 @@ n
 
 
 
-mbé
+(thinking)
 
 
 
 
 
-●tui-probe            ✽ Flambéing… (thinking)                                                                                                    ❯                 
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-esctointerrupt
-────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────❯    ? for shortcuts                                                                                                                                                                                                                                                
+✢(thinking)
+
+
+
+
+
+(thinking)
+
+
+
+
+
+*(thinking)
+
+
+
+
+
+(thinking)
+
+
+
+
+
+●tui-probe           ❯ ? for shortcuts 
