@@ -267,6 +267,14 @@ def run_self_test() -> int:
     expect_fail(lambda: assert_nonce("hello M8-zzz999", "M8-abc123"), "a mutated nonce is rejected")
     expect_fail(lambda: assert_installed(" \n"), "an empty PATH resolution is rejected")
 
+    # 3b. The needs-cargo FAILURE branch (not just the 0-byte case): an artifact whose run shells
+    # out to cargo leaves no completion sentinel and echoes no nonce, even though the
+    # toolchain-absence probe recorded a clean container. Both stages must reject it.
+    expect_fail(lambda: assert_ran(""),
+                "cargo-needing artifact (no completion sentinel) is rejected")
+    expect_fail(lambda: assert_nonce("execlp cargo: No such file or directory\n", "M8-abc123"),
+                "cargo-needing artifact (nonce absent from the turn) is rejected")
+
     # 4. Artifact validation: the non-vacuity core -- empty/absent MUST fail.
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -417,95 +425,107 @@ echo OK > out/ran
 """
 
 
-def run_live(args: argparse.Namespace) -> int:
+def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratch: Path) -> dict:
+    """Run the container gate in `scratch`. On PASS return the recorded info; else raise GateFail."""
     engine = pick_engine()
     image = os.environ.get("M8_IMAGE", DEFAULT_IMAGE)
+    info = validate_artifact(artifact)                           # A1
+    digest = image_digest(engine, image)
+    print(f"artifact: {info['path']} ({info['size']} bytes) sha256={info['sha256']}")
+    print(f"engine:   {engine} {engine_version(engine)}")
+    print(f"image:    {image} digest={digest}")
+    print(f"gateway:  {gateway}")
+    print(f"scratch:  {scratch}")
+
+    nonce = NONCE_PREFIX + secrets.token_hex(6)
+    prompt = f"Reply with exactly this token and nothing else: {nonce}"
+
+    script = scratch / "run-in-container.sh"
+    script.write_text(CONTAINER_SCRIPT)
+
+    env_args = []
+    for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
+                "ANTHROPIC_MODEL"):
+        if key in os.environ:
+            env_args += ["-e", f"{key}={os.environ[key]}"]
+    if "ANTHROPIC_BASE_URL" not in os.environ:
+        env_args += ["-e", f"ANTHROPIC_BASE_URL={gateway}"]
+
+    cmd = [
+        engine, "run", "--rm", "--network", "host",
+        "-v", f"{scratch}:/work", "-w", "/work",
+        "-e", f"PROMPT={prompt}", "-e", "PREFIX=/work/prefix",
+        "-e", f"ARTIFACT=/work/{artifact.name}",
+        *env_args,
+        image, "sh", "/work/run-in-container.sh",
+    ]
+    # Docker bind-mounts dirs, not single files; copy the artifact under its own name so it
+    # is visible at /work/<name> inside the container.
+    if artifact.resolve().parent != scratch.resolve():
+        shutil.copy2(artifact, scratch / artifact.name)
+
+    print("running container (install + one real -p turn) ...")
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=float(os.environ.get("M8_GATE_TIMEOUT", "240")))
+    if proc.stdout.strip():
+        print(proc.stdout.strip())
+    if proc.returncode != 0 and proc.stderr.strip():
+        print(proc.stderr.strip(), file=sys.stderr)
+
+    out = scratch / "out"
+
+    def read(name: str) -> str:
+        p = out / name
+        return p.read_text(errors="replace") if p.is_file() else ""
+
+    probe_text = read("probe.txt")
+    if not probe_text:
+        raise GateFail(
+            f"container wrote no probe.txt (exit {proc.returncode}); install/run did not "
+            f"reach the probe stage (kept: {scratch})"
+        )
+    assert_no_toolchain(parse_probe(probe_text))             # A3
+
+    extracted = out / "jack.extracted"
+    if not extracted.is_file() or extracted.stat().st_size == 0:
+        raise GateFail(f"container did not copy out the shipped 'jack' binary (kept: {scratch})")
+    assert_static_x86_64(parse_elf(extracted.read_bytes()))  # A2
+
+    if not read("install.txt") and not (scratch / "prefix" / "bin" / "jack").exists():
+        raise GateFail(
+            f"installer produced no install log and no prefix binary (exit {proc.returncode}; "
+            f"kept: {scratch})"
+        )
+    assert_installed(read("jack.path"))                      # A4
+    assert_version(read("version.txt"))                     # A4
+
+    ran = read("ran")
+    if "OK" not in ran:
+        tail = " | ".join(read("turn.err").strip().splitlines()[-3:])
+        raise GateFail(
+            f"container sentinel 'ran' missing: install/run did not complete (exit "
+            f"{proc.returncode}; turn.err tail: {tail})"
+        )
+    assert_nonce(read("turn.txt"), nonce)                   # A5
+
+    info.update(engine=engine, image=image, image_digest=digest, nonce=nonce)
+    return info
+
+
+def run_live(args: argparse.Namespace) -> int:
     gateway = os.environ.get("M8_GATEWAY_URL") or os.environ.get("ANTHROPIC_BASE_URL")
     if not gateway:
         raise GateFail(
             "no gateway: set ANTHROPIC_BASE_URL (or M8_GATEWAY_URL). The gate requires one real "
             "-p turn; it does not skip it"
         )
-
     scratch = Path(tempfile.mkdtemp(prefix="m8-gate-"))
     try:
         artifact = resolve_artifact(args, scratch)
-        info = validate_artifact(artifact)                       # A1
-        print(f"artifact: {info['path']} ({info['size']} bytes) sha256={info['sha256']}")
-        print(f"engine:   {engine} {engine_version(engine)}")
-        print(f"image:    {image} digest={image_digest(engine, image)}")
-        print(f"gateway:  {gateway}")
-        print(f"scratch:  {scratch}")
-
-        prompts = (scratch / "prompt.txt")
-        nonce = NONCE_PREFIX + secrets.token_hex(6)
-        prompt = f"Reply with exactly this token and nothing else: {nonce}"
-        prompts.write_text(prompt)
-
-        script = scratch / "run-in-container.sh"
-        script.write_text(CONTAINER_SCRIPT)
-
-        env_args = []
-        for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
-                    "ANTHROPIC_MODEL"):
-            if key in os.environ:
-                env_args += ["-e", f"{key}={os.environ[key]}"]
-        if "ANTHROPIC_BASE_URL" not in os.environ:
-            env_args += ["-e", f"ANTHROPIC_BASE_URL={gateway}"]
-
-        cmd = [
-            engine, "run", "--rm", "--network", "host",
-            "-v", f"{scratch}:/work", "-w", "/work",
-            "-e", f"PROMPT={prompt}", "-e", "PREFIX=/work/prefix",
-            "-e", f"ARTIFACT=/work/{artifact.name}",
-            *env_args,
-            image, "sh", "/work/run-in-container.sh",
-        ]
-        # Docker bind-mounts dirs, not single files; copy the artifact under its own name so it
-        # is visible at /work/<name> inside the container.
-        if artifact.resolve().parent != scratch.resolve():
-            shutil.copy2(artifact, scratch / artifact.name)
-
-        print("running container (install + one real -p turn) ...")
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=float(os.environ.get("M8_GATE_TIMEOUT", "240")))
-        if proc.stdout.strip():
-            print(proc.stdout.strip())
-        if proc.returncode != 0 and proc.stderr.strip():
-            print(proc.stderr.strip(), file=sys.stderr)
-
-        out = scratch / "out"
-
-        def read(name: str) -> str:
-            p = out / name
-            return p.read_text(errors="replace") if p.is_file() else ""
-
-        probe_text = read("probe.txt")
-        if not probe_text:
-            raise GateFail(
-                f"container wrote no probe.txt (exit {proc.returncode}); install/run did not "
-                f"reach the probe stage (kept: {scratch})"
-            )
-        assert_no_toolchain(parse_probe(probe_text))             # A3
-
-        extracted = out / "jack.extracted"
-        if not extracted.is_file() or extracted.stat().st_size == 0:
-            raise GateFail(f"container did not copy out the shipped 'jack' binary (kept: {scratch})")
-        assert_static_x86_64(parse_elf(extracted.read_bytes()))  # A2
-
-        if not read("install.txt") and not (scratch / "prefix" / "bin" / "jack").exists():
-            raise GateFail(
-                f"installer produced no install log and no prefix binary (exit {proc.returncode}; "
-                f"kept: {scratch})"
-            )
-        assert_installed(read("jack.path"))                      # A4
-        assert_version(read("version.txt"))                     # A4
-        assert_ran(read("ran"))                                 # sentinel
-        assert_nonce(read("turn.txt"), nonce)                   # A5
-
-        print(f"image digest (recorded): {image_digest(engine, image)}")
+        info = _execute_gate(args, artifact, gateway, scratch)
+        print(f"image digest (recorded): {info['image_digest']}")
         print(f"artifact sha256 (recorded): {info['sha256']}")
-        print(f"nonce echoed: {nonce}")
+        print(f"nonce echoed: {info['nonce']}")
         print("M8 CLEAN-CONTAINER GATE: PASS")
         if not args.keep:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -519,15 +539,122 @@ def run_live(args: argparse.Namespace) -> int:
         raise
 
 
+# --------------------------------------------------------------------------------------
+# Negative control (the FAILURE branch: an artifact that secretly needs cargo)
+# --------------------------------------------------------------------------------------
+
+# A "jack" that passes the static-ELF check but whose run shells out to `cargo` -- which the
+# clean container provably does not have. The gate must FAIL this, not pass it.
+NEGATIVE_CONTROL_C = r"""
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--version")) {
+            printf("jack 0.0.0-negative+gbadc0de.20261004\n"); return 0;
+        }
+        if ((!strcmp(argv[i], "-p") || !strcmp(argv[i], "--print")) && i + 1 < argc) {
+            fflush(stdout);
+            execlp("cargo", "cargo", "--version", (char *)NULL);   /* secretly needs cargo */
+            perror("execlp cargo"); return 127;
+        }
+    }
+    return 0;
+}
+"""
+
+
+def build_negative_artifact(scratch: Path) -> Path:
+    """Craft a cargo-needing artifact. Prefer a static x86-64 ELF that execs `cargo` at run time
+    (so it passes A2 and fails only because the container truly lacks cargo); fall back to a
+    non-ELF shell script (a deliberately non-static artifact) if no C compiler is present."""
+    src = scratch / "neg-src"
+    src.mkdir(parents=True, exist_ok=True)
+    jack = src / "jack"
+    mode = "static-elf-execs-cargo"
+    fake_c = src / "fake.c"
+    fake_c.write_text(NEGATIVE_CONTROL_C)
+    cc = shutil.which("cc") or shutil.which("gcc")
+    built = False
+    if cc:
+        r = subprocess.run([cc, "-static", "-O2", "-o", str(jack), str(fake_c)],
+                           capture_output=True, text=True)
+        built = r.returncode == 0
+        if not built:
+            print(f"negative control: {cc} -static failed, using script fallback "
+                  f"({r.stderr.strip()[:160]})")
+    if not built:
+        mode = "sh-script-needs-cargo"
+        jack.write_text("#!/bin/sh\ncase \"$1\" in\n"
+                        "  --version) echo 'jack 0.0.0-negative+gbadc0de.20261004';;\n"
+                        "  -p|--print) echo 'about to invoke cargo'; exec cargo --version;;\n"
+                        "esac\n")
+        jack.chmod(0o755)
+    installer = src / "install.sh"
+    installer.write_text("#!/bin/sh\nset -eu\n"
+                         "here=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+                         "dest=\"${PREFIX:-$HOME/.local}\"\nmkdir -p \"$dest/bin\"\n"
+                         "cp \"$here/jack\" \"$dest/bin/jack\"\nchmod +x \"$dest/bin/jack\"\n")
+    installer.chmod(0o755)
+    artifact = scratch / "jack-negative-linux-x64.tar.gz"
+    with tarfile.open(artifact, "w:gz") as tar:
+        tar.add(jack, arcname="jack")
+        tar.add(installer, arcname="install.sh")
+    print(f"negative control: crafted a cargo-needing artifact ({mode}) at {artifact}")
+    return artifact
+
+
+def run_negative_control(args: argparse.Namespace) -> int:
+    """Prove the FAILURE branch: the gate must REJECT an artifact that secretly needs cargo/rustc.
+
+    A gate whose PASS reproduces only against a good artifact is half a gate; this runs the SAME
+    container gate against a deliberately cargo-dependent artifact and requires it to FAIL for the
+    right reason. Exit 0 iff the gate rejected it at the run stage (sentinel/nonce) or as a
+    non-static binary.
+    """
+    scratch = Path(tempfile.mkdtemp(prefix="m8-neg-"))
+    artifact = build_negative_artifact(scratch)
+    # The fake never contacts a gateway; use a dead one so the live gateway requirement is moot.
+    gateway = (os.environ.get("M8_GATEWAY_URL") or os.environ.get("ANTHROPIC_BASE_URL")
+               or "http://127.0.0.1:1")
+    try:
+        _execute_gate(args, artifact, gateway, scratch)
+    except GateFail as exc:
+        msg = str(exc)
+        if not any(marker in msg for marker in ("sentinel", "nonce", "ELF", "PT_INTERP")):
+            print(f"NEGATIVE-CONTROL: FAIL -- artifact was rejected for the wrong reason: {msg}",
+                  file=sys.stderr)
+            print(f"(kept: {scratch})", file=sys.stderr)
+            return 1
+        print("NEGATIVE-CONTROL: PASS -- the gate FAILED the cargo-needing artifact as required")
+        print(f"observed FAIL: {msg}")
+        if not args.keep:
+            shutil.rmtree(scratch, ignore_errors=True)
+        return 0
+    print("NEGATIVE-CONTROL: FAIL -- the gate PASSED an artifact that secretly needs cargo; that "
+          "is exactly the vacuous pass this gate exists to prevent", file=sys.stderr)
+    print(f"(kept: {scratch})", file=sys.stderr)
+    return 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="M8 clean-container install gate (#97)")
     ap.add_argument("--artifact", help="path to the #99 release tarball (else $JACK_ARTIFACT)")
     ap.add_argument("--keep", action="store_true", help="keep the scratch dir for inspection")
     ap.add_argument("--self-test", action="store_true", help="CI-safe assertion self-check")
+    ap.add_argument("--negative-control", action="store_true",
+                    help="prove the FAILURE branch: reject an artifact that secretly needs cargo")
     args = ap.parse_args()
 
     if args.self_test:
         return run_self_test()
+    if args.negative_control:
+        try:
+            return run_negative_control(args)
+        except GateFail as exc:
+            print(f"NEGATIVE-CONTROL: FAIL -- {exc}", file=sys.stderr)
+            return 1
     try:
         return run_live(args)
     except GateFail as exc:
