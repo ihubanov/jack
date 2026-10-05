@@ -8,7 +8,7 @@
 name = "jack-tools"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version.workspace = true
 description = "Jack's Tool seam: the Tool trait, tool context, and outcome types that every built-in and every MCP tool implements uniformly (plan §5)."
 license = "MIT OR Apache-2.0"
 publish = false
