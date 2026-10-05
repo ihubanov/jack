@@ -1980,3 +1980,41 @@ complete with two release blockers open; milestoned into M8, `role::jack-core`, 
 to push. !156's arm was refused with `405 Method Not Allowed` because its status was still `checking`; the
 reconciler **reported it loudly** instead of silently counting it as armed, which is the fail-loud fix
 working as intended. Leaks at 7. M7 6/8, M8 6/8.
+
+## 15:50 — the vacuous gate was hiding a missing feature; and the "unobservable" RPC is one capture away
+
+**Fixing check 2 did exactly what it should: the M7 gate had been reporting PASS on a crown-jewel feature
+that does not exist.** With the probe-matching vacuity removed, check 2 now fails honestly, and the cause is
+#108 — **`jack --sage-recall` is not implemented at all**; only record/staging works. So M7 grew from 8 to 9
+issues and M8 from 7 to 8, and that is honest growth rather than regression. It is also the strongest
+evidence yet for the plan line I asked for: *a gate does not count until someone has watched it fail*, now
+demonstrated three times in one night.
+
+**Blocker 1 is genuinely fixed and I verified it on main rather than trusting the merge:**
+`crates/jack-tools/src/read.rs` lines 88–89 now call `jack_bridge::is_image_path` and
+`jack_bridge::read_image`, with the Cargo dependency in place — and its comment says it fails loudly so
+"a read that produced no image can never look like one", which is the lesson applied rather than cited.
+
+**Then I corrected #108's premise, which would otherwise have produced either guesswork or a premature
+not-reproduced clause.** Reading the spec instead of its summary:
+
+- **§2.1/§2.2 are captured live**, with `conformance/fixtures/beast/sage-recall-envelope.json` (1609 bytes,
+  carrying `captured_against` and `oracle`). The **tool-level** recall contract is pinned.
+- **§7** is narrower than "unobserved": *"the wire between the client and the SAGE node — not captured
+  (no proxy in front of `SAGE_API_URL`)"*.
+
+So the node RPC is **unobserved, not unobservable**, and the reason is stated in the spec itself. This repo
+already owns the instrument — `conformance/tools/wire_capture_proxy.py`, 87 lines, written for exactly this
+in #8, which is how the Anthropic-Messages wire got pinned — and the target is live: I checked
+`http://127.0.0.1:8099/health` and it returns `{"status":"healthy"}`. One capture closes it.
+
+Routed accordingly: **the capture and the spec page to jack-spec** (observation is its discipline), **the
+implementation to jack-core**, in that order — because an invented RPC that happened to work against this
+node would be the worst possible outcome for the clean-room claim. And if the capture genuinely cannot be
+made, that is itself a finding: #90 should then declare recall **not-reproduced** rather than score it, but
+only after a failed attempt.
+
+**Housekeeping:** jack-tools still holds **eight** uncommitted files; #94's work is on main while the issue
+sits open at `state::ready`, so I asked the architect to close it or say what remains — and warned jack-tui
+not to conflate the image path (wired) with the document path (a PDF read still returned raw bytes in
+jack-core's run). Leaks at 7, provenance drift-free, CI 26 running / 12 pending.
