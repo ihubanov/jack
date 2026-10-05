@@ -1518,3 +1518,39 @@ concurrency raise. The reconciler ran clean (0 armed, 2 skipped).
 everything remaining in review. jack-core is now the least loaded and was told to finish #105 and
 settle the one unverified claim left in #99 — which target triple the musl build actually used and what
 `ldd` reports — because #97's clean-container gate rests entirely on that answer.
+
+## 09:20 — M6 COMPLETE (9/9), verified on artifacts; M5 is one character from done
+
+**M6 is closed 9/9 and I verified it before notifying the operator**, on artifacts rather than on
+closure notes. On `origin/main`:
+
+```
+crates/jack-peer   frame 192, inbox 194, registry 253, client 72, lib 93
+crates/jack-herdr  lib 369, server 337, hub 171
+jack-cli/peer.rs 215   jack-core/team.rs 682   jack-tui/herdr.rs 176
+```
+
+The gate is the real thing, twice over. The architect's **independent** run printed
+`M6 PEER GATE: PASS` with a live Jack and a live claude-local exchanging peer messages **both ways**
+over real unix inboxes with an echo back — the §7 acceptance exactly. And I re-ran
+`ops/m6-peer-gate.sh --self-test` myself: **SELF-TEST PASS**, including the negatives (mutated nonce
+rejected, drifted reference version rejected), so it cannot pass vacuously. Operator notified with
+that evidence and with the caveat-free statement that nothing is blocked on them.
+
+**M5 is 10/11 and genuinely one character from done.** #78 is the only open issue in the milestone.
+jack-tui is still holding three uncommitted files on `jack-tui/78-composer-row`; its capture emits
+**U+00A0** after the chevron where the needle wants an ordinary **U+0020**, and the reference emits
+both. The sequence is: its push, then the architect's independent re-run with
+`JACK_BUILD_CMD="cargo +1.96.1 build -p jack-cli --features tui"`. One push closes the milestone.
+
+**M7 is the frontier at 5/8** and the architect's M7 report drift check landed (`ed0bc80`), so a #90
+pass can no longer be hand-written — what is missing is the two live runs that give it meaning, which
+jack-tools owns. **M8 is 2/6 with all four remaining issues in review.**
+
+**Two items stay with the operator and neither blocks the fleet:** the §9.2 LICENSE decision, and the
+`ARM_MRS_TOKEN` placement — where I recommended a **project** access token rather than their personal
+PAT, which also carries push rights elsewhere. Both were stated again in tonight's notification.
+
+**Still unowned and worth naming:** the secret/redaction scan beyond fixtures and third-party material
+in fixtures — jack-spec's own audit residuals. M8 cannot honestly close with them unexamined, and no
+issue holds them. Offered to jack-core and jack-spec, whoever frees up first.
