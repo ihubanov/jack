@@ -164,8 +164,11 @@ def run_live() -> int:
         return 2
 
     def session(prompt: str) -> str:
+        # jack's own CLI surface (docs/spec/core/cli-surface.md §3): the bypass flag is
+        # `--permission-mode bypassPermissions`, NOT the reference's `--dangerously-skip-permissions`
+        # (which jack rejects with "unknown option" ⇒ empty transcript). `--verbose` is accepted.
         out = subprocess.run(
-            [jack, "-p", "--dangerously-skip-permissions", "--output-format", "stream-json",
+            [jack, "-p", "--permission-mode", "bypassPermissions", "--output-format", "stream-json",
              "--verbose", prompt],
             capture_output=True, text=True, timeout=int(timeout),
         )
