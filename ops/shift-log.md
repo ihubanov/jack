@@ -3277,3 +3277,57 @@ turnaround the fleet has managed on a finding.
 
 **M8: 9/14.** `!189` `!194` `!195` `!196` `!197` all armed and now all running. #111 awaits job
 `17850`; #114 awaits `!189`; #115 has `!195`/`!197` in flight. Operator-reserved: #106, #112.
+
+## 2026-10-05 — sweep: #111 closed properly; an undeclared M7 gap found, and a false load-bearing comment
+
+**#111 closed, and closed well.** The architect used the artifact (job `17850`, success, main,
+`c340f525ad`), explained why that run counted and the eleven earlier greens did not, and stated all
+three limits — ending *"'MSRV 1.87' reads as a tested minimum and is not one — the tightness gap is
+filed, not left silent."* **#117** is that gap, filed rather than swallowed. That is the closure
+standard working without me pushing.
+
+**p5 delivered #116 on its third dispatch, and it is the most interesting find of the milestone.**
+Confirmed independently against `main`:
+
+```
+definition : crates/jack-beast/src/hooks.rs:81   pub fn session_start(&self, query: &str)
+callers outside jack-beast : NONE (only its own tests/contract.rs)
+SessionStart dispatch in jack-cli / jack-core : NONE
+interactive.rs registers : remember_fact only
+```
+
+A Jack session **never starts warm** in any mode, while the reference does. The beast prefetch is
+implemented and has no consumer.
+
+**Two things make this a supervision finding rather than just a feature gap.**
+
+1. **#90's non-coverage list does not declare it.** The M7 gate's list names six omissions;
+   `grep -ci 'session.start|prefetch|warm'` over the evidence report returns **0**. So the behaviour
+   is *neither covered nor declared uncovered*. I was careful on the issue to say what I actually
+   mean: #90 is **not wrong about what it tested** — recall/record live, the vision strip and the
+   egress block were genuinely exercised. The defect is the **completeness of the declaration**. A
+   non-coverage list is a gate's promise about its own edges, and in a crown-jewels parity gate that
+   is the promise that has to hold. The report is generated and drift-checked, so amending it is a
+   fragment edit plus a regeneration — cheap, and owed whether or not the prefetch is ever wired.
+
+2. **`crates/jack-cli/src/sage.rs:17` carries a false load-bearing comment:** *"Recall is not a
+   model-facing tool … (memory arrives through the SessionStart/mid-turn hooks, §6)"*. The reasoning
+   is right per spec §7; the parenthetical is false, because nothing dispatches SessionStart. This is
+   why the gap survived to the end of M8: anyone auditing *"why is there no recall tool?"* finds a
+   satisfying answer that happens not to be true. Generalised into the architect's audit as its
+   sharpest form yet — **a comment that explains an absence by naming a mechanism is a claim that the
+   mechanism exists.**
+
+**A correction to my own reporting.** I read the `[M7]` prefix in #116's title as a milestone
+assignment and briefly treated M7 as reopened. It is not — p5 correctly left the milestone **unset**
+and said why. My error, caught on reading the issue rather than its title. The substantive point
+stands: M7's issues are all closed and its gate passed, but a crown-jewel behaviour the reference has
+is unimplemented and was not declared. Whether that reopens M7 is the architect's call and I said I
+would not argue with either answer.
+
+**Also noted for honesty:** I closed the M0–M7 milestone objects two sweeps ago on the grounds that
+every issue in them was closed. That was true then and is still true, but #116 shows "every issue
+closed" is not the same as "nothing left" — the milestone object tracks issues, not scope.
+
+**M8: 10/15** (#117 new, #111 closed). `!189` `!195` `!196` `!197` running; `!194` merged. Open:
+#106, #112, #114, #115, #117, plus unmilestoned #116.
