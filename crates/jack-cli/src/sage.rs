@@ -13,9 +13,12 @@
 //!   §3).
 //! - **Recall** — the observed `sage_recall` envelope/outcome
 //!   (`docs/spec/beast/sage-client.md` §2.2/§2.3) through [`BeastSage::mid_turn_recall`].
-//!   Recall is **not** a model-facing tool: the reference tool list has no recall tool
-//!   (memory arrives through the SessionStart/mid-turn hooks, §6), so `jack-cli` exposes it as
-//!   its own hidden `--sage-recall` surface rather than inventing a tool name.
+//!   Recall is **not** a model-facing tool: the reference tool list has no recall tool, so
+//!   `jack-cli` exposes recall as its own hidden `--sage-recall` surface rather than inventing a
+//!   tool name. Memory is *meant* to arrive through the SessionStart/mid-turn hooks (§6), but
+//!   Jack's SessionStart prefetch is **deliberately unwired**: the reference's prefetch selection
+//!   rule (the query) is unobserved, so wiring it would mean inventing behavior. The omission is
+//!   declared as non-coverage in the M7 gate, not silently satisfied — see #116.
 //!
 //! ## Empty vs broken — preserved end to end
 //!
