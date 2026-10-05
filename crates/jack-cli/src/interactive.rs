@@ -70,8 +70,10 @@ pub async fn run_interactive(
         }
     };
 
-    // The same built-in tools the `-p` turn advertises, gated by the permission engine.
-    let set = jack_tools::default_set();
+    // The same built-in tools the `-p` turn advertises, gated by the permission engine. The
+    // beast/SAGE `remember_fact` record tool (#103) is advertised here too.
+    let mut set = jack_tools::default_set();
+    crate::sage::register(&mut set);
     let mut tools: Vec<ToolDefinition> = set
         .names()
         .filter_map(|name| set.get(name))
