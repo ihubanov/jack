@@ -56,6 +56,35 @@ for m in mrs:
     if m.get("merge_when_pipeline_succeeds"):
         skipped.append((iid, "already armed"))
         continue
+    # NEVER arm an MR whose head pipeline did not RUN. `merge_when_pipeline_succeeds` against a
+    # pipeline that is already terminal-and-not-failed merges essentially at once, so arming a
+    # `skipped` (zero-job) pipeline is not "merge when green" — it is "merge with no evidence".
+    #
+    # Observed 2026-10-05: !198 changed `.gitlab-ci.yml` itself and both its pipelines were
+    # `skipped` with 0 jobs, because the commit message CONTAINED the literal string "[skip ci]"
+    # inside a sentence explaining the practice. GitLab scans the whole message, so a commit that
+    # merely TALKS about skip-ci invokes it. This reconciler would have armed it and landed an
+    # untested CI-config change — standing check 4 ("a skipped job is not evidence") broken by the
+    # tool that is supposed to enforce it.
+    # The LIST endpoint does NOT include `head_pipeline` (verified 2026-10-05: the key is absent
+    # for every MR), so reading it from `m` refuses EVERY MR with "pipeline absent" — a guard that
+    # blocks all arming while printing a plausible safety reason, which is worse than the bug it
+    # fixes. Fetch the MR's own pipelines instead.
+    pls = j.gl("/merge_requests/%s/pipelines" % iid)
+    if pls is None:
+        skipped.append((iid, "pipeline fetch FAILED — refusing to arm blind"))
+        continue
+    if not pls:
+        skipped.append((iid, "no pipeline at all — refusing to arm an MR with no CI evidence"))
+        continue
+    head = pls[0]
+    if head.get("status") in ("skipped", "canceled"):
+        skipped.append((iid, "head pipeline %s is %s (0-job pipelines merge instantly under MWPS) "
+                             "— refusing to arm" % (head["id"], head["status"])))
+        continue
+    if len(j.gl("/pipelines/%s/jobs?per_page=1" % head["id"]) or []) == 0:
+        skipped.append((iid, "head pipeline %s has ZERO jobs — refusing to arm" % head["id"]))
+        continue
     if DRY:
         arm2d.append((iid, "WOULD ARM", ds))
         continue
