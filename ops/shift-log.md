@@ -1743,3 +1743,37 @@ told nobody, so I asked the architect for a line in the plan making it a rule.
 **Board:** M7 5/8 (#90 gate, #94, #103), M8 2/7, four MRs open and all armed, none aged past the median.
 28 files still carry internal identifiers, the five `jack-dev` plugin files among them — those turn on
 the operator's ship-or-not call, which jack-spec has drafted both ways.
+
+## 12:20 — leaks 28 → 10; CI backlog real but I nearly misread it as a stall
+
+**jack-spec's fixture redaction landed and the effect is measurable: files carrying internal
+identifiers dropped from 28 to TEN.** The remainder are the five `jack-dev` plugin files (which turn on
+the operator's ship-or-not call, drafted both ways), `scan.py` itself (a false positive by
+construction), and four ordinary unclaimed redactions — `STATE.md`, `reference.lock`,
+`docs/release/packaging.md`, `docs/spec/config/config-resolution.md` — now given to jack-spec.
+
+**A correction I caught before reporting it.** My first CI sample read **60 pending, zero running**, and
+I was about to report that CI had stalled. It had not: every slot happened to be in the `predefined`
+prepare phase, which the API reports as `pending`. Checking the runner host showed four runner containers
+up and healthy, and checking *finished* jobs showed **20 completed in the last 15 minutes, all success**.
+The lesson is the one this project keeps teaching: a single point-in-time sample of a queue is not a
+measurement — the container count lied the same way two sweeps ago.
+
+**The backlog is real, though.** 83 pending against 17 running, median queue **793 s**, while host load
+sat at **22 of 48** cores with 118 G free. Raised `concurrent` 20 → 26 and verified running went to 26
+with load unchanged at 22.
+
+**But concurrency is the wrong lever now and I said so.** The pipeline has grown to roughly **fourteen
+jobs** — and most of the new ones are gate self-tests (`m5-report`, `m6-peer-gate-selftest`,
+`m7-crown-jewels-selftest`, `m7-crown-jewels-report`, `m8-clean-container-gate`, `ip-provenance`,
+`ip-provenance-report`) that run on every MR including ones that cannot affect them. Each gate is right
+on its own and collectively they tax every merge. Asked the architect to gate the self-tests on their
+area the way it already gated the feature jobs.
+
+**Coordinated two overlapping fixes rather than letting both half-land.** jack-core's follow-up removes
+the `GITLAB_API` placeholder fallback entirely (exits 1 at import) and supersedes the `require_api()`
+guard I pushed; I told it to delete mine rather than leave two mechanisms that each half-work, since one
+clear failure is worth more than two partial guards.
+
+**Board:** M7 5/8 with #94 and #103 now in-review and only the #90 gate in-progress; M8 2/7. Eight MRs
+open, all armed.
