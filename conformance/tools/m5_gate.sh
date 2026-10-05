@@ -24,7 +24,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.." # repo root
 
-REF_TREE="${REF_TREE:-<reference-repo>}"
+REF_TREE="${REF_TREE:-}"
+case "$REF_TREE" in
+  ""|*"<reference-repo>"*)
+    echo "m5_gate: set REF_TREE=<path to the reference claude-local tree> (the built-in default" >&2
+    echo "         was redacted for publication); or set REF_CMD directly." >&2
+    exit 2 ;;
+esac
 # The reference side is a COMMAND (not just the tree): the entrypoint run directly, so the PTY
 # captures the reference's real TUI. run.sh is avoided — it suppresses stderr (cli-surface §7).
 REF_CMD="${REF_CMD:-node $REF_TREE/dist/cli.mjs}"

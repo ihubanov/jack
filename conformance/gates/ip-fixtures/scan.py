@@ -40,7 +40,9 @@ CATS = [
         r"\b(?:10|172|192\.168)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|"
         r"[A-Za-z0-9.-]*infosec-consult\.com|gl-dcnf")),
     ("THIRD-PARTY", re.compile(
-        r"<!DOCTYPE\s+html|<html[\s>]|Example Domain", re.I)),
+        # a captured third-party HTML BODY. Prose that merely NAMES a page (e.g. a spec line
+        # describing the observed "Example Domain" response) is not the material itself.
+        r"<!DOCTYPE\s+html|<html[\s>]", re.I)),
 ]
 # Lines that mention these only as prose about how a capture was taken (documentation).
 ALLOW = re.compile(r"wire_capture_proxy\.py|ANTHROPIC_BASE_URL=|oracle|README", re.I)
@@ -54,18 +56,29 @@ def scan(root):
             if os.path.splitext(fn)[1].lower() in SKIP_EXT:
                 continue
             path = os.path.join(base, fn)
-            if os.path.basename(path) == ".git":                       # worktree gitfile
+            base_name = os.path.basename(path)
+            if base_name == ".git":                                    # worktree gitfile
                 continue
-            if "conformance/gates/ip-fixtures" in path or os.path.basename(path) == "fixtures-publication-scan.md":
-                continue                                               # the scanner + its report self-reference
+            # Redaction TOOLS/LEDGERS contain the hunted strings BY CONSTRUCTION (a scanner holds its
+            # search patterns; an apply-script holds its find/replace pairs; a ledger lists examples).
+            # Skipping them is the same call as accepting scan.py — not a leak, self-reference.
+            if ("conformance/gates/ip-fixtures" in path
+                    or base_name in {"fixtures-publication-scan.md", "publication-audit-non-fixture.md",
+                                     "publish-scope.sh"}):
+                continue
             try:
                 text = open(path, encoding="utf-8", errors="replace").read()
             except OSError:
                 continue
             for i, line in enumerate(text.splitlines(), 1):
                 for label, rx in CATS:
-                    if rx.search(line):
-                        hits.append((label, path, i, line.strip()[:120]))
+                    m = rx.search(line)
+                    if not m:
+                        continue
+                    # accepted-by-construction: the synthetic `/home/u` test path is NOT a leak
+                    if label == "REDACTION" and m.group(0).startswith("/home/u/"):
+                        continue
+                    hits.append((label, path, i, line.strip()[:120]))
     return hits
 
 

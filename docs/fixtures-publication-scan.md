@@ -135,6 +135,10 @@ ip-publication:
   scanner holds its own search strings). **False positive by construction**, like the `/home/u`
   call: the scanner **excludes its own directory and this report by path**, so a live run flags
   neither (verified: 0 self-hits). Accepted, **not** redacted — redacting the scanner would neuter it.
+- **Same class — the redactor + ledgers:** `ops/publish-scope.sh` (an apply-script holds its
+  find/replace pairs — `gl-dcnf-rwn`, the IPs — by construction) and this report + the architect's
+  `docs/publication-audit-non-fixture.md`. The scanner now skips these by path/name, exactly as it
+  skips itself. Redacting a redactor or a ledger that lists examples is not a fix.
 
 ### PUBLISH-SCOPE, not redaction — the jack-dev dev harness (decision: operator)
 - `.claude-local/**` — including the five `plugins/jack-marketplace/plugins/jack-dev/**` files that
