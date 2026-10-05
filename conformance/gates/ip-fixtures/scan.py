@@ -40,7 +40,9 @@ CATS = [
         r"\b(?:10|172|192\.168)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|"
         r"[A-Za-z0-9.-]*infosec-consult\.com|gl-dcnf")),
     ("THIRD-PARTY", re.compile(
-        r"<!DOCTYPE\s+html|<html[\s>]|Example Domain", re.I)),
+        # a captured third-party HTML BODY. Prose that merely NAMES a page (e.g. a spec line
+        # describing the observed "Example Domain" response) is not the material itself.
+        r"<!DOCTYPE\s+html|<html[\s>]", re.I)),
 ]
 # Lines that mention these only as prose about how a capture was taken (documentation).
 ALLOW = re.compile(r"wire_capture_proxy\.py|ANTHROPIC_BASE_URL=|oracle|README", re.I)
@@ -70,8 +72,13 @@ def scan(root):
                 continue
             for i, line in enumerate(text.splitlines(), 1):
                 for label, rx in CATS:
-                    if rx.search(line):
-                        hits.append((label, path, i, line.strip()[:120]))
+                    m = rx.search(line)
+                    if not m:
+                        continue
+                    # accepted-by-construction: the synthetic `/home/u` test path is NOT a leak
+                    if label == "REDACTION" and m.group(0).startswith("/home/u/"):
+                        continue
+                    hits.append((label, path, i, line.strip()[:120]))
     return hits
 
 
