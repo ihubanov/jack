@@ -4174,3 +4174,51 @@ occurrences of this staleness.
 **Not escalated.** The fleet is not dead — jack-core's MSRV-floor bisect needs no gateway and is running —
 and the operator cannot revive a remote model backend while asleep. It is recorded here and on #121 for
 when they wake.
+
+## 2026-10-05 — sweep: audited every milestone's gate; found a bug in my own audit and one bookkeeping gap
+
+Gateway still 504, so #121's A5 stays blocked. p1 is on #121's structural overdue-detector (needs no
+gateway), p3's MSRV-floor bisect is running. With p2/p4/p5 idle, I audited what the supervision rule
+actually demands and I had only ever checked for M6–M8: **does every milestone have a gate issue, re-run
+independently, with an explicit non-coverage statement?**
+
+**First finding: my audit was wrong.** I matched `"GATE" in title.upper()`, which hits *"the local
+**gate**way"* and *"as CI **gate**s"* — **four false positives** (#29, #56, #64, #70). Word-boundary
+matching gives 15 real gate issues instead of 19. A substring search for a short word inside a corpus of
+technical titles will always do this, and I had been about to reason from the inflated list.
+
+**Second: the non-coverage statements are not missing, they are elsewhere.** My per-issue regex reported
+`noncoverage=False` for #82 (M6), #97 and #98 (M8) — but M6's lives in `docs/gates/m6-peer-gate.md` §6,
+M8's in `docs/gates/m8-clean-container-gate.md` §7, M7's in the generated
+`docs/evidence/m7-crown-jewels/report.md`, and M2's in `docs/spec/sandbox/escape-proof.md`. Searching the
+issue and concluding "absent" is the same error in a third form.
+
+**Third, the only real gap: M1 has no gate issue at all** (M2–M8 each have one or more). #29 — which is
+not a gate issue, it is what my substring bug matched — closed on *"replayed offline from the captured SSE
+fixtures; plus `AnthropicWire::live_from_env()` for the real endpoint"*. So M1's §7 deliverable
+(*"`jack-provider` streams one turn from the local gateway (`ANTHROPIC_BASE_URL`)"*) was demonstrated by
+**offline replay**, with the live path existing rather than exercised.
+
+**I am not filing it, and the reason matters.** M8's #97 gate **A5 drives one real `-p` turn** that must
+echo a runner-minted nonce through `$ANTHROPIC_BASE_URL`, with *"a turn that never executed cannot pass"*;
+M7's crown-jewels gate records a live gateway too. M1's substantive requirement has therefore been
+demonstrated repeatedly by later gates that are **stricter** than M1's would have been. What is missing is
+an issue labelled for M1 — bookkeeping. **Filing a release blocker for ground later gates already cover
+would be manufacturing work, which is worse than idling**, and I would rather record the finding with its
+significance assessed than inflate the board.
+
+Worth noting the plan already says this better than I can — §6.4.1: *"What makes a gate a gate — it must be
+shown to FAIL. A check that has only ever been seen to pass is not a gate; it is a claim."*
+
+**On the idle sessions.** p2/p4/p5 have nothing, and after this audit I am satisfied that is **correct**
+rather than unexamined: everything open is either operator-reserved (#106, #112, #117, #118), blocked on a
+dead upstream (#121's A5), or already assigned (#121's detector, the bisect). Idling because the work is
+genuinely gone is a different state from idling because nobody looked, and the difference is whether
+someone checked.
+
+**Also, for the third time today, the same shell bug of mine:** `grep -c … || echo 0` emitting `0\n0` and
+breaking an integer test. I fixed it in the pane check and then reintroduced it in an ad-hoc loop here.
+Fixed form is `grep -o … | wc -l`.
+
+**Board.** M0–M7 closed. M8 13/18. Open: #106, #112, #117, #118 (operator) · #121 (architect, A5 blocked
+on infrastructure).
