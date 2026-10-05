@@ -9,7 +9,7 @@
 
 - **result: CLEAN**
 - provenance fragments scanned: **15**
-- provenance rows scanned: **190**
+- provenance rows scanned: **195**
 - `docs/spec` lines scanned: **4392**
 - rows/lines citing the reference **source tree**: **0**
 
