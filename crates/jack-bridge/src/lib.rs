@@ -104,6 +104,80 @@ pub fn vision_bridge_off() -> bool {
     }
 }
 
+/// The media type for an image **path**, by extension (§2/§3.1) — the set the bridge forwards.
+#[must_use]
+pub fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return None,
+    })
+}
+
+/// Whether `path` names an image the bridge forwards (§2).
+#[must_use]
+pub fn is_image_path(path: &std::path::Path) -> bool {
+    image_media_type(path).is_some()
+}
+
+/// Read an image file into the **as-is `image` content block** the send site carries when vision is
+/// OFF (the default, §2/§3.1). **Fails loudly** on a non-image, an unreadable file, or an empty
+/// file — never an empty block that could look like "an image was sent" when it wasn't.
+pub fn read_image(path: &std::path::Path) -> Result<Value, BridgeError> {
+    let media_type = image_media_type(path).ok_or_else(|| {
+        BridgeError::EndpointUnavailable(format!("not an image: {}", path.display()))
+    })?;
+    let bytes = std::fs::read(path)
+        .map_err(|e| BridgeError::EndpointUnavailable(format!("read {}: {e}", path.display())))?;
+    if bytes.is_empty() {
+        return Err(BridgeError::EndpointUnavailable(format!(
+            "empty image: {}",
+            path.display()
+        )));
+    }
+    Ok(image_block(&base64_encode(&bytes), media_type))
+}
+
+/// The observed transcript `toolUseResult` shape for an image (§3.1) — retained for history, never
+/// sent to the model.
+#[must_use]
+pub fn image_tool_use_result(data_b64: &str, media_type: &str, original_size: usize) -> Value {
+    json!({
+        "type": "image",
+        "file": { "base64": data_b64, "type": media_type, "originalSize": original_size }
+    })
+}
+
+/// Standard base64 (RFC 4648) with padding — no external dependency.
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(b[2] & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Caption an image when the vision bridge is **ON** (§2). This is the service call; with no
 /// configured endpoint it **fails loudly** rather than returning an empty caption.
 ///
@@ -165,6 +239,50 @@ mod tests {
             image_block("AAAA", "image/png"),
             json!({"type":"image","source":{"type":"base64","data":"AAAA","media_type":"image/png"}})
         );
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn media_type_by_extension() {
+        use std::path::Path;
+        assert_eq!(image_media_type(Path::new("a.png")), Some("image/png"));
+        assert_eq!(image_media_type(Path::new("a.JPG")), Some("image/jpeg"));
+        assert_eq!(image_media_type(Path::new("a.txt")), None);
+        assert!(is_image_path(Path::new("x.jpeg")));
+        assert!(!is_image_path(Path::new("x.pdf")));
+    }
+
+    #[test]
+    fn read_image_fails_loudly_rather_than_returning_an_empty_block() {
+        use std::path::PathBuf;
+        // A real PNG path that does not exist, a non-image extension, and a real empty file must
+        // each error — never a silent empty image block (the vacuous-pass shape).
+        let dir = std::env::temp_dir().join(format!("jack-bridge-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let empty = dir.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_image(&PathBuf::from("/no/such.png")).is_err());
+        assert!(read_image(&PathBuf::from("/no/such.txt")).is_err());
+        assert!(read_image(&empty).is_err());
+        // A real 1-byte PNG-ish file yields the as-is block.
+        let one = dir.join("one.png");
+        std::fs::write(&one, [0x89, 0x50, 0x4e, 0x47]).unwrap();
+        let block = read_image(&one).unwrap();
+        assert_eq!(block["type"], "image");
+        assert_eq!(block["source"]["media_type"], "image/png");
+        assert_eq!(
+            block["source"]["data"],
+            base64_encode(&[0x89, 0x50, 0x4e, 0x47])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

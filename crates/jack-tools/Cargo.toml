@@ -21,6 +21,9 @@ serde_json = "1"
 # before dispatching to a tool. jack-tools -> jack-perm is a DAG edge (jack-perm is a leaf),
 # so the workspace stays acyclic; jack-core consumes the seam without depending on either.
 jack-perm = { path = "../jack-perm" }
+# The send-site vision/document bridge (#94): `Read` of an image emits the as-is base64 `image`
+# block (vision-OFF default) instead of failing on the binary. jack-bridge is a leaf (serde_json).
+jack-bridge = { path = "../jack-bridge" }
 # `Glob`'s pattern matching (issue #39). Small, std-only tree.
 glob = "0.3"
 # Grep (#40): ripgrep's own libraries — native search, never a spawned `rg` binary (plan §6.1).
