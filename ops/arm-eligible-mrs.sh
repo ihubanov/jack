@@ -38,7 +38,12 @@ def arm(iid):
         return {}
 
 
-mrs = j.gl("/merge_requests?state=opened&per_page=100") or []
+j.require_api()
+mrs = j.gl("/merge_requests?state=opened&per_page=100")
+if mrs is None:
+    # NEVER coerce a failed fetch to an empty list: "0 armed, 0 skipped" over a dead API reads
+    # exactly like a healthy no-op. Observed 2026-10-05 with 4 unarmed-looking MRs open.
+    raise SystemExit("reconciler: FETCH FAILED listing open MRs — refusing to report 0 armed.")
 arm2d, skipped = [], []
 for m in mrs:
     iid, ds = m["iid"], m.get("detailed_merge_status")
