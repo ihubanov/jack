@@ -73,3 +73,33 @@ This governs the **supervisor's** keystrokes only. It does not stop a pane from 
 nobody can answer while the operator is away: a session genuinely blocked on a design decision stays
 blocked, and the right outcome is to file the decision, not to unblock it. The document changes who
 may answer, not whether an answer exists.
+
+## The guard itself failed open, one hour after being written
+
+```bash
+markers=$(echo "$t" | grep -coE 'User answered|...' || echo 0)   # WRONG
+```
+
+`grep -c` **exits 1 when the count is zero**, so the `|| echo 0` also fired and `markers` became the
+two-line string `"0\n0"`. `[ "$markers" -gt 0 ]` then errored with *"integer expression expected"* and
+the `if` fell through — **to the branch that presses Enter**. A guard that fails **open**, in precisely
+the scenario it exists to prevent. Nothing was pressed only because no pane happened to have a long
+`❯` line at that moment.
+
+Correct form — count without relying on grep's exit status:
+
+```bash
+markers=$(echo "$t" | grep -oE 'User answered|^ *❯ [0-9]\.|Do you want to|Press up to edit queued|\(Y/n\)' | wc -l | tr -d ' ')
+```
+
+Re-tested across all five panes after the fix: `wB:p1 markers=2 -> DIALOG, never press`; p2–p5
+`markers=0`. **A safety check must fail CLOSED**: if the marker count cannot be determined, treat the
+pane as a dialog and do nothing.
+
+## Deny is not the same as answer
+
+One legitimate keypress exists. When a pane blocks on a **permission prompt** (`Do you want to
+overwrite X?`) for work the supervisor has *already* instructed it to stop, choosing the **declining**
+option enforces an existing decision rather than inventing one. That is allowed. What is never allowed:
+pressing the **allowing** option, or touching any prompt that enumerates substantive choices
+(`AskUserQuestion`). Direction matters — deny is recoverable, allow is not.
