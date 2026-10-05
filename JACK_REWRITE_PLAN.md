@@ -653,6 +653,16 @@ tree the later redaction made stale. Before closing, **run the thing**: the bina
 installer — and state in the note **which tree and which path** the verdict came from. "The code is
 there" is not a closure; "I ran it and it did X on tree Y" is.
 
+**MSRV evidence (required).** The evidence for a `rust-version` claim is a **build on that declared
+toolchain** — a green pipeline is not it, because CI's image is *newer* than the floor the claim is
+about (#111: the declared 1.75/1.87 floor, while CI runs 1.98). Two consequences: (a) **no
+`rust-version` number may exceed the OLDEST toolchain anyone has actually built** — declaring 1.75
+while testing only 1.87 re-creates the same defect one version down; and (b) the durable guard is a
+**CI job that builds BOTH the default and the `live-transport` feature sets on the declared floor**,
+because no job currently builds with the floor at all — which is why an MSRV break survived until
+someone tried to run the binary. The *declared* floor is operator-reserved; what the fleet owes is
+the build that proves whatever it says.
+
 **Runner (provisioned).** A **group runner** `jack-group-runner` (id 4) is registered on the
 GitLab host `kai-v2` and runs as the container `jack-runner` on the `services_web` network, with
 the docker executor (image `rust:1-bookworm`). Facts learned the hard way — keep them:
