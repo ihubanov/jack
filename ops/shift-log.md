@@ -3951,3 +3951,53 @@ attached. No context deaths, no stranded work, no closed-branch parking, provena
 **Board.** M7 11/12 (open **#120**, one line) · M8 13/17 (open #106, #112, #117, #118). Fleet-doable is now
 exactly **two items**: #117 (`!206`, draft, needs `--ignore-rust-version`) and #120 (one line). Everything
 else open is the operator's: #106, #112, #118.
+
+## 2026-10-05 — sweep: the tightness job, once fixed, says the floor is too HIGH
+
+**#117's job produced its informative outcome, and it is the opposite of what everyone assumed.** With
+`--ignore-rust-version` applied, job `18638`:
+
+```
+rustc 1.86.0
+    Finished `dev` profile in 8.56s
+UNEXPECTED: jack-cli  BUILT on 1.86 (declaration bypassed) — the declared floor (1.87) is too high
+UNEXPECTED: jack-cli --features live-transport BUILT on 1.86 — the declared floor is too high
+```
+
+**Both feature sets compile on 1.86**, so `rust-version = "1.87"` is higher than the code requires —
+**#111's error inverted**. #111 was "we declare 1.75 and need 1.87"; this is "we declare 1.87 and need at
+most 1.86". The job *failing* is the measurement working.
+
+`.gitlab-ci.yml:280` reserves the number — *"The declared NUMBER is operator-reserved; this job enforces
+it."* So #117 resolves to a finding plus a question that is not ours. Sent to p2 as a **fourth decision**
+for `docs/operator-decisions.md` rather than a separate wake-up, with both options costed and one thing
+required in the wording: **1.86 is proven buildable; the true minimum is unknown** — nothing has bisected
+below it, so "lower it to 1.86" must not read as "the floor is 1.86". Same discipline as the UNTESTED line
+on #118.
+
+Told the fleet plainly: **`!206` must not merge to make the red go away.** Merging as-is gives `main` a
+permanently failing job; softening the job returns #117 to the tautology it started as.
+
+**And this MR exposed a hole in my own arming guard.** Pipelines at its head sha:
+
+```
+3150 success  refs/merge-requests/206/head   <- MR pipeline (gated subset, no msrv-tightness)
+3137 success  refs/merge-requests/206/head
+3149 FAILED   architect/117-msrv-tightness   <- branch pipeline, full job set
+```
+
+**The MR showed green while its own new job was red.** My reconciler read `pls[0]`; my watch read
+`pls[:2]` — both were MR pipelines here, so the failing branch pipeline was invisible to each. Only the
+Draft flag stood between that and an MR arming with its own new job failing, which is not a margin to rely
+on twice.
+
+Fixed (`5a1f24b`): the guard scans **every** pipeline whose sha matches the MR head and refuses if any
+failed, naming ids. A red pipeline at a **superseded** sha deliberately does not block, so a corrected
+push is not punished for its predecessor. Exercised on five shapes including the observed one (**5/5**),
+and the live positive path re-verified by cancelling and re-arming `!210` — because the refusal path could
+not be exercised live (`!206` is skipped as a Draft before reaching the guard), and a guard verified on one
+path is half-verified.
+
+**Board.** M7 11/12 (open #120, on `!210` — reviewed and verified, fixes a third taxonomy error nobody had
+filed) · M8 13/17 (open #106, #112, #117, #118). After `!210`, **every open item is a decision**: #106,
+#112, #117, #118.
