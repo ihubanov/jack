@@ -113,6 +113,15 @@ is the path `install-smoke` exercises in CI.
 pins the names so #100 and #97 agree. Until #100 publishes, #97 should consume the
 `build` CI job artifact — same file, same contents.)
 
+**Authentication.** On this **private** instance the artifact download is auth-gated: an
+unauthenticated `GET` of the generic-package URL returns `401`, and the web-raw `bootstrap.sh`
+URL (`/-/raw/<tag>/…`) redirects an unauthenticated `curl` to sign-in (`302`). The one command
+above therefore needs an authenticated fetch; `bootstrap.sh` itself only adds the download step
+and sends no credentials. The published path was exercised against the **real** registry once,
+with a throwaway `0.0.0-smoke` package, under #115
+(`docs/provenance/ci/115-registry-roundtrip.md`); `install-smoke` continues to prove only the
+**local-layout** path.
+
 ## 4. Digest handoff to #97
 
 The gate consumes exactly:

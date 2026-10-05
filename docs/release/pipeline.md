@@ -41,9 +41,16 @@ curl -fsSL https://<gitlab-host>/dreamteam/jack/-/raw/<tag>/bootstrap.sh | \
 ```
 
 `bootstrap.sh` assumes **no** layout beyond this page: it builds `$JACK_BASE_URL/<tag>/jack-<tag>-linux-x64.tar.gz`
-and delegates to the artifact's own `install.sh`. Installed on a clean machine, this is exactly
-the path the **#97 clean-container gate** re-runs; `install-smoke` drives `bootstrap.sh` against a
-local server exposing `dist/` in this same `<tag>/` layout on every packaging MR.
+and delegates to the artifact's own `install.sh`. The **#97 clean-container gate** re-runs only the
+**post-fetch** half — install-from-the-unpacked-tarball — because it consumes a local/`JACK_ARTIFACT_URL`
+artifact, **not** the registry URL. `install-smoke` drives `bootstrap.sh` against a local server
+exposing `dist/` in this same `<tag>/` layout on every packaging MR, which proves the URL
+composition and `sha256sum -c` but not reachability of a **published** artifact.
+
+The registry fetch itself was exercised against the **real** registry once, with a throwaway
+`0.0.0-smoke` package, under #115 (see `docs/provenance/ci/115-registry-roundtrip.md`). On a
+**private** instance the download is auth-gated (`401` unauthenticated) and the web-raw
+`bootstrap.sh` URL redirects to sign-in, so the literal command needs an authenticated fetch.
 
 ## Relationship to #97 and #99
 
