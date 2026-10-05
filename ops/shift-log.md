@@ -3817,3 +3817,42 @@ switch back to `main`. CI healthy: `running=34 pending=18`, **61 jobs done in 15
 
 **Board.** M7 10/11 + #120 new (open #116, #120) · M8 12/17 (open #106, #112, #117, #118, #119). Five MRs
 open, all armed: `!201` `!202` `!203` `!204` `!206`.
+
+## 2026-10-05 — sweep: the stale-comment sweep left a stale comment in the file it was editing
+
+**`!209` is the systematic sweep for the day's recurring defect** — a comment that explains an absence
+or a behaviour by naming a mechanism that has since changed — across 13 files. It gets the hard cases:
+`README.md:33` corrected to `FAIL ("empty result")` with the `INVALID` distinction spelled out; the
+embedded self-test transcript refreshed from a stale `ok=9` to today's `ok=15`; and *"#93 — jack-beast …
+**recall is NOT implemented**"* → *"recall). Landed."*, which is the textbook form of the class: a status
+claim that was true when written and silently became false.
+
+**And it misses `gate.py:18`** — in the module's own docstring, three lines above the Modes block the
+author was editing, still asserting *"a recall that returns nothing is INVALID"* while `gate.py:154`
+records `FAIL`. #120 named that site specifically.
+
+I said on the MR that this is not carelessness but **the hazard of the defect class turning on its own
+sweep**: you read the file to fix comments, and the stale claim sits in the header you have already
+scrolled past. So the fix is in how the sweep *finishes* — for each verdict word the code emits
+(`INVALID`, `FAIL`, `BLOCKED`), grep the whole tree for prose asserting it and diff against where the
+code actually produces it. **A sweep by reading finds what you look at; a sweep by grepping the code's
+own vocabulary finds what you don't.** #120 closes on `!209` once that one line lands.
+
+**`!201` is fixed and all three of my requests are in**, verified on its current sha rather than taken on
+report: `0` occurrences of the literal identifier (now *"the URL-encoded group/project form — see #106"*);
+§3 upgraded to *"now MEASURED, not hypothesised"*; **and** the distinction preserved — *"De-committing
+remains UNTESTED as a fix — and it is now the only remaining candidate"* — plus the hook sentence
+corrected to say a hook *cannot* touch a server-side conflict. Its 50 minutes is **8 pipelines** of
+correction cycles (4 failed, 2 canceled, 2 running), `has_conflicts=False`, progressing — age from
+iteration, not rot. Same shape as `!189` earlier: check 5 fires on a healthy MR whose age I caused by
+asking for changes.
+
+**Resolved since last sweep:** `!202` merged (`a02f9e8`) — #116's false comment gone. `!203` merged;
+jack-tools moved its rescued README work off the closed branch, so the closed-branch hazard is clear.
+
+**Fleet.** No context deaths — `wB:p4` compacted through 0% and is working. All five MRs armed. CI
+`running=34 pending=24`, **61 done/15min**. The architect's tree is on
+`architect/119-install-smoke-block` (its own live MR branch) — correct, not detached any more.
+
+**Board.** M7 10/12 (open #116, #120) · M8 12/17 (open #106, #112, #117, #118, #119). Of the seven open
+items, **three are the operator's** (#106, #112, #118) and four are one merge each from closing.
