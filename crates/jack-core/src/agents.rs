@@ -333,6 +333,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             return ToolOutput {
                 content: "run_in_background subagents are not yet supported".into(),
                 blocks: None,
+                transcript: None,
                 is_error: true,
             };
         }
@@ -349,11 +350,13 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Ok(result) => ToolOutput {
                 content: final_report(&result.messages),
                 blocks: None,
+                transcript: None,
                 is_error: false,
             },
             Err(err) => ToolOutput {
                 content: subagent_error(&err),
                 blocks: None,
+                transcript: None,
                 is_error: true,
             },
         }
@@ -393,6 +396,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                 Err(err) => ToolOutput {
                     content: format!("invalid Agent tool input: {err}"),
                     blocks: None,
+                    transcript: None,
                     is_error: true,
                 },
             };
@@ -402,6 +406,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
             None => ToolOutput {
                 content: format!("no tool runner configured; cannot run `{tool}`"),
                 blocks: None,
+                transcript: None,
                 is_error: true,
             },
         }

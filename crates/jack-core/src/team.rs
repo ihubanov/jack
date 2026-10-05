@@ -311,6 +311,7 @@ impl ToolRunner for SendMessageRunner {
                 None => ToolOutput {
                     content: format!("no tool runner configured; cannot run `{tool}`"),
                     blocks: None,
+                    transcript: None,
                     is_error: true,
                 },
             };
@@ -321,6 +322,7 @@ impl ToolRunner for SendMessageRunner {
                 return ToolOutput {
                     content: "SendMessage requires a `to` address".into(),
                     blocks: None,
+                    transcript: None,
                     is_error: true,
                 }
             }
@@ -338,6 +340,7 @@ impl ToolRunner for SendMessageRunner {
                 return ToolOutput {
                     content: "SendMessage requires a `message`".into(),
                     blocks: None,
+                    transcript: None,
                     is_error: true,
                 }
             }
@@ -413,11 +416,13 @@ impl TeammateBus {
                         })
                         .to_string(),
                         blocks: None,
+                        transcript: None,
                         is_error: false,
                     },
                     Err(err) => ToolOutput {
                         content: format!("failed to write {name}'s inbox: {err}"),
                         blocks: None,
+                        transcript: None,
                         is_error: true,
                     },
                 }
@@ -425,6 +430,7 @@ impl TeammateBus {
             Address::Broadcast => ToolOutput {
                 content: "broadcast is not implemented".into(),
                 blocks: None,
+                transcript: None,
                 is_error: true,
             },
             Address::Uds(path) => match &self.uds {
@@ -433,6 +439,7 @@ impl TeammateBus {
                         "no peer inbox is bound; cannot route `uds:{path}` from this session"
                     ),
                     blocks: None,
+                    transcript: None,
                     is_error: true,
                 },
                 Some(transport) => match transport.deliver(&path, message) {
@@ -446,11 +453,13 @@ impl TeammateBus {
                         })
                         .to_string(),
                         blocks: None,
+                        transcript: None,
                         is_error: false,
                     },
                     Err(err) => ToolOutput {
                         content: json!({ "success": false, "message": err }).to_string(),
                         blocks: None,
+                        transcript: None,
                         is_error: true,
                     },
                 },
@@ -458,6 +467,7 @@ impl TeammateBus {
             Address::Bridge(id) => ToolOutput {
                 content: format!("bridge routing is handled by the peer transport: {id}"),
                 blocks: None,
+                transcript: None,
                 is_error: true,
             },
         }

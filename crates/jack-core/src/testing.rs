@@ -116,6 +116,7 @@ impl StubToolRunner {
             output: ToolOutput {
                 content: content.into(),
                 blocks: None,
+                transcript: None,
                 is_error: false,
             },
         }
@@ -128,6 +129,20 @@ impl StubToolRunner {
             output: ToolOutput {
                 content: content.into(),
                 blocks: Some(blocks),
+                transcript: None,
+                is_error: false,
+            },
+        }
+    }
+
+    /// A runner whose result keeps `content` on the wire but carries `transcript` only in the
+    /// returned transcript (the document-Read pdf seam, #107).
+    pub fn returning_transcript(content: impl Into<String>, transcript: serde_json::Value) -> Self {
+        Self {
+            output: ToolOutput {
+                content: content.into(),
+                blocks: None,
+                transcript: Some(transcript),
                 is_error: false,
             },
         }
