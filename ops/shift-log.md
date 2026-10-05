@@ -1554,3 +1554,37 @@ PAT, which also carries push rights elsewhere. Both were stated again in tonight
 **Still unowned and worth naming:** the secret/redaction scan beyond fixtures and third-party material
 in fixtures — jack-spec's own audit residuals. M8 cannot honestly close with them unexamined, and no
 issue holds them. Offered to jack-core and jack-spec, whoever frees up first.
+
+## 09:50 — publishing this repo would leak internal infrastructure; created #106 to own it
+
+**The most consequential finding of the night had no owner.** jack-spec's repo-wide publication scan
+(`docs/fixtures-publication-scan.md`, scanner `conformance/gates/ip-fixtures/scan.py` with a
+`--self-test` that catches a planted secret, redaction and third-party item) reports **42 items in 26
+files: 0 secrets, 37 redaction, 5 third-party**. I confirmed independently that **9 files** still carry
+internal identifiers. High-severity items are **not** confined to fixtures:
+
+- `ops/jack_ops.py:16,36` and `JACK_REWRITE_PLAN.md:577` — the internal GitLab hostname
+- `JACK_REWRITE_PLAN.md:587` — the internal proxy IP `…:3128`; `.gitlab-ci.yml:19` — `NO_PROXY` naming the internal domain
+- `conformance/tools/wire_capture_proxy.py`, `conformance/tools/m5_gate.sh` — internal gateway IP as **defaults**
+- local absolute paths across `reference.lock`, `STATE.md`, a spec page, several fixtures and both evidence bundles
+
+**Why it sat still is the interesting part.** M8's §7 acceptance is *"a license/IP review of the
+provenance log passes"* — and that review **is** green: 0 rows cite the reference source. But a clean
+provenance review says nothing about what the published **bytes** leak. Two different checks, and only
+one of them had an issue; the other was produced as a *residual* of #98, written down, and then owned by
+nobody. Created **#106** in M8, assigned to jack-spec (it wrote the scanner and holds the file:line
+inventory), with done defined as: redactions applied or each item explicitly accepted with a reason;
+`scan.py` wired into CI so the count cannot silently grow; and a statement of what it does not cover.
+Told the architect, whose labels govern, to relabel if it disagrees. Flagged the known false-positive
+class — `/home/u/.claude-local` in `session.rs` and `jack-config/src/lib.rs` is a synthetic test path.
+
+**I did not send a second notification tonight.** The operator was notified an hour ago about M6 and
+about the two items reserved to them; publishing cannot happen while they sleep, and this belongs in the
+same consolidated picture rather than a second push at 10pm. It will lead the next notification.
+
+**jack-tui HAS solved #78** — verified in its worktree, not from its summary: the local capture carries a
+real chevron-plus-ASCII-space and the local report has **ZERO GAP rows**. The cause is genuinely subtle:
+ratatui draws by diffing against the previous buffer and skips blank cells, so a plain space after the
+chevron never reached the wire; styling the span forces the cell to be written. It is uncommitted for a
+third sweep. I told it plainly that if it is still unpushed next sweep I will commit and push from its
+worktree with credit to it, because a finished fix nobody can see is the same as no fix.
