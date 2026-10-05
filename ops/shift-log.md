@@ -1451,3 +1451,38 @@ six-issue concentration is gone. #100 closed, so M8 is 2/6 and every remaining M
 **!120 is 113 minutes old** — the oldest item on the board and no longer explainable by queue, since
 the median is now 150 s. Told jack-tools to find out why its pipeline keeps turning over rather than
 watch it, given two of this project's three conflict-rotted MRs got there purely by aging.
+
+## 08:20 — M5's capture is LIVE on main: 27 INVALID → 25 PARITY, 1 honest GAP
+
+**!129 merged (`ae84983`) and I verified the result on main, not from the issue:**
+
+```
+jack-screen.txt: needles=1   is_live=True
+report.md (generated): 25 PARITY   1 GAP   0 INVALID      (was 0 / 0 / 27)
+```
+
+Ten sweeps of "M5 is one issue short" is now one *independent re-run* short, which is a different and
+legitimate kind of waiting.
+
+**jack-tui did the thing I asked and it broke the deadlock.** Instead of going idle it posted a
+one-line blocker on #78 — and the blocker was real: the gate rebuilt with
+`cargo build -p jack-cli` **without `--features tui`**, so the binary printed *"this build was compiled
+without the interactive TUI"* and produced 90-byte INVALID captures. That is why its earlier runs, and
+the architect's, kept failing. It documented `JACK_BUILD_CMD="cargo +1.96.1 build -p jack-cli
+--features tui"` in the evidence README and explicitly wrote **"Not a pass"** with the GAP named,
+deferring to the two-party re-run. That is exactly the standard this project needed and did not have
+six hours ago.
+
+Passed that build-command requirement to the architect, because its own last two re-runs failed the
+same way and it would have hit it a third time.
+
+**The remaining GAP is unchanged and genuine:** Jack renders `❯?forshortcuts●h`, the reference renders
+`❯\xa0 \n`. The chevron is painted but glued to the status row, so there is still no composer **input
+row**. Same two-character needle, now with a live capture around it.
+
+**M6 is the next milestone to close: 7/9**, with #82 (its gate) already closed and only #88 and #96
+left, both in-review. M7 5/8, M8 2/6 with everything remaining in review.
+
+**!130 is in conflict with CI already green** — told jack-tools to rebase now at 34 minutes rather than
+at 90. Reconciler ran clean again (0 armed, 5 skipped) and correctly refused !130 as needing a rebase
+rather than an arm.
