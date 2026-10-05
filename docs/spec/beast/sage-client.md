@@ -117,6 +117,30 @@ Recall is **two round-trips**: the query is **vectorised before it is searched**
 - The **M7 gate must account for it**: a recall check that passes only because the embed endpoint
   happened to be up is a pass on an incidental, not on the capability. Declare it a **dependency**.
 
+### 2.5 Signing — required (not implicit in the fixture)
+
+Every recall call is **signed** (captured — `beast/sage-recall-wire.log`); a client that omits these is
+not accepted. Pinned here as a **requirement of the wire**, not an artifact of the capture, so a
+transport implements them rather than discovering them via a `401`:
+
+| Header | Meaning |
+|---|---|
+| `X-Agent-Id` | the calling agent's id |
+| `X-Nonce` | per-request nonce (anti-replay) |
+| `X-Timestamp` | request time |
+| `X-Signature` | signature over the request (the agent's key) |
+
+### 2.6 Contract — an empty store is NOT a failure
+
+Two outcomes must stay **distinct**; an implementation that collapses them is wrong:
+
+- **Empty store** (valid query, zero matches) → a **successful** result: `200`, `results: []` — "no
+  memories found", not an error.
+- **Failure to reach the node or the embedder** → a **loud, declared error** (non-zero; **INVALID** at
+  the gate), **never** a `200` with an empty list. Collapsing "the node is down" and "nothing is
+  stored" into one empty result hides an outage as an absence — and a **naive reading of §2.1 would
+  let it pass**, so the distinction is stated here as a contract, not left to inference.
+
 ---
 
 ## 3. Record — request + staged commit
