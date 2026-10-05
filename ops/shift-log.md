@@ -1670,3 +1670,41 @@ to the `conformance/out/` finding, so that class is settled. jack-spec had repor
 so it now owns the two #106 classes needing judgement: accepting `scan.py` as a false positive *by
 construction*, and preparing both answers to the plugin ship-or-not decision so the operator's call is
 one word. Six MRs open, all armed, none aged past 31 minutes.
+
+## 11:20 — M5 COMPLETE on a real two-party verdict; my auto-close diagnosis was wrong
+
+**The architect answered last sweep's flag properly and M5 is genuinely done.** It reopened #78, ran
+the gate on its own build of post-!138 `main` (`3fb4b3c`), and recorded:
+
+```
+liveness: OK — reference 6771 bytes, Jack 1242 bytes; both show the composer.
+OK: no parity gaps among covered items.
+26 PARITY   0 GAP   0 INVALID   4 UNCOVERED (§7)
+```
+
+Independent of the committed author artifact. I separately verified that artifact is non-forgeable —
+regenerating the report from the two captures reproduces the committed file byte-for-byte. **M4, M5 and
+M6 are all complete.** Operator notified with the evidence and with the caught-en-route closure story.
+
+**My diagnosis of the auto-close was wrong, and the architect's is right.** I blamed the generated
+merge-commit template, because the merge commit said `Closes #78` while the description said
+`Relates to #78`. The real trigger was **prose in the MR description** — *"…is authoritative and closes
+#78…"* — matched by GitLab's **case-insensitive, match-anywhere** closing pattern. The merge commit said
+`Closes #78` *because* GitLab had already recorded the closure; the template was a symptom.
+
+**I had changed a project setting on that wrong premise and have reverted it.** I set
+`merge_commit_template` to omit `%{issues}`; it is back to `None`, GitLab's default, as before. It would
+not have prevented anything, and leaving it would imply a protection that does not exist — worse than the
+original gap.
+
+**So the hole is open and §10 line 402 cannot close it.** That rule tells authors to write `Relates to #N`
+rather than `Closes #N`, but the pattern matches any closing verb *anywhere* — including ordinary prose
+nobody reads as a directive. Proposed the mechanism this project has used successfully three times
+(generated rollups, the `m5-report` drift check, the MR reconciler): a CI job on merge requests that fails
+when a closing verb appears within a few words of a `#N` reference, naming the phrase. I scanned the three
+open MRs with that pattern — **no hits**, so nothing is exposed right now, and the gate owners' manual
+check stands until the job exists.
+
+**Board:** M7 5/8 is the frontier (#90 gate with jack-tools, #94 and #103 with jack-tui); M8 2/7 with
+#97/#99 (jack-core), #98/#101/#106 (jack-spec). Leaking files down from 31 to **28** as the redaction MRs
+land.
