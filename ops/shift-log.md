@@ -3094,3 +3094,48 @@ the supervisor's.
 coordinated so the script and `--self-test` land with `!189`.
 
 **M8: 8/14** (#115 new). Operator-reserved: #106, #112.
+
+## 2026-10-05 — sweep: #113 reopened after a 67-second close; #111 verified and held short of closing
+
+**#113 was closed 67 seconds after I asked it not to be, with no closing comment.** Neither
+acceptable outcome was on the record — the real registry path was not exercised and no
+non-coverage statement was written. **Reopened**, with the two legitimate closes spelled out on
+the issue, and the whole fleet briefed on the standard rather than just the fact:
+
+> A merge is evidence that code landed. It is never by itself evidence that an acceptance was met.
+> Before closing anything, re-read its acceptance sentence and say in the closing comment which
+> artifact satisfies it. If the honest answer is "partly", close it with the limit stated — that is
+> a real close and nobody will reopen it.
+
+I said plainly that no criticism was intended if the close was queued before the block landed. The
+point is that a closure needs a written reason rather than a status flip on a merge event, because
+afterwards neither the board nor the operator can tell those apart.
+
+**#111: verified, and deliberately not closed.** `!186` merged (`c340f525ad`, 18/18 executed). I
+checked the `msrv-floor` claim myself instead of taking the architect's word, and it holds — green
+run `17760` shows `cargo build -p jack-cli` (6.82s) **and**
+`cargo build -p jack-cli --features live-transport` (12.90s). Both feature sets, which was the
+whole reason #111 existed.
+
+But the issue is **not** closeable yet, for a reason easy to miss: the job has succeeded 11 times
+and **every one was against a tree declaring `rust-version = "1.75"`** — so it was proving 1.87
+while the manifest promised 1.75, the exact dishonesty the issue exists to remove. The first run at
+the *declared* floor is job `17850` on main at `c340f525ad`, still queued. #111 closes when that
+goes green, and that is the artifact to cite.
+
+**Two self-corrections.** I first concluded `msrv-floor` had **never** succeeded — wrong, and only
+because I read page 1 of `/jobs`, which happened to hold nothing but queued runs. Paging properly
+disproved my own hypothesis before it reached anyone. Earlier the same sweep I read `install-smoke`
+as covering only the local-tarball path; it also drives `bootstrap.sh`, and I had truncated the job
+body at 1200 characters. Both were my measurement, not the fleet's work.
+
+**A new defect class for the audit: invisible evidence.** `msrv-floor` asserts the floor with
+`rustc --version | grep -q '1\.87'` — the pipe means **the toolchain version never appears in the
+log**. The assertion is real, but it records nothing about what it checked, so a re-tagged image or
+a drifted tag would be undetectable after the fact, against this project's own `!185` standard. I
+handed the architect the generalisation alongside the name-vs-function sweep: look for assertions
+whose *evidence* is invisible — a check that passes without recording what it checked is
+indistinguishable, in a green pipeline, from one that never ran.
+
+**M8: 8/14.** `!189`+`!194` (#114), `!195` new, #115 and #113's closure decision outstanding;
+#111 awaiting job 17850. Operator-reserved: #106, #112.
