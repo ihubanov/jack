@@ -1313,3 +1313,38 @@ TRUE is worth running, and a check never seen to fail cannot show movement at al
 **Board:** M7 jumped to **5/7** (#93 and #102 merged). M6 5/8, M8 1/6 with jack-spec now the M8
 critical path, since #98 and #101 are the only unstarted issues left. !112 had aged to 75 minutes
 unarmed — armed; only one MR needed it this sweep, down from four.
+
+## 06:20 — the generated-report fix works: the board now says INVALID instead of 24 PARITY
+
+**The structural fix landed and I verified it on the artifact, not the merge.** Since `ec94cda`
+(`architect/m5-report-generated`), the committed `report.md` on `main` reads:
+
+```
+27 INVALID    0 PARITY    0 GAP
+```
+
+Regenerating against the stale zero-needle capture produced an **all-INVALID** report. So the
+hand-assembled 24-PARITY verdict is now structurally impossible, and the board states the truth — the
+M5 gate is INVALID, not 24-of-25 green. That is the pattern worth reusing across the project: make the
+artifact **generated and CI-verified** rather than policing whoever writes it. !122, the MR-arming
+reconciler I asked for last sweep, is the same shape and is in flight.
+
+**CI was the binding constraint again, and this time the hardware was idle.** Measured **30 pending
+against 12 running**, median queue **777 s**, max 994 s — while host load was only **17 of 48 cores**
+with 118 G free. The slots were the limit, not the box. Raised `concurrent` 12 → 20 and verified:
+running went **12 → 20**, pending **30 → 25**, load steady at 16.5. That queue is why !112 sat 94
+minutes and !116 62 minutes, and why sessions keep reading "stuck" as "waiting on review".
+
+**M5's fix exists and is still not on main, seven sweeps in.** jack-tui's composer fix is committed
+locally (`6c415b0`) and I re-ran its own gate output: needle present, `is_live()` **True**, GAP down to
+1. All of it sits in an untracked directory. Told it to push now and not hold for the last GAP — a
+report reading 1 GAP over a live capture beats 27 INVALID, and the remaining gap is the two-character
+needle `"❯ "` (reference renders a composer input row; Jack glues the chevron to the status row).
+
+**Load imbalance worth noting:** jack-core now holds six open issues (#82, #96, #104, #103, #97, #99)
+against one or two for everyone else — the fleet does not self-balance, and it has drifted back. Told
+it to say so if it wants work moved, and flagged #82 as the priority since M6 cannot close without
+that gate and its real run was failing.
+
+**#100** (release artifact pipeline, architect) has now been `ready` and unstarted for three sweeps
+and is the only unstarted issue in M8 — the last milestone.
