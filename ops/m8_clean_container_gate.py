@@ -26,11 +26,13 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 # ELF constants (System V gABI; the only architecture this gate covers).
@@ -275,6 +277,29 @@ def run_self_test() -> int:
     expect_fail(lambda: assert_nonce("execlp cargo: No such file or directory\n", "M8-abc123"),
                 "cargo-needing artifact (nonce absent from the turn) is rejected")
 
+    # 3c. Endpoint pre-flight (A0, the #106 lesson): an unset endpoint and a set-but-unreachable
+    # endpoint are BOTH hard failures -- the gate must never report PASS over a run that could
+    # not have happened.
+    expect_fail(lambda: resolve_endpoint({}), "an UNSET endpoint variable is rejected (A0)")
+    var, url = resolve_endpoint({"ANTHROPIC_BASE_URL": "http://gw.example:1234"})
+    check(var == "ANTHROPIC_BASE_URL" and url == "http://gw.example:1234",
+          "the endpoint resolves from ANTHROPIC_BASE_URL")
+    var2, _ = resolve_endpoint({"M8_GATEWAY_URL": "http://a:1",
+                                "ANTHROPIC_BASE_URL": "http://b:2"})
+    check(var2 == "M8_GATEWAY_URL", "M8_GATEWAY_URL takes precedence over ANTHROPIC_BASE_URL")
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    live_host, live_port = srv.getsockname()
+    try:
+        check(assert_endpoint_reachable(f"http://{live_host}:{live_port}", timeout=2)
+              == (live_host, live_port), "a reachable endpoint passes A0")
+    finally:
+        srv.close()
+    expect_fail(lambda: assert_endpoint_reachable(f"http://{live_host}:{live_port}", timeout=2),
+                "a SET-but-UNREACHABLE endpoint is rejected (A0)")
+
     # 4. Artifact validation: the non-vacuity core -- empty/absent MUST fail.
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -359,6 +384,54 @@ def image_digest(engine: str, image: str) -> str:
     raise GateFail(f"image {image!r} has no digest/id")
 
 
+# --------------------------------------------------------------------------------------
+# Endpoint pre-flight (A0) -- never run a turn that cannot have happened
+#
+# A redaction that moved an endpoint into an env var that nothing supplies can leave a gate
+# reporting PASS over a run that did nothing (the #106 finding). So before any container run:
+# the model endpoint variable MUST be set, and MUST be reachable. An unset or dead endpoint is a
+# hard FAIL, never a skip; and the nonce check (A5) makes a turn that never executed a FAIL too.
+# --------------------------------------------------------------------------------------
+
+ENDPOINT_VARS = ("M8_GATEWAY_URL", "ANTHROPIC_BASE_URL")
+
+
+def resolve_endpoint(env: dict | None = None) -> tuple[str, str]:
+    """Return (var_name, url) for the model endpoint, or FAIL if no variable supplies one."""
+    env = os.environ if env is None else env
+    for var in ENDPOINT_VARS:
+        val = str(env.get(var, "")).strip()
+        if val:
+            return var, val
+    raise GateFail(
+        "no model endpoint: set M8_GATEWAY_URL or ANTHROPIC_BASE_URL to the gateway base URL. "
+        "Refusing to run a turn against an unset endpoint -- that would be a silent no-op, not a "
+        "PASS"
+    )
+
+
+def endpoint_host_port(url: str) -> tuple[str, int]:
+    parsed = urllib.parse.urlsplit(url if "://" in url else "http://" + url)
+    host = parsed.hostname
+    if not host:
+        raise GateFail(f"model endpoint URL has no host: {url!r}")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return host, port
+
+
+def assert_endpoint_reachable(url: str, timeout: float = 5.0) -> tuple[str, int]:
+    """A0: the configured endpoint must accept a TCP connection before we run the turn."""
+    host, port = endpoint_host_port(url)
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return host, port
+    except OSError as exc:
+        raise GateFail(
+            f"model endpoint {host}:{port} (from {url!r}) is SET but UNREACHABLE: {exc}. "
+            "Refusing to run a turn that cannot have happened"
+        )
+
+
 def resolve_artifact(args: argparse.Namespace, scratch: Path) -> Path:
     if args.artifact:
         return Path(args.artifact)
@@ -420,6 +493,10 @@ PREFIX="$PREFIX" sh "$INSTALLER" > out/install.txt 2>&1
 export PATH="$PREFIX/bin:$PATH"
 command -v jack > out/jack.path 2>&1
 jack --version > out/version.txt 2>&1
+
+# --- the turn needs a model endpoint; refuse a blank var (would be a silent no-op) -------
+[ -n "${ANTHROPIC_BASE_URL:-}" ] || { echo "ENDPOINT_UNSET" >&2; exit 31; }
+echo "endpoint_set=yes" > out/endpoint.txt
 jack -p "$PROMPT" > out/turn.txt 2> out/turn.err
 echo OK > out/ran
 """
@@ -444,12 +521,12 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
     script.write_text(CONTAINER_SCRIPT)
 
     env_args = []
-    for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
-                "ANTHROPIC_MODEL"):
+    for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"):
         if key in os.environ:
             env_args += ["-e", f"{key}={os.environ[key]}"]
-    if "ANTHROPIC_BASE_URL" not in os.environ:
-        env_args += ["-e", f"ANTHROPIC_BASE_URL={gateway}"]
+    # Always pass the endpoint we pre-flighted as reachable, never whatever happens to be in the
+    # ambient env -- the turn must talk to the endpoint this gate asserted (A0).
+    env_args += ["-e", f"ANTHROPIC_BASE_URL={gateway}"]
 
     cmd = [
         engine, "run", "--rm", "--network", "host",
@@ -499,6 +576,14 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
     assert_installed(read("jack.path"))                      # A4
     assert_version(read("version.txt"))                     # A4
 
+    # The turn stage only runs with a set endpoint; its absence means the container refused the
+    # blank var (exit 31) -- a precise FAIL, not a silent skip.
+    if "endpoint_set=yes" not in read("endpoint.txt"):
+        raise GateFail(
+            "container did not reach the turn with a set model endpoint "
+            "(ANTHROPIC_BASE_URL unset or blank inside the container)"
+        )
+
     ran = read("ran")
     if "OK" not in ran:
         tail = " | ".join(read("turn.err").strip().splitlines()[-3:])
@@ -513,12 +598,11 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
 
 
 def run_live(args: argparse.Namespace) -> int:
-    gateway = os.environ.get("M8_GATEWAY_URL") or os.environ.get("ANTHROPIC_BASE_URL")
-    if not gateway:
-        raise GateFail(
-            "no gateway: set ANTHROPIC_BASE_URL (or M8_GATEWAY_URL). The gate requires one real "
-            "-p turn; it does not skip it"
-        )
+    # A0: the endpoint must be SET and REACHABLE before we run anything. A blank or dead
+    # endpoint is a hard FAIL -- never a run that silently does nothing and looks fine.
+    endpoint_var, gateway = resolve_endpoint()
+    host, port = assert_endpoint_reachable(gateway)
+    print(f"endpoint: {gateway} (from {endpoint_var}) reachable at {host}:{port}")
     scratch = Path(tempfile.mkdtemp(prefix="m8-gate-"))
     try:
         artifact = resolve_artifact(args, scratch)
