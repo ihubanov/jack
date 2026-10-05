@@ -13,7 +13,9 @@ import json, os, subprocess, sys, time, urllib.request, urllib.parse, ssl
 
 WS = "wB"
 PROJECT = "13"
-API = "https://gl-dcnf-rwn.infosec-consult.com/api/v4"
+# No internal host baked in: the operator's GitLab API base comes from the environment.
+API = os.environ.get("GITLAB_API", "https://gitlab.example.com/api/v4")
+API_HOST = urllib.parse.urlsplit(API).hostname or ""
 ROLES = ["jack-architect", "jack-spec", "jack-core", "jack-tools", "jack-tui"]
 STATE = os.path.expanduser("~/.claude-local/jack-ops-state.json")
 CTX = ssl._create_unverified_context()
@@ -33,7 +35,7 @@ def herdr(*args):
 def token():
     try:
         for line in open(os.path.expanduser("~/.git-credentials")):
-            if "gl-dcnf-rwn" in line:
+            if API_HOST and API_HOST in line:
                 return line.split("://", 1)[1].split("@")[0].split(":", 1)[1].strip()
     except Exception:
         pass
