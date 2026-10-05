@@ -165,3 +165,31 @@ jack-dev plugin does **not** ship. So "clean" holds under **one of two pending o
 **Accepted self-reference:** `ops/publish-scope.sh` (the redaction table, ~lines 32–37) lists the
 internal identifiers because it *is* what performs the replacement — a tool necessarily names what it
 replaces, the same class as `scan.py`. Skipped by name; **not** an oversight.
+
+---
+
+## Lesson — a convention the scanner doesn't enforce is a habit, not a convention
+
+The recall-wire fixture carried a **real 64-hex Ed25519 agent identity** and the scan returned
+**OK** — the SECRET patterns cover `sk-ant`/`sk-`/`AKIA`/`ghp_`/`xox`/PEM but **nothing for a bare hex
+identity**, so a hand-redaction (!176) could not be *kept* redacted. Same shape as the egress guard's
+"permitted only by omission". **Fix:** an `IDENTITY` rule for a bare 64-hex, gated on **context**
+(`agent`/`x-agent-id`/`signature`/`submitting_agent`/`nonce`/…), so it does **not** false-positive on
+the corpus's many SHA-256 digests; and an all-same-char hex (…`bbbb`) is treated as a **synthetic**
+placeholder, like `/home/u`. It immediately caught seven real agent ids still in
+`conformance/fixtures/beast/sage-recall-wire.log` — the fixture is now redacted.
+
+---
+
+## Accepted by design — `sage-signing-observed.json` (the verification goldens)
+
+`conformance/fixtures/beast/sage-signing-observed.json` contains the agent's **public identity** and
+real signatures **on purpose**: the public key is what lets a reader **verify the committed goldens**,
+so the canonicalisation is auditable. The **private seed is not in the repo** (the fixture says so). The
+`IDENTITY` rule would flag it, so it is **accepted by name**, the same class as `scan.py`. The
+alternative — skipping the file and letting the identity be eyed — invites someone to green the gate by
+deleting the goldens, leaving the canonicalisation unverifiable while the check passes.
+
+**This is the operator's deployment choice (on the issue):** keep the goldens **verifiable** (accept the
+public identity, as here), **or** pseudonymise consistently and accept that the canonicalisation can
+then only be re-derived by **repeating the capture**.

@@ -43,9 +43,14 @@ CATS = [
         # a captured third-party HTML BODY. Prose that merely NAMES a page (e.g. a spec line
         # describing the observed "Example Domain" response) is not the material itself.
         r"<!DOCTYPE\s+html|<html[\s>]", re.I)),
+    ("IDENTITY", re.compile(r"\b[0-9a-f]{64}\b", re.I)),
 ]
 # Lines that mention these only as prose about how a capture was taken (documentation).
 ALLOW = re.compile(r"wire_capture_proxy\.py|ANTHROPIC_BASE_URL=|oracle|README", re.I)
+# A bare 64-hex string is an Ed25519/agent identity ONLY in identity context; elsewhere it is a
+# digest (SHA-256) and MUST NOT flag — else every checksum in the corpus becomes a finding. This is
+# the deliberate false-positive trade: gate on CONTEXT, never on hex alone.
+IDENTITY_CONTEXT = re.compile(r"agent|x-agent|signature|identity|nonce|public[_-]?key|ed25519", re.I)
 
 
 def _publish_files(root):
@@ -87,7 +92,8 @@ def scan(root):
             # Skipping them is the same call as accepting scan.py — not a leak, self-reference.
             if ("conformance/gates/" in path            # any gate's scanner code holds patterns by construction
                     or base_name in {"fixtures-publication-scan.md", "publication-audit-non-fixture.md",
-                                     "publish-scope.sh", "shift-log.md"}):  # shift-log quotes findings
+                                     "publish-scope.sh", "shift-log.md",
+                                     "sage-signing-observed.json"}):  # goldens carry the PUBLIC identity BY DESIGN
                 continue
             try:
                 text = open(path, encoding="utf-8", errors="replace").read()
@@ -101,6 +107,12 @@ def scan(root):
                     # accepted-by-construction: the synthetic `/home/u` test path is NOT a leak
                     if label == "REDACTION" and m.group(0).startswith("/home/u/"):
                         continue
+                    # a bare 64-hex is an identity ONLY in identity context; else a digest — no flag
+                    if label == "IDENTITY":
+                        if not IDENTITY_CONTEXT.search(line):
+                            continue
+                        if len(set(m.group(0))) == 1:  # all-same-char placeholder (bbbb…/0000…) — synthetic
+                            continue
                     hits.append((label, path, i, line.strip()[:120]))
     return hits
 
@@ -109,7 +121,7 @@ def _report(hits):
     by = {}
     for label, *_ in hits:
         by[label] = by.get(label, 0) + 1
-    for label in ("SECRET", "REDACTION", "THIRD-PARTY"):
+    for label in ("SECRET", "REDACTION", "THIRD-PARTY", "IDENTITY"):
         rows = [h for h in hits if h[0] == label]
         if not rows:
             continue
