@@ -123,6 +123,19 @@ pub async fn run_held(
         Err(code) => return code,
     };
 
+    // M6 peer gate precondition (C2, #82): a held session binds a unix-socket inbox and
+    // publishes `<config-home>/sessions/<pid>.json` for as long as it runs. The socket is taken
+    // from the observed per-uid dir and served for the process lifetime (#85).
+    let peer = match crate::peer::SessionPeer::bind(&prep.config_home, &prep.session_id, &prep.cwd)
+    {
+        Ok(peer) => peer,
+        Err(err) => {
+            eprintln!("error: peer inbox: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    spawn_peer_cleanup(peer.clone());
+
     let mut messages = match prep.session.as_ref() {
         Some(session) => match session.history() {
             Ok(history) => history,
@@ -215,14 +228,38 @@ pub async fn run_held(
         }
     }
 
+    // Normal exit (stdin EOF): unlink the socket + registry entry (the reference unlinks on exit).
+    peer.cleanup();
     ExitCode::SUCCESS
 }
+
+/// Unlink the peer socket and registry entry on `SIGTERM`, reproducing the reference's observed
+/// exit behavior — the M6 gate's teardown asserts each bound socket path is gone after the child
+/// is terminated (`docs/gates/m6-peer-gate.md` §3). A terminating signal does not run destructors,
+/// so the cleanup must be explicit.
+#[cfg(unix)]
+fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
+    use tokio::signal::unix::{signal, SignalKind};
+    let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+        return;
+    };
+    tokio::spawn(async move {
+        sigterm.recv().await;
+        peer.cleanup();
+        std::process::exit(0);
+    });
+}
+
+/// Non-unix builds have no `SIGTERM`; the socket lifecycle is unix-only (`m6-peer-gate.md` §6).
+#[cfg(not(unix))]
+fn spawn_peer_cleanup(_peer: crate::peer::SessionPeer) {}
 
 /// Everything a session needs, wired once and reused across its turns.
 struct Prepared {
     agent: Agent,
     session: Option<Session>,
     cwd: PathBuf,
+    config_home: PathBuf,
     model: String,
     session_id: String,
     tool_names: Vec<String>,
@@ -294,6 +331,7 @@ async fn prepare(
     // disk even if this process is killed mid-turn (§5, §6).
     let store = SessionStore::from_env(cwd.clone())
         .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
+    let config_home = store.home().to_path_buf();
     let session: Option<Session> = if plan.persist {
         let opened = match &plan.resume_from {
             Some(parent) if plan.fork => store.fork(parent, &plan.id),
@@ -312,6 +350,7 @@ async fn prepare(
         agent,
         session,
         cwd,
+        config_home,
         model,
         session_id: plan.id.clone(),
         tool_names,

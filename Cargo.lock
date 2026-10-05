@@ -910,6 +910,7 @@ dependencies = [
  "jack-config",
  "jack-core",
  "jack-mcp",
+ "jack-peer",
  "jack-perm",
  "jack-provider",
  "jack-tools",
