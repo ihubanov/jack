@@ -4643,3 +4643,5 @@ set. Anything that actually happens gets the full treatment as before.
 
 That is the same judgement as not filing #121-shaped issues for ground already covered: the record should
 carry what a reader needs, not proof that I turned up.
+
+- **2026-10-06** no change: six checks clean · `!206` draft/red by design 372 min · M8 16/20, open `{106,112,117,118}`
