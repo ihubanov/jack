@@ -4692,3 +4692,4 @@ carry what a reader needs, not proof that I turned up.
 - **2026-10-06** no change: six checks clean · `!206` draft/red by design 1272 min · staleness OK · CI idle · M8 16/20, open `{106,112,117,118}` (all operator-reserved)
 - **2026-10-06** no change: six checks clean · `!206` draft/red by design 1292 min · staleness OK · CI idle · M8 16/20, open `{106,112,117,118}` (all operator-reserved) · scope note posted to the operator: M0–M8 ≈ the PLAN, not parity — jack ~24k LOC/15 crates/308 tests vs reference ~432k LOC, and no day of real daily-driver use yet
 - **2026-10-06** no change: six checks clean · `!206` draft/red by design 1312 min · staleness OK · CI idle · M8 16/20, open `{106,112,117,118}` (all operator-reserved)
+- **2026-10-06** no change: six checks clean · `!206` draft/red by design 1332 min · staleness OK · CI idle · M8 16/20, open `{106,112,117,118}` (all operator-reserved)
