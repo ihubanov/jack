@@ -4630,3 +4630,16 @@ answers them; re-sending would be noise. The honest summary of this sweep is *"c
 and I would rather write that than manufacture activity, having twice this shift told others not to.
 
 **Board.** M0–M7 closed. M8 **16/20**; open = `{106, 112, 117, 118}` — the four reserved decisions, unchanged.
+
+## 2026-10-06 — sweep: no change (one-liner from here while the state is terminal)
+
+All six checks clean; `!206` draft/red by design at 352 min; M8 16/20, open = `{106, 112, 117, 118}`.
+
+**Changing my own logging while nothing changes.** This file is **324 KB** and I flagged it last sweep as the
+largest thing in the publish surface. Writing a full entry per sweep to record "nothing changed" grows it
+without adding information, and the operator's four decisions are the only thing that can move. So while the
+state stays terminal, a no-change sweep gets **one line** — date, the six checks clean, `!206`'s age, the open
+set. Anything that actually happens gets the full treatment as before.
+
+That is the same judgement as not filing #121-shaped issues for ground already covered: the record should
+carry what a reader needs, not proof that I turned up.
