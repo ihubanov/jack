@@ -103,3 +103,28 @@ overwrite X?`) for work the supervisor has *already* instructed it to stop, choo
 option enforces an existing decision rather than inventing one. That is allowed. What is never allowed:
 pressing the **allowing** option, or touching any prompt that enumerates substantive choices
 (`AskUserQuestion`). Direction matters — deny is recoverable, allow is not.
+
+## Check 2 was matching scrollback, not the prompt (2026-10-06)
+
+The unsent-prompt test used `grep -qE '^❯ .{40,}'` — **any** `❯` line with 40+ characters. A pane renders
+the *whole transcript*, so a prompt that was sent and answered minutes ago is still on screen behind its own
+`❯`. The pattern matched that, and the supervisor pressed Enter into an idle session.
+
+What the pane actually looked like:
+
+```
+line 22: ❯ Supervisor liveness check — reply with exactly: ALIVE p3 …   <- scrollback, already consumed
+line 25: ● ALIVE p3                                                     <- the reply
+line 28: ❯                                                             <- the LIVE prompt, empty
+```
+
+**The live prompt is the LAST `❯` line.** Everything above it is history. Two independent ways to get this
+right, and using both costs nothing:
+
+- take the **last** `❯` line only, not any match;
+- treat a long `❯` line as unsent only if the agent is **idle**, **nothing is queued**, and **no reply
+  follows it** — a reply after the text proves it was consumed.
+
+The harm here was nil (Enter on an empty prompt), but the same mistake on a pane mid-dialog is how a
+keystroke manufactured a decision earlier in this shift. *A terminal shows you the past and the present in
+the same font; a check that does not know which is which will act on the past.*
