@@ -4646,3 +4646,4 @@ carry what a reader needs, not proof that I turned up.
 
 - **2026-10-06** no change: six checks clean · `!206` draft/red by design 372 min · M8 16/20, open `{106,112,117,118}`
 - **2026-10-06** no change: six checks clean · `!206` draft/red by design 392 min · M8 16/20, open `{106,112,117,118}`
+- **2026-10-06** no change: six checks clean · `!206` draft/red by design 412 min · M8 16/20, open `{106,112,117,118}` · **liveness TESTED not inferred** — 5 claude mains alive (state=S, 116k–154k s, cpu 1:56–4:01), `wB:p3` probe returned `ALIVE p3`; the static spinners are idle sessions showing their last completion line, not hung processes
