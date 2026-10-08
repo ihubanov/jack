@@ -22,7 +22,7 @@ edition = "2021"
 # same shape of green as a hidden regression). Members inherit this; keep it equal to the
 # toolchain the MSRV CI job (.gitlab-ci.yml, owned by jack-architect) pins.
 rust-version = "1.87"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
