@@ -11,7 +11,7 @@
 # INDETERMINATE, not STALE). So name a commit that is an ancestor of the branch — NOT a later main
 # tip the branch predates (which superseded a wrong "STALE" verdict in the first cut of #123's fix).
 #
-gate_sha: d7e5b44f650115ce6643bb1457deddf3d21baf01
+gate_sha: b08c797c92ff1f38c2c4f4b6690da99655d6aa43
 artifact: jack-v0.1.0-gd1141df-linux-x64.tar.gz
 artifact_sha256: 8e9a9e5cfe6ab7f422659e7890e4b8f7bfb8b1ed9225f4aa03fb5a7acfccc289
 artifact_source_sha: d1141df14cdba7df71a7d0cbcce325d8c2bc072f
@@ -22,9 +22,10 @@ nonce: M8-d9e97a5f6b42
 # - Taken under the FIXED A5 (#122 / !213): the response is the nonce ALONE — out/turn.txt is the
 #   16-byte nonce, not a prompt echo — so this verdict is NOT licensable by the retired containment
 #   assertion that #97/#121 rested on.
-# - gate_sha names THIS BRANCH's licence commit (d7e5b44, #112), which is a SUBJECT change (it edits
-#   Cargo.toml's licence + the shipped licence files) — so axis 1 is covered by a commit the branch
-#   contains. The gate runner is unchanged (3f8cfd9), so axis 2 holds.
+# - gate_sha names THIS BRANCH's tip (b08c797, the #117 CI-bump commit), a DESCENDANT of BOTH surface
+#   changes: the floor change (Cargo.toml, 50b1fa5) AND the licence (licensing + Cargo.toml, d7e5b44,
+#   merged on main). So axis 1 is covered by commits the branch contains. The gate runner is unchanged
+#   (3f8cfd9), so axis 2 holds.
 # - The artifact's compiled inputs are UNCHANGED: licence and rust-version are METADATA, not compiled,
 #   so the run's binary equals what this tree ships. The PASS is re-taken (new nonce above) rather
 #   than assumed from the prior run.
