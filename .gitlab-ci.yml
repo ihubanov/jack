@@ -300,16 +300,41 @@ test:
 # someone to run the binary. The declared NUMBER is operator-reserved; this job enforces it.
 msrv-floor:
   stage: test
-  image: rust:1.87-bookworm
+  image: rust:1.85-bookworm
   script:
     # Print the toolchain FIRST, bare: an assertion piped into grep leaves no legible record of
     # WHICH rustc ran, so a re-tagged/drifted image would be undetectable after the fact. MSRV
     # evidence must be READABLE (#111; the "invisible assertion" class — a check that passes
     # without recording what it checked is indistinguishable from one that never ran).
     - rustc --version
-    - rustc --version | grep -q '1\.87' || { echo "msrv-floor image is not 1.87 — fix the image tag"; exit 1; }
+    - rustc --version | grep -q '1\.85' || { echo "msrv-floor image is not 1.85 — fix the image tag"; exit 1; }
     - cargo build -p jack-cli
     - cargo build -p jack-cli --features live-transport
+
+# MSRV TIGHTNESS (#117). msrv-floor proves the declared floor (1.85) BUILDS; this proves 1.85 is
+# also the MINIMUM: build one below it (1.84) and FAIL the pipeline if it unexpectedly SUCCEEDS. The
+# floor was WALKED, not guessed (#117: 1.85 builds both sets; 1.84 fails — clap_lex 1.1.1 needs
+# Cargo's edition2024, stabilized in 1.85). The build MUST pass --ignore-rust-version so the
+# TOOLCHAIN judges, not our own declaration: without it, cargo refuses at 1.84 BEFORE compiling and
+# the job can never detect a floor that is not tight (the tautology fixed in #122's sibling). If it
+# builds at 1.84, the finding is to LOWER rust-version (operator-reserved), never delete the job.
+msrv-tightness:
+  stage: test
+  image: rust:1.84-bookworm
+  script:
+    - rustc --version
+    - rustc --version | grep -q '1\.84' || { echo "msrv-tightness image is not 1.84 — fix the tag"; exit 1; }
+    - |
+      fail=0
+      for feat in "" "--features live-transport"; do
+        if cargo build -p jack-cli $feat --ignore-rust-version 2>&1; then
+          echo "UNEXPECTED: jack-cli $feat BUILT on 1.84 (declaration bypassed) — the declared floor (1.85) is too high; LOWER rust-version instead of deleting this job"
+          fail=1
+        else
+          echo "expected: jack-cli $feat does NOT build on 1.84 (confirms 1.85 is the tight floor)"
+        fi
+      done
+      exit $fail
 
 # Feature-gated build (#27): the live HTTP transport pulls reqwest+rustls, whose tree needs
 # rustc >= 1.88 — heavier than the workspace's declared 1.75 floor and the local default
