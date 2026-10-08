@@ -21,7 +21,13 @@ edition = "2021"
 # never installed or exercised here, so it was a false floor (#111: an untested claim is the
 # same shape of green as a hidden regression). Members inherit this; keep it equal to the
 # toolchain the MSRV CI job (.gitlab-ci.yml, owned by jack-architect) pins.
-rust-version = "1.87"
+#
+# 1.87 -> 1.85 (#117): the floor was WALKED with `--ignore-rust-version`, so the TOOLCHAIN
+# judged and not this declaration. On the real `rust:1.85-bookworm` image BOTH feature sets
+# build (`cargo build -p jack-cli` and `--features live-transport`); on `rust:1.84-bookworm`
+# BOTH fail — clap_lex 1.1.1 needs Cargo's `edition2024`, stabilized in 1.85. So 1.85 is the
+# measured minimum, and `msrv-tightness` pins the other side by expecting a 1.84 build to fail.
+rust-version = "1.85"
 license = "Apache-2.0"
 publish = false
 
