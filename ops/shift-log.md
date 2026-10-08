@@ -4802,3 +4802,4 @@ carry what a reader needs, not proof that I turned up.
 - **2026-10-08** no change: six checks clean · `!206` draft/red by design 3472 min · staleness OK · CI idle · M8 16/20, open `{106,112,117,118}` (all operator-reserved)
 - **2026-10-08** no change: six checks clean · `!206` draft/red by design 3492 min · staleness OK · CI idle · M8 16/20, open `{106,112,117,118}` (all operator-reserved)
 - **2026-10-08** no change: six checks clean · `!206` draft/red by design 3512 min · staleness OK · CI idle · M8 16/20, open `{106,112,117,118}` (all operator-reserved)
+- **2026-10-08** no change: six checks clean · `!206` draft/red by design 3532 min · staleness OK · CI idle · M8 16/20, open `{106,112,117,118}` (all operator-reserved) · transient GitLab **522** on the first push attempt this sweep: the `&&` chain stopped at `git pull`, so nothing was appended or committed (tree clean, `ahead=0`) — retried after the API came back
