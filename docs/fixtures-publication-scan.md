@@ -140,27 +140,38 @@ ip-publication:
   `docs/publication-audit-non-fixture.md`. The scanner now skips these by path/name, exactly as it
   skips itself. Redacting a redactor or a ledger that lists examples is not a fix.
 
-### PUBLISH-SCOPE, not redaction — the jack-dev dev harness (decision: operator)
+### PUBLISH-SCOPE, not redaction — the jack-dev dev harness (DECISION: `exclude`)
 - `.claude-local/**` — including the five `plugins/jack-marketplace/plugins/jack-dev/**` files that
   hardcode the reference-tree path + the internal gateway. This is the **dev fleet's tooling, not the
-  Jack product**; the recommended disposition is to **exclude `.claude-local/` from the publish
-  surface** (the scanner already skips it), which removes all five at once. **If the operator decides
-  `.claude-local/` DOES ship**, these become redactions instead — `hooks/clean-room-guard.sh`
-  (reference path env-driven), `README.md` + `tasks/probe-reference.sh` (placeholders). Recorded so the
-  choice is explicit, not implicit in a skip-list.
+  Jack product**.
+- **Decision (operator, 2026-10-09): `exclude`.** `.claude-local/` is removed from the publish
+  surface; the whole leak class (roles, hooks, board skills) drops at once. The scanner's `SKIP`
+  encodes it, now **made explicit in `scan.py`** rather than implicit in a skip-list. Verified by a
+  live run — see "#106 — publish-scope decision" below. `ops/publish-scope.sh exclude`.
+- **Not taken — `redact`:** had the plugin shipped, the five files would instead be redacted
+  (`hooks/clean-room-guard.sh` reference path env-driven; `README.md` + `tasks/probe-reference.sh`
+  placeholders) **and** `.claude-local` un-skipped so the gate covered them. Recorded so the
+  rejected path is explicit, not lost.
 
 
 ---
 
-## #106 conditionality — the green is conditional on `exclude`
+## #106 — publish-scope decision: `exclude` (green is now unconditional)
 
-The gate's `SKIP` includes `.claude-local`, which **encodes the recommended default** that the
-jack-dev plugin does **not** ship. So "clean" holds under **one of two pending operator answers**:
+The gate's `SKIP` includes `.claude-local`, which **encodes** the decision that the jack-dev plugin
+does **not** ship. That was previously "conditional green" — clean under one of two *pending*
+operator answers. The operator has now decided:
 
-- **`exclude`** (recommended) → the skip stands; green is unconditional. `ops/publish-scope.sh exclude`.
-- **`redact`** → the five plugin files **re-enter scope**; `ops/publish-scope.sh redact` redacts them
-  **and un-skips `.claude-local`** so the gate actually covers them. Until that runs, the gate is
-  **red** — the clean result above is the `exclude` case only.
+- **`exclude` — CHOSEN (2026-10-09).** The skip stands; the green is now **unconditional** under
+  the recorded decision, not conditional on a pending one. `ops/publish-scope.sh exclude`; the
+  decision is named explicitly in `scan.py`'s `SKIP` comment.
+- **`redact` — not taken.** Had the plugin shipped, the five plugin files would re-enter scope;
+  `ops/publish-scope.sh redact` would redact them **and** un-skip `.claude-local` so the gate
+  actually covered them.
+
+**Re-run proof (not conditional):** `bash conformance/gates/ip-fixtures/run.sh` →
+`OK: no secrets, redaction leaks, or third-party material found in the fixtures` (rc 0), under the
+`exclude` decision. The earlier "conditional" caveat is retired.
 
 **Accepted self-reference:** `ops/publish-scope.sh` (the redaction table, ~lines 32–37) lists the
 internal identifiers because it *is* what performs the replacement — a tool necessarily names what it

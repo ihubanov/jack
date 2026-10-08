@@ -27,6 +27,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
 # Scan the whole PUBLISH surface, not just the fixtures: secrets / redaction / third-party can
 # hide anywhere that ships (docs, spec pages, evidence, ops scripts, provenance, transcripts).
 # Skip build artifacts and local-only state.
+#
+# `.claude-local/**` (the jack-dev dev-fleet plugin) is EXCLUDED from the publish surface by the
+# #106 operator decision (`exclude`) — it is dev tooling, not the Jack product. This skip IS that
+# decision, made explicit here so it is not silently implicit in a skip-list:
+# see docs/fixtures-publication-scan.md §"#106 — publish-scope decision".
 SKIP = {"target", ".git", "node_modules", ".claude-local", "__pycache__"}
 SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".woff", ".woff2", ".so", ".rlib"}
 
