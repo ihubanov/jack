@@ -3,12 +3,16 @@
 #
 #   ops/publish-scope.sh exclude   # DEFAULT / recommended — the jack-dev plugin is the dev fleet's
 #                                  #   tooling, not the Jack product. Exclude `.claude-local/**` from
-#                                  #   the publish surface (the ip-fixtures scanner already skips it).
-#                                  #   No file changes; records the decision.
+#                                  #   the publish surface. Enforced by the ONE canonical list
+#                                  #   ops/publish-exclude.txt: ops/publish-export.sh prunes it and
+#                                  #   the ip-fixtures scanner derives its skip from it. No file
+#                                  #   changes here; the entry is already present by default.
 #   ops/publish-scope.sh redact    # If the plugin DOES ship — redact the internal identifiers in the
 #                                  #   plugin files: reference-tree path -> `<reference-repo>`,
 #                                  #   internal GitLab host -> `<gitlab-host>`, gateway/proxy IPs ->
-#                                  #   `<gateway>`/`<ci-egress-proxy>`.
+#                                  #   `<gateway>`/`<ci-egress-proxy>`. Also drops `.claude-local/`
+#                                  #   from the canonical exclusion list so it is back IN the
+#                                  #   publish surface (exported and scanned), not silently skipped.
 #
 # Either way, review with `git status`, then commit. No commit is made here.
 set -euo pipefail
@@ -19,9 +23,11 @@ P="$ROOT/.claude-local/plugins/jack-marketplace/plugins/jack-dev"
 case "${1:-}" in
   exclude)
     echo "publish-scope = EXCLUDE .claude-local/** from the publish surface."
-    echo "  No file changes. The ip-fixtures scanner's SKIP set already drops .claude-local/,"
-    echo "  so the whole leak class (the dev fleet's plugin: roles, hooks, board skills) is out"
-    echo "  of the scanned publish surface at once. Record this decision in the #106 ledger."
+    echo "  Enforced by the one canonical list ops/publish-exclude.txt — it already carries"
+    echo "  .claude-local/, ops/publish-export.sh prunes it from the export snapshot, and the"
+    echo "  ip-fixtures scanner derives its skip from the same list. No file changes needed."
+    echo "  The whole leak class (the dev fleet's plugin: roles, hooks, board skills) is out of"
+    echo "  the publish surface at once. This decision is recorded in the #106 ledger."
     ;;
   redact)
     [ -d "$P" ] || { echo "no plugin dir at $P" >&2; exit 1; }
@@ -55,13 +61,14 @@ for base, _d, files in os.walk(p):
             n += 1
 print(f"redacted {n} file(s)")
 PY
-    # The gate skips `.claude-local` by DEFAULT — that encodes the `exclude` assumption. If we redact
-    # instead, the plugin files are IN SCOPE, so drop the skip or the gate stays green while the
-    # plugin still leaks (a green that no longer means what it says).
-    SCANPY="$ROOT/conformance/gates/ip-fixtures/scan.py"
-    if [ -f "$SCANPY" ]; then
-      sed -i 's/"\.claude-local", //' "$SCANPY"
-      echo "un-skipped .claude-local in scan.py — the plugin is now in the gate's scope."
+    # `.claude-local/` is excluded by DEFAULT — that encodes the `exclude` assumption. If we redact
+    # instead, the plugin files are IN SCOPE, so drop the entry FROM THE CANONICAL LIST — never edit
+    # scan.py, whose skip is derived from that list. Otherwise the export prunes the plugin AND the
+    # scanner skips it, and the gate goes green while the plugin ships unscanned.
+    LIST="$ROOT/ops/publish-exclude.txt"
+    if [ -f "$LIST" ]; then
+      sed -i '\#^\.claude-local/\s*$#d' "$LIST"
+      echo "removed .claude-local/ from $LIST — the plugin is back in the export + scan scope."
     fi
     echo "NOTE: this changes the plugin's hook defaults — if the plugin ships AND runs on a"
     echo "      machine that has the reference tree, set JACK_REFERENCE_TREE to point at it."

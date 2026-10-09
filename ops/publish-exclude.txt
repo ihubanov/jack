@@ -1,0 +1,21 @@
+# Canonical publish-exclusion list — ONE source of truth (#112, #106 decision).
+#
+# Glob-per-line, relative to the repo root. `#` starts a comment; blank lines ignored.
+# A trailing `/` denotes a directory subtree.
+#
+# This file is consumed by BOTH:
+#   * ops/publish-export.sh  — prunes these paths from the fresh export snapshot, and
+#   * conformance/gates/ip-fixtures/scan.py — derives its SKIP/exempt set from this file
+#     at runtime.
+# Two hand-maintained lists drift, and the drift reinstates the exact bug this fixes:
+# the scanner reports a green that says nothing about whether a path ships.
+#
+# The publish surface is the EXPORT TREE (ops/publish-export.sh), not git history.
+# A path listed here must be absent from that tree; ops/publish-gate.sh enforces it.
+
+# The jack-dev plugin: the dev fleet's tooling (roles, hooks, board skills), not the
+# Jack product. Operator-decided EXCLUDE (#106).
+.claude-local/
+
+# Operator-decided EXCLUDE (#112): internal development shift-log, not publish material.
+ops/shift-log.md

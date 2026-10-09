@@ -15,6 +15,7 @@ scan with no allow_failure — so a finding fails the pipeline. Stdlib only; no 
 `--self-test` plants one of each and proves the scan catches them (a clean result must not be a
 scan that matches nothing).
 """
+import fnmatch
 import os
 import re
 import shutil
@@ -28,11 +29,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
 # hide anywhere that ships (docs, spec pages, evidence, ops scripts, provenance, transcripts).
 # Skip build artifacts and local-only state.
 #
-# `.claude-local/**` (the jack-dev dev-fleet plugin) is EXCLUDED from the publish surface by the
-# #106 operator decision (`exclude`) — it is dev tooling, not the Jack product. This skip IS that
-# decision, made explicit here so it is not silently implicit in a skip-list:
-# see docs/fixtures-publication-scan.md §"#106 — publish-scope decision".
-SKIP = {"target", ".git", "node_modules", ".claude-local", "__pycache__"}
+# The publish-EXCLUDED paths (`.claude-local/**`, `ops/shift-log.md`, ...) are NOT hardcoded in
+# this SKIP set. They are DERIVED at runtime from the one canonical list `ops/publish-exclude.txt`
+# — the SAME file `ops/publish-export.sh` prunes from and `ops/publish-gate.sh` checks. A second
+# hand-maintained list here would drift from the export's, and the drift is exactly the bug this
+# guards: the scanner goes green over a path that still ships. One list, consumed by both.
+# See docs/fixtures-publication-scan.md §"#106 — publish-scope decision".
+SKIP = {"target", ".git", "node_modules", "__pycache__"}   # build/local dirs (not publish scope)
 SKIP_EXT = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".woff", ".woff2", ".so", ".rlib"}
 
 # (label, pattern). IP pattern excludes loopback/unspecified.
@@ -58,8 +61,39 @@ ALLOW = re.compile(r"wire_capture_proxy\.py|ANTHROPIC_BASE_URL=|oracle|README", 
 # the deliberate false-positive trade: gate on CONTEXT, never on hex alone.
 IDENTITY_CONTEXT = re.compile(r"agent|x-agent|signature|identity|nonce|public[_-]?key|ed25519", re.I)
 
+EXCLUDE_FILE = os.path.join("ops", "publish-exclude.txt")
 
-def _publish_files(root):
+
+def _load_exclude(root):
+    """(dir_prefixes, path_globs) read from the canonical list `ops/publish-exclude.txt`.
+    A trailing `/` is a directory subtree; anything else is a glob matched against the
+    repo-relative path. Falls back to this module's ROOT list when `root` is a non-repo
+    scratch tree (the `--self-test`)."""
+    dirs, globs = [], []
+    for base in (root, ROOT):
+        p = os.path.join(base, EXCLUDE_FILE)
+        if not os.path.isfile(p):
+            continue
+        for ln in open(p, encoding="utf-8", errors="replace").read().splitlines():
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            if ln.endswith("/"):
+                dirs.append(ln.rstrip("/"))
+            else:
+                globs.append(ln)
+        break
+    return dirs, globs
+
+
+def _excluded(rel, dirs, globs):
+    for d in dirs:
+        if rel == d or rel.startswith(d + "/"):
+            return True
+    return any(fnmatch.fnmatch(rel, g) for g in globs)
+
+
+def _publish_files(root, ex_dirs=()):
     """The PUBLISH surface is what git TRACKS. Enumerate via `git ls-files --cached`, not a filesystem
     walk, so the scan never descends vendored/build trees (e.g. a CI `CARGO_HOME` inside the project
     dir — untracked, so invisible here) and there is no allowlist to maintain. Walk fallback for a
@@ -74,15 +108,19 @@ def _publish_files(root):
         pass
     rels = []
     for base, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP]
+        dirs[:] = [d for d in dirs if d not in SKIP
+                   and not _excluded(os.path.relpath(os.path.join(base, d), root), ex_dirs, [])]
         for fn in files:
             rels.append(os.path.relpath(os.path.join(base, fn), root))
     return rels
 
 
 def scan(root):
+    ex_dirs, ex_globs = _load_exclude(root)   # ONE list — same file the export prunes from
     hits = []
-    for _rel in _publish_files(root):
+    for _rel in _publish_files(root, ex_dirs):
+        if _excluded(_rel, ex_dirs, ex_globs):
+            continue
         _parts = _rel.split("/")
         if any(p in SKIP for p in _parts[:-1]):        # belt: never descend vendored/build dirs
             continue
@@ -98,8 +136,10 @@ def scan(root):
             # Skipping them is the same call as accepting scan.py — not a leak, self-reference.
             if ("conformance/gates/" in path            # any gate's scanner code holds patterns by construction
                     or base_name in {"fixtures-publication-scan.md", "publication-audit-non-fixture.md",
-                                     "publish-scope.sh", "shift-log.md",
+                                     "publish-scope.sh",
                                      "sage-signing-observed.json"}):  # goldens carry the PUBLIC identity BY DESIGN
+                # NB: shift-log.md is NOT listed here — it is excluded by ops/publish-exclude.txt
+                # (the one canonical list) and skipped above, so listing it again would be the drift.
                 continue
             try:
                 text = open(path, encoding="utf-8", errors="replace").read()
