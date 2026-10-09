@@ -27,7 +27,8 @@ case "${1:-}" in
       echo "SELF-TEST FAIL: gate went RED on a clean (empty) tree."; exit 1
     fi
     # Plant the FIRST entry of the canonical list — no second hardcoded path to drift from it.
-    pat="$(grep -vE '^[[:space:]]*(#|$)' "$LIST" | head -1)"
+    # (sed -n ...q, not grep|head: under `set -o pipefail` the pipe can SIGPIPE the grep.)
+    pat="$(sed -n '/^[[:space:]]*[^#[:space:]]/ {p;q;}' "$LIST")"
     [ -n "$pat" ] || { echo "SELF-TEST FAIL: exclusion list has no entries."; exit 1; }
     case "$pat" in
       */) mkdir -p "$out/$pat"; : > "$out/${pat}PLANTED" ;;
