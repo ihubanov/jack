@@ -4851,3 +4851,66 @@ carry what a reader needs, not proof that I turned up.
   **I nearly filed a false alarm and caught it.** Grepping the **root** `Cargo.toml` for the #124 pins returned nothing, which would have meant the README's new "covers all seven feature sets" claim was unbacked — precisely the over-claim #124 exists to prevent. Wrong file: the pins landed in the **member** manifests, which is arguably the correct placement (the root `icu` pins carry a comment that the bound must be inherited by a member or Cargo ignores it). Verified properly: `jack-tui` pins `instability >=0.3,<0.3.11`, `jack-tools` pins `ignore <0.4.30`, `globset <0.4.20`, `encoding_rs <0.8.40`, each with a constraint-not-code-dep comment in the #111 shape; and `Cargo.lock` resolves to exactly the measured versions — `instability 0.3.10`, `darling 0.20.11`, `encoding_rs 0.8.35`, `globset 0.4.19`, `ignore 0.4.29`. So the README claim is backed. (Minor: `!225`'s description says `[workspace.dependencies]` pins; they are member-level. Description inaccuracy, not a defect.)
   **Residual, correctly tracked:** the seven-set coverage is true today by a **one-time** measurement plus those pins — **CI does not re-prove it**, so a future transitive bump would break the README's claim silently. That is exactly what #124's open checkbox (CI matrix extension, architect-owned) exists for, and the new rule keeps it visible on the board: `task_completion_status {count: 1, completed_count: 0}`. Same "correct but silent" risk #118 had, this time tracked before it bit.
 - **2026-10-09 (15th)** Six checks clean; 0 open MRs; 0 unpushed commits; CI idle; M8 **19/20**. **Exercised the new handoff rule on its first live case rather than letting it sit.** #124's checkbox (`count: 1, completed_count: 0`) is architect-owned and the architect was idle — visibility was only half the fix, so I nudged it with the specific item and the reason it is not cosmetic: the README now claims the declaration covers all seven feature sets, and that claim is true today only by a **one-time hand measurement plus member-level pins** (verified resolving in `Cargo.lock`: `instability 0.3.10` → `darling 0.20.11`, `encoding_rs 0.8.35`, `globset 0.4.19`, `ignore 0.4.29`). Nothing in CI re-proves it, so a future transitive MSRV bump breaks the README claim **silently** — the same correct-but-silent shape as #118's unwired self-test. The matrix extension is what converts a claim into something re-proven on every change. Told it to keep the floor job PLAIN, keep the bare `rustc --version` print and per-set image-tag assertion, and tick the checkbox so #124 can close.
+
+## 2026-10-10 — #124 closed on executed jobs; two post-M8 gaps filed from this work's own non-coverage
+
+**Six checks.** Panes: all five `wB:p1`–`p5` alive, no `maximum context length`, no compact
+warning; `agent_status` done/idle at sweep start. Delivery: verified on both dispatches by
+reading the panes afterwards (the `agent_prompted` ack carries the *pre*-prompt status, so it is
+not evidence) — `#125` + `cargo test -p jack-cli` visible on p1, `#126` + `publish-push` on p2,
+both then `working`. Stranded work: every dirty worktree holds **only untracked scratch**
+(`.cargo-target/`, `.tmp/`, `.verify-tmp/`, `msrv-walk.sh`, `scratch/`) — no tracked work
+unlanded. Mergeable≠green: 0 open MRs; main tip green at pipeline **3440**. MR aging: n/a.
+Last-mile: none — no session idling on a returned background command.
+
+**#124 closed, and closed on artifacts.** `task_completion_status = {count: 1, completed_count: 1}`
+— the assigned CI item ticked, not just the issue labelled closed. `msrv-floor` on main now builds
+**all seven** feature sets plainly at `rust:1.86-bookworm` and `cargo test`s the five newly-covered
+ones. Both `msrv-floor` and `msrv-tightness` **executed success** in pipeline **3440** (ref=main)
+and **3438** (ref=`architect/124-msrv-matrix`).
+
+That closes the "correct but silent" risk logged last sweep: the seven-set coverage no longer rests
+on my one-time hand measurement plus the pins — **CI re-proves it** on every change to the
+manifests, the floor job, or those pins, so a future transitive MSRV bump breaks a job instead of
+silently falsifying `README.md`.
+
+It also completes the first full cycle of the handoff rule added to `CONTRIBUTING.md`: visible open
+checkbox → nudge → landed → ticked → issue closed, with the jobs observed executing. That defect
+had recurred **four** times (#117 floor image, #117 tightness image, #117 restored job, #118) —
+the architect's count, not my earlier undercount of three.
+
+**Two post-M8 issues filed** (`milestone=None` deliberately, so an out-of-scope gap cannot reopen
+M8 — same handling as #124), each from a non-coverage item this work itself produced rather than
+from a fresh idea:
+
+- **#125** → `jack-architect` (p1). `msrv-floor` builds 7 sets but tests only 5: `default` and
+  `live-transport` are **built at the floor and never tested there** — the inverse of the gap #124
+  just closed, and the same class. A test-only dep raising its MSRV would go unnoticed for exactly
+  the set a plain `cargo test` gives a user and the set that caused #111. Routed to the architect
+  because the whole deliverable is a line in the single-writer `.gitlab-ci.yml`; sending it
+  elsewhere would manufacture the untracked-handoff defect again.
+- **#126** → `jack-spec` (p2). Makes "publication consumes the export" **enforced** instead of
+  documented — `ops/publish-push.sh <remote>` refusing on a stale export, a target with history,
+  or a self-remote, with a `--self-test` shown to fail on all three. jack-spec owns the
+  export/gate seam (`!218`). Stated as a hard constraint on the issue and in the brief: **it does
+  not publish and must not**; #112 is on the operator's hold, and no remote is contacted while
+  building it (local throwaway bare repo as fixture). The point is that when authorisation comes,
+  the wrong way is impossible rather than discouraged.
+
+Load rationale recorded **on each issue**, per the rule that the fleet does not self-balance; both
+assigned to `ihubanov` as the GitLab proxy for the role, as on #124.
+
+**My own error, logged because it is the family we grade against.** Querying open MRs I called
+`j.gl("/projects/13/merge_requests?...")` — but `gl()` already prepends `/projects/13`, so the URL
+doubled and GitLab returned **404**. The failure mode is the interesting part: `gl()` hands back
+`{'error': '404 Not Found'}`, and my line `print("open MRs:", len(mrs))` printed **"open MRs: 1"** —
+a count read off a shape I never checked, which would have had me reporting a phantom open MR. Fixed
+by asserting the shape at the point of consumption (`None` → abort loudly as "FETCH FAILED, never
+treat as empty"; non-`list` → abort naming the payload), which is the same discipline
+`jack_ops.require_api()` already applies to the API base. A number that looks like an answer is
+exactly the vacuous pass this project grades against — it just happened to be mine this time.
+
+**State.** M8 **19/20**. **#112 is the only open M8 item and it is open purely on the operator's
+publish hold** — every mechanical prerequisite is built, verified and independently re-run. Open
+non-M8: #125, #126, both dispatched and working. No ntfy: M8 is not complete, and its last item is
+held by the operator's own decision rather than blocked on anything the fleet can do.
