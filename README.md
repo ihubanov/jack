@@ -54,9 +54,9 @@ Bounded transitive pins hold each heavy tree on its last rustc-1.86-compatible l
 `reqwest` `icu_*` tree in root `[workspace.dependencies]` (#111), and the `tui` / `grep-tool`
 trees — `instability`, `encoding_rs`, `globset`, `ignore` (#124) — inline in the manifests of
 `crates/jack-tui` and `crates/jack-tools`; see the comments there. `msrv-floor`
-currently builds the two original sets; extending its matrix to the other five is a tracked
-architect item on #124, and until it lands the seven-set coverage rests on the #124 measurement
-recorded in `docs/provenance/ci`.
+now **builds and tests all seven sets** at the floor, so the seven-set coverage is **re-proven in
+CI** on every change to the manifests, the floor job, or those pins (#124) — not a one-time hand
+measurement.
 
 Recorded **code-level** finding (NOT the declaration): walked with `--ignore-rust-version`, the
 code builds at **1.85** for both feature sets and fails at **1.84** (`clap_lex 1.1.1` requires

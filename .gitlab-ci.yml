@@ -298,11 +298,14 @@ test:
   script:
     - cargo test --workspace
 
-# MSRV floor (#111). A declared `rust-version` is only true if a job BUILDS ON IT — CI's default
-# image is newer than the floor, so it cannot see a >floor transitive (that is exactly how #111
-# survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins the
-# floor and builds BOTH feature sets, so the next regression fails CI instead of waiting for
-# someone to run the binary. The declared NUMBER is operator-reserved; this job enforces it.
+# MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
+# default image is newer than the floor, so it cannot see a >floor transitive (that is exactly how
+# #111 survived: `live-transport` → icu_* needing 1.88, invisible to a 1.98 image). This job pins
+# the floor and builds+test every feature set the declaration CLAIMS, PLAINLY (no
+# --ignore-rust-version) — so the README's "covers all seven feature sets" is RE-PROVEN on every
+# change, not a one-time hand measurement (#124). The declared NUMBER is operator-reserved; this
+# job enforces it. If a set cannot hold the floor, pin the offending dep or narrow the claim — do
+# not delete the set from the job.
 msrv-floor:
   stage: test
   image: rust:1.86-bookworm
@@ -313,8 +316,21 @@ msrv-floor:
     # without recording what it checked is indistinguishable from one that never ran).
     - rustc --version
     - rustc --version | grep -q '1\.86' || { echo "msrv-floor image is not 1.86 — fix the image tag"; exit 1; }
-    - cargo build -p jack-cli
-    - cargo build -p jack-cli --features live-transport
+    # All SEVEN feature sets the declaration claims, built PLAINLY at the floor (#124):
+    - cargo build -p jack-cli                                          # default
+    - cargo build -p jack-cli     --features live-transport
+    - cargo build -p jack-cli     --features tui
+    - cargo build -p jack-sandbox --features linux-sandbox
+    - cargo build -p jack-tools   --features webfetch
+    - cargo build -p jack-tools   --features grep-tool
+    - cargo build -p jack-mcp     --features remote-transport          # the `mcp-remote` set
+    # ... and the five newly-covered sets TESTED plainly at the floor too (README: "each set is
+    # also cargo tested at the floor"), so a floor-incompatible test dep cannot slip through:
+    - cargo test  -p jack-cli     --features tui
+    - cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
+    - cargo test  -p jack-tools   --features webfetch
+    - cargo test  -p jack-tools   --features grep-tool
+    - cargo test  -p jack-mcp     --features remote-transport
 
 # MSRV TIGHTNESS (#117). msrv-floor proves the declared floor (1.86) builds PLAINLY; this proves
 # 1.86 is also the MINIMUM on the SAME notion: a plain build one below (1.85) must NOT satisfy the
