@@ -4914,3 +4914,51 @@ exactly the vacuous pass this project grades against — it just happened to be 
 publish hold** — every mechanical prerequisite is built, verified and independently re-run. Open
 non-M8: #125, #126, both dispatched and working. No ntfy: M8 is not complete, and its last item is
 held by the operator's own decision rather than blocked on anything the fleet can do.
+
+## 2026-10-10 (later) — #125 landed but its evidence is queued; caught p1 in a last-mile stall
+
+**Six checks.** Panes: all five alive, no `maximum context length`, no compact warning, no unsent
+line at any `❯`. Stranded: `origin/<branch>..HEAD` is 0 for every worktree on a branch — nothing
+committed-but-unpushed. MRs: one open, **!228** (`jack-spec/publish-push`, #126), age **8m** —
+inside the 14–16m norm, pipelines 3444 (branch) and 3445 (MR) both running, no failed jobs. Aging:
+nothing near 45m. Main: pipeline **3446** running at `0915b06`.
+
+**Last-mile stall caught on p1 — the fleet's dominant failure, again.** jack-architect did the #125
+work properly: branch `architect/125-floor-test-all`, both `cargo test -p jack-cli` and
+`--features live-transport` added to `msrv-floor`, branch push-pipeline job **19639** (pipeline
+3441) green across the full 7-build + 7-test matrix. It then armed !227, started a Monitor to watch
+for the merge and the main-ref job — and the Monitor **emitted output and its stream ENDED**, after
+which p1 went **idle with the evidence unsubmitted and #125's checkbox unticked**
+(`task={count: 1, completed_count: 0}`).
+
+Before nudging I checked the live state rather than telling it to "just finish", because the
+evidence genuinely **does not exist yet**: !227 has merged (`0915b06` on main, and origin/main's
+`.gitlab-ci.yml` carries all seven `cargo test` lines), but on pipeline 3446 `msrv-floor` is job
+**19709, status `created`** — queued, not started. Had I nudged with "the result is in hand" as the
+stall playbook normally reads, I would have invited exactly the premature green this project grades
+against. Nudge therefore names the three facts separately (merged / watcher dead / job queued) and
+instructs: re-arm on job 19709, report its terminal status whichever it is, tick only on a main-ref
+pass, and if it fails on a test-only dep apply the issue's two honest outcomes — bounded pin in the
+#111 shape, or amend `README.md` — never delete the lines. Delivery verified by reading the pane
+(`19709` present, status `working`).
+
+**Credit where due:** p1 **drafted !227 before arming it**, reasoning that the MR pipeline does not
+run `msrv-*`, so an armed MR would have landed the change **unverified** — and on a test-only
+dependency that could have turned main red in exactly the class under discussion. That is the
+`mergeable ≠ green` rule applied without being told, and it is the second time this sweep's work
+has turned on the two-pipelines-at-one-sha fact.
+
+**A silent-failure shape worth naming:** a Monitor whose stream ends says nothing about having
+ended — the watcher dies and the only symptom is a session that looks idle. Same family as the
+`--self-test` that existed but was never invoked (#118) and the `len()` of an error dict last
+sweep. Asked p1 to state its re-arm fallback in its reply so the next sweep does not have to
+rediscover a dead watcher.
+
+**Fleet load.** p2 working (#126/!228). p1 working (#125 evidence). p3/p4/p5 idle **legitimately**,
+not stalled: M8's only remaining item is #112, which is open on the operator's publish hold, and
+M8 is the last milestone in §7 — there is no next milestone to seed. I am not manufacturing work to
+fill them; the two issues filed this shift came from real non-coverage, and inventing a third would
+be the proxy-measurement defect in a new costume.
+
+**State.** M8 **19/20**, #112 operator-held. Open non-M8: #125 (landed, evidence queued), #126
+(MR !228 in flight). No ntfy: nothing on the escalation list.
