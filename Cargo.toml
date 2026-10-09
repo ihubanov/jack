@@ -21,7 +21,15 @@ edition = "2021"
 # never installed or exercised here, so it was a false floor (#111: an untested claim is the
 # same shape of green as a hidden regression). Members inherit this; keep it equal to the
 # toolchain the MSRV CI job (.gitlab-ci.yml, owned by jack-architect) pins.
-rust-version = "1.87"
+#
+# 1.87 -> 1.86 (#117): the DECLARATION must cover a PLAIN build of BOTH feature sets — what a
+# user on the floor actually gets. Measured PLAINLY (no `--ignore-rust-version`) on
+# `rust:1.86-bookworm`: `cargo build -p jack-cli` and `--features live-transport` BOTH build. On
+# `rust:1.85-bookworm` a plain build is refused — cargo enforces this declaration, and the
+# `live-transport` set additionally needs the `icu_*` tree's own 1.86 (`icu_collections@2.2.0`).
+# (CODE-LEVEL finding, NOT the declaration: walked WITH `--ignore-rust-version`, the code builds
+# at 1.85 for both sets and fails at 1.84 — clap_lex 1.1.1 needs `edition2024`, stabilized 1.85.)
+rust-version = "1.86"
 license = "Apache-2.0"
 publish = false
 
