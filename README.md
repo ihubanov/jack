@@ -30,23 +30,33 @@ Heavier or non-default-toolchain features are gated and off by default (e.g. `li
 `linux-sandbox`, `webfetch`, `grep-tool`, `tui`); CI builds them on its newer toolchain.
 
 **MSRV: rustc 1.86.** `rust-version` names the lowest toolchain Jack is actually built and
-tested on **plainly**, for **both** the default build and the gated `--features live-transport`
-set — e.g.
+tested on **plainly** (no `--ignore-rust-version`), and it covers **all seven** feature sets —
+not only the two the floor job first exercised (#124):
 
 ```bash
-cargo build -p jack-cli
-cargo build -p jack-cli --features live-transport
+cargo build -p jack-cli                                    # default
+cargo build -p jack-cli     --features live-transport
+cargo build -p jack-cli     --features tui
+cargo build -p jack-sandbox --features linux-sandbox
+cargo build -p jack-tools   --features webfetch
+cargo build -p jack-tools   --features grep-tool
+cargo build -p jack-mcp     --features remote-transport    # the `mcp-remote` set
 ```
 
-The floor is **measured, not aspirational**, and pinned from **both sides** (#117) on the same
-notion: a **plain** build (no `--ignore-rust-version`), which is what a user on that toolchain
-actually gets. On the real `rust:1.86-bookworm` image both feature sets above build plainly; on
-`rust:1.85-bookworm` they do not (cargo enforces the declared `rust-version`, and
-`--features live-transport` additionally hits the `icu_*` tree's own 1.86). CI enforces the two
-halves — `msrv-floor` builds plainly at the floor and `msrv-tightness` builds plainly one below
-and fails if it unexpectedly succeeds. A bounded transitive `icu` pin (root
-`[workspace.dependencies]`) holds `reqwest`'s tree on its last rustc-compatible line; see the
-comment there and issue #111.
+Each set is also `cargo test`ed at the floor. The floor is **measured, not aspirational**, and
+pinned from **both sides** (#117) on the same notion: a **plain** build, which is what a user
+on that toolchain actually gets. On the real `rust:1.86-bookworm` image every set above builds
+and tests plainly; on `rust:1.85-bookworm` the default and `live-transport` sets do not (cargo
+enforces the declared `rust-version`, and `live-transport` additionally hits the `icu_*` tree's
+own 1.86).
+
+Bounded transitive pins hold each heavy tree on its last rustc-1.86-compatible line: the
+`reqwest` `icu_*` tree in root `[workspace.dependencies]` (#111), and the `tui` / `grep-tool`
+trees — `instability`, `encoding_rs`, `globset`, `ignore` (#124) — inline in the manifests of
+`crates/jack-tui` and `crates/jack-tools`; see the comments there. `msrv-floor`
+currently builds the two original sets; extending its matrix to the other five is a tracked
+architect item on #124, and until it lands the seven-set coverage rests on the #124 measurement
+recorded in `docs/provenance/ci`.
 
 Recorded **code-level** finding (NOT the declaration): walked with `--ignore-rust-version`, the
 code builds at **1.85** for both feature sets and fails at **1.84** (`clap_lex 1.1.1` requires

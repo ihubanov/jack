@@ -28,14 +28,20 @@ jack-bridge = { path = "../jack-bridge" }
 # `Glob`'s pattern matching (issue #39). Small, std-only tree.
 glob = "0.3"
 # Grep (#40): ripgrep's own libraries — native search, never a spawned `rg` binary (plan §6.1).
-# **Optional**, behind the `grep-tool` feature (off by default): this tree needs rustc >= 1.88,
-# so the default workspace build stays 1.87-clean (same pattern as jack-provider's
-# `live-transport`). With the feature off, the `Grep` tool is not registered.
+# **Optional**, behind the `grep-tool` feature (off by default): this tree's newest releases
+# need rustc >= 1.88, so the default workspace build stays clean. The bounded versions below
+# (#124) hold each dep on its last line that still BUILDS on the declared 1.86 floor; the bound
+# is inline because the crate declaring the feature is the one that owns it, and it stays in the
+# resolved graph across a lock refresh (a bare root `[workspace.dependencies]` entry would not).
 grep = { version = "0.3", optional = true }
-# Gitignore-aware, hidden-file-controllable directory walking for Grep.
-ignore = { version = "0.4", optional = true }
-# Glob → matcher for Grep's `glob` filter.
-globset = { version = "0.4", optional = true }
+# Gitignore-aware, hidden-file-controllable directory walking for Grep. 0.4.30 uses let-chains
+# (1.88-only); 0.4.31+ declare rustc 1.88. 0.4.29 is the last ≤1.86 line.
+ignore = { version = ">=0.4, <0.4.30", optional = true }
+# Glob → matcher for Grep's `glob` filter. 0.4.20 declares rustc 1.88.
+globset = { version = ">=0.4, <0.4.20", optional = true }
+# Transitive MSRV pin (#124): no code names `encoding_rs`; it is here so the bound reaches
+# grep-searcher's transitive encoding_rs when `grep-tool` is on. 0.8.40+ declare rustc 1.88.
+encoding_rs = { version = ">=0.8, <0.8.40", optional = true }
 # WebFetch (#42): real HTTP fetch of non-denylisted hosts. **Optional**, behind the `webfetch`
 # feature (off by default): reqwest's tree needs rustc >= 1.88, so the default workspace build
 # stays 1.87-clean (same pattern as jack-provider's `live-transport`). With the feature off,
@@ -47,7 +53,7 @@ default = []
 # Enables WebFetch's HTTP fetch (non-denylisted hosts). See the note above.
 webfetch = ["dep:reqwest"]
 # Enables the `Grep` tool (and its ripgrep dependencies). See the note above.
-grep-tool = ["dep:grep", "dep:ignore", "dep:globset"]
+grep-tool = ["dep:grep", "dep:ignore", "dep:globset", "dep:encoding_rs"]
 
 [dev-dependencies]
 # Only so the async `Tool::call` path can be exercised in tests.
