@@ -143,7 +143,9 @@ lower the floor, or keep 1.87 as policy?**
 
 | Option | Cost |
 |---|---|
-| **Lower the floor** to what the code supports | **the true minimum is UNMEASURED.** 1.86 is proven *buildable*; nothing has been bisected below it, so "1.86" is only an **upper bound** on the real answer. Someone must **walk it down** to find the actual floor, or accept 1.86 as a new (still possibly loose) declaration. |
+| **Lower the floor** to what the code supports | **the true minimum is UNMEASURED.** 1.86 is proven *buildable*; nothing has been bisected below it, so "1.86" was only an **upper bound** at decision time. **RESOLVED (2026-10-09):** the walk-down was
+done — pipeline **3391** shows 1.85 is **refused** (`requires rustc 1.86`), so **1.86 is the tight
+floor**, pinned from both sides. |
 | **Keep 1.87 as a POLICY floor**, deliberately above the technical requirement | perfectly normal — but `msrv-tightness` is then **wrong by construction**: it will fail forever against a floor that is *intentionally* loose, so it must be **reframed or removed**, and the project **loses the both-sides pin** it just built (#111 was the other side: "declared 1.75, needed 1.87"). |
 
 **Recommendation: no strong view** — both are defensible, and the supervisor holds none. What must
@@ -151,8 +153,12 @@ change: **1.87 must stop being presented as a *tested* minimum when the measurem
 If you keep 1.87, call it policy and reframe/remove the tightness job; if you lower it, know the floor is
 unmeasured.
 
-**Explicit, in the same spirit as #118's UNTESTED line:** **1.86 is PROVEN BUILDABLE; the true minimum
-is UNKNOWN.** "Lower it to 1.86" is **not** "the floor is 1.86".
+**SUPERSEDED (2026-10-09) — the minimum is now ESTABLISHED.** The caveat that stood here (“1.86 is
+proven buildable, the true minimum UNKNOWN; ‘lower it to 1.86’ is not ‘the floor is 1.86’”) held when
+written and **no longer does**, so it is struck, not current: `msrv-tightness` on `rust:1.85-bookworm`
+(pipeline **3391**) shows jack-cli **does not build plainly on 1.85** — `refused: requires rustc 1.86`
+— for **both** feature sets, and reports *“1.86 is the tight floor.”* So **1.86 is the floor, pinned
+from both sides** (1.85 refused → 1.86 builds). See the decisions table above.
 
 > **Do not merge !206 to make the red go away.** The red *is* the deliverable: merging as-is leaves a
 > permanently-failing job; softening it to pass returns #117 to the tautology it started as. It is in
