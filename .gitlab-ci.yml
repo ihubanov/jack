@@ -85,6 +85,7 @@ provenance:
   rules:
     - changes: ["docs/provenance/**/*", "ops/provenance-build.sh"]
   script:
+    - bash ops/provenance-build.sh --self-test
     - bash ops/provenance-build.sh
     - |
       if ! git diff --exit-code -- docs/provenance/; then
