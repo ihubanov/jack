@@ -111,6 +111,22 @@ ip-publication:
     - bash conformance/gates/ip-fixtures/run.sh
     - bash ops/publish-gate.sh --self-test
 
+# #126 "publish consumes the EXPORT" enforcement. ops/publish-push.sh seeds a public repo's INITIAL
+# commit from a FRESHLY built export and REFUSES (non-zero, named reason) unless publish-gate is
+# GREEN on that fresh export, the target has no history, and the remote is not THIS repo. CI runs
+# ONLY `--self-test`: it exercises the whole path against LOCAL throwaway bare repos (no network,
+# no publication) and proves every refusal is REAL — clean path GREEN; stale export, non-empty
+# target and self-remote each RED. Removing a refusal makes the self-test FAIL (§6.4.1: a check only
+# ever seen to pass is a claim, not a gate). The live push is operator-reserved (#112) and never
+# runs in CI. Mirrors the ip-publication job. Stdlib-only; no Cargo.toml guard.
+publish-push-selftest:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes: ["ops/publish-push.sh", "ops/publish-export.sh", "ops/publish-gate.sh", "ops/publish-exclude.txt", ".gitlab-ci.yml"]
+  script:
+    - bash ops/publish-push.sh --self-test
+
 # IP / clean-room provenance gate (#98): fails if any provenance row's basis is the reference
 # SOURCE tree rather than an observation of the running reference. CI runs the SELF-TEST (proves
 # the scan catches a planted bad row and does not flag a clean-room negation — so a green result
