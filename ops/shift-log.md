@@ -5021,3 +5021,50 @@ removes the wrong-way *path*, not the wrong-way *possibility* — a human can st
 operator's publish hold. p1–p5 all idle, legitimately: M8 is §7's last milestone, so there is no
 next milestone to seed, and both post-M8 gaps found in this work are now closed. No ntfy — no
 milestone completed, nothing dead, nothing destructive or outward-facing proposed.
+
+## 2026-10-10 (4th) — quiet sweep; checked a suspicion about gate silence and it was unfounded
+
+**Six checks.** Panes: five alive, no context-death, no compact warning, no unsent `❯` line.
+Stranded: `origin/<branch>..HEAD` = 0 everywhere. MRs: **0 open**. Aging: n/a. Main green —
+pipeline **3449** (`e0de13a`) success. Last-mile: none; every session is idle with nothing assigned.
+
+**#112 is the only open issue in the project**, open purely on the operator's publish hold. M8
+**19/20**. §7 has no milestone after M8, so there is nothing to seed; both post-M8 gaps found in
+this work (#125, #126) closed last sweep. I did **not** invent a third issue to fill idle panes —
+manufacturing work to make a board look busy is the proxy-measurement defect in a new costume.
+
+**Instead I tested a suspicion, and it was wrong — recorded because the negative result is the
+point.** Noticing that main pipelines carry only `m8-gate-staleness`, `msrv-floor` and
+`msrv-tightness` — while `m6-peer-gate-selftest`, `m7-crown-jewels-selftest` and
+`m8-clean-container-gate-selftest` appeared only in pipeline 3444 — I suspected the milestone gate
+self-tests were `changes:`-gated on **their own files**, which would mean they never re-prove
+themselves as the code they gate drifts. That would be the "correct but silent" shape, and it would
+matter more than usual with publication pending, since those gates *are* the clean-room evidence.
+
+Reading the rules instead of asserting them shows the design is right:
+
+- `m6-peer-gate-selftest` → `crates/jack-peer/**/*`, `conformance/fixtures/peer/**/*` (plus its runners)
+- `m7-crown-jewels-selftest` → `conformance/gates/m7-crown-jewels/**/*`, `crates/jack-beast/**/*`, `crates/jack-hooks/**/*`
+- `m8-clean-container-gate-selftest` → `install.sh`, `bootstrap.sh`, `ops/release.sh`, its own runners
+- `m8-gate-staleness` → `if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH` — i.e. **every** main commit
+
+So each self-test is scoped to the code it gates, not to itself: a change in peer code re-proves the
+peer gate, a change in the release surface re-proves the container gate, and the staleness job runs
+unconditionally on main — which is exactly why it is the one gate job present in every main
+pipeline. Their silence on a docs/CI commit is correct economy, not inertness.
+
+**The residual, stated honestly and NOT filed as a defect:** `changes:`-gating cannot catch a gate
+broken *indirectly* — a change outside the listed paths that alters gated behaviour (e.g. something
+in jack-core changing peer behaviour without touching `crates/jack-peer/**`). That is inherent to
+path-based gating and a reasonable trade against running every container gate on every commit; the
+alternative (run all gates always) buys little here because `m8-gate-staleness` already fires on
+every main commit and compares gate evidence against the release surface. Noted so a future sweep
+does not rediscover it as news.
+
+Two sweeps running, the thing that turned out to be wrong was my own check, not the fleet's work
+(last sweep: a control that perturbed a file the runner never read; this sweep: a gap inferred from
+job absence without reading the rules). Both were caught before anything was filed or reported —
+which is the bar I hold the fleet to, so it is the bar for me.
+
+**State.** M8 19/20, #112 operator-held, 0 MRs, 0 stranded commits, main green, five sessions idle
+and healthy. No ntfy: no milestone completed, nothing dead, nothing destructive or outward-facing.
