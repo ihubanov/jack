@@ -4962,3 +4962,62 @@ be the proxy-measurement defect in a new costume.
 
 **State.** M8 **19/20**, #112 operator-held. Open non-M8: #125 (landed, evidence queued), #126
 (MR !228 in flight). No ntfy: nothing on the escalation list.
+
+## 2026-10-10 (3rd) — #125 and #126 both verified and closed; my negative control was the thing that was wrong
+
+**Six checks.** Panes: all five alive, no context-death, no compact warning, no unsent `❯` line.
+Stranded: `origin/<branch>..HEAD` = 0 everywhere. MRs: **0 open** (!227 and !228 both merged).
+Aging: n/a. Main green — pipelines 3446 (`0915b06`), 3447 (`de6d705`), 3448 (`4e1bc6b`) all success.
+Last-mile: p2 had finished and merged #126 but **left the issue open** — the reporting half of the
+stall; closed by me on evidence rather than on its report.
+
+**#125 closed properly.** The nudge worked: `msrv-floor` job **19709** success on main pipeline
+**3446**, checkbox ticked (`count: 1, completed_count: 1`). All seven feature sets are now built
+*and* tested plainly at 1.86, re-proven in CI.
+
+**#126 landed and verified independently.** `ops/publish-push.sh` (174 lines) on main as `4e1bc6b`;
+`publish-push-selftest` executed **success on main** — job **19725**, pipeline 3448 — not only in
+the gated MR pipeline, which matters because an MR-only green would not have been evidence. My
+re-run on `4e1bc6b`: exit 0, clean path GREEN, all three refusals RED with named reasons.
+
+**My negative control failed to fail — and the fault was mine.** I copied the script to
+`ops/.pp-neutered.sh`, neutered the self-remote refusal, ran its `--self-test`, and got **PASS**.
+For a moment that looked like a vacuous gate. It was not: the self-test re-invokes
+`"$HERE/publish-push.sh"` by absolute path, so my copy's self-test called the **original** — nothing
+under test ever read the file I had edited. Perturbing the **real** `ops/publish-push.sh` in place
+gives the honest answer, **exit 1**:
+
+```
+FAIL: self-remote: refused for the WRONG reason: REFUSE [target-not-empty]: … already has refs/history …
+SELF-TEST FAIL: 2 case(s) failed.
+```
+
+Restored afterwards: clean tree, byte-identical to the committed file, self-test back to exit 0.
+
+This is the **second time** I have produced a false negative by perturbing a file the runner does
+not read — the first was #118's rollup (I edited the working-tree rollup, which the generator
+overwrites from fragments, instead of a fragment). Writing the rule down plainly: **perturb the
+input the runner actually reads, and prove the perturbation reached it** — if a control reports PASS,
+suspect the control before the gate.
+
+The best part of the result is the gate's own refusal to be satisfied by luck: with the self-remote
+guard neutered, the *fallback* `target-not-empty` guard still caught the real repo, and the
+self-test called that **the wrong reason** and failed anyway — the `msrv-tightness` discipline
+applied in a second place.
+
+One nit recorded on the issue, not a defect: the self-test calls `"$HERE/publish-push.sh"` rather
+than `"$0"`, so a copy self-tests the original. CI is unaffected; `"$0"` would have made my mistake
+impossible.
+
+**Non-coverage stated on #126** (five items): it does not authorise or perform publication (#112
+still on the operator's HOLD); the exclusion list is hand-maintained, so an unlisted path that
+should be excluded is unprotected while the gate still reports GREEN; the gate checks paths, not the
+content of kept files; the refusals were exercised against local bare-repo fixtures plus a read-only
+`ls-remote` against this repo's own origin, so **no third-party forge has been exercised**; and it
+removes the wrong-way *path*, not the wrong-way *possibility* — a human can still
+`git push --mirror` by hand.
+
+**State.** M8 **19/20**; **#112 is the only open issue in the project** and it is open purely on the
+operator's publish hold. p1–p5 all idle, legitimately: M8 is §7's last milestone, so there is no
+next milestone to seed, and both post-M8 gaps found in this work are now closed. No ntfy — no
+milestone completed, nothing dead, nothing destructive or outward-facing proposed.
