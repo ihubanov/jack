@@ -5068,3 +5068,46 @@ which is the bar I hold the fleet to, so it is the bar for me.
 
 **State.** M8 19/20, #112 operator-held, 0 MRs, 0 stranded commits, main green, five sessions idle
 and healthy. No ntfy: no milestone completed, nothing dead, nothing destructive or outward-facing.
+
+## 2026-10-10 (5th) — unchanged; added a process-level liveness probe
+
+**Six checks.** Panes: five alive, no context-death, no compact warning, no unsent `❯` line.
+Stranded: 0 everywhere. MRs: **0 open**. Aging: n/a. Main green — pipeline **3450** (`3710853`,
+my own shift-log commit) success. Last-mile: none; nothing assigned to stall on.
+
+State is byte-for-byte what it was last sweep: M8 **19/20**, **#112 the only open issue in the
+project**, open purely on the operator's publish hold. Nothing to seed — §7 ends at M8.
+
+**New this sweep: a process-level liveness probe,** because `agent_status: done` is derived from the
+pane and is exactly the signal that lied when jack-core died — it reported idle while dead. Matching
+`claude` processes by `/proc/<pid>/cwd` against the jack worktrees:
+
+| role | cwd | uptime | RSS |
+|---|---|---|---|
+| jack-architect | `tools/jack` | 136h | 891M |
+| jack-core | `jack-wt/jack-core` | 125h | 791M |
+| jack-spec | `jack-wt/jack-spec` | 134h | 922M |
+| jack-tools | `jack-wt/jack-tools` | 134h | **1396M** |
+| jack-tui | `jack-wt/jack-tui` | 134h | 440M |
+
+All five main processes present, state `S` (sleeping — normal for idle), no zombie and no
+uninterruptible `D`. Each has two small helper children, as expected.
+
+**Being precise about what this does and does not prove.** It proves the processes exist and are not
+wedged in `D`. It does **not** prove responsiveness: I also sampled herdr `revision` per pane, and a
+static revision across reads means nothing while a session is idle — an idle pane has nothing to
+redraw. The actual evidence of responsiveness is behavioural and recent: p1 and p2 both accepted a
+prompt and transitioned to `working` within the last two sweeps. I am writing that down rather than
+letting "liveness probe: all green" imply more than it measured — a proxy reported as the
+deliverable is the defect we grade for.
+
+**Watch item, not an action.** Sessions are now **125–136h** old and jack-tools is at **1.4G** RSS.
+The operator's own warning ("jack-core died this way once; expect more as sessions age") points at
+exactly this, and age is monotonic. I am not pre-emptively recycling them: all five are healthy, a
+relaunch costs a re-brief, and there is no queued work whose loss would hurt. If a pane shows
+context-death or a session stops accepting prompts, the relaunch path is unchanged
+(`herdr pane run wB:pN "cd …/jack && ./run-jack-session.sh <name>"` + re-brief with role, milestone
+and open issue).
+
+No ntfy: nothing on the escalation list — no milestone completed, fleet healthy, nothing destructive
+or outward-facing proposed, and #112 is held by the operator's own decision rather than blocked.
