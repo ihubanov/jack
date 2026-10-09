@@ -324,8 +324,11 @@ msrv-floor:
     - cargo build -p jack-tools   --features webfetch
     - cargo build -p jack-tools   --features grep-tool
     - cargo build -p jack-mcp     --features remote-transport          # the `mcp-remote` set
-    # ... and the five newly-covered sets TESTED plainly at the floor too (README: "each set is
-    # also cargo tested at the floor"), so a floor-incompatible test dep cannot slip through:
+    # ... and ALL SEVEN sets TESTED plainly at the floor (README: "each set is also cargo tested at
+    # the floor"), so a floor-incompatible TEST-ONLY dep cannot slip through — including for the
+    # DEFAULT build and the `live-transport` set that caused #111 (#125):
+    - cargo test  -p jack-cli                                          # default
+    - cargo test  -p jack-cli     --features live-transport
     - cargo test  -p jack-cli     --features tui
     - cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
     - cargo test  -p jack-tools   --features webfetch
