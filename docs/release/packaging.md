@@ -148,3 +148,8 @@ The gate consumes exactly:
   pins `cargo-dist`.
 - macOS/Windows artifacts, aarch64, and code signing are out of scope for M8 (plan §6.3
   targets Linux first).
+
+
+## Publication — consume the EXPORT, do not mirror this repo
+
+The publish surface is the **export tree** produced by `ops/publish-export.sh` (a `git archive HEAD` snapshot with the `ops/publish-exclude.txt` paths pruned) — **not a push or mirror of this repository.** A mirror ships this history and the excluded paths (`.claude-local/**`, `ops/shift-log.md`) regardless; a later `git rm` does not un-ship them. So a publication repo must be seeded **from the export**, which carries no prior history. This constraint is **unenforced** — `ops/publish-gate.sh` checks the export tree, not the publication mechanism — so it is a documentation rule for whoever publishes. **Publication itself is operator-reserved.**
