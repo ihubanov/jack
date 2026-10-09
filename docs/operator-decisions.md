@@ -1,9 +1,39 @@
 # Operator decision brief — Jack (M8 close-out)
 
-**Read this, answer three questions, and the remaining M8 blockers are unblocked.** Each section is:
+**All decisions below are ANSWERED (2026-10-09) — see the decisions record at the top.** Each question section is kept for context:
 **the question in one sentence → the options → what each option COSTS (concretely) → our recommendation
 and why.** Everything already settled is listed at the end so nothing is re-litigated. Sources are the
 issue threads; this brief is the single entry point.
+---
+
+## Decisions — ANSWERED (2026-10-09)
+
+All four are answered; recorded with the decision, the date, and the **evidence** so the ledger stops
+showing closed questions as open.
+
+| Decision | Answer | Date | Evidence / command |
+|---|---|---|---|
+| **#106 — plugin ships?** | **EXCLUDE** `.claude-local/**` | 2026-10-09 | `ops/publish-export.sh` prunes it; `ops/publish-exclude.txt` is the ONE list (export **and** scanner); `ops/publish-gate.sh` enforces (MR !218) |
+| **#106 — agent identity in `sage-signing-observed.json`?** | **KEEP the real identity** — the goldens stay verifiable | 2026-10-09 | scanner accepts the file by name; the private seed is not in the repo |
+| **#112 — licence?** | **Apache-2.0 only** (patent-grant grounds) | 2026-10-09 | `licensing/apply.sh apache` — **APPLIED and merged** |
+| **#112 — publish the repo?** | **HOLD — not authorised.** The only item #112 is still open on | 2026-10-09 | — |
+| **#117 — MSRV floor?** | **Lower to the MEASURED plain floor → `1.86`** (both-sides pinning) | 2026-10-09 | merged in **!217** |
+| **#118 — rollups?** | **KEEP** committed + drift-checked (mechanism proven; de-committing UNTESTED; the merge-driver alternative eliminated by measurement, **!205**) | 2026-10-09 | `ip-provenance-report` drift job |
+| **`ops/shift-log.md`** | **EXCLUDE** from the publish surface | 2026-10-09 | in `ops/publish-exclude.txt`; the gate enforces |
+
+The question sections below are kept **for context** (why each was asked); they are no longer open.
+
+### Publication constraint — unenforced, on purpose for now
+
+The export is `git archive HEAD` — a **tree, no history** — so a repo seeded from the export has **no
+prior history**. This is **not a gate gap**; it is an **unenforced constraint on the publication step**:
+the risk exists only if someone publishes by **pushing or mirroring *this* repo** instead of consuming
+the export — a mirror carries this history and the excluded paths (`.claude-local/**`,
+`ops/shift-log.md`) regardless, and a later `git rm` does not un-ship them. **Nothing currently prevents
+that.** Recorded in `docs/release/packaging.md`. **Publication stays operator-reserved; no push script
+is built.**
+
+---
 
 > **A related flag (not a decision):** this brief is an **internal artifact**. If the answer to
 > #106 is `redact` and the plugin ships, someone should also decide whether
