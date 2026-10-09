@@ -96,7 +96,10 @@ provenance:
 # hostname/IP, a local absolute path, or embedded third-party material — the publication-blocker
 # class the IP-review (which is about provenance *basis*) does not cover. CI runs the SELF-TEST
 # (proves the scan FAILS on a planted item and does not flag a redactor's own needles) then the
-# live scan. Mirrors ip-provenance. Stdlib-only python3; no Cargo.toml guard.
+# live scan. Also runs the #112 publish-gate self-test: export-exclusion and the scanner's skip now
+# derive from ONE list (ops/publish-exclude.txt); the gate proves it can go RED on a planted
+# excluded path — a check only ever seen to pass is a claim, not a gate (§6.4.1).
+# Mirrors ip-provenance. Stdlib-only python3; no Cargo.toml guard.
 ip-publication:
   image: rust:1-bookworm
   stage: lint
@@ -105,6 +108,7 @@ ip-publication:
   script:
     - bash conformance/gates/ip-fixtures/run.sh --self-test
     - bash conformance/gates/ip-fixtures/run.sh
+    - bash ops/publish-gate.sh --self-test
 
 # IP / clean-room provenance gate (#98): fails if any provenance row's basis is the reference
 # SOURCE tree rather than an observation of the running reference. CI runs the SELF-TEST (proves
