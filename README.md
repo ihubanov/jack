@@ -29,24 +29,30 @@ bash conformance/run.sh                 # replay the golden fixtures against the
 Heavier or non-default-toolchain features are gated and off by default (e.g. `live-transport`,
 `linux-sandbox`, `webfetch`, `grep-tool`, `tui`); CI builds them on its newer toolchain.
 
-**MSRV: rustc 1.85.** `rust-version` names the lowest toolchain Jack is actually built and
-tested on, for **both** the default build and the gated `--features live-transport` set — e.g.
+**MSRV: rustc 1.86.** `rust-version` names the lowest toolchain Jack is actually built and
+tested on **plainly**, for **both** the default build and the gated `--features live-transport`
+set — e.g.
 
 ```bash
 cargo build -p jack-cli
 cargo build -p jack-cli --features live-transport
 ```
 
-The floor is **measured, not aspirational**, and pinned from **both sides** (#117): on the real
-`rust:1.85-bookworm` image both feature sets above build; on `rust:1.84-bookworm` both fail
-(`clap_lex 1.1.1` requires Cargo's `edition2024`, stabilized in 1.85). CI enforces the two
-halves — `msrv-floor` builds at the floor and `msrv-tightness` builds one below and fails if it
-unexpectedly succeeds. A bounded transitive `icu` pin (root `[workspace.dependencies]`) holds
-`reqwest`'s tree on its last rustc-compatible line; see the comment there and issue #111.
+The floor is **measured, not aspirational**, and pinned from **both sides** (#117) on the same
+notion: a **plain** build (no `--ignore-rust-version`), which is what a user on that toolchain
+actually gets. On the real `rust:1.86-bookworm` image both feature sets above build plainly; on
+`rust:1.85-bookworm` they do not (cargo enforces the declared `rust-version`, and
+`--features live-transport` additionally hits the `icu_*` tree's own 1.86). CI enforces the two
+halves — `msrv-floor` builds plainly at the floor and `msrv-tightness` builds plainly one below
+and fails if it unexpectedly succeeds. A bounded transitive `icu` pin (root
+`[workspace.dependencies]`) holds `reqwest`'s tree on its last rustc-compatible line; see the
+comment there and issue #111.
 
-A declared floor must be walked down with `--ignore-rust-version` — without it cargo refuses at
-the declared `rust-version` *before* compiling, so the measurement only ever tests the
-declaration, never the code.
+Recorded **code-level** finding (NOT the declaration): walked with `--ignore-rust-version`, the
+code builds at **1.85** for both feature sets and fails at **1.84** (`clap_lex 1.1.1` requires
+Cargo's `edition2024`, stabilized in 1.85). That flag lifts cargo's declared-`rust-version`
+gate, so it measures the compiler against the code, not the plain-build promise a user gets; the
+`icu_*` deps' own 1.86 is why the plain floor sits one above it.
 
 ## Install (from a release artifact)
 

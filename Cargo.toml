@@ -22,12 +22,14 @@ edition = "2021"
 # same shape of green as a hidden regression). Members inherit this; keep it equal to the
 # toolchain the MSRV CI job (.gitlab-ci.yml, owned by jack-architect) pins.
 #
-# 1.87 -> 1.85 (#117): the floor was WALKED with `--ignore-rust-version`, so the TOOLCHAIN
-# judged and not this declaration. On the real `rust:1.85-bookworm` image BOTH feature sets
-# build (`cargo build -p jack-cli` and `--features live-transport`); on `rust:1.84-bookworm`
-# BOTH fail — clap_lex 1.1.1 needs Cargo's `edition2024`, stabilized in 1.85. So 1.85 is the
-# measured minimum, and `msrv-tightness` pins the other side by expecting a 1.84 build to fail.
-rust-version = "1.85"
+# 1.87 -> 1.86 (#117): the DECLARATION must cover a PLAIN build of BOTH feature sets — what a
+# user on the floor actually gets. Measured PLAINLY (no `--ignore-rust-version`) on
+# `rust:1.86-bookworm`: `cargo build -p jack-cli` and `--features live-transport` BOTH build. On
+# `rust:1.85-bookworm` a plain build is refused — cargo enforces this declaration, and the
+# `live-transport` set additionally needs the `icu_*` tree's own 1.86 (`icu_collections@2.2.0`).
+# (CODE-LEVEL finding, NOT the declaration: walked WITH `--ignore-rust-version`, the code builds
+# at 1.85 for both sets and fails at 1.84 — clap_lex 1.1.1 needs `edition2024`, stabilized 1.85.)
+rust-version = "1.86"
 license = "Apache-2.0"
 publish = false
 
