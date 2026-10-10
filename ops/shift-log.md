@@ -5276,3 +5276,29 @@ only open issue, on the operator's publish hold. No ntfy.
 Six checks clean: panes alive, no context-death, no unsent `❯`; 0 stranded; **0 open MRs**; no
 aging; main green (pipeline **3475**, `396c2d9`); no last-mile stall. M8 **19/20**; **#112** the
 only open issue, on the operator's publish hold. No ntfy.
+
+## 2026-10-10 — SWEEPS PAUSED by the operator
+
+Supervision sweeps are **paused** as of this entry. This is a deliberate stop, not an abandonment
+and not a failure: the project reached a terminal state ~25 sweeps ago and the checks had been
+returning the same answer every time.
+
+**State at pause** — M8 **19/20**; **#112 (publish the public repo) is the only open issue in the
+project**, and it is open on the operator's decision, not on anything the fleet can do. 0 open MRs,
+0 stranded commits, main green (pipeline 3475, `396c2d9`), all five sessions alive and idle.
+
+**Everything mechanical for #112 is built and independently verified:**
+- `ops/publish-export.sh` — `git archive HEAD` + prune from the one exclusion list
+- `ops/publish-gate.sh` — demonstrated to FAIL on a planted excluded path
+- `ops/publish-push.sh` — refuses a stale export, a target with history, or a self-remote; its
+  `--self-test` shown to fail on all three, re-verified by the supervisor with an in-place control
+- `licensing/` — both variants staged; `licensing/apply.sh <dual|apache>` installs the pick
+
+**The two decisions that would resume useful work are the operator's:** the LICENSE choice
+(plan §9.2) and whether to publish at all.
+
+**To resume:** the six standing checks and the relaunch path are unchanged
+(`herdr pane run wB:pN "cd /media/data/fun-noSync/tools/jack && ./run-jack-session.sh <name>"`,
+then re-brief with role, milestone and open issue). Sessions were left running, not killed, so no
+context is lost; they were 125–136h old at pause and that age keeps growing, so a context-death on
+one of them is the likeliest thing to find on resumption.
