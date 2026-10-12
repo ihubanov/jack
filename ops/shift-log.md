@@ -5453,3 +5453,57 @@ already read the reference from using what it learned, and it does not inspect t
 gets written. `ip-provenance` checks provenance rows, not what an agent actually read. The CI job
 proves the guard's logic and the exec bits; it does not prove the hook is *wired* in whatever
 claude-local build is installed — that wiring was verified by hand today and is not yet gated.
+
+## 2026-10-12 — Anthropic-trace sweep dispatched; jack made runnable from any shell
+
+Operator: *"we don't want anthropic trace in jack"*, and separately `jack` still failed for them
+interactively after an rc fix. Both addressed.
+
+**`jack` now runs from any shell, with no rc state.** `crates/jack-provider/src/wire.rs:38`
+`base_url_from_env()` is the ONLY base-url resolver in non-test code — no file, no flag, no
+`JACK_*` name. A shell rc therefore cannot be relied on: every shell running on the box predates
+any rc edit, and `/proc/<pid>/environ` cannot even tell you whether a running shell re-sourced
+(it shows the env at exec time only — my earlier "no live shell has it" was weaker evidence than
+I presented it as). So the endpoint now sits in front of the binary: `~/.local/bin/jack` is a
+launcher, the ELF moved to `~/.local/libexec/jack-bin`. Controls, all four run:
+raw binary + near-empty env → the operator's exact error, rc=1 (proves the perturbation lands);
+launcher + near-empty env → PONG; launcher + those vars unset → PONG; explicit
+`ANTHROPIC_BASE_URL` passed in → hits *that* URL, so the launcher never overrides the caller.
+STOPGAP, and it rots two ways: the release `install.sh` writes `~/.local/bin/jack` and will
+clobber it, and it must be deleted once #127 lands. Both recorded in the launcher's header.
+`~/jack-releases/run-jack-tests.sh` patched to follow the launcher to the real ELF — otherwise
+the linkage/size checks would have silently graded the wrapper.
+
+**The config defect is sharper than "no config surface".** `crates/jack-config/src/lib.rs:119`
+`first_set` implements the plan §4.4 chain `JACK_*`→`CLAUDE_*`→`ANTHROPIC_*`, documented at
+`:15-16`, tested at `:251-270`, green in CI — and
+`grep -rn first_set --include=*.rs crates/ | grep -v jack-config/src/lib.rs` returns nothing.
+**Zero callers.** A tested function nothing calls: the vacuous-pass family again, this time
+swallowing an entire config design. Four live sites read vendor names directly (`wire.rs:39`,
+`wire.rs:93`, `turn.rs:393`, `interactive.rs:105`); `JACK_BASE_URL` appears nowhere.
+
+**Trace inventory, and the line that matters.** 105 tracked files mention `anthropic`
+case-insensitively (49 md, 16 rs, 14 json, 6 txt, 6 sh, 6 py, 3 log, 2 toml, 3 NOTICE). Most are
+legitimate. A blanket removal would break the product, so every issue carries an authoritative
+keep-list: the `anthropic-version`/`anthropic-beta` headers and `/v1/messages` path are the
+protocol the local gateway speaks; `egress.rs` mentions exist to REFUSE Anthropic hosts; `NOTICE:21`
+is a correct interop statement; spec/provenance rows are required by plan §2.
+
+Filed and dispatched, one per session: **#127** config surface (jack-core, blocker),
+**#128** TUI paints-then-dies (jack-tui), **#129** `system: null` identity vacuum (jack-spec,
+blocker), **#130** trace-gate script (jack-tools), **#131** triage doc + CI job (architect).
+Each carries its evidence, a gate that must be SHOWN FAILING first, and a non-coverage sentence.
+On #129 the brief states explicitly that the "I'm Claude" sentence is the model's default, not a
+string in the tree — a session that greps for it will find nothing and could wrongly close it.
+
+**Supervision defect worth keeping.** `herdr pane run` sent all five briefs and all five sat
+**unsubmitted** as `[Pasted text #2]`: long text is taken as a bracketed paste, so the trailing
+newline joins the paste instead of submitting. The fleet read `idle` and the board read 6 open —
+both consistent with work having started. Only reading a pane's input box showed otherwise.
+Fixed with an explicit `herdr pane send-keys <pane> enter`; all five then went `working`.
+Dispatch is not evidence of dispatch: verify the input box, not the send's exit code.
+
+**Non-coverage.** Nothing is fixed by this entry — five issues are open and assigned, zero MRs.
+The launcher makes `jack` runnable; it does not give Jack a config surface, and it masks #127 from
+anyone who only ever runs `jack`. The identity work, once done, will prove what Jack SENDS and
+cannot prove what a model replies. #112 stays held on the two operator-only decisions.
