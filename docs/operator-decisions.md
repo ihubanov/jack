@@ -21,7 +21,7 @@ showing closed questions as open.
 | **#118 — rollups?** | **KEEP** committed + drift-checked (mechanism proven; de-committing UNTESTED; the merge-driver alternative eliminated by measurement, **!205**) | 2026-10-09 | `ip-provenance-report` drift job |
 | **`--name` / `--add-dir`** | **KEEP as-is** | 2026-10-12 | operator ruling; generic flag names are not borrowed branding. The `--no-guardrails` precedent covers distinctive/branded names, not ordinary words |
 | **`--dangerously-skip-permissions`** | **REMOVE it. Jack's own flag is `--no-guardrails`** | 2026-10-12 | operator ruling; a deliberate divergence from captured reference parity — `conformance/fixtures/core/cli-help.txt:13,20` and `docs/spec/core/cli-surface.md:66,73` change with it |
-| **where development lives** | **GitLab stays the development home; GitHub receives a fresh export PER RELEASE** | 2026-10-12 | operator ruling; supersedes the earlier "move everything" choice once the history constraint was measured |
+| **where development lives** | **GitLab stays the development home; GitHub is kept CONTINUOUSLY CURRENT with a fresh export on every green `main`** | 2026-10-12 | operator ruling; supersedes BOTH the earlier "move everything" choice and the same-day "per release" cadence — the operator wants to build from latest, not from the last tag |
 | **beast / beast-sage scope** | **CORE of Jack — not deferrable, not optional; ships in the public repo** | 2026-10-12 | operator ruling; closes the open question at `JACK_REWRITE_PLAN.md:375`; `jack-beast` is already absent from `ops/publish-exclude.txt`, so it ships today — this makes that deliberate rather than incidental |
 | **#139 — M8 evidence on a version bump?** | **A version-string-only bump does NOT invalidate the M8 clean-container PASS** — advance `gate_sha` by ruling, NO re-run | 2026-10-12 | operator ruling; `docs/gates/m8-clean-container-gate.evidence`. The exemption is on the container-gate **assertions** (installs / no-toolchain / the `-p` nonce turn), which the version string cannot change — NOT on byte-identity: the version IS compiled in, so the shipped bytes differ (a stated compromise). Also motivated by the no-local-builds rule: the v0.2.0 artifact can only come from CI, whose `build` job is blocked by this very lint check |
 | **`ops/shift-log.md`** | **EXCLUDE** from the publish surface | 2026-10-09 | in `ops/publish-exclude.txt`; the gate enforces |
@@ -46,27 +46,45 @@ is built.**
 
 ---
 
-### Development stays on GitLab; GitHub gets a release snapshot — ruled 2026-10-12
+### Development stays on GitLab; GitHub is kept continuously current — ruled 2026-10-12
 
 > *"maybe better would be to keep develop on GitLab and push to GitHub on new version?"*
+> *"I was more like thinking of using GitLab for my personal development... but keep it up to date
+> with GitHub, so I always build on latest version"*
 
-**Yes, and this supersedes the earlier "move everything" answer.** That answer was given before the
-history constraint was measured; once it was, the operator changed it themselves.
+Two rulings on the same day, and the **second amends the first**: the *place* was settled (GitLab
+develops, GitHub publishes) and then the *cadence* changed. **Per release is dead; the target is
+continuously current.** The reason is the operator's own: they build from GitHub, so a snapshot that
+is one tag old is a snapshot of the wrong thing.
 
 **The shape:**
 
 | | |
 |---|---|
 | **GitLab** (internal) | the development home — the fleet, the board, the MRs, every correctness gate, `ops/jack_ops.py`, the guard hooks |
-| **GitHub** `ihubanov/jack` (private) | a published snapshot **per release**: a fresh export, tagged, with a binary attached. Testers read, build, download and file issues here |
+| **GitHub** `ihubanov/jack` (private) | kept current: a fresh export committed on top on **every green `main`**, tagged only when a release is cut. Testers read, build, download and file issues here |
 
-**Why this is better than migrating**, in one line each:
-- internal history can never travel, because every publish is a fresh export rather than a push of
-  this repository — the failure mode `ops/publish-push.sh` was written to prevent;
-- the fleet keeps its board, gates and tooling at zero migration cost;
-- "release cadence = publish cadence" is a rule nobody has to remember.
+**What does NOT change, and is the whole reason this is safe:** every publish is a **fresh export**
+(`ops/publish-export.sh`: `git archive HEAD` + prune) that has passed `ops/publish-gate.sh`
+*including the content scan*. It is never a push or mirror of this repository. Continuous sync
+changes **how often** that export is built, and nothing about what may be in it.
 
-**The two costs, stated so they are not discovered later:**
+**Why continuous rather than per release:**
+- the operator builds from GitHub — "latest" has to mean latest, not last tagged;
+- a manual publish step between merge and availability is a step that rots; nobody remembers it on
+  the fourth release;
+- a tester on `main` can report against the code we are actually working on, which makes their
+  reports worth mirroring.
+
+**What continuous cadence costs, and what pays for it:**
+
+| cost | what covers it |
+|---|---|
+| a leak merged to `main` reaches GitHub in minutes, with no human beat in between | the gate is **blocking**, and the content scan now reads the host at runtime (`00b73c5`). A refused sync leaves GitHub on the previous good tree and pings the operator |
+| the gate only catches **known** leak classes — an unknown one rides the automation | a **new-top-level-path tripwire**: a sync that would introduce a top-level path absent from the previously published tree is refused until it is reviewed. Cheap, and it covers the whole category (`internal/`, `secrets/`, `.env.d/`) rather than one string |
+| GitHub history becomes one commit per merged MR, not per release | that is an improvement for a tester: a readable diff per change instead of per version. Releases are still marked — by **tags**, not by being the only thing published |
+
+**The two costs that survive unchanged from the earlier ruling:**
 1. **Tester issues land on GitHub while work happens on GitLab.** Somebody must triage and mirror the
    real ones onto the board. Automate it or own it deliberately; an unwatched tracker is worse than
    no tracker.
@@ -74,8 +92,16 @@ history constraint was measured; once it was, the operator changed it themselves
    nowhere to flow back to. If that becomes wanted, it needs a decided answer — it does not have one
    today, and "testers only" is the current scope.
 
+**Hard rules for the sync, so they are not re-litigated per implementation:**
+- **never** `git push --mirror`, never a branch push of this repo, never `--force` on the target;
+- the sync commit's parent **must** be GitHub's current tip — if the tip is not the last commit this
+  tool pushed (a human committed there), **refuse**, do not force;
+- **idempotent**: if the fresh export is byte-identical to the published tip's tree, do nothing and
+  exit clean — a per-merge trigger must not manufacture empty commits;
+- the internal source sha goes in the **local ledger, not the published commit message**.
+
 **Already done:** `ihubanov/jack` is seeded (private, one commit, 468 files, verified clean —
-no excluded paths, zero hits for the internal host or domain).
+no excluded paths, zero hits for the internal host or domain). The sync mechanism itself is **#151**.
 
 ### #112 is PARKED, not pending — 2026-10-12
 
