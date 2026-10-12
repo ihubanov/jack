@@ -254,6 +254,42 @@ do_self_test() {
     ok "clone-back: zero hits for the internal host or domain"
   fi
 
+  # --- BEHAVIOURAL push-path: ENTER the push, move the target ref under us, assert it is REJECTED ---
+  # The ledger/author checks are satisfied here (we sit on the seed), so this case actually REACHES
+  # the push — the old check short-circuited before it and passed because nothing ran. A pre-receive
+  # hook advances the branch while we push; git refuses the update rather than clobber the moved ref,
+  # and the tip stays put. It asserts a REJECTED push does not overwrite. NB the force SPELLING
+  # (a '+' refspec, --force, …) is caught by the static scan, NOT here — a forced push is rejected by
+  # the same stale-info guard, so this case cannot distinguish it.
+  git init -q --bare "$tmp/bp.git"
+  ( cd "$src" && "$src/ops/publish-push.sh" "$tmp/bp.git" ) >/dev/null 2>&1
+  printf 'bp-change\n' >> "$src/README.md"
+  git -C "$src" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A
+  git -C "$src" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m bp-change
+  cat > "$tmp/bp.git/hooks/pre-receive" <<'HOOK'
+#!/usr/bin/env bash
+export GIT_AUTHOR_NAME=c GIT_AUTHOR_EMAIL=c@c GIT_COMMITTER_NAME=c GIT_COMMITTER_EMAIL=c@c
+# The push runs in a quarantine that forbids ref writes; drop the guard so this hook can advance
+# the branch and make the incoming (plain) push non-fast-forward.
+unset GIT_QUARANTINE_PATH
+cur=$(git rev-parse refs/heads/main)
+new=$(git commit-tree "$(git rev-parse "${cur}^{tree}")" -p "$cur" -m concurrent)
+git update-ref refs/heads/main "$new"
+exit 0
+HOOK
+  chmod +x "$tmp/bp.git/hooks/pre-receive"
+  if out="$(cd "$src" && "$SYNC" "$tmp/bp.git" 2>&1)"; then
+    bad "push-path: expected the push to be REJECTED (non-fast-forward), but the sync SUCCEEDED: $out"
+  else
+    subj="$(git -C "$tmp/bp.git" log -1 --format=%s refs/heads/main)"
+    tip_after="$(git -C "$tmp/bp.git" rev-parse refs/heads/main)"
+    if [ "$subj" = "concurrent" ]; then
+      ok "push-path: the push path was ENTERED, the push was REJECTED, and the target tip is UNCHANGED (still the concurrent commit ${tip_after:0:12})"
+    else
+      bad "push-path: the target tip was OVERWRITTEN (subject '$subj') — something forced over it"
+    fi
+  fi
+
   # --- empty remote -> refuse, naming publish-push.sh ------------------------------------------
   git init -q --bare "$tmp/empty.git"
   if out="$(cd "$src" && "$SYNC" "$tmp/empty.git" 2>&1)"; then
@@ -334,17 +370,22 @@ do_self_test() {
     bad "no-force: the target tip moved — something was forced over the foreign commit"
   fi
 
-  # --- no --force anywhere (only real push COMMAND lines, not prose) ----------------------------
-  if grep -nE '^[[:space:]]*git[[:space:]].*\bpush\b' "$SELF" | grep -qE -- '(--force|[[:space:]]-f([[:space:]]|$))'; then
-    bad "no-force: a forced push exists: $(grep -nE '^[[:space:]]*git[[:space:]].*\bpush\b' "$SELF" | grep -E -- '--force|[[:space:]]-f' | head -1)"
+  # --- no push command can OVERWRITE — a force is a force by FLAG or by '+' REFSPEC --------------
+  # Pinned to the behaviour, not one spelling: `--force`, `--force-with-lease`, `--force-if-includes`,
+  # `-f`, and a leading `+` on ANY refspec are all the same operation. Scans real `git … push`
+  # command lines (not prose). This is the check a `+HEAD:refs/heads/main` must fail.
+  local push_re='^[[:space:]]*git[[:space:]].*\bpush\b'
+  local force_re='--force|--force-with-lease|--force-if-includes|(^|[[:space:]])-f([[:space:]]|$)|[[:space:]"]\+[A-Za-z0-9_./-]+'
+  if grep -nE "$push_re" "$SELF" | grep -qE -- "$force_re"; then
+    bad "no-force: a push that can OVERWRITE exists: $(grep -nE "$push_re" "$SELF" | grep -E -- "$force_re" | head -1)"
   else
-    ok "no-force: no --force/-f push command in the script"
+    ok "no-force: none of the $(grep -cE "$push_re" "$SELF") push command(s) can overwrite (no --force/-f/--force-with-lease/--force-if-includes, no leading '+' refspec)"
   fi
 
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: green+idempotent; empty/self-remote/content-scan/tripwire/foreign-commit all RED; nothing forced; no --force in the script."
+  echo "SELF-TEST PASS: green (one commit on top, parent == previous tip) + idempotent (commit count unchanged) + clone-back clean; empty/self-remote/content-scan/tripwire/foreign-commit all RED; the push path is ENTERED and a rejected push leaves the target tip unchanged; a static scan of every push command line finds none that can overwrite (no --force/-f/--force-with-lease/--force-if-includes, no leading '+' refspec)."
   exit 0
 }
 
