@@ -22,12 +22,28 @@ fn tmp(name: &str) -> std::path::PathBuf {
 fn read_reports_numbered_content_and_raw_data() {
     let path = tmp("read.txt");
     std::fs::write(&path, "alpha\nbravo\n").unwrap();
-    let (code, stdout, _) = jack(&[
+    let dir = std::env::temp_dir();
+    let dir = dir.to_str().unwrap();
+    let input = format!("{{\"file_path\":\"{}\"}}", path.display());
+
+    // WITHOUT `--add-dir`: the temp dir is OUTSIDE the process cwd, so the cross-tree read
+    // scope (#142) refuses it — the fail-first half. A permission bypass does not widen scope,
+    // so `--dangerously-skip-permissions` does not change this.
+    let (_code, denied, _) = jack(&[
+        "--dangerously-skip-permissions",
         "--invoke-tool",
         "Read",
         "--input",
-        &format!("{{\"file_path\":\"{}\"}}", path.display()),
+        &input,
     ]);
+    let v: serde_json::Value = serde_json::from_str(&denied).unwrap();
+    assert_eq!(
+        v["status"], "error",
+        "an out-of-scope read must be refused, not silently allowed: {denied}"
+    );
+
+    // WITH `--add-dir`: the same read succeeds — the positive control for the flag.
+    let (code, stdout, _) = jack(&["--invoke-tool", "Read", "--add-dir", dir, "--input", &input]);
     assert_eq!(code, Some(0));
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["status"], "ok");
