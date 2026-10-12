@@ -1,0 +1,14 @@
+# TUI parity keystroke script (#133) — the SMALLEST script that exposes the live defects.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# paint  -> wait for the composer to appear, snapshot the main UI
+# type   -> send literal keystrokes; the reference ECHOES them into the composer
+# submit -> Enter; the reference clears/echoes the composer
+# ctrl-c -> ^C; the reference EXITS on it
+#
+# The reference echoes, erases, uses the alternate screen and exits on Ctrl-C. Jack (before
+# this gate existed) did none of the first three.
+paint
+type hello world
+submit
+ctrl-c
