@@ -508,3 +508,34 @@ fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
     }
     best.map(|(_, path)| path)
 }
+
+/// `jack --dump-tools [--json]` (#140).
+///
+/// Print the **advertised model tool array**: the exact `{name, description, input_schema}`
+/// definitions the live turn sends to the model, built from the same `jack_tools::default_set()`
+/// plus the beast/SAGE tools ([`crate::sage::register`]). With `--json` the whole array is emitted
+/// as one JSON value; otherwise one tool name per line. This is the wire-side answer to "which
+/// tools can the model call", and the artifact that proves the SAGE kanban tools are advertised.
+pub fn dump_tools(json_out: bool) -> ExitCode {
+    let mut set = jack_tools::default_set();
+    crate::sage::register(&mut set);
+    let defs: Vec<Value> = set
+        .names()
+        .filter_map(|name| set.get(name))
+        .map(|tool| {
+            json!({
+                "name": tool.name(),
+                "description": tool.description(),
+                "input_schema": tool.schema(),
+            })
+        })
+        .collect();
+    if json_out {
+        println!("{}", Value::Array(defs));
+    } else {
+        for def in &defs {
+            println!("{}", def["name"].as_str().unwrap_or_default());
+        }
+    }
+    ExitCode::SUCCESS
+}
