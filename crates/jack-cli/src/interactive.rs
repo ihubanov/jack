@@ -61,7 +61,7 @@ pub async fn run_interactive(
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    // The live provider (ANTHROPIC_BASE_URL) — the session cannot run without one.
+    // The live provider (JACK_BASE_URL) — the session cannot run without one.
     let provider = match AnthropicWire::live_from_env() {
         Ok(provider) => provider,
         Err(err) => {
@@ -100,10 +100,7 @@ pub async fn run_interactive(
     };
     tools.extend(mcp_defs);
 
-    let model = model
-        .map(str::to_string)
-        .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
-        .unwrap_or_default();
+    let model = crate::resolve_model(model);
     let agent = Agent::new(
         Box::new(provider),
         AgentConfig {

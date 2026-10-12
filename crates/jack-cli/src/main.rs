@@ -27,6 +27,17 @@ use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
 mod dump;
+
+/// Resolve the model for a run (issue #127): the explicit `--model` wins, else the plan §4.4
+/// env chain `JACK_MODEL` → `CLAUDE_MODEL` → `ANTHROPIC_MODEL` (the vendor name is the documented
+/// legacy fallback), else the empty string (the adapter/gateway decides). Shared by the live
+/// `-p` turn and the interactive launch so the two paths cannot drift.
+fn resolve_model(explicit: Option<&str>) -> String {
+    explicit
+        .map(str::to_string)
+        .or_else(|| jack_config::env_first_set(jack_config::MODEL_KEYS))
+        .unwrap_or_default()
+}
 // The beast/SAGE surface (#103): the observed `remember_fact` record tool + the recall surface,
 // both over jack-beast's client seam (#93).
 mod sage;
@@ -543,5 +554,36 @@ fn render_option(flag: &str) -> String {
         "--output-format" => "--output-format <format>".into(),
         "--input-format" => "--input-format <format>".into(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod resolve_model_tests {
+    use super::resolve_model;
+
+    /// Locks the plan §4.4 precedence for the model name (#127): explicit `--model` wins; else
+    /// `JACK_MODEL` → `CLAUDE_MODEL` → `ANTHROPIC_MODEL`; else empty. This unit test binary is the
+    /// ONLY place that touches these process-global vars, so it cannot race a sibling test.
+    #[test]
+    fn model_resolution_prefers_jack_then_falls_back_to_the_vendor_name() {
+        for k in ["JACK_MODEL", "CLAUDE_MODEL", "ANTHROPIC_MODEL"] {
+            std::env::remove_var(k);
+        }
+        // explicit wins over everything.
+        std::env::set_var("JACK_MODEL", "from-jack");
+        assert_eq!(resolve_model(Some("explicit")), "explicit");
+        // JACK_MODEL primary.
+        assert_eq!(resolve_model(None), "from-jack");
+        // CLAUDE_MODEL is the second fallback.
+        std::env::remove_var("JACK_MODEL");
+        std::env::set_var("CLAUDE_MODEL", "from-claude");
+        assert_eq!(resolve_model(None), "from-claude");
+        // ANTHROPIC_MODEL is the documented LAST fallback.
+        std::env::remove_var("CLAUDE_MODEL");
+        std::env::set_var("ANTHROPIC_MODEL", "from-anthropic");
+        assert_eq!(resolve_model(None), "from-anthropic");
+        // nothing set → empty (the gateway decides).
+        std::env::remove_var("ANTHROPIC_MODEL");
+        assert_eq!(resolve_model(None), "");
     }
 }

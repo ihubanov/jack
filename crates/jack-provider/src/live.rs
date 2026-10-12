@@ -1,7 +1,8 @@
 //! The **live HTTP transport** for [`AnthropicWire`](crate::AnthropicWire) (issue #27; plan §6.1).
 //!
 //! [`ReqwestTransport`] implements [`Transport`] over `reqwest` + `rustls`, so the adapter
-//! streams a real turn against the gateway at `ANTHROPIC_BASE_URL`.
+//! streams a real turn against the gateway at `JACK_BASE_URL` (the plan §4.4 chain; the legacy
+//! `ANTHROPIC_BASE_URL` still resolves — issue #127).
 //!
 //! ## Why a dedicated thread
 //!
@@ -110,7 +111,8 @@ impl Transport for ReqwestTransport {
 }
 
 impl AnthropicWire {
-    /// Build the live provider: `ANTHROPIC_BASE_URL` plus a real `reqwest`+`rustls` transport.
+    /// Build the live provider: the `JACK_BASE_URL` chain (plan §4.4) plus a real
+    /// `reqwest`+`rustls` transport.
     ///
     /// This is the **startup preconnect** call site of the client-level egress guard (#102): when
     /// the base URL is denylisted, the observed short-form refusal

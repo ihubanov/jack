@@ -67,7 +67,7 @@ fn context() -> Option<Context> {
         eprintln!("error: HOME is not set");
         return None;
     };
-    let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let config_dir = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
     let config_home = resolve_config_home(config_dir.as_deref(), &home);
     let layers = SettingsLayers::resolve(&cwd, &config_home);
     Some(Context {
