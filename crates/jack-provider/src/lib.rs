@@ -7,7 +7,8 @@
 //! the vanilla behavior. The core reads the quirks and compensates (plan §5).
 //!
 //! This crate is the **seam**, not an implementation: at M1 it gains the
-//! `anthropic-wire` adapter that speaks to the local gateway via `ANTHROPIC_BASE_URL`.
+//! `anthropic-wire` adapter that speaks to the local gateway via `JACK_BASE_URL` (the plan §4.4
+//! chain; `ANTHROPIC_BASE_URL` is the documented legacy fallback, issue #127).
 //!
 //! ## Clean-room note
 //!

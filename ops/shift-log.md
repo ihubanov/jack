@@ -5507,3 +5507,65 @@ Dispatch is not evidence of dispatch: verify the input box, not the send's exit 
 The launcher makes `jack` runnable; it does not give Jack a config surface, and it masks #127 from
 anyone who only ever runs `jack`. The identity work, once done, will prove what Jack SENDS and
 cannot prove what a model replies. #112 stays held on the two operator-only decisions.
+
+## 2026-10-12 (later) — M5 RE-OPENED: the suite was measuring the wrong surface
+
+Operator: *"I thought as part of the entire development you were monitoring the dev sessions and
+testing the TUI interactive mode as well"*, and *"We want a working solution... not some demo...
+Need complete claude-local functionality."* Both land. M5 re-opened on their instruction.
+
+**My failure, stated plainly.** I graded commits, MRs, pipelines and closed issues. Every local
+sweep used `jack -p` one-shot turns. I never started the interactive TUI and typed into it, and I
+signed off M0 as "verified on artifacts" on that basis. The artifacts were real; the inference that
+they meant the program works was mine and it was wrong.
+
+**The tool to catch it was in-tree the whole time.** `conformance/tools/capture_tui.py:110`
+allocates a pty and sets the window size. It was built to observe the REFERENCE TUI and record
+fixtures, and was never once pointed at Jack and diffed against those captures. I spent this
+afternoon writing `tui_repro.py` from scratch, reinventing it aimed the other way. That is the
+single most useful finding of the day and it is an indictment of the supervision, not the fleet.
+
+**Why the suite could not have caught it — the closed loop.** 50 sites in non-test code are
+deliberately stubbed `not observed` / `held` / `not implemented`, including the quit key and
+`Ctrl-C` (`crates/jack-tui/src/keymap.rs:17,39`, both → `None`). 15 of 40 conformance cases are
+`pending` and have never run. No slash-command dispatch exists at all
+(`stream_json.rs:104` initialises `slash_commands: Vec::new()`; nothing fills or consults it, so
+`/quit` reaches the model as text). "Not observed" became licence not to implement, and the gates
+then tested only what was implemented. A loop in that shape cannot fail for a missing behaviour,
+which is how a milestone literally named "TUI parity" closed green.
+
+**Both of these are true at the same time, measured today against the shipped binary:**
+`25 active passed, 15 pending, 0 failing  == conformance: OK ==` and the TUI cannot echo a
+keystroke. They are not in tension; they are the same fact.
+
+**Measured TUI state** (`~/jack-releases/verify-tui.py`): echo FAIL (11 keys → 0 bytes), erase FAIL
+(`ESC[K`=0, `ESC[2K`=0 against 119 cursor moves), alt-screen FAIL (`ESC[?1049h` absent), StopReason
+FAIL (`EndTurn` written at row 40), turn-completed PASS, `Ctrl-C` exits PASS. Four of six fail.
+`Ctrl-C` working at all proves the TUI is NOT in raw mode — it disables ECHO intending to draw
+keystrokes itself and then draws nothing, which locates the bug in the composer's draw path and
+rules out key reading (the wire capture shows `hello world` arriving intact).
+
+Filed under the re-opened M5: **#133** parity gate — point `capture_tui.py` at Jack and diff the
+rendered grid against the reference captures, required to FAIL on today's binary and PASS on the
+reference; **#134** define "complete" — turn the 50 stubs, 15 pending cases and the absent
+slash-command dispatch into user-facing capability statements, ranked. #128 and #132 attached to M5.
+
+**Escalated, not decided.** Plan §2 (reproduce only observed behaviour) is right for wire fidelity
+and is exactly what produced a program you cannot type into. Proposed to the operator: for
+user-facing behaviour, invert it — if a user cannot do the thing it is a defect whether or not the
+reference was observed doing it. #134 forbids the architect from amending §2 until the operator
+rules, and requires each dependent gap flagged.
+
+**Also today.** A detached watcher (`~/jack-releases/watch-tui-fix.py`, pid noted in the log) polls
+for a new `build` on main, runs the verifier against that artifact, installs it only on a full pass,
+and pings the operator with a verdict either way. It nearly fired a false ping: state was seeded
+`f5bead8` while GitLab reports `f5bead8c`, so it classed the installed build as new — now compares
+by prefix. The verifier itself shipped a vacuous pass first (the `EndTurn` check against a bogus
+endpoint, where no turn completes and nothing can leak); it now runs a real turn and asserts the
+turn happened.
+
+**Non-coverage.** Nothing above fixes the TUI. M5 is open with four issues and no merged parity
+gate. The verifier is byte-level: it proves what the TUI emits, not that it renders correctly in
+any emulator, and covers neither resize, scrollback, wide/CJK characters, nor slash commands — a
+passing ping will mean "usable", never "complete". #112 remains held, now on a third ground
+(parity unmeasured) in addition to the LICENCE pick and the publish decision.

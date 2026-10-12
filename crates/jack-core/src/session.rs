@@ -109,10 +109,11 @@ impl SessionStore {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-        let jack = std::env::var("JACK_CONFIG_DIR").ok();
-        let claude = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        // `JACK_CONFIG_DIR` → `CLAUDE_CONFIG_DIR` via the shared chain (plan §4.4); the winner
+        // feeds `resolve_home`, which owns the `$HOME/.claude-local` default.
+        let config_dir = jack_config::env_first_set(jack_config::CONFIG_DIR_KEYS);
         Ok(Self::new(
-            resolve_home(jack.as_deref(), claude.as_deref(), &home),
+            resolve_home(config_dir.as_deref(), None, &home),
             cwd.into(),
         ))
     }

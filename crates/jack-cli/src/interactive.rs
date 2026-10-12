@@ -229,10 +229,7 @@ pub async fn run_interactive(
     };
     tools.extend(mcp_defs);
 
-    let model = model
-        .map(str::to_string)
-        .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
-        .unwrap_or_default();
+    let model = crate::resolve_model(model);
     let agent = Agent::new(
         Box::new(provider),
         AgentConfig {
