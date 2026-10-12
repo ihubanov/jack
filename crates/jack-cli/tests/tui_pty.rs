@@ -318,6 +318,14 @@ impl Session {
         self.grid.lock().unwrap().composer_row()
     }
 
+    /// A grid row whose content is exactly `REPLY` (inside the transcript pane's borders, with no
+    /// residue of an overwritten line) — the assistant's reply rendered *readably*.
+    fn has_clean_reply(&self) -> bool {
+        self.grid_text()
+            .lines()
+            .any(|l| l.trim_matches(|c| c == '\u{2502}' || c == ' ') == REPLY)
+    }
+
     /// The pty's line settings `(iflag, lflag)` — what the slave (jack) left them as.
     fn line_flags(&self) -> Option<(libc::tcflag_t, libc::tcflag_t)> {
         let mut tio: libc::termios = unsafe { std::mem::zeroed() };
@@ -559,9 +567,12 @@ fn gate7_assistant_reply_is_rendered() {
     sess.send(b"hi");
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
+                      // "Never rendered" in the operator's terminal meant UNREADABLE: the reply was drawn but glued
+                      // to the residue of the line it overwrote. Assert a *clean* reply row — the reply present with
+                      // nothing else on that row.
     assert!(
-        sess.wait_for(25, |s| s.grid_text().contains(REPLY)),
-        "the assistant's reply was never rendered; grid:\n{}",
+        sess.wait_for(25, |s| s.has_clean_reply()),
+        "the assistant's reply did not render cleanly (residue on its row?); grid:\n{}",
         sess.grid_text()
     );
 }
