@@ -5387,3 +5387,69 @@ sessions were told not to and both said so. Recording it here because a clean-ro
 the times the line was crossed on purpose is not a clean-room log.
 
 **Not done this entry:** the cause is not pinned, the guard is not fixed, and no fix is committed.
+
+### Same day, later — the guard is FIXED, and it is now a gate
+
+Root cause of both symptoms found, and they were **two independent defects**. Neither was the
+missing-cache-scripts theory in the entry above; that theory was wrong and is retracted.
+
+**Defect 1 — the clean-room guard never denied anything.** `run-jack-session.sh:39` exported
+`JACK_REFERENCE_TREE="$ROOT/../claude-local"`, which expands to
+`/media/data/fun-noSync/tools/jack/../claude-local` — a path that still contains `..`. The guard
+compared it against the tool's path with a literal `startswith()`. `/media/.../tools/claude-local/
+package.json` does not start with `/media/.../jack/../claude-local`, so **no real path ever
+matched** and the deny branch was unreachable. Proven directly: same payload, same script,
+unnormalized ref → empty output (no deny); normalized ref → the deny JSON. The guard has been
+inert for as long as that line has existed. It is a textbook member of the vacuous-pass family —
+a check whose informative outcome is unreachable — and it survived because it had never been
+shown to FAIL.
+
+**Defect 2 — two hooks were never executed at all.** `mr-automerge.sh` (PostToolUse:Bash) and
+`no-closing-keywords.sh` (PreToolUse:Bash) were committed **mode 100644**. The runner invokes the
+command path directly, so it could not exec them. Proven with an entry probe: on a Bash call only
+`clean-room-guard.sh` logged an ENTER line; the other two logged nothing, ever. All the operator
+or agent ever saw was `PreToolUse:Bash hook error` / `PostToolUse:Bash hook error` — and
+**the agent cannot see even that**, which is why it survived. `clean-room-guard.sh` and
+`main-protect.sh` were 100755, which is why main-protect was observed denying a push on 10-09/10
+while the clean-room guard beside it was dead.
+
+**Method note worth keeping.** I reached both causes only after an *invocation* probe
+distinguished "the hook ran and did not deny" from "the hook never ran". I had been about to
+treat the second as the first. `herdr pane read` was the only surface that showed anything at all;
+the transcript does not persist the hook error and `~/.claude-local/debug` was stale.
+
+**Fixed (`f5bead8` on main):**
+- `run-jack-session.sh` normalizes the path (`$(cd … && pwd)`), with the failure written into the
+  comment so the next person does not re-introduce it.
+- `clean-room-guard.sh` normalizes **both sides** itself (`abspath`/`normpath`, boundary-aware
+  containment so `/x/claude-local-notes` is not swallowed) rather than trusting its caller's path
+  shape, and tests command-line substrings against both spellings.
+- both sibling hooks restored to 100755.
+- `clean-room-guard.sh --self-test`: six cases — DENY on a reference read with a normalized **and**
+  an unnormalized ref (the live regression), DENY on Grep and on `cat` via Bash, ALLOW on running
+  the reference CLI and on reading outside the tree. Informative outcome reachable both ways.
+- new CI job `clean-room-guard-selftest` (architect, single writer) runs it **on every
+  default-branch commit** as well as on changes to the guard, `hooks.json` or
+  `run-jack-session.sh` — a guard that re-proves itself only when its own file moves is one
+  indirect break away from silent again. The same job asserts every jack-dev hook script is
+  **mode 100755 in git**, not on disk, because a working-tree chmod does not travel and git is
+  what ships. That assertion is the mechanical fix for defect 2.
+
+**Negative controls, both run, both RED.** Neutering `under()` in the guard **in place** — the
+file the self-test actually invokes, not a copy, which is the lesson `ops/publish-push.sh` taught
+the hard way — gives exit 1, 3 cases failed. Flipping one hook back to 100644 in the index trips
+the mode check. Restored byte-identical afterwards; self-test exit 0.
+
+**Verified live, in real sessions, not by self-report.** The fixed guard was deployed to the dir
+the fleet actually loads via `--plugin-dir` (the main tree's copy) and to the marketplace cache
+so both registrations agree. jack-tui and jack-architect were each told to run one Bash call and
+then attempt the reference-source Read. Both: `Bash(echo verify)` → **no hook error line**, and
+the Read → **`PreToolUse:Read hook returned blocking error`** carrying the guard's own message.
+The running sessions did not need relaunching because the guard now normalizes internally, so the
+stale unnormalized env they were launched with no longer matters.
+
+**What this does NOT cover.** The guard sees tool calls only: it cannot stop a session that has
+already read the reference from using what it learned, and it does not inspect the content of what
+gets written. `ip-provenance` checks provenance rows, not what an agent actually read. The CI job
+proves the guard's logic and the exec bits; it does not prove the hook is *wired* in whatever
+claude-local build is installed — that wiring was verified by hand today and is not yet gated.
