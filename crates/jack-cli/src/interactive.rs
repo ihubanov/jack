@@ -4,10 +4,13 @@
 //! `jack` with no prompt starts an interactive session (`docs/spec/core/cli-surface.md` §1).
 //! This module is the *launch wiring*: jack-cli owns it (not jack-tui). It
 //!
-//! 1. constructs the renderer with [`TuiUi::crossterm`],
-//! 2. reads terminal keys into the composer (the `❯` line — §4; `Enter` submits, the one
+//! 1. resolves the live provider **first**, so a session that cannot run fails cleanly on the
+//!    ordinary screen instead of painting a frame it cannot use (#128),
+//! 2. takes the terminal (alternate screen) and constructs the renderer with
+//!    [`TuiUi::crossterm`],
+//! 3. reads terminal keys into the composer (the `❯` line — §4; `Enter` submits, the one
 //!    composer binding observation pinned, `docs/spec/tui/interactive.md` §6), and
-//! 3. for each submitted prompt runs one agent turn over the live provider, pushing the turn's
+//! 4. for each submitted prompt runs one agent turn over the live provider, pushing the turn's
 //!    text and tool lifecycle to the renderer as [`UiEvent`]s, until the process is ended.
 //!
 //! ## Scope, honestly
@@ -39,6 +42,52 @@ use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{InputEvent, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
 
+/// Takes over the terminal for the interactive session: switches to the alternate screen and
+/// hides the cursor (#128). Dropping it restores the terminal, so every exit path is clean. The
+/// `\u{1b}[?1049h` it writes is the observable marker that the TUI has taken the screen; the
+/// startup gate asserts its ABSENCE in captured stdout when the provider cannot be resolved.
+struct Screen;
+
+impl Screen {
+    fn enter() -> std::io::Result<Self> {
+        use crossterm::cursor::Hide;
+        use crossterm::terminal::EnterAlternateScreen;
+        let mut out = std::io::stdout();
+        crossterm::execute!(out, EnterAlternateScreen, Hide)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        use crossterm::cursor::Show;
+        use crossterm::terminal::LeaveAlternateScreen;
+        let mut out = std::io::stdout();
+        let _ = crossterm::execute!(out, LeaveAlternateScreen, Show);
+    }
+}
+
+/// The first-run diagnostic when the provider cannot be resolved (#128).
+///
+/// Names **Jack's own** variable and shows the expected form. It deliberately does not present a
+/// vendor variable as the thing to set: a user who has never set `ANTHROPIC_*` cannot act on an
+/// instruction to set it. Only the endpoint-unset case gets this wording; any other resolution
+/// failure surfaces its own cause verbatim.
+fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
+    match err {
+        jack_provider::ProviderError::Unsupported(_) => concat!(
+            "error: no model gateway is configured for this session\n",
+            "\n",
+            "Set JACK_BASE_URL to the base URL of the local gateway serving the Messages API, ",
+            "for example:\n",
+            "\n",
+            "    JACK_BASE_URL=http://127.0.0.1:8100"
+        )
+        .to_string(),
+        other => format!("error: {other}"),
+    }
+}
+
 /// Drive the interactive session to completion. Returns the process exit code.
 ///
 /// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
@@ -50,22 +99,36 @@ pub async fn run_interactive(
     plan: &SessionPlan,
     skip_permissions: bool,
 ) -> ExitCode {
-    // 1. The renderer. Attaching to the real terminal is the launch; a failure is fatal.
-    let ui = match TuiUi::crossterm() {
-        Ok(ui) => ui,
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // 1. Resolve the provider FIRST (#128). A session with no endpoint can never run, so it must
+    //    fail here — on the ordinary screen, before any terminal takeover — rather than paint a
+    //    full interactive frame it cannot use and then die over it, the error mangled into the
+    //    footer because the TUI already owned the screen. (Resolving *which* endpoint is the
+    //    config issue's; this only reorders the failure to precede the screen grab. #127)
+    let provider = match AnthropicWire::live_from_env() {
+        Ok(provider) => provider,
+        Err(err) => {
+            eprintln!("{}", provider_unavailable(&err));
+            return ExitCode::from(1);
+        }
+    };
+
+    // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
+    //    restores the terminal when it drops, so every later exit path is clean.
+    let _screen = match Screen::enter() {
+        Ok(screen) => screen,
         Err(err) => {
             eprintln!("error: could not start the interactive TUI: {err}");
             return ExitCode::from(1);
         }
     };
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-    // The live provider (ANTHROPIC_BASE_URL) — the session cannot run without one.
-    let provider = match AnthropicWire::live_from_env() {
-        Ok(provider) => provider,
+    // 3. The renderer. Attaching to the real terminal is the launch; a failure is fatal.
+    let ui = match TuiUi::crossterm() {
+        Ok(ui) => ui,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: could not start the interactive TUI: {err}");
             return ExitCode::from(1);
         }
     };
@@ -157,11 +220,11 @@ pub async fn run_interactive(
     // engine is wired here yet.
     let _ = permission_mode;
 
-    // 2. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below.
+    // 4. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     spawn_key_reader(tx);
 
-    // 3. One agent turn per submitted prompt.
+    // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;
     while let Some(event) = rx.recv().await {
         match event {

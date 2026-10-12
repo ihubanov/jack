@@ -31,3 +31,5 @@ __pycache__/
 
 # Raw gate output — unredacted, may carry internal identifiers. NOT committed; public evidence is published redacted under docs/evidence/.
 conformance/out/
+# Local disk-backed build dir (TMPDIR is a small tmpfs) — never committed.
+.tmp-build/
