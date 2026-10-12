@@ -59,12 +59,20 @@ pub struct TuiUi<B: Backend> {
     input_queue: Mutex<VecDeque<InputEvent>>,
     /// The `❯` cursor position on the open permission dialog (1-based); #77 moves it.
     dialog_selected: Mutex<usize>,
+    /// The composer line (the text after `❯ ` on the input row). The interactive key reader
+    /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
+    composer: Mutex<String>,
 }
 
 impl<B: Backend> TuiUi<B> {
     /// A renderer drawing to `backend`.
     pub fn new(backend: B) -> Self {
-        let terminal = Terminal::new(backend).expect("terminal init");
+        let mut terminal = Terminal::new(backend).expect("terminal init");
+        // Erase before the first write (#132): ratatui's first `draw` diffs against a default
+        // buffer and skips blank cells, so any content already on the primary screen (the shell
+        // prompt) survives — the character-interleaving the operator saw. `clear()` forces a full
+        // repaint of every cell, so the frame starts from a known-blank surface.
+        let _ = terminal.clear();
         let ui = Self {
             terminal: Mutex::new(terminal),
             transcript: Mutex::new(Vec::new()),
@@ -74,6 +82,7 @@ impl<B: Backend> TuiUi<B> {
             scripted_decisions: Mutex::new(VecDeque::new()),
             input_queue: Mutex::new(VecDeque::new()),
             dialog_selected: Mutex::new(1),
+            composer: Mutex::new(String::new()),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -81,6 +90,13 @@ impl<B: Backend> TuiUi<B> {
         // on absence because nothing was ever drawn.)
         ui.draw();
         ui
+    }
+
+    /// Replace the composer line and redraw (#132) — the key reader calls this on every edit so
+    /// the user sees what they type. Passing an empty string clears the composer (on submit).
+    pub fn set_composer(&self, text: impl Into<String>) {
+        *self.composer.lock().unwrap() = text.into();
+        self.draw();
     }
 
     /// Queue an answer for the next [`Ui::request_permission`] call (see the field docs).
@@ -207,6 +223,7 @@ impl<B: Backend> TuiUi<B> {
         let status = self.status.lock().unwrap().clone();
         let dialog = self.pending_dialog.lock().unwrap().clone();
         let selected = *self.dialog_selected.lock().unwrap();
+        let composer = self.composer.lock().unwrap().clone();
         let _ = term.draw(|f| {
             // Panes: transcript (fills), the composer `❯` line, and a status row (§4).
             let chunks = Layout::vertical([
@@ -219,13 +236,18 @@ impl<B: Backend> TuiUi<B> {
                 .wrap(Wrap { trim: false })
                 .block(Block::bordered().title("jack"));
             f.render_widget(body, chunks[0]);
-            // The composer prompt on its OWN row with the input area after the chevron (spec §4).
-            // ratatui's draw is a *diff* against the previous buffer and skips blank cells, so a
-            // plain ASCII space after `❯` is never emitted (the row glued to the status as
-            // "❯?…"). Styling the prompt span gives that space cell a non-default style, so the
-            // diff writes it and the wire carries a real `"❯ "` (chevron + U+0020) — the needle.
+            // The composer prompt on its OWN row, followed by the live composer text (#132): the
+            // user must see what they type. ratatui's draw is a *diff* against the previous buffer
+            // and skips blank cells, so a plain ASCII space after `❯` is never emitted (the row
+            // glued to the status as "❯?…"). Styling the prompt span gives that space cell a
+            // non-default style, so the diff writes it and the wire carries a real `"❯ "` (chevron
+            // + U+0020) — the M5 liveness needle. The composer text is a second span so it redraws
+            // as it grows/shrinks (and vacated cells are cleared by the diff).
             f.render_widget(
-                Paragraph::new("\u{276f} ").style(Style::default().fg(Color::Green)),
+                Paragraph::new(Line::from(vec![
+                    Span::styled("\u{276f} ", Style::default().fg(Color::Green)),
+                    Span::raw(composer),
+                ])),
                 chunks[1],
             );
             // Status row: the shortcuts hint + the effort token (§4; token is #76's status widget).
@@ -326,7 +348,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             UiEvent::Notice { message, .. } => self.push_line(format!("[note] {message}")),
             UiEvent::Error { message } => self.push_line(format!("[error] {message}")),
             UiEvent::TurnFinished { stop_reason, .. } => {
-                self.set_status(format!("{stop_reason:?}"));
+                // The display mapping, never the Debug form (#132): the status row showed the
+                // literal `EndTurn` because this used `{stop_reason:?}`.
+                self.set_status(stop_reason.to_string());
             }
             UiEvent::RunResult { .. } => {}
         }

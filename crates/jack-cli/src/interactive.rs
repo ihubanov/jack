@@ -8,8 +8,9 @@
 //!    ordinary screen instead of painting a frame it cannot use (#128),
 //! 2. takes the terminal (alternate screen) and constructs the renderer with
 //!    [`TuiUi::crossterm`],
-//! 3. reads terminal keys into the composer (the `❯` line — §4; `Enter` submits, the one
-//!    composer binding observation pinned, `docs/spec/tui/interactive.md` §6), and
+//! 3. reads terminal keys into the composer — echoing each edit to the renderer so the user sees
+//!    what they type (#132) — the `❯` line (§4; `Enter` submits, the one composer binding
+//!    observation pinned, `docs/spec/tui/interactive.md` §6), and
 //! 4. for each submitted prompt runs one agent turn over the live provider, pushing the turn's
 //!    text and tool lifecycle to the renderer as [`UiEvent`]s, until the process is ended.
 //!
@@ -124,9 +125,11 @@ pub async fn run_interactive(
         }
     };
 
-    // 3. The renderer. Attaching to the real terminal is the launch; a failure is fatal.
+    // 3. The renderer. Attaching to the real terminal is the launch; a failure is fatal. Shared
+    //    behind an `Arc` so the blocking key-reader thread can echo the composer as the user
+    //    types (#132) while this task drives turns through the same `Ui`.
     let ui = match TuiUi::crossterm() {
-        Ok(ui) => ui,
+        Ok(ui) => Arc::new(ui),
         Err(err) => {
             eprintln!("error: could not start the interactive TUI: {err}");
             return ExitCode::from(1);
@@ -220,9 +223,11 @@ pub async fn run_interactive(
     // engine is wired here yet.
     let _ = permission_mode;
 
-    // 4. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below.
+    // 4. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below. Each
+    //    edit echoes the composer through the shared renderer so the user sees what they type.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
-    spawn_key_reader(tx);
+    let composer_ui = Arc::clone(&ui);
+    spawn_key_reader(tx, move |text| composer_ui.set_composer(text));
 
     // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;
@@ -258,7 +263,7 @@ pub async fn run_interactive(
                                 eprintln!("error: session: {err}");
                             }
                         }
-                        emit_messages(&ui, &result.messages[start + 1..], turn).await;
+                        emit_messages(ui.as_ref(), &result.messages[start + 1..], turn).await;
                         ui.emit(UiEvent::TurnFinished {
                             turn,
                             stop_reason: stop_reason(&result.outcome),
@@ -373,10 +378,14 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
 /// Read terminal keys on a blocking thread, translating them into [`InputEvent`]s.
 ///
 /// The composer is line-edited here — printable keys append, `Backspace` deletes, `Enter`
-/// submits (the one composer binding pinned, spec §6). `Ctrl-C` is Jack's own process escape,
-/// not a reproduced reference binding (its binding was not observed; `#77` holds it). A read
-/// error (terminal gone) ends the session.
-fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
+/// submits (the one composer binding pinned, spec §6). Every edit is echoed through `on_edit`
+/// so the renderer redraws the composer line (#132): without this the user types blind.
+/// `Ctrl-C` is Jack's own process escape, not a reproduced reference binding (its binding was
+/// not observed; `#77` holds it). A read error (terminal gone) ends the session.
+fn spawn_key_reader<F>(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>, on_edit: F)
+where
+    F: Fn(String) + Send + 'static,
+{
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
     std::thread::spawn(move || {
@@ -392,6 +401,7 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
                     match key.code {
                         KeyCode::Enter => {
                             let text = std::mem::take(&mut line);
+                            on_edit(String::new()); // clear the composer on submit
                             if tx.send(InputEvent::Submit { text }).is_err() {
                                 break;
                             }
@@ -400,9 +410,13 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
                             let _ = tx.send(InputEvent::Quit);
                             break;
                         }
-                        KeyCode::Char(c) => line.push(c),
+                        KeyCode::Char(c) => {
+                            line.push(c);
+                            on_edit(line.clone());
+                        }
                         KeyCode::Backspace => {
                             line.pop();
+                            on_edit(line.clone());
                         }
                         _ => {}
                     }

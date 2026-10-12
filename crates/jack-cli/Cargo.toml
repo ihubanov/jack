@@ -52,3 +52,8 @@ async-trait.workspace = true
 # `signal` (unix) lets the held session unlink its peer socket/registry on SIGTERM, reproducing
 # the reference's observed exit behavior (the M6 gate teardown asserts the socket is gone).
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+
+[dev-dependencies]
+# The #132 pty gate drives the shipped TUI through a real pseudo-terminal (`forkpty`): a pipe
+# takes a different code path and would prove nothing about what the operator sees. Test-only.
+libc = "0.2"

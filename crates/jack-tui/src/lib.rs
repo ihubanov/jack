@@ -87,6 +87,24 @@ pub enum StopReason {
     Error,
 }
 
+impl std::fmt::Display for StopReason {
+    /// The human-facing label — the **display mapping**, never the `Debug` form (#132). The
+    /// interactive status row renders this; before, it showed the literal `EndTurn` because it
+    /// used `format!("{stop_reason:?}")`. Labels match the observed `stream-json` `stop_reason`
+    /// vocabulary (`docs/spec/tui/stream-json.md` §4.3).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            StopReason::EndTurn => "end_turn",
+            StopReason::MaxTokens => "max_tokens",
+            StopReason::StopSequence => "stop_sequence",
+            StopReason::ToolUse => "tool_use",
+            StopReason::Interrupted => "interrupted",
+            StopReason::Error => "error",
+        };
+        f.write_str(label)
+    }
+}
+
 /// Token usage for a run, from the provider's terminal usage report.
 ///
 /// Deliberately minimal: only the counts the provider actually reports. The reference
