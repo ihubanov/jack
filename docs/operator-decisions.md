@@ -16,7 +16,7 @@ showing closed questions as open.
 | **#106 — plugin ships?** | **EXCLUDE** `.claude-local/**` | 2026-10-09 | `ops/publish-export.sh` prunes it; `ops/publish-exclude.txt` is the ONE list (export **and** scanner); `ops/publish-gate.sh` enforces (MR !218) |
 | **#106 — agent identity in `sage-signing-observed.json`?** | **KEEP the real identity** — the goldens stay verifiable | 2026-10-09 | scanner accepts the file by name; the private seed is not in the repo |
 | **#112 — licence?** | **Apache-2.0 only** (patent-grant grounds) | 2026-10-09 | `licensing/apply.sh apache` — **APPLIED and merged** |
-| **#112 — publish the repo?** | **HOLD — not authorised.** The only item #112 is still open on | 2026-10-09 | — |
+| **#112 — publish the repo?** | **PARKED 2026-10-12.** Not pending, not blocked on anyone; unparks only on the operator's word | 2026-10-12 | supersedes the 2026-10-09 HOLD. Reason given: *"we haven't proven it works end to end"* |
 | **#117 — MSRV floor?** | **Lower to the MEASURED plain floor → `1.86`** (both-sides pinning) | 2026-10-09 | merged in **!217** |
 | **#118 — rollups?** | **KEEP** committed + drift-checked (mechanism proven; de-committing UNTESTED; the merge-driver alternative eliminated by measurement, **!205**) | 2026-10-09 | `ip-provenance-report` drift job |
 | **`--name` / `--add-dir`** | **KEEP as-is** | 2026-10-12 | operator ruling; generic flag names are not borrowed branding. The `--no-guardrails` precedent covers distinctive/branded names, not ordinary words |
@@ -43,6 +43,26 @@ is built.**
 > `docs/operator-decisions.md` **ships too** — a public reader does not need our decision minutes.
 
 ---
+
+### #112 is PARKED, not pending — 2026-10-12
+
+> *"I don't want to make it public yet... we haven't proven it works end to end... can we just pin
+> this for some later time and don't consider it pending?"*
+
+**Treat publication as out of scope until the operator raises it.** It is not an open question, not
+a blocker, and not something to report as outstanding. Nobody should ask about it.
+
+The reason is a correctness bar, not scheduling, and the same day's evidence supports it: a
+conformance suite read `25 passed, 0 failing` while the TUI could not echo a keystroke, and three
+subsystems turned out implemented-tested-and-called-by-nothing (`first_set` #127, the SAGE kanban
+#140, `contains`-only tool fixtures #135). **The unpark question is "has anyone used this end to
+end", not "is the export clean".**
+
+**A standing offer, not a request.** The publish machinery itself — `ops/publish-export.sh`, the
+exclusion list, `ops/publish-gate.sh` — has never been run for real, so it is unproven in exactly
+the way the operator objects to. It can be rehearsed against a **private** repo at any time, which
+proves the pipeline without exposing anything and is fully reversible. This needs the operator to
+name a host and namespace. **Do not create any repository anywhere without that.**
 
 ### Jack's CLI may deliberately diverge from the reference — ruled 2026-10-12
 
