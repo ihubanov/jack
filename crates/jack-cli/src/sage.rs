@@ -807,6 +807,7 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
         workspace_root: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         cwd: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
         call_id: "sage-board".into(),
+        allowed_roots: Vec::new(),
     };
     let Some(handle) = set.get(tool) else {
         return json!({
