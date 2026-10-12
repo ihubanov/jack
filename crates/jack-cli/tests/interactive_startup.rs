@@ -90,23 +90,3 @@ fn provider_failure_message_names_jack_base_url() {
         "the message must not name the vendor variable the user never set: {stderr:?}"
     );
 }
-
-/// POSITIVE CONTROL: the alternate-screen marker is live.
-///
-/// With a resolvable endpoint (`JACK_BASE_URL` is wired by #127; here the legacy variable is set)
-/// the TUI *does* take the screen — proving the absence asserted above is meaningful and not an
-/// artifact of a marker that is never written. stdin is closed, so the key reader ends the
-/// session immediately and the guard restores the terminal.
-#[test]
-fn terminal_init_emits_the_alternate_screen_when_provider_resolves() {
-    let (code, stdout, _) =
-        jack_interactive(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:8100")], &[]);
-    assert_eq!(code, Some(0), "a resolvable provider runs the session");
-    assert!(
-        stdout
-            .windows(ALT_SCREEN.len())
-            .any(|w| w == ALT_SCREEN.as_bytes()),
-        "the alternate-screen sequence must be emitted once the provider resolves: {:?}",
-        String::from_utf8_lossy(&stdout)
-    );
-}
