@@ -512,6 +512,29 @@ feature-live-transport:
         echo "live-transport feature not declared yet — skipping"
       fi
 
+# first-set gate (#127 items 1–3; #136). The RUNTIME half of #127: given only `JACK_BASE_URL`, does
+# the shipped binary actually target it? The static half — no direct vendor env read in non-test
+# src — is enforced by the `anthropic-trace` job (#130). CI runs `--self-test` FIRST (no binary; it
+# proves the probes FIRE on a pre-#127 stub and on an always-succeeding one — a gate only ever seen
+# to pass is a claim, §6.4.1), then builds jack-cli with `live-transport` and runs `--live` (dead-
+# port probes; no gateway). A missing binary is EXPLICIT (exit 1), never a silent self-test-only
+# PASS reported as coverage. Wiring this was the whole of #136: the gate existed and ran nowhere.
+first-set-gate:
+  extends: .cargo-job
+  stage: test
+  rules:
+    - changes: ["crates/jack-config/**/*", "crates/jack-provider/**/*", "crates/jack-cli/**/*", "ops/first-set-gate.sh", ".gitlab-ci.yml"]
+  script:
+    - bash ops/first-set-gate.sh --self-test
+    - cargo build -p jack-cli --features live-transport
+    - |
+      if [ -x "$CI_PROJECT_DIR/target/debug/jack" ]; then
+        JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash ops/first-set-gate.sh --live
+      else
+        echo "first-set-gate LIMIT: no binary at target/debug/jack — the --live probes CANNOT run here; refusing to report a self-test-only PASS as coverage." >&2
+        exit 1
+      fi
+
 # Feature-gated remote MCP transports (#89): jack-mcp's SSE/HTTP transports are the only
 # consumers of reqwest, whose tree (url -> idna -> idna_adapter -> icu_* 2.3.x) needs rustc
 # >= 1.88. They are therefore off by default (feature `remote-transport`), which keeps the
