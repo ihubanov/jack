@@ -14,10 +14,16 @@
     }
   },
   "expect": {
-    "status": "error",
     "content": {
-      "compare": "contains",
-      "value": "File has not been read yet"
+      "compare": "exact",
+      "value": "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+    },
+    "data": {
+      "compare": "exact",
+      "value": "\"Error: File has not been read yet. Read it first before writing to it.\"",
+      "normalise": [
+        "json_canonical"
+      ]
     }
   }
 }

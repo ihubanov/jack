@@ -12,10 +12,16 @@
     }
   },
   "expect": {
-    "status": "error",
     "content": {
-      "compare": "contains",
+      "compare": "exact",
       "value": "Exit code 3"
+    },
+    "data": {
+      "compare": "exact",
+      "value": "\"Error: Exit code 3\"",
+      "normalise": [
+        "json_canonical"
+      ]
     }
   }
 }

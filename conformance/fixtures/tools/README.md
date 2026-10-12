@@ -37,3 +37,30 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8788 node <reference>/dist/cli.mjs -p hi
 
 Captured against reference commit `77c04285d2e48c3cc1f7aa08d6bd65918097e9d8`.
 The tool set reflects the capturing environment's default configuration (plugins/MCP influence it).
+
+## `invoke-*.meta.json` — the `--invoke-tool` cases (#46, made honest in #135)
+
+Each `invoke-*.meta.json` replays one built-in via `jack --invoke-tool <name> --input <json>` and
+compares Jack's `content` (the model-facing string) and `data` (the `toolUseResult`) against what
+the **reference** produced for the same input.
+
+**These assert `exact` equality, not `contains` (#135).** A `contains` assertion passes on
+different field order, extra or missing fields, or different whitespace — it cannot answer "is
+Jack's output exactly as claude-local". Where a difference is legitimate, the fixture lists the
+**named normalisers** to apply to BOTH sides (`normalise: [...]`), and nothing else is stripped:
+`cwd` (the absolute working directory), `json_canonical` (sorted keys/compact separators, so field
+order can't fail a compare), `duration` (`durationMs` is a wall-clock measurement), `pid`,
+`session_id`, `timestamp`. A normaliser that strips too much is `contains` under another name — so
+each is narrow and each fixture names the ones it needs.
+
+`contains` is kept — with a `why` — only where the output is genuinely non-deterministic in a way
+normalisation cannot reach:
+
+| case | why `contains` |
+|---|---|
+| `invoke-read-success` | the reference appends a trailing, environment-specific `<system-reminder>` (its body carries the local `CLAUDE.md`) to a successful Read; Jack emits none (`crates/jack-tools/src/read.rs:13`). The stable part is the numbered read; the divergence is tracked under **#134**. |
+| `invoke-grep-{content,count,files}` | the input has no `path`, so Grep scans the **CWD**, which includes these fixture files (they literally contain the search token). The match set is not stable; the reference capture used an isolated cwd. The stable `file:line:text` shape is asserted. |
+| `invoke-todowrite` | the reference's TodoWrite render was never captured as a full output; only the observed substring is on record. |
+
+The exact-equality fixtures fail on a one-character change to Jack's rendering (proven in #135's
+MR) and pass on the real binary — so they are a gate, not a claim.

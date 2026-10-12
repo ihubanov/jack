@@ -4,7 +4,7 @@
   "source": "reference",
   "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "name": "invoke-remember-fact",
-  "spec": "docs/spec/beast/sage-client.md §3.2 (staging shape); docs/spec/beast/beast-sage-bridges.md §2",
+  "spec": "docs/spec/beast/sage-client.md \u00a73.2 (staging shape); docs/spec/beast/beast-sage-bridges.md \u00a72",
   "invoke": {
     "tool": "remember_fact",
     "input": {
@@ -12,15 +12,17 @@
     }
   },
   "expect": {
-    "status": "ok",
     "content": {
-      "compare": "contains",
-      "value": "Staged (grounding: none). It is committed at the end of this turn"
+      "compare": "exact",
+      "value": "Staged (grounding: none). It is committed at the end of this turn if the turn verifies, and dropped if it does not. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Establish it from a real source (read the file, run the check) and it will rank."
     },
     "data": {
-      "compare": "json_subset",
-      "value": "{\"staged\": true, \"grounding\": \"none\"}"
+      "compare": "exact",
+      "value": "{\"grounding\":\"none\",\"note\":\"Staged (grounding: none). It is committed at the end of this turn if the turn verifies, and dropped if it does not. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Establish it from a real source (read the file, run the check) and it will rank.\",\"staged\":true}",
+      "normalise": [
+        "json_canonical"
+      ]
     }
   },
-  "notes": "The observed model-facing `remember_fact` record tool (name/description/schema verbatim from fixtures/tools/tools.json); invoking it returns the staging result captured in fixtures/beast/remember-fact.json. Recording is turn-scoped and verification-gated; the staging shape is the authoritative client-side result (spec §3.2)."
+  "notes": "The observed model-facing `remember_fact` record tool (name/description/schema verbatim from fixtures/tools/tools.json); invoking it returns the staging result captured in fixtures/beast/remember-fact.json. Recording is turn-scoped and verification-gated; the staging shape is the authoritative client-side result (spec \u00a73.2)."
 }

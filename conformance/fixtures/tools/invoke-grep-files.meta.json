@@ -12,10 +12,10 @@
     }
   },
   "expect": {
-    "status": "ok",
     "content": {
       "compare": "contains",
-      "value": "a.txt"
+      "value": "sample/a.txt",
+      "why": "as invoke-grep-content: CWD-dependent match set; asserts a stable matched path."
     }
   }
 }

@@ -13,10 +13,10 @@
     }
   },
   "expect": {
-    "status": "ok",
     "content": {
       "compare": "contains",
-      "value": "SAMPLE_TOKEN_JACK46"
+      "value": "sample/a.txt:1:SAMPLE_TOKEN_JACK46 alpha",
+      "why": "no `path` in the input: Grep scans the CWD, which includes these fixture files (they contain the search token), so the full match set is not stable \u2014 the reference capture used an isolated cwd. Asserts the stable file:line:text shape."
     }
   }
 }

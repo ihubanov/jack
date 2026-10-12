@@ -12,10 +12,17 @@
     }
   },
   "expect": {
-    "status": "ok",
     "content": {
-      "compare": "contains",
+      "compare": "exact",
       "value": "No files found"
+    },
+    "data": {
+      "compare": "exact",
+      "value": "{\"durationMs\":0,\"filenames\":[],\"numFiles\":0,\"truncated\":false}",
+      "normalise": [
+        "json_canonical",
+        "duration"
+      ]
     }
   }
 }
