@@ -3,8 +3,32 @@
 # workspace lands (M1) and never blocks early board/plugin commits.
 stages: [lint, test, conformance, build]
 
+# Deduplicate pipelines (#150). With no `workflow:` block, a push to a branch that has an OPEN MR
+# creates BOTH a branch (push) pipeline AND an MR pipeline for the SAME commit — measured at 22 of
+# 38 recent commits (a ~2x multiplier). The MR pipeline is the one whose result gates the merge, so
+# the branch pipeline for such a commit is pure waste. Run the MR pipeline when there is one; run a
+# branch pipeline only when there is not.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # TAG pipelines must survive: `CI_COMMIT_BRANCH` is UNSET on tags, so without this rule a tag
+    # creates NO pipeline and the `build` + `publish` jobs (`if: $CI_COMMIT_TAG`) would never run —
+    # silently killing releases. Not in the issue's suggested block; added so the efficiency change
+    # cannot stop a ship.
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
 default:
   tags: [rust]
+  # Superseded pipelines should DIE, not grind to completion (#150).
+  # `auto_cancel_pending_pipelines` only cancels jobs that have NOT STARTED, so without this every
+  # superseded push ran a full ~18-job pipeline for a commit nobody will merge (jack-tui pushed 4x
+  # and jack-core 2x in one hour). A job is interruptible by default; the FEW jobs where a mid-run
+  # cancel leaves something INCONSISTENT set `interruptible: false` — named individually below
+  # (`publish`, `arm-mrs`), never applied wholesale.
+  interruptible: true
   before_script:
     - |
       # Authenticated egress proxy. The bare host:port form fails with
@@ -31,6 +55,11 @@ default:
 runner-smoke:
   image: rust:1-bookworm
   stage: lint
+  # #150: had no `rules:` and ran on EVERY pipeline. It is an INFRASTRUCTURE liveness probe (does
+  # the runner execute a job at all?), not per-commit correctness — the answer does not depend on
+  # the commit. Gate it to the default branch: main keeps the probe, MR pushes stop paying for it.
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
     - rustc --version
     - cargo --version
@@ -240,6 +269,10 @@ m5-report:
 arm-mrs:
   image: rust:1-bookworm
   stage: lint
+  # NOT interruptible (#150): this RECONCILES/MERGES other open MRs (it arms merge-when-succeeds).
+  # A mid-run cancel could leave an MR armed-but-unverified or a batch half-processed, and the
+  # reconciler is schedule-only — cancelling it gains nothing and a partial pass is worse than none.
+  interruptible: false
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
   before_script: []
@@ -426,6 +459,13 @@ test:
 msrv-floor:
   stage: test
   image: rust:1.86-bookworm
+  # #150: had no `rules:` and built+tests SEVEN feature sets on every pipeline. MSRV is a property
+  # of the MANIFEST + dependency TREE, so it only needs re-proving when those move — plus on the
+  # default branch, so main is always verified. It is NOT gated away on crate changes: this is a
+  # correctness gate and must run whenever its inputs can have changed.
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - changes: ["Cargo.toml", "Cargo.lock", "crates/**/*", "xtask/**/*", ".gitlab-ci.yml"]
   script:
     # Print the toolchain FIRST, bare: an assertion piped into grep leaves no legible record of
     # WHICH rustc ran, so a re-tagged/drifted image would be undetectable after the fact. MSRV
@@ -464,6 +504,12 @@ msrv-floor:
 msrv-tightness:
   stage: test
   image: rust:1.85-bookworm
+  # #150: had no `rules:` and ran on every pipeline. Like msrv-floor, tightness is a property of the
+  # MANIFEST + dependency TREE (is 1.86 the MINIMUM? one below must refuse) — same inputs, same
+  # gating. Still a correctness gate: it runs on the default branch and on any manifest/crate change.
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - changes: ["Cargo.toml", "Cargo.lock", "crates/**/*", "xtask/**/*", ".gitlab-ci.yml"]
   script:
     - rustc --version
     - rustc --version | grep -q '1\.85' || { echo "msrv-tightness image is not 1.85 — fix the tag"; exit 1; }
@@ -714,6 +760,11 @@ publish:
   image: rust:1-bookworm
   stage: build
   needs: [build]
+  # NOT interruptible (#150): this UPLOADS release artifacts to the generic package registry. A
+  # mid-run cancel could leave a half-published tag (some files uploaded, others not) that a later
+  # run would not repair, since the upload loop `continue`s over already-present files. It runs
+  # only on a TAG, so keeping it non-interruptible costs nothing in the push/MR queue.
+  interruptible: false
   rules:
     - if: '$CI_COMMIT_TAG'
   before_script: []
