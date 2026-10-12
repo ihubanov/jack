@@ -5569,3 +5569,98 @@ gate. The verifier is byte-level: it proves what the TUI emits, not that it rend
 any emulator, and covers neither resize, scrollback, wide/CJK characters, nor slash commands — a
 passing ping will mean "usable", never "complete". #112 remains held, now on a third ground
 (parity unmeasured) in addition to the LICENCE pick and the publish decision.
+
+## 2026-10-12 (evening) — TUI usable, five operator rulings, and a private GitHub repo
+
+### The TUI is fixed, measured, installed
+
+`!230` merged as `6192081`. Verified against the CI artifact, never built locally. The verifier went
+**3/7 → 7/7**: echo works (0 → 359 bytes for 11 keys), no residue when a line shrinks, alternate
+screen taken, the reply renders on the final grid, `Ctrl-C` exits, and the tty is restored after an
+**external** signal. The operator confirmed by hand in their own terminal.
+
+**Four of my own checks were wrong and would have shipped bad numbers.** Three produced false
+FAILURES on the candidate — the echo check searched raw bytes instead of the rendered grid (styling
+escapes split the string), the erase check demanded `ESC[K` when ratatui legitimately erases by
+overwriting with spaces, and the liveness check keyed on `EndTurn`, the very string the fix removes.
+One was a false PASS: the residue test passes trivially on a TUI that draws nothing, so it is now
+gated on echo working first.
+
+**And a fifth was vacuous in the worst way.** The "no raw StopReason" check asserted the literal
+`EndTurn`. The fix renamed the value to `end_turn`, the gate stayed green, and **I pinged the
+operator's phone claiming 7/7 when the real number was 6/7.** The operator found it by looking at the
+footer. The check now scans the rendered grid for every spelling. A string-specific assertion is one
+rename away from meaningless.
+
+### Operator rulings, all recorded in `docs/operator-decisions.md`
+
+1. **beast/beast-sage is CORE** (`758b236`) — closes the `:375` open question that still allowed
+   dropping it from v1; §2 does not apply to it, so "not observed" is not available there.
+2. **`--no-guardrails` replaces `--dangerously-skip-permissions`, which is REMOVED** (`efc3571`) —
+   the first deliberate divergence from captured parity. The record fences the precedent: wire
+   formats and tool-output contracts stay parity-bound.
+3. **`--name` / `--add-dir` KEEP their names** (`f7d000a`) — borrowed **branding** goes, shared
+   **vocabulary** stays. Recorded so nobody renames generic flags citing ruling 2.
+4. **#112 is PARKED** (`15b6ede`) — not pending, not blocked on anyone. Reason: *"we haven't proven
+   it works end to end."*
+5. **The system prompt drops the vendor negation.** The identity fix had shipped *"You are not Claude
+   and you are not made by Anthropic"* inside `JACK_SYSTEM_PROMPT` — **two vendor traces we added
+   ourselves**, in the one string sent every turn, in a product talking to DeepSeek. Operator's words:
+   *"fucking dumb idea, and not a general solution at all."* Correct on both counts: a negation keeps
+   the negated entity in context, and the model still answered "I'm Claude" with it in place.
+
+### A local release build pinned the operator's laptop
+
+A session ran `ops/release.sh --out dist` from its worktree while working #139 — that is
+`cargo build --release --workspace --all-features`. Nine `rustc` processes, **load average 23.3**, on
+a deliberately power-capped machine the operator was using. They noticed before any of us did.
+
+Killed it; load recovered to 10. The durable fix is `hooks/no-local-build.sh` (`054f2ec`, committed
+`100755`, self-tests 10 cases both ways): denies `ops/release.sh` and workspace/release cargo
+build/test/bench/clippy, allows single-crate `check`/`test` and `fmt`. **A rule in a briefing does not
+survive a session's context; a hook does.**
+
+**Second defect found while fixing it:** the main tree — which every session reads its plugin from —
+was detached **hours behind main**, so a hook committed to main would not have reached anyone. Now
+tracking current main.
+
+### Half the CI queue was waste (#150)
+
+34 jobs running at the ceiling, 82 queued and growing. Measured: the last 60 pipelines covered only
+**38 distinct commits**, and **22 of those ran two pipelines each** (`merge_request_event` + `push`)
+because there is no `workflow:` block. `interruptible` is set on **zero** jobs, so
+`auto_cancel_pending_pipelines` can only cancel what has not started — every superseded push runs its
+full 18-job pipeline to completion. Filed to the architect with an explicit constraint: do **not**
+mass-apply `changes:` rules to the correctness gates.
+
+### A private GitHub repo, and two leaks caught on the way out
+
+Operator wants friends to test Jack before any public decision, so `ihubanov/jack` now exists,
+**private**, seeded from `ops/publish-export.sh` with **clean history — one commit, 468 files**.
+Verified by cloning it back: depth 1, no `.claude-local/`, no `ops/shift-log.md`, **zero** hits for
+the internal host or domain, Apache-2.0 LICENSE and NOTICE present.
+
+**Found while preparing it:** `docs/fixtures-publication-scan.md` — the report that says *"redact the
+internal hostname"* — named that hostname three times in its own text, and `publish-gate.sh` reported
+**GREEN** because it only checked excluded **paths**. #106 has two halves, exclude **and** redact, and
+only the first was gated. Both fixed in `00b73c5`, with the gate shown FAILING on the old export
+before passing on the new one.
+
+### The agreed sequence from here (operator-approved)
+
+1. **#150 drains the CI queue** — it makes everything behind it cheaper, so it goes first.
+2. **`!246` (prompt rewrite) and `#145` (TUI chrome) land** — the watcher installs only a build that
+   passes both the 7 TUI checks and the 7 prompt checks, then pings.
+3. **Tag `v0.1.0` on GitHub with a binary, invite the testers.** Deliberately NOT done yet: today's
+   binary still introduces itself as Claude and shows `end_turn`, and inviting friends to find bugs we
+   already know about wastes their goodwill.
+4. **Then migrate the board and the fleet** to GitHub. Doing it mid-flight across four blockers would
+   be the worst possible moment.
+
+### Non-coverage
+
+Only the **source** has moved to GitHub. Still on GitLab: 13 open issues, 6 MRs in flight, the board,
+`ops/jack_ops.py`, the guard hooks and five working sessions. The TUI is usable but has no slash
+commands, no speaker attribution on the user's own turns, and no visible cursor (#145). Jack sends
+the correct identity and the model ignores it (#146's sibling investigation) — whether the gateway
+overrides the system block is **untested**.
