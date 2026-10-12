@@ -24,3 +24,7 @@
 
 # Operator-decided EXCLUDE (#112): internal development shift-log, not publish material.
 ops/shift-log.md
+
+# The publish-sync local ledger (#151): records the internal source sha + the remote it published
+# to. LOCAL bookkeeping, never publish material.
+ops/publish-sync.log
