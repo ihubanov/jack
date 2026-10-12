@@ -93,6 +93,22 @@ provenance:
         exit 1
       fi
 
+# Docs gate (#137). A documentation change is only evidence if it is checkable — "someone read it"
+# is not a gate (plan §6.4.1). Operator ruling 2026-10-12: beast / beast-sage is CORE of Jack, not
+# deferrable, ships (docs/operator-decisions.md). CI runs `--self-test` FIRST, which proves each of
+# the three checks goes RED on a tree that violates it — then the live check: the README must
+# mention the beast/SAGE layer, the plan must assert it CORE, and the plan must carry NO open
+# question deferring it out of v1. Before #137 all three were red on main (README silent; §9 item 3
+# offered "beast/SAGE in v2"). Stdlib-only; no Cargo.toml guard.
+docs-gate:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes: ["README.md", "JACK_REWRITE_PLAN.md", "ops/docs-gate.sh", ".gitlab-ci.yml"]
+  script:
+    - bash ops/docs-gate.sh --self-test
+    - bash ops/docs-gate.sh
+
 # Pre-publication scan (#106): fails if the fixtures/evidence surface carries a secret, an internal
 # hostname/IP, a local absolute path, or embedded third-party material — the publication-blocker
 # class the IP-review (which is about provenance *basis*) does not cover. CI runs the SELF-TEST

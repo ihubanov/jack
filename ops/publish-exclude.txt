@@ -12,6 +12,11 @@
 #
 # The publish surface is the EXPORT TREE (ops/publish-export.sh), not git history.
 # A path listed here must be absent from that tree; ops/publish-gate.sh enforces it.
+#
+# NOTE — `crates/jack-beast/` (and the rest of the beast/beast-sage layer) is IN SCOPE ON PURPOSE
+# and must NOT be added to this list. beast-sage is CORE, not deferrable, and ships in the public
+# repo (operator ruling 2026-10-12; docs/operator-decisions.md). It is the only part of Jack that
+# is original work rather than a reimplementation. Its absence below is deliberate, not an oversight.
 
 # The jack-dev plugin: the dev fleet's tooling (roles, hooks, board skills), not the
 # Jack product. Operator-decided EXCLUDE (#106).

@@ -4,6 +4,13 @@
 self-hosted assistant that drives **local LLM endpoints** (vLLM / OpenAI-compatible gateways)
 instead of a hosted cloud API. It is written in **Rust** and ships as a single static binary.
 
+What makes Jack **more than a reimplementation** is **beast / beast-sage** — Jack's built-in
+**memory and learning layer**, a behavioral harness backed by [SAGE](https://github.com/l33tdawg/sage):
+persistent recall, record, fitness, and a curator that keeps what it learns. It is the one part of
+Jack that is **original work** (there is no reference to reproduce it from), it is **core and ships
+in the public repo**, and it is why Jack gets better at your work over time instead of starting cold
+every session. See [`JACK_REWRITE_PLAN.md`](JACK_REWRITE_PLAN.md) §0.
+
 Jack is a **behavioral reimplementation**. It reproduces the observable behavior of the
 `claude-local` fork (originally derived from Anthropic's proprietary Claude Code CLI) *without
 reusing any of that source*. The reference is used only as a source of **observed behavior** —
