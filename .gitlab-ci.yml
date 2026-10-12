@@ -111,6 +111,34 @@ ip-publication:
     - bash conformance/gates/ip-fixtures/run.sh
     - bash ops/publish-gate.sh --self-test
 
+# Anthropic-trace keep-list gate (#130 script; job wired by #131). Operator request 2026-10-12:
+# "we don't want anthropic trace in jack" — but "remove all Anthropic traces" is HALF WRONG: the
+# wire-protocol header names (anthropic-version / anthropic-beta), the /v1/messages path and the
+# `anthropic-wire` adapter are the protocol Jack speaks to the local gateway, and the egress
+# REFUSAL in jack-provider/src/egress.rs is the opposite of a trace (the keep-list is in #130).
+# This job runs the #130 script. It enforces the greppable subset: a direct vendor env read
+# (`env::var("ANTHROPIC_*" / "CLAUDE_*")`, incl. `_os`/`option_env!` spellings) in NON-TEST Rust
+# source — Jack's own config surface must resolve through jack_config::first_set with JACK_* first
+# (#127). It RATCHETS: the script's inline keep-list holds today's 6 #127 sites, and a keep entry
+# that stops matching (once #127 lands) FAILS until deleted, so the exemption list can only shrink.
+# CI runs `--self-test` FIRST — it proves the gate goes RED on a planted NEW site, ignores reads
+# under tests/, and proves the copy exercises ITSELF (never the original by an absolute path, the
+# ops/publish-push.sh defect) — then the live scan: a check only ever seen to pass is a claim, not
+# a gate (§6.4.1). The doc docs/anthropic-trace-triage.md records the per-file keep/change
+# judgement this grep cannot make. Stdlib-only; no Cargo.toml guard.
+anthropic-trace:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes:
+        - "crates/**/*.rs"
+        - "ops/anthropic-trace-gate.sh"
+        - "docs/anthropic-trace-triage.md"
+        - ".gitlab-ci.yml"
+  script:
+    - bash ops/anthropic-trace-gate.sh --self-test
+    - bash ops/anthropic-trace-gate.sh
+
 # #126 "publish consumes the EXPORT" enforcement. ops/publish-push.sh seeds a public repo's INITIAL
 # commit from a FRESHLY built export and REFUSES (non-zero, named reason) unless publish-gate is
 # GREEN on that fresh export, the target has no history, and the remote is not THIS repo. CI runs
