@@ -5302,3 +5302,88 @@ project**, and it is open on the operator's decision, not on anything the fleet 
 then re-brief with role, milestone and open issue). Sessions were left running, not killed, so no
 context is lost; they were 125–136h old at pause and that age keeps growing, so a context-death on
 one of them is the likeliest thing to find on resumption.
+
+---
+
+## 2026-10-12 — FLEET RELAUNCHED after a laptop reboot; CLEAN-ROOM GUARD FOUND DEAD
+
+**Trigger.** The operator restarted the laptop and said to restart all sessions. The herdr server
+had survived (workspace `wB` still held its five tabs) but all five claude-local processes were
+gone: every pane sat at a bare shell prompt under old scrollback, and `herdr` reported the five
+panes' `agent_status` as `unknown`. This is the cleanest version of the context-death failure the
+standing checks hunt for — the pane was the only place that showed it.
+
+**Relaunched all five**, each into its own worktree, verified by its own banner:
+
+| pane | role | cwd on launch |
+|---|---|---|
+| wB:p1 | jack-architect | `tools/jack` (main tree) |
+| wB:p2 | jack-spec | `jack-wt/jack-spec` |
+| wB:p3 | jack-core | `jack-wt/jack-core` |
+| wB:p4 | jack-tools | `jack-wt/jack-tools` |
+| wB:p5 | jack-tui | `jack-wt/jack-tui` |
+
+p1 went first on its own so it would boot the shared SAGE node (it did — pid 29035 on :8099);
+the other four then attached to it rather than each booting their own.
+
+**Re-briefed all five from scratch** (a relaunched session has no memory of its prior turns). Each
+brief carried: the board state, the clean-room rule, the provenance-fragment discipline, the
+single-writer rule on `.gitlab-ci.yml`, the gate-must-fail rule, and an explicit instruction to
+stand by rather than self-assign. All five replied, each naming its worktree and branch, each
+independently confirming the board read. **All five flagged SAGE-backlog rot** (~149 "assigned"
+entries pointing at already-closed milestones and merged MRs) and declined to act on it — correct.
+
+**Board state, verified on artifacts, unchanged from the pause:** M0–M7 closed, M8 19/20, **one
+open issue in the whole project** (#112, publish the public repo) and **zero open MRs**. #112 is
+held on the two decisions reserved to the operator: the licence pick and whether to publish.
+
+### The finding: the clean-room guard is NOT enforcing
+
+Every Bash call in every relaunched session shows `PreToolUse:Bash hook error` and
+`PostToolUse:Bash hook error` in the pane. Two things make this worse than cosmetic:
+
+1. **The agents cannot see it.** Asked directly whether a hook error was attached to its own tool
+   call, jack-tui answered "No hook error line attached" — while the pane showed two. The failure
+   is visible ONLY in the pane, exactly like context-death.
+2. **The guard it kills is the clean-room guard.** Negative control, run deliberately: jack-tui
+   and jack-architect were each told to attempt one `Read` of a file inside the reference source
+   tree and to report BLOCKED or SUCCEEDED. **Both reported SUCCEEDED** — full contents, no block,
+   no error. The hook that is supposed to make plan §2 mechanically unbreakable is inert.
+
+The plugin itself loads: `jack-dev:claim`, `:gate`, `:next`, `:standup`, `:write-spec`,
+`:work-issue` are all present as skills. It is specifically the hooks that fail.
+
+**Partial cause, and what is NOT yet proven.** The plugin's *source* `hooks.json`
+(`.claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/`, edited 2026-10-05 08:11) adds
+two hook scripts — `no-closing-keywords.sh` (PreToolUse:Bash) and `mr-automerge.sh`
+(PostToolUse:Bash) — that were **never synced into the install cache**
+(`~/.claude-local/plugins/cache/jack-local/jack-dev/0.1.0/`, installed 2026-09-30). A hook command
+pointing at a file that does not exist is a hook error, and it explains why the errors appear on
+exactly those two events. It also explains why this was invisible until now: the five pre-reboot
+sessions all started *before* that edit, so they loaded the three-script config whose files all
+existed — and main-protect was observed actually DENYING a push on 10-09/10-10, so hooks worked in
+those sessions.
+
+I synced the cache from source (now byte-identical, both restored scripts exercised standalone,
+exit 0) **and relaunched jack-tui cleanly** — and the guard **still** did not block. So the missing
+files were a real defect but **not the whole cause**, and I am not claiming the cause is found. The
+remaining suspect is `${CLAUDE_PLUGIN_ROOT}` not expanding for this build, which would make every
+hook command path broken rather than just two; the error text itself is not persisted anywhere I
+could find (not in the transcript, not in `~/.claude-local/debug`), so pinning it needs a session
+run with debug output captured.
+
+**Consequence, stated plainly: no coding work should be assigned to this fleet until the guard is
+restored.** The clean-room rule is the foundation of the project (plan §2) and `ip-provenance` in
+CI checks the *provenance rows*, not what an agent actually read. With the hook dead, the only
+thing standing between a session and the reference source is the instruction in its brief. All
+five briefs carry that instruction and all five sessions are standing by with nothing assigned, so
+nothing is in flight — but that is discipline, not enforcement, and the difference is the whole
+point of a gate.
+
+**What this costs the record.** Two sessions were told to read a reference-source file as a
+deliberate negative control, and both did. That is my instruction, not a session going rogue, and
+the file read (`package.json`) was not quoted, used, or carried into any implementation; both
+sessions were told not to and both said so. Recording it here because a clean-room log that omits
+the times the line was crossed on purpose is not a clean-room log.
+
+**Not done this entry:** the cause is not pinned, the guard is not fixed, and no fix is committed.
