@@ -12,10 +12,18 @@
     }
   },
   "expect": {
-    "status": "ok",
     "content": {
       "compare": "contains",
-      "value": "SAMPLE_TOKEN_JACK46 alpha"
+      "value": "SAMPLE_TOKEN_JACK46 alpha",
+      "why": "reference appends a trailing, environment-specific <system-reminder> to a successful Read (body = local CLAUDE.md); Jack emits none (read.rs:13) \u2014 real divergence tracked under #134. Contains asserts only the stable numbered read."
+    },
+    "data": {
+      "compare": "exact",
+      "value": "{\"file\":{\"content\":\"SAMPLE_TOKEN_JACK46 alpha\\nsecond line\\n\",\"filePath\":\"<CWD>/fixtures/tools/sample/a.txt\",\"numLines\":3,\"startLine\":1,\"totalLines\":3},\"type\":\"text\"}",
+      "normalise": [
+        "json_canonical",
+        "cwd"
+      ]
     }
   }
 }

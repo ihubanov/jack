@@ -12,10 +12,20 @@
     }
   },
   "expect": {
-    "status": "error",
     "content": {
-      "compare": "contains",
-      "value": "File does not exist"
+      "compare": "exact",
+      "value": "File does not exist. Note: your current working directory is <CWD>.",
+      "normalise": [
+        "cwd"
+      ]
+    },
+    "data": {
+      "compare": "exact",
+      "value": "\"Error: File does not exist. Note: your current working directory is <CWD>.\"",
+      "normalise": [
+        "json_canonical",
+        "cwd"
+      ]
     }
   }
 }

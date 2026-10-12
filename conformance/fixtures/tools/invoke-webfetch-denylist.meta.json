@@ -13,10 +13,16 @@
     }
   },
   "expect": {
-    "status": "error",
     "content": {
-      "compare": "contains",
-      "value": "[local-only] Blocked outbound call"
+      "compare": "exact",
+      "value": "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+    },
+    "data": {
+      "compare": "exact",
+      "value": "\"Error: [local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.\"",
+      "normalise": [
+        "json_canonical"
+      ]
     }
   }
 }

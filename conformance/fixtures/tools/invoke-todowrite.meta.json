@@ -18,10 +18,10 @@
     }
   },
   "expect": {
-    "status": "ok",
     "content": {
       "compare": "contains",
-      "value": "jack-todo-check"
+      "value": "jack-todo-check",
+      "why": "the reference TodoWrite render was not captured as a full output; only this observed substring is on record, so exact equality cannot be asserted yet."
     }
   }
 }

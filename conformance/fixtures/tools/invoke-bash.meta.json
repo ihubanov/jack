@@ -12,10 +12,16 @@
     }
   },
   "expect": {
-    "status": "ok",
     "content": {
-      "compare": "contains",
-      "value": "jack-tool-check"
+      "compare": "exact",
+      "value": "jack-tool-check\n"
+    },
+    "data": {
+      "compare": "exact",
+      "value": "{\"interrupted\":false,\"isImage\":false,\"noOutputExpected\":false,\"stderr\":\"\",\"stdout\":\"jack-tool-check\\n\"}",
+      "normalise": [
+        "json_canonical"
+      ]
     }
   }
 }

@@ -128,7 +128,13 @@
           "description": "Required process exit code; null/omitted = do not check."
         },
         "stdout": { "$ref": "#/definitions/match" },
-        "stderr": { "$ref": "#/definitions/match" }
+        "stderr": { "$ref": "#/definitions/match" },
+        "status": {
+          "type": "string",
+          "description": "kind=tool: the required call status (ok/error/denied)."
+        },
+        "content": { "$ref": "#/definitions/match" },
+        "data": { "$ref": "#/definitions/match" }
       }
     }
   },
@@ -149,6 +155,15 @@
         "file": {
           "type": "string",
           "description": "Path (relative to this manifest) to the expected payload file."
+        },
+        "normalise": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Named normalisers applied to BOTH sides before comparing (see runner.py NORMALISERS). List only what legitimately varies for THIS fixture; a normaliser that strips too much is `contains` under another name."
+        },
+        "why": {
+          "type": "string",
+          "description": "Required when compare=contains on a tool case: why exact equality is not assertable (the output is genuinely non-deterministic)."
         }
       }
     }

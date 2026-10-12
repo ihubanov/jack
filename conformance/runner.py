@@ -97,6 +97,22 @@ def validate_meta(meta: dict) -> list[str]:
             invoke = meta.get("invoke")
             if not isinstance(invoke, dict) or not isinstance(invoke.get("tool"), str):
                 errs.append("active tool case requires `invoke` = {tool, input?}")
+            # `expect.content` / `expect.data` were previously unvalidated; a bad compare mode or
+            # an unknown normaliser would only surface at run time (or silently as a mismatch).
+            for field in ("content", "data"):
+                match = meta.get("expect", {}).get(field)
+                if match is None:
+                    continue
+                if not isinstance(match, dict) or match.get("compare") not in COMPARES:
+                    errs.append(f"`expect.{field}.compare` must be one of {sorted(COMPARES)}")
+                    continue
+                if match.get("compare") in {"exact", "contains", "regex", "json_subset"} and not (
+                    match.get("value") is not None or match.get("file")
+                ):
+                    errs.append(f"`expect.{field}` compare={match['compare']} needs `value` or `file`")
+                for name in match.get("normalise", []) or []:
+                    if name not in NORMALISERS:
+                        errs.append(f"`expect.{field}.normalise` has unknown normaliser {name!r}")
         elif "runner" not in meta:
             errs.append("active case requires `runner`")
         if "expect" not in meta:
@@ -231,6 +247,66 @@ def _expected(match: dict, meta_path: Path) -> str:
     return match.get("value", "")
 
 
+# --- named normalisers (#135) -----------------------------------------------------------------
+# Applied to BOTH expected and actual before any compare, and ONLY when a fixture lists them in
+# its `normalise` array — so nothing is stripped implicitly. A normaliser that strips too much
+# recreates `contains` under another name; each one here is deliberately narrow and a fixture
+# must name the reason it needs it.
+_UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+_ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+
+
+def _n_cwd(s: str) -> str:
+    """The absolute working directory the runner happens to run in (differs per machine)."""
+    return s.replace(os.getcwd(), "<CWD>")
+
+
+def _n_json_canonical(s: str) -> str:
+    """Re-serialise JSON with sorted keys + compact separators, so field ORDER cannot fail a
+    compare. Non-JSON is returned unchanged (content strings are usually not JSON)."""
+    try:
+        return json.dumps(json.loads(s), sort_keys=True, separators=(",", ":"))
+    except Exception:  # noqa: BLE001
+        return s
+
+
+def _n_duration(s: str) -> str:
+    """`durationMs` is a wall-clock measurement; only its presence/shape is stable."""
+    return re.sub(r'"durationMs":\s*\d+', '"durationMs":<N>', s)
+
+
+def _n_pid(s: str) -> str:
+    return re.sub(r"\bpid[=: ]\s*\d+", "pid=<PID>", s, flags=re.IGNORECASE)
+
+
+def _n_session_id(s: str) -> str:
+    return _UUID_RE.sub("<SID>", s)
+
+
+def _n_timestamp(s: str) -> str:
+    return _ISO_RE.sub("<TS>", s)
+
+
+NORMALISERS = {
+    "cwd": _n_cwd,
+    "json_canonical": _n_json_canonical,
+    "duration": _n_duration,
+    "pid": _n_pid,
+    "session_id": _n_session_id,
+    "timestamp": _n_timestamp,
+}
+
+
+def _apply_normalisers(match: dict, expected: str, actual: str) -> tuple[str, str, str | None]:
+    """Return (expected, actual, error). Applies the fixture's named normalisers to both sides."""
+    for name in match.get("normalise", []) or []:
+        fn = NORMALISERS.get(name)
+        if fn is None:
+            return (expected, actual, f"unknown normaliser {name!r} (known: {sorted(NORMALISERS)})")
+        expected, actual = fn(expected), fn(actual)
+    return (expected, actual, None)
+
+
 def _json_subset(expected: object, actual: object) -> bool:
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
@@ -249,6 +325,9 @@ def check_stream(match: dict, actual: str, meta_path: Path) -> tuple[bool, str]:
     if compare == "nonempty":
         return (len(actual) > 0, "expected non-empty output")
     expected = _expected(match, meta_path)
+    expected, actual, nerr = _apply_normalisers(match, expected, actual)
+    if nerr:
+        return (False, nerr)
     if compare == "exact":
         if actual == expected:
             return (True, "")
@@ -543,7 +622,44 @@ def self_test(root: Path) -> int:
     if not ok:
         print("self-test FAILED: a matching case was reported as failing")
         return 1
-    print("self-test OK: matches pass, mismatches are caught")
+
+    # --- exact + normalisers (#135): the mechanism must FAIL on a one-character change and PASS
+    # only where a listed normaliser genuinely neutralises a legitimate difference. --------------
+    mp = Path("unused.meta.json")
+
+    def cs(match, actual):
+        return check_stream(match, actual, mp)[0]
+
+    if not cs({"compare": "exact", "value": "Exit code 3"}, "Exit code 3"):
+        print("self-test FAILED: exact should match identical strings")
+        return 1
+    if cs({"compare": "exact", "value": "Exit code 3"}, "Exit code 4"):
+        print("self-test FAILED: exact did NOT catch a one-character change")
+        return 1
+    cwd = os.getcwd()
+    ok_cwd = cs({"compare": "exact", "value": "cwd <CWD>", "normalise": ["cwd"]}, f"cwd {cwd}")
+    if not ok_cwd:
+        print("self-test FAILED: the cwd normaliser did not neutralise the working directory")
+        return 1
+    ok_jc = cs({"compare": "exact", "value": '{"a":1,"b":2}', "normalise": ["json_canonical"]},
+               '{"b":2,"a":1}')
+    if not ok_jc:
+        print("self-test FAILED: json_canonical did not neutralise field order")
+        return 1
+    ok_dur = cs({"compare": "exact", "value": '{"durationMs":0}', "normalise": ["duration"]},
+                '{"durationMs":1234}')
+    if not ok_dur:
+        print("self-test FAILED: the duration normaliser did not neutralise durationMs")
+        return 1
+    # A normaliser must NOT silently swallow a real content change.
+    if cs({"compare": "exact", "value": '{"durationMs":0,"n":1}', "normalise": ["duration"]},
+          '{"durationMs":9,"n":2}'):
+        print("self-test FAILED: the duration normaliser swallowed a non-duration change")
+        return 1
+    if cs({"compare": "exact", "value": "x", "normalise": ["nope"]}, "x"):
+        print("self-test FAILED: an unknown normaliser was not rejected")
+        return 1
+    print("self-test OK: matches pass, mismatches are caught, exact+normalisers behave")
     return 0
 
 
