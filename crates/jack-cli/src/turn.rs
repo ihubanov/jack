@@ -46,7 +46,7 @@ pub struct Launch<'a> {
     pub name: Option<&'a str>,
     /// The resolved session (new / resume / fork).
     pub plan: &'a SessionPlan,
-    /// `--dangerously-skip-permissions`.
+    /// `--no-guardrails`.
     pub skip_permissions: bool,
     /// `--add-dir` (#142): additional readable roots (a scope gate, not a permission bypass).
     pub add_dir: &'a [PathBuf],

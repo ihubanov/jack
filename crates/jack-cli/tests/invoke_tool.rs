@@ -28,9 +28,9 @@ fn read_reports_numbered_content_and_raw_data() {
 
     // WITHOUT `--add-dir`: the temp dir is OUTSIDE the process cwd, so the cross-tree read
     // scope (#142) refuses it — the fail-first half. A permission bypass does not widen scope,
-    // so `--dangerously-skip-permissions` does not change this.
+    // so `--no-guardrails` does not change this.
     let (_code, denied, _) = jack(&[
-        "--dangerously-skip-permissions",
+        "--no-guardrails",
         "--invoke-tool",
         "Read",
         "--input",
