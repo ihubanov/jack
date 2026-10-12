@@ -57,7 +57,7 @@ fn resolve_model(explicit: Option<&str>) -> String {
 #[derive(Debug, Parser)]
 #[command(
     name = "jack",
-    about = "Jack, a fork of Claude Code",
+    about = "Jack, a local-first agentic coding CLI",
     disable_version_flag = true
 )]
 struct Cli {

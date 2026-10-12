@@ -20,18 +20,22 @@ use serde_json::Value;
 
 use crate::stop::{StopCondition, TurnOutcome};
 
-/// Jack's identity prompt, sent as the request `system` on every turn (#129).
+/// Jack's identity prompt, sent as the request `system` on every turn (#129, #146).
 ///
 /// The reference always sends a non-empty `system` block that establishes its identity
 /// (observed: a 4-block list, whose second block is the one-line identity; spec
 /// `docs/spec/core/system-prompt.md`). Jack previously sent **no** system block at all, so a
-/// model answered from its own priors — it introduced itself as "Claude, made by Anthropic".
-/// Jack sends its own identity instead. This is what Jack *sends*; it cannot guarantee how a
-/// model replies (see the spec's non-coverage note).
-pub const JACK_SYSTEM_PROMPT: &str = "You are Jack, a command-line coding assistant written in \
-Rust — a clean-room, from-scratch reimplementation of a local-first agentic coding CLI that \
-drives local LLM endpoints. You are not Claude and you are not made by Anthropic. Help the user \
-with software engineering tasks.";
+/// model answered from its own priors. Jack sends its own identity instead — a plain, positive
+/// statement of who Jack is and how it works, with no vendor names and no negations (#146: a
+/// negation keeps the negated entity in context and is weak technique; and naming a vendor is a
+/// trace Jack must not carry). This is what Jack *sends*; it cannot guarantee how a model
+/// replies (see the spec's non-coverage note).
+pub const JACK_SYSTEM_PROMPT: &str =
+    "You are Jack — a jack of all trades who lives in the terminal.\n\
+\n\
+You work on real codebases with real tools: you read files, run commands, and change things that \
+matter. Talk like a colleague, not a manual. Be direct, show your work, and say so when you're \
+unsure rather than guessing confidently.";
 
 /// Static configuration for an [`Agent`].
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -220,3 +220,38 @@ is #127's call, not a trace in Jack's shipped surface.
 
 Classification is a judgement call per file and this doc records a judgement, not a proof. The
 gate enforces only the subset expressible as a grep.
+
+## Addendum (#146) — the emitted-string rule, a SECOND greppable class
+
+The `#130` gate scanned **env reads only**, so a vendor name inside a user-facing **string
+constant** sailed past it — and one shipped: the `#129` identity fix put `You are not Claude and
+you are not made by Anthropic` into `jack_core::JACK_SYSTEM_PROMPT`, the one string Jack sends
+every turn. That is a trace in Jack's own voice, in a product that talks to a local model where
+neither name belongs, and the negation compounds it (a negative instruction keeps the negated
+entity in context). #146 rewrites the constant and adds **rule B** to `ops/anthropic-trace-gate.sh`:
+a vendor NAME (`Anthropic`/`Claude` as a whole **word**, case-sensitive, on a NON-COMMENT Rust
+line) now fails the run.
+
+**Change — Jack's own emitted strings (#146, removed):**
+
+| site | verdict | reason |
+|---|---|---|
+| `crates/jack-core/src/agent.rs` `JACK_SYSTEM_PROMPT` | **change** | the `#129` negation + project trivia → rewritten to a positive, vendor-free statement of who Jack is |
+| `crates/jack-cli/src/main.rs` clap `about` | **change** | `Jack, a fork of Claude Code` (help text, from the founding skeleton `704eee7`) → `Jack, a local-first agentic coding CLI` |
+
+**Keep — rule B's string keep-list (rule A never needed these; it is the same keep-by-KIND line):**
+
+- `crates/jack-sandbox/src/egress.rs`, `crates/jack-tools/src/webfetch.rs` — the **byte-exact
+  observed egress refusal** ("…refuses to connect to Anthropic/Claude hosts…"). Already keep for
+  the same reason under the refusal-mechanism heading above.
+- `crates/jack-peer/src/registry.rs` — the reference's **no-peers sentence** ("No other Claude Code
+  sessions are running on this machine."), reproduced byte-for-byte.
+- `crates/jack-core/src/session.rs` — the reference's **peer-message warning** ("…arrived from
+  another Claude Code session…"), reproduced as the observed contract.
+- `crates/jack-provider/src/wire.rs` — the `anthropic-wire` adapter's in-crate **test** string.
+
+Rule B is case-sensitive on the whole word, which is why the wire-protocol literals stay invisible
+to it: `anthropic-version` / `anthropic-beta` / `/v1/messages` / `api.anthropic.com` are lowercase,
+and the adapter identifier `AnthropicWire` has no word boundary before `Wire`. See the gate script's
+header for the rule and its non-coverage.
+
