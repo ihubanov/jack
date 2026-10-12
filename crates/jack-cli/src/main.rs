@@ -136,6 +136,21 @@ struct Cli {
     #[arg(long = "dump-session", hide = true)]
     dump_session: bool,
 
+    /// Jack's own test surface (#140): print the **advertised model tool array** — the exact
+    /// `{name, description, input_schema}` definitions the live turn sends to the model (the
+    /// built-ins plus the beast/SAGE tools). `--json` emits the full array; otherwise one name per
+    /// line. This is the wire-side view of "what the model can call", used to prove the SAGE
+    /// kanban tools are advertised. Hidden — not part of the reference CLI surface.
+    #[arg(long = "dump-tools", hide = true)]
+    dump_tools: bool,
+
+    /// Jack's own test surface (#140): run a **SAGE kanban round trip** through the registered
+    /// model tools — create a task (`sage_task`), read it back (`sage_backlog`), then move it
+    /// `planned → in_progress → done` — printing the raw outcome of each step. Exits non-zero if
+    /// any transition did not take. Hidden — not part of the reference CLI surface.
+    #[arg(long = "sage-board", hide = true)]
+    sage_board: bool,
+
     /// Emit machine-readable JSON for a `--dump-*` surface. Hidden.
     #[arg(long = "json", hide = true)]
     json: bool,
@@ -255,6 +270,20 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_session {
         return dump::dump_session(cli.json);
+    }
+    if cli.dump_tools {
+        return dump::dump_tools(cli.json);
+    }
+    if cli.sage_board {
+        let (steps, ok) = sage::board_roundtrip().await;
+        for step in &steps {
+            println!("{step}");
+        }
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
     }
 
     // The SAGE recall surface (#103): drive jack-beast and print the classified outcome. Kept
