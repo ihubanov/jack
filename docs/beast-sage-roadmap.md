@@ -59,8 +59,8 @@ of the "OPEN / not observed" set, and the second is the reproducible proof that 
 
 Ranked by **how soon the absence is felt and how much it unblocks** — a working memory loop first,
 fidelity next, the banner-only feature bundle last. Each item states the **user-facing capability**
-(what a person can then do), **today**, **cost**, and **depends on**. The class column says whether
-the item was previously *held by §2* (all beast items were) — under the ruling, none are held.
+(what a person can then do), **today**, **cost**, and **depends on**. Every item here was previously
+*held by §2*; under the ruling, none are held.
 
 ### Tier A — close the memory loop (the point of the crown jewel)
 
