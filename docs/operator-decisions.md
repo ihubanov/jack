@@ -19,6 +19,7 @@ showing closed questions as open.
 | **#112 — publish the repo?** | **HOLD — not authorised.** The only item #112 is still open on | 2026-10-09 | — |
 | **#117 — MSRV floor?** | **Lower to the MEASURED plain floor → `1.86`** (both-sides pinning) | 2026-10-09 | merged in **!217** |
 | **#118 — rollups?** | **KEEP** committed + drift-checked (mechanism proven; de-committing UNTESTED; the merge-driver alternative eliminated by measurement, **!205**) | 2026-10-09 | `ip-provenance-report` drift job |
+| **beast / beast-sage scope** | **CORE of Jack — not deferrable, not optional; ships in the public repo** | 2026-10-12 | operator ruling; closes the open question at `JACK_REWRITE_PLAN.md:375`; `jack-beast` is already absent from `ops/publish-exclude.txt`, so it ships today — this makes that deliberate rather than incidental |
 | **`ops/shift-log.md`** | **EXCLUDE** from the publish surface | 2026-10-09 | in `ops/publish-exclude.txt`; the gate enforces |
 
 The question sections below are kept **for context** (why each was asked); they are no longer open.
@@ -40,6 +41,32 @@ is built.**
 > `docs/operator-decisions.md` **ships too** — a public reader does not need our decision minutes.
 
 ---
+
+### beast / beast-sage is core — ruled 2026-10-12
+
+**Operator:** *"beast-sage is our advancement developed over claude's code... We need that as part of
+the core of jack."*
+
+**What the plan said before this ruling.** `JACK_REWRITE_PLAN.md:145` lists `beast / beast-sage` as a
+**Crown jewel**, and M7 delivered `jack-beast` (1,983 lines, milestone closed 12/12). But `:375`
+carried it as an **open question** — *"How much of SAGE/beast is in scope for v1 vs deferred... a v1
+that ships core CLI + MCP + peering + TUI, with beast/SAGE in..."* — i.e. the plan of record allowed
+it to be dropped from v1. And the **README does not mention beast or SAGE at all**: the project's
+public face is silent about the one part that is original work.
+
+**Ruled:** core. It ships, it is not deferrable, and the documents must present it that way. The
+question at `:375` is closed.
+
+**A consequence worth stating, because it inverts today's other problem.** Plan §2's clean-room rule
+— reproduce only *observed* reference behaviour — is what produced a TUI nobody could type into
+(M5 re-opened, same day). **That rule does not apply to beast-sage at all.** There is no reference to
+observe: it is the operator's own advancement built over Claude Code, not a reimplementation of
+anything. So extending it is unconstrained by §2, and "we did not observe it" is not available as a
+reason to leave any part of it unimplemented. The §2 inversion still pending for *user-facing*
+behaviour (#134) is a separate question and does not gate beast-sage work.
+
+**Not decided here:** how far to extend it, and in what order. That is the roadmap work this ruling
+unblocks, tracked separately.
 
 ## 1. #106 — does the `.claude-local/**` dev plugin ship in the public repo?
 
