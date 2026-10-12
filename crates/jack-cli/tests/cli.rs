@@ -150,7 +150,11 @@ fn no_guardrails_is_an_accepted_flag() {
 
     // Removal, not aliasing: the OLD reference flag is now an unknown argument (non-zero exit).
     let (code, _, stderr) = run(&["--dangerously-skip-permissions", "-p", "hi"]);
-    assert_ne!(code, Some(0), "the removed flag must be rejected, not accepted");
+    assert_ne!(
+        code,
+        Some(0),
+        "the removed flag must be rejected, not accepted"
+    );
     assert!(
         stderr.contains("--dangerously-skip-permissions"),
         "the unknown-argument error should name the rejected flag: {stderr:?}"
