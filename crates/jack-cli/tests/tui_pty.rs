@@ -221,6 +221,19 @@ struct Session {
     pid: libc::pid_t,
     raw: Arc<Mutex<Vec<u8>>>,
     grid: Arc<Mutex<Grid>>,
+    /// The tty's line settings captured the instant the pty was created (before jack enabled raw
+    /// mode) — the pre-launch `(iflag, lflag)` a restore must return to.
+    pre: Option<(libc::tcflag_t, libc::tcflag_t)>,
+}
+
+/// `(iflag, lflag)` of a tty fd.
+fn tty_flags(fd: c_int) -> Option<(libc::tcflag_t, libc::tcflag_t)> {
+    let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut tio) } == 0 {
+        Some((tio.c_iflag, tio.c_lflag))
+    } else {
+        None
+    }
 }
 
 impl Session {
@@ -243,6 +256,10 @@ impl Session {
             )
         };
         assert!(pid >= 0, "forkpty failed");
+
+        // Capture the pty's line settings NOW, before the child reaches `enable_raw_mode` — this is
+        // the pre-launch state the exit restore must return to.
+        let pre = tty_flags(master);
 
         if pid == 0 {
             std::env::set_var("TERM", "xterm-256color");
@@ -297,6 +314,7 @@ impl Session {
             pid,
             raw,
             grid,
+            pre,
         }
     }
 
@@ -328,12 +346,7 @@ impl Session {
 
     /// The pty's line settings `(iflag, lflag)` — what the slave (jack) left them as.
     fn line_flags(&self) -> Option<(libc::tcflag_t, libc::tcflag_t)> {
-        let mut tio: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(self.master, &mut tio) } == 0 {
-            Some((tio.c_iflag, tio.c_lflag))
-        } else {
-            None
-        }
+        tty_flags(self.master)
     }
 
     /// Whether the child has exited, waiting up to `secs`. Reaps the child on success.
@@ -533,29 +546,37 @@ fn gate5_exits_on_ctrl_c() {
     );
 }
 
-/// GATE 6 — the tty's `ECHO`/`ICANON` are restored on exit (the operator's shell was left with
-/// `-echo -icanon` after a `Ctrl-C` exit).
+/// GATE 6 — the tty's `ECHO`/`ICANON` are restored when jack dies by an **external signal**
+/// (the operator's shell was left `-echo -icanon`; a typed `Ctrl-C` takes the clean path and never
+/// reaches this branch, so the signal must be delivered with `kill`, not typed).
 #[test]
-fn gate6_restores_the_tty_line_settings() {
+fn gate6_restores_the_tty_line_settings_on_signal() {
     let _serial = pty_lock();
-    let sess = boot();
-    // The operator's tty was left `-echo -icanon` after Jack exited. Test the SIGNAL path — the
-    // one a `Drop` cannot reach — by sending SIGTERM: Jack must restore the line settings before
-    // it dies, or the shell is left unusable. Let raw mode engage first.
-    std::thread::sleep(Duration::from_millis(1200));
-    unsafe {
-        libc::kill(sess.pid, libc::SIGTERM);
+    for sig in [libc::SIGINT, libc::SIGTERM] {
+        let sess = boot();
+        // Let raw mode engage, so we are testing the restore and not a no-op.
+        std::thread::sleep(Duration::from_millis(1200));
+        let (_, before) = sess.line_flags().expect("tcgetattr on the pty");
+        assert!(
+            before & libc::ICANON == 0 && before & libc::ECHO == 0,
+            "precondition: raw mode should be ON at this point (lflag={before:#x})"
+        );
+        unsafe {
+            libc::kill(sess.pid, sig);
+        }
+        assert!(
+            sess.wait_exit(6),
+            "the session did not exit on signal {sig}"
+        );
+        let (_, after) = sess.line_flags().expect("tcgetattr on the pty");
+        let (_, pre) = sess.pre.expect("pre-launch termios");
+        assert_eq!(
+            after & (libc::ECHO | libc::ICANON),
+            pre & (libc::ECHO | libc::ICANON),
+            "ECHO/ICANON must match pre-launch after signal {sig}: after lflag={after:#x}, \
+             pre-launch lflag={pre:#x} — the shell is left unusable"
+        );
     }
-    assert!(sess.wait_exit(6), "the session did not exit on SIGTERM");
-    let (_iflag, lflag) = sess.line_flags().expect("tcgetattr on the pty");
-    assert!(
-        lflag & libc::ICANON != 0,
-        "ICANON was not restored (lflag={lflag:#x}); the shell is left unusable"
-    );
-    assert!(
-        lflag & libc::ECHO != 0,
-        "ECHO was not restored (lflag={lflag:#x}); the shell is left unusable"
-    );
 }
 
 /// GATE 7 — the assistant's reply is rendered into the transcript after a completed turn (the
