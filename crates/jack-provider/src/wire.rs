@@ -30,16 +30,20 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const ANTHROPIC_BETA: &str =
     "interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24";
 
-/// Resolve the gateway base URL from `ANTHROPIC_BASE_URL` — never a hardcoded host.
+/// Resolve the gateway base URL from the plan §4.4 chain — `JACK_BASE_URL` → `CLAUDE_BASE_URL` →
+/// `ANTHROPIC_BASE_URL` — never a hardcoded host.
+///
+/// Routed through [`jack_config::env_first_set`] so the *primary* name is Jack's own; the vendor
+/// name is the documented last fallback (issue #127). The wire vocabulary is untouched.
 ///
 /// # Errors
 ///
-/// [`ProviderError::Unsupported`] if the variable is unset or empty.
+/// [`ProviderError::Unsupported`] if no name in the chain is set or non-empty.
 pub fn base_url_from_env() -> Result<String, ProviderError> {
-    match std::env::var("ANTHROPIC_BASE_URL") {
-        Ok(v) if !v.trim().is_empty() => Ok(v.trim_end_matches('/').to_string()),
-        _ => Err(ProviderError::Unsupported(
-            "ANTHROPIC_BASE_URL is not set".into(),
+    match jack_config::env_first_set(jack_config::BASE_URL_KEYS) {
+        Some(v) => Ok(v.trim_end_matches('/').to_string()),
+        None => Err(ProviderError::Unsupported(
+            "no base URL set: export JACK_BASE_URL (legacy: ANTHROPIC_BASE_URL)".into(),
         )),
     }
 }
@@ -90,7 +94,7 @@ pub fn encode_request(base_url: &str, request: &Request) -> WireRequest {
             concat!("jack/", env!("CARGO_PKG_VERSION")).into(),
         ),
     ];
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+    if let Some(key) = jack_config::env_first_set(jack_config::API_KEY_KEYS) {
         if !key.trim().is_empty() {
             headers.push(("x-api-key".into(), key));
         }
@@ -391,11 +395,11 @@ impl AnthropicWire {
         }
     }
 
-    /// An adapter whose base URL comes from `ANTHROPIC_BASE_URL`.
+    /// An adapter whose base URL comes from the `JACK_BASE_URL` chain (plan §4.4).
     ///
     /// # Errors
     ///
-    /// [`ProviderError::Unsupported`] if the variable is unset or empty.
+    /// [`ProviderError::Unsupported`] if no name in the chain is set or empty.
     pub fn from_env(transport: Box<dyn Transport>) -> Result<Self, ProviderError> {
         Ok(Self::with_transport(base_url_from_env()?, transport))
     }

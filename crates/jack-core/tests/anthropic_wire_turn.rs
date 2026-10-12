@@ -102,12 +102,18 @@ async fn agent_completes_a_streamed_turn_and_calls_a_tool() {
 
 #[test]
 fn base_url_must_come_from_the_environment() {
-    // No hardcoded host: with the variable unset the live constructor refuses.
-    let saved = std::env::var("ANTHROPIC_BASE_URL").ok();
-    std::env::remove_var("ANTHROPIC_BASE_URL");
+    // No hardcoded host: with the WHOLE chain (#127: JACK_ -> CLAUDE_ -> ANTHROPIC_BASE_URL) unset
+    // the live constructor refuses.
+    let keys = ["JACK_BASE_URL", "CLAUDE_BASE_URL", "ANTHROPIC_BASE_URL"];
+    let saved: Vec<Option<String>> = keys.iter().map(|k| std::env::var(k).ok()).collect();
+    for k in keys {
+        std::env::remove_var(k);
+    }
     let err = jack_provider::base_url_from_env().unwrap_err();
     assert!(matches!(err, ProviderError::Unsupported(_)), "got {err:?}");
-    if let Some(v) = saved {
-        std::env::set_var("ANTHROPIC_BASE_URL", v);
+    for (k, v) in keys.iter().zip(saved) {
+        if let Some(v) = v {
+            std::env::set_var(k, v);
+        }
     }
 }

@@ -124,6 +124,33 @@ where
         .find_map(|key| get(key).filter(|value| !value.is_empty()))
 }
 
+/// The env-name chain for the provider **base URL** (plan §4.4): `JACK_BASE_URL` primary, then
+/// the fork's `CLAUDE_BASE_URL`, then upstream `ANTHROPIC_BASE_URL` as the documented legacy
+/// fallback. This is the *name* chain only — the wire vocabulary stays the Anthropic Messages
+/// protocol (see issue #130's keep-list).
+pub const BASE_URL_KEYS: &[&str] = &["JACK_BASE_URL", "CLAUDE_BASE_URL", "ANTHROPIC_BASE_URL"];
+/// The env-name chain for the provider **API key** (plan §4.4): `JACK_API_KEY` primary, then
+/// `CLAUDE_API_KEY`, then the legacy `ANTHROPIC_API_KEY`.
+pub const API_KEY_KEYS: &[&str] = &["JACK_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_API_KEY"];
+/// The env-name chain for the **model** (plan §4.4): `JACK_MODEL` primary, then `CLAUDE_MODEL`,
+/// then the legacy `ANTHROPIC_MODEL`.
+pub const MODEL_KEYS: &[&str] = &["JACK_MODEL", "CLAUDE_MODEL", "ANTHROPIC_MODEL"];
+/// The env-name chain for the **config dir**: `JACK_CONFIG_DIR` primary, then the fork's
+/// `CLAUDE_CONFIG_DIR` (the reference's own name, observed §1).
+pub const CONFIG_DIR_KEYS: &[&str] = &["JACK_CONFIG_DIR", "CLAUDE_CONFIG_DIR"];
+
+/// Resolve the first non-empty value among `keys` from the **process environment**, via
+/// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
+/// an empty value is skipped) lives in [`first_set`]; this only supplies the env getter.
+///
+/// This is the one place a call site should reach for a `JACK_* → CLAUDE_* → ANTHROPIC_*` value;
+/// code that reads `std::env::var` of a vendor name directly bypasses the chain (guarded by
+/// `ops/first-set-gate.sh`).
+#[must_use]
+pub fn env_first_set(keys: &[&str]) -> Option<String> {
+    first_set(|key| std::env::var(key).ok(), keys)
+}
+
 /// The raw parsed contents of each settings layer.
 ///
 /// Held as uninterpreted JSON: **no merge or precedence** is applied (§2.1 marks precedence as
@@ -268,6 +295,56 @@ mod tests {
         );
         // none set → None.
         assert_eq!(first_set(get, &["MISSING"]), None);
+    }
+
+    /// The key chains are the plan §4.4 contract: `JACK_*` PRIMARY, the vendor name LAST (a
+    /// documented legacy fallback). A reordering here would silently change resolution (§6.4.1).
+    #[test]
+    fn env_key_chains_are_jack_first_vendor_last() {
+        for chain in [BASE_URL_KEYS, API_KEY_KEYS, MODEL_KEYS, CONFIG_DIR_KEYS] {
+            assert!(
+                chain[0].starts_with("JACK_"),
+                "chain must lead with the JACK_ primary: {chain:?}"
+            );
+            assert!(
+                chain.len() >= 2,
+                "chain must carry at least one fallback: {chain:?}"
+            );
+            assert!(
+                chain[chain.len() - 1].starts_with("ANTHROPIC_")
+                    || chain[chain.len() - 1].starts_with("CLAUDE_"),
+                "chain must end on a legacy fallback: {chain:?}"
+            );
+        }
+    }
+
+    /// `env_first_set` reads the real process environment through [`first_set`]. Proven WITHOUT
+    /// mutating shared process state (a name no process sets → `None`; the primary key of a
+    /// chain we set HERE is race-free because the names are unique to this test).
+    #[test]
+    fn env_first_set_reads_the_process_env_through_first_set() {
+        std::env::set_var("JACK_FIRST_SET_PROBE", "primary");
+        std::env::set_var("ANTHROPIC_FIRST_SET_PROBE", "legacy");
+        assert_eq!(
+            env_first_set(&[
+                "JACK_FIRST_SET_PROBE",
+                "ANTHROPIC_FIRST_SET_PROBE",
+                "MISSING_FIRST_SET_PROBE",
+            ]),
+            Some("primary".to_string()),
+            "the primary key wins when set"
+        );
+        std::env::remove_var("JACK_FIRST_SET_PROBE");
+        assert_eq!(
+            env_first_set(&["JACK_FIRST_SET_PROBE", "ANTHROPIC_FIRST_SET_PROBE"]),
+            Some("legacy".to_string()),
+            "the fallback is used when the primary is unset"
+        );
+        std::env::remove_var("ANTHROPIC_FIRST_SET_PROBE");
+        assert_eq!(
+            env_first_set(&["JACK_FIRST_SET_PROBE", "ANTHROPIC_FIRST_SET_PROBE"]),
+            None
+        );
     }
 
     #[test]

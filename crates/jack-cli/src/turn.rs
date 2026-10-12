@@ -1,7 +1,7 @@
 //! The live `-p` turn (M1 acceptance, issue #33).
 //!
 //! Wires the three seams into one run: the live `anthropic-wire` provider
-//! ([`AnthropicWire::live_from_env`], talking to `ANTHROPIC_BASE_URL`), the agent loop
+//! ([`AnthropicWire::live_from_env`], talking to `JACK_BASE_URL`), the agent loop
 //! (jack-core), and the real built-in tools run through jack-tools' permission-gated
 //! [`ToolRuntime`]. The turn's transcript is emitted on stdout.
 //!
@@ -388,10 +388,7 @@ async fn prepare(
     };
     let runner = SendMessageRunner::new(bus).with_inner(Box::new(inner));
 
-    let model = model
-        .map(str::to_string)
-        .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
-        .unwrap_or_default();
+    let model = crate::resolve_model(model);
     let agent = Agent::new(
         Box::new(provider),
         AgentConfig {
