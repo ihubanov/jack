@@ -923,6 +923,7 @@ dependencies = [
  "jack-provider",
  "jack-tools",
  "jack-tui",
+ "libc",
  "serde_json",
  "tokio",
 ]

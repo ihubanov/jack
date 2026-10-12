@@ -4,10 +4,14 @@
 //! `jack` with no prompt starts an interactive session (`docs/spec/core/cli-surface.md` §1).
 //! This module is the *launch wiring*: jack-cli owns it (not jack-tui). It
 //!
-//! 1. constructs the renderer with [`TuiUi::crossterm`],
-//! 2. reads terminal keys into the composer (the `❯` line — §4; `Enter` submits, the one
-//!    composer binding observation pinned, `docs/spec/tui/interactive.md` §6), and
-//! 3. for each submitted prompt runs one agent turn over the live provider, pushing the turn's
+//! 1. resolves the live provider **first**, so a session that cannot run fails cleanly on the
+//!    ordinary screen instead of painting a frame it cannot use (#128),
+//! 2. takes the terminal (alternate screen) and constructs the renderer with
+//!    [`TuiUi::crossterm`],
+//! 3. reads terminal keys into the composer — echoing each edit to the renderer so the user sees
+//!    what they type (#132) — the `❯` line (§4; `Enter` submits, the one composer binding
+//!    observation pinned, `docs/spec/tui/interactive.md` §6), and
+//! 4. for each submitted prompt runs one agent turn over the live provider, pushing the turn's
 //!    text and tool lifecycle to the renderer as [`UiEvent`]s, until the process is ended.
 //!
 //! ## Scope, honestly
@@ -39,6 +43,115 @@ use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{InputEvent, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
 
+/// Takes over the terminal for the interactive session: enables raw mode, switches to the
+/// alternate screen, and hides the cursor (#128, #132). Dropping it restores the terminal, so
+/// every normal exit path is clean. The `\u{1b}[?1049h` it writes is the observable marker that
+/// the TUI has taken the screen; the startup gate asserts its ABSENCE in captured stdout when the
+/// provider cannot be resolved.
+///
+/// The TUI turns `ECHO`/`ICANON` off (so it can draw the composer itself) and never put them back
+/// (#132): a run that exited via `Ctrl-C` left the tty with `-echo -icanon`, breaking the shell.
+/// The restore therefore also runs from a **signal** handler, which is the path a `Drop` cannot
+/// reach.
+struct Screen;
+
+/// The terminal line settings from just before raw mode was enabled — what a signal-path restore
+/// returns to. Stored in atomics because a signal handler cannot lock or allocate.
+static SAVED_IFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SAVED_LFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SAVED_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Restore `ECHO`/`ICANON` and leave the alternate screen, using **async-signal-safe** calls only
+/// (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler.
+fn restore_line_settings() {
+    use std::sync::atomic::Ordering;
+    if !SAVED_SET.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let mut tio: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
+            tio.c_iflag = SAVED_IFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
+            tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
+        }
+        let seq = b"\x1b[?1049l\x1b[?25h"; // leave the alternate screen, show the cursor
+        libc::write(
+            libc::STDOUT_FILENO,
+            seq.as_ptr() as *const libc::c_void,
+            seq.len(),
+        );
+    }
+}
+
+/// Signal handler: restore the terminal, then re-raise so the exit status still reflects the signal.
+extern "C" fn restore_on_signal(sig: libc::c_int) {
+    restore_line_settings();
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+impl Screen {
+    fn enter() -> std::io::Result<Self> {
+        use crossterm::cursor::Hide;
+        use crossterm::terminal::EnterAlternateScreen;
+        // Capture the pre-launch line settings and arm the signal path before raw mode goes on.
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
+                SAVED_IFLAG.store(tio.c_iflag as u32, std::sync::atomic::Ordering::SeqCst);
+                SAVED_LFLAG.store(tio.c_lflag as u32, std::sync::atomic::Ordering::SeqCst);
+                SAVED_SET.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            libc::signal(
+                libc::SIGTERM,
+                restore_on_signal as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGINT,
+                restore_on_signal as *const () as libc::sighandler_t,
+            );
+        }
+        crossterm::terminal::enable_raw_mode()?;
+        let mut out = std::io::stdout();
+        crossterm::execute!(out, EnterAlternateScreen, Hide)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        use crossterm::cursor::Show;
+        use crossterm::terminal::LeaveAlternateScreen;
+        let _ = crossterm::terminal::disable_raw_mode();
+        let mut out = std::io::stdout();
+        let _ = crossterm::execute!(out, LeaveAlternateScreen, Show);
+    }
+}
+
+/// The first-run diagnostic when the provider cannot be resolved (#128).
+///
+/// Names **Jack's own** variable and shows the expected form. It deliberately does not present a
+/// vendor variable as the thing to set: a user who has never set `ANTHROPIC_*` cannot act on an
+/// instruction to set it. Only the endpoint-unset case gets this wording; any other resolution
+/// failure surfaces its own cause verbatim.
+fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
+    match err {
+        jack_provider::ProviderError::Unsupported(_) => concat!(
+            "error: no model gateway is configured for this session\n",
+            "\n",
+            "Set JACK_BASE_URL to the base URL of the local gateway serving the Messages API, ",
+            "for example:\n",
+            "\n",
+            "    JACK_BASE_URL=http://127.0.0.1:8100"
+        )
+        .to_string(),
+        other => format!("error: {other}"),
+    }
+}
+
 /// Drive the interactive session to completion. Returns the process exit code.
 ///
 /// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
@@ -50,22 +163,38 @@ pub async fn run_interactive(
     plan: &SessionPlan,
     skip_permissions: bool,
 ) -> ExitCode {
-    // 1. The renderer. Attaching to the real terminal is the launch; a failure is fatal.
-    let ui = match TuiUi::crossterm() {
-        Ok(ui) => ui,
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    // 1. Resolve the provider FIRST (#128). A session with no endpoint can never run, so it must
+    //    fail here — on the ordinary screen, before any terminal takeover — rather than paint a
+    //    full interactive frame it cannot use and then die over it, the error mangled into the
+    //    footer because the TUI already owned the screen. (Resolving *which* endpoint is the
+    //    config issue's; this only reorders the failure to precede the screen grab. #127)
+    let provider = match AnthropicWire::live_from_env() {
+        Ok(provider) => provider,
+        Err(err) => {
+            eprintln!("{}", provider_unavailable(&err));
+            return ExitCode::from(1);
+        }
+    };
+
+    // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
+    //    restores the terminal when it drops, so every later exit path is clean.
+    let _screen = match Screen::enter() {
+        Ok(screen) => screen,
         Err(err) => {
             eprintln!("error: could not start the interactive TUI: {err}");
             return ExitCode::from(1);
         }
     };
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-    // The live provider (JACK_BASE_URL) — the session cannot run without one.
-    let provider = match AnthropicWire::live_from_env() {
-        Ok(provider) => provider,
+    // 3. The renderer. Attaching to the real terminal is the launch; a failure is fatal. Shared
+    //    behind an `Arc` so the blocking key-reader thread can echo the composer as the user
+    //    types (#132) while this task drives turns through the same `Ui`.
+    let ui = match TuiUi::crossterm() {
+        Ok(ui) => Arc::new(ui),
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: could not start the interactive TUI: {err}");
             return ExitCode::from(1);
         }
     };
@@ -154,11 +283,13 @@ pub async fn run_interactive(
     // engine is wired here yet.
     let _ = permission_mode;
 
-    // 2. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below.
+    // 4. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below. Each
+    //    edit echoes the composer through the shared renderer so the user sees what they type.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
-    spawn_key_reader(tx);
+    let composer_ui = Arc::clone(&ui);
+    spawn_key_reader(tx, move |text| composer_ui.set_composer(text));
 
-    // 3. One agent turn per submitted prompt.
+    // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;
     while let Some(event) = rx.recv().await {
         match event {
@@ -192,7 +323,7 @@ pub async fn run_interactive(
                                 eprintln!("error: session: {err}");
                             }
                         }
-                        emit_messages(&ui, &result.messages[start + 1..], turn).await;
+                        emit_messages(ui.as_ref(), &result.messages[start + 1..], turn).await;
                         ui.emit(UiEvent::TurnFinished {
                             turn,
                             stop_reason: stop_reason(&result.outcome),
@@ -307,14 +438,20 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
 /// Read terminal keys on a blocking thread, translating them into [`InputEvent`]s.
 ///
 /// The composer is line-edited here — printable keys append, `Backspace` deletes, `Enter`
-/// submits (the one composer binding pinned, spec §6). `Ctrl-C` is Jack's own process escape,
-/// not a reproduced reference binding (its binding was not observed; `#77` holds it). A read
-/// error (terminal gone) ends the session.
-fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
+/// submits (the one composer binding pinned, spec §6). Every edit is echoed through `on_edit`
+/// so the renderer redraws the composer line (#132): without this the user types blind.
+/// `Ctrl-C` is Jack's own process escape, not a reproduced reference binding (its binding was
+/// not observed; `#77` holds it). A read error (terminal gone) ends the session.
+///
+/// Raw mode is owned by [`Screen`] (enabled before this thread starts, restored on exit incl.
+/// signals); this thread must not toggle it, or the restore races process exit.
+fn spawn_key_reader<F>(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>, on_edit: F)
+where
+    F: Fn(String) + Send + 'static,
+{
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
     std::thread::spawn(move || {
-        let _ = crossterm::terminal::enable_raw_mode();
         let mut line = String::new();
         loop {
             match crossterm::event::read() {
@@ -326,6 +463,7 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
                     match key.code {
                         KeyCode::Enter => {
                             let text = std::mem::take(&mut line);
+                            on_edit(String::new()); // clear the composer on submit
                             if tx.send(InputEvent::Submit { text }).is_err() {
                                 break;
                             }
@@ -334,9 +472,13 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
                             let _ = tx.send(InputEvent::Quit);
                             break;
                         }
-                        KeyCode::Char(c) => line.push(c),
+                        KeyCode::Char(c) => {
+                            line.push(c);
+                            on_edit(line.clone());
+                        }
                         KeyCode::Backspace => {
                             line.pop();
+                            on_edit(line.clone());
                         }
                         _ => {}
                     }
@@ -349,7 +491,6 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>) {
                 }
             }
         }
-        let _ = crossterm::terminal::disable_raw_mode();
     });
 }
 
