@@ -2,18 +2,56 @@
   "description": "Jack dev guards: clean-room enforcement, main-protection, provenance regen, MR auto-arm.",
   "hooks": {
     "PreToolUse": [
-      { "matcher": "Read|Grep|Glob|NotebookRead",
-        "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/clean-room-guard.sh" } ] },
-      { "matcher": "Bash",
-        "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/clean-room-guard.sh" },
-                   { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/main-protect.sh" },
-                   { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/no-closing-keywords.sh" } ] }
+      {
+        "matcher": "Read|Grep|Glob|NotebookRead",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/clean-room-guard.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/clean-room-guard.sh"
+          },
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/main-protect.sh"
+          },
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/no-closing-keywords.sh"
+          },
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/no-local-build.sh"
+          }
+        ]
+      }
     ],
     "PostToolUse": [
-      { "matcher": "Write|Edit",
-        "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/provenance-remind.sh" } ] },
-      { "matcher": "Bash",
-        "hooks": [ { "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/hooks/mr-automerge.sh" } ] }
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/provenance-remind.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/mr-automerge.sh"
+          }
+        ]
+      }
     ]
   }
 }
