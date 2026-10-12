@@ -36,6 +36,13 @@ use std::collections::VecDeque;
 use std::io::Stdout;
 use std::sync::Mutex;
 
+/// Transcript attribution (#145): the label drawn before the user's own turn. Kept apart from the
+/// assistant's so a gate can assert the user's turn *with its own attribution* — a form the model
+/// cannot produce by quoting the prompt back in its reply.
+const USER_PREFIX: &str = "You: ";
+/// Transcript attribution (#145): the label drawn before the assistant's reply.
+const ASSISTANT_PREFIX: &str = "Jack: ";
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -62,6 +69,10 @@ pub struct TuiUi<B: Backend> {
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
+    /// Whether the current turn's assistant line has been opened with its attribution yet (#145).
+    /// Reset at each [`UiEvent::TurnStarted`]; the first [`UiEvent::AssistantTextDelta`] opens the
+    /// `Jack:` line, later deltas append to it.
+    assistant_started: Mutex<bool>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -83,6 +94,7 @@ impl<B: Backend> TuiUi<B> {
             input_queue: Mutex::new(VecDeque::new()),
             dialog_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
+            assistant_started: Mutex::new(false),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -243,6 +255,7 @@ impl<B: Backend> TuiUi<B> {
             // non-default style, so the diff writes it and the wire carries a real `"❯ "` (chevron
             // + U+0020) — the M5 liveness needle. The composer text is a second span so it redraws
             // as it grows/shrinks (and vacated cells are cleared by the diff).
+            let composer_width = composer.chars().count() as u16;
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled("\u{276f} ", Style::default().fg(Color::Green)),
@@ -250,14 +263,19 @@ impl<B: Backend> TuiUi<B> {
                 ])),
                 chunks[1],
             );
-            // Status row: the shortcuts hint + the effort token (§4; token is #76's status widget).
-            let effort = crate::status::effort_status_token("high");
-            let status_row = if status.is_empty() {
-                format!("? for shortcuts   {effort}")
-            } else {
-                format!("{status}   ? for shortcuts   {effort}")
-            };
-            f.render_widget(Paragraph::new(status_row), chunks[2]);
+            // Park the real terminal cursor at the end of the composer (#145). ratatui emits
+            // `ESC[?25h` + a CUP for any frame that sets a cursor position, and `ESC[?25l`
+            // otherwise — before this nothing ever set one, so the cursor was hidden 27× and
+            // shown 0×: no blinking caret, nothing showing where typing goes. The cell is 2 in
+            // (past `❯ `) plus the composer's width, clamped to the row.
+            let cursor_x = (chunks[1].x + 2 + composer_width)
+                .min(chunks[1].x + chunks[1].width.saturating_sub(1));
+            f.set_cursor_position((cursor_x, chunks[1].y));
+            // Status row: only real state. `? for shortcuts` and `/effort` were drawn here but
+            // neither worked — there is no slash-command dispatch anywhere — so drawing them
+            // advertised features that do not exist (#145). The status is the turn label during a
+            // turn and a plain-English stop label (or nothing, for a normal end) after it.
+            f.render_widget(Paragraph::new(status), chunks[2]);
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
@@ -318,8 +336,26 @@ fn summarize(outcome: &crate::ToolOutcome) -> String {
 impl<B: Backend + Send> Ui for TuiUi<B> {
     async fn emit(&self, event: UiEvent) {
         match event {
-            UiEvent::TurnStarted { turn } => self.set_status(format!("turn {turn}")),
-            UiEvent::AssistantTextDelta { text, .. } => self.push_text(&text),
+            UiEvent::TurnStarted { turn } => {
+                self.set_status(format!("turn {turn}"));
+                *self.assistant_started.lock().unwrap() = false;
+            }
+            // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
+            // so the transcript shows who is speaking and the user's message is never invisible.
+            UiEvent::UserTurn { text, .. } => {
+                self.push_line(format!("{USER_PREFIX}{text}"));
+                *self.assistant_started.lock().unwrap() = false;
+            }
+            UiEvent::AssistantTextDelta { text, .. } => {
+                // Open the assistant's attributed line on the first delta of the turn, then append.
+                let mut started = self.assistant_started.lock().unwrap();
+                if !*started {
+                    *started = true;
+                    drop(started);
+                    self.push_line(ASSISTANT_PREFIX);
+                }
+                self.push_text(&text);
+            }
             UiEvent::AssistantTextDone { .. } => self.push_line(String::new()),
             UiEvent::ToolCallRequested { call_id, name, .. } => {
                 self.tool_names
@@ -348,9 +384,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             UiEvent::Notice { message, .. } => self.push_line(format!("[note] {message}")),
             UiEvent::Error { message } => self.push_line(format!("[error] {message}")),
             UiEvent::TurnFinished { stop_reason, .. } => {
-                // The display mapping, never the Debug form (#132): the status row showed the
-                // literal `EndTurn` because this used `{stop_reason:?}`.
-                self.set_status(stop_reason.to_string());
+                // A human label, or nothing at all (#145). The wire spelling (`end_turn`, …) is
+                // never drawn — `footer()` returns `None` for a normal end of turn, which the
+                // status row renders as an empty line.
+                self.set_status(stop_reason.footer().unwrap_or_default());
             }
             UiEvent::RunResult { .. } => {}
         }
@@ -422,10 +459,61 @@ mod tests {
             "the composer prompt `❯` must be drawn: {text:?}"
         );
         assert!(text.contains("jack"), "the pane border is drawn: {text:?}");
+        // #145: no feature is advertised before it exists. `? for shortcuts` and `/effort` were
+        // drawn with no dispatch behind them; a fresh frame must not name either.
         assert!(
-            text.contains("? for shortcuts"),
-            "the status hint is drawn: {text:?}"
+            !text.contains("? for shortcuts") && !text.contains("/effort"),
+            "the footer must not advertise absent features: {text:?}"
         );
+    }
+
+    /// #145: the user's turn is attributed on its own line, before the assistant's reply, in a
+    /// form the model cannot produce by quoting the prompt back.
+    #[tokio::test]
+    async fn user_turn_is_attributed_before_the_reply() {
+        let ui = TuiUi::new(TestBackend::new(60, 10));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "MARKER".into(),
+        })
+        .await;
+        // The assistant quotes the prompt back verbatim — the false-positive hazard.
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "MARKER".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        let lines: Vec<&str> = text.lines().collect();
+        let user = lines.iter().position(|l| l.contains("You: MARKER"));
+        let reply = lines.iter().position(|l| l.contains("Jack: MARKER"));
+        assert!(
+            user.is_some(),
+            "the user's turn needs its own attribution: \n{text}"
+        );
+        assert!(reply.is_some(), "the reply is attributed: \n{text}");
+        assert!(
+            user < reply,
+            "the user's turn must appear before the reply: \n{text}"
+        );
+    }
+
+    /// #145: a normal end of turn draws no footer at all; an abnormal one draws plain English.
+    #[tokio::test]
+    async fn footer_hides_the_wire_stop_reason() {
+        use crate::StopReason as SR;
+        assert_eq!(SR::EndTurn.footer(), None);
+        assert_eq!(SR::ToolUse.footer(), None);
+        for (reason, label) in [
+            (SR::MaxTokens, "output limit reached"),
+            (SR::StopSequence, "halted early"),
+            (SR::Interrupted, "cancelled"),
+            (SR::Error, "failed"),
+        ] {
+            assert_eq!(reason.footer(), Some(label));
+        }
     }
 
     #[tokio::test]

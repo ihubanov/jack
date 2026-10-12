@@ -299,6 +299,14 @@ pub async fn run_interactive(
                 }
                 turn += 1;
                 ui.emit(UiEvent::TurnStarted { turn }).await;
+                // Render the user's own turn before the reply (#145): without this the transcript
+                // showed only the assistant's text, so the user's message was invisible and nothing
+                // marked who was speaking. Emitted before `agent.run` so it precedes the reply.
+                ui.emit(UiEvent::UserTurn {
+                    turn,
+                    text: text.clone(),
+                })
+                .await;
 
                 let start = history.len();
                 history.push(Message {

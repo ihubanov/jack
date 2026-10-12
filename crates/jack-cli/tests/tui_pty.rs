@@ -12,11 +12,19 @@
 //!   1. typing N characters echoes them into the composer;
 //!   2. the session enters (`ESC[?1049h`) and leaves (`ESC[?1049l`) the alternate screen;
 //!   3. the renderer erases — no residue of overwritten lines survives in the grid;
-//!   4. `EndTurn` (a `StopReason` Debug value) never appears — a completed turn shows the display
-//!      mapping (`end_turn`);
+//!   4. **no raw stop-reason spelling is drawn, in ANY spelling** (#145) — the #132 gate asserted
+//!      the literal `EndTurn`, and the "fix" renamed the displayed value to `end_turn`, so the gate
+//!      went green while the raw wire value stayed on screen. A string-specific assertion is one
+//!      rename from vacuous; this scans the grid for the whole vocabulary;
 //!   5. the session exits on `Ctrl-C` without an external signal;
 //!   6. the tty's `ECHO`/`ICANON` are restored on exit;
-//!   7. the assistant's reply is rendered into the transcript after a completed turn.
+//!   7. the assistant's reply is rendered into the transcript after a completed turn;
+//!   8. **the user's own turn is rendered with its own attribution, before the reply** (#145), in a
+//!      form the model cannot satisfy by quoting the prompt back;
+//!   9. **the cursor is shown, parked in the composer** (#145) — `ESC[?25h` after the `ESC[?25l`
+//!      that used to be the only cursor control ever emitted;
+//!  10. **the footer advertises no feature that does not exist** (#145) — no `? for shortcuts`, no
+//!      `/effort`.
 //!
 //! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
 
@@ -36,6 +44,10 @@ const PREEXISTING: &str = "ZZPREEXISTINGZZ01234567890123456789012345678901234567
 const RESIDUE: &str = "PREEXISTINGZZ0123456789";
 /// A distinctive assistant reply so gate 7 can assert the reply text reached the grid.
 const REPLY: &str = "ASSISTANT_REPLY_ZZZ";
+/// The transcript attribution labels the renderer draws (#145). Asserted as literals: the user's
+/// turn must carry its OWN label, which the model cannot produce by quoting the prompt back.
+const USER_LABEL: &str = "You: ";
+const ASSISTANT_LABEL: &str = "Jack: ";
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
@@ -336,12 +348,25 @@ impl Session {
         self.grid.lock().unwrap().composer_row()
     }
 
-    /// A grid row whose content is exactly `REPLY` (inside the transcript pane's borders, with no
-    /// residue of an overwritten line) — the assistant's reply rendered *readably*.
-    fn has_clean_reply(&self) -> bool {
+    /// The grid as a vector of rows (line order preserved, so before/after can be compared).
+    fn grid_rows(&self) -> Vec<String> {
+        self.grid_text().lines().map(str::to_string).collect()
+    }
+
+    /// The 0-based grid row carrying the composer (`❯`) prompt, if drawn.
+    fn composer_row_index(&self) -> Option<usize> {
         self.grid_text()
             .lines()
-            .any(|l| l.trim_matches(|c| c == '\u{2502}' || c == ' ') == REPLY)
+            .position(|l| l.contains('\u{276f}'))
+    }
+
+    /// A grid row whose content is exactly the assistant's attributed reply (inside the transcript
+    /// pane's borders, with no residue of an overwritten line) — rendered *readably*.
+    fn has_clean_reply(&self) -> bool {
+        let want = format!("{ASSISTANT_LABEL}{REPLY}");
+        self.grid_text()
+            .lines()
+            .any(|l| l.trim_matches(|c| c == '\u{2502}' || c == ' ') == want)
     }
 
     /// The pty's line settings `(iflag, lflag)` — what the slave (jack) left them as.
@@ -417,8 +442,10 @@ fn pty_lock() -> std::sync::MutexGuard<'static, ()> {
 fn boot_reply(reply: &str) -> Session {
     let base_url = serve_sse(reply);
     let sess = Session::start(&base_url, &temp_home());
+    // The composer prompt `❯` — not the old `? for shortcuts` hint: #145 stopped drawing that hint
+    // (it named a feature with no dispatch), so waiting on it would hang forever.
     assert!(
-        sess.wait_for(10, |s| s.grid_text().contains("? for shortcuts")),
+        sess.wait_for(10, |s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
@@ -502,32 +529,50 @@ fn gate3_erases_before_writing() {
     );
 }
 
-/// GATE 4 — `EndTurn` (a `StopReason` Debug value) never appears; a completed turn renders the
-/// display mapping (`end_turn`) instead.
+/// GATE 4 (#145) — no raw stop-reason spelling is drawn, in **any** spelling.
+///
+/// The #132 gate asserted the literal string `EndTurn` and passed while the on-screen value was
+/// `end_turn` — the wire value, snake_cased. A string-specific assertion is one rename from
+/// vacuous, so this scans the *rendered grid* for the whole vocabulary. A normal end of turn now
+/// draws no footer at all, so the grid must be clean of every spelling.
 #[test]
-fn gate4_stop_reason_uses_the_display_mapping() {
+fn gate4_no_raw_stop_reason_spelling_is_drawn() {
     let _serial = pty_lock();
-    let sess = boot();
+    let sess = boot_reply(REPLY);
     sess.send(b"hi");
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
-                      // Wait for a completed turn: fixed binary → `end_turn`; bug → `EndTurn`.
+                      // Wait for a genuinely completed turn (the attributed reply row), so the footer has
+                      // actually been through `TurnFinished` — otherwise this is a vacuous pass.
     assert!(
-        sess.wait_for(25, |s| {
-            let g = s.grid_text();
-            g.contains("end_turn") || g.contains("EndTurn")
-        }),
+        sess.wait_for(25, |s| s.has_clean_reply()),
         "the turn never completed:\n{}",
         sess.grid_text()
     );
+    const LEAKS: [&str; 12] = [
+        "EndTurn",
+        "end_turn",
+        "endTurn",
+        "StopReason",
+        "stop_reason",
+        "stopReason",
+        "MaxTokens",
+        "max_tokens",
+        "ToolUse",
+        "tool_use",
+        "StopSequence",
+        "stop_sequence",
+    ];
+    let grid = sess.grid_text();
+    let leaked: Vec<&str> = LEAKS.iter().copied().filter(|w| grid.contains(w)).collect();
     assert!(
-        sess.grid_text().contains("end_turn"),
-        "a completed turn did not render the stop-reason display mapping"
+        leaked.is_empty(),
+        "raw stop-reason spelling(s) {leaked:?} drawn in the grid:\n{grid}"
     );
+    // And the Debug form must not reach the wire either.
     assert!(
         !contains(&sess.raw_bytes(), b"EndTurn"),
-        "the StopReason Debug form `EndTurn` leaked into the emitted bytes; grid:\n{}",
-        sess.grid_text()
+        "the StopReason Debug form `EndTurn` leaked into the emitted bytes; grid:\n{grid}"
     );
 }
 
@@ -596,4 +641,123 @@ fn gate7_assistant_reply_is_rendered() {
         "the assistant's reply did not render cleanly (residue on its row?); grid:\n{}",
         sess.grid_text()
     );
+}
+
+/// GATE 8 (#145) — the user's own turn is rendered **with its own attribution**, before the
+/// assistant's reply, in a form the model cannot satisfy by quoting the prompt back.
+///
+/// The hazard the issue names: a bare grid search for the typed text passes if the *model* quotes
+/// it back in its reply. Here the mock gateway replies with the prompt text verbatim, so the text
+/// is present in the assistant's line — yet the user's line must carry the separate `You:` label.
+/// Only a rendered user turn can produce `You: <marker>`.
+#[test]
+fn gate8_user_turn_is_attributed_before_the_reply() {
+    let _serial = pty_lock();
+    const MARKER: &str = "USERMARK_Q7Z";
+    // The mock echoes the prompt back verbatim — the false positive the issue warns about.
+    let sess = boot_reply(MARKER);
+    for ch in MARKER.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    let user_line = format!("{USER_LABEL}{MARKER}");
+    let reply_line = format!("{ASSISTANT_LABEL}{MARKER}");
+    assert!(
+        sess.wait_for(25, |s| {
+            let rows = s.grid_rows();
+            rows.iter().any(|l| l.contains(&user_line))
+                && rows.iter().any(|l| l.contains(&reply_line))
+        }),
+        "the attributed user turn and the reply were not both rendered; grid:\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let user = rows.iter().position(|l| l.contains(&user_line)).unwrap();
+    let reply = rows.iter().position(|l| l.contains(&reply_line)).unwrap();
+    assert!(
+        user < reply,
+        "the user's turn must render before the reply (user row {user}, reply row {reply}):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 9 (#145) — the cursor is shown and parked in the composer.
+///
+/// Before this, the TUI hid the cursor 27× and never showed it: nothing blinked in the composer.
+/// ratatui emits `ESC[?25h` + a CUP for any frame that sets a cursor position, so the emitted
+/// bytes must carry the show, and the CUP immediately after it must target the composer row.
+#[test]
+fn gate9_cursor_is_shown_in_the_composer() {
+    let _serial = pty_lock();
+    let sess = boot();
+    assert!(
+        sess.wait_for(6, |s| contains(&s.raw_bytes(), b"\x1b[?25h")),
+        "the cursor is never shown (no ESC[?25h) — nothing blinks in the composer"
+    );
+    let raw = sess.raw_bytes();
+    let show = find_bytes(&raw, b"\x1b[?25h").expect("ESC[?25h present");
+    let after = &raw[show + b"\x1b[?25h".len()..];
+    let row = next_cup_row(after).expect("a CUP follows the cursor show");
+    let composer = sess.composer_row_index().expect("a composer row");
+    assert_eq!(
+        row,
+        composer + 1,
+        "the cursor is not parked in the composer (wire row {row}, composer row {})",
+        composer + 1
+    );
+}
+
+/// GATE 10 (#145) — the footer names no feature that does not exist.
+///
+/// `? for shortcuts` and `/effort` were drawn with no dispatch behind them; advertising an absent
+/// feature is worse than omitting it (the operator tried both and got nothing).
+#[test]
+fn gate10_footer_advertises_no_absent_feature() {
+    let _serial = pty_lock();
+    let sess = boot();
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("? for shortcuts"),
+        "the footer advertises `? for shortcuts`, which does nothing (no keybinding overlay):\n{grid}"
+    );
+    assert!(
+        !grid.contains("/effort"),
+        "the footer advertises `/effort`, which does nothing (no slash-command dispatch):\n{grid}"
+    );
+}
+
+/// The index of the first occurrence of `needle` in `hay`.
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Parse the row number from a CUP (`ESC[<row>;<col>H`) at the start of `bytes`. `None` if the
+/// bytes do not begin with a plain CUP.
+fn next_cup_row(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(b"\x1b[") {
+        return None;
+    }
+    let mut i = 2;
+    let mut row: usize = 0;
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        row = row * 10 + usize::from(bytes[i] - b'0');
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    // Consume an optional `;col` then require `H`.
+    while i < bytes.len() && bytes[i] != b'H' {
+        if !(bytes[i] == b';' || bytes[i].is_ascii_digit()) {
+            return None;
+        }
+        i += 1;
+    }
+    (i < bytes.len() && bytes[i] == b'H').then_some(row)
 }

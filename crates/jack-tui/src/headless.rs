@@ -191,8 +191,10 @@ impl HeadlessUi {
             }
             // The reference frames for tool lifecycle were not pinned by M0 (§7 note); they are
             // folded into the assistant/result frames for now rather than invented. Per-turn
-            // `TurnStarted`/`TurnFinished` are superseded by the run-level `RunResult` here.
+            // `TurnStarted`/`TurnFinished` are superseded by the run-level `RunResult` here, and
+            // `UserTurn` (a TUI-transcript attribution aid, #145) has no stream-json frame.
             UiEvent::TurnStarted { .. }
+            | UiEvent::UserTurn { .. }
             | UiEvent::TurnFinished { .. }
             | UiEvent::ToolCallRequested { .. }
             | UiEvent::ToolCallStarted { .. }
@@ -227,6 +229,7 @@ impl HeadlessUi {
                 writeln!(out, "[turn ended: {stop_reason:?}]")?;
             }
             UiEvent::TurnStarted { .. }
+            | UiEvent::UserTurn { .. }
             | UiEvent::ToolCallStarted { .. }
             | UiEvent::RunResult { .. } => {}
         }
