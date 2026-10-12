@@ -19,6 +19,7 @@ showing closed questions as open.
 | **#112 — publish the repo?** | **HOLD — not authorised.** The only item #112 is still open on | 2026-10-09 | — |
 | **#117 — MSRV floor?** | **Lower to the MEASURED plain floor → `1.86`** (both-sides pinning) | 2026-10-09 | merged in **!217** |
 | **#118 — rollups?** | **KEEP** committed + drift-checked (mechanism proven; de-committing UNTESTED; the merge-driver alternative eliminated by measurement, **!205**) | 2026-10-09 | `ip-provenance-report` drift job |
+| **`--dangerously-skip-permissions`** | **REMOVE it. Jack's own flag is `--no-guardrails`** | 2026-10-12 | operator ruling; a deliberate divergence from captured reference parity — `conformance/fixtures/core/cli-help.txt:13,20` and `docs/spec/core/cli-surface.md:66,73` change with it |
 | **beast / beast-sage scope** | **CORE of Jack — not deferrable, not optional; ships in the public repo** | 2026-10-12 | operator ruling; closes the open question at `JACK_REWRITE_PLAN.md:375`; `jack-beast` is already absent from `ops/publish-exclude.txt`, so it ships today — this makes that deliberate rather than incidental |
 | **`ops/shift-log.md`** | **EXCLUDE** from the publish surface | 2026-10-09 | in `ops/publish-exclude.txt`; the gate enforces |
 
@@ -41,6 +42,29 @@ is built.**
 > `docs/operator-decisions.md` **ships too** — a public reader does not need our decision minutes.
 
 ---
+
+### Jack's CLI may deliberately diverge from the reference — ruled 2026-10-12
+
+Operator asked why Jack uses official Claude Code's `--dangerously-skip-permissions` and pointed out
+that other CLIs name this themselves (qwen uses `--yolo`). **Ruled: Jack's own flag is
+`--no-guardrails`, and the Anthropic-named flag is REMOVED, not kept as an alias.**
+
+**This is a divergence from observed reference behaviour, chosen on purpose.** Up to now the rule has
+been to reproduce what was observed; the captured help text at
+`conformance/fixtures/core/cli-help.txt:20` contains the reference's flag verbatim. That fixture now
+changes because the operator decided Jack's surface should be Jack's, not because the observation was
+wrong.
+
+**The precedent this sets, stated so it is not over-read:** conformance fixtures record *what the
+reference does*. They are not a promise that Jack must do the same thing on its own user-facing
+surface. Where the two conflict, an explicit operator ruling wins and the fixture is updated with a
+note saying why. This does **not** licence a session to diverge on its own judgement — wire formats,
+protocol shapes and tool-output contracts remain parity-bound, and a divergence needs a ruling
+recorded here.
+
+**Deterrent note, recorded because it was weighed.** The reference's flag is long and ugly on purpose;
+the friction is the safety feature. `--no-guardrails` was chosen over a short memorable form (`--yolo`)
+to keep that friction. Implementations should not add a short alias later without a new ruling.
 
 ### beast / beast-sage is core — ruled 2026-10-12
 
