@@ -29,7 +29,9 @@ a board that reconciles itself. This roadmap is about closing that loop.
 # The beast/SAGE stub-vocabulary sites (comments that name an OPEN / not-observed behaviour):
 grep -rnE 'not observed|not implemented|not reproduced|unobserved|not wired|\bHeld\b|not modelled|not modeled|\bOPEN\b' \
   --include='*.rs' crates/jack-beast crates/jack-cli/src/sage.rs | grep -v '/tests/'
-# -> 35 sites across 6 files (jack-beast/*.rs, jack-cli/src/sage.rs)
+# -> 35 sites across 8 files, by file:
+#      hooks.rs 10 · response.rs 7 · client.rs 6 · request.rs 4
+#      wire.rs 3 · jack-cli/src/sage.rs 3 · http.rs 1 · lib.rs 1
 
 # The hook dispatch is implemented but has NO caller in the CLI/core (the #116 zero-coverage):
 grep -rn 'session_start\|\.curate(\|\.dispatch(' --include='*.rs' crates/jack-cli crates/jack-core
