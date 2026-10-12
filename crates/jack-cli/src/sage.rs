@@ -145,7 +145,8 @@ const SAGE_TASK_SCHEMA: &str = r#"{
 }"#;
 
 /// The `sage_reflect` description (SAGE fitness feedback, #140).
-pub(crate) const SAGE_REFLECT_DESCRIPTION: &str = "Record a per-task fitness reflection after a task: what \
+pub(crate) const SAGE_REFLECT_DESCRIPTION: &str =
+    "Record a per-task fitness reflection after a task: what \
 went right (`dos`) and wrong (`donts`). One task_summary per call.";
 
 /// The `sage_reflect` input schema (spec §4; `dos`/`donts` type is OPEN — unconstrained).
@@ -163,7 +164,8 @@ const SAGE_REFLECT_SCHEMA: &str = r#"{
 }"#;
 
 /// The `sage_turn` description (SAGE mid-turn recall+store, #140).
-pub(crate) const SAGE_TURN_DESCRIPTION: &str = "Run the SAGE mid-turn cycle for a topic: recall what is \
+pub(crate) const SAGE_TURN_DESCRIPTION: &str =
+    "Run the SAGE mid-turn cycle for a topic: recall what is \
 known and, when an `observation` is given, store it. One topic per call.";
 
 /// The `sage_turn` input schema (spec §1/§6).
@@ -505,9 +507,9 @@ impl SageSurface {
     /// canned `sage_recall` node response (`--sage-response`), used only to make the
     /// empty-vs-broken distinction caller-observable without a live node.
     pub(crate) fn new(recall_response: Option<Value>) -> Self {
-        let mut beast = BeastSage::new(CliTransport::new(TransportMode::Staging(StagingTransport {
-            recall_response,
-        })));
+        let mut beast = BeastSage::new(CliTransport::new(TransportMode::Staging(
+            StagingTransport { recall_response },
+        )));
         // The observed role wiring (`BEAST_SAGE_ROLE`, spec §6) is applied to outgoing requests.
         if let Ok(role) = std::env::var("BEAST_SAGE_ROLE") {
             if !role.is_empty() {
@@ -660,13 +662,16 @@ impl SageSurface {
 /// The model-facing text for a `sage_backlog` result: one line per task.
 fn render_backlog(tasks: &[Value]) -> String {
     if tasks.is_empty() {
-        return "SAGE board: no open tasks (only the calling agent's tasks are returned)".to_string();
+        return "SAGE board: no open tasks (only the calling agent's tasks are returned)"
+            .to_string();
     }
     let mut out = format!("SAGE board: {} open task(s):\n", tasks.len());
     for task in tasks {
         out.push_str(&format!(
             "- [{}] {} ({})\n",
-            task.get("task_status").and_then(Value::as_str).unwrap_or("?"),
+            task.get("task_status")
+                .and_then(Value::as_str)
+                .unwrap_or("?"),
             task.get("content").and_then(Value::as_str).unwrap_or(""),
             task.get("memory_id").and_then(Value::as_str).unwrap_or("?"),
         ));
@@ -852,14 +857,23 @@ pub(crate) async fn board_roundtrip() -> (Vec<Value>, bool) {
 
     let in_progress = match &memory_id {
         Some(id) => {
-            board_step(&set, "sage_task", json!({ "memory_id": id, "status": "in_progress" }))
-                .await
+            board_step(
+                &set,
+                "sage_task",
+                json!({ "memory_id": id, "status": "in_progress" }),
+            )
+            .await
         }
         None => json!({ "tool": "sage_task", "status": "error", "content": "no memory_id" }),
     };
     let done = match &memory_id {
         Some(id) => {
-            board_step(&set, "sage_task", json!({ "memory_id": id, "status": "done" })).await
+            board_step(
+                &set,
+                "sage_task",
+                json!({ "memory_id": id, "status": "done" }),
+            )
+            .await
         }
         None => json!({ "tool": "sage_task", "status": "error", "content": "no memory_id" }),
     };
@@ -1011,7 +1025,11 @@ mod tests {
                 .to_string(),
             other => panic!("create failed: {other:?}"),
         };
-        assert_eq!(id_of(first), id_of(second), "the same key must not re-create");
+        assert_eq!(
+            id_of(first),
+            id_of(second),
+            "the same key must not re-create"
+        );
         let board = surface.backlog(&json!({}));
         let tasks = match board {
             Outcome::Ok { data, .. } => data.expect("board data"),
@@ -1042,7 +1060,10 @@ mod tests {
     fn kanban_update_unknown_id_errors() {
         let surface = SageSurface::new(None);
         let outcome = surface.task(&json!({ "memory_id": "nope", "status": "done" }));
-        assert!(matches!(outcome, Outcome::Error { .. }), "expected an error");
+        assert!(
+            matches!(outcome, Outcome::Error { .. }),
+            "expected an error"
+        );
     }
 
     /// #140: `sage_reflect`/`sage_turn` are wired (acknowledged), not refused.

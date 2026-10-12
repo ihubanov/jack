@@ -28,7 +28,11 @@ fn run_board() -> Vec<serde_json::Value> {
 #[test]
 fn sage_board_shows_planned_to_in_progress_to_done() {
     let steps = run_board();
-    assert_eq!(steps.len(), 5, "create, backlog, in_progress, done, backlog");
+    assert_eq!(
+        steps.len(),
+        5,
+        "create, backlog, in_progress, done, backlog"
+    );
 
     // Step 0 — create: `planned`.
     assert_eq!(steps[0]["tool"], "sage_task");
