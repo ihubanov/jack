@@ -31,24 +31,46 @@ use jack_tui::stream_json::{AssistantEvent, ResultEvent, SessionInit};
 use jack_tui::{stream_json, RunUsage, StopReason};
 use serde_json::Value;
 
+/// The launch options a session run carries, resolved once from `main`'s parsed CLI. Bundled so
+/// the `-p` turn, the held session and the interactive launch share one shape (and so `run_held`
+/// stays under clippy's argument ceiling).
+pub struct Launch<'a> {
+    /// `--model`.
+    pub model: Option<&'a str>,
+    /// `--mcp-config`.
+    pub mcp_config: Option<&'a str>,
+    /// `--permission-mode`.
+    pub permission_mode: Option<&'a str>,
+    /// `--name` (#142): the session's reported identity, used by the held session's discovery
+    /// entry and peer wire name.
+    pub name: Option<&'a str>,
+    /// The resolved session (new / resume / fork).
+    pub plan: &'a SessionPlan,
+    /// `--dangerously-skip-permissions`.
+    pub skip_permissions: bool,
+    /// `--add-dir` (#142): additional readable roots (a scope gate, not a permission bypass).
+    pub add_dir: &'a [PathBuf],
+}
+
 /// Run one turn against the live gateway, printing its transcript.
 ///
-/// When `mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55) and
-/// their tools are advertised to the model and dispatched through the same loop as built-ins.
+/// When `launch.mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55)
+/// and their tools are advertised to the model and dispatched through the same loop as built-ins.
 ///
-/// The `plan` decides the session: a new transcript, an in-place `--resume`, or a `--fork-session`
-/// copy. On resume the prior messages are loaded and sent as context, so the model continues the
-/// same conversation; each record is `fsync`ed as it is written, so the transcript survives an
-/// abrupt process death (spec `docs/spec/session/session-store.md`; issue #65/#69).
-pub async fn run_turn(
-    prompt: &str,
-    format: &str,
-    model: Option<&str>,
-    mcp_config: Option<&str>,
-    plan: &SessionPlan,
-    skip_permissions: bool,
-) -> ExitCode {
-    let mut prep = match prepare(model, mcp_config, plan, skip_permissions).await {
+/// The `launch.plan` decides the session: a new transcript, an in-place `--resume`, or a
+/// `--fork-session` copy. On resume the prior messages are loaded and sent as context, so the model
+/// continues the same conversation; each record is `fsync`ed as it is written, so the transcript
+/// survives an abrupt process death (spec `docs/spec/session/session-store.md`; issue #65/#69).
+pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCode {
+    let Launch {
+        model,
+        mcp_config,
+        plan,
+        skip_permissions,
+        add_dir,
+        ..
+    } = launch;
+    let mut prep = match prepare(model, mcp_config, plan, skip_permissions, add_dir).await {
         Ok(prep) => prep,
         Err(code) => return code,
     };
@@ -113,17 +135,19 @@ pub async fn run_turn(
 /// one `assistant`, one terminal `result` per turn; the session id is stable across turns.
 /// The observed stdin frame is
 /// `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"…"}]}}`.
-pub async fn run_held(
-    format: &str,
-    model: Option<&str>,
-    mcp_config: Option<&str>,
-    permission_mode: Option<&str>,
-    plan: &SessionPlan,
-    skip_permissions: bool,
-) -> ExitCode {
+pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
+    let Launch {
+        model,
+        mcp_config,
+        permission_mode,
+        name,
+        plan,
+        skip_permissions,
+        add_dir,
+    } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
     let _ = format;
-    let mut prep = match prepare(model, mcp_config, plan, skip_permissions).await {
+    let mut prep = match prepare(model, mcp_config, plan, skip_permissions, add_dir).await {
         Ok(prep) => prep,
         Err(code) => return code,
     };
@@ -152,6 +176,7 @@ pub async fn run_held(
         &prep.config_home,
         &prep.session_id,
         &prep.cwd,
+        name.map(str::to_string),
         move |frame| {
             let jack_peer::Frame::Message {
                 from,
@@ -182,7 +207,7 @@ pub async fn run_held(
     // Resolve this session's peering identity now that the inbox is bound, so outbound
     // `SendMessage to:"uds:…"` frames carry our name and our `replyTo` (#104, C4).
     let _ = prep.peer_identity.set(crate::peer::PeerIdentity {
-        name: peer_name(&prep.cwd, &prep.session_id),
+        name: peer_name(&prep.cwd, &prep.session_id, name),
         socket_path: peer.socket_path().to_path_buf(),
     });
     spawn_peer_cleanup(peer.clone());
@@ -326,6 +351,7 @@ async fn prepare(
     mcp_config: Option<&str>,
     plan: &SessionPlan,
     skip_permissions: bool,
+    add_dir: &[PathBuf],
 ) -> Result<Prepared, ExitCode> {
     let provider = AnthropicWire::live_from_env().map_err(|err| {
         eprintln!("error: {err}");
@@ -362,6 +388,7 @@ async fn prepare(
     let permitted = PermittedRunner {
         runtime,
         cwd: cwd.clone(),
+        allowed_roots: add_dir.to_vec(),
     };
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
@@ -427,11 +454,15 @@ async fn prepare(
     })
 }
 
-/// The sender name this session puts on the wire when it has no `--name`: the observed
-/// cwd-basename + 2-char-suffix form (`peerC-yj` for cwd `/tmp/peerC`,
-/// `peer-message-frame.md` §2). The exact suffix rule is **held** (spec §5); Jack derives a
+/// The sender name this session puts on the wire. With `--name <n>` (#142) it is that name
+/// verbatim — the session identity a workspace manager and the peer board address it by. Without
+/// it, the observed cwd-basename + 2-char-suffix form (`peerC-yj` for cwd `/tmp/peerC`,
+/// `peer-message-frame.md` §2): the exact suffix rule is **held** (spec §5), so Jack derives a
 /// stable, session-unique 2-hex suffix so two sessions in one cwd do not collide.
-fn peer_name(cwd: &std::path::Path, session_id: &str) -> String {
+fn peer_name(cwd: &std::path::Path, session_id: &str, name: Option<&str>) -> String {
+    if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+        return name.to_string();
+    }
     let base = cwd
         .file_name()
         .and_then(|name| name.to_str())
@@ -692,6 +723,7 @@ impl ToolRunner for McpRunner {
                 workspace_root: self.permitted.cwd.clone(),
                 cwd: self.permitted.cwd.clone(),
                 call_id: String::new(),
+                allowed_roots: self.permitted.allowed_roots.clone(),
             };
             return tool_output(mcp.call(input.clone(), &ctx).await);
         }
@@ -725,6 +757,8 @@ fn emit(result: &RunResult, format: &str, session_id: &str) {
 struct PermittedRunner {
     runtime: jack_tools::ToolRuntime,
     cwd: PathBuf,
+    /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
+    allowed_roots: Vec<PathBuf>,
 }
 
 #[async_trait]
@@ -734,6 +768,7 @@ impl ToolRunner for PermittedRunner {
             workspace_root: self.cwd.clone(),
             cwd: self.cwd.clone(),
             call_id: String::new(),
+            allowed_roots: self.allowed_roots.clone(),
         };
         tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
     }
@@ -854,6 +889,7 @@ mod tool_result_tests {
             workspace_root: dir.to_path_buf(),
             cwd: dir.to_path_buf(),
             call_id: "turn-test".into(),
+            allowed_roots: Vec::new(),
         }
     }
 

@@ -221,6 +221,7 @@ mod tests {
             workspace_root: std::env::temp_dir(),
             cwd: std::env::temp_dir(),
             call_id: "bash-test".into(),
+            allowed_roots: Vec::new(),
         }
     }
 
@@ -306,6 +307,7 @@ mod tests {
             workspace_root: dir.clone(),
             cwd: dir.clone(),
             call_id: "cwd".into(),
+            allowed_roots: Vec::new(),
         };
         let out = Bash.call(json!({ "command": "pwd" }), &ctx).await;
         match out {

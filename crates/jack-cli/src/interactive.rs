@@ -162,6 +162,7 @@ pub async fn run_interactive(
     permission_mode: Option<&str>,
     plan: &SessionPlan,
     skip_permissions: bool,
+    add_dir: &[PathBuf],
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -244,6 +245,7 @@ pub async fn run_interactive(
             runtime,
             mcp: mcp_tools,
             cwd: cwd.clone(),
+            allowed_roots: add_dir.to_vec(),
         }),
     );
 
@@ -536,6 +538,8 @@ struct SessionRunner {
     runtime: jack_tools::ToolRuntime,
     mcp: crate::turn::McpTools,
     cwd: PathBuf,
+    /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
+    allowed_roots: Vec<PathBuf>,
 }
 
 #[async_trait]
@@ -545,6 +549,7 @@ impl ToolRunner for SessionRunner {
             workspace_root: self.cwd.clone(),
             cwd: self.cwd.clone(),
             call_id: String::new(),
+            allowed_roots: self.allowed_roots.clone(),
         };
         if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
             return crate::turn::tool_output(mcp.call(input.clone(), &ctx).await);

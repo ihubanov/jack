@@ -112,6 +112,13 @@ records what the help text states about each flag.
 
 **Observation for the whole table:** `--help` stdout. Fixture `cli-help.txt`.
 
+**`--name` / `--add-dir` divergence (jack's own, #142).** Both flags keep the reference's exact
+names, but Jack deliberately does **not** add the reference's `-n` short alias for `--name`
+(operator ruling 2026-10-12, `docs/operator-decisions.md` commit `f7d000a`: generic flag names are
+shared vocabulary, not borrowed branding — but a *short alias* is an addition, not reproduced).
+Jack's `--add-dir` is a **scope** gate independent of the permission bypass (§3): it widens what a
+read may reach, and `--dangerously-skip-permissions` does not widen it.
+
 ### 3.1 `--version` aliases `-v` **and** `-V`
 
 Help documents only `-v, --version`. Executing `-V` **also** prints the version.

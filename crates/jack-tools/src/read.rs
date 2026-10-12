@@ -82,6 +82,16 @@ impl Tool for Read {
             ctx.cwd.join(given)
         };
         let display = path.display().to_string();
+        // The SCOPE gate (spec cli-surface §3, `--add-dir`): a read outside the workspace root
+        // and outside every `--add-dir` root is refused HERE, in the tool — so a permission
+        // bypass (`--dangerously-skip-permissions`) cannot implicitly widen it. A path that does
+        // not exist falls through to the documented "File does not exist" message below.
+        if path.exists() && !ctx.permits_read(&path) {
+            return Outcome::error(format!(
+                "Read: {display} is outside the session's workspace. \
+                 Restart with --add-dir on the directory to allow reading it."
+            ));
+        }
         // §1 (document bridge): a PDF is not dumped as raw bytes. The model sees the short
         // `"<fmt> file read: <path> (<N> bytes)"` result; the binary is retained in the transcript
         // `toolUseResult`. (PDF text **extraction** is not reproduced — spec §3 open question — so
@@ -211,6 +221,7 @@ mod tests {
             workspace_root: cwd.to_path_buf(),
             cwd: cwd.to_path_buf(),
             call_id: "read-test".into(),
+            allowed_roots: Vec::new(),
         }
     }
 
