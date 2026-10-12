@@ -31,7 +31,7 @@
 #![deny(missing_docs)]
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -57,6 +57,40 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     /// The id of this invocation, for correlation with the wire protocol and the UI.
     pub call_id: CallId,
+    /// Additional roots a filesystem-**reading** tool may reach, beyond [`Self::workspace_root`]
+    /// (`--add-dir`, spec cli-surface §3). Empty for a session started without it.
+    ///
+    /// This is a **scope** widening, deliberately separate from permissions: it decides *where* a
+    /// read may reach, never *whether* a permission bypass applies.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+impl ToolContext {
+    /// The roots this session may READ from: the workspace root plus every `--add-dir` root.
+    pub fn readable_roots(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.workspace_root.as_path())
+            .chain(self.allowed_roots.iter().map(PathBuf::as_path))
+    }
+
+    /// Whether `path` lies inside this session's readable scope.
+    ///
+    /// A path is in scope when it is within the workspace root or any `--add-dir` root. Both
+    /// sides are canonicalised where possible, so a session in one worktree matches a sibling
+    /// main tree by real location rather than by textual prefix.
+    ///
+    /// This is the **scope** gate (spec cli-surface §3), a concern separate from permissions:
+    /// bypassing permissions does not widen it, and adding a directory does not bypass anything.
+    #[must_use]
+    pub fn permits_read(&self, path: &Path) -> bool {
+        let target = canonical_or_self(path);
+        self.readable_roots()
+            .any(|root| target.starts_with(canonical_or_self(root)))
+    }
+}
+
+/// `p` canonicalised, or `p` unchanged when it cannot be (e.g. it does not exist yet).
+fn canonical_or_self(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// The result of a tool invocation.
@@ -303,6 +337,7 @@ mod tests {
             workspace_root: PathBuf::from("/w"),
             cwd: PathBuf::from("/w"),
             call_id: "c1".into(),
+            allowed_roots: Vec::new(),
         }
     }
 
@@ -333,5 +368,56 @@ mod tests {
         let json = serde_json::to_value(Outcome::denied("outside workspace")).unwrap();
         assert_eq!(json["status"], "denied");
         assert_eq!(json["reason"], "outside workspace");
+    }
+
+    /// The scope gate: a path is readable when it is inside the workspace root OR any
+    /// `--add-dir` root, and NOT otherwise. Two distinct absolute trees (a worktree and a
+    /// sibling main tree) exercise the real case the flag exists for.
+    #[test]
+    fn read_scope_is_workspace_plus_add_dir_roots_only() {
+        let tmp = std::env::temp_dir();
+        let ws = tmp.join(format!("jack-scope-ws-{}", std::process::id()));
+        let main = tmp.join(format!("jack-scope-main-{}", std::process::id()));
+        let other = tmp.join(format!("jack-scope-other-{}", std::process::id()));
+        for d in [&ws, &main, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let f_in_ws = ws.join("plan.md");
+        let f_in_main = main.join("spec.md");
+        let f_other = other.join("secret.md");
+        for f in [&f_in_ws, &f_in_main, &f_other] {
+            std::fs::write(f, "x\n").unwrap();
+        }
+
+        let without = ToolContext {
+            workspace_root: ws.clone(),
+            cwd: ws.clone(),
+            call_id: "c".into(),
+            allowed_roots: Vec::new(),
+        };
+        assert!(without.permits_read(&f_in_ws), "workspace root is in scope");
+        assert!(
+            !without.permits_read(&f_in_main),
+            "a sibling main tree is OUT of scope without --add-dir"
+        );
+        assert!(!without.permits_read(&f_other));
+
+        let with = ToolContext {
+            allowed_roots: vec![main.clone()],
+            ..without.clone()
+        };
+        assert!(with.permits_read(&f_in_ws));
+        assert!(
+            with.permits_read(&f_in_main),
+            "--add-dir puts the main tree in scope"
+        );
+        assert!(
+            !with.permits_read(&f_other),
+            "an unrelated tree stays out of scope"
+        );
+
+        for d in [&ws, &main, &other] {
+            std::fs::remove_dir_all(d).ok();
+        }
     }
 }

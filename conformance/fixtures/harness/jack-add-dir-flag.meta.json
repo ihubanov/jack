@@ -1,0 +1,14 @@
+{
+  "name": "jack-add-dir-flag",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/core/cli-surface.md §3",
+  "runner": { "args": ["--help"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "contains", "value": "--add-dir" }
+  },
+  "notes": "Regression guard for #142: the cross-tree read-scope flag `--add-dir` must remain on the surface (a scope gate independent of the permission bypass)."
+}

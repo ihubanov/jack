@@ -179,6 +179,7 @@ mod tests {
             workspace_root: PathBuf::from("/w"),
             cwd: PathBuf::from("/w"),
             call_id: "t1".into(),
+            allowed_roots: Vec::new(),
         }
     }
 

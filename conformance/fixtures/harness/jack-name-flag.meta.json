@@ -1,0 +1,14 @@
+{
+  "name": "jack-name-flag",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/core/cli-surface.md §3",
+  "runner": { "args": ["--help"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "contains", "value": "--name" }
+  },
+  "notes": "Regression guard for #142: the session-identity flag `--name` must remain on the surface. Its exact alias set is the operator ruling (no `-n`); this only asserts the long flag is offered."
+}

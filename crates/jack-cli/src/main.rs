@@ -87,6 +87,20 @@ struct Cli {
     #[arg(long, value_name = "model")]
     model: Option<String>,
 
+    /// Set a display name for this session (#142). It is the identity a workspace manager and
+    /// the peer/task board address the session by: the discovery entry's `name`, and the sender
+    /// name on a peer `SendMessage`. The reference's `-n` short alias is intentionally NOT added
+    /// (operator ruling 2026-10-12, `docs/operator-decisions.md`).
+    #[arg(long = "name", value_name = "name")]
+    name: Option<String>,
+
+    /// Additional directories to allow **tool read access** to (#142), beyond the workspace root.
+    /// Repeatable or space-separated (`--add-dir A B`). This is a SCOPE gate, separate from
+    /// permissions (spec cli-surface §3): it widens what a read may reach and neither widens a
+    /// permission bypass nor is widened by one. No short alias (operator ruling 2026-10-12).
+    #[arg(long = "add-dir", value_name = "directories", num_args = 1..)]
+    add_dir: Vec<PathBuf>,
+
     /// Output the version number. Accepts `-v`, `-V`, and `--version` (§3.1).
     #[arg(short = 'V', long, visible_short_alias = 'v', action = ArgAction::SetTrue)]
     version: bool,
@@ -293,7 +307,7 @@ async fn run(cli: Cli) -> ExitCode {
     }
 
     if let Some(name) = cli.invoke_tool.clone() {
-        return invoke_tool(&name, cli.input.as_deref()).await;
+        return invoke_tool(&name, cli.input.as_deref(), &cli.add_dir).await;
     }
 
     // Resolve the session *before* any model call, so the observed argument-error contract
@@ -326,11 +340,15 @@ async fn run(cli: Cli) -> ExitCode {
             let _ = (cli.print, cli.verbose, cli.replay_user_messages);
             return turn::run_held(
                 &format,
-                model.as_deref(),
-                mcp_config.as_deref(),
-                permission_mode.as_deref(),
-                &plan,
-                skip_permissions,
+                turn::Launch {
+                    model: model.as_deref(),
+                    mcp_config: mcp_config.as_deref(),
+                    permission_mode: permission_mode.as_deref(),
+                    name: cli.name.as_deref(),
+                    plan: &plan,
+                    skip_permissions,
+                    add_dir: &cli.add_dir,
+                },
             )
             .await;
         }
@@ -343,6 +361,7 @@ async fn run(cli: Cli) -> ExitCode {
                 permission_mode,
                 plan,
                 skip_permissions,
+                &cli.add_dir,
             );
             eprintln!(
                 "error: this build was compiled without the live provider transport; \
@@ -365,12 +384,13 @@ async fn run(cli: Cli) -> ExitCode {
                 permission_mode.as_deref(),
                 &plan,
                 skip_permissions,
+                &cli.add_dir,
             )
             .await;
         }
         #[cfg(not(feature = "tui"))]
         {
-            let _ = (&permission_mode, &plan, skip_permissions);
+            let _ = (&permission_mode, &plan, skip_permissions, &cli.add_dir);
             eprintln!(
                 "error: this build was compiled without the interactive TUI; \
                  rebuild with `--features tui`"
@@ -385,10 +405,15 @@ async fn run(cli: Cli) -> ExitCode {
         turn::run_turn(
             &prompt,
             &format,
-            model.as_deref(),
-            mcp_config.as_deref(),
-            &plan,
-            skip_permissions,
+            turn::Launch {
+                model: model.as_deref(),
+                mcp_config: mcp_config.as_deref(),
+                permission_mode: permission_mode.as_deref(),
+                name: cli.name.as_deref(),
+                plan: &plan,
+                skip_permissions,
+                add_dir: &cli.add_dir,
+            },
         )
         .await
     }
@@ -404,6 +429,7 @@ async fn run(cli: Cli) -> ExitCode {
             permission_mode,
             plan,
             skip_permissions,
+            &cli.add_dir,
         );
         eprintln!(
             "error: this build was compiled without the live provider transport; \
@@ -438,7 +464,7 @@ fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionErr
 /// content, `data` the record-level `toolUseResult` (an object on success, a string `"Error: …"`
 /// otherwise). Exit 0 for **any completed call** (`ok`/`error`/`denied`); exit 2 only on a harness
 /// error (bad `--input` JSON / unknown tool). Not part of the reference CLI surface.
-async fn invoke_tool(name: &str, input_json: Option<&str>) -> ExitCode {
+async fn invoke_tool(name: &str, input_json: Option<&str>, add_dir: &[PathBuf]) -> ExitCode {
     let input: Value = match input_json {
         None => json!({}),
         Some(raw) => match serde_json::from_str(raw) {
@@ -466,6 +492,7 @@ async fn invoke_tool(name: &str, input_json: Option<&str>) -> ExitCode {
         workspace_root: cwd.clone(),
         cwd,
         call_id: "invoke-tool".into(),
+        allowed_roots: add_dir.to_vec(),
     };
     // #46: exit 0 for ANY completed call; only harness errors exit non-zero.
     let (status, content, data) = match tool.call(input, &ctx).await {

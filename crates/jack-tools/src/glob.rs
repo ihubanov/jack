@@ -65,6 +65,16 @@ impl Tool for Glob {
             .and_then(Value::as_str)
             .map(PathBuf::from)
             .unwrap_or_else(|| ctx.cwd.clone());
+        // The SCOPE gate (spec cli-surface §3, `--add-dir`): a glob outside the workspace root
+        // and every `--add-dir` root is refused in the tool, so a permission bypass cannot widen
+        // it. A non-existent base still yields the normal no-match result.
+        if base.exists() && !ctx.permits_read(&base) {
+            return Outcome::error(format!(
+                "Glob: {} is outside the session's workspace. \
+                 Restart with --add-dir on the directory to allow searching it.",
+                base.display()
+            ));
+        }
 
         let started = Instant::now();
         let full = base.join(pattern);
@@ -122,6 +132,7 @@ mod tests {
             workspace_root: cwd.to_path_buf(),
             cwd: cwd.to_path_buf(),
             call_id: "glob-test".into(),
+            allowed_roots: Vec::new(),
         }
     }
 

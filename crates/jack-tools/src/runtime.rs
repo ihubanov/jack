@@ -140,6 +140,7 @@ mod tests {
             workspace_root: std::env::temp_dir(),
             cwd: std::env::temp_dir(),
             call_id: "rt".into(),
+            allowed_roots: Vec::new(),
         }
     }
 

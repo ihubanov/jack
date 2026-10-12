@@ -381,6 +381,7 @@ mod tests {
                     workspace_root: "/".into(),
                     cwd: "/".into(),
                     call_id: "tu_1".into(),
+                    allowed_roots: Vec::new(),
                 },
             )
             .await;
@@ -429,6 +430,7 @@ mod tests {
                     workspace_root: "/".into(),
                     cwd: "/".into(),
                     call_id: "c".into(),
+                    allowed_roots: Vec::new(),
                 },
             )
             .await;

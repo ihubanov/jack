@@ -129,6 +129,16 @@ impl Tool for Grep {
             .and_then(Value::as_str)
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| ctx.cwd.clone());
+        // The SCOPE gate (spec cli-surface §3, `--add-dir`): a search outside the workspace root
+        // and every `--add-dir` root is refused in the tool, so a permission bypass cannot widen
+        // it. A non-existent root still reports the search's own not-found handling.
+        if root.exists() && !ctx.permits_read(&root) {
+            return Outcome::error(format!(
+                "Grep: {} is outside the session's workspace. \
+                 Restart with --add-dir on the directory to allow searching it.",
+                root.display()
+            ));
+        }
         let glob = input.get("glob").and_then(Value::as_str);
         let case_insensitive = input.get("-i").and_then(Value::as_bool).unwrap_or(false);
         let multiline = input
@@ -325,6 +335,7 @@ mod tests {
             workspace_root: dir.clone(),
             cwd: dir,
             call_id: "g".into(),
+            allowed_roots: Vec::new(),
         }
     }
 

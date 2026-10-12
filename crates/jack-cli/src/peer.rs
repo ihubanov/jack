@@ -10,9 +10,10 @@
 //!   `receipt`/`error`/`unrecognised frame` for anything else (`peering.md` §3,
 //!   `peer-message-frame.md` §2–§3);
 //! - **the discovery entry** `<config-home>/sessions/<pid>.json` carrying
-//!   `messagingSocketPath` (§2). Only the observed fields are written; `name`/`agentId` are
-//!   present only on *established-home* entries and no name is available at launch, so they
-//!   are omitted (not invented).
+//!   `messagingSocketPath` (§2). Only the observed fields are written; `agentId` is omitted (no
+//!   agent id is available at launch — not invented), and `name` is present only when the session
+//!   was launched with `--name <n>` (#142), which is exactly the identity a workspace manager and
+//!   the board address it by.
 //!
 //! Wire contract: `docs/spec/peer/peering.md` (#9) + `docs/spec/peer/peer-message-frame.md`
 //! (#83).
@@ -85,7 +86,8 @@ impl SessionPeer {
     /// `<config-home>/sessions/<pid>.json`.
     ///
     /// `session_id` is the session UUID (`RegistryEntry.sessionId`); `cwd` is the launch working
-    /// directory. The socket dir is the observed per-uid `/tmp/claude-local-<uid>`.
+    /// directory; `name` is the session's `--name` identity (#142), or `None` when not given.
+    /// The socket dir is the observed per-uid `/tmp/claude-local-<uid>`.
     ///
     /// `on_message` is called for every inbound `message` frame after the transport ack — the
     /// observed receive path acknowledges `delivered` **and** journals the frame as a
@@ -95,6 +97,7 @@ impl SessionPeer {
         config_home: &Path,
         session_id: &str,
         cwd: &Path,
+        name: Option<String>,
         on_message: impl Fn(Frame) + Send + 'static,
     ) -> io::Result<Self> {
         let pid = std::process::id();
@@ -109,7 +112,10 @@ impl SessionPeer {
             kind: "interactive".to_owned(),
             entrypoint: "cli".to_owned(),
             messaging_socket_path: socket_path.display().to_string(),
-            name: None,
+            // `--name <n>` (#142) is the session's reported identity: written into the discovery
+            // entry so a workspace manager and the board can address the session by name. Absent
+            // without it (`None`), as the reference's no-name launch is.
+            name,
             agent_id: None,
         };
         let registry_path = write_entry(config_home, &entry)?;
