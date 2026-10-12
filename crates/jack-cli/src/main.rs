@@ -27,17 +27,6 @@ use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
 mod dump;
-
-/// Resolve the model for a run (issue #127): the explicit `--model` wins, else the plan §4.4
-/// env chain `JACK_MODEL` → `CLAUDE_MODEL` → `ANTHROPIC_MODEL` (the vendor name is the documented
-/// legacy fallback), else the empty string (the adapter/gateway decides). Shared by the live
-/// `-p` turn and the interactive launch so the two paths cannot drift.
-fn resolve_model(explicit: Option<&str>) -> String {
-    explicit
-        .map(str::to_string)
-        .or_else(|| jack_config::env_first_set(jack_config::MODEL_KEYS))
-        .unwrap_or_default()
-}
 // The beast/SAGE surface (#103): the observed `remember_fact` record tool + the recall surface,
 // both over jack-beast's client seam (#93).
 mod sage;
@@ -48,6 +37,21 @@ mod interactive;
 mod peer;
 #[cfg(feature = "live-transport")]
 mod turn;
+
+/// Resolve the model for a run (issue #127): the explicit `--model` wins, else the plan §4.4
+/// env chain `JACK_MODEL` → `CLAUDE_MODEL` → `ANTHROPIC_MODEL` (the vendor name is the documented
+/// legacy fallback), else the empty string (the adapter/gateway decides). Shared by the live
+/// `-p` turn and the interactive launch so the two paths cannot drift.
+///
+/// Gated on the features that actually run a live turn — with neither enabled it has no caller,
+/// and `cargo clippy -- -D warnings` refuses dead code.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+fn resolve_model(explicit: Option<&str>) -> String {
+    explicit
+        .map(str::to_string)
+        .or_else(|| jack_config::env_first_set(jack_config::MODEL_KEYS))
+        .unwrap_or_default()
+}
 
 /// Jack — a clean-room, provider-agnostic agentic CLI.
 #[derive(Debug, Parser)]
@@ -557,7 +561,7 @@ fn render_option(flag: &str) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "live-transport", feature = "tui")))]
 mod resolve_model_tests {
     use super::resolve_model;
 

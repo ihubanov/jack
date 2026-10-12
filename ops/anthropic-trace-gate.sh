@@ -13,13 +13,13 @@
 # THE DISCRIMINABLE CLASS is therefore: a DIRECT read of a vendor env var as Jack's config —
 # `env::var("ANTHROPIC_*")` / `env::var("CLAUDE_*")` (and the `_os` / `option_env!` spellings) in
 # NON-TEST Rust source. That is #127's required-item 4, verbatim. The wire-protocol names above are
-# NOT env reads, so this rule can never flag them; the keep-list below still records them, so a
-# reviewer sees the keep/remove line was drawn on purpose (#131 publishes the full triage).
+# NOT env reads, so this rule can never flag them; the keep/remove line was drawn on purpose
+# (#131 publishes the full triage).
 #
 # RATCHET.  Every keep-list entry must match at least one LIVE line. When the config issue (#127)
-# lands — routing these reads through `jack_config::first_set` — the keep entries go STALE and this
-# gate FAILS until they are deleted, so the exemption list can only shrink. A check you can only
-# ever see pass is a claim, not a gate (JACK_REWRITE_PLAN.md §6.4.1).
+# landed — routing the six LEGACY reads through `jack_config::first_set` — the former entries went
+# STALE and this gate went RED until they were deleted, so the exemption list can only shrink; it is
+# now empty. A check you can only ever see pass is a claim, not a gate (JACK_REWRITE_PLAN.md §6.4.1).
 #
 # SELF-REFERENCE (the publish-push.sh trap).  ops/publish-push.sh --self-test re-invokes
 # `"$HERE/publish-push.sh"` — a reconstructed path — so a copy's self-test silently tests the
@@ -49,18 +49,18 @@ ROOT="$(cd "$HERE/.." && pwd)"
 VIOLATION_RE='(env::var(_os)?|option_env!)[[:space:]]*\([[:space:]]*"(ANTHROPIC_|CLAUDE_)'
 
 # --- keep-list: "path-suffix|line-regex|note"; a candidate is exempt iff BOTH match -------------
-# These six are the live direct reads on main today. They are LEGACY: each is scheduled to be
-# routed through `jack_config::first_set` by #127. The stale-ratchet above forces their removal
-# from this list once that lands. (The wire-protocol names the issue protects are NOT listed here
-# because they are not env reads — the rule cannot see them; that IS the distinction #130 asks for.)
-KEEP=(
-  'crates/jack-provider/src/wire.rs|env::var\("ANTHROPIC_BASE_URL"\)|LEGACY(#127): base-url resolver — route through jack_config::first_set'
-  'crates/jack-provider/src/wire.rs|env::var\("ANTHROPIC_API_KEY"\)|LEGACY(#127): api-key read — route through jack_config::first_set'
-  'crates/jack-cli/src/turn.rs|env::var\("ANTHROPIC_MODEL"\)|LEGACY(#127): model resolver — route through jack_config::first_set'
-  'crates/jack-cli/src/interactive.rs|env::var\("ANTHROPIC_MODEL"\)|LEGACY(#127): model resolver — route through jack_config::first_set'
-  'crates/jack-cli/src/dump.rs|env::var\("CLAUDE_CONFIG_DIR"\)|LEGACY(#127): config-dir read — route through jack_config::first_set'
-  'crates/jack-core/src/session.rs|env::var\("CLAUDE_CONFIG_DIR"\)|LEGACY(#127): config-dir read — route through jack_config::first_set'
-)
+# EMPTY as of #127: the six LEGACY direct reads (base-url, api-key, and the model / config-dir
+# names) are now routed through `jack_config::first_set`, so the stale-ratchet above went RED on
+# their former entries (#127 caught them) and this list was emptied — exactly as its design
+# requires; an exemption list can only shrink. The wire-protocol names the issue protects
+# (anthropic-version/-beta headers, /v1/messages, the anthropic-wire adapter, egress.rs) are NOT
+# listed here because they are not env reads — the rule cannot see them; that IS the distinction.
+KEEP=()
+# Self-test seam ONLY: extra "path-suffix|line-regex|note" entries (newline-separated) appended to
+# the keep-list, so the stale-ratchet branch can still be exercised now the real list is empty.
+if [ -n "${ANTHROPIC_TRACE_KEEP_EXTRA:-}" ]; then
+  while IFS= read -r _line; do [ -n "$_line" ] && KEEP+=("$_line"); done <<< "$ANTHROPIC_TRACE_KEEP_EXTRA"
+fi
 
 # run_gate <scan-dir> <stale-check 0|1> ; returns non-zero iff a violation or a stale keep entry.
 run_gate() {
@@ -171,8 +171,10 @@ do_self_test() {
     bad "keep-listed names: expected PASS, got FAIL: $out"
   fi
 
-  # 3) the ratchet: a keep entry that matches nothing FAILS (forced on for a synthetic tree).
-  if out="$(ANTHROPIC_TRACE_STALE_CHECK=1 "$tmp/gate-copy.sh" "$tmp/good" 2>&1)"; then
+  # 3) the ratchet: a keep entry that matches nothing FAILS. The real KEEP is now EMPTY (#127
+  #    routed the six LEGACY reads), so the branch is exercised via the self-test seam with a
+  #    synthetic entry that matches nothing on $tmp/good.
+  if out="$(ANTHROPIC_TRACE_STALE_CHECK=1 ANTHROPIC_TRACE_KEEP_EXTRA='crates/p/synthetic.rs|env::var\("ANTHROPIC_NOPE"\)|synthetic stale entry' "$tmp/gate-copy.sh" "$tmp/good" 2>&1)"; then
     bad "stale-ratchet: expected FAIL, got PASS"
   elif printf '%s' "$out" | grep -q 'STALE keep entry'; then
     ok "stale-ratchet RED — $(printf '%s' "$out" | grep -m1 'STALE')"
