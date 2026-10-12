@@ -11,11 +11,20 @@ same mechanics at Jack and diffs the two rendered grids.
     tui_parity_gate.py --ref CMD --jack CMD [--script FILE] [--outdir DIR]
     tui_parity_gate.py --self-test
 
+Scope vs `crates/jack-cli/tests/tui_pty.rs` (#132/#230): that in-tree test asserts JACK-ONLY
+byte/grid properties (echo, alternate screen in/out, no erase residue, no `EndTurn` leak,
+Ctrl-C exit, tty ECHO/ICANON restored, reply rendered) with its own mock gateway. This gate
+is COMPLEMENTARY and does not duplicate those: it asserts Jack's rendered grid EQUALS the
+REFERENCE binary's grid for the same script — a cross-implementation parity claim the in-tree
+test cannot make.
+
 What is compared: for each step of the script (paint, type, submit, Ctrl-C) the pyte screen
 grid is snapshotted, NORMALISED, and compared line-for-line. Timing, cursor parking, the
 version string, session ids and JS stack noise differ legitimately and are masked; **what
 the screen contains after each keystroke must not**. A step whose grid is empty on one side
-is a divergence, never a skip (the empty-vs-broken trap).
+is a divergence, never a skip (the empty-vs-broken trap). A deterministic mock gateway serves
+the `submit` turn, so the post-turn transcript is identical on both sides (a real gateway
+streams model-dependent text and makes even reference-vs-reference nondeterministic).
 
 Non-coverage: a grid diff proves the two commands emit the same screen for THIS scripted
 input at ONE window size. It does not cover resize, scrollback, wide/CJK characters, or any
@@ -24,14 +33,22 @@ key sequence not in the script.
 Exit: 0 all steps equal; 1 a step diverged; 2 usage/precondition error (never a vacuous pass).
 """
 
+import json
 import os
 import re
 import sys
 
 COLS, ROWS = 120, 40
 DEFAULT_SETTLE = 0.6      # seconds to let the screen settle after a keystroke
-DEFAULT_READY = 8.0       # seconds to wait for the composer before snapshotting "paint"
-DEFAULT_EXIT = 5.0        # seconds to wait for the process to exit after Ctrl-C
+DEFAULT_READY = 25.0      # seconds to wait for the composer before snapshotting "paint"
+DEFAULT_EXIT = 8.0        # seconds to wait for the process to exit after Ctrl-C
+DEFAULT_TURN = 20.0       # seconds to wait for the submitted turn to complete
+ECHO_WAIT = 5.0           # seconds to wait for typed keystrokes to be echoed into the composer
+# A deterministic mock gateway reply: the transcript text both sides render after `submit`, so the
+# post-turn grid is stable. Without it the in-flight turn state (`· esc to interrupt`, spinner) is
+# timing-dependent and even reference-vs-reference diverges.
+MOCK_REPLY = "PARITYOK"
+
 
 # --- normalisation: mask ONLY legitimate differences ------------------------------------------
 # The whole point of the gate is that these do NOT mask what the screen CONTAINS.
@@ -81,8 +98,62 @@ def parse_script(path: str) -> list[tuple[str, str]]:
     return steps
 
 
+# --- deterministic mock gateway ---------------------------------------------------------------
+# A local upper-bound gateway returning a FIXED Messages SSE turn, so the transcript a side renders
+# after `submit` is identical on both sides. A real gateway streams model-dependent text, making
+# even reference-vs-reference nondeterministic (and irrelevant to what this gate measures).
+def _sse_body(reply: str) -> bytes:
+    events = [
+        ("message_start", {"type": "message_start", "message": {"id": "parity", "type": "message",
+            "role": "assistant", "content": [], "model": "parity", "stop_reason": None,
+            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": reply}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(f"event: {n}\ndata: {json.dumps(d)}\n\n" for n, d in events).encode()
+
+
+class _MockGateway:
+    """Serve the fixed SSE turn on 127.0.0.1 for every request until closed."""
+    def __init__(self):
+        import http.server
+        import threading
+        body = _sse_body(MOCK_REPLY)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):  # silence per-request logging
+                pass
+
+            def _reply(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = _reply
+            do_GET = _reply
+
+        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        threading.Thread(target=self._srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        try:
+            self._srv.shutdown()
+        except Exception:
+            pass
+
+
 # --- PTY driver -------------------------------------------------------------------------------
-def _drive_once(cmd, steps, env, settle, ready, exit_wait):
+def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
 
@@ -133,9 +204,16 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait):
             pump(settle)
         elif cmd_name == "type":
             os.write(fd, arg.encode())
+            # Wait for the echoed text to appear before snapshotting — otherwise the grid is
+            # caught mid-redraw and even reference-vs-reference differs. A side that does NOT echo
+            # (the old defect) times out and is snapshotted without it — a divergence, as intended.
+            wait_for(lambda g: arg in g, ECHO_WAIT)
             pump(settle)
         elif cmd_name == "submit":
             os.write(fd, b"\r")
+            # Wait for the deterministic mock reply to land, so the post-turn grid is settled
+            # rather than caught mid-stream (the timing-dependent divergence).
+            wait_for(lambda g: MOCK_REPLY in g, turn_wait)
             pump(settle)
         elif cmd_name == "wait":
             pump(float(arg))
@@ -167,13 +245,13 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait):
     return snaps, exited, bytes(raw), painted
 
 
-def drive(cmd, steps, env, settle, ready, exit_wait, attempts):
+def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait):
     """Drive `cmd`; retry when the process dies BEFORE it ever paints (a startup crash, not a
     rendering divergence). The reference oracle crashes ~1 run in 4 at startup; a retry makes the
     oracle deterministic without masking a side that renders the WRONG thing."""
     last = None
     for attempt in range(attempts):
-        snaps, exited, raw, painted = _drive_once(cmd, steps, env, settle, ready, exit_wait)
+        snaps, exited, raw, painted = _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait)
         last = (snaps, exited, raw, painted)
         if painted or attempt == attempts - 1:
             return last
@@ -295,6 +373,7 @@ def main(argv):
 
     ref = jack = script = outdir = None
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
+    turn_wait, use_mock = DEFAULT_TURN, True
     i = 0
     while i < len(argv):
         k = argv[i]
@@ -313,8 +392,12 @@ def main(argv):
             ready = float(v)
         elif k == "--exit-wait":
             exit_wait = float(v)
+        elif k == "--turn-wait":
+            turn_wait = float(v)
         elif k == "--attempts":
             attempts = int(v)
+        elif k == "--no-mock":
+            use_mock = False
         else:
             sys.exit(f"tui_parity_gate: unknown option {k!r}")
         i += 2
@@ -333,9 +416,14 @@ def main(argv):
                  "/tmp/ptyenv/bin/pip install pyte")
 
     steps = parse_script(script)
-    endpoint = os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+    # A deterministic mock gateway (unless --no-mock) so the post-`submit` transcript is identical
+    # on both sides; a real gateway makes even reference-vs-reference nondeterministic.
+    mock = _MockGateway() if use_mock else None
+    endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
     cwd = os.environ.get("TUI_PARITY_CWD", os.getcwd())
+    if not os.path.isdir(cwd):
+        os.makedirs(cwd, exist_ok=True)
     env = {
         "TERM": "xterm-256color",
         "PATH": "/usr/bin:/bin",
@@ -345,16 +433,20 @@ def main(argv):
         "ANTHROPIC_AUTH_TOKEN": os.environ.get("ANTHROPIC_AUTH_TOKEN", "placeholder"),
     }
 
-    ref_snaps, ref_exited, ref_raw, ref_painted = drive(
-        ref.split(), steps, env, settle, ready, exit_wait, attempts)
-    # The reference is the ORACLE: if it never rendered (after retries) the run is not scoreable —
-    # a blank oracle must never be read as a parity PASS (the empty-vs-broken trap).
-    if not ref_painted:
-        print("tui_parity_gate: INVALID — the reference oracle never rendered "
-              "(no composer after retries); the run is not scoreable.", file=sys.stderr)
-        return 2
-    jack_snaps, jack_exited, jack_raw, _ = drive(
-        jack.split(), steps, env, settle, ready, exit_wait, attempts)
+    try:
+        ref_snaps, ref_exited, ref_raw, ref_painted = drive(
+            ref.split(), steps, env, settle, ready, exit_wait, attempts, turn_wait)
+        # The reference is the ORACLE: if it never rendered (after retries) the run is not
+        # scoreable — a blank oracle must never be read as a parity PASS (the empty-vs-broken trap).
+        if not ref_painted:
+            print("tui_parity_gate: INVALID — the reference oracle never rendered "
+                  "(no composer after retries); the run is not scoreable.", file=sys.stderr)
+            return 2
+        jack_snaps, jack_exited, jack_raw, _ = drive(
+            jack.split(), steps, env, settle, ready, exit_wait, attempts, turn_wait)
+    finally:
+        if mock:
+            mock.close()
 
     if outdir:
         for name, (snaps, exited, raw) in (("reference", (ref_snaps, ref_exited, ref_raw)),
