@@ -359,6 +359,21 @@ m7-crown-jewels-selftest:
   script:
     - bash conformance/gates/m7-crown-jewels/run.sh --self-test
 
+# #129 identity gate: Jack ships a non-null `system` block naming Jack on every turn. CI runs the
+# SELF-TEST (proves the predicate DISTINGUISHES — stripping the system flips the positive to FAIL,
+# splicing a Jack block flips the negative to PASS, and a non-null NON-Jack identity is rejected)
+# then the LIVE assertion over two RAW wire captures: the post-fix capture must PASS and the pre-fix
+# capture (no `system` key at all) is the negative control that must FAIL. A gate only ever seen to
+# pass is a claim, not a gate (§6.4.1). Stdlib-only python3; no Cargo.toml guard.
+system-prompt:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes: ["conformance/gates/system-prompt/**/*", "conformance/fixtures/provider/129-jack-*.json", ".gitlab-ci.yml"]
+  script:
+    - bash conformance/gates/system-prompt/run.sh --self-test
+    - bash conformance/gates/system-prompt/run.sh
+
 .cargo-job:
   image: rust:1-bookworm
   rules:
