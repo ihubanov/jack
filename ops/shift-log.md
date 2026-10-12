@@ -5664,3 +5664,65 @@ Only the **source** has moved to GitHub. Still on GitLab: 13 open issues, 6 MRs 
 commands, no speaker attribution on the user's own turns, and no visible cursor (#145). Jack sends
 the correct identity and the model ignores it (#146's sibling investigation) — whether the gateway
 overrides the system block is **untested**.
+
+---
+
+## 2026-10-12 late — the publishing cadence changed, and #151 changed with it
+
+**Operator correction, same day as the ruling it amends:** *"I was more like thinking of using GitLab
+for my personal development... but keep it up to date with GitHub, so I always build on latest
+version."*
+
+So the morning's answer — **GitLab develops, GitHub gets an export per release** — kept its *place*
+and lost its *cadence*. Per release is dead. GitHub is to be **continuously current**: a fresh export
+committed on top on **every green `main`**. The reason is the operator's own and it is a good one —
+they build from GitHub, so a snapshot one tag old is a snapshot of the wrong thing.
+
+Recorded in `docs/operator-decisions.md` (`dd0875e`), superseding the per-release row rather than
+quietly editing it, so the table does not read as if only one decision was ever made.
+
+**What did NOT change, and is the whole reason continuous sync is allowed at all:** every publish is
+still a **fresh export** (`git archive HEAD` + prune) that passed `publish-gate.sh` *including* the
+content scan added in `00b73c5`. It is never a push or mirror of this repository. Cadence changes how
+often the export is built; it changes nothing about what may be inside it.
+
+**What continuous cadence genuinely costs** — written into the decision record rather than left to be
+discovered: a leak merged to `main` now reaches GitHub in minutes with no human beat in between, and
+the gate only knows the leak classes we have already met. The answer is a **new-top-level-path
+tripwire**: a sync that would introduce a top-level path absent from the last published tree refuses
+until someone clears it explicitly. One cheap check covering a whole category (`internal/`,
+`secrets/`, `.env.d/`) instead of one more string in a scanner. That tripwire is what makes an
+automatic trigger defensible; without it this should have stayed manual.
+
+**#151 rewritten and dispatched to jack-tools** as `ops/publish-sync.sh <remote> [--tag v<version>]`.
+Three requirements the per-release version did not need, all of which exist only because the trigger
+now repeats: **idempotent** (identical tree → exit 0, no empty commit — a per-merge trigger that
+manufactures empty commits is worse than none), **linear and never forced** (parent must be the
+target tip; a foreign commit there means refuse, and `--force` appears in no code path), and the
+tripwire above.
+
+**The two traps carried into the brief, both already paid for here:**
+
+- `publish-push.sh --self-test` re-invokes `"$HERE/publish-push.sh"` at `:67`, `:84` and `:98` — an
+  **absolute path to the original**. Perturb a copy, run the copy's self-test, and you have tested
+  the original while believing otherwise. A new member of the vacuous-pass family: *a negative
+  control that does not control the thing it perturbed.*
+- the gate must be shown **refusing** before it is trusted passing, seeded with the exact leak found
+  in `docs/fixtures-publication-scan.md` today.
+
+Every GATE item asks for **pasted** output. Two specifically resist self-report: idempotence by commit
+count before and after, and the no-force property by showing the foreign commit **still present** on
+the target after the refusal.
+
+**CI budget:** the queue has drained (3612–3614 green, all five roles idle) and the brief says to keep
+it that way — the self-test is no-network and no-compile, so this is developed against a local bare
+repo, with no `publish-sync` CI job and no branch pushed to watch pipelines until the self-test is
+green locally.
+
+### Non-coverage
+
+The mechanism is specified and dispatched; **nothing has been synced**. Firing it at the real remote
+stays the operator's call, and the brief says so explicitly. Still unsolved and unowned: tester issues
+land on GitHub while work happens here, and a tester still has no path to contribute a patch — both
+recorded as costs, neither fixed. Unchanged from this morning: no slash commands, no speaker
+attribution (#145), and whether the gateway overrides Jack's system block is still **untested**.
