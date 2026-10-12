@@ -39,40 +39,51 @@ Tracked files only, case-insensitive:
 git ls-files -z | xargs -0 grep -il 'anthropic' | sort
 ```
 
-Count:
+Count (a snapshot — the set grows as the repo does; re-run to reproduce the number at your rev):
 
 ```sh
-git ls-files -z | xargs -0 grep -il 'anthropic' | wc -l     # 105
+git ls-files -z | xargs -0 grep -il 'anthropic' | wc -l
 ```
 
-Breakdown by extension (re-run: `... | sed 's/.*\.//' | sort | uniq -c | sort -rn`):
+- **105** at the supervisor's dispatch (2026-10-12).
+- **110** at this MR's head. The +5 are exactly the five files this sweep and the #130 gate add —
+  `docs/anthropic-trace-triage.md`, `docs/provenance/ci/130-anthropic-trace-gate.md`,
+  `docs/provenance/ci/131-anthropic-trace-triage.md`, `ops/anthropic-trace-gate.sh`, and
+  `.gitlab-ci.yml` — every one a **keep** (classified below).
+
+Breakdown by extension at this MR's head (re-run: `... | sed 's/.*\.//' | sort | uniq -c | sort -rn`):
 
 | ext | count |
 |---|---|
-| `.md` | 49 |
+| `.md` | 52 |
 | `.rs` | 16 |
 | `.json` | 14 |
+| `.sh` | 7 |
 | `.txt` | 6 |
-| `.sh` | 6 |
 | `.py` | 6 |
 | `.log` | 3 |
 | `.toml` | 2 |
 | `NOTICE` | 3 |
-
-**105 files**, matching the supervisor inventory of 2026-10-12.
+| `.yml` | 1 |
 
 ## Classification
 
 Verdict is per file. A file may carry both a kept mention and a change-worthy one; where it does
 (`wire.rs`), the row names the change lines and the rest is kept.
 
-### Change (3 files — all deferred to the filed defects)
+### Change (5 files, 6 sites — all direct vendor env reads, all deferred to #127)
+
+The removable class — the greppable one — is a **direct read of a vendor env var as Jack's own
+config**. Six such reads exist on the tree today, across five files; all six are scheduled to move
+onto `jack_config::first_set` (JACK_* first) by **#127**, and two also feed **#128**.
 
 | file | verdict | reason |
 |---|---|---|
-| `crates/jack-cli/src/interactive.rs` | **change** | `:105` reads `std::env::var("ANTHROPIC_MODEL")` as *primary* config → #127. `:55`/`:64-71` paint the TUI before resolving the provider and, on failure, name a vendor var the user never set → #128. |
-| `crates/jack-cli/src/turn.rs` | **change** | `:393` reads `ANTHROPIC_MODEL` as *primary* config → #127. (The `:3-4` doc-comment naming the `anthropic-wire` adapter is kept — adapter name.) |
-| `crates/jack-provider/src/wire.rs` | **change** | `:39` `env::var("ANTHROPIC_BASE_URL")` and `:93` `env::var("ANTHROPIC_API_KEY")` are the *primary* resolvers, with no `JACK_*` chain → #127. **Kept in the same file:** the `ANTHROPIC_VERSION`/`ANTHROPIC_BETA` constants, the `anthropic-version`/`anthropic-beta` header emit, `anthropic-wire`/`AnthropicWire`, and the refusal strings. |
+| `crates/jack-provider/src/wire.rs` | **change** | `:39` `env::var("ANTHROPIC_BASE_URL")` + `:93` `env::var("ANTHROPIC_API_KEY")` — the *primary* base-url/key resolvers, no `JACK_*` chain → #127 (2 sites). **Kept in the same file:** the `ANTHROPIC_VERSION`/`ANTHROPIC_BETA` constants, the `anthropic-version`/`anthropic-beta` header emit, `anthropic-wire`/`AnthropicWire`, and the refusal strings. |
+| `crates/jack-cli/src/turn.rs` | **change** | `:393` `env::var("ANTHROPIC_MODEL")` as *primary* config → #127. (The `:3-4` doc-comment naming the `anthropic-wire` adapter is kept — adapter name.) |
+| `crates/jack-cli/src/interactive.rs` | **change** | `:105` `env::var("ANTHROPIC_MODEL")` as *primary* config → #127. `:55`/`:64-71` paint the TUI before resolving the provider and, on failure, name a vendor var the user never set → #128. |
+| `crates/jack-cli/src/dump.rs` | **change** | `:70` `env::var("CLAUDE_CONFIG_DIR")` as a *primary* config-dir read → #127. |
+| `crates/jack-core/src/session.rs` | **change** | `:113` `env::var("CLAUDE_CONFIG_DIR")` as a *primary* config-dir read → #127. |
 
 Plus the **identity vacuum** (#129): Jack sends `system: null` and inherits whatever the model
 believes it is. This is an *absence*, not a string — it appears in **no** file in this inventory.
@@ -182,15 +193,26 @@ set `ANTHROPIC_BASE_URL`/`ANTHROPIC_MODEL` to drive the binary's *current* read 
 test code, so the #127 gate exempts them; they may migrate to `JACK_*` once #127 lands, but that
 is #127's call, not a trace in Jack's shipped surface.
 
+### Keep — this sweep's own artifacts + the #130 gate (the +5)
+
+| file | verdict | reason |
+|---|---|---|
+| `docs/anthropic-trace-triage.md` | keep | this doc — the judgement itself |
+| `docs/provenance/ci/130-anthropic-trace-gate.md` | keep | provenance fragment for the #130 gate |
+| `docs/provenance/ci/131-anthropic-trace-triage.md` | keep | provenance fragment for this sweep |
+| `ops/anthropic-trace-gate.sh` | keep | the #130 gate script; its `env::var("ANTHROPIC_…")` mentions are the *pattern it detects*, not a trace Jack consumes |
+| `.gitlab-ci.yml` | keep | the `anthropic-trace` job + its comment |
+
 ## Summary
 
-- **105 files** mention `anthropic`, case-insensitively.
-- **102 keep** — wire protocol, refusal mechanism, spec/provenance/fixture observations, legal,
-  clean-room instruments, test code.
-- **3 change** (`interactive.rs`, `turn.rs`, `wire.rs`) — all are *primary reads of a vendor
-  env var*, and all three are already filed: **#127** (config naming), **#128** (TUI error
-  text + ordering). Plus the **identity vacuum** (#129), which is an absence and appears in no
-  file.
+- **110 files** mention `anthropic`, case-insensitively (105 at dispatch; the +5 are this sweep's
+  own artifacts and the #130 gate — see above).
+- **105 keep** — wire protocol, refusal mechanism, spec/provenance/fixture observations, legal,
+  clean-room instruments, test code, and the +5 sweep/gate artifacts.
+- **5 change** (`wire.rs` ×2, `turn.rs`, `interactive.rs`, `dump.rs`, `session.rs` — 6 direct
+  vendor-env reads) — all are *primary reads of a vendor env var*, and all are filed: **#127**
+  (config naming; the two `interactive.rs` concerns also feed **#128**). Plus the **identity
+  vacuum** (#129), which is an absence and appears in no file.
 
 ## Non-coverage
 

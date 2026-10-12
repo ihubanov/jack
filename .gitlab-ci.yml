@@ -116,16 +116,16 @@ ip-publication:
 # wire-protocol header names (anthropic-version / anthropic-beta), the /v1/messages path and the
 # `anthropic-wire` adapter are the protocol Jack speaks to the local gateway, and the egress
 # REFUSAL in jack-provider/src/egress.rs is the opposite of a trace (the keep-list is in #130).
-# This job enforces the greppable subset: it fails on a NEW direct vendor env read
-# (`env::var("ANTHROPIC_*" / "CLAUDE_*")`) in NON-TEST Rust source — Jack's own config surface must
-# resolve through jack_config::first_set with JACK_* first (#127). It is a RATCHET:
-# ops/anthropic-trace-baseline.txt lists today's pre-existing #127 sites, so the gate is GREEN on
-# the current tree and RED the moment a NOVEL site appears. CI runs `--self-test` FIRST — it proves
-# the gate goes RED on a planted NEW site and stays GREEN on a baselined one, in-process against
-# temp trees (never re-invoking itself by absolute path, the ops/publish-push.sh defect) — then the
-# live scan: a check only ever seen to pass is a claim, not a gate (§6.4.1). The doc
-# docs/anthropic-trace-triage.md records the per-file keep/change judgement this grep cannot make.
-# Stdlib-only; no Cargo.toml guard.
+# This job runs the #130 script. It enforces the greppable subset: a direct vendor env read
+# (`env::var("ANTHROPIC_*" / "CLAUDE_*")`, incl. `_os`/`option_env!` spellings) in NON-TEST Rust
+# source — Jack's own config surface must resolve through jack_config::first_set with JACK_* first
+# (#127). It RATCHETS: the script's inline keep-list holds today's 6 #127 sites, and a keep entry
+# that stops matching (once #127 lands) FAILS until deleted, so the exemption list can only shrink.
+# CI runs `--self-test` FIRST — it proves the gate goes RED on a planted NEW site, ignores reads
+# under tests/, and proves the copy exercises ITSELF (never the original by an absolute path, the
+# ops/publish-push.sh defect) — then the live scan: a check only ever seen to pass is a claim, not
+# a gate (§6.4.1). The doc docs/anthropic-trace-triage.md records the per-file keep/change
+# judgement this grep cannot make. Stdlib-only; no Cargo.toml guard.
 anthropic-trace:
   image: rust:1-bookworm
   stage: lint
@@ -133,7 +133,6 @@ anthropic-trace:
     - changes:
         - "crates/**/*.rs"
         - "ops/anthropic-trace-gate.sh"
-        - "ops/anthropic-trace-baseline.txt"
         - "docs/anthropic-trace-triage.md"
         - ".gitlab-ci.yml"
   script:
