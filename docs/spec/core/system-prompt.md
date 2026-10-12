@@ -1,0 +1,105 @@
+# Spec: System prompt / identity block
+
+**Area:** `area::core` (with `area::session`) · **Issue:** #129 · **Status:** M8 fix
+**Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
+**Oracle:** `conformance/tools/capture_gateway.py` — a minimal Anthropic-Messages capture gateway.
+Pointing a client's `ANTHROPIC_BASE_URL` at it records the exact request body it sends (the
+`system` block included) and returns a minimal SSE turn so the client completes.
+
+> Clean-room reference material. Every claim cites an **observation** of the running binary; no
+> reference source was read. Fixtures in `conformance/fixtures/provider/`.
+
+---
+
+## 1. What the reference sends
+
+The reference sends a **non-empty `system`** on every turn: a **list of text blocks** — 4 in the
+captured environment. The blocks are, in order:
+
+| # | shape | content (observed) |
+|---|---|---|
+| 0 | `text`, 100 chars | a billing/attribution header (`x-anthropic-billing-header: …`) |
+| 1 | `text`, 62 chars | the **identity** line — `"You are a Claude agent, built on Anthropic's Claude Agent SDK."` |
+| 2 | `text`, 11692 chars, `cache_control: {type: ephemeral, scope: global}` | the main system prompt |
+| 3 | `text`, 24826 chars | session-specific guidance |
+
+**Observation:** re-captured 2026-10-12 by running the reference with
+`ANTHROPIC_BASE_URL=http://127.0.0.1:8788` against `capture_gateway.py`; block shapes corroborated
+by fixture `provider/request-wire.json` (`system_block_count: 4`, lengths 94 / 62 / 11692 / 15249).
+
+The identity is a **block of its own** (block 1); the model is told *who it is* before the
+behavioural prompt.
+
+---
+
+## 2. What Jack sends
+
+Jack sends a **non-null `system` block naming Jack**, on every turn.
+
+* **Content** — the constant `jack_core::JACK_SYSTEM_PROMPT`:
+
+  > You are Jack, a command-line coding assistant written in Rust — a clean-room, from-scratch
+  > reimplementation of a local-first agentic coding CLI that drives local LLM endpoints. You are
+  > not Claude and you are not made by Anthropic. Help the user with software engineering tasks.
+
+* **Where it is set** — `AgentConfig::default().system` is `Some(JACK_SYSTEM_PROMPT)`, so every
+  agent the CLI builds (the `-p` turn and the interactive session both use `..Default::default()`)
+  carries it. Setting `system: None` sends no block; `Some(..)` overrides it.
+
+* **Wire shape** — the `anthropic-wire` adapter encodes the string as a **one-element list of text
+  blocks**, matching the reference's `system` shape (§1):
+
+  ```json
+  "system": [ { "type": "text", "text": "You are Jack, …" } ]
+  ```
+
+  **Observation:** fixture `provider/129-jack-system.json` — the request body captured from a Jack
+  `-p` turn through `capture_gateway.py`.
+
+---
+
+## 3. The defect this fixes
+
+Before this change Jack sent **no `system` block at all**. Asked who it was, it answered
+*"I'm Claude Code, a command-line AI assistant made by Anthropic …"*.
+
+That sentence is **the model's default, not a string in Jack**: a bare `curl` to the same gateway
+with no system prompt reproduces it. The defect is the **vacuum** — Jack shipped no identity and
+inherited whatever the upstream model believed it was. (Searching the tree for the sentence finds
+nothing; that is expected and is not evidence of absence.)
+
+**Observation:** the pre-fix request body (no `system` key) is kept as the negative-control
+fixture `provider/129-jack-no-system.json`.
+
+---
+
+## 4. Gate
+
+* The assertion (`conformance/gates/system-prompt/`): the captured body carries a non-null
+  `system` block whose text names Jack.
+* It **passes** on `provider/129-jack-system.json` (the post-fix capture).
+* The **negative control** `provider/129-jack-no-system.json` (today's pre-fix capture) must make
+  the same assertion **FAIL** — proving it distinguishes.
+* The in-crate test `crates/jack-core/tests/system_prompt.rs` exercises the real encode path and
+  carries the same negative control.
+
+---
+
+## 5. Non-coverage
+
+Jack controls what it **sends**. It cannot guarantee what any given model replies. This gate
+proves the system block leaves Jack; it does **not** prove a model honours it. Do not claim
+"Jack no longer says it is Claude" on the strength of this gate — the honest claim is "Jack now
+sends an identity, and here is the wire capture".
+
+---
+
+## 6. Not reproduced / open questions
+
+* **No override surface.** The reference exposes `--system-prompt` and `--append-system-prompt`
+  (`docs/spec/core/cli-surface.md` §3). Jack does not implement either flag; today the identity is
+  a fixed default with no CLI override. Whether Jack should grow these flags is open.
+* **Block count.** The reference sends **4** system blocks (billing header + identity + prompt +
+  session guidance) with `cache_control`; Jack sends **1** and emits no `cache_control`. Whether
+  Jack should adopt the multi-block structure is not decided here.
+* **Not established:** whether any specific model reply changes. The gate is about the request.

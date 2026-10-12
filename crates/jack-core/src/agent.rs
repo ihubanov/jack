@@ -20,12 +20,26 @@ use serde_json::Value;
 
 use crate::stop::{StopCondition, TurnOutcome};
 
+/// Jack's identity prompt, sent as the request `system` on every turn (#129).
+///
+/// The reference always sends a non-empty `system` block that establishes its identity
+/// (observed: a 4-block list, whose second block is the one-line identity; spec
+/// `docs/spec/core/system-prompt.md`). Jack previously sent **no** system block at all, so a
+/// model answered from its own priors — it introduced itself as "Claude, made by Anthropic".
+/// Jack sends its own identity instead. This is what Jack *sends*; it cannot guarantee how a
+/// model replies (see the spec's non-coverage note).
+pub const JACK_SYSTEM_PROMPT: &str = "You are Jack, a command-line coding assistant written in \
+Rust — a clean-room, from-scratch reimplementation of a local-first agentic coding CLI that \
+drives local LLM endpoints. You are not Claude and you are not made by Anthropic. Help the user \
+with software engineering tasks.";
+
 /// Static configuration for an [`Agent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentConfig {
     /// Model id, passed through to the provider.
     pub model: String,
-    /// Optional system prompt.
+    /// Optional system prompt. Defaults to [`JACK_SYSTEM_PROMPT`] so every turn carries Jack's
+    /// identity; set to `None` to send no system block, or `Some(..)` to override.
     pub system: Option<String>,
     /// Hard cap on turns (model round-trips) before the loop stops.
     pub max_turns: u32,
@@ -40,7 +54,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             model: String::new(),
-            system: None,
+            system: Some(JACK_SYSTEM_PROMPT.to_string()),
             max_turns: 16,
             max_tokens: 4096,
             stream: true,
