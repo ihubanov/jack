@@ -183,10 +183,10 @@ struct Cli {
     #[arg(long = "permission-mode", value_name = "mode")]
     permission_mode: Option<String>,
 
-    /// Bypass all permission checks (docs/spec/core/cli-surface.md §3). Jack's OWN flag — an
-    /// operator-ruled divergence from the reference's `--dangerously-skip-permissions` (REMOVED,
-    /// not aliased: docs/operator-decisions.md, 2026-10-12). When set, the engine is allow-all
-    /// even if `JACK_PERM_DENY` is set.
+    /// Bypass all permission checks (docs/spec/core/cli-surface.md §3). Jack's OWN flag — a
+    /// deliberate divergence from the reference's name (REMOVED, not aliased: see
+    /// docs/operator-decisions.md, 2026-10-12). When set, the engine is allow-all even if
+    /// `JACK_PERM_DENY` is set.
     #[arg(long = "no-guardrails", action = ArgAction::SetTrue)]
     no_guardrails: bool,
 
