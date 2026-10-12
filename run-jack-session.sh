@@ -36,7 +36,13 @@ export CLAUDE_CODE_SESSION_NAME="$NAME"
 export BEAST_SAGE_ROLE="$NAME"          # distinct SAGE principal => own signing lane
 export JACK_SESSION="$NAME"
 export BEAST_SAGE_MSG_BUS=1
-export JACK_REFERENCE_TREE="${JACK_REFERENCE_TREE:-$ROOT/../claude-local}"
+# NORMALIZED on purpose. This used to be "$ROOT/../claude-local", which expands to
+# .../tools/jack/../claude-local — a path with `..` still in it. clean-room-guard.sh compares
+# it to the tool's path with a literal startswith(), so no real path ever matched and the guard
+# was INERT for as long as this line has existed: a session could Read the reference source and
+# nothing stopped it. The guard now re-normalizes defensively too, but a hook should not be
+# handed a path shape it has to repair. Verified 2026-10-12 by negative control.
+export JACK_REFERENCE_TREE="${JACK_REFERENCE_TREE:-$(cd "$ROOT/../claude-local" && pwd)}"
 
 # The #106 redaction externalised the GitLab host out of ops/jack_ops.py. run.sh is a CONSUMER:
 # supply GITLAB_API here (derived from the unpublished credential file) so the ops tooling never

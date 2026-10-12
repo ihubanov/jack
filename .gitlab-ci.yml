@@ -245,6 +245,45 @@ m6-peer-gate-selftest:
   script:
     - bash ops/m6-peer-gate.sh --self-test
 
+# Clean-room guard self-test. The guard (`.claude-local/.../hooks/clean-room-guard.sh`) is what
+# makes plan §2 mechanically unbreakable: it DENIES reading the reference source tree while
+# ALLOWING the reference CLI to be run. On 2026-10-12 it was found INERT — the session exported
+# JACK_REFERENCE_TREE containing `..` and the guard compared paths with a literal startswith(),
+# so no real path matched and sessions could read the reference source unblocked. Nothing noticed
+# because the guard had never been shown to FAIL (plan §6.4.1). This job runs `--self-test`, which
+# asserts DENY on a reference read with a normalized AND an unnormalized REF, DENY on a Grep and
+# on a `cat` via Bash, and ALLOW on running the CLI and on reading outside the tree — so the
+# informative outcome is reachable and the guard cannot pass vacuously. Negative-controlled by
+# perturbing the guard in place (the file the self-test actually invokes): exit 1, 3 cases failed.
+# Runs on every default-branch commit as well as on changes, because a guard that only re-proves
+# itself when its own file moves is one indirect break away from silent again.
+clean-room-guard-selftest:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - changes:
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh"
+        - ".claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/hooks.json"
+        - "run-jack-session.sh"
+  script:
+    - bash .claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/clean-room-guard.sh --self-test
+    # The guard is only reached if the runner can EXECUTE it. Two sibling hooks were committed
+    # mode 100644 and were therefore never entered at all (verified 2026-10-12 with an entry
+    # probe) while the pane reported only an opaque "hook error". Assert the mode in git, not on
+    # disk: a chmod in the working tree does not travel, and git is what ships.
+    - |
+      bad=0
+      for f in $(git ls-files '.claude-local/plugins/jack-marketplace/plugins/jack-dev/hooks/*.sh'); do
+        mode=$(git ls-files -s "$f" | awk '{print $1}')
+        if [ "$mode" != "100755" ]; then echo "NOT EXECUTABLE IN GIT: $f (mode $mode)"; bad=1; fi
+      done
+      if [ "$bad" -ne 0 ]; then
+        echo "FAIL: a hook script that git records as non-executable is never run; the hook event reports only an opaque error." >&2
+        exit 1
+      fi
+      echo "ok: every jack-dev hook script is mode 100755 in git"
+
 # M8 clean-container install gate runner self-test (#97). The LIVE gate needs a container engine,
 # the #99 release artifact and the local gateway, so it is run by the architect out-of-band; CI
 # EXECUTES `--self-test`, which exercises the ELF reader (static x86-64 accepted, PT_INTERP /
