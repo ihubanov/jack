@@ -19,6 +19,7 @@ showing closed questions as open.
 | **#112 — publish the repo?** | **HOLD — not authorised.** The only item #112 is still open on | 2026-10-09 | — |
 | **#117 — MSRV floor?** | **Lower to the MEASURED plain floor → `1.86`** (both-sides pinning) | 2026-10-09 | merged in **!217** |
 | **#118 — rollups?** | **KEEP** committed + drift-checked (mechanism proven; de-committing UNTESTED; the merge-driver alternative eliminated by measurement, **!205**) | 2026-10-09 | `ip-provenance-report` drift job |
+| **`--name` / `--add-dir`** | **KEEP as-is** | 2026-10-12 | operator ruling; generic flag names are not borrowed branding. The `--no-guardrails` precedent covers distinctive/branded names, not ordinary words |
 | **`--dangerously-skip-permissions`** | **REMOVE it. Jack's own flag is `--no-guardrails`** | 2026-10-12 | operator ruling; a deliberate divergence from captured reference parity — `conformance/fixtures/core/cli-help.txt:13,20` and `docs/spec/core/cli-surface.md:66,73` change with it |
 | **beast / beast-sage scope** | **CORE of Jack — not deferrable, not optional; ships in the public repo** | 2026-10-12 | operator ruling; closes the open question at `JACK_REWRITE_PLAN.md:375`; `jack-beast` is already absent from `ops/publish-exclude.txt`, so it ships today — this makes that deliberate rather than incidental |
 | **`ops/shift-log.md`** | **EXCLUDE** from the publish surface | 2026-10-09 | in `ops/publish-exclude.txt`; the gate enforces |
@@ -61,6 +62,13 @@ surface. Where the two conflict, an explicit operator ruling wins and the fixtur
 note saying why. This does **not** licence a session to diverge on its own judgement — wire formats,
 protocol shapes and tool-output contracts remain parity-bound, and a divergence needs a ruling
 recorded here.
+
+**Scope of this precedent — asked and answered the same day.** The operator was asked whether
+`--name` and `--add-dir` (#142) should also be renamed, since those are official Claude Code flags
+too. **Ruled: keep them.** The line is *borrowed branding*, not *shared vocabulary*: a distinctive
+name like `--dangerously-skip-permissions` is Anthropic's and goes; ordinary descriptive words like
+`--name`, `--add-dir`, `--model`, `--verbose` are the common language of CLIs and stay. Do not
+rename a generic flag and cite the `--no-guardrails` ruling for it.
 
 **Deterrent note, recorded because it was weighed.** The reference's flag is long and ugly on purpose;
 the friction is the safety feature. `--no-guardrails` was chosen over a short memorable form (`--yolo`)
