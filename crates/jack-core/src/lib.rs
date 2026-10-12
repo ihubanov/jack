@@ -34,7 +34,7 @@ mod stop;
 pub mod team;
 pub mod testing;
 
-pub use agent::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner};
+pub use agent::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner, JACK_SYSTEM_PROMPT};
 pub use agents::{
     agent_tool_definition, AgentToolRunner, ChildAgentFactory, Isolation, PermissionMode,
     SubagentRunner, SubagentSpawner, SubagentSpec, SubagentSpecError, ToolAllowlist,
