@@ -109,6 +109,24 @@ docs-gate:
     - bash ops/docs-gate.sh --self-test
     - bash ops/docs-gate.sh
 
+# Version gate (#139). A version bump was a NO-OP: 10 crates hardcoded `0.1.0` and ops/release.sh
+# named the artifact from a literal `v0.1.0-g<sha>`, so bumping the workspace moved 5 crates and
+# still shipped `jack-v0.1.0-…`. CI runs `--self-test` FIRST — it proves both checks go RED on a
+# tree that violates them — then the live check: every crate inherits `version.workspace = true`,
+# and release.sh DERIVES its version, proven by perturbing `[workspace.package].version` in a
+# throwaway copy and asserting release.sh follows it (a value-comparison would pass by coincidence
+# on the pre-fix tree; perturbation cannot). Both checks FAILED on the pre-#139 tree — a version
+# gate that is green the day it lands proves only that nobody tested it (§6.4.1). Stdlib-only; no
+# Cargo.toml guard — it must run even to report that a manifest is wrong.
+version-gate:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes: ["Cargo.toml", "crates/*/Cargo.toml", "Cargo.lock", "ops/release.sh", "ops/version-gate.sh", "CHANGELOG.md", "docs/release/versioning.md", ".gitlab-ci.yml"]
+  script:
+    - bash ops/version-gate.sh --self-test
+    - bash ops/version-gate.sh
+
 # Pre-publication scan (#106): fails if the fixtures/evidence surface carries a secret, an internal
 # hostname/IP, a local absolute path, or embedded third-party material — the publication-blocker
 # class the IP-review (which is about provenance *basis*) does not cover. CI runs the SELF-TEST
