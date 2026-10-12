@@ -331,6 +331,15 @@ fn temp_home() -> std::path::PathBuf {
     home
 }
 
+/// Serialize the four sessions: `forkpty` from a concurrently-forking test harness is fragile, so
+/// one pty runs at a time (poisoning tolerated — a failed gate must not block the others).
+fn pty_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Boot the shipped TUI under a pty (mock gateway + scratch home) and wait until the composer is
 /// up. Each gate runs its own session so a failure in one cannot mask another.
 fn boot() -> Session {
@@ -347,6 +356,7 @@ fn boot() -> Session {
 /// GATE 1 — typing N characters echoes them into the composer.
 #[test]
 fn gate1_typing_echoes_into_the_composer() {
+    let _serial = pty_lock();
     let sess = boot();
     for ch in "hello world".bytes() {
         sess.send(&[ch]);
@@ -362,6 +372,7 @@ fn gate1_typing_echoes_into_the_composer() {
 /// GATE 2 — the session enters the alternate screen at start and leaves it at exit.
 #[test]
 fn gate2_enters_and_leaves_the_alternate_screen() {
+    let _serial = pty_lock();
     let sess = boot();
     assert!(
         contains(&sess.raw_bytes(), b"\x1b[?1049h"),
@@ -386,6 +397,7 @@ fn gate2_enters_and_leaves_the_alternate_screen() {
 /// GATE 3 — erasing: a long line replaced by a short one leaves no residue in the grid.
 #[test]
 fn gate3_erases_before_writing() {
+    let _serial = pty_lock();
     let sess = boot();
     // The shell's long pre-existing line must not survive under the TUI's frame: the renderer
     // must erase the screen it takes over, not draw over whatever was already there.
@@ -422,6 +434,7 @@ fn gate3_erases_before_writing() {
 /// display mapping (`end_turn`) instead.
 #[test]
 fn gate4_stop_reason_uses_the_display_mapping() {
+    let _serial = pty_lock();
     let sess = boot();
     sess.send(b"hi");
     std::thread::sleep(Duration::from_millis(80));
