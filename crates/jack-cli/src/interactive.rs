@@ -43,16 +43,78 @@ use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{InputEvent, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
 
-/// Takes over the terminal for the interactive session: switches to the alternate screen and
-/// hides the cursor (#128). Dropping it restores the terminal, so every exit path is clean. The
-/// `\u{1b}[?1049h` it writes is the observable marker that the TUI has taken the screen; the
-/// startup gate asserts its ABSENCE in captured stdout when the provider cannot be resolved.
+/// Takes over the terminal for the interactive session: enables raw mode, switches to the
+/// alternate screen, and hides the cursor (#128, #132). Dropping it restores the terminal, so
+/// every normal exit path is clean. The `\u{1b}[?1049h` it writes is the observable marker that
+/// the TUI has taken the screen; the startup gate asserts its ABSENCE in captured stdout when the
+/// provider cannot be resolved.
+///
+/// The TUI turns `ECHO`/`ICANON` off (so it can draw the composer itself) and never put them back
+/// (#132): a run that exited via `Ctrl-C` left the tty with `-echo -icanon`, breaking the shell.
+/// The restore therefore also runs from a **signal** handler, which is the path a `Drop` cannot
+/// reach.
 struct Screen;
+
+/// The terminal line settings from just before raw mode was enabled — what a signal-path restore
+/// returns to. Stored in atomics because a signal handler cannot lock or allocate.
+static SAVED_IFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SAVED_LFLAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SAVED_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Restore `ECHO`/`ICANON` and leave the alternate screen, using **async-signal-safe** calls only
+/// (`tcgetattr`/`tcsetattr`/`write`) so it is valid from a signal handler.
+fn restore_line_settings() {
+    use std::sync::atomic::Ordering;
+    if !SAVED_SET.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let mut tio: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
+            tio.c_iflag = SAVED_IFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
+            tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
+        }
+        let seq = b"\x1b[?1049l\x1b[?25h"; // leave the alternate screen, show the cursor
+        libc::write(
+            libc::STDOUT_FILENO,
+            seq.as_ptr() as *const libc::c_void,
+            seq.len(),
+        );
+    }
+}
+
+/// Signal handler: restore the terminal, then re-raise so the exit status still reflects the signal.
+extern "C" fn restore_on_signal(sig: libc::c_int) {
+    restore_line_settings();
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
 
 impl Screen {
     fn enter() -> std::io::Result<Self> {
         use crossterm::cursor::Hide;
         use crossterm::terminal::EnterAlternateScreen;
+        // Capture the pre-launch line settings and arm the signal path before raw mode goes on.
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut tio) == 0 {
+                SAVED_IFLAG.store(tio.c_iflag as u32, std::sync::atomic::Ordering::SeqCst);
+                SAVED_LFLAG.store(tio.c_lflag as u32, std::sync::atomic::Ordering::SeqCst);
+                SAVED_SET.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            libc::signal(
+                libc::SIGTERM,
+                restore_on_signal as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGINT,
+                restore_on_signal as *const () as libc::sighandler_t,
+            );
+        }
+        crossterm::terminal::enable_raw_mode()?;
         let mut out = std::io::stdout();
         crossterm::execute!(out, EnterAlternateScreen, Hide)?;
         Ok(Self)
@@ -63,6 +125,7 @@ impl Drop for Screen {
     fn drop(&mut self) {
         use crossterm::cursor::Show;
         use crossterm::terminal::LeaveAlternateScreen;
+        let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
         let _ = crossterm::execute!(out, LeaveAlternateScreen, Show);
     }
@@ -382,6 +445,9 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
 /// so the renderer redraws the composer line (#132): without this the user types blind.
 /// `Ctrl-C` is Jack's own process escape, not a reproduced reference binding (its binding was
 /// not observed; `#77` holds it). A read error (terminal gone) ends the session.
+///
+/// Raw mode is owned by [`Screen`] (enabled before this thread starts, restored on exit incl.
+/// signals); this thread must not toggle it, or the restore races process exit.
 fn spawn_key_reader<F>(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>, on_edit: F)
 where
     F: Fn(String) + Send + 'static,
@@ -389,7 +455,6 @@ where
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
     std::thread::spawn(move || {
-        let _ = crossterm::terminal::enable_raw_mode();
         let mut line = String::new();
         loop {
             match crossterm::event::read() {
@@ -429,7 +494,6 @@ where
                 }
             }
         }
-        let _ = crossterm::terminal::disable_raw_mode();
     });
 }
 

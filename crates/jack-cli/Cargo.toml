@@ -24,7 +24,7 @@ live-transport = [
 # The interactive (no-`-p`) launch (#81): construct jack-tui's ratatui `TuiUi` and drive the
 # agent loop through it. Pulls the terminal stack (ratatui/crossterm) behind the same gate as
 # `jack-tui/tui`; implies `live-transport` because a session needs a provider to talk to.
-tui = ["jack-tui/tui", "dep:crossterm", "live-transport"]
+tui = ["jack-tui/tui", "dep:crossterm", "dep:libc", "live-transport"]
 
 [dependencies]
 jack-config.workspace = true
@@ -46,6 +46,9 @@ jack-beast = { path = "../jack-beast" }
 jack-mcp = { workspace = true, optional = true }
 # Terminal key input for the interactive runner, behind `tui`.
 crossterm = { workspace = true, optional = true }
+# Restoring the terminal's line settings on the signal path (#132): a signal handler must run
+# only async-signal-safe calls, so it uses `tcsetattr` directly rather than crossterm.
+libc = { version = "0.2", optional = true }
 clap.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true

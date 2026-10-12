@@ -1,19 +1,24 @@
-//! In-tree pty gate for the interactive TUI (issue #132).
+//! In-tree pty gate for the interactive TUI (issue #132, and the shell-side symptoms the
+//! operator measured on 2026-10-12).
 //!
-//! The TUI is unusable in a real terminal: typing produces nothing (no echo) and the renderer
-//! positions-and-writes but never erases, so a shorter line leaves the previous line's tail
-//! behind — the character-interleaving in the operator's screenshot. A pipe takes a different
-//! code path, so this drives the **shipped binary** through a real pseudo-terminal (`forkpty`)
-//! and asserts on the emitted **bytes** (rendered into a small grid), not on a screenshot.
+//! The TUI was unusable in a real terminal: typing produced nothing (no echo), the renderer
+//! positioned-and-wrote but never erased (so a shorter line left the previous line's tail), and
+//! the exit left the tty with `-echo -icanon` (breaking the operator's shell). A pipe takes a
+//! different code path, so this drives the **shipped binary** through a real pseudo-terminal
+//! (`forkpty`) and asserts on the emitted **bytes** (rendered into a small grid) and on the tty's
+//! line settings — never on a screenshot.
 //!
-//! Four gates, each asserted on the byte stream / rendered grid:
+//! Gates (each shown failing on the un-fixed binary first):
 //!   1. typing N characters echoes them into the composer;
-//!   2. the session emits `ESC[?1049h` at start and `ESC[?1049l` at exit (alternate screen);
-//!   3. no residue survives from a long line that the TUI then overwrites (it must erase);
-//!   4. `EndTurn` (a `StopReason` Debug value) never appears in the emitted bytes.
+//!   2. the session enters (`ESC[?1049h`) and leaves (`ESC[?1049l`) the alternate screen;
+//!   3. the renderer erases — no residue of overwritten lines survives in the grid;
+//!   4. `EndTurn` (a `StopReason` Debug value) never appears — a completed turn shows the display
+//!      mapping (`end_turn`);
+//!   5. the session exits on `Ctrl-C` without an external signal;
+//!   6. the tty's `ECHO`/`ICANON` are restored on exit;
+//!   7. the assistant's reply is rendered into the transcript after a completed turn.
 //!
-//! Feature-gated on `tui` (no interactive path otherwise). Run with
-//! `cargo test -p jack-cli --features tui --test tui_pty`.
+//! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
 
 #![cfg(feature = "tui")]
 
@@ -23,22 +28,35 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A captured SSE text turn (`ASSISTANT` says `ok`, `stop_reason: end_turn`), replayed by the
-/// mock gateway so a completed turn fires `TurnFinished` — which is what exercises gate 4.
-const TEXT_TURN: &str = include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
-
 /// A long line the shell prints into the primary screen *before* the TUI starts — the operator's
 /// situation (their terminal already had content). Gate 3 asserts the TUI leaves no residue of it.
 const PREEXISTING: &str = "ZZPREEXISTINGZZ0123456789012345678901234567890123456789";
 /// The substring to search for in the grid. The pane's left border overwrites the marker's first
 /// column, so the needle starts a couple of characters in — a distinct token, not the full line.
 const RESIDUE: &str = "PREEXISTINGZZ0123456789";
+/// A distinctive assistant reply so gate 7 can assert the reply text reached the grid.
+const REPLY: &str = "ASSISTANT_REPLY_ZZZ";
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
 
-/// Serve the captured SSE turn on every connection until the test process exits.
-fn serve_text_turns() -> String {
+/// Serve a one-text-delta Messages SSE turn (`reply`, `stop_reason: end_turn`) on every connection
+/// until the test process exits. A real TCP round-trip — no external egress.
+fn serve_sse(reply: &str) -> String {
+    let body = format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{reply}\"}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n"
+    );
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     std::thread::spawn(move || {
@@ -48,8 +66,8 @@ fn serve_text_turns() -> String {
             let _ = sock.read(&mut request);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                TEXT_TURN.len(),
-                TEXT_TURN
+                body.len(),
+                body
             );
             let _ = sock.write_all(response.as_bytes());
             let _ = sock.flush();
@@ -144,15 +162,13 @@ impl Grid {
                             }
                         }
                         b'J' if params.first().copied().unwrap_or(0) == 2 => self.clear(),
-                        // Enter the alternate screen: a fresh surface, exactly what the operator's
-                        // shell-content-free alt buffer is. On leave we keep the content (the test
-                        // reads the TUI's final grid, not the shell's restored one).
+                        // Enter the alternate screen: a fresh surface. On leave we keep the content
+                        // (the test reads the TUI's final grid, not the shell's restored one).
                         b'h' if private && params.contains(&1049) => self.clear(),
                         _ => {}
                     }
                     i = j + 1;
                 } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
-                    // OSC: skip to BEL or ST.
                     let mut j = i + 2;
                     while j < bytes.len()
                         && bytes[j] != 0x07
@@ -229,8 +245,6 @@ impl Session {
         assert!(pid >= 0, "forkpty failed");
 
         if pid == 0 {
-            // Child: the slave is already our controlling terminal (stdin/stdout/stderr). Print a
-            // long line (pre-existing screen content), then exec jack in place.
             std::env::set_var("TERM", "xterm-256color");
             std::env::set_var("ANTHROPIC_BASE_URL", base_url);
             std::env::set_var("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4");
@@ -304,6 +318,32 @@ impl Session {
         self.grid.lock().unwrap().composer_row()
     }
 
+    /// The pty's line settings `(iflag, lflag)` — what the slave (jack) left them as.
+    fn line_flags(&self) -> Option<(libc::tcflag_t, libc::tcflag_t)> {
+        let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(self.master, &mut tio) } == 0 {
+            Some((tio.c_iflag, tio.c_lflag))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the child has exited, waiting up to `secs`. Reaps the child on success.
+    fn wait_exit(&self, secs: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let mut status = 0;
+            let r = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
+            if r == self.pid {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn wait_for<F: Fn(&Self) -> bool>(&self, secs: u64, pred: F) -> bool {
         let deadline = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < deadline {
@@ -313,6 +353,17 @@ impl Session {
             std::thread::sleep(Duration::from_millis(25));
         }
         pred(self)
+    }
+
+    /// Confirm the key reader is in raw mode by typing a byte and awaiting the echo. Without raw
+    /// mode the pty's line discipline would turn `Ctrl-C` (0x03) into SIGINT, not a key event.
+    fn expect_raw_mode(&self) {
+        self.send(b"x");
+        assert!(
+            self.wait_for(5, |s| s.composer_row().contains('x')),
+            "raw mode was not active (no echo); composer row = {:?}",
+            self.composer_row()
+        );
     }
 }
 
@@ -331,8 +382,8 @@ fn temp_home() -> std::path::PathBuf {
     home
 }
 
-/// Serialize the four sessions: `forkpty` from a concurrently-forking test harness is fragile, so
-/// one pty runs at a time (poisoning tolerated — a failed gate must not block the others).
+/// Serialize the sessions: `forkpty` from a concurrently-forking test harness is fragile, so one
+/// pty runs at a time (poisoning tolerated — a failed gate must not block the others).
 fn pty_lock() -> std::sync::MutexGuard<'static, ()> {
     static L: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     L.get_or_init(|| Mutex::new(()))
@@ -340,10 +391,10 @@ fn pty_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Boot the shipped TUI under a pty (mock gateway + scratch home) and wait until the composer is
-/// up. Each gate runs its own session so a failure in one cannot mask another.
-fn boot() -> Session {
-    let base_url = serve_text_turns();
+/// Boot the shipped TUI under a pty with a mock gateway that replies `reply`, and wait until the
+/// composer is up. Each gate runs its own session so a failure in one cannot mask another.
+fn boot_reply(reply: &str) -> Session {
+    let base_url = serve_sse(reply);
     let sess = Session::start(&base_url, &temp_home());
     assert!(
         sess.wait_for(10, |s| s.grid_text().contains("? for shortcuts")),
@@ -351,6 +402,14 @@ fn boot() -> Session {
         sess.grid_text()
     );
     sess
+}
+
+fn boot() -> Session {
+    boot_reply("ok")
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// GATE 1 — typing N characters echoes them into the composer.
@@ -378,18 +437,10 @@ fn gate2_enters_and_leaves_the_alternate_screen() {
         contains(&sess.raw_bytes(), b"\x1b[?1049h"),
         "no alternate-screen enter (ESC[?1049h) in the emitted bytes"
     );
-    // Confirm the key reader is in raw mode before Ctrl-C: otherwise the pty's line discipline
-    // turns 0x03 into SIGINT (terminating the child without running its restore guard). A echoed
-    // keystroke proves raw mode is live.
-    sess.send(b"x");
-    assert!(
-        sess.wait_for(4, |s| s.composer_row().contains('x')),
-        "raw mode was not active (no echo); composer row = {:?}",
-        sess.composer_row()
-    );
+    sess.expect_raw_mode();
     sess.send(&[0x03]); // Ctrl-C → Quit → the Screen guard restores the terminal
     assert!(
-        sess.wait_for(6, |s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        sess.wait_for(6, |_s| contains(&sess.raw_bytes(), b"\x1b[?1049l")),
         "no alternate-screen leave (ESC[?1049l) on exit"
     );
 }
@@ -439,8 +490,7 @@ fn gate4_stop_reason_uses_the_display_mapping() {
     sess.send(b"hi");
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
-                      // Wait for a completed turn: on the fixed binary the status row reads `end_turn`; on the bug
-                      // it reads `EndTurn`. Wait for either, so the assertion below is about the mapping, not timing.
+                      // Wait for a completed turn: fixed binary → `end_turn`; bug → `EndTurn`.
     assert!(
         sess.wait_for(25, |s| {
             let g = s.grid_text();
@@ -460,6 +510,51 @@ fn gate4_stop_reason_uses_the_display_mapping() {
     );
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
+/// GATE 5 — the session exits on `Ctrl-C` without an external signal.
+#[test]
+fn gate5_exits_on_ctrl_c() {
+    let _serial = pty_lock();
+    let sess = boot();
+    sess.expect_raw_mode();
+    sess.send(&[0x03]); // Ctrl-C
+    assert!(
+        sess.wait_exit(6),
+        "the session did not exit on Ctrl-C without an external signal"
+    );
+}
+
+/// GATE 6 — the tty's `ECHO`/`ICANON` are restored on exit (the operator's shell was left with
+/// `-echo -icanon` after a `Ctrl-C` exit).
+#[test]
+fn gate6_restores_the_tty_line_settings() {
+    let _serial = pty_lock();
+    let sess = boot();
+    sess.expect_raw_mode();
+    sess.send(&[0x03]); // Ctrl-C → the guard restores the line settings
+    assert!(sess.wait_exit(6), "the session did not exit on Ctrl-C");
+    let (_iflag, lflag) = sess.line_flags().expect("tcgetattr on the pty");
+    assert!(
+        lflag & libc::ICANON != 0,
+        "ICANON was not restored (lflag={lflag:#x}); the shell is left unusable"
+    );
+    assert!(
+        lflag & libc::ECHO != 0,
+        "ECHO was not restored (lflag={lflag:#x}); the shell is left unusable"
+    );
+}
+
+/// GATE 7 — the assistant's reply is rendered into the transcript after a completed turn (the
+/// operator saw the reply never appear: the transcript filled with repeated footer copies).
+#[test]
+fn gate7_assistant_reply_is_rendered() {
+    let _serial = pty_lock();
+    let sess = boot_reply(REPLY);
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_for(25, |s| s.grid_text().contains(REPLY)),
+        "the assistant's reply was never rendered; grid:\n{}",
+        sess.grid_text()
+    );
 }
