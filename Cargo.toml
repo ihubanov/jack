@@ -15,7 +15,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 # The lowest rustc we actually build and test on — not an aspiration. 1.75 was declared but
 # never installed or exercised here, so it was a false floor (#111: an untested claim is the

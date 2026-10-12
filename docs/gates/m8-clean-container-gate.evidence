@@ -11,7 +11,7 @@
 # INDETERMINATE, not STALE). So name a commit that is an ancestor of the branch — NOT a later main
 # tip the branch predates (which superseded a wrong "STALE" verdict in the first cut of #123's fix).
 #
-gate_sha: 159c7a0584a8a6e97e8eb5e601056f2c1f69a26b
+gate_sha: 5756aeeb10f666a780e0ada32837355e106fe99d
 artifact: jack-v0.1.0-gd1141df-linux-x64.tar.gz
 artifact_sha256: 8e9a9e5cfe6ab7f422659e7890e4b8f7bfb8b1ed9225f4aa03fb5a7acfccc289
 artifact_source_sha: d1141df14cdba7df71a7d0cbcce325d8c2bc072f
@@ -29,4 +29,13 @@ nonce: M8-d9e97a5f6b42
 # - The artifact's compiled inputs are UNCHANGED: licence and rust-version are METADATA, not compiled,
 #   so the run's binary equals what this tree ships. The PASS is re-taken (new nonce above) rather
 #   than assumed from the prior run.
+# - 2026-10-12 (#139) — OPERATOR RULING: a VERSION-STRING-ONLY bump does NOT invalidate this PASS.
+#   #139 raised `[workspace.package].version` 0.1.0 → 0.2.0 and made ops/release.sh derive the
+#   artifact name, so the release surface moved (axis 1) — but the delta is the version string
+#   ALONE. gate_sha is advanced to the #139 commit (5756aee) BY RULING, with NO re-run.
+#   HONEST LIMIT: the artifact fields above describe the LAST ACTUAL container run (the v0.1.0
+#   artifact). Unlike the licence/rust-version precedent, the version IS compiled into the binary
+#   (`jack --version`, the stream-json `claude_code_version`), so the 0.2.0 bytes DIFFER — the
+#   exemption is on the container-gate ASSERTIONS (installs, no-toolchain, the -p nonce turn),
+#   which the version string cannot change, not on byte-identity. Recorded in docs/operator-decisions.md.
 

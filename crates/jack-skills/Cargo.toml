@@ -3,7 +3,7 @@
 
 [package]
 name = "jack-skills"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 rust-version.workspace = true
 description = "Jack's markdown skill loader: discover SKILL.md skills, parse frontmatter, load on demand (plan §5)."

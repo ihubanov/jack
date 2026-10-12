@@ -890,7 +890,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jack-beast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jack-hooks",
  "jack-sandbox",
@@ -902,14 +902,14 @@ dependencies = [
 
 [[package]]
 name = "jack-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "jack-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "jack-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -938,7 +938,7 @@ dependencies = [
 
 [[package]]
 name = "jack-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "jack-herdr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "jack-hooks"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "jack-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "icu_locale_core",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "jack-peer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "jack-perm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -1003,7 +1003,7 @@ dependencies = [
 
 [[package]]
 name = "jack-provider"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "jack-sandbox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "landlock",
  "libc",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "jack-skills"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "jack-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "encoding_rs",
@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "jack-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "crossterm",

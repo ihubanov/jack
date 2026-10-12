@@ -19,9 +19,12 @@
 # NSS/ld-linux reference. See docs/release/packaging.md §1.2.
 #
 # Usage:
-#   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256]
+#   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256] [--print-version]
 #
-# Version resolution: --version, else $CI_COMMIT_TAG, else `v0.1.0-g<short-sha>`.
+# Version resolution: --version, else $CI_COMMIT_TAG, else `v<workspace.version>-g<short-sha>`,
+# where <workspace.version> is read from `[workspace.package]` in the root Cargo.toml — NEVER a
+# literal. (#139: the old `v0.1.0-g<sha>` ignored a workspace bump, so a bump moved 5 crates and
+# still shipped `jack-v0.1.0-…`.) `--print-version` prints the resolved version and exits, no build.
 # Output:  <out>/jack-<version>-linux-x64.tar.gz  and  ...tar.gz.sha256
 #
 # The packaging itself reproduces no reference behavior (plan §6.2/§13): Jack's own
@@ -48,14 +51,36 @@ while [ $# -gt 0 ]; do
         --out)      OUT=$2; shift 2 ;;
         --out=*)    OUT=${1#*=}; shift ;;
         --no-sha256) DO_SHA=0; shift ;;
-        -h|--help)  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --print-version) PRINT_VERSION=1; shift ;;
+        -h|--help)  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "release: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
 
+# workspace_version(): the ONE source of truth — `[workspace.package].version` in the root
+# manifest, never a literal (#139). Manifest parse first (deterministic, no toolchain);
+# `cargo metadata` is the fallback. Called with cwd = the repo root (set at the top of this file).
+workspace_version() {
+    local v
+    v="$(sed -n '/^\[workspace\.package\]/,/^\[/p' Cargo.toml \
+         | sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' | head -1)"
+    if [ -z "$v" ]; then
+        v="$(cargo metadata --no-deps --format-version 1 2>/dev/null \
+             | python3 -c 'import sys,json; print(json.load(sys.stdin)["packages"][0]["version"])' 2>/dev/null || true)"
+    fi
+    printf '%s' "$v"
+}
+
 if [ -z "$VERSION" ]; then
-    VERSION="v0.1.0-g$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    VERSION="v$(workspace_version)-g$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 fi
+
+# --print-version: emit the resolved version and exit, no build. This is the seam version-gate.sh
+# uses to prove the version FOLLOWS a workspace bump instead of a literal.
+if [ "${PRINT_VERSION:-0}" = 1 ]; then
+    printf '%s\n' "$VERSION"; exit 0
+fi
+
 HOST_TRIPLE=linux-x64
 NAME="jack-${VERSION}-${HOST_TRIPLE}.tar.gz"
 BINARY="target/${TRIPLE}/release/jack"
