@@ -21,6 +21,7 @@ showing closed questions as open.
 | **#118 — rollups?** | **KEEP** committed + drift-checked (mechanism proven; de-committing UNTESTED; the merge-driver alternative eliminated by measurement, **!205**) | 2026-10-09 | `ip-provenance-report` drift job |
 | **`--name` / `--add-dir`** | **KEEP as-is** | 2026-10-12 | operator ruling; generic flag names are not borrowed branding. The `--no-guardrails` precedent covers distinctive/branded names, not ordinary words |
 | **`--dangerously-skip-permissions`** | **REMOVE it. Jack's own flag is `--no-guardrails`** | 2026-10-12 | operator ruling; a deliberate divergence from captured reference parity — `conformance/fixtures/core/cli-help.txt:13,20` and `docs/spec/core/cli-surface.md:66,73` change with it |
+| **where development lives** | **GitLab stays the development home; GitHub receives a fresh export PER RELEASE** | 2026-10-12 | operator ruling; supersedes the earlier "move everything" choice once the history constraint was measured |
 | **beast / beast-sage scope** | **CORE of Jack — not deferrable, not optional; ships in the public repo** | 2026-10-12 | operator ruling; closes the open question at `JACK_REWRITE_PLAN.md:375`; `jack-beast` is already absent from `ops/publish-exclude.txt`, so it ships today — this makes that deliberate rather than incidental |
 | **`ops/shift-log.md`** | **EXCLUDE** from the publish surface | 2026-10-09 | in `ops/publish-exclude.txt`; the gate enforces |
 
@@ -43,6 +44,37 @@ is built.**
 > `docs/operator-decisions.md` **ships too** — a public reader does not need our decision minutes.
 
 ---
+
+### Development stays on GitLab; GitHub gets a release snapshot — ruled 2026-10-12
+
+> *"maybe better would be to keep develop on GitLab and push to GitHub on new version?"*
+
+**Yes, and this supersedes the earlier "move everything" answer.** That answer was given before the
+history constraint was measured; once it was, the operator changed it themselves.
+
+**The shape:**
+
+| | |
+|---|---|
+| **GitLab** (internal) | the development home — the fleet, the board, the MRs, every correctness gate, `ops/jack_ops.py`, the guard hooks |
+| **GitHub** `ihubanov/jack` (private) | a published snapshot **per release**: a fresh export, tagged, with a binary attached. Testers read, build, download and file issues here |
+
+**Why this is better than migrating**, in one line each:
+- internal history can never travel, because every publish is a fresh export rather than a push of
+  this repository — the failure mode `ops/publish-push.sh` was written to prevent;
+- the fleet keeps its board, gates and tooling at zero migration cost;
+- "release cadence = publish cadence" is a rule nobody has to remember.
+
+**The two costs, stated so they are not discovered later:**
+1. **Tester issues land on GitHub while work happens on GitLab.** Somebody must triage and mirror the
+   real ones onto the board. Automate it or own it deliberately; an unwatched tracker is worse than
+   no tracker.
+2. **A tester cannot contribute a patch through this path.** A pull request against a snapshot has
+   nowhere to flow back to. If that becomes wanted, it needs a decided answer — it does not have one
+   today, and "testers only" is the current scope.
+
+**Already done:** `ihubanov/jack` is seeded (private, one commit, 468 files, verified clean —
+no excluded paths, zero hits for the internal host or domain).
 
 ### #112 is PARKED, not pending — 2026-10-12
 
