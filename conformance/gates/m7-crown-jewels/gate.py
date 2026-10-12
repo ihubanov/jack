@@ -407,8 +407,10 @@ def run_live() -> int:
         return 2
 
     def session(prompt: str) -> str:
-        # jack's CLI surface: `--permission-mode bypassPermissions`, NOT the reference's
-        # `--dangerously-skip-permissions` (which jack rejects ⇒ empty transcript).
+        # jack's CLI surface: `--permission-mode bypassPermissions`. The reference's
+        # `--dangerously-skip-permissions` is REMOVED from Jack's surface (#143, operator ruling)
+        # — Jack's own bypass flag is now `--no-guardrails` — and this gate uses `--permission-mode`
+        # regardless, so it never launched with the removed flag.
         try:
             out = subprocess.run(
                 [jack, "-p", "--permission-mode", "bypassPermissions",

@@ -7,5 +7,5 @@
   "payload": "cli-help.txt",
   "spec": "docs/spec/core/cli-surface.md §1, §3",
   "reason": "Jack's `--help` is a clap subset (the #16 skeleton declares only the flags needed to link); byte-exact parity with the reference grammar is an M1/M2 target. The reference capture is retained as the grading target.",
-  "notes": "Intentional divergence: program name `claude` -> `jack` in the Usage banner (docs/spec/core/cli-surface.md §1)."
+  "notes": "Intentional divergences (docs/operator-decisions.md, 2026-10-12): (1) program name `claude` -> `jack` in the Usage banner (docs/spec/core/cli-surface.md §1); (2) Jack's own permission flags `--no-guardrails` / `--allow-no-guardrails` replace the reference's `--dangerously-skip-permissions` / `--allow-dangerously-skip-permissions`, which are REMOVED, not aliased (§3, #143). The two flag lines below were edited to Jack's surface with a note; if a branch also changes this help output (e.g. #142's --name/--add-dir), rebase and RE-CAPTURE rather than hand-merging."
 }

@@ -84,7 +84,7 @@ impl Tool for Read {
         let display = path.display().to_string();
         // The SCOPE gate (spec cli-surface §3, `--add-dir`): a read outside the workspace root
         // and outside every `--add-dir` root is refused HERE, in the tool — so a permission
-        // bypass (`--dangerously-skip-permissions`) cannot implicitly widen it. A path that does
+        // bypass (`--no-guardrails`) cannot implicitly widen it. A path that does
         // not exist falls through to the documented "File does not exist" message below.
         if path.exists() && !ctx.permits_read(&path) {
             return Outcome::error(format!(

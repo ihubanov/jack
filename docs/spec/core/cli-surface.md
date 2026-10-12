@@ -58,19 +58,27 @@ The full option list is captured verbatim in `conformance/fixtures/core/cli-help
 (`--help` stdout). It is reproduced here as the authoritative flag surface; the notes column
 records what the help text states about each flag.
 
+> **Intentional divergence from the reference (operator ruling 2026-10-12).** Two rows below are
+> **Jack's own**, not the reference's: `--no-guardrails` and `--allow-no-guardrails` replace the
+> reference's `--dangerously-skip-permissions` / `--allow-dangerously-skip-permissions`, which Jack
+> **removed** (not aliased). The ruling is recorded in `docs/operator-decisions.md`; the reference's
+> verbatim names remain in git history and in `ops/shift-log.md`. The precedent covers Jack's own
+> CLI surface only — wire formats, protocol shapes and tool-output contracts stay parity-bound, and
+> generic flag names (`--name`, `--add-dir`, `--model`, `--verbose`) are NOT renamed.
+
 | Flag (aliases) | Argument | Help-text semantics |
 |---|---|---|
 | `--add-dir` | `<directories...>` | Additional directories to allow tool access to |
 | `--agent` | `<agent>` | Agent for the current session. Overrides the `agent` setting |
 | `--agents` | `<json>` | JSON object defining custom agents |
-| `--allow-dangerously-skip-permissions` | — | Enable bypassing all permission checks as an option, without it being enabled by default |
+| `--allow-no-guardrails` | — | Enable bypassing all permission checks as an option, without it being enabled by default |
 | `--allowedTools`, `--allowed-tools` | `<tools...>` | Comma/space-separated list of tool names to allow |
 | `--append-system-prompt` | `<prompt>` | Append a system prompt to the default system prompt |
 | `--bare` | — | Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain reads, and CLAUDE.md auto-discovery. Sets `CLAUDE_CODE_SIMPLE=1` |
 | `--betas` | `<betas...>` | Beta headers to include in API requests (API key users only) |
 | `--chrome` / `--no-chrome` | — | Enable / disable Claude in Chrome integration |
 | `-c`, `--continue` | — | Continue the most recent conversation in the current directory |
-| `--dangerously-skip-permissions` | — | Bypass all permission checks |
+| `--no-guardrails` | — | Bypass all permission checks |
 | `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering |
 | `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) |
 | `--disable-slash-commands` | — | Disable all skills |

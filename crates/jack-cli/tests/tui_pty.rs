@@ -283,7 +283,7 @@ impl Session {
             std::env::set_var("HOME", home);
             let script = format!(
                 "i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
-                 exec '{}' --dangerously-skip-permissions",
+                 exec '{}' --no-guardrails",
                 PREEXISTING,
                 env!("CARGO_BIN_EXE_jack")
             );
