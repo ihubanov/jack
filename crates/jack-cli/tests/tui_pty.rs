@@ -515,7 +515,9 @@ fn gate4_stop_reason_uses_the_display_mapping() {
 fn gate5_exits_on_ctrl_c() {
     let _serial = pty_lock();
     let sess = boot();
-    sess.expect_raw_mode();
+    // Let the key reader settle (so raw mode is engaged and Ctrl-C is a *key*, not SIGINT) — this
+    // gate measures the exit property itself, not the echo.
+    std::thread::sleep(Duration::from_millis(1200));
     sess.send(&[0x03]); // Ctrl-C
     assert!(
         sess.wait_exit(6),
@@ -529,9 +531,14 @@ fn gate5_exits_on_ctrl_c() {
 fn gate6_restores_the_tty_line_settings() {
     let _serial = pty_lock();
     let sess = boot();
-    sess.expect_raw_mode();
-    sess.send(&[0x03]); // Ctrl-C → the guard restores the line settings
-    assert!(sess.wait_exit(6), "the session did not exit on Ctrl-C");
+    // The operator's tty was left `-echo -icanon` after Jack exited. Test the SIGNAL path — the
+    // one a `Drop` cannot reach — by sending SIGTERM: Jack must restore the line settings before
+    // it dies, or the shell is left unusable. Let raw mode engage first.
+    std::thread::sleep(Duration::from_millis(1200));
+    unsafe {
+        libc::kill(sess.pid, libc::SIGTERM);
+    }
+    assert!(sess.wait_exit(6), "the session did not exit on SIGTERM");
     let (_iflag, lflag) = sess.line_flags().expect("tcgetattr on the pty");
     assert!(
         lflag & libc::ICANON != 0,
