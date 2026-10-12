@@ -26,6 +26,7 @@ and a provider-agnostic core.
 | Env vars | `JACK_*` adopted, old `CLAUDE_*` / `ANTHROPIC_*` kept as fallbacks |
 | Attribution | Keep upstream LICENSE/NOTICE; user-facing text may say "a fork of Claude Code" |
 | Naming | product "Jack", binary `jack`, package `@jack-ai-friend/cli` (per prior WIP) |
+| **beast / beast-sage** | **CORE — not deferrable, not optional; ships in the public repo** (operator ruling 2026-10-12; the §9 open question is closed) |
 
 **The first five tasks (see §8 for detail):**
 1. Create the `dreamteam/jack` repo and stand up the **GitLab board** with the M0…M8
@@ -62,8 +63,10 @@ The three drivers decide the rest:
   first-class provider-quirk layer (we already know vLLM streaming drops tool calls —
   that class of bug must be a supported adapter, not a hack), better subagent/team model.
 
-**Non-goals (for now):** hunting the model-quality frontier; replacing SAGE's own
-substrate; building a GUI app (the web/herdr UIs stay as thin consumers of the core).
+**Non-goals (for now):** hunting the model-quality frontier; **replacing SAGE's own substrate**
+(the consensus/ledger node itself — Jack *clients* SAGE; the beast-sage **layer** Jack ships is
+core, see §0, and is a different thing from reimplementing the node); building a GUI app (the
+web/herdr UIs stay as thin consumers of the core).
 
 ---
 
@@ -114,6 +117,17 @@ This is the whole point. Getting it wrong means the rewrite is as encumbered as 
    whose source anyone had seen, stranding the beast layer and the embedder for **no legal gain** —
    the rule exists to keep Jack free of *Anthropic's* code, not to mandate universal
    source-blindness.
+8. **§2 does NOT apply to beast / beast-sage — and "not observed" is not a reason to leave it
+   unimplemented.** This whole section governs how Jack reproduces the *reference's* behaviour:
+   observe it, then build it, never read its source. beast / beast-sage is **not a reimplementation
+   of anything** — it is the operator's own advancement built over Claude Code, with **no reference
+   to observe**. So for that layer alone: extending it is **unconstrained by §2**, and "we did not
+   observe it" is **not available** as a reason to leave any part of it unimplemented (operator
+   ruling 2026-10-12). The §2 inversion still pending for *user-facing* behaviour (#134) is a
+   separate question and does not gate beast work. **The exemption covers ONLY the original layer:
+   do not invent *reference* behaviour under cover of it** — the wire, CLI, TUI, and MCP behaviour
+   remain fully governed by §2. Today's evidence (50 sites where "not observed" quietly became "not
+   implemented") is exactly the conflation this rule forbids.
 
 > Legal caution, stated plainly: this is engineering guidance, not legal advice. If the
 > project's release posture matters commercially, have counsel review the provenance
@@ -372,9 +386,10 @@ previous one's acceptance passes (except where marked parallelizable).
    dreamteam GitLab** (see §10). Keeps the clean-room tree's history separate from the fork.
 2. **License** for the published project: dual MIT/Apache-2.0 (Rust convention) is my
    default — confirm.
-3. **How much of SAGE/beast is in scope for v1** vs deferred: the crown jewels are
-   high-value but heavy; a v1 that ships core CLI + MCP + peering + TUI, with beast/SAGE in
-   v2, may reach an open-source release far sooner.
+3. ~~**How much of SAGE/beast is in scope for v1** vs deferred~~ — **RESOLVED 2026-10-12:
+   beast / beast-sage is CORE.** Not deferrable, not optional, **in v1** (not "v2"). It is the only
+   part of Jack that is original work rather than a reimplementation, and it is **exempt from §2**
+   (see §2 rule 8). Operator ruling; full text in `docs/operator-decisions.md`.
 4. **Platform scope:** Linux-only for v1 (matches today's deployment), or invest in macOS/
    Windows sandbox backends now?
 5. **Who are the "two roles"** in practice — one model, two sessions? a human reviewer?
