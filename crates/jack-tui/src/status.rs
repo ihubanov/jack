@@ -4,6 +4,12 @@
 //! effort token **`● <level> · /effort`**. **§5 marks the rest NOT reproduced** — the model name,
 //! context usage, cost, and the `/model` picker were not captured — so they are **held, not
 //! inferred** here.
+//!
+//! **Not drawn live (#145).** The token ends in **`/effort`**, a control that does not exist —
+//! there is no slash-command dispatch anywhere — so the interactive chrome stopped drawing it
+//! rather than advertise a feature the user cannot use. The widget is kept (and still matches its
+//! pinned string) for the moment `/effort` is implemented; the reference's `? for shortcuts` hint
+//! is dropped for the same reason.
 
 /// The pinned status-line effort token (§4): `● <level> · /effort`.
 ///

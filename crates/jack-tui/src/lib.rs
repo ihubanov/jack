@@ -87,21 +87,28 @@ pub enum StopReason {
     Error,
 }
 
-impl std::fmt::Display for StopReason {
-    /// The human-facing label — the **display mapping**, never the `Debug` form (#132). The
-    /// interactive status row renders this; before, it showed the literal `EndTurn` because it
-    /// used `format!("{stop_reason:?}")`. Labels match the observed `stream-json` `stop_reason`
-    /// vocabulary (`docs/spec/tui/stream-json.md` §4.3).
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let label = match self {
-            StopReason::EndTurn => "end_turn",
-            StopReason::MaxTokens => "max_tokens",
-            StopReason::StopSequence => "stop_sequence",
-            StopReason::ToolUse => "tool_use",
-            StopReason::Interrupted => "interrupted",
-            StopReason::Error => "error",
-        };
-        f.write_str(label)
+impl StopReason {
+    /// The footer text a terminal renderer may draw for this stop reason, or `None` when there is
+    /// **nothing worth saying** (#145).
+    ///
+    /// The wire vocabulary (`end_turn`, `max_tokens`, `tool_use`, …) is the `serde`/`stream-json`
+    /// spelling (`stream_json::stop_reason_str`) and must **never** be drawn as UI text: a user
+    /// does not read `end_turn`. #132 "fixed" the literal `EndTurn` by mapping it to a display
+    /// form — and the display form *was* the wire value, so the footer read `end_turn` and the
+    /// gate (which asserted the literal `EndTurn`) stayed green. There is deliberately **no**
+    /// `Display` impl now: the only way to a string is this method, whose `None` arms make the
+    /// normal case draw nothing at all (a finished turn needs no footer) and whose `Some` arms are
+    /// plain English, disjoint from every wire spelling.
+    #[must_use]
+    pub fn footer(&self) -> Option<&'static str> {
+        match self {
+            // A normal end of turn, and the non-terminal tool-use hand-off, say nothing.
+            StopReason::EndTurn | StopReason::ToolUse => None,
+            StopReason::MaxTokens => Some("output limit reached"),
+            StopReason::StopSequence => Some("halted early"),
+            StopReason::Interrupted => Some("cancelled"),
+            StopReason::Error => Some("failed"),
+        }
     }
 }
 
@@ -166,6 +173,19 @@ pub enum UiEvent {
     TurnStarted {
         /// The turn id.
         turn: TurnId,
+    },
+    /// The user's own submitted prompt, echoed back so the transcript can attribute it (#145).
+    ///
+    /// Before this, the transcript carried only the assistant's text: nothing marked who was
+    /// speaking, and the user's own turn never appeared. The interactive runner emits this once
+    /// per turn, **before** the assistant's reply, so a renderer can draw the user's turn with its
+    /// own attribution on a line of its own. A renderer must not satisfy attribution by merely
+    /// falling back to the raw prompt text: the model may quote that text back in its reply.
+    UserTurn {
+        /// The turn this belongs to.
+        turn: TurnId,
+        /// The prompt text the user submitted.
+        text: String,
     },
     /// A chunk of streamed assistant text. Zero or more per turn.
     AssistantTextDelta {
