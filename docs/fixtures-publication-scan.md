@@ -18,9 +18,9 @@ string, excluded).
 
 | File | Item | Severity |
 |---|---|---|
-| `ops/jack_ops.py:16,36` | **internal hostname** `gl-dcnf-rwn.infosec-consult.com` (API base URL + a match) | **high** |
-| `JACK_REWRITE_PLAN.md:577` | internal hostname `gl-dcnf-rwn.infosec-consult.com` (+ `.infosec-consult.com`) | **high** |
-| `.gitlab-ci.yml:19` | `NO_PROXY="…,.infosec-consult.com"` — internal domain | **high** |
+| `ops/jack_ops.py:16,36` | **internal hostname** `<internal-gitlab-host>` (API base URL + a match) | **high** |
+| `JACK_REWRITE_PLAN.md:577` | internal hostname `<internal-gitlab-host>` (+ `<internal-domain>`) | **high** |
+| `.gitlab-ci.yml:19` | `NO_PROXY="…,<internal-domain>"` — internal domain | **high** |
 | `JACK_REWRITE_PLAN.md:587` | internal proxy IP `172.30.40.254:3128` | **high** |
 | `ops/shift-log.md:278` | internal gateway IP `172.30.40.9:9510` | med |
 | `conformance/tools/wire_capture_proxy.py:10,16`, `m5_gate.sh:18,27` | internal gateway IP `172.30.40.9` (defaults) | med |
@@ -46,8 +46,8 @@ shipped in the repo.
 
 ## Remediation (before publication)
 
-- **Internal hostname / IP (the real blockers).** Redact `gl-dcnf-rwn.infosec-consult.com` →
-  `<gitlab-host>` in `ops/jack_ops.py` + `JACK_REWRITE_PLAN.md`; drop `.infosec-consult.com` from
+- **Internal hostname / IP (the real blockers).** Redact `<internal-gitlab-host>` →
+  `<gitlab-host>` in `ops/jack_ops.py` + `JACK_REWRITE_PLAN.md`; drop `<internal-domain>` from
   `NO_PROXY` in `.gitlab-ci.yml` (use `$CI_SERVER_HOST` only); `172.30.40.254:3128` →
   `<ci-egress-proxy>`; `172.30.40.9` → `<gateway>` in the scripts'd defaults and fixture oracles.
 - **Local absolute paths.** Replace `/media/data/fun-noSync/…` and `/home/sniffski/…` with portable
@@ -99,7 +99,7 @@ dispositioned below. One owner per file (jack-core takes the architect-owned non
 
 ### JACK-CORE / ARCHITECT-owned (separate half — do not edit .gitlab-ci.yml)
 - `ops/jack_ops.py` (internal hostname), `ops/shift-log.md` (path + IP), `JACK_REWRITE_PLAN.md`
-  (hostname + proxy IP `172.30.40.254:3128`), `.gitlab-ci.yml` (`.infosec-consult.com` in `NO_PROXY`).
+  (hostname + proxy IP `172.30.40.254:3128`), `.gitlab-ci.yml` (`<internal-domain>` in `NO_PROXY`).
   jack-core rebases !137 and takes these; the architect merges that half.
 
 ### MINE — REDACTED (this branch)

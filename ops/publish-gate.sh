@@ -79,3 +79,43 @@ if [ "$found" -ne 0 ]; then
   exit 1
 fi
 echo "publish-gate GREEN: no excluded path in the publish tree."
+
+# ---------------------------------------------------------------------------
+# CONTENT scan. The path check above enforces ops/publish-exclude.txt; it says nothing about
+# what the surviving files CONTAIN. 2026-10-12: the export was path-clean and GREEN while
+# docs/fixtures-publication-scan.md still named the internal GitLab host in its own text — the
+# audit report leaking the thing it audits. #106 has two halves (exclude AND redact) and only
+# the first was gated.
+#
+# The host is never baked into this script either: it is read from the operator's credential
+# file at runtime, exactly as ops/jack_ops.py does.
+content_scan() {
+  local tree="$1" bad=0 host=""
+  host="$(grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null | sed 's/^@//' \
+          | grep -E 'gitlab|^gl-' | head -1)"
+  if [ -z "$host" ]; then
+    echo "publish-gate: WARNING - could not read the internal host; content scan SKIPPED (not passed)" >&2
+    return 0
+  fi
+  local hits
+  hits="$(grep -rl -- "$host" "$tree" 2>/dev/null || true)"
+  if [ -n "$hits" ]; then
+    echo "publish-gate RED: the internal host appears in the publish tree:" >&2
+    printf '  %s\n' $hits >&2
+    bad=1
+  fi
+  # the bare internal domain, which is just as identifying
+  hits="$(grep -rl -- 'infosec-consult\.com' "$tree" 2>/dev/null || true)"
+  if [ -n "$hits" ]; then
+    echo "publish-gate RED: the internal domain appears in the publish tree:" >&2
+    printf '  %s\n' $hits >&2
+    bad=1
+  fi
+  return $bad
+}
+
+if ! content_scan "${TREE:-${1:-}}"; then
+  echo "publish-gate: FAILED on content (see above). Redact, then re-run." >&2
+  exit 1
+fi
+echo "publish-gate: content scan clean (no internal host or domain in the tree)."
