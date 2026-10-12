@@ -154,6 +154,7 @@ the item was previously *held by §2* (all beast items were) — under the rulin
 - **Today:** per-task `reflect` submission exists; the **aggregate/ratchet computation** is not
   reproduced (`sage-client.md` §4; banner `BEAST_SAGE_TELEMETRY`).
 - **Cost:** large — a scoring model over the fitness journal.
+- **Depends on:** R3 (a wired reflection is the journal this aggregates); a scoring-model design.
 
 #### R9. **Verification agents / cross-model judge / parallel workers / thinking**
 - **Capability:** the verification overlay, Stop gate, judge, up-to-5 parallel workers, and thinking
@@ -162,6 +163,7 @@ the item was previously *held by §2* (all beast items were) — under the rulin
   `BEAST_SAGE_MAX_PARALLEL_AGENTS`, `BEAST_SAGE_THINK`); the master switch `--no-beast-sage` has no
   Jack equivalent.
 - **Cost:** very large, and largely orthogonal to the memory loop; a separate milestone if pursued.
+- **Depends on:** little in tiers A/B — orthogonal. Each feature needs its own semantics decided.
 
 #### R10. **Vision / document bridges**
 - **Capability:** a PDF read yields extracted text; an image is captioned for a text-only model.
