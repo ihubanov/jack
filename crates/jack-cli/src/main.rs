@@ -183,15 +183,17 @@ struct Cli {
     #[arg(long = "permission-mode", value_name = "mode")]
     permission_mode: Option<String>,
 
-    /// Bypass all permission checks (docs/spec/core/cli-surface.md §3). The observed flag the
-    /// M7 gate launches with; when set, the engine is allow-all even if `JACK_PERM_DENY` is set.
-    #[arg(long = "dangerously-skip-permissions", action = ArgAction::SetTrue)]
-    dangerously_skip_permissions: bool,
+    /// Bypass all permission checks (docs/spec/core/cli-surface.md §3). Jack's OWN flag — an
+    /// operator-ruled divergence from the reference's `--dangerously-skip-permissions` (REMOVED,
+    /// not aliased: docs/operator-decisions.md, 2026-10-12). When set, the engine is allow-all
+    /// even if `JACK_PERM_DENY` is set.
+    #[arg(long = "no-guardrails", action = ArgAction::SetTrue)]
+    no_guardrails: bool,
 
     /// Enable bypassing all permission checks as an available option, without it being enabled
     /// by default (§3). Accepted; it does not itself bypass checks.
-    #[arg(long = "allow-dangerously-skip-permissions", action = ArgAction::SetTrue)]
-    allow_dangerously_skip_permissions: bool,
+    #[arg(long = "allow-no-guardrails", action = ArgAction::SetTrue)]
+    allow_no_guardrails: bool,
 
     /// Continue the most recent conversation in the current directory.
     #[arg(short = 'c', long = "continue", action = ArgAction::SetTrue)]
@@ -325,10 +327,10 @@ async fn run(cli: Cli) -> ExitCode {
     let model = cli.model.clone();
     let mcp_config = cli.mcp_config.clone();
     let permission_mode = cli.permission_mode.clone();
-    // `--dangerously-skip-permissions` (§3) bypasses the engine for the run; the M7 gate
-    // launches a session with it.
-    let skip_permissions = cli.dangerously_skip_permissions;
-    let _ = cli.allow_dangerously_skip_permissions;
+    // `--no-guardrails` (§3) bypasses the engine for the run (Jack's own flag; the reference's
+    // `--dangerously-skip-permissions` is REMOVED per docs/operator-decisions.md).
+    let skip_permissions = cli.no_guardrails;
+    let _ = cli.allow_no_guardrails;
 
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional

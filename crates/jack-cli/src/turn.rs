@@ -783,9 +783,9 @@ impl ToolRunner for PermittedRunner {
 /// (`docs/spec/perm/permission-model.md`): the call surfaces as a `tool_result` with
 /// `is_error: true`, and the tool never executes.
 ///
-/// `skip_permissions` (`--dangerously-skip-permissions`, §3) short-circuits to allow-all.
+/// `skip_permissions` (Jack's own `--no-guardrails`, §3) short-circuits to allow-all.
 pub(crate) fn engine_from_env(skip_permissions: bool) -> RulesEngine {
-    // `--dangerously-skip-permissions` bypasses every check, including `JACK_PERM_DENY`
+    // `--no-guardrails` bypasses every check, including `JACK_PERM_DENY`
     // (docs/spec/core/cli-surface.md §3: "Bypass all permission checks").
     if skip_permissions {
         return RulesEngine::allow_all();
@@ -831,7 +831,7 @@ mod engine_tests {
         }
     }
 
-    /// `--dangerously-skip-permissions` is allow-all, overriding `JACK_PERM_DENY` (§3: "Bypass
+    /// `--no-guardrails` is allow-all, overriding `JACK_PERM_DENY` (§3: "Bypass
     /// all permission checks"). Without the flag, the deny from the environment is in force.
     #[tokio::test]
     async fn skip_permissions_overrides_jack_perm_deny() {

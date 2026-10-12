@@ -129,20 +129,30 @@ fn valid_output_formats_are_accepted_by_the_parser() {
 }
 
 #[test]
-fn dangerously_skip_permissions_is_an_accepted_flag() {
-    // §3: the M7 gate launches a session with `--dangerously-skip-permissions`. It must parse
-    // (the turn then needs a provider, which the gated build may not have).
-    for flag in [
-        "--dangerously-skip-permissions",
-        "--allow-dangerously-skip-permissions",
-    ] {
+fn no_guardrails_is_an_accepted_flag() {
+    // §3: Jack's OWN flag (operator ruling 2026-10-12, docs/operator-decisions.md) — the
+    // reference's `--dangerously-skip-permissions` is REMOVED, not aliased. Both new names must
+    // parse (the turn then needs a provider, which the gated build may not have).
+    for flag in ["--no-guardrails", "--allow-no-guardrails"] {
         let (_, _, stderr) = run(&[flag, "-p", "hi"]);
         assert!(!stderr.contains("unknown option"), "{flag}: {stderr:?}");
     }
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, Some(0));
     assert!(
-        stdout.contains("--dangerously-skip-permissions"),
+        stdout.contains("--no-guardrails"),
         "the flag is visible in help (§3): {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("dangerously-skip-permissions"),
+        "the removed reference flag must not appear in help: {stdout:?}"
+    );
+
+    // Removal, not aliasing: the OLD reference flag is now an unknown argument (non-zero exit).
+    let (code, _, stderr) = run(&["--dangerously-skip-permissions", "-p", "hi"]);
+    assert_ne!(code, Some(0), "the removed flag must be rejected, not accepted");
+    assert!(
+        stderr.contains("--dangerously-skip-permissions"),
+        "the unknown-argument error should name the rejected flag: {stderr:?}"
     );
 }
