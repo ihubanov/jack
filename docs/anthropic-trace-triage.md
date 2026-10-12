@@ -85,9 +85,11 @@ onto `jack_config::first_set` (JACK_* first) by **#127**, and two also feed **#1
 | `crates/jack-cli/src/dump.rs` | **change** | `:70` `env::var("CLAUDE_CONFIG_DIR")` as a *primary* config-dir read → #127. |
 | `crates/jack-core/src/session.rs` | **change** | `:113` `env::var("CLAUDE_CONFIG_DIR")` as a *primary* config-dir read → #127. |
 
-Plus the **identity vacuum** (#129): Jack sends `system: null` and inherits whatever the model
-believes it is. This is an *absence*, not a string — it appears in **no** file in this inventory.
-Searching for the sentence finds nothing; that is the defect.
+Plus the **identity vacuum** (#129): Jack ships no system prompt and inherits whatever the model
+believes it is. Two observations, same defect, different artifacts: the operator's 2026-10-12
+capture read `"system": null`, while Jack's own `encode_request` omits the key entirely (it cannot
+write `null`) — see `docs/spec/core/system-prompt.md` §3. This is an *absence*, not a string — it
+appears in **no** file in this inventory. Searching for the sentence finds nothing; that is the defect.
 
 ### Keep — wire protocol / adapter (load-bearing; renaming breaks every turn)
 
