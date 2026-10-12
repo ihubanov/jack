@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# Docs gate (#137): the plan of record and the README must PRESENT beast/beast-sage as CORE.
+# Docs gate (#137, #144): the plan of record and the README must PRESENT Jack's ruled shape.
 #
 #   ops/docs-gate.sh [root]        # check a tree (default: this repo root)
 #   ops/docs-gate.sh --self-test   # prove each check FAILS on a tree that violates it
 #
 # WHY. A documentation change is only evidence if it is checkable — "someone read it" is not a
-# gate (plan §6.4.1). Operator ruling 2026-10-12: beast / beast-sage is CORE of Jack, not
-# deferrable, and ships (docs/operator-decisions.md). Before this gate the plan still carried the
-# scope question as OPEN at §9 and the README did not mention the layer at all. This makes both
-# properties mechanical:
+# gate (plan §6.4.1). Four operator rulings landed 2026-10-12 (docs/operator-decisions.md) that the
+# plan did not reflect; each is now a mechanical check:
 #
 #   1. README.md mentions the beast/SAGE layer — a reader can tell Jack has a memory/learning layer
 #      at all. (Failed on the pre-#137 tree: zero mentions.)
@@ -17,6 +15,13 @@
 #      A line that names beast/SAGE with a deferral token (deferred / in scope for v1 / in v2)
 #      FAILS unless the same line is struck through or marked RESOLVED. (Failed on the pre-#137
 #      tree: §9 item 3 offered "beast/SAGE in v2".)
+#   4. JACK_REWRITE_PLAN.md names the **free-lead property** (#144) — the main agent stays free
+#      while orchestrating background teammates. (Failed before #144: absent.)
+#   5. JACK_REWRITE_PLAN.md names Jack as a **fleet runtime** (#144) — a conductor drives a
+#      workspace of role-scoped sessions, one per tab. (Failed before #144: absent.)
+#   6. §2 carries the **divergence clause** (#144): Jack's own CLI/UX surface may diverge from the
+#      reference only by a recorded operator ruling, never on a session's own judgement. (Failed
+#      before #144: §2 reproduced observed behaviour only, with no clause.)
 #
 # A check you can only ever see pass is a claim, not a gate: `--self-test` runs every check against
 # a tree built to violate it and proves the RED.
@@ -56,8 +61,31 @@ check_tree() {
     fails=$((fails + 1))
   fi
 
+  # 4. The plan names the FREE-LEAD property (#144) — a first-class product requirement, not a
+  #    subagents row.
+  if [ -f "$plan" ] && ! grep -qiE 'free lead|main agent stays free' "$plan"; then
+    echo "FAIL: JACK_REWRITE_PLAN.md does not name the free-lead property (#144)." >&2
+    fails=$((fails + 1))
+  fi
+
+  # 5. The plan names Jack as a FLEET RUNTIME (#144), gaps referenced (#140/#142).
+  if [ -f "$plan" ] && ! grep -qiE 'fleet runtime' "$plan"; then
+    echo "FAIL: JACK_REWRITE_PLAN.md does not name Jack as a fleet runtime (#144)." >&2
+    fails=$((fails + 1))
+  fi
+
+  # 6. §2 carries the DIVERGENCE CLAUSE (#144): Jack's own surface may diverge by a recorded
+  #    operator ruling only, and never on a session's own judgement.
+  if [ -f "$plan" ]; then
+    if ! grep -qiE 'diverge' "$plan" || ! grep -qiE 'operator ruling' "$plan" \
+       || ! grep -qiE 'own judgement|own judgment' "$plan"; then
+      echo "FAIL: §2 carries no divergence clause — Jack's own CLI/UX surface diverges only by a recorded operator ruling (docs/operator-decisions.md), never on a session's own judgement (#144)." >&2
+      fails=$((fails + 1))
+    fi
+  fi
+
   if [ "$fails" -eq 0 ]; then
-    echo "docs-gate: PASS — README presents beast/SAGE; the plan asserts it CORE; no open deferral."
+    echo "docs-gate: PASS — README presents beast/SAGE; the plan asserts it CORE, names the free-lead property and the fleet runtime, carries the §2 divergence clause, and has no open deferral."
     return 0
   fi
   return 1
@@ -69,37 +97,36 @@ self_test() {
   ok()  { printf '  ok:   %s\n' "$1"; }
   bad() { printf '  FAIL: %s\n' "$1" >&2; fails=$((fails + 1)); }
 
-  # good tree: passes all three.
-  mkdir -p "$tmp/good"
-  printf 'Jack is a CLI. What makes it more than a reimplementation is beast / beast-sage.\n' > "$tmp/good/README.md"
-  { printf '| beast / beast-sage | **CORE — not deferrable** |\n'
-    printf '3. ~~How much of SAGE/beast is in scope for v1~~ — RESOLVED: beast is CORE.\n'; } > "$tmp/good/JACK_REWRITE_PLAN.md"
-  if check_tree "$tmp/good" >/dev/null 2>&1; then ok "good tree PASS"; else bad "good tree expected PASS"; fi
+  # Fixture components — a plan that satisfies all six checks, and trees that each drop one.
+  local readme='Jack is a CLI. What makes it more than a reimplementation is beast / beast-sage.'
+  local hi='| beast / beast-sage | **CORE — not deferrable** |'
+  local res='9. ~~How much of SAGE/beast is in scope for v1~~ — RESOLVED: beast is CORE.'
+  local res2='9. ~~How much of SAGE/beast is in scope for v1~~ — RESOLVED 2026-10-12.'
+  local free='The free lead: the main agent stays free while a team of teammates works in the background.'
+  local fleetvar='Jack as a fleet runtime: a conductor session drives role-scoped sessions, one per tab.'
+  local div='Jack owns surface may diverge from the reference by a recorded operator ruling only, never on its own judgement.'
+  mk(){ local d="$1"; shift; mkdir -p "$d"; printf '%s\n' "$readme" > "$d/README.md"; printf '%s\n' "$@" > "$d/JACK_REWRITE_PLAN.md"; }
+  red(){ local name="$1" tree="$2" want="$3"; if out="$(check_tree "$tree" 2>&1)"; then bad "$name expected RED"; else
+           printf '%s' "$out" | grep -q "$want" && ok "$name RED" || bad "$name wrong reason: $out"; fi; }
 
-  # check 1 RED: README silent on beast.
-  mkdir -p "$tmp/noreadme"; cp "$tmp/good/JACK_REWRITE_PLAN.md" "$tmp/noreadme/"
-  printf 'Jack is a CLI with no mention of the layer.\n' > "$tmp/noreadme/README.md"
-  if out="$(check_tree "$tmp/noreadme" 2>&1)"; then bad "check 1 expected RED"; else
-    printf '%s' "$out" | grep -q 'does not mention the beast' && ok "README-silent RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 1 wrong reason: $out"
-  fi
+  mk "$tmp/good" "$hi" "$res" "$free" "$fleetvar" "$div"
+  if check_tree "$tmp/good" >/dev/null 2>&1; then ok "good tree PASS"; else bad "good tree expected PASS: $(check_tree "$tmp/good" 2>&1)"; fi
 
-  # check 2 RED: plan does not assert CORE.
-  mkdir -p "$tmp/nocore"; cp "$tmp/good/README.md" "$tmp/nocore/"
-  printf '| beast / beast-sage | Crown jewel |\n' > "$tmp/nocore/JACK_REWRITE_PLAN.md"
-  if out="$(check_tree "$tmp/nocore" 2>&1)"; then bad "check 2 expected RED"; else
-    printf '%s' "$out" | grep -q 'does not assert beast/beast-sage is CORE' && ok "no-CORE RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 2 wrong reason: $out"
-  fi
-
-  # check 3 RED: an unresolved deferral line.
-  mkdir -p "$tmp/defer"; cp "$tmp/good/README.md" "$tmp/defer/"
-  { printf '| beast / beast-sage | **CORE** |\n'
-    printf '3. **How much of SAGE/beast is in scope for v1** vs deferred: ... beast/SAGE in v2.\n'; } > "$tmp/defer/JACK_REWRITE_PLAN.md"
-  if out="$(check_tree "$tmp/defer" 2>&1)"; then bad "check 3 expected RED"; else
-    printf '%s' "$out" | grep -q 'OPEN question' && ok "open-deferral RED — $(printf '%s' "$out" | grep -m1 FAIL)" || bad "check 3 wrong reason: $out"
-  fi
+  mk "$tmp/nb" "$hi" "$res" "$free" "$fleetvar" "$div"; printf 'no layer here\n' > "$tmp/nb/README.md"
+  red "check 1 README-silent" "$tmp/nb" 'does not mention the beast'
+  mk "$tmp/nc" "$res2" "$free" "$fleetvar" "$div"
+  red "check 2 no-CORE" "$tmp/nc" 'does not assert beast/beast-sage is CORE'
+  mk "$tmp/df" "$hi" '9. **How much of SAGE/beast is in scope for v1** vs deferred: beast/SAGE in v2.' "$free" "$fleetvar" "$div"
+  red "check 3 open-deferral" "$tmp/df" 'OPEN question'
+  mk "$tmp/nf" "$hi" "$res" "$fleetvar" "$div"
+  red "check 4 no-free-lead" "$tmp/nf" 'does not name the free-lead property'
+  mk "$tmp/nl" "$hi" "$res" "$free" "$div"
+  red "check 5 no-fleet" "$tmp/nl" 'does not name Jack as a fleet runtime'
+  mk "$tmp/nd" "$hi" "$res" "$free" "$fleetvar"
+  red "check 6 no-diverge" "$tmp/nd" 'no divergence clause'
 
   [ "$fails" -eq 0 ] || { echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; }
-  echo "SELF-TEST PASS: each of the three checks goes RED on a tree that violates it, GREEN on a clean one."
+  echo "SELF-TEST PASS: all six checks go RED on a tree that violates each, GREEN on a clean one."
 }
 
 case "${1:-}" in

@@ -93,13 +93,16 @@ provenance:
         exit 1
       fi
 
-# Docs gate (#137). A documentation change is only evidence if it is checkable — "someone read it"
-# is not a gate (plan §6.4.1). Operator ruling 2026-10-12: beast / beast-sage is CORE of Jack, not
-# deferrable, ships (docs/operator-decisions.md). CI runs `--self-test` FIRST, which proves each of
-# the three checks goes RED on a tree that violates it — then the live check: the README must
-# mention the beast/SAGE layer, the plan must assert it CORE, and the plan must carry NO open
-# question deferring it out of v1. Before #137 all three were red on main (README silent; §9 item 3
-# offered "beast/SAGE in v2"). Stdlib-only; no Cargo.toml guard.
+# Docs gate (#137, #144). A documentation change is only evidence if it is checkable — "someone
+# read it" is not a gate (plan §6.4.1). Four operator rulings landed 2026-10-12 that the plan did
+# not reflect (docs/operator-decisions.md). CI runs `--self-test` FIRST, which proves EACH of the
+# six checks goes RED on a tree that violates it — then the live check:
+#   #137 — the README mentions the beast/SAGE layer; the plan asserts it CORE; the plan carries no
+#          open question deferring it out of v1.
+#   #144 — the plan names the FREE-LEAD property and Jack as a FLEET RUNTIME, and §2 carries the
+#          DIVERGENCE clause (Jack's own surface diverges only by a recorded operator ruling).
+# On main before #137/#144 all of these were red (README silent; §9 offered "beast/SAGE in v2"; no
+# free-lead property; no fleet runtime; no divergence clause). Stdlib-only; no Cargo.toml guard.
 docs-gate:
   image: rust:1-bookworm
   stage: lint

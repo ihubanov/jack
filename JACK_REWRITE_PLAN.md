@@ -40,6 +40,29 @@ and a provider-agnostic core.
 5. **Fire the dev team** (§11) — Architect first, then the other four — once the board, CI,
    and plugin are in place.
 
+### Two product properties (operator requirement, 2026-10-12)
+
+First-class **product** requirements, not features to fold into a component row. Both are
+**fork-original**: §2 governs the inherited swarm primitives underneath, not the properties built on
+them (see §2 rules 8–9).
+
+- **The free lead.** Jack's **main agent stays free** — it keeps an uninterrupted conversation with
+  the user while it orchestrates a team of teammates working in the background. It dispatches, stays
+  responsive, and folds in only what a teammate chooses to report; it never goes away to run the
+  subtasks and never accumulates their transcripts. **This property is produced by a specific
+  layer** — auto-dispatch, idle/liveness reaping, and self-prune, with the SAGE-backed bus/board —
+  sitting on **inherited swarm primitives** (team-create, send-message, spawn, the in-process
+  runner). The two are **separable**: keep the primitives and drop the layer, and **the lead is no
+  longer free**. Re-deriving the swarm core *without* re-deriving the layer reproduces the
+  primitives and loses the one property that matters. Requirement stated here; spec detail in #141
+  (`docs/spec/agents/orchestration.md`).
+
+- **Jack as a fleet runtime.** Jack is the **runtime for multi-session fleets**: a **conductor**
+  session drives a workspace of **role-scoped** Jack sessions, **one per tab**. This is the pattern
+  used to build Jack itself, **generalised** — the fleet is a product capability, not a side-effect
+  of the dev setup. Its gaps are **tracked, not assumed**: **#140** (no reachable task channel) and
+  **#142** (no `--name`, no `--add-dir`).
+
 ---
 
 ## 1. Why this, and why not the rebrand
@@ -73,6 +96,12 @@ web/herdr UIs stay as thin consumers of the core).
 ## 2. Clean-room discipline (read this twice)
 
 This is the whole point. Getting it wrong means the rewrite is as encumbered as the fork.
+
+**What this section binds, and what it does not.** It binds Jack's **wire and contract** surface
+absolutely — the whole value of a wire format is that it *matches* (`/v1/messages`, SSE frames, the
+MCP handshake, the tool-output shapes). It binds Jack's **own CLI / user-facing surface** only until
+an **operator ruling to the contrary** is recorded — see rule 9. It never licenses a session to
+diverge on its **own** judgement.
 
 **Rules:**
 
@@ -128,6 +157,18 @@ This is the whole point. Getting it wrong means the rewrite is as encumbered as 
    do not invent *reference* behaviour under cover of it** — the wire, CLI, TUI, and MCP behaviour
    remain fully governed by §2. Today's evidence (50 sites where "not observed" quietly became "not
    implemented") is exactly the conflation this rule forbids.
+9. **Jack's OWN surface may diverge from the reference — by recorded operator ruling only.** This
+   section is about reproducing the *reference's* behaviour. It binds Jack absolutely on the **wire
+   formats, protocol shapes, and tool-output contracts** — the things whose value is that they match.
+   It does **not** bind Jack's **own CLI / UX surface**: where a reference behaviour is an artefact of
+   *its* branding or *its* UX choices, Jack's surface may be Jack's — **but only by an operator
+   ruling recorded in `docs/operator-decisions.md`**, with the affected conformance fixture updated
+   and a note saying why. **A session may NOT diverge on its own judgement**: "I think this should be
+   different" is not a ruling, and a divergence with no entry in the register is a **defect**, not a
+   decision. First instance: `--dangerously-skip-permissions` → `--no-guardrails` (#143); the
+   register is `docs/operator-decisions.md`. *Why:* the fixtures record what the **reference** does —
+   they are not a promise that Jack must do the same on its own surface — but the register is what
+   keeps "Jack's surface should be Jack's" from becoming "every session does whatever it likes".
 
 > Legal caution, stated plainly: this is engineering guidance, not legal advice. If the
 > project's release posture matters commercially, have counsel review the provenance
@@ -153,7 +194,7 @@ This is a **seed map** — Phase 0 (§7) produces the exhaustive, verified versi
 | Sessions | Transcript persistence (JSONL), resume/continue, history | Table-stakes |
 | Hooks | Lifecycle event hooks (command/prompt/agent/http) — used heavily by beast/beast-sage | Important |
 | Skills | Markdown-defined, progressive-disclosure capabilities | Important |
-| Subagents / teams | Spawned agents, teammate bus, SendMessage | Important |
+| Subagents / teams | The **swarm primitives** (spawn, teammate bus, SendMessage) — the *property* built on them, **the free lead**, is a first-class product requirement (§0; spec #141) | Important (primitives) / **Crown jewel (the property)** |
 | Peering | Cross-session messaging over unix domain sockets | **Crown jewel** |
 | herdr | Pane-socket UI stream (`herdr-agent-stream/1`) → web chat | **Crown jewel** |
 | beast / beast-sage | Behavioral harness + SAGE-backed learning layer (recall, fitness, curator) | **Crown jewel** |
