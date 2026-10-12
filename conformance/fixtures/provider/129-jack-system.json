@@ -1,6 +1,6 @@
 {
-  "captured_against_commit": "2dee5cb960f815f2bd071f624b6a18024a8c8c9d",
-  "captured_against_version": "jack 0.1.0 (cargo build -p jack-cli --features live-transport)",
+  "captured_against_commit": "0f2e8cbba965f5501649c332ef85df1fcd34d246",
+  "captured_against_version": "jack 0.1.0 (cargo build -p jack-cli --features live-transport; binary built from the fix commit 0f2e8cb's tree)",
   "oracle": "conformance/tools/capture_gateway.py (ANTHROPIC_BASE_URL=http://127.0.0.1:8788, jack -p 'who are you?')",
   "endpoint": {
     "method": "POST",
