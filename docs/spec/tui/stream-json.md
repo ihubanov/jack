@@ -107,6 +107,16 @@ Notes: `tools` lists **both** built-ins and every connected MCP tool (the `mcp__
 form). `plugins` entries carry `name`/`path`/`source`. `messaging_socket_path` was a path in the
 non-`--bare` run and `null` in `--bare`.
 
+**Absent vs empty — Jack's deliberate divergence (#155.2).** The reference always emits arrays.
+Jack emits **`null`** for a capability that is **absent / not implemented**, and **`[]`** for one
+that is **present but empty** (configured, nothing in it). The six capability lists (`tools`,
+`mcp_servers`, `slash_commands`, `agents`, `skills`, `plugins`) are `Option` in `SessionInit`:
+`Some([…])` = present (may be empty); `null` = not implemented here. This exists because a hardcoded
+`[]` made *"nothing configured"* indistinguishable from *"not implemented"* — a shipped product
+**under-reporting a feature it had** (`tools`), which is how the whole surface gap (#155) stayed
+invisible through green milestones. **A client MUST read `null` as "this build does not implement
+the subsystem", never as "empty".** Key names and order are unchanged (a `null` value keeps its key).
+
 ### 4.2 `assistant`
 
 ```

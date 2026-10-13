@@ -38,8 +38,15 @@ pub struct PluginRef {
 /// The `system`/`init` preamble — the first line of a `--print` stream.
 ///
 /// Field names, types and **serialization order** mirror the reference capture
-/// (`docs/spec/tui/stream-json.md` §4.1). `Jack` fills what it knows; unknowns are empty
-/// vectors / empty strings / `None` rather than invented values.
+/// (`docs/spec/tui/stream-json.md` §4.1).
+///
+/// **Absent vs empty (#155.2).** The six capability lists are `Option`:
+///   * `Some([...])` — the subsystem IS present; the list may be empty (configured, nothing in it);
+///   * `None`        — the subsystem is **absent / not implemented**, serialized as JSON `null`.
+///
+/// This is the fix for the defect that made the whole surface gap invisible: hardcoding `[]` let a
+/// client read *"nothing configured"* off a product that was in fact **under-reporting a feature it
+/// had** (`tools`). `[]` now means "present and empty"; `null` means "not implemented here".
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionInit {
     /// Always `"system"`.
@@ -51,17 +58,18 @@ pub struct SessionInit {
     pub cwd: String,
     /// Session id (uuid).
     pub session_id: String,
-    /// Available tool names (built-ins + `mcp__<server>__<tool>`).
-    pub tools: Vec<String>,
-    /// Connected MCP servers.
-    pub mcp_servers: Vec<McpServerStatus>,
+    /// Available tool names (built-ins + `mcp__<server>__<tool>`), or `None` if the tool
+    /// subsystem is absent. Jack HAS tools, so a real session sets `Some`.
+    pub tools: Option<Vec<String>>,
+    /// Connected MCP servers, or `None` if MCP is absent.
+    pub mcp_servers: Option<Vec<McpServerStatus>>,
     /// Active model id.
     pub model: String,
     /// Permission mode (reference shows `"bypassPermissions"`).
     #[serde(rename = "permissionMode")]
     pub permission_mode: String,
-    /// Slash-command names.
-    pub slash_commands: Vec<String>,
+    /// Slash-command names, or `None` if slash-command dispatch is absent (#134).
+    pub slash_commands: Option<Vec<String>>,
     /// API-key source (reference shows `"none"`).
     #[serde(rename = "apiKeySource")]
     pub api_key_source: String,
@@ -69,12 +77,12 @@ pub struct SessionInit {
     pub claude_code_version: String,
     /// Output style (reference shows `"default"`).
     pub output_style: String,
-    /// Agent names.
-    pub agents: Vec<String>,
-    /// Skill names.
-    pub skills: Vec<String>,
-    /// Loaded plugins.
-    pub plugins: Vec<PluginRef>,
+    /// Agent names, or `None` if the agent subsystem is absent.
+    pub agents: Option<Vec<String>>,
+    /// Skill names, or `None` if skills are absent.
+    pub skills: Option<Vec<String>>,
+    /// Loaded plugins, or `None` if plugins are absent (#155).
+    pub plugins: Option<Vec<PluginRef>>,
     /// Event uuid.
     pub uuid: String,
     /// Messaging socket path, or `None`.
@@ -97,17 +105,17 @@ impl SessionInit {
             subtype: "init",
             cwd: cwd.into(),
             session_id: session_id.into(),
-            tools: Vec::new(),
-            mcp_servers: Vec::new(),
+            tools: None,
+            mcp_servers: None,
             model: model.into(),
             permission_mode: "bypassPermissions".into(),
-            slash_commands: Vec::new(),
+            slash_commands: None,
             api_key_source: "none".into(),
             claude_code_version: format!("jack {}", env!("CARGO_PKG_VERSION")),
             output_style: "default".into(),
-            agents: Vec::new(),
-            skills: Vec::new(),
-            plugins: Vec::new(),
+            agents: None,
+            skills: None,
+            plugins: None,
             uuid: String::new(),
             messaging_socket_path: None,
             fast_mode_state: "off".into(),

@@ -536,7 +536,14 @@ fn emit_turn(
         prep.session_id.clone(),
         prep.model.clone(),
     );
-    init.tools = prep.tool_names.clone();
+    // Present subsystems report `Some(..)` (possibly empty = configured, nothing loaded); absent
+    // ones stay `None` = JSON `null` (#155.2). Jack demonstrably HAS tools — the false `[]` is the
+    // defect this fixes — and ships MCP and skills; it has NO plugin or agent subsystem and NO
+    // slash-command dispatch (#134), so those three stay `None` rather than a lying `[]`.
+    init.tools = Some(prep.tool_names.clone());
+    init.mcp_servers = Some(Vec::new());
+    init.skills = Some(Vec::new());
+    // init.slash_commands / init.agents / init.plugins remain None — genuinely ABSENT.
     init.permission_mode = permission_mode.to_string();
     init.uuid = next_event_id(seq);
     if let Ok(line) = stream_json::system_init(&init) {

@@ -412,3 +412,34 @@ public repo). So #112 is the upstream of the install story; #106 and #118 are in
 
 *Sources: the three issue threads (#106, #112, #118) and their notes. This brief is the single entry
 point; each issue links here.*
+
+---
+
+## Surface scope — three-bucket ruling (#155) — **RULED 2026-10-13: CORE 25 · NON-GOAL 15 · NEEDS-RULING 0**
+
+The reference CLI has **52 flags / 8 subcommands**; Jack has **21 / 0** — 32 flags and all 8
+subcommands missing (#155). Every missing item is sorted into CORE (**25**) / NON-GOAL (**15**) /
+NEEDS-RULING (**0**) in **`docs/surface-scope.md`**, ruled by the operator 2026-10-13. The items
+below are the **ruled deliberate non-goals**, one line of reason each — recorded here because an
+undocumented non-goal is indistinguishable from an oversight, which is exactly how this gap went
+unnoticed. The three former NEEDS-RULING items (`--messaging-socket-path`, `--strict-mcp-config`,
+`--include-partial-messages`) were ruled **CORE**.
+
+| item | reason |
+|---|---|
+| `auth`, `setup-token` | subscription auth for a hosted service; Jack talks to a local endpoint |
+| `install`, `update`/`upgrade` | drive the reference's native auto-updater; Jack ships a signed release tarball (#99/#100) |
+| `doctor` | health-checks that auto-updater — a subsystem Jack does not have |
+| `--chrome` / `--no-chrome` | vendor Claude-in-Chrome tie-in |
+| `--ide` | auto-connect to a vendor IDE extension |
+| `--tmux` | iTerm2/tmux pane integration (terminal-emulator-specific) |
+| `--from-pr` | resume a session linked to a hosted (GitHub) PR |
+| `--bare` | a "minimal mode" defined by skipping vendor subsystems Jack does not run |
+| `--betas` | Anthropic API beta headers |
+| `--file` | Anthropic file-API resource downloads |
+| `--max-budget-usd` | hosted-billing cost ceiling |
+| `--mcp-debug` | deprecated in the reference itself ("use `--debug` instead") |
+
+Three further items are **NEEDS-RULING** (`--messaging-socket-path`, `--strict-mcp-config`,
+`--include-partial-messages`); my lean is **CORE** for all three — argument in
+`docs/surface-scope.md`. If confirmed, CORE = 25 and nothing is left unplaced.
