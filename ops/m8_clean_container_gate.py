@@ -304,12 +304,18 @@ def run_self_test() -> int:
     # endpoint are BOTH hard failures -- the gate must never report PASS over a run that could
     # not have happened.
     expect_fail(lambda: resolve_endpoint({}), "an UNSET endpoint variable is rejected (A0)")
-    var, url = resolve_endpoint({"ANTHROPIC_BASE_URL": "http://gw.example:1234"})
-    check(var == "ANTHROPIC_BASE_URL" and url == "http://gw.example:1234",
-          "the endpoint resolves from ANTHROPIC_BASE_URL")
+    # The DISCRIMINATOR this gate rotted without (#181): the DELETED vendor name must NOT satisfy
+    # the endpoint. Before the fix this very self-test SET `ANTHROPIC_BASE_URL` and passed, so it
+    # proved the gate worked against a name the binary no longer reads — a positive-only control
+    # encoding the stale assumption. A gate handed only the stale name must BLOCK.
+    expect_fail(lambda: resolve_endpoint({"ANTHROPIC_BASE_URL": "http://stale.example:1"}),
+                "the DELETED ANTHROPIC_BASE_URL does NOT satisfy the endpoint (must block)")
+    var, url = resolve_endpoint({"JACK_BASE_URL": "http://gw.example:1234"})
+    check(var == "JACK_BASE_URL" and url == "http://gw.example:1234",
+          "the endpoint resolves from JACK_BASE_URL (the name the binary reads)")
     var2, _ = resolve_endpoint({"M8_GATEWAY_URL": "http://a:1",
-                                "ANTHROPIC_BASE_URL": "http://b:2"})
-    check(var2 == "M8_GATEWAY_URL", "M8_GATEWAY_URL takes precedence over ANTHROPIC_BASE_URL")
+                                "JACK_BASE_URL": "http://b:2"})
+    check(var2 == "M8_GATEWAY_URL", "M8_GATEWAY_URL takes precedence over JACK_BASE_URL")
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.bind(("127.0.0.1", 0))
@@ -416,7 +422,12 @@ def image_digest(engine: str, image: str) -> str:
 # hard FAIL, never a skip; and the nonce check (A5) makes a turn that never executed a FAIL too.
 # --------------------------------------------------------------------------------------
 
-ENDPOINT_VARS = ("M8_GATEWAY_URL", "ANTHROPIC_BASE_URL")
+# M8_GATEWAY_URL is the gate's OWN override; JACK_BASE_URL is the name the BINARY actually reads.
+# #153 deleted the ANTHROPIC_*/CLAUDE_* fallbacks (`BASE_URL_KEYS = ["JACK_BASE_URL"]`), so carrying
+# the vendor name here handed the container an endpoint the binary ignores — the one real `-p` turn
+# failed with "no base URL set", so the gate became UNRUNNABLE the moment #153 landed (#181). The
+# gate must carry the name the binary reads, not the name the reference used.
+ENDPOINT_VARS = ("M8_GATEWAY_URL", "JACK_BASE_URL")
 
 
 def resolve_endpoint(env: dict | None = None) -> tuple[str, str]:
@@ -427,7 +438,7 @@ def resolve_endpoint(env: dict | None = None) -> tuple[str, str]:
         if val:
             return var, val
     raise GateFail(
-        "no model endpoint: set M8_GATEWAY_URL or ANTHROPIC_BASE_URL to the gateway base URL. "
+        "no model endpoint: set M8_GATEWAY_URL or JACK_BASE_URL to the gateway base URL. "
         "Refusing to run a turn against an unset endpoint -- that would be a silent no-op, not a "
         "PASS"
     )
@@ -518,7 +529,7 @@ command -v jack > out/jack.path 2>&1
 jack --version > out/version.txt 2>&1
 
 # --- the turn needs a model endpoint; refuse a blank var (would be a silent no-op) -------
-[ -n "${ANTHROPIC_BASE_URL:-}" ] || { echo "ENDPOINT_UNSET" >&2; exit 31; }
+[ -n "${JACK_BASE_URL:-}" ] || { echo "ENDPOINT_UNSET" >&2; exit 31; }
 echo "endpoint_set=yes" > out/endpoint.txt
 jack -p "$PROMPT" > out/turn.txt 2> out/turn.err
 echo OK > out/ran
@@ -544,12 +555,15 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
     script.write_text(CONTAINER_SCRIPT)
 
     env_args = []
-    for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"):
+    # The keys the BINARY reads (#153 renamed them; `config::API_KEY_KEYS`/`MODEL_KEYS` are JACK_*).
+    # Passing the vendor names forwards nothing the binary looks at.
+    for key in ("JACK_API_KEY", "JACK_MODEL"):
         if key in os.environ:
             env_args += ["-e", f"{key}={os.environ[key]}"]
     # Always pass the endpoint we pre-flighted as reachable, never whatever happens to be in the
-    # ambient env -- the turn must talk to the endpoint this gate asserted (A0).
-    env_args += ["-e", f"ANTHROPIC_BASE_URL={gateway}"]
+    # ambient env -- the turn must talk to the endpoint this gate asserted (A0). The name MUST be
+    # the one `config::BASE_URL_KEYS` reads, or the turn inside the container finds no endpoint.
+    env_args += ["-e", f"JACK_BASE_URL={gateway}"]
 
     cmd = [
         engine, "run", "--rm", "--network", "host",
@@ -604,7 +618,7 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
     if "endpoint_set=yes" not in read("endpoint.txt"):
         raise GateFail(
             "container did not reach the turn with a set model endpoint "
-            "(ANTHROPIC_BASE_URL unset or blank inside the container)"
+            "(JACK_BASE_URL unset or blank inside the container)"
         )
 
     ran = read("ran")
@@ -723,7 +737,7 @@ def run_negative_control(args: argparse.Namespace) -> int:
     scratch = Path(tempfile.mkdtemp(prefix="m8-neg-"))
     artifact = build_negative_artifact(scratch)
     # The fake never contacts a gateway; use a dead one so the live gateway requirement is moot.
-    gateway = (os.environ.get("M8_GATEWAY_URL") or os.environ.get("ANTHROPIC_BASE_URL")
+    gateway = (os.environ.get("M8_GATEWAY_URL") or os.environ.get("JACK_BASE_URL")
                or "http://127.0.0.1:1")
     try:
         _execute_gate(args, artifact, gateway, scratch)
