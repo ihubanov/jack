@@ -300,13 +300,19 @@ fn parse_json_or_file(raw: &str) -> Result<Value, String> {
 
 /// `jack --dump-skills [--json]`.
 ///
-/// Account skills per load layer from the observed paths (skills-subagents-teams.md §1.1). A
-/// *skill* is a directory directly under a layer's `skills/`; its name is the directory name.
-/// Emits `{managed, user, project, counts:{managed,user,project}}` with `--json`.
+/// Account skills per load layer. The `bundled` layer is Jack's OWN, compiled into the binary
+/// (crate `jack-skills`, #176); `managed`/`user`/`project` come from the observed paths
+/// (skills-subagents-teams.md §1.1), where a *skill* is a directory directly under a layer's
+/// `skills/`. Emits `{bundled, managed, user, project, counts:{…}}` with `--json`.
 pub fn dump_skills(json_out: bool) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
+    // Jack's OWN compiled-in bundled skills (#176): always present, not read from any directory.
+    let bundled: Vec<String> = jack_skills::bundled_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let managed = skill_names(&jack_config::managed_content_dir().join("skills"));
     let user = skill_names(&ctx.config_home.join("skills"));
     let project = skill_names(
@@ -316,10 +322,12 @@ pub fn dump_skills(json_out: bool) -> ExitCode {
     );
 
     let value = json!({
+        "bundled": bundled,
         "managed": managed,
         "user": user,
         "project": project,
         "counts": {
+            "bundled": bundled.len(),
             "managed": managed.len(),
             "user": user.len(),
             "project": project.len(),
@@ -329,12 +337,14 @@ pub fn dump_skills(json_out: bool) -> ExitCode {
         println!("{value}");
     } else {
         println!(
-            "managed={} user={} project={}",
+            "bundled={} managed={} user={} project={}",
+            bundled.len(),
             managed.len(),
             user.len(),
             project.len()
         );
         for (source, names) in [
+            ("bundled", &bundled),
             ("managed", &managed),
             ("user", &user),
             ("project", &project),

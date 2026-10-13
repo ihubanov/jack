@@ -45,6 +45,9 @@ jack-provider = { path = "crates/jack-provider" }
 # The client-level egress guard (`egress`, #95). `jack-provider` depends on it to refuse the
 # denylist on the model/inference HTTP path (#102); it is a dep-light leaf (serde only).
 jack-sandbox = { path = "crates/jack-sandbox" }
+# The markdown skill loader (#67) + Jack's compiled-in **bundled** skills (#176). `jack-cli`
+# accounts the `bundled` layer in `--dump-skills`.
+jack-skills = { path = "crates/jack-skills" }
 jack-tools = { path = "crates/jack-tools" }
 # The `Ui` seam + ratatui renderer. `jack-cli` constructs `TuiUi` (via the `tui` feature) to
 # launch the interactive session; the trait itself is dep-light and always available.

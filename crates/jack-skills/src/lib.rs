@@ -39,9 +39,14 @@ use std::path::{Path, PathBuf};
 /// The filename every skill directory must contain.
 pub const SKILL_FILE: &str = "SKILL.md";
 
-/// Which layer a skill was loaded from (spec §1.1). Order is precedence: managed < user < project.
+mod bundled;
+
+/// Which layer a skill was loaded from (spec §1.1). Order is precedence: **bundled** < managed <
+/// user < project — a bundled skill is Jack's own, compiled in, and any user layer overrides it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkillSource {
+    /// Compiled into the binary (`crate::bundled`) — Jack's own shipped skills (#176).
+    Bundled,
     /// `/etc/jack/skills`.
     Managed,
     /// `<config-home>/skills`.
@@ -55,6 +60,7 @@ impl SkillSource {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            SkillSource::Bundled => "bundled",
             SkillSource::Managed => "managed",
             SkillSource::User => "user",
             SkillSource::Project => "project",
@@ -237,12 +243,35 @@ pub fn discover_root(root: &Path, source: SkillSource) -> SkillSet {
     set
 }
 
-/// Discover skills across the three layers, in precedence order (§1.1): `managed`, `user`,
-/// `project`. All are returned; the conflict rule for duplicate names is not established (§5),
-/// so the caller decides.
+/// Discover Jack's compiled-in **bundled** skills (#176): Jack's own, shipped in the binary, and
+/// overridable by any user layer. The body is parsed the same way a file's is, so frontmatter and
+/// name handling are identical.
+#[must_use]
+pub fn discover_bundled() -> SkillSet {
+    let mut set = SkillSet::default();
+    for b in bundled::BUNDLED {
+        let path = Path::new("<bundled>").join(b.name).join(SKILL_FILE);
+        set.skills
+            .push(parse(b.body, &path, SkillSource::Bundled, b.name));
+    }
+    set
+}
+
+/// The names of Jack's bundled skills, sorted — the surface `jack --dump-skills` accounts as the
+/// `bundled` layer.
+#[must_use]
+pub fn bundled_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = bundled::BUNDLED.iter().map(|b| b.name).collect();
+    names.sort_unstable();
+    names
+}
+
+/// Discover skills across the layers, in precedence order (§1.1): **bundled**, then `managed`,
+/// `user`, `project`. All are returned; the conflict rule for duplicate names is not established
+/// (§5), so the caller decides.
 #[must_use]
 pub fn discover_layers(managed: &Path, user: &Path, project: &Path) -> SkillSet {
-    let mut out = SkillSet::default();
+    let mut out = discover_bundled();
     for (root, source) in [
         (managed, SkillSource::Managed),
         (user, SkillSource::User),
@@ -379,5 +408,37 @@ mod tests {
         assert_eq!(set.summaries(), vec![("s1", "first")]);
         assert!(set.get("s1").unwrap().body.contains("SECRET BODY"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_skills_are_compiled_in() {
+        let set = discover_bundled();
+        let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["peers", "team"],
+            "the compiled-in bundled set (#176)"
+        );
+        assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
+        // each body parsed a non-empty name from its own frontmatter, and carries a body
+        assert!(set
+            .skills
+            .iter()
+            .all(|s| !s.name.is_empty() && !s.body.is_empty()));
+    }
+
+    #[test]
+    fn bundled_skills_load_at_lowest_precedence() {
+        // With every on-disk layer empty/absent, the bundled skills are still present.
+        let set = discover_layers(
+            Path::new("/nonexistent/managed"),
+            Path::new("/nonexistent/user"),
+            Path::new("/nonexistent/project"),
+        );
+        assert_eq!(set.count_from(SkillSource::Bundled), bundled_names().len());
+        assert!(set.count_from(SkillSource::Bundled) >= 2);
+        let mut names = bundled_names();
+        names.sort_unstable();
+        assert_eq!(names, vec!["peers", "team"]);
     }
 }
