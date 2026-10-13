@@ -1,6 +1,6 @@
 //! Hidden, test-only surfaces (#56, #70, #175): `jack --dump-config <key>`,
 //! `jack --dump-mcp [--json]`, `jack --dump-skills [--json]`, `jack --dump-hooks [--json]`,
-//! `jack --dump-session [--json]`, `jack --dump-tasks [--json]`, and `jack --tasks-roundtrip
+//! `jack --dump-session [--json]`, `jack --dump-tasks [--json]`, and `jack --tasks-sage-wins
 //! [--json]`.
 //!
 //! These are siblings of `--invoke-tool` (#46): absent from `--help`, present in the default
@@ -45,7 +45,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use jack_config::{read_layer, read_mcp_servers, resolve_config_home, SettingsLayers};
-use jack_tasks::TaskBoard;
 use serde_json::{json, Value};
 
 /// The cwd, config home, and resolved settings-layer paths every dump surface needs.
@@ -548,69 +547,106 @@ pub fn dump_tools(json_out: bool) -> ExitCode {
 
 /// `jack --dump-tasks [--json]` (#175).
 ///
-/// List the **on-disk task board** at `<config-home>/tasks` (`docs/spec/core/task-board.md` §1):
-/// one directory per entry, each with a `.lock` (empty) and a `.highwatermark` (a bare decimal).
-/// The board root comes from the ONE config-home resolver (via [`Context::config_home`]). With
-/// `--json` the whole board is one JSON value; otherwise one `id` per line. A missing board root
-/// is an **empty** board, not an error; an entry whose `.highwatermark` is present but not a
-/// canonical decimal is a harness error (exit 2), not a silent zero.
+/// Render the **SAGE-backed task board** (`docs/spec/core/task-board.md`): it asks SAGE
+/// (`sage_backlog`, #140's client) for the tasks and accounts them per `status`. There is **no
+/// local store** — SAGE is authoritative (operator ruling `143cabe`). The one local artefact is the
+/// non-authoritative pending-write journal under `<config-home>/tasks-journal`, which can only
+/// *add* a clearly-`pending` row and can never change a SAGE task's status.
+///
+/// **Empty vs broken is preserved:** a SAGE reply with zero tasks is an empty board (exit 0); a
+/// SAGE call that could not be made is **broken** (exit 2), never a silent empty board.
 pub fn dump_tasks(json_out: bool) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
-    let board = TaskBoard::new(&ctx.config_home);
-    let entries = match board.list() {
-        Ok(entries) => entries,
-        Err(err) => {
-            eprintln!(
-                "error: cannot read the task board at {}: {err}",
-                board.root().display()
-            );
+    let surface = crate::sage::SageSurface::for_session();
+    let backlog = match surface.backlog(&json!({})) {
+        jack_tools::Outcome::Ok {
+            data: Some(value), ..
+        } => value,
+        jack_tools::Outcome::Ok { data: None, .. } => Value::Array(Vec::new()),
+        jack_tools::Outcome::Error { message } => {
+            eprintln!("error: SAGE board is broken, not empty: {message}");
+            return ExitCode::from(2);
+        }
+        jack_tools::Outcome::Denied { reason } => {
+            eprintln!("error: SAGE board read was denied: {reason}");
             return ExitCode::from(2);
         }
     };
+    let sage = match jack_tasks::Board::from_sage_backlog(&backlog) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let journal = jack_tasks::Journal::new(&ctx.config_home);
+    let view = match jack_tasks::resolve_view(&sage, &journal) {
+        Ok(view) => view,
+        Err(err) => {
+            eprintln!("error: cannot read the tasks journal: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let counts = view.count_by_status();
     if json_out {
-        let items: Vec<Value> = entries
-            .iter()
-            .map(|e| {
-                json!({
-                    "id": e.id,
-                    "highwatermark": e.highwatermark,
-                    "locked": e.locked,
-                })
+        let row_json = |r: &jack_tasks::TaskRow| {
+            json!({
+                "id": r.id,
+                "content": r.content,
+                "status": r.status,
+                "domain": r.domain,
+                "pending": r.pending,
             })
-            .collect();
+        };
+        // `sage` is the raw authoritative board; `view` is the resolved view. The gate compares
+        // them and requires them to agree on every SAGE-known task (the direction under test).
+        let sage_rows: Vec<Value> = sage.rows().iter().map(row_json).collect();
+        let tasks: Vec<Value> = view.rows().iter().map(row_json).collect();
         let value = json!({
-            "board": board.root().to_string_lossy(),
-            "count": entries.len(),
-            "entries": items,
+            "source": "sage",
+            "count": view.rows().len(),
+            "pending": view.rows().iter().filter(|r| r.pending).count(),
+            "counts": {
+                "planned": counts.planned,
+                "in_progress": counts.in_progress,
+                "done": counts.done,
+                "dropped": counts.dropped,
+                "other": counts.other,
+            },
+            "sage": sage_rows,
+            "view": tasks,
         });
         println!("{value}");
     } else {
-        for e in &entries {
-            let hwm = e
-                .highwatermark
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "-".to_owned());
-            println!("{}\t{}\t{}", e.id, hwm, e.locked);
+        if view.rows().is_empty() {
+            println!("SAGE board: no tasks");
+        }
+        for r in view.rows() {
+            let mark = if r.pending {
+                " (pending, not in SAGE)"
+            } else {
+                ""
+            };
+            println!("{}\t{}\t{}{mark}", r.id, r.status, r.content);
         }
     }
     ExitCode::SUCCESS
 }
 
-/// `jack --tasks-roundtrip [--json]` (#175).
+/// `jack --tasks-sage-wins [--json]` (#175).
 ///
-/// A **self-contained** board read/write proof through the shipped binary: create a scratch board
-/// (never the operator's config home), write three entries with `.lock` + `.highwatermark`, read
-/// them back, and verify each `.lock` is empty and each `.highwatermark` round-trips byte-exactly
-/// (`docs/spec/core/task-board.md` §2/§3). Prints one step per line; exits non-zero if any
-/// invariant does not hold. Mirrors `--sage-board`: a round trip that needs no live node and no
-/// provider, so a CI artifact can prove the surface without touching real state.
-pub fn tasks_roundtrip(json_out: bool) -> ExitCode {
-    use std::fs;
-
+/// A **self-contained** proof of the board's one load-bearing direction: **SAGE wins on
+/// disagreement.** Builds a synthetic SAGE board (`t1` = `in_progress`), stages a *disagreeing*
+/// local journal entry (`t1` = `done`) plus a journal-only write SAGE does not know, resolves the
+/// view, and asserts that (a) `t1` still reads `in_progress` — the local file did **not** win — and
+/// (b) the journal-only write appears only as a `pending`, non-authoritative row. Prints one step
+/// per line; exits non-zero if SAGE did not win. Needs no live node and no provider, so a CI
+/// artifact can prove the direction without touching real state.
+pub fn tasks_sage_wins(json_out: bool) -> ExitCode {
     let scratch = std::env::temp_dir().join(format!(
-        "jack-tasks-roundtrip-{}-{}",
+        "jack-tasks-sage-wins-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -619,66 +655,57 @@ pub fn tasks_roundtrip(json_out: bool) -> ExitCode {
     ));
     let mut steps: Vec<String> = Vec::new();
     let mut ok = true;
-    let check = |name: &str, good: bool, steps: &mut Vec<String>, ok: &mut bool| {
+    let mut check = |name: String, good: bool| {
         steps.push(format!("{}: {name}", if good { "ok" } else { "FAIL" }));
         if !good {
-            *ok = false;
+            ok = false;
         }
     };
 
-    let board = TaskBoard::new(&scratch);
+    // The authoritative side: SAGE says t1 is in_progress.
+    let sage = match jack_tasks::Board::from_sage_backlog(&json!([
+        {"memory_id": "t1", "content": "a real task", "task_status": "in_progress"},
+    ])) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let journal = jack_tasks::Journal::new(&scratch);
+    // The competing local record: the journal wants t1 to be done.
+    let staged = journal
+        .stage("t1", "done")
+        .and_then(|()| journal.stage("idem-pending", "planned"));
     check(
-        "board rooted in a scratch dir",
-        board.root().starts_with(&scratch),
-        &mut steps,
-        &mut ok,
+        "journal staged a disagreeing write".to_string(),
+        staged.is_ok(),
     );
 
-    for (id, hwm) in [("t-1", 1u64), ("t-2", 2), ("t-3", 3)] {
-        let created = board
-            .create_entry(id)
-            .and_then(|_| board.set_highwatermark(id, hwm));
-        check(
-            &format!("create {id}"),
-            created.is_ok(),
-            &mut steps,
-            &mut ok,
-        );
-    }
-
-    // `.lock` is empty (0 bytes) — the observed shape (§3).
-    for id in ["t-1", "t-2", "t-3"] {
-        let empty = fs::metadata(board.lock_path(id))
-            .map(|m| m.len() == 0)
-            .unwrap_or(false);
-        check(&format!("{id} .lock is empty"), empty, &mut steps, &mut ok);
-    }
-
-    // The high-water mark round-trips, byte-exact and with NO trailing newline (§2).
-    for (id, hwm) in [("t-1", 1u64), ("t-2", 2), ("t-3", 3)] {
-        let read = board.read_highwatermark(id).ok().flatten();
-        check(
-            &format!("{id} .highwatermark == {hwm}"),
-            read == Some(hwm),
-            &mut steps,
-            &mut ok,
-        );
-        let raw = fs::read(board.highwatermark_path(id)).unwrap_or_default();
-        check(
-            &format!("{id} raw bytes == {:?}", hwm.to_string()),
-            raw == hwm.to_string().into_bytes(),
-            &mut steps,
-            &mut ok,
-        );
-    }
-
-    let _ = fs::remove_dir_all(&scratch);
+    let view = match jack_tasks::resolve_view(&sage, &journal) {
+        Ok(view) => view,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let t1 = view.get("t1").map(|r| r.status.clone()).unwrap_or_default();
+    check(
+        format!("SAGE wins: t1 reads `{t1}` (not the journal's `done`)"),
+        t1 == "in_progress",
+    );
+    check(
+        "SAGE's row is authoritative (not pending)".to_string(),
+        view.get("t1").map(|r| !r.pending).unwrap_or(false),
+    );
+    let pending_only = view.get("idem-pending").map(|r| r.pending).unwrap_or(false);
+    check(
+        "a journal-only write surfaces only as pending".to_string(),
+        pending_only,
+    );
 
     if json_out {
-        println!(
-            "{}",
-            json!({"board": scratch.to_string_lossy(), "ok": ok, "steps": steps})
-        );
+        println!("{}", json!({"ok": ok, "steps": steps, "t1_status": t1}));
     } else {
         for step in &steps {
             println!("{step}");

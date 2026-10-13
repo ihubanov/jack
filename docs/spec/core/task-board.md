@@ -1,133 +1,99 @@
-# Spec: Task board — the `tasks/<id>/` subsystem
+# Spec: Task board — SAGE-backed (the reference's on-disk `tasks/` shape is NOT reproduced)
 
-**Area:** `area::core` · **Issue:** #175 · **Status:** M0 observation
+**Area:** `area::core` · **Issue:** #175 · **Status:** RULED — operator ruling `143cabe`
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the reference's **on-disk artefacts** under a real, live config home
-(`~/.claude-local/tasks`, 62 entries on the operator's machine, observed 2026-10-12). No
-reference source was read (clean-room §2).
+**Observation oracle:** the reference's **on-disk artefacts** under a live config home
+(`~/.claude-local/tasks`, 62 entries, observed 2026-10-12). No reference source was read (§2).
 
-> Clean-room reference material. Every claim below cites an observation of files the reference
-> **wrote** — its shape on disk. Nothing here was inferred from source. Claims that the
-> artefacts alone cannot settle are marked **not established**.
-
----
-
-## 1. Where the board lives
-
-The board is a directory named `tasks` directly under the **config home** — the same home that
-holds `projects/` (session store, `docs/spec/session/session-store.md` §1) and `teams/` (teammate
-inboxes). Jack's home is resolved by the **one** resolver, `jack_config::resolve_config_home`
-(`JACK_CONFIG_DIR` else `~/.jack`, per operator ruling 1a37ce3 / #153); the board is
-`<config-home>/tasks` joined the same way `session.rs` joins `projects` and `team.rs` joins
-`teams`. **With one directory per board entry:**
-
-```
-<config-home>/
-  tasks/
-    <id>/                 # one directory per board entry
-      .lock               # lock file — see §3
-      .highwatermark      # a bare decimal integer — see §2
-    <id>/
-      …
-```
-
-**Observation T1 (the shape, 62 live entries):** listing `~/.claude-local/tasks` yields **62**
-directories. **All 62** contain a `.lock`. **58 of 62** contain a `.highwatermark` (the other
-four are discussed in §4). A majority are named by a canonical hyphenated UUID — **59** are
-8-4-4-4-12 hex; **3** are human slugs (`jack-tui-128`, `kai-contacts-drift-fix`,
-`map-fix-impl`). So the entry name is **not required to be a UUID**; UUID and slug forms both
-appear in the same directory. (The issue title says "`tasks/<uuid>`" — the observed reality is
-"`tasks/<id>`", where `id` is usually but not always a UUID.)
+> Clean-room reference material. §2 cites an observation of files the reference **wrote**. §1 and §3
+> record the **operator ruling** (`docs/operator-decisions.md`, 2026-10-13) that governs what Jack
+> builds. Everything is stated as *established* (observed) or *not established* (inference).
 
 ---
 
-## 2. `.highwatermark` — a bare decimal integer
+## 1. The ruling — SAGE is the single store
 
-`.highwatermark` is a small file whose entire content is one ASCII decimal integer, with **no
-trailing newline and no other bytes**. Across the 58 entries present:
+Operator ruling `143cabe` (`docs/operator-decisions.md`):
 
-- byte lengths are exactly the number of decimal digits (`1` byte for `1`…`9`, `2` bytes for
-  `10`…`51`), i.e. `od -c` shows no terminating `\n`;
-- values range **1 … 51**; there is no `0`; leading zeros were not observed.
+1. **One store: SAGE.** The task board is SAGE-backed. There is no second store doing the same job.
+2. **A task is never deleted.** A finished task moves by **status** (`planned` → `in_progress` →
+   `done`, or `dropped`); the record that a thing was planned, claimed, worked and finished is the
+   point of the board. SAGE not forgetting is a **designed property**, not a gap.
 
-**Observation T2 (content):** `od -c ~/.claude-local/tasks/<id>/.highwatermark` for the sampled
-entries prints only the digits, e.g. `0000000   5` → one byte `5`, and `0000000   1   5` → two
-bytes `15` (not three). Confirmed across all 58 files.
+The load-bearing test the ruling gives for any local artefact:
 
-**Interpretation (inference, not established):** the name and the monotonic range (a per-entry
-counter that only climbs) are consistent with a *high-water mark* — the largest value handed out
-so far, so a caller allocates `highwatermark + 1` next and never reuses an id. **Not
-established:** that this is its meaning. The four entries in §4 without the file, and one entry
-whose value is *lower* than the largest sibling id, are evidence against the naive reading that
-the file simply equals "the count" or "the max id".
+> If a local file can disagree with SAGE and **win**, it is a second store and it is wrong.
 
-**Not established:** who writes it, when (on first item vs. every item), and what a caller does
-with the value. Establishing that needs a live write observation, which was **not** performed
-(doing so would mutate the operator's real board; see §5).
+So a local file may be a **pending-write journal or cache only** — reconstructible from SAGE, never
+authoritative, never the thing a reader consults for truth. And there is **no delete path anywhere**.
+
+**#140** (the SAGE kanban client `sage_task`/`sage_backlog`/`sage_reflect`/`sage_turn`, wired in
+`jack-cli/src/sage.rs` and advertised through the tool set) is a **prerequisite**, not a sibling:
+Jack's board reads and advances tasks through that surface. #175 **builds on** it and does not
+reimplement it.
 
 ---
 
-## 3. `.lock` — an empty lock file
+## 2. The reference's on-disk shape (observed — kept as background, NOT reproduced)
 
-`.lock` is **always empty**: 0 bytes in all 62 entries (`stat -c%s` → `0`, uniformly).
+The reference keeps a board under `<config-home>/tasks`, **one directory per entry**; the M0
+observation of 62 live entries established:
 
-**Observation T3 (content):** every `.lock` is a zero-byte file. No pid, token, or JSON was ever
-observed in it.
+- `.lock`: present in 62/62, **always 0 bytes** (never a pid or token — inference: an advisory
+  `flock` target on a persistent file; **not established**).
+- `.highwatermark`: present in 58/62; a **bare ASCII decimal integer, no trailing newline, no
+  leading zeros**; values 1…51. Its *meaning* (allocation counter?) is **not established**.
+- Entry names need not be UUIDs: 59/62 canonical UUIDs, 3/62 slugs.
+- A **second, co-resident shape**: 5 directories carry numbered `N.json` item files; whether they
+  belong to this subsystem is **not established**.
 
-**Summary (inference, not established):** an empty file is the shape of a lock whose *existence*
-(and an advisory `flock`/`O_EXCL` on it) carries the mutual exclusion, not its *contents*. The
-mtime ordering is consistent with the file being created first: in every sampled entry the
-`.lock` mtime is `<=` the `.highwatermark` mtime (equal for at least one entry, `02895a22…`, whose
-two files share one timestamp — a single creation tick). **Not established:** the locking
-protocol (advisory `flock` vs. `O_EXCL` create vs. neither), the lock's lifetime, and whether a
-stale `.lock` is ever reclaimed.
-
----
-
-## 4. A second, co-resident shape (observed, **not modelled**)
-
-Five of the 62 directories carry numbered JSON item files (`1.json`, `2.json`, …) in addition to
-or instead of `.highwatermark`:
-
-| entry | `.lock` | `.highwatermark` | `N.json` items |
-|---|---|---|---|
-| `bfc807c4-…` | yes | **absent** | 1–5 |
-| `e62ccacd-…` | yes | **absent** | 1–4 |
-| `kai-contacts-drift-fix` | yes | **absent** | 1–3 |
-| `map-fix-impl` | yes | **absent** | 1–5 |
-| `9029c91f-…` | yes | `10` | `11.json` |
-
-**Observation T4:** the four directories with `N.json` items have **no** `.highwatermark`; the
-one directory that has both a `.highwatermark` (`10`) and an item (`11.json`) shows an item id
-(`11`) *above* its high-water mark (`10`) — which is why §2 refuses to read the file as "the max
-id". A `1.json` sample carries `{ "id", "subject", "description", "activeForm", … }`.
-
-**Not established:** whether this JSON-item shape is the *same* feature as the
-`.lock`/`.highwatermark` directories or a **different subsystem that shares the `tasks/` name**.
-The two shapes do not co-occur cleanly (4 of 5 diverge), which favours "different subsystems",
-but that is an inference. **#175 deliberately models only the `.lock`/`.highwatermark` shape**
-(the issue's stated deliverable) and does **not** parse `N.json`.
+This is recorded because it is what the reference *does*. It is **not** what Jack reproduces.
 
 ---
 
-## 5. What this spec can and cannot support
+## 3. Decision — the on-disk shape is DROPPED (with reasons)
 
-- **Supports:** the board's *location* (`<config-home>/tasks`), its *unit* (one directory per
-  entry), the *existence* and *byte-content* of `.lock` (empty) and `.highwatermark` (bare
-  decimal, no newline), and the entry-name freedom (UUID or slug).
-- **Does not support (not established):** the *semantics* of `.highwatermark` (allocation
-  counter vs. something else), the *locking protocol*, the *write cadence*, and the relationship
-  of the `N.json` shape to this one. These need a controlled live write, which was declined here
-  to avoid mutating the operator's live board. Any Jack implementation of these points is Jack's
-  own design and must say so (see the crate docs).
+The ruling leaves the parity question open ("whether the reference's on-disk `tasks/<uuid>/` shape
+must still be reproduced for conformance parity at all — as opposed to dropped — is not settled;
+jack-core is to state which it chose and why"). **Jack chooses: NOT reproduced (dropped).**
+
+Reasons:
+
+1. **It is a store.** Reproducing `tasks/<id>/{.lock,.highwatermark}` as Jack's board is exactly the
+   second store the ruling forbids. A faithful reproduction is therefore not neutral — it is the
+   violation.
+2. **It is not a surface.** The shape is internal to the reference; the reference exposes no CLI
+   that reads or writes it (no `--dump-tasks`). Jack's observable board *surface* is the CLI
+   accounting (`--dump-tasks`) and the SAGE kanban tools (#140), both of which are preserved
+   without the on-disk layout.
+3. **Its semantics are not established.** Even taken as parity, the `.highwatermark` meaning and the
+   locking protocol are unobserved (§2), so a reproduction would be invention, not parity.
+
+What *is* preserved is the **surface** — the board accounting the CLI shows — sourced from SAGE.
 
 ---
 
-## 6. Jack's implementation
+## 4. What Jack implements
 
-`jack-tasks` (`crates/jack-tasks`) reproduces the **shape** — one directory per entry under
-`<config-home>/tasks`, an empty `.lock`, and a bare-decimal `.highwatermark` written with no
-trailing newline — and derives the board path from the **one** config-home resolver
-(`jack_config::resolve_config_home`), never a second constant (#153). Because §5 leaves the
-semantics unestablished, the crate documents the counter/lock behaviour it implements as **Jack's
-own design**, and offers a read surface (`jack --dump-tasks`).
+`jack-tasks` (`crates/jack-tasks`) — the **SAGE-backed board view**:
+
+- **The board is a view over SAGE.** `Board::from_sage_backlog` parses the `sage_backlog` payload
+  (#140's shape: `memory_id`, `content`, `task_status`, …) into rows; `count_by_status` accounts
+  them. There is **no local board store**.
+- **A non-authoritative journal** (`Journal`, `<config-home>/tasks-journal/journal.json`, resolved
+  through the **one** config-home resolver `jack_config::resolve_config_home`, #153). It records
+  *intent* (a staged write) so an offline/indeterminate SAGE write is not forgotten before it can
+  be reconciled — the idempotency problem the ruling names. It is never read as truth.
+- **SAGE wins on disagreement.** `resolve_view(sage, journal)` returns SAGE's rows verbatim; a
+  journal entry can **never** change a SAGE-known task's status; a journal-only write appears only
+  as a `pending` row. This is the property the gate `conformance/gates/task-board/` asserts.
+- **No delete.** No removal/cleanup verb exists in the production code (gate-scanned); a journal
+  entry that SAGE confirms is *reconciled* — a status transition in the journal, retained, never
+  taken away.
+
+CLI surface: `jack --dump-tasks [--json]` reads the board from SAGE (empty vs broken preserved:
+a SAGE call that cannot be made exits 2, never a silent empty board), and
+`jack --tasks-sage-wins [--json]` is a self-contained proof of the direction for the CI artifact.
+
+**Non-coverage:** the SAGE board itself is jack-beast's #147; the kanban tools are #140 (jack-tools).
+This spec covers only the view + journal that #175 adds on top.

@@ -1,181 +1,225 @@
 #!/usr/bin/env python3
 """Task-board gate (#175). Stdlib only; no Cargo, no network.
 
-The reference's board shape (docs/spec/core/task-board.md) is: one directory per entry under
-``<config-home>/tasks``, each with a ``.lock`` that is ALWAYS 0 bytes and a ``.highwatermark``
-that is a bare ASCII decimal integer with NO trailing newline and no leading zeros. That shape is
-the observer's claim; this gate is the machine check of it, over either an on-disk board or the
-shipped binary's round trip.
+Under the operator ruling (143cabe, docs/operator-decisions.md) **SAGE is the single task store**;
+the board is a *view* over SAGE, with at most a non-authoritative pending-write journal. So this
+gate's load-bearing check is not the on-disk shape (which a second store would pass happily) but the
+**DIRECTION**: on any disagreement, SAGE wins.
 
-  check.py --board DIR                 # validate an on-disk board; exit 1 on any violation
-  check.py --jack PATH                 # run `jack --tasks-roundtrip --json`; exit 1 unless ok
-  check.py --self-test                 # prove the checker DISTINGUISHES good from bad boards
+  check.py --dump FILE       # validate a `jack --dump-tasks --json` payload (view agrees with SAGE)
+  check.py --sage-wins A B   # A = raw SAGE rows JSON, B = view rows JSON; exit 1 unless SAGE wins
+  check.py --no-delete SRC   # scan a crate source file (non-test code) for a delete/cleanup verb
+  check.py --self-test       # prove EVERY check goes RED when it should (plan §6.4.1)
 
-A missing board root is an EMPTY board (nothing written yet), not a violation. A violating board
-is reported per-entry. The self-test is what makes this a gate and not a claim (plan §6.4.1): it
-makes the RED reachable on demand by perturbing the shape the checker compares against.
+A check only ever seen to pass is a claim, not a gate. `--self-test` makes each RED reachable by
+perturbing exactly what the check compares against.
 """
 import argparse
 import json
-import os
-import subprocess
+import re
 import sys
-import tempfile
+
+# A board verb that takes a task away. "dropped" is a STATUS (kept in the record); a delete is not.
+FORBIDDEN = ["delete", "remove", "prune", "forget", "purge", "wipe", "retain"]
 
 
-def check_board(root):
-    """Return (violations, entry_count). A missing root is an empty board, not a violation."""
+def _rows(value):
+    """Accept a list of rows, or an object carrying `sage`/`view`."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return value
+    raise ValueError("expected a JSON array of rows or an object with sage/view")
+
+
+def check_sage_wins(sage, view):
+    """Return violations. SAGE is authoritative: for every task SAGE knows, the view MUST show the
+    same status and MUST NOT mark it pending; a view row absent from SAGE MUST be pending."""
     violations = []
-    if not os.path.isdir(root):
-        return violations, 0
-    count = 0
-    for name in sorted(os.listdir(root)):
-        d = os.path.join(root, name)
-        if not os.path.isdir(d):
-            violations.append(f"{name}: not a directory")
+    v = {r.get("id"): r for r in view}
+    sage_ids = {s.get("id") for s in sage}
+    for s in sage:
+        r = v.get(s.get("id"))
+        if r is None:
+            violations.append(
+                f"{s.get('id')}: missing from the view — SAGE knows it, the view dropped it"
+            )
             continue
-        count += 1
-        lock = os.path.join(d, ".lock")
-        if not os.path.isfile(lock):
-            violations.append(f"{name}: missing .lock")
-        elif os.path.getsize(lock) != 0:
-            violations.append(f"{name}: .lock is not empty ({os.path.getsize(lock)} bytes)")
-        hwm = os.path.join(d, ".highwatermark")
-        if os.path.exists(hwm):
-            with open(hwm, "rb") as fh:
-                data = fh.read()
-            try:
-                s = data.decode("ascii")
-            except UnicodeDecodeError:
-                violations.append(f"{name}: .highwatermark is not ASCII: {data!r}")
-                continue
-            # A bare decimal: every byte a digit (a trailing newline is therefore NOT a digit),
-            # and non-canonical leading zeros rejected.
-            if not s.isdigit():
-                violations.append(f"{name}: .highwatermark is not a bare decimal integer: {data!r}")
-            elif len(s) > 1 and s[0] == "0":
-                violations.append(f"{name}: .highwatermark has a leading zero: {data!r}")
-    return violations, count
+        if r.get("pending"):
+            violations.append(
+                f"{s.get('id')}: a SAGE-known task shown as pending (view claims authority over SAGE)"
+            )
+        if r.get("status") != s.get("status"):
+            violations.append(
+                f"{s.get('id')}: view says {r.get('status')!r} but SAGE says {s.get('status')!r} — the local record WON"
+            )
+    for r in view:
+        if r.get("id") not in sage_ids and not r.get("pending"):
+            violations.append(
+                f"{r.get('id')}: a row absent from SAGE shown as authoritative (not pending) — a second store"
+            )
+    return violations
 
 
-def _write_entry(root, name, lock_bytes=b"", hwm=None):
-    d = os.path.join(root, name)
-    os.makedirs(d)
-    with open(os.path.join(d, ".lock"), "wb") as fh:
-        fh.write(lock_bytes)
-    if hwm is not None:
-        with open(os.path.join(d, ".highwatermark"), "wb") as fh:
-            fh.write(hwm)
+def _mask_comments(text):
+    """Blank out `//` and `/* */` comments, preserving newlines so line numbers stay accurate. A
+    delete path is executable code; prose that NAMES the rule (e.g. a doc comment saying "No delete
+    path") is not a violation."""
+    text = re.sub(
+        r"/\*.*?\*/",
+        lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+        text,
+        flags=re.S,
+    )
+    return re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), text)
 
 
-def self_test():
-    """Prove the checker goes GREEN on a faithful board and RED on each violation. Exit 1 if the
-    checker cannot distinguish (a check that cannot fail is not a gate)."""
-    tmp = tempfile.mkdtemp(prefix="jack-taskboard-gate-")
-    try:
-        good = os.path.join(tmp, "good")
-        _write_entry(good, "aaaaaaaa-0000-0000-0000-000000000001", hwm=b"1")
-        _write_entry(good, "aaaaaaaa-0000-0000-0000-000000000015", hwm=b"15")
-        _write_entry(good, "no-mark-entry")  # .lock only, no .highwatermark (observed §4)
+def check_no_delete(source_text):
+    """Return forbidden verbs found in the crate's production CODE (comments and the tests module
+    excluded). A delete path is a ruling violation wherever it lives."""
+    cut = source_text.find("#[cfg(test)]")
+    code = source_text[:cut] if cut != -1 else source_text
+    code = _mask_comments(code)
+    hits = []
+    for word in FORBIDDEN:
+        # Prefix match on a word boundary: catches `delete`, `delete_task`, `deleted`, `removes`.
+        for m in re.finditer(r"\b" + re.escape(word), code, re.IGNORECASE):
+            line = code.count("\n", 0, m.start()) + 1
+            hits.append(f"{word} (line {line})")
+    return hits
 
-        # A board whose entry has NO .highwatermark at all is still faithful (§4) — GREEN.
-        _write_entry(os.path.join(tmp, "empty-mark"), "e")
-        _write_entry(os.path.join(tmp, "badlock"), "e", lock_bytes=b"1234\n", hwm=b"9")
-        _write_entry(os.path.join(tmp, "nl"), "e", hwm=b"9\n")
-        _write_entry(os.path.join(tmp, "zero"), "e", hwm=b"007")
-        _write_entry(os.path.join(tmp, "nan"), "e", hwm=b"x")
 
-        cases = [
-            ("good board", good, False),
-            ("entry without a mark", os.path.join(tmp, "empty-mark"), False),
-            ("non-empty .lock", os.path.join(tmp, "badlock"), True),
-            ("mark with trailing newline", os.path.join(tmp, "nl"), True),
-            ("mark with leading zero", os.path.join(tmp, "zero"), True),
-            ("mark not a number", os.path.join(tmp, "nan"), True),
-        ]
+def _self_test():
+    failed = False
 
-        failed = False
-        for label, board, want_violation in cases:
-            violations, _count = check_board(board)
-            got_violation = bool(violations)
-            outcome = "RED" if got_violation else "GREEN"
-            expected = "RED" if want_violation else "GREEN"
-            verdict = "ok" if got_violation == want_violation else "MISMATCH"
-            if got_violation != want_violation:
-                failed = True
-            print(f"[self-test] {label:28s} -> {outcome:5s} (expected {expected}) {verdict}")
-            for v in violations:
-                print(f"              {v}")
-
-        # The negative control the gate exists for: a faithful board MUST be GREEN.
-        good_violations, good_count = check_board(good)
-        if good_violations or good_count != 3:
-            print(f"[self-test] FAIL: faithful board not GREEN/3 entries: {good_violations} ({good_count})")
+    # --- SAGE-wins: the direction under test ------------------------------------------------
+    sage = [{"id": "t1", "status": "in_progress"}]
+    good_view = [
+        {"id": "t1", "status": "in_progress", "pending": False},
+        {"id": "idem-x", "status": "planned", "pending": True},
+    ]
+    cases = [
+        ("faithful view (SAGE wins)", sage, good_view, False),
+        (
+            "local journal WON (view=done vs SAGE=in_progress)",
+            sage,
+            [{"id": "t1", "status": "done", "pending": False}],
+            True,
+        ),
+        ("SAGE task dropped from the view", sage, [], True),
+        (
+            "SAGE task marked pending (view claims authority)",
+            sage,
+            [{"id": "t1", "status": "in_progress", "pending": True}],
+            True,
+        ),
+        (
+            "journal-only row shown authoritative",
+            sage,
+            [
+                {"id": "t1", "status": "in_progress", "pending": False},
+                {"id": "idem-x", "status": "planned", "pending": False},
+            ],
+            True,
+        ),
+    ]
+    for label, s, v, want in cases:
+        got = bool(check_sage_wins(s, v))
+        verdict = "ok" if got == want else "MISMATCH"
+        if got != want:
             failed = True
-
-        if failed:
-            print("[self-test] FAIL: the checker could not distinguish a faithful board from a violating one")
-            return 1
-        print("[self-test] PASS: checker GREEN on a faithful board, RED on every violation")
-        return 0
-    finally:
-        import shutil
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-def run_jack(path):
-    """Run the shipped binary's board round trip and assert every step held."""
-    try:
-        out = subprocess.run(
-            [path, "--tasks-roundtrip", "--json"],
-            capture_output=True, text=True, timeout=60,
+        print(
+            f"[self-test] sage-wins: {label:52s} -> {'RED' if got else 'GREEN':5s} "
+            f"(want {'RED' if want else 'GREEN'}) {verdict}"
         )
-    except (OSError, subprocess.TimeoutExpired) as err:
-        print(f"FAIL: could not run {path} --tasks-roundtrip: {err}")
+
+    # --- no-delete: a clean source is GREEN; a planted verb is RED --------------------------
+    clean = "pub fn advance(id: &str, status: &str) { /* status only */ }\n"
+    planted = "pub fn delete_task(id: &str) {}\n"
+    if check_no_delete(clean):
+        print("[self-test] no-delete: clean source flagged — MISMATCH")
+        failed = True
+    else:
+        print("[self-test] no-delete: clean source -> GREEN (ok)")
+    hits = check_no_delete(planted)
+    if not hits:
+        print("[self-test] no-delete: planted `delete_task` NOT flagged — MISMATCH")
+        failed = True
+    else:
+        print(f"[self-test] no-delete: planted verb -> RED ({hits}) (ok)")
+
+    if failed:
+        print("[self-test] FAIL: a check did not go RED when it should")
         return 1
-    if out.returncode != 0:
-        print(f"FAIL: {path} --tasks-roundtrip exited {out.returncode}")
-        print(out.stdout)
-        print(out.stderr)
-        return 1
-    try:
-        payload = json.loads(out.stdout)
-    except json.JSONDecodeError as err:
-        print(f"FAIL: --tasks-roundtrip did not emit JSON: {err}\n{out.stdout}")
-        return 1
-    steps = payload.get("steps", [])
-    if not payload.get("ok") or not steps or any(s.startswith("FAIL") for s in steps):
-        print("FAIL: the round trip reported a failed invariant:")
-        for s in steps:
-            print(f"  {s}")
-        return 1
-    print(f"ok: {path} board round trip — {len(steps)} invariants held")
-    for s in steps:
-        print(f"  {s}")
+    print("[self-test] PASS: every check GREEN when it should be, RED when it should be")
     return 0
 
 
 def main():
     ap = argparse.ArgumentParser(description="Jack task-board gate (#175)")
     g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--board", metavar="DIR", help="validate an on-disk board directory")
-    g.add_argument("--jack", metavar="PATH", help="run the shipped binary's board round trip")
-    g.add_argument("--self-test", action="store_true", help="prove the checker distinguishes")
+    g.add_argument("--dump", metavar="FILE", help="a `jack --dump-tasks --json` payload")
+    g.add_argument(
+        "--sage-wins",
+        nargs=2,
+        metavar=("SAGE", "VIEW"),
+        help="two JSON files: raw SAGE rows and the resolved view rows",
+    )
+    g.add_argument(
+        "--no-delete", metavar="SRC", help="a crate source file to scan for delete verbs"
+    )
+    g.add_argument("--self-test", action="store_true", help="prove every check distinguishes")
     args = ap.parse_args()
 
     if args.self_test:
-        return self_test()
+        return _self_test()
 
-    if args.jack:
-        return run_jack(args.jack)
+    if args.no_delete:
+        try:
+            text = open(args.no_delete, encoding="utf-8").read()
+        except OSError as err:
+            print(f"FAIL: cannot read {args.no_delete}: {err}")
+            return 1
+        hits = check_no_delete(text)
+        if hits:
+            print(f"FAIL: {args.no_delete} carries a forbidden board verb in production code:")
+            for h in hits:
+                print(f"  {h}")
+            return 1
+        print(f"ok: {args.no_delete} has no delete/cleanup verb in production code")
+        return 0
 
-    violations, count = check_board(args.board)
+    if args.sage_wins:
+        try:
+            sage = _rows(json.load(open(args.sage_wins[0])))
+            view = _rows(json.load(open(args.sage_wins[1])))
+        except (OSError, ValueError, json.JSONDecodeError) as err:
+            print(f"FAIL: cannot read the JSON inputs: {err}")
+            return 1
+    else:  # --dump
+        try:
+            payload = json.load(open(args.dump))
+        except (OSError, json.JSONDecodeError) as err:
+            print(f"FAIL: cannot read {args.dump}: {err}")
+            return 1
+        if not isinstance(payload, dict) or "sage" not in payload or "view" not in payload:
+            print("FAIL: --dump payload must carry both `sage` and `view` arrays")
+            return 1
+        sage = _rows(payload.get("sage"))
+        view = _rows(payload.get("view"))
+
+    violations = check_sage_wins(sage, view)
     if violations:
-        print(f"FAIL: {args.board}: {len(violations)} violation(s) over {count} entr(ies)")
+        print(
+            f"FAIL: SAGE did not win on {len(violations)} point(s) — the board is not SAGE-authoritative:"
+        )
         for v in violations:
             print(f"  {v}")
         return 1
-    print(f"ok: {args.board}: {count} entr(ies), all .lock empty, all .highwatermark canonical")
+    print(
+        f"ok: SAGE wins — the view agrees with SAGE on all {len(sage)} SAGE-known task(s); "
+        f"{sum(1 for r in view if r.get('pending'))} journal-only row(s) marked pending"
+    )
     return 0
 
 
