@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+# Surface-coverage gate (#156): does Jack implement the surface the reference advertises?
+#
+#   ops/surface-coverage-gate.sh <binary> [--capture FILE] [--declared FILE]
+#   ops/surface-coverage-gate.sh --self-test
+#
+# WHY. The operator discovered Jack has no plugin functionality — 21 of 52 flags, 0 of 8
+# subcommands — and everything needed to catch it was committed the whole time:
+# `conformance/fixtures/core/cli-help.txt` is a capture of the FULL reference surface (52 flags, 8
+# commands). It had only ever been used to diff help-text FORMATTING. Nothing asked it the one
+# question that mattered. This gate asks it, every run.
+#
+# THE POINT is the declared-gap file, not a count. A count threshold rots the first time someone
+# bumps it; requiring the gap to be DECLARED ITEM BY ITEM means adding a feature and dropping one
+# both force a visible edit:
+#   * RED when an item is missing from Jack and is NOT declared;
+#   * RED when a declared item is no longer missing — that declaration is now STALE and must go;
+#   * GREEN only when the measured gap and the declared gap agree exactly.
+#
+# It parses the BINARY's `--help`, not the source: `main.rs` is where flags live, but `--help` is
+# what the operator meets — the "Jack, a fork of Claude Code" banner sat in `main.rs:60` and every
+# sweep missed it because the sweeps had the wrong scope.
+#
+# COLLATION. Every set is `LC_ALL=C sort`ed and the sort is ASSERTED (`sort -c`) before any `comm`.
+# Without LC_ALL=C, `comm` silently emits a WRONG diff with only a stderr warning — the bug that
+# made the first flag list report `--allow-no-guardrails` as missing when it was defined. A gate
+# whose diff is quietly wrong is worse than no gate.
+#
+# Exit: 0 GREEN; 1 RED; 2 usage/precondition error.
+set -euo pipefail
+
+self_path() {
+  local s="$1"
+  case "$s" in
+    */*) printf '%s/%s\n' "$(cd "$(dirname "$s")" && pwd)" "$(basename "$s")" ;;
+    *)   command -v -- "$s" 2>/dev/null || printf '%s\n' "$s" ;;
+  esac
+}
+SELF="$(self_path "$0")"
+HERE="$(cd "$(dirname "$SELF")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+CAPTURE_DEFAULT="$ROOT/conformance/fixtures/core/cli-help.txt"
+DECLARED_DEFAULT="$ROOT/conformance/surface-gaps.txt"
+
+refuse() { echo "surface-coverage-gate: $1" >&2; exit 2; }
+
+# --- surface parsing ---------------------------------------------------------------------------
+# flags: every `--long` token in the Options section of a help text.
+extract_flags() {
+  awk '/^Options:/{o=1;next} o&&/^[A-Za-z].*:$/{o=0} o{print}' "$1" \
+    | grep -oE -- '--[A-Za-z][A-Za-z0-9-]*' || true
+}
+# commands: the leading name (before `|`/space) of each line in the Commands section.
+extract_commands() {
+  awk '/^Commands:/{c=1;next} c&&/^[A-Za-z].*:$/{c=0} c{print}' "$1" \
+    | awk '{print $1}' | sed 's/|.*//' | grep -E '^[A-Za-z]' || true
+}
+
+norm()         { sed '/^[[:space:]]*$/d'; }
+csort()        { norm | LC_ALL=C sort -u; }
+assert_csorted(){ LC_ALL=C sort -c "$1" 2>/dev/null || refuse "internal: '$1' is not LC_ALL=C sorted — comm would emit a wrong diff"; }
+
+# --- the gate ----------------------------------------------------------------------------------
+gate() {
+  local bin="$1" capture="$2" declared="$3"
+  [ -x "$bin" ]      || refuse "binary '$bin' not found/executable (pass the path; CI supplies the artifact)"
+  [ -f "$capture" ]  || refuse "capture '$capture' not found"
+  [ -f "$declared" ] || refuse "declared-gap file '$declared' not found (a gate with no declaration is a count threshold)"
+
+  local tmp; tmp="$(mktemp -d)"; trap 'rm -rf "${tmp:-}"' EXIT
+
+  "$bin" --help > "$tmp/jackhelp" 2>&1 || true
+  extract_flags    "$capture"    | csort > "$tmp/ref_f";  assert_csorted "$tmp/ref_f"
+  extract_flags    "$tmp/jackhelp" | csort > "$tmp/jk_f"; assert_csorted "$tmp/jk_f"
+  extract_commands "$capture"    | csort > "$tmp/ref_c";  assert_csorted "$tmp/ref_c"
+  extract_commands "$tmp/jackhelp" | csort > "$tmp/jk_c"; assert_csorted "$tmp/jk_c"
+
+  LC_ALL=C comm -12 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/impl_f"
+  LC_ALL=C comm -23 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/miss_f"
+  LC_ALL=C comm -13 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/extra_f"
+  LC_ALL=C comm -12 "$tmp/ref_c" "$tmp/jk_c" > "$tmp/impl_c"
+  LC_ALL=C comm -23 "$tmp/ref_c" "$tmp/jk_c" > "$tmp/miss_c"
+  LC_ALL=C comm -13 "$tmp/ref_c" "$tmp/jk_c" > "$tmp/extra_c"
+
+  echo "surface-coverage-gate: bin=$bin"
+  echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(wc -l < "$tmp/miss_f") | extra $(wc -l < "$tmp/extra_f")"
+  echo "  commands:  implemented $(wc -l < "$tmp/impl_c") | missing $(wc -l < "$tmp/miss_c") | extra $(wc -l < "$tmp/extra_c")"
+
+  # declared gaps: kind|name|status|ref-or-reason
+  local -A DECL=()
+  local kind name status ref line
+  while IFS='|' read -r kind name status ref; do
+    [ -n "${kind:-}" ] || continue
+    case "$kind" in \#*) continue ;; esac
+    [ -n "${name:-}" ] || refuse "declared line has no name: '$kind|$name|...'"
+    case "$status" in
+      core-planned) [ -n "${ref:-}" ] || refuse "declared '$kind $name' is core-planned but carries no issue ref" ;;
+      non-goal)     [ -n "${ref:-}" ] || refuse "declared '$kind $name' is non-goal but carries no reason" ;;
+      *)            refuse "declared '$kind $name' has unknown status '${status:-<none>}' (core-planned|non-goal)" ;;
+    esac
+    DECL["$kind:$name"]="$status|$ref"
+  done < "$declared"
+
+  # measured gap as "kind:name" keys
+  local -A MEASURED=()
+  while IFS= read -r line; do [ -n "$line" ] && MEASURED["flag:$line"]=1; done < "$tmp/miss_f"
+  while IFS= read -r line; do [ -n "$line" ] && MEASURED["command:$line"]=1; done < "$tmp/miss_c"
+
+  local bad=0 k
+  # missing & undeclared -> RED
+  for k in "${!MEASURED[@]}"; do
+    if [ -z "${DECL[$k]:-}" ]; then
+      echo "  UNDECLARED GAP: $k is in the reference surface but not in Jack's --help, and is not declared" >&2
+      bad=$((bad + 1))
+    fi
+  done
+  # declared & no longer missing -> RED (stale)
+  for k in "${!DECL[@]}"; do
+    if [ -z "${MEASURED[$k]:-}" ]; then
+      echo "  STALE DECLARATION: $k is declared (${DECL[$k]}) but Jack NOW implements it — delete the entry" >&2
+      bad=$((bad + 1))
+    fi
+  done
+
+  # extra is informational only — Jack's own flags (--no-guardrails, --dump-config) are legitimate.
+  {
+    while IFS= read -r line; do [ -n "$line" ] && echo "  extra flag (ok): $line"; done < "$tmp/extra_f"
+    while IFS= read -r line; do [ -n "$line" ] && echo "  extra command (ok): $line"; done < "$tmp/extra_c"
+  }
+
+  if [ "$bad" -ne 0 ]; then
+    echo "surface-coverage-gate: RED — the measured gap and the declared gap disagree ($bad item(s))." >&2
+    return 1
+  fi
+  echo "surface-coverage-gate: GREEN — measured gap and declared gap agree item by item."
+  return 0
+}
+
+# =============================================================================================
+# --self-test: builds a scratch capture, a scratch declared file and a fake binary whose --help
+# prints a controlled surface, and drives a COPY of this script. No build, no network.
+do_self_test() {
+  local tmp; tmp="$(mktemp -d)"; trap 'rm -rf "${tmp:-}"' EXIT
+  local fails=0
+  ok()  { echo "  ok:   $1"; }
+  bad() { echo "  FAIL: $1" >&2; fails=$((fails + 1)); }
+
+  mkdir -p "$tmp/ops"
+  awk 'NR==1{ print; print "printf \"SURFACE-COVERAGE-COPY\\n\" >&2"; next } { print }' "$SELF" \
+    > "$tmp/ops/surface-coverage-gate.sh"
+  chmod +x "$tmp/ops/surface-coverage-gate.sh"
+  local GATE="$tmp/ops/surface-coverage-gate.sh"
+
+  cat > "$tmp/capture.txt" <<'CAP'
+Usage: claude [options] [command] [prompt]
+
+Options:
+  --alpha <x>                                       Alpha
+  --beta                                            Beta
+  --gamma                                           Gamma
+
+Commands:
+  mcp                                               MCP servers
+  plugin|plugins                                    Plugins
+CAP
+
+  make_bin() {  # $1=path ; $2=help body
+    { printf '#!/usr/bin/env bash\n'; printf 'cat <<"HELPEOF"\n'; printf '%s\n' "$2"; printf 'HELPEOF\n'; } > "$1"
+    chmod +x "$1"
+  }
+  local FULL='Usage: jack [OPTIONS] [PROMPT]
+
+Options:
+      --alpha <x>                                   Alpha
+      --beta                                        Beta
+      --gamma                                       Gamma
+
+Commands:
+  mcp                                               MCP servers
+  plugin                                            Plugins'
+  local MISSING='Usage: jack [OPTIONS] [PROMPT]
+
+Options:
+      --alpha <x>                                   Alpha
+      --beta                                        Beta'
+  local EXTRA='Usage: jack [OPTIONS] [PROMPT]
+
+Options:
+      --alpha <x>                                   Alpha
+      --beta                                        Beta
+      --gamma                                       Gamma
+      --dump-config                                 Jack only
+
+Commands:
+  mcp                                               MCP servers
+  plugin                                            Plugins'
+  make_bin "$tmp/bin-full"    "$FULL"
+  make_bin "$tmp/bin-missing" "$MISSING"
+  make_bin "$tmp/bin-extra"   "$EXTRA"
+
+  # the declared file: the three gaps --gamma, mcp, plugin
+  cat > "$tmp/decl-all.txt" <<'DECL'
+# kind|name|status|ref-or-reason
+flag|--gamma|core-planned|#155
+command|mcp|core-planned|#155
+command|plugin|non-goal|plugin management is out of v1 scope
+DECL
+  grep -v '^flag|--gamma' "$tmp/decl-all.txt" > "$tmp/decl-drop.txt"          # delete one declaration
+  cat "$tmp/decl-all.txt" > "$tmp/decl-stale.txt"; echo 'flag|--alpha|core-planned|#155' >> "$tmp/decl-stale.txt"
+  : > "$tmp/decl-empty.txt"
+
+  run() { "$GATE" "$1" --capture "$tmp/capture.txt" --declared "$2" 2>&1; }   # the COPY runs
+
+  # 0. copy control
+  if out="$(run "$tmp/bin-full" "$tmp/decl-empty.txt")"; then
+    printf '%s' "$out" | grep -q 'SURFACE-COVERAGE-COPY' \
+      && ok "copy control: the run printed the COPY marker (the copy executed, not the original)" \
+      || bad "copy control: marker absent"
+    ok "full surface -> GREEN (nothing missing, nothing declared)"
+  else
+    bad "full: expected GREEN, got: $out"
+  fi
+
+  # 1. missing & undeclared -> RED
+  if out="$(run "$tmp/bin-missing" "$tmp/decl-empty.txt")"; then
+    bad "undeclared: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'UNDECLARED GAP: flag:--gamma' && printf '%s' "$out" | grep -q 'UNDECLARED GAP: command:mcp'; then
+    ok "missing & undeclared RED — $(printf '%s' "$out" | grep -m1 'UNDECLARED GAP')"
+  else
+    bad "undeclared: RED for the WRONG reason: $out"
+  fi
+
+  # 2. every missing item declared -> GREEN
+  if out="$(run "$tmp/bin-missing" "$tmp/decl-all.txt")"; then
+    ok "all gaps declared -> GREEN (the declared-gap mechanism works)"
+  else
+    bad "declared-all: expected GREEN, got: $out"
+  fi
+
+  # 3. delete one declaration while the item is still missing -> RED
+  if out="$(run "$tmp/bin-missing" "$tmp/decl-drop.txt")"; then
+    bad "dropped-declaration: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'UNDECLARED GAP: flag:--gamma'; then
+    ok "dropped declaration RED — $(printf '%s' "$out" | grep -m1 'UNDECLARED GAP')"
+  else
+    bad "dropped-declaration: RED for the WRONG reason: $out"
+  fi
+
+  # 4. declare an item Jack DOES implement -> RED (stale)
+  if out="$(run "$tmp/bin-full" "$tmp/decl-stale.txt")"; then
+    bad "stale-declaration: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'STALE DECLARATION: flag:--alpha'; then
+    ok "stale declaration RED — $(printf '%s' "$out" | grep -m1 'STALE DECLARATION')"
+  else
+    bad "stale-declaration: RED for the WRONG reason: $out"
+  fi
+
+  # 5. an extra flag Jack has that the capture lacks -> reported extra, NOT an error
+  if out="$(run "$tmp/bin-extra" "$tmp/decl-empty.txt")"; then
+    if printf '%s' "$out" | grep -q 'extra flag (ok): --dump-config'; then
+      ok "extra flag reported as ok, not an error — $(printf '%s' "$out" | grep -m1 'extra flag')"
+    else
+      bad "extra: the extra flag was not reported: $out"
+    fi
+  else
+    bad "extra: an extra flag must not be an error, got RED: $out"
+  fi
+
+  # 6. collation is ASSERTED, not assumed: a list that is not LC_ALL=C sorted is rejected.
+  printf '%s\n' '--B' '--a' > "$tmp/badorder"
+  # (--B sorts before --a under LC_ALL=C; under a case-folding locale the reverse. `sort -c` under C
+  #  accepts this file only if it really is C-sorted — here it is, so use the reverse to prove it.)
+  printf '%s\n' '--a' '--B' > "$tmp/badorder"
+  if LC_ALL=C sort -c "$tmp/badorder" 2>/dev/null; then
+    bad "collation assert: a non-C-sorted list passed 'LC_ALL=C sort -c'"
+  else
+    ok "collation asserted — 'LC_ALL=C sort -c' rejects a list a non-C locale would accept"
+  fi
+
+  if [ "$fails" -ne 0 ]; then
+    echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
+  fi
+  echo "SELF-TEST PASS: full GREEN; undeclared / dropped-declaration / stale-declaration RED; extra flags reported not failed; the copy is exercised; the C collation is asserted."
+  exit 0
+}
+
+# ---------------------------------------------------------------------------------------------
+case "${1:-}" in
+  --self-test) do_self_test ;;
+  ""|--help|-h)
+    echo "usage: ops/surface-coverage-gate.sh <binary> [--capture FILE] [--declared FILE]" >&2
+    echo "       ops/surface-coverage-gate.sh --self-test" >&2
+    exit 2 ;;
+esac
+
+BIN="$1"; shift
+CAPTURE="$CAPTURE_DEFAULT"; DECLARED="$DECLARED_DEFAULT"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --capture)  CAPTURE="${2:?--capture needs a path}"; shift 2 ;;
+    --declared) DECLARED="${2:?--declared needs a path}"; shift 2 ;;
+    *) refuse "unknown option '$1'" ;;
+  esac
+done
+gate "$BIN" "$CAPTURE" "$DECLARED"

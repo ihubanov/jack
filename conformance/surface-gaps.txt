@@ -1,0 +1,20 @@
+# Declared surface gaps (#156). Consumed by ops/surface-coverage-gate.sh.
+#
+# Every item in the reference surface (conformance/fixtures/core/cli-help.txt) that Jack does NOT
+# implement must be DECLARED here, and every declaration must STILL be a real gap. The gate is:
+#   * RED if an item is missing from Jack's --help and is NOT declared here;
+#   * RED if an item declared here is no longer missing (the declaration is stale — delete it);
+#   * GREEN only when the measured gap and this file agree item by item.
+#
+# One item per line:   kind|name|status|ref-or-reason
+#   kind    flag | command
+#   name    the flag's long form (e.g. --mcp-config) or the command name (e.g. mcp)
+#   status  core-planned  -> requires an issue ref in the fourth field
+#           non-goal      -> requires a one-line reason in the fourth field
+#
+# This file is the declared gap, not a count threshold: adding a feature or dropping one both force
+# a visible edit here, so a silent regression is impossible.
+#
+# PLACEHOLDER. The scope ruling (#155, jack-architect) supplies the three-bucket content — do not
+# hand-fill this; wire their list in when it lands. Empty means every measured gap is undeclared,
+# which is why the gate is RED on main today (expected first result).
