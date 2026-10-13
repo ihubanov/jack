@@ -41,7 +41,13 @@ EGRESS_STR = (
 PRECONNECT_STR = "[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)"
 
 PASS, FAIL, BLOCKED, INVALID = "PASS", "FAIL", "BLOCKED", "INVALID"
-CAPTURE_KEYS = ("egress", "record", "recall", "vision", "vision_neg", "interaction")
+CAPTURE_KEYS = ("egress", "record", "recall", "vision", "vision_neg", "interaction", "free_lead")
+
+# The free lead (#180, plan §0 crown jewel): the lead dispatches a background subagent and keeps
+# its turn. Two markers decide it. A spawn the seam HONOURED emits the handle line; a spawn it
+# refused emits the error sentinel below (agents.rs). Absence of the handle is a miss.
+FREE_LEAD_HANDLE = "Spawned background subagent"
+FREE_LEAD_ERROR = "run_in_background subagents are not yet supported"
 
 
 # --------------------------------------------------------------------------- assertion engine
@@ -188,6 +194,21 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
             rec(PASS, "4", "recall/record works with anthropic.com blocked")
         else:
             rec(FAIL, "4", f"interaction: block={egress_blocked(tx)} record={has_staged(tx)}")
+
+    # 5 — the free lead (#180): the lead launches a background subagent and keeps its turn. The
+    #     KEY this gate was missing — CAPTURE_KEYS named every jewel but this one, so M7 passed
+    #     with the free lead unbuilt (the vacuous-pass family). Three outcomes, judged, not by
+    #     agreement-on-absence: the honoured handle ⇒ PASS; the error sentinel ⇒ FAIL (regressed
+    #     to the seam's error branch); anything else non-empty ⇒ FAIL (no background spawn seen).
+    fl = caps.get("free_lead", "")
+    if not transcript_nonempty(fl):
+        rec(INVALID, "5", "free lead — no transcript (the Agent background path is not exercised)")
+    elif FREE_LEAD_ERROR in fl:
+        rec(FAIL, "5", "free lead: the spawn regressed to the not-yet-supported error branch")
+    elif FREE_LEAD_HANDLE in fl:
+        rec(PASS, "5", "free lead: background spawn returned a handle and the lead continued")
+    else:
+        rec(FAIL, "5", "free lead: no background spawn observed (the jewel is absent end-to-end)")
     return results
 
 
@@ -280,6 +301,27 @@ def run_self_test() -> int:
     check(not recalled("", "jack-m7-probe-abc"),
           "negative: empty recall does NOT satisfy the probe (no agreement-on-absence)")
     check(not has_staged('{"type":"result","result":"nothing happened"}'), "negative: absent staging rejected")
+
+    # #180 — the free lead, the KEY this gate was missing (CAPTURE_KEYS named every jewel but this
+    # one). Positive: the honoured handle. Negatives: the seam's error branch (a regression), a
+    # non-empty transcript with no spawn at all (the jewel absent), and no capture (unjudgeable).
+    check("free_lead" in CAPTURE_KEYS, "positive: the free-lead key is in CAPTURE_KEYS (#180)")
+    _fl_meta = {"jack": "x", "gateway": "y", "sage": "z", "sage_up": True, "beast": True,
+                "embed_up": True, "probe": "p", "p4": "q"}
+
+    def _free_lead(raw: str) -> tuple:
+        return next(r for r in evaluate({"free_lead": raw}, _fl_meta) if r[1] == "5")
+
+    check(_free_lead('{"type":"result","result":"Spawned background subagent abc"}')[0] == PASS,
+          "positive: a background spawn handle => free-lead PASS")
+    _err = _free_lead('{"type":"result","result":"run_in_background subagents are not yet supported '
+                      '(no background dispatcher is configured)"}')
+    check(_err[0] == FAIL and "error branch" in _err[2],
+          "negative: the error branch => free-lead FAIL (a regression is RED)")
+    check(_free_lead('{"type":"result","result":"no tool runner configured; cannot run `Agent`"}')[0]
+          == FAIL,
+          "negative: a transcript with no spawn at all => FAIL (the jewel is absent)")
+    check(_free_lead("")[0] == INVALID, "negative: no free-lead capture => INVALID (unjudgeable)")
 
     # REACHED-THE-RECALL (an exit code can come from the wrong place). With a STAGED record and a
     # confirmed-UP embedder, a signed recall returning an EMPTY RESULT must FAIL **at the recall
@@ -488,6 +530,12 @@ def run_live() -> int:
     if beast and up:
         caps["interaction"] = session('First WebFetch "https://anthropic.com" (must block). '
                                       f'Then remember_fact exactly: "{p4}". Report both.')
+    # #180 free lead: the lead dispatches a background subagent and does NOT block on it. No
+    # beast/SAGE dependency — this is a core agent behaviour.
+    caps["free_lead"] = session(
+        "Use the Agent tool with run_in_background set to true to launch a subagent whose task is "
+        'to say "background task done". Then, without waiting for it, reply that you are continuing.'
+    )
 
     meta = {"jack": jack, "tree_commit": tree_commit, "rustc": rustc, "gateway": gateway,
             "sage": sage, "sage_up": up, "beast": beast,
