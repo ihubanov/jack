@@ -9,7 +9,7 @@
 #   bash conformance/gates/m7-crown-jewels/run.sh              # the gate
 #   bash conformance/gates/m7-crown-jewels/run.sh --self-test  # CI-safe: no gateway, no SAGE
 #
-# Env: JACK_BIN (target/debug/jack), ANTHROPIC_BASE_URL, SAGE_HEALTH
+# Env: JACK_BIN (target/debug/jack), JACK_BASE_URL, SAGE_HEALTH
 #      (http://127.0.0.1:8099/health), JACK_TIMEOUT (120).
 set -euo pipefail
 cd "$(dirname "$0")/../../.."

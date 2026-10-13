@@ -41,7 +41,7 @@ Exit code is `0` **only** if every check is `PASS` (and at least one passed). `F
 
 ```sh
 # from the repo root, on a machine with the local gateway AND a live SAGE node
-JACK_BIN=target/debug/jack ANTHROPIC_BASE_URL=<local gateway> \
+JACK_BIN=target/debug/jack JACK_BASE_URL=<local gateway> \
 SAGE_HEALTH=http://127.0.0.1:8099/health \
   conformance/gates/m7-crown-jewels/run.sh
 ```

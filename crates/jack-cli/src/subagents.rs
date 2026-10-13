@@ -1,0 +1,171 @@
+//! Free-lead wiring (#181): the real [`BackgroundDispatcher`] and child factory that make
+//! `run_in_background` reachable from the shipped binary.
+//!
+//! `jack-core` owns the seam — [`SubagentRunner`], [`BackgroundDispatcher`], [`NotificationChannel`]
+//! (`crates/jack-core/src/agents.rs`) — and deliberately leaves two things to the caller: the
+//! **execution** (a scheduler that runs the child off the lead's turn) and the **child factory**
+//! (a provider plus the allowlisted tool set). This module supplies both, so the `-p` binary (and
+//! the interactive session) honour a `run_in_background` spec: the model receives a
+//! [`SpawnHandle`](jack_core::SpawnHandle) at once, and the lead folds the child's terminal report
+//! in on its next turn (`Agent::with_background_reports`) — no user prompt, nothing silent.
+//!
+//! Before this module, `SubagentRunner::new` set `dispatcher: None` and nothing in `jack-cli`
+//! attached one, so the shipped binary took the seam's error branch ("run_in_background subagents
+//! are not yet supported …"): the crown jewel existed in the library and was refused by the binary
+//! (the #140 shape, second instance; issue #181).
+//!
+//! Compiled only under `live-transport` (it needs the live provider + this process's tokio runtime).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use jack_core::{
+    Agent, AgentConfig, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,
+    CompletionNotification, NotificationChannel, SubagentRunner, SubagentSpec, ToolAllowlist,
+    ToolRunner,
+};
+use jack_perm::{PermissionEngine, WorkspaceTrust};
+use jack_provider::{
+    AnthropicWire, ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request,
+    Role, ToolDefinition,
+};
+
+/// A child [`Provider`] that shares the lead's one live wire.
+///
+/// `AnthropicWire` is not `Clone` (it owns its transport), so the whole session — the lead and
+/// every background child — talks through one `Arc`. `Provider::stream` takes `&self` and returns
+/// an owned stream, so concurrent streams over the shared wire are sound.
+struct SharedProvider(Arc<AnthropicWire>);
+
+impl Provider for SharedProvider {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn quirks(&self) -> Quirks {
+        self.0.quirks()
+    }
+
+    fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        self.0.stream(request)
+    }
+}
+
+/// Wrap a shared wire as the lead's provider, so the lead and its child factory use one transport.
+pub fn shared_provider(wire: Arc<AnthropicWire>) -> Box<dyn Provider> {
+    Box::new(SharedProvider(wire))
+}
+
+/// The real [`BackgroundDispatcher`]: run each background child on this process's tokio runtime and
+/// deposit its terminal report on the job's [`NotificationChannel`], attributed to its
+/// [`BackgroundJob::handle`] (orchestration spec §4.1 required result-return; §7 invariant 9 — a
+/// completion is never silent).
+///
+/// `dispatch` returns as soon as the task is spawned, so the lead's turn does not block.
+pub struct RuntimeDispatcher;
+
+impl BackgroundDispatcher for RuntimeDispatcher {
+    fn dispatch(&self, job: BackgroundJob) {
+        tokio::spawn(async move {
+            // The child's own context: a single user message carrying the task prompt, no parent
+            // history (mirrors the foreground path in `SubagentRunner::spawn`).
+            let messages = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: job.prompt.clone(),
+                }],
+            }];
+            let (report, is_error) = match job.child.run(messages).await {
+                Ok(result) => (crate::turn::final_text(&result.messages), false),
+                Err(err) => (format!("background subagent failed: {err}"), true),
+            };
+            job.channel.notify(CompletionNotification {
+                handle: job.handle,
+                report,
+                is_error,
+            });
+        });
+    }
+}
+
+/// Builds a fresh child [`Agent`] for a spawn: the lead's shared provider, the child's own config,
+/// and the tool set narrowed by the spec's [`ToolAllowlist`] (`SubagentSpec::allowlist`).
+struct ChildFactory {
+    provider: Arc<AnthropicWire>,
+    config: AgentConfig,
+    cwd: PathBuf,
+    engine: Arc<dyn PermissionEngine>,
+    allowed_roots: Vec<PathBuf>,
+}
+
+impl ChildAgentFactory for ChildFactory {
+    fn build(&self, spec: &SubagentSpec) -> Agent {
+        let mut set = jack_tools::default_set();
+        crate::sage::register(&mut set);
+        let allowlist = spec.allowlist();
+        let definitions: Vec<ToolDefinition> = set
+            .names()
+            .filter(|name| allows(&allowlist, name))
+            .filter_map(|name| set.get(name))
+            .map(|tool| ToolDefinition {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                input_schema: tool.schema(),
+            })
+            .collect();
+        let runtime = jack_tools::ToolRuntime::new(
+            set,
+            self.engine.clone(),
+            self.cwd.clone(),
+            WorkspaceTrust::Trusted,
+        );
+        let runner = crate::turn::PermittedRunner::new(
+            runtime,
+            self.cwd.clone(),
+            self.allowed_roots.clone(),
+        );
+        let mut config = self.config.clone();
+        if let Some(model) = &spec.model {
+            config.model = model.clone();
+        }
+        Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
+            .with_tools(definitions, Box::new(runner))
+    }
+}
+
+/// Whether `name` is inside a subagent type's allowlist (`ToolAllowlist`).
+fn allows(allowlist: &ToolAllowlist, name: &str) -> bool {
+    match allowlist {
+        ToolAllowlist::All => true,
+        ToolAllowlist::AllExcept(except) => !except.iter().any(|tool| tool == name),
+        ToolAllowlist::Only(only) => only.iter().any(|tool| tool == name),
+    }
+}
+
+/// Build the `Agent`-tool runner for a session: a [`SubagentRunner`] over [`ChildFactory`] with the
+/// real [`RuntimeDispatcher`] attached, wrapped around the `inner` runner so every other tool still
+/// dispatches normally.
+///
+/// `channel` is the shared queue: the caller must hand the **same** channel to the lead via
+/// `Agent::with_background_reports` so a completed child's report is folded in on the lead's next
+/// turn.
+pub fn agent_tool_runner(
+    provider: Arc<AnthropicWire>,
+    config: AgentConfig,
+    cwd: PathBuf,
+    engine: Arc<dyn PermissionEngine>,
+    allowed_roots: Vec<PathBuf>,
+    channel: NotificationChannel,
+    inner: Box<dyn ToolRunner>,
+) -> Box<dyn ToolRunner> {
+    let factory = ChildFactory {
+        provider,
+        config,
+        cwd,
+        engine,
+        allowed_roots,
+    };
+    let spawner =
+        SubagentRunner::new(factory).with_background(Arc::new(RuntimeDispatcher), channel);
+    Box::new(AgentToolRunner::new(spawner, inner))
+}
