@@ -28,6 +28,21 @@ side-by-side, and prints the **not-covered** list. It writes `conformance/out/m5
 `.../jack/screen.txt`, and `report.md` (per-item reference/jack/verdict); it exits non-zero if the
 reference shows a covered item that Jack does not (**parity gap**).
 
+### Turn-truncation rule (#186)
+
+A completed turn must render its **whole** text. `side_by_side.py` carries the rule as
+`turn_is_truncated(rendered, expected)`: whitespace-squeezed, a rendered turn that is a **strict
+prefix** of the transcript's text (or empty) means the TUI dropped the turn's tail — a completed turn
+indistinguishable from a hang. Check two captures directly:
+
+```sh
+python3 conformance/tools/side_by_side.py --check-turn <rendered-turn.txt> <expected-transcript.txt>
+```
+
+The `--self-test` includes a **negative control** for this rule: a deliberately-truncated render must
+make it fire (and a vacuous rule must fail the self-test) — a gate that has only ever passed is not a
+gate.
+
 ### Dependencies to RUN the gate (both must land first)
 1. **M5 widgets** — #75 (permission dialog) / #76 / #77 — all in `!81`.
 2. **A Jack interactive (no-`-p`) launch path.** Today `crates/jack-cli/src/main.rs` returns

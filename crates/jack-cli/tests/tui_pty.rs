@@ -26,7 +26,11 @@
 //!  10. **the footer advertises no feature that does not exist** (#145) — no `? for shortcuts`, no
 //!      `/effort`;
 //!  11. **a transcript row is not flanked by a pane border** (#173) — a column-range copy of the
-//!      row yields the message text alone: no `│` cell at its start or end.
+//!      row yields the message text alone: no `│` cell at its start or end;
+//!  12. **a turn shaped text → `tool_use` → `tool_result` → text renders whole** (#186) — the answer
+//!      after the tool call, the call and its result all on screen, anchored to the tail; before the
+//!      fix the newline-stripped, merged turn overflowed a top-anchored pane and silently dropped
+//!      everything after the first paragraph.
 //!
 //! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
 
@@ -57,27 +61,91 @@ const ROWS: u16 = 40;
 /// Serve a one-text-delta Messages SSE turn (`reply`, `stop_reason: end_turn`) on every connection
 /// until the test process exits. A real TCP round-trip — no external egress.
 fn serve_sse(reply: &str) -> String {
-    let body = format!(
+    let body = text_turn_body(reply);
+    serve_bodies(Some(body), None)
+}
+
+/// The SSE bytes of a one-text-delta assistant turn ending in `stop_reason: end_turn`.
+fn text_turn_body(reply: &str) -> String {
+    format!(
         "event: message_start\n\
          data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
          event: content_block_start\n\
          data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
          event: content_block_delta\n\
-         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"{reply}\"}},\"index\":0}}\n\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{reply_json}}},\"index\":0}}\n\n\
          event: content_block_stop\n\
          data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
          event: message_delta\n\
          data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
          event: message_stop\n\
-         data: {{\"type\":\"message_stop\"}}\n\n"
+         data: {{\"type\":\"message_stop\"}}\n\n",
+        reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable")
+    )
+}
+
+/// Serve the **#186 turn shape** on a real TCP round-trip: the FIRST model call answers with an
+/// assistant message carrying a text block (whose content includes a blank line) **followed by a
+/// `tool_use` block in the SAME message**; every later call (the one that carries the `tool_result`)
+/// answers with `final_text`. This is the exact shape the operator's session had — text, then a tool
+/// call in one assistant message, then the result, then the answer — and the shape the renderer used
+/// to drop after the tool boundary.
+///
+/// The two bodies are selected by connection *order*: the interactive runner makes no model call
+/// before the user submits, so the first POST is the prompt and every subsequent one is the
+/// follow-up carrying the tool result.
+fn serve_turn_shape(
+    first_text: &str,
+    tool_id: &str,
+    tool_name: &str,
+    input: &str,
+    final_text: &str,
+) -> String {
+    let first = format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{first_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{tool_name}\",\"input\":{{}}}},\"index\":1}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":1}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n",
+        first_json = serde_json::to_string(first_text).expect("first_text is JSON-encodable"),
+        input_json = serde_json::to_string(input).expect("input is JSON-encodable"),
     );
+    serve_bodies(Some(first), Some(text_turn_body(final_text)))
+}
+
+/// Bind a loopback gateway; the first connection is answered with `first`, every subsequent one
+/// with `rest` (or `first` if `rest` is `None`). Returns the base URL.
+fn serve_bodies(first: Option<String>, rest: Option<String>) -> String {
+    let first = first.expect("a first body");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
+    let count = Arc::new(Mutex::new(0u32));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let mut request = [0u8; 65536];
             let _ = sock.read(&mut request);
+            let mut n = count.lock().unwrap();
+            let body = if *n == 0 {
+                first.clone()
+            } else {
+                rest.clone().unwrap_or_else(|| first.clone())
+            };
+            *n += 1;
+            drop(n);
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -359,6 +427,12 @@ impl Session {
         self.grid_text()
             .lines()
             .position(|l| l.contains('\u{276f}'))
+    }
+
+    /// True iff some grid row, trailing-space trimmed, is exactly `want` (the transcript pane is
+    /// top-rule only since #173, so rows are unpadded-left text followed by blanks).
+    fn has_row(&self, want: &str) -> bool {
+        self.grid_text().lines().any(|l| l.trim_end() == want)
     }
 
     /// A grid row whose content is exactly the assistant's attributed reply (inside the transcript
@@ -770,6 +844,77 @@ fn gate11_transcript_row_is_not_flanked_by_the_border() {
     assert!(
         !row.contains('\u{2502}'),
         "a `│` border glyph is drawn on the transcript content row:\n{row:?}"
+    );
+}
+
+/// GATE 12 (#186) — a turn shaped **text → `tool_use` → `tool_result` → text** renders *whole*.
+///
+/// The operator's session showed the turn ending mid-sentence (`...in parallel).I've got`) and the
+/// prompt returning: the tool call, its result and the entire final answer never reached the screen.
+/// This drives that exact shape — one assistant message carrying a text block (with a blank line in
+/// it) **followed by** a `tool_use` in the SAME message, then the tool result, then the answer — and
+/// asserts on the rendered grid.
+///
+/// The turn is deliberately taller than the pane so it exercises *both* failure modes: the merged,
+/// newline-stripped text used to fill a fixed-height, top-anchored pane and clip its own tail (the
+/// answer, the tool call and the result scrolled off the bottom — a completed turn indistinguishable
+/// from a hang). The full turn must render, anchored to its tail.
+#[test]
+fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
+    let _serial = pty_lock();
+    // First assistant block: two paragraphs (a blank line between them — the missing `\n\n` is part
+    // of the #186 signal) padded so the merged turn overflows the 37-row transcript pane.
+    let mut first_text = String::new();
+    for n in 0..26 {
+        first_text.push_str(&format!("FIRSTPAD_{n:02}\n"));
+    }
+    first_text.push('\n'); // <-- the blank line inside the first text block
+    for n in 26..50 {
+        first_text.push_str(&format!("FIRSTPAD_{n:02}\n"));
+    }
+    first_text.push_str("PARA_TAIL_QQQ");
+
+    let base = serve_turn_shape(
+        &first_text,
+        "call_186",
+        "Bash",
+        "{\"command\":\"echo TSHPROBE\"}",
+        "FINAL_ANSWER_WWW",
+    );
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_for(10, |s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // 1. The answer that follows the tool call renders, WITH its own `Jack:` attribution (before the
+    //    fix it was appended to the `[tool result]` row and then scrolled off the top-anchored pane).
+    assert!(
+        sess.wait_for(30, |s| s.has_row("Jack: FINAL_ANSWER_WWW")),
+        "the turn's final answer never rendered with its own attribution (#186); grid:\n{}",
+        sess.grid_text()
+    );
+    // 2. The tool call and its result are visible (they were "everything after the tool call").
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains("[tool] Bash"),
+        "the tool call line never rendered (#186):\n{grid}"
+    );
+    assert!(
+        grid.contains("TSHPROBE"),
+        "the tool result never rendered (#186):\n{grid}"
+    );
+    // 3. The view is anchored to the TAIL: the head of this over-tall turn is scrolled off, so the
+    //    end — not the beginning — is what the user sees. (Before the fix the pane was top-anchored
+    //    and showed the opening lines while silently dropping the rest.)
+    assert!(
+        !grid.contains("FIRSTPAD_00"),
+        "the transcript is still top-anchored — the head of a long turn is shown and its tail \
+         dropped (#186):\n{grid}"
     );
 }
 

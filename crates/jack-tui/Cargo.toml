@@ -19,7 +19,12 @@ serde_json = "1"
 # ratatui + crossterm, behind the `tui` feature (off by default): a heavier terminal stack
 # gated like the other heavy deps (jack-provider's live-transport, jack-sandbox's linux-sandbox).
 # The `Ui` contract itself stays runtime/terminal-agnostic, so the default build stays lean. [#73]
-ratatui = { version = "0.29", optional = true }
+#
+# `unstable-rendered-line-info` exposes `Paragraph::line_count` — the renderer's OWN wrapped-height
+# measure. The transcript pane auto-scrolls to its tail (#186); a hand-rolled row count would have
+# to mirror ratatui's word-wrap exactly or it clips the very content it is meant to keep on screen,
+# so we use the same number the widget uses. Same feature set the root reserves; no new dependency.
+ratatui = { version = "0.29", optional = true, features = ["unstable-rendered-line-info"] }
 crossterm = { version = "0.28", optional = true }
 # Transitive MSRV pin (#124): no code names `instability`; it is here so the bound is in the
 # resolved graph when `tui` is on — ratatui 0.29 -> instability 0.3.11+ -> darling 0.24 needs

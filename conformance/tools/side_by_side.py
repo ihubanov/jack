@@ -27,6 +27,7 @@ Usage:
 """
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -73,6 +74,27 @@ ctrl+t to toggle
 """
 
 
+def _squeeze(s: str) -> str:
+    """Drop all whitespace, so a renderer's word-wrap and its dropped `\\n` do not defeat the
+    comparison — the *characters* of the turn, in order, are what must match."""
+    return re.sub(r"\s+", "", s)
+
+
+def turn_is_truncated(rendered: str, expected: str) -> bool:
+    """True iff `rendered` is a **strict prefix** of `expected` (an empty render counts as a prefix).
+
+    A completed turn must render its WHOLE text. `expected` is the turn's text as recorded in the
+    transcript; `rendered` is what the TUI drew for that turn. If the render is the transcript's
+    characters with nothing after them, the tail was silently dropped — exactly the #186 defect,
+    where a newline-stripped, merged turn overflowed a fixed-height, non-scrolling pane and clipped
+    its own end (the tool call, its result and the final answer), so a completed turn was
+    indistinguishable from a hang. Whitespace-squeezed, a faithful render equals `expected`; a
+    dropped tail leaves a proper prefix.
+    """
+    r, e = _squeeze(rendered), _squeeze(expected)
+    return bool(e) and r != e and e.startswith(r)
+
+
 def self_test() -> int:
     """Prove the checklist matches the spec text: every established item PASSes on the sample."""
     passed, failed, uncovered = check(SAMPLE_SCREEN)
@@ -88,7 +110,29 @@ def self_test() -> int:
     if set(uncovered) != expected_uncovered:
         print("FAIL: uncovered set mismatch", file=sys.stderr)
         return 1
+    # #186 NEGATIVE CONTROL. A gate that has only ever passed is not a gate: prove the truncation
+    # rule FIRES on a deliberately-dropped tail, and stays quiet on a complete turn. The truncated
+    # string is the operator's actual screen (paragraph break eaten, cut mid-sentence).
+    full = (
+        "Straight answer: I don't have a fixed roster of named agents.\n\n"
+        "I've got teammates addressable by name. What are you trying to get done?"
+    )
+    truncated = (
+        "Straight answer: I don't have a fixed roster of named agents."
+        "I've got"
+    )
+    if not turn_is_truncated(truncated, full):
+        print("FAIL: the truncation rule did NOT fire on a deliberately-truncated render (#186)",
+              file=sys.stderr)
+        return 1
+    if not turn_is_truncated("", full):
+        print("FAIL: an empty render must count as a dropped turn (#186)", file=sys.stderr)
+        return 1
+    if turn_is_truncated(full, full):
+        print("FAIL: the truncation rule fired on a COMPLETE render (#186)", file=sys.stderr)
+        return 1
     print("OK: checklist is consistent with the spec's own text.")
+    print("OK: truncation rule (#186) fires on a dropped tail, quiet on a complete turn.")
     return 0
 
 
@@ -196,10 +240,22 @@ def main() -> int:
     ap.add_argument("--ref-screen", help="with --report-only: the reference capture file")
     ap.add_argument("--jack-screen", help="with --report-only: the Jack capture file")
     ap.add_argument("--outfile", help="with --report-only: where to write report.md")
+    ap.add_argument("--check-turn", nargs=2, metavar=("RENDERED", "EXPECTED"),
+                    help="#186: fail if the rendered turn (file) is a strict prefix of the "
+                         "transcript's text (file) — i.e. the TUI dropped the turn's tail")
     a = ap.parse_args()
 
     if a.self_test:
         return self_test()
+    if a.check_turn:
+        rendered = open(a.check_turn[0], encoding="utf-8", errors="replace").read()
+        expected = open(a.check_turn[1], encoding="utf-8", errors="replace").read()
+        if turn_is_truncated(rendered, expected):
+            print("FAIL: the rendered turn is a strict PREFIX of the transcript's text (#186) — "
+                  "the TUI dropped the turn's tail.", file=sys.stderr)
+            return 1
+        print("OK: the turn rendered whole — not a prefix of the transcript's text (#186).")
+        return 0
     if a.report_only:
         if not (a.ref_screen and a.jack_screen and a.outfile):
             ap.error("--report-only needs --ref-screen, --jack-screen and --outfile")
