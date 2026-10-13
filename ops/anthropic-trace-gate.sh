@@ -29,12 +29,13 @@
 # STALE and this gate went RED until they were deleted, so the exemption list can only shrink. A
 # check you can only ever see pass is a claim, not a gate (JACK_REWRITE_PLAN.md §6.4.1).
 #
-# THE STRING KEEP-LIST (#146).  Rule B's exemptions are the SAME KIND of exception rule A never
-# needed: names that are a byte-exact OBSERVED-REFERENCE contract Jack must reproduce, or in-crate
-# test code. `jack-sandbox/src/egress.rs` (named in the issue) is the egress REFUSAL; `webfetch.rs`
-# is its tool-side twin; `jack-peer/src/registry.rs` is the reference's no-peers sentence; and
-# `jack-core/src/session.rs` is the reference's peer-message warning. Renaming any of them breaks
-# captured parity, which is the opposite of a trace.
+# THE STRING KEEP-LIST (#146; EMPTIED by #153).  Rule B's exemptions were names that looked like a
+# byte-exact OBSERVED-REFERENCE contract Jack had to reproduce — the egress refusal, the peer
+# registry's no-peers sentence, the peer-message warning. #153's operator ruling (2026-10-13)
+# established the opposite: those are "this fork"/"Claude Code" strings in JACK'S OWN VOICE, and
+# they are scrubbed. The byte-exact reference wording is preserved as EVIDENCE (captured fixtures +
+# provenance rows), not as a string Jack emits. KEEP_STR is therefore empty; the observed-contract
+# exemption class is gone, and this gate now flags such a string like any other vendor name.
 #
 # SELF-REFERENCE (the publish-push.sh trap).  ops/publish-push.sh --self-test re-invokes
 # `"$HERE/publish-push.sh"` — a reconstructed path — so a copy's self-test silently tests the
@@ -82,16 +83,17 @@ KEEP=()
 
 # --- keep-list B: the string names that are an observed contract, not a trace (#146) -------------
 # Each entry: path-suffix|line-regex|note. A rule-B candidate is exempt iff the file path ends with
-# the suffix AND the line matches the regex. All five are byte-exact OBSERVED-REFERENCE behaviour
-# (egress refusal; the peer registry's no-peers sentence; the peer-message warning) or in-crate
-# test code — exactly the class the issue names with `egress.rs`.
-KEEP_STR=(
-  "crates/jack-sandbox/src/egress.rs|Anthropic|byte-exact observed egress refusal + in-crate tests"
-  "crates/jack-tools/src/webfetch.rs|Anthropic/Claude hosts|byte-exact observed egress refusal (tool side)"
-  "crates/jack-peer/src/registry.rs|No other Claude Code sessions|byte-exact observed no-peers sentence"
-  "crates/jack-core/src/session.rs|another Claude Code session|byte-exact observed peer-message warning"
-  "crates/jack-provider/src/wire.rs|Anthropic/Claude hosts|the anthropic-wire adapter's in-crate test string"
-)
+# the suffix AND the line matches the regex.
+#
+# EMPTY as of #153 (operator ruling 2026-10-13, docs/operator-decisions.md). The five entries that
+# were here — the egress refusal prose, the peer registry's no-peers sentence, and the peer-message
+# warning — were all "this fork"/"Claude Code" strings in JACK'S OWN VOICE, and the ruling scrubs
+# them. The BYTE-EXACT reference wording still lives where it belongs: the captured fixtures
+# (conformance/fixtures/egress/*.log, mcp/bridging.json) and the observation rows
+# (docs/provenance/**) — which this gate does not scan and must never pressure into edits. The
+# denylisted HOSTNAMES and the wire-protocol header names stay (class 4) and are lowercase, so rule
+# B (case-sensitive whole-word `Anthropic`/`Claude`) never sees them.
+KEEP_STR=()
 
 # Self-test seam ONLY: extra "path-suffix|line-regex|note" entries (newline-separated) appended to
 # keep-list A, so the stale-ratchet branch can still be exercised now the real list is empty.
@@ -262,22 +264,29 @@ do_self_test() {
     bad "rule-B seed: failed for the WRONG reason: $out"
   fi
 
-  # 2c) RULE B keep-list: the observed-contract strings + the lowercase protocol stay GREEN, and a
-  #     comment line naming a vendor is NOT a violation (rule B sees only EMITTED strings).
-  mkdir -p "$tmp/emitok/crates/jack-provider/src" "$tmp/emitok/crates/jack-peer/src" "$tmp/emitok/crates/p"
+  # 2c) RULE B after the #153 scrub: the lowercase protocol and the `AnthropicWire` identifier stay
+  #     GREEN, and a COMMENT line naming a vendor is not a violation (rule B sees only EMITTED
+  #     strings). But a "this fork"/"Claude Code" string in Jack's own voice is now RED — the
+  #     keep-list that used to exempt it is GONE.
+  mkdir -p "$tmp/emitok/crates/p" "$tmp/emitred/crates/jack-sandbox/src"
   {
     printf 'pub const V: &str = "anthropic-version";\n'                    # lowercase protocol: invisible
     printf 'let w = AnthropicWire::with_transport(base);\n'               # identifier: no word boundary
     printf '/// it introduced itself as "Claude, made by Anthropic".\n'   # comment: not emitted
   } > "$tmp/emitok/crates/p/ok.rs"
-  printf 'let d = "This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.";\n' \
-    > "$tmp/emitok/crates/jack-provider/src/wire.rs"                      # keep-listed (in-crate test string)
-  printf 'return "No other Claude Code sessions are running on this machine.";\n' \
-    > "$tmp/emitok/crates/jack-peer/src/registry.rs"                      # keep-listed (observed contract)
   if out="$("$tmp/gate-copy.sh" "$tmp/emitok" 2>&1)"; then
-    ok "rule-B keep-list GREEN — protocol, identifier, comment and observed-contract strings all pass"
+    ok "rule-B non-strings GREEN — lowercase protocol, identifier and comment all pass"
   else
-    bad "rule-B keep-list: expected PASS, got FAIL: $out"
+    bad "rule-B non-strings: expected PASS, got FAIL: $out"
+  fi
+  printf 'let d = "This fork refuses to connect to Anthropic/Claude hosts.";\n' \
+    > "$tmp/emitred/crates/jack-sandbox/src/egress.rs"                    # NO LONGER keep-listed (#153)
+  if out="$("$tmp/gate-copy.sh" "$tmp/emitred" 2>&1)"; then
+    bad "rule-B scrub: expected the old 'this fork' string to be RED, got PASS"
+  elif printf '%s' "$out" | grep -q 'VIOLATION .*egress\.rs'; then
+    ok "rule-B scrub RED — a vendor string in Jack's own voice is no longer exempt (#153)"
+  else
+    bad "rule-B scrub: failed for the WRONG reason: $out"
   fi
 
   # 3) the ratchet: a keep entry that matches nothing FAILS. The real KEEP is now EMPTY (#127
@@ -294,7 +303,7 @@ do_self_test() {
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: rule-A seeded read + rule-B seeded SHIPPED prompt + stale ratchet RED; keep-listed names + tests/ exclusion + rule-B keep-list GREEN; the copy exercises itself."
+  echo "SELF-TEST PASS: rule-A seeded read + rule-B seeded SHIPPED prompt + rule-B scrubbed 'this fork' string + stale ratchet RED; keep-listed protocol/identifier/comment + tests/ exclusion GREEN; the copy exercises itself."
   exit 0
 }
 

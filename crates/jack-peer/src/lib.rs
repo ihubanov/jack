@@ -43,11 +43,12 @@ pub use frame::Frame;
 pub use inbox::PeerInbox;
 pub use registry::{list_peers, render_list, Peer, RegistryEntry};
 
-/// The per-uid directory the reference binds its peer sockets under
-/// (`docs/spec/peer/peering.md` §1): `/tmp/claude-local-<uid>`. The socket is `<dir>/<pid>.sock`.
+/// The per-uid directory Jack binds its peer sockets under: `/tmp/jack-<uid>`. The socket is
+/// `<dir>/<pid>.sock`. Jack's own namespace (#153 class 3) — it does NOT share the reference
+/// tool's `/tmp/claude-local-<uid>`, so peer discovery cannot cross between the two.
 #[must_use]
 pub fn default_socket_dir(uid: u32) -> std::path::PathBuf {
-    std::path::PathBuf::from(format!("/tmp/claude-local-{uid}"))
+    std::path::PathBuf::from(format!("/tmp/jack-{uid}"))
 }
 
 #[cfg(test)]

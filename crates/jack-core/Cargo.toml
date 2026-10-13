@@ -9,8 +9,8 @@ description = "Jack's agent core: the turn engine, stop conditions, and context 
 
 [dependencies]
 jack-provider.workspace = true
-# The observed config-home rule (`CLAUDE_CONFIG_DIR` else `$HOME/.claude-local`) is owned by
-# jack-config; the session store resolves its home through it rather than duplicating it.
+# The config-home rule (`JACK_CONFIG_DIR` else `$HOME/.jack`) is owned by jack-config; the session
+# store resolves its home through it rather than duplicating it (#153: one definition, not two).
 jack-config = { path = "../jack-config" }
 async-trait.workspace = true
 futures-util.workspace = true

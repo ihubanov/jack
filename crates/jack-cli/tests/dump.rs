@@ -47,7 +47,7 @@ impl Scratch {
         let out = Command::new(env!("CARGO_BIN_EXE_jack"))
             .args(args)
             .current_dir(self.root.join("cwd"))
-            .env("CLAUDE_CONFIG_DIR", self.root.join("cfg"))
+            .env("JACK_CONFIG_DIR", self.root.join("cfg"))
             .env("HOME", self.root.join("home"))
             .output()
             .expect("run jack");
@@ -79,8 +79,8 @@ fn write_settings(home: &Path, model: &str) {
 fn dump_config_resolves_local_over_project_over_user() {
     let s = Scratch::new("precedence");
     write_settings(&s.root, "USER");
-    s.write(".claude-local/settings.json", r#"{"model":"PROJECT"}"#)
-        .write(".claude-local/settings.local.json", r#"{"model":"LOCAL"}"#);
+    s.write(".jack/settings.json", r#"{"model":"PROJECT"}"#)
+        .write(".jack/settings.local.json", r#"{"model":"LOCAL"}"#);
 
     let (code, stdout, stderr) = s.jack(&["--dump-config", "model"]);
     assert_eq!(code, Some(0), "stderr: {stderr}");
@@ -91,8 +91,8 @@ fn dump_config_resolves_local_over_project_over_user() {
 fn dump_config_settings_flag_outranks_every_layer() {
     let s = Scratch::new("settings-flag");
     write_settings(&s.root, "USER");
-    s.write(".claude-local/settings.json", r#"{"model":"PROJECT"}"#)
-        .write(".claude-local/settings.local.json", r#"{"model":"LOCAL"}"#);
+    s.write(".jack/settings.json", r#"{"model":"PROJECT"}"#)
+        .write(".jack/settings.local.json", r#"{"model":"LOCAL"}"#);
 
     let (code, stdout, _) = s.jack(&["--dump-config", "model", "--settings", r#"{"model":"CLI"}"#]);
     assert_eq!(code, Some(0));
@@ -129,7 +129,7 @@ fn dump_mcp_json_discovers_a_project_mcp_file() {
 #[test]
 fn dump_skills_accounts_project_and_user_layers() {
     let s = Scratch::new("skills");
-    s.mkdir("cwd/.claude-local/skills/proj-skill");
+    s.mkdir("cwd/.jack/skills/proj-skill");
     s.mkdir("cfg/skills/user-skill");
 
     let (code, stdout, stderr) = s.jack(&["--dump-skills", "--json"]);
@@ -145,7 +145,7 @@ fn dump_skills_accounts_project_and_user_layers() {
 fn dump_hooks_flattens_events_with_matcher_and_command() {
     let s = Scratch::new("hooks");
     s.write(
-        ".claude-local/settings.json",
+        ".jack/settings.json",
         r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo hi"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"echo start"}]}]}}"#,
     );
 

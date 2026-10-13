@@ -12,10 +12,10 @@
       }
     },
     "cwd": {
-      ".claude-local/settings.json": {
+      ".jack/settings.json": {
         "model": "PROJECT"
       },
-      ".claude-local/settings.local.json": {
+      ".jack/settings.local.json": {
         "model": "LOCAL"
       }
     }
@@ -33,5 +33,5 @@
       "value": "LOCAL\n"
     }
   },
-  "notes": "Activated with the `jack --dump-config <key>` surface (#56, sibling of --invoke-tool). Precedence: --settings > local > project > user."
+  "notes": "Activated with the `jack --dump-config <key>` surface (#56, sibling of --invoke-tool). Precedence: --settings > local > project > user. INTENTIONAL DIVERGENCE (#153): Jack's project settings dir is `.jack`, not the reference's `.claude-local` (operator ruling 2026-10-13, docs/operator-decisions.md). The harness `setup` tree was re-pointed at `.jack/` so the SAME precedence property (local > project > user) is still exercised on Jack's own layout; the reference capture of the layer PATHS remains in conformance/fixtures/config/config-home-layout.txt (evidence, not edited)."
 }

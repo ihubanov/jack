@@ -8,8 +8,9 @@
 //!
 //! `docs/spec/skills/skill-loader.md` (fixture `skills/skill-loader.json`) and
 //! `docs/spec/agents/skills-subagents-teams.md` §1:
-//! - **Load paths / precedence** (§1.1): `managed` `/etc/claude-code/.claude-local/skills`,
-//!   `user` `<config-home>/skills`, `project` `<cwd>/.claude-local/skills` (cwd-only).
+//! - **Load paths / precedence** (§1.1): `managed` `/etc/jack/skills`,
+//!   `user` `<config-home>/skills`, `project` `<cwd>/.jack/skills` (cwd-only). Jack's own paths
+//!   (#153 class 3); the layer *shape* is the observed contract.
 //! - Layout: one skill per `<dir>/SKILL.md`.
 //! - Frontmatter: a `---`-fenced block with at least `name` and `description` (spec §2).
 //! - **Malformed frontmatter is NOT skipped** (spec §3): a probe with a valid, a
@@ -41,11 +42,11 @@ pub const SKILL_FILE: &str = "SKILL.md";
 /// Which layer a skill was loaded from (spec §1.1). Order is precedence: managed < user < project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkillSource {
-    /// `/etc/claude-code/.claude-local/skills`.
+    /// `/etc/jack/skills`.
     Managed,
     /// `<config-home>/skills`.
     User,
-    /// `<cwd>/.claude-local/skills` (cwd only).
+    /// `<cwd>/.jack/skills` (cwd only).
     Project,
 }
 

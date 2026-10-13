@@ -1,0 +1,11 @@
+{
+  "name": "mcp-bridging",
+  "kind": "socket",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "bridging.json",
+  "spec": "docs/spec/mcp/mcp-client.md \u00a76",
+  "reason": "INTENTIONAL DIVERGENCE (#153 class 5, operator ruling 2026-10-13): Jack emits the MCP `tools/call` _meta key `jack/toolUseId`, while the reference capture (bridging.json) says `claudecode/toolUseId`. The captured reference wire traffic is EVIDENCE and is NOT edited to match Jack; the case is declared here instead, so the suite stays green WITHOUT bridging.json changing. A peer/server that still keys on the old `claudecode/toolUseId` will not find the id in Jack's calls.",
+  "notes": "This manifest was ADDED by #153 because the mcp/ fixture category had no divergence mechanism (unlike core/cli-help.meta.json, which declares its divergences in `reason`/`notes`). The runner discovers *.meta.json and lists a pending case with its reason; bridging.json itself stays untouched. The remaining shape of the capture (name/arguments passthrough, `mcp__<server>__<tool>` naming, deferral via find_tools) is still Jack's target; only the _meta KEY diverges."
+}

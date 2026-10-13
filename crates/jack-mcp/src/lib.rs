@@ -265,7 +265,7 @@ impl Tool for McpTool {
         let params = json!({
             "name": self.def.name,
             "arguments": input,
-            "_meta": { "claudecode/toolUseId": ctx.call_id }
+            "_meta": { "jack/toolUseId": ctx.call_id }
         });
         match self.transport.request("tools/call", params).await {
             Ok(result) => Outcome::Ok {
@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(method, "tools/call");
         assert_eq!(params["name"], "probe_echo");
         assert_eq!(params["arguments"]["text"], "hello");
-        assert_eq!(params["_meta"]["claudecode/toolUseId"], "tu_1");
+        assert_eq!(params["_meta"]["jack/toolUseId"], "tu_1");
     }
 
     #[tokio::test]

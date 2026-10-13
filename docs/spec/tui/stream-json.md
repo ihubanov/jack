@@ -93,7 +93,7 @@ cost, counts, `cwd`) are shown as `<…>`.
  "permissionMode":"<mode>",
  "slash_commands":["<name>", …],
  "apiKeySource":"none",
- "claude_code_version":"1.0.0-local+g77c04285d.20261004",
+ "jack_code_version":"jack <version>",
  "output_style":"default",
  "agents":["<agent>", …],
  "skills":["<skill>", …],
@@ -106,6 +106,14 @@ cost, counts, `cwd`) are shown as `<…>`.
 Notes: `tools` lists **both** built-ins and every connected MCP tool (the `mcp__<server>__<tool>`
 form). `plugins` entries carry `name`/`path`/`source`. `messaging_socket_path` was a path in the
 non-`--bare` run and `null` in `--bare`.
+
+**INTENTIONAL DIVERGENCE — the version key (#153 class 5, operator ruling 2026-10-13).** The
+reference's OBSERVED key is `claude_code_version` (value `1.0.0-local+g77c04285d.20261004`); Jack
+emits the key **`jack_code_version`** (value `jack <version>`, already Jack-stamped — only the key
+was vendored). The observed reference key/value is retained in the capture
+`conformance/fixtures/tui/stream-json.jsonl` (evidence); this page pins Jack's emitted spelling.
+A consumer still parsing the reference's `claude_code_version` field will see **no such key** in
+Jack's stream-JSON and must read `jack_code_version`.
 
 **Absent vs empty — Jack's deliberate divergence (#155.2).** The reference always emits arrays.
 Jack emits **`null`** for a capability that is **absent / not implemented**, and **`[]`** for one

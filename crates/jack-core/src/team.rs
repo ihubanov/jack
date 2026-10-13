@@ -222,7 +222,7 @@ pub struct TeamInbox {
 }
 
 impl TeamInbox {
-    /// An inbox rooted at `config_home` (`CLAUDE_CONFIG_DIR`, else `~/.claude-local`).
+    /// An inbox rooted at `config_home` (`JACK_CONFIG_DIR`, else `~/.jack`).
     pub fn new(config_home: impl Into<PathBuf>) -> Self {
         Self {
             config_home: config_home.into(),

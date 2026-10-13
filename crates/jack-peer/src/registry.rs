@@ -36,7 +36,7 @@ pub struct RegistryEntry {
     pub kind: String,
     /// Entrypoint (observed `"cli"`).
     pub entrypoint: String,
-    /// The peer socket path (`/tmp/claude-local-<uid>/<pid>.sock`).
+    /// The peer socket path (`/tmp/jack-<uid>/<pid>.sock`).
     #[serde(rename = "messagingSocketPath")]
     pub messaging_socket_path: String,
     /// The session's display name (present on established-home entries).
@@ -148,7 +148,7 @@ pub fn list_peers(config_home: impl AsRef<Path>) -> io::Result<Vec<Peer>> {
 #[must_use]
 pub fn render_list(peers: &[Peer]) -> String {
     if peers.is_empty() {
-        return "No other Claude Code sessions are running on this machine.".to_owned();
+        return "No other Jack sessions are running on this machine.".to_owned();
     }
     let mut out = format!(
         "{} session(s). Address one with SendMessage using its address field.",
@@ -247,7 +247,7 @@ mod tests {
     fn empty_list_returns_the_no_peers_sentence() {
         assert_eq!(
             render_list(&[]),
-            "No other Claude Code sessions are running on this machine."
+            "No other Jack sessions are running on this machine."
         );
     }
 }

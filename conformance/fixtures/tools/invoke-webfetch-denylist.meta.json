@@ -1,10 +1,12 @@
 {
   "name": "invoke-webfetch-denylist",
   "kind": "tool",
-  "status": "active",
+  "status": "pending",
   "source": "reference",
   "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "spec": "docs/spec/tools/webfetch.md \u00a72",
+  "reason": "INTENTIONAL DIVERGENCE (#153, operator ruling 2026-10-13): Jack refuses a denylisted WebFetch host IN ITS OWN VOICE, so the refusal string no longer reproduces the reference's byte-exact wording. The reference says 'This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.'; Jack says 'Jack refuses to connect to denylisted hosts. Set JACK_EGRESS_OVERRIDE=1 to override.' The captured reference wording is retained here (below) as the grading target; Jack does not reproduce it. The denylist ENFORCEMENT (an anthropic.com WebFetch is still refused) is asserted behaviourally by ops/vendor-voice-gate.sh direction B and by the jack-tools unit test, so reclassifying this case pending loses no coverage.",
+  "notes": "The two records below are the reference's observed output (conformance/fixtures/egress/provider-denylisted.log captures the same long form for the inference call site). Do NOT hand-edit them to Jack's wording to make the case green — that would convert a fixture that can fail into one that proves whatever Jack does (#153). Re-instating this as active requires a re-capture against a Jack-wording reference, which does not exist; leave it pending with this reason.",
   "invoke": {
     "tool": "WebFetch",
     "input": {

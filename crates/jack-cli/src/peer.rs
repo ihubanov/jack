@@ -87,7 +87,7 @@ impl SessionPeer {
     ///
     /// `session_id` is the session UUID (`RegistryEntry.sessionId`); `cwd` is the launch working
     /// directory; `name` is the session's `--name` identity (#142), or `None` when not given.
-    /// The socket dir is the observed per-uid `/tmp/claude-local-<uid>`.
+    /// The socket dir is Jack's own per-uid `/tmp/jack-<uid>` (#153 class 3).
     ///
     /// `on_message` is called for every inbound `message` frame after the transport ack — the
     /// observed receive path acknowledges `delivered` **and** journals the frame as a
@@ -147,7 +147,7 @@ impl SessionPeer {
     }
 }
 
-/// The current process's uid, for the observed per-uid socket dir `/tmp/claude-local-<uid>`.
+/// The current process's uid, for Jack's per-uid socket dir `/tmp/jack-<uid>`.
 ///
 /// Read from `/proc/self` (owned by the effective uid) rather than pulling in `libc`; the gate
 /// design pins Linux/unix-socket (`docs/gates/m6-peer-gate.md` §6).
