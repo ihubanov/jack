@@ -498,7 +498,7 @@ not asked:
 ```
 $ jack --dump-config mcpServers
 {"docx":{...".claude-local/mcp-servers/docx/server.py"...},
- "duckdb-tj":{..."TJ_PROJECT_DIR":"/media/data/fun-noSync/dwork/T_and_J-07Mar2026"}}
+ "duckdb-tj":{..."TJ_PROJECT_DIR":"<redacted: a local project path>"}}
 ```
 
 Jack read the operator's **personal** `~/.claude-local/settings.json` and reported their own MCP
@@ -677,7 +677,7 @@ entries it writes) are parsed or skipped correctly by herdr-web **has not been m
 
 Two readings in my own measurement were wrong and are fixed here rather than left to mislead:
 `fleet.ts:124` is `GENERIC_TITLES`, cosmetic, **not** an agent-kind allowlist as I first read it;
-and `/media/data/fun-noSync/tools/herdr-web-jack` is a clone on branch `jack/picker` carrying
+and the `herdr-web-jack` checkout is a clone on branch `jack/picker` carrying
 terminal fixes, with **nothing jack-aware in `src`** — it is not prior art for this work.
 `jack-herdr-web.sh`, which an earlier note recorded as the durable allowlist shape, **does not
 exist** anywhere on this machine.

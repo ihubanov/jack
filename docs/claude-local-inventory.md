@@ -2,7 +2,7 @@
 
 **Status: RULED 2026-10-13.** The four open questions are answered in `docs/operator-decisions.md`; a fifth requirement (herdr-web feature parity) was added by the same ruling. The operator asked for the complete list in order to
 decide. The recommendations below were the supervisor's; section 5 now records what the operator ruled. Measured 2026-10-13 against
-`/media/data/fun-noSync/tools/claude-local` @ HEAD and `~/.claude-local`.
+the `claude-local` checkout @ HEAD and `~/.claude-local`.
 
 ## Method, and one trap in it
 
