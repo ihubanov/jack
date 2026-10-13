@@ -37,6 +37,10 @@ mod interactive;
 mod peer;
 #[cfg(feature = "live-transport")]
 mod turn;
+// The free-lead wiring (#181): the real background dispatcher + child factory that make
+// `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
+#[cfg(feature = "live-transport")]
+mod subagents;
 
 /// Resolve the model for a run: the explicit `--model` wins, else `JACK_MODEL`, else the empty
 /// string (the adapter/gateway decides). The legacy `CLAUDE_MODEL` / `ANTHROPIC_MODEL` fallbacks

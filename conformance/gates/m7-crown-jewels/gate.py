@@ -19,7 +19,7 @@ Outcomes: PASS | FAIL | BLOCKED | INVALID. INVALID means "could not judge": an e
 unreachable SAGE, or a recall that produced no output at all. A reachable store that returns no
 record for the probe is FAIL ("empty result") — judged and wrong, never a pass by agreement-on-absence.
 
-Env: JACK_BIN, ANTHROPIC_BASE_URL, SAGE_HEALTH (http://127.0.0.1:8099/health), JACK_TIMEOUT (120),
+Env: JACK_BIN, JACK_BASE_URL, SAGE_HEALTH (http://127.0.0.1:8099/health), JACK_TIMEOUT (120),
      M7_GATE_OUT (output dir; default conformance/out/m7-crown-jewels).
 """
 from __future__ import annotations
@@ -412,7 +412,7 @@ def run_self_test() -> int:
             fh.write("#!/usr/bin/env bash\nexit 0\n")
         os.chmod(stub, 0o755)
         env = dict(os.environ)
-        env.update({"JACK_BIN": stub, "ANTHROPIC_BASE_URL": "http://127.0.0.1:1",
+        env.update({"JACK_BIN": stub, "JACK_BASE_URL": "http://127.0.0.1:1",
                     "SAGE_HEALTH": "http://127.0.0.1:1/health", "FORCE_BEAST_CRATE": "1",
                     "M7_GATE_OUT": os.path.join(td, "out"),
                     # ...and the PUBLIC evidence dir too: without this the self-test's empty-store
@@ -424,6 +424,24 @@ def run_self_test() -> int:
         out = proc.stdout + proc.stderr
         check(proc.returncode != 0 and "INVALID=" in out and "INVALID=0" not in out,
               f"negative: FULL gate on an EMPTY SAGE store exits NON-ZERO (rc={proc.returncode})")
+
+        # BLOCKS-WHEN-UNSET (#181): the gate must BLOCK when the base URL Jack actually reads is
+        # absent. A positive-only self-test is how this rotted before — it set the stale name
+        # (`ANTHROPIC_BASE_URL`, deleted by #153) itself and could never notice the gate was
+        # reading a variable Jack no longer consults. This negative drives the WHOLE gate with
+        # `JACK_BASE_URL` REMOVED (the binary passes the existence check, so the block is purely
+        # the env check) and requires the BLOCKED diagnostic + rc 2, and no verdict.
+        env_no_url = dict(env)
+        env_no_url.pop("JACK_BASE_URL", None)
+        # An inherited `ANTHROPIC_BASE_URL` must NOT satisfy the check (the gate reads JACK_*):
+        # keep it if the ambient env has it, which is exactly the stale-name trap.
+        proc2 = subprocess.run([sys.executable, os.path.abspath(__file__)],
+                               capture_output=True, text=True, env=env_no_url, timeout=60)
+        out2 = proc2.stdout + proc2.stderr
+        check(proc2.returncode == 2 and "BLOCKED: JACK_BASE_URL unset" in out2,
+              f"negative: JACK_BASE_URL unset => BLOCKED + rc 2 (rc={proc2.returncode})")
+        check("== verdict:" not in out2 and "INVALID=" not in out2,
+              "negative: the unset-URL run BLOCKS before any capture (no verdict, no scores)")
 
     print(f"== self-test: ok={ok} fail={bad} ==")
     if bad == 0 and ok > 0:
@@ -491,7 +509,11 @@ def _rustc_version() -> str:
 
 def run_live() -> int:
     jack = os.environ.get("JACK_BIN", "target/debug/jack")
-    gateway = os.environ.get("ANTHROPIC_BASE_URL")
+    # #153 renamed Jack's provider base URL to `JACK_BASE_URL` (the `ANTHROPIC_*`/`CLAUDE_*`
+    # fallbacks were removed). The gate must read the name Jack actually reads (#181): reading the
+    # deleted name would let the gate launch the binary with NO base URL, and would block on a
+    # variable Jack no longer consults. See the BLOCKS-when-unset self-test below.
+    gateway = os.environ.get("JACK_BASE_URL")
     sage = os.environ.get("SAGE_HEALTH", "http://127.0.0.1:8099/health")
     timeout = int(os.environ.get("JACK_TIMEOUT", "120"))
     tree_commit = _tree_commit()
@@ -502,7 +524,7 @@ def run_live() -> int:
         print(f"BLOCKED: no jack binary at {jack}")
         return 2
     if not gateway:
-        print("BLOCKED: ANTHROPIC_BASE_URL unset")
+        print("BLOCKED: JACK_BASE_URL unset")
         return 2
 
     def session(prompt: str) -> str:

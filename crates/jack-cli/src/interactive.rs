@@ -36,7 +36,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
-use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner, TurnOutcome};
+use jack_core::{
+    agent_tool_definition, Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner,
+    TurnOutcome,
+};
 use jack_perm::{PermissionEngine, WorkspaceTrust};
 use jack_provider::{AnthropicWire, ContentBlock, Message, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
@@ -172,8 +175,10 @@ pub async fn run_interactive(
     //    full interactive frame it cannot use and then die over it, the error mangled into the
     //    footer because the TUI already owned the screen. (Resolving *which* endpoint is the
     //    config issue's; this only reorders the failure to precede the screen grab. #127)
+    // Shared so the lead and every background child talk through one live wire (#181): the
+    // `Agent` tool's `run_in_background` path is wired below against this same transport.
     let provider = match AnthropicWire::live_from_env() {
-        Ok(provider) => provider,
+        Ok(provider) => Arc::new(provider),
         Err(err) => {
             eprintln!("{}", provider_unavailable(&err));
             return ExitCode::from(1);
@@ -214,9 +219,13 @@ pub async fn run_interactive(
             input_schema: tool.schema(),
         })
         .collect();
+    // The `Agent` tool (#181): advertised so the model can call `run_in_background`, with its
+    // runner wired to the real dispatcher below.
+    tools.push(agent_tool_definition());
     let engine: Arc<dyn PermissionEngine> =
         Arc::new(crate::turn::engine_from_env(skip_permissions));
-    let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), WorkspaceTrust::Trusted);
+    let runtime =
+        jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), WorkspaceTrust::Trusted);
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
     let (mcp_tools, mcp_defs) = match mcp_config {
@@ -243,8 +252,17 @@ pub async fn run_interactive(
     if let Some(prompt) = system {
         agent_config.system = Some(prompt.to_string());
     }
-    let agent = Agent::new(Box::new(provider), agent_config).with_tools(
-        tools,
+    // The free-lead wiring (#181): one channel shared by the `Agent`-tool runner (where a child's
+    // report lands) and the lead (drained at the top of each turn). The interactive loop reuses one
+    // `Agent` across turns, so a background report folds in on the next prompt.
+    let channel = NotificationChannel::new();
+    let runner = crate::subagents::agent_tool_runner(
+        provider.clone(),
+        agent_config.clone(),
+        cwd.clone(),
+        engine.clone(),
+        add_dir.to_vec(),
+        channel.clone(),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
@@ -252,6 +270,12 @@ pub async fn run_interactive(
             allowed_roots: add_dir.to_vec(),
         }),
     );
+    let agent = Agent::new(
+        crate::subagents::shared_provider(provider.clone()),
+        agent_config,
+    )
+    .with_tools(tools, runner)
+    .with_background_reports(channel);
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
     let store = SessionStore::from_env(cwd.clone())

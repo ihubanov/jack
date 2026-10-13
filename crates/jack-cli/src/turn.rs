@@ -17,8 +17,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
-    send_message_tool_definition, Agent, AgentConfig, RunResult, SendMessageRunner, TeammateBus,
-    ToolOutput, ToolRunner, TurnOutcome, DEFAULT_SENDER, DEFAULT_TEAM,
+    agent_tool_definition, send_message_tool_definition, Agent, AgentConfig, NotificationChannel,
+    RunResult, SendMessageRunner, TeammateBus, ToolOutput, ToolRunner, TurnOutcome, DEFAULT_SENDER,
+    DEFAULT_TEAM,
 };
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
@@ -359,10 +360,12 @@ async fn prepare(
     add_dir: &[PathBuf],
     system: Option<&str>,
 ) -> Result<Prepared, ExitCode> {
-    let provider = AnthropicWire::live_from_env().map_err(|err| {
+    // One live wire for the whole session: the lead and every background child talk through this
+    // `Arc` (`AnthropicWire` is not `Clone`; see `subagents::shared_provider`). #181.
+    let provider = Arc::new(AnthropicWire::live_from_env().map_err(|err| {
         eprintln!("error: {err}");
         ExitCode::from(1)
-    })?;
+    })?);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -389,13 +392,14 @@ async fn prepare(
     // `SendMessage` is not a jack-tools built-in; it is the teammate/peer tool (#104) and is
     // advertised here so the model can address a peer with `to: "uds:<path>"`.
     tools.push(send_message_tool_definition());
+    // The `Agent` tool (#181): the subagent launcher. Advertised so the model can actually call
+    // `run_in_background`; without it the free-lead jewel was unreachable from the binary (the
+    // #140 shape). Its runner is wired to a real dispatcher below.
+    tools.push(agent_tool_definition());
     let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(skip_permissions));
-    let runtime = jack_tools::ToolRuntime::new(set, engine, cwd.clone(), WorkspaceTrust::Trusted);
-    let permitted = PermittedRunner {
-        runtime,
-        cwd: cwd.clone(),
-        allowed_roots: add_dir.to_vec(),
-    };
+    let runtime =
+        jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), WorkspaceTrust::Trusted);
+    let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
     let (mcp_tools, mcp_defs) = match mcp_config {
@@ -433,7 +437,27 @@ async fn prepare(
     if let Some(prompt) = system {
         agent_config.system = Some(prompt.to_string());
     }
-    let agent = Agent::new(Box::new(provider), agent_config).with_tools(tools, Box::new(runner));
+
+    // The free-lead wiring (#181): one notification channel shared by the `Agent`-tool runner (the
+    // child's terminal report lands here) and the lead (which drains it at the top of every turn).
+    // Wrapping the existing runner in an `AgentToolRunner` intercepts `Agent` calls and dispatches
+    // them; every other tool still falls through to `SendMessageRunner`.
+    let channel = NotificationChannel::new();
+    let runner = crate::subagents::agent_tool_runner(
+        provider.clone(),
+        agent_config.clone(),
+        cwd.clone(),
+        engine.clone(),
+        add_dir.to_vec(),
+        channel.clone(),
+        Box::new(runner),
+    );
+    let agent = Agent::new(
+        crate::subagents::shared_provider(provider.clone()),
+        agent_config,
+    )
+    .with_tools(tools, runner)
+    .with_background_reports(channel);
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).
@@ -485,8 +509,10 @@ fn peer_name(cwd: &std::path::Path, session_id: &str, name: Option<&str>) -> Str
     format!("{base}-{suffix}")
 }
 
-/// The final assistant text of a transcript (the run's answer).
-fn final_text(messages: &[Message]) -> String {
+/// The final assistant text of a transcript (the run's answer). Shared with the free-lead
+/// dispatcher (`subagents::RuntimeDispatcher`) so a background child's terminal report is the same
+/// text a foreground child would have folded (#181).
+pub(crate) fn final_text(messages: &[Message]) -> String {
     messages
         .iter()
         .rev()
@@ -770,11 +796,28 @@ fn emit(result: &RunResult, format: &str, session_id: &str) {
 }
 
 /// A `jack-core` [`ToolRunner`] over jack-tools' permission-gated runtime.
-struct PermittedRunner {
+pub(crate) struct PermittedRunner {
     runtime: jack_tools::ToolRuntime,
     cwd: PathBuf,
     /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
     allowed_roots: Vec<PathBuf>,
+}
+
+impl PermittedRunner {
+    /// Build a runner over `runtime` for the workspace at `cwd`, with additional readable roots.
+    /// Shared with the free-lead child factory (`subagents::ChildFactory`), so a background child's
+    /// tools are judged by the same permission-gated runtime as the lead's (#181).
+    pub(crate) fn new(
+        runtime: jack_tools::ToolRuntime,
+        cwd: PathBuf,
+        allowed_roots: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            runtime,
+            cwd,
+            allowed_roots,
+        }
+    }
 }
 
 #[async_trait]
