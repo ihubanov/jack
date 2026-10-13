@@ -32,6 +32,8 @@ mod dump;
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
+// Discovered skills → the system prompt the model is sent (#187).
+mod skills;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
@@ -173,6 +175,13 @@ struct Cli {
     /// kanban tools are advertised. Hidden — not part of the reference CLI surface.
     #[arg(long = "dump-tools", hide = true)]
     dump_tools: bool,
+
+    /// Jack's own test surface (#187): print the **system prompt a turn sends to the model** —
+    /// Jack's default identity plus the discovered-skills section. This is the wire-side view of
+    /// "what the model is TOLD it can do", used to prove the skills Jack ships reach the model.
+    /// Hidden — not part of the reference CLI surface.
+    #[arg(long = "dump-system-prompt", hide = true)]
+    dump_system_prompt: bool,
 
     /// Jack's own test surface (#175): render the **SAGE-backed task board** — ask SAGE
     /// (`sage_backlog`) for the tasks and account them per status. SAGE is authoritative
@@ -319,6 +328,9 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_tools {
         return dump::dump_tools(cli.json);
+    }
+    if cli.dump_system_prompt {
+        return dump::dump_system_prompt(cli.json);
     }
     if cli.dump_tasks {
         return dump::dump_tasks(cli.json);
