@@ -22,6 +22,7 @@ showing closed questions as open.
 | **`--name` / `--add-dir`** | **KEEP as-is** | 2026-10-12 | operator ruling; generic flag names are not borrowed branding. The `--no-guardrails` precedent covers distinctive/branded names, not ordinary words |
 | **`--dangerously-skip-permissions`** | **REMOVE it. Jack's own flag is `--no-guardrails`** | 2026-10-12 | operator ruling; a deliberate divergence from captured reference parity — `conformance/fixtures/core/cli-help.txt:13,20` and `docs/spec/core/cli-surface.md:66,73` change with it |
 | **where development lives** | **GitLab stays the development home; GitHub is kept CONTINUOUSLY CURRENT with a fresh export on every green `main`** | 2026-10-12 | operator ruling; supersedes BOTH the earlier "move everything" choice and the same-day "per release" cadence — the operator wants to build from latest, not from the last tag |
+| **vendor names in Jack's own text** | **SCRUB.** Jack is not a fork; its user-facing text names no vendor. `LICENSE`/`NOTICE` are the entire attribution surface | 2026-10-13 | operator ruling; amends `JACK_REWRITE_PLAN.md:27`, which had *permitted* it — see the four classes and the DO-NOT-SCRUB list in #153 |
 | **beast / beast-sage scope** | **CORE of Jack — not deferrable, not optional; ships in the public repo** | 2026-10-12 | operator ruling; closes the open question at `JACK_REWRITE_PLAN.md:375`; `jack-beast` is already absent from `ops/publish-exclude.txt`, so it ships today — this makes that deliberate rather than incidental |
 | **#139 — M8 evidence on a version bump?** | **A version-string-only bump does NOT invalidate the M8 clean-container PASS** — advance `gate_sha` by ruling, NO re-run | 2026-10-12 | operator ruling; `docs/gates/m8-clean-container-gate.evidence`. The exemption is on the container-gate **assertions** (installs / no-toolchain / the `-p` nonce turn), which the version string cannot change — NOT on byte-identity: the version IS compiled in, so the shipped bytes differ (a stated compromise). Also motivated by the no-local-builds rule: the v0.2.0 artifact can only come from CI, whose `build` job is blocked by this very lint check |
 | **`ops/shift-log.md`** | **EXCLUDE** from the publish surface | 2026-10-09 | in `ops/publish-exclude.txt`; the gate enforces |
@@ -102,6 +103,34 @@ changes **how often** that export is built, and nothing about what may be in it.
 
 **Already done:** `ihubanov/jack` is seeded (private, one commit, 468 files, verified clean —
 no excluded paths, zero hits for the internal host or domain). The sync mechanism itself is **#151**.
+
+### Jack is not a fork — scrub the vendor from its own voice — ruled 2026-10-13
+
+> *"'a fork of Claude Code' — Man WTF is this bullshit... jack is not a fork anymore!!! We need to
+> scrub claude code from here..."*
+
+Unambiguous, and it overrides `JACK_REWRITE_PLAN.md:27`, which had explicitly **permitted**
+*"user-facing text may say 'a fork of Claude Code'"*. That permission is why line 1 of `jack --help`
+read `Jack, a fork of Claude Code` and why no sweep flagged it: **a permitted trace does not look
+like a defect** to a scanner or to a reviewer. The plan row is amended in the same change.
+
+**The measurement matters more than the ruling, because "scrub" means four different things here and
+one of them would break the product.** Measured on the shipped binary (`9904300456`) and the tree:
+
+| class | examples | call |
+|---|---|---|
+| **1. Jack in its own voice** | `about = "Jack, a fork of Claude Code"`; `"No other Claude Code sessions are running on this machine."`; `"This fork refuses to connect to…"`; the `CLAUDE.md` mention in a user message | **SCRUB.** No cost, no decision needed |
+| **2. Legacy env fallbacks** | `JACK_MODEL`→`CLAUDE_MODEL`→`ANTHROPIC_MODEL`, same for `_API_KEY`, `_BASE_URL`, `_CONFIG_DIR`; `CLAUDE_LOCAL_ALLOW_ANTHROPIC` | **REMOVE.** `JACK_*` is already primary everywhere, so these are pure parity baggage — the same divergence precedent as `--no-guardrails` |
+| **3. Config dir and sockets** | `DEFAULT_CONFIG_DIR_NAME = ".claude-local"`, `/tmp/claude-local-<uid>`, `/etc/claude-code/` | **FIX — and this one is a real bug, not branding.** The plan already specified `.jack` / `~/.jack`; the code drifted. As shipped, Jack shares a config dir **and a socket namespace** with an unrelated installed tool, so peer discovery can cross between them |
+| **4. Load-bearing — DO NOT SCRUB** | `anthropic-version` / `anthropic-beta` HTTP headers; `DENYLIST = ["anthropic.com","statsig.com","sentry.io"]`; the egress purpose label `inference:anthropic-sdk-client` | **KEEP.** The headers **are** the Messages API wire format — delete them and every request fails. The denylist strings exist to **block** those hosts: scrubbing them would quietly re-enable telemetry egress. A careless scrub makes Jack *able* to phone home |
+
+**The trap in this task is class 4.** An agent told to "scrub claude code" will cheerfully delete a
+required HTTP header and a security denylist, and the result still compiles. The gate therefore has
+to assert those strings are **present**, not absent — the inverse of the rest of the scrub.
+
+**Reserved to the operator, not decided here:** `claudecode/toolUseId` (the MCP `_meta` key) and
+`claude_code_version` (in the status JSON). These are **external compatibility** surfaces — an MCP
+server or a downstream tool may key on them. Renaming is an interop break, not a rename.
 
 ### #112 is PARKED, not pending — 2026-10-12
 

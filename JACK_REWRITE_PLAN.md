@@ -22,9 +22,9 @@ and a provider-agnostic core.
 | Path | Clean-room rewrite (not in-place rebrand, not building on another OSS base) |
 | Language | **Rust** |
 | Primary drivers | (1) legal / open-source freedom, (2) speed, (3) functionality & extensibility |
-| Config dir | `.jack` / `~/.jack`, **with legacy read-through** of `.claude-local` / `.claude` |
-| Env vars | `JACK_*` adopted, old `CLAUDE_*` / `ANTHROPIC_*` kept as fallbacks |
-| Attribution | Keep upstream LICENSE/NOTICE; user-facing text may say "a fork of Claude Code" |
+| Config dir | `.jack` / `~/.jack`, sockets under `/tmp/jack-<uid>`. **The code drifted from this** — `DEFAULT_CONFIG_DIR_NAME` is still `.claude-local` and the socket dir is still `/tmp/claude-local-<uid>`, which makes Jack share a config dir and a socket namespace with an unrelated installed tool. That is a collision, not only a name (#153). Legacy read-through is **dropped** with the env fallbacks |
+| Env vars | `JACK_*` is the **only** supported surface; the `CLAUDE_*` / `ANTHROPIC_*` fallbacks are **removed** (operator ruling 2026-10-13). Exception, and it is not a fallback: the `anthropic-version` / `anthropic-beta` **HTTP headers** are the Messages API wire format and stay — see the DO-NOT-SCRUB list in #153 |
+| Attribution | Keep upstream LICENSE/NOTICE — that is the **whole** attribution surface. Jack's user-facing text names **no** vendor and never calls itself a fork (operator ruling 2026-10-13, `docs/operator-decisions.md`; superseded the earlier "may say 'a fork of Claude Code'" permission, which had put a vendor name in line 1 of `--help`) |
 | Naming | product "Jack", binary `jack`, package `@jack-ai-friend/cli` (per prior WIP) |
 | **beast / beast-sage** | **CORE — not deferrable, not optional; ships in the public repo** (operator ruling 2026-10-12; the §9 open question is closed) |
 
