@@ -863,14 +863,18 @@ fn gate11_transcript_row_is_not_flanked_by_the_border() {
 fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     let _serial = pty_lock();
     // First assistant block: two paragraphs (a blank line between them — the missing `\n\n` is part
-    // of the #186 signal) padded so the merged turn overflows the 37-row transcript pane.
+    // of the #186 signal). Each line is ~80 chars, 70 lines: on the un-fixed renderer the newlines
+    // are stripped, welding the whole block into ONE wrapped monolith (~47 rows) that overflows the
+    // 37-row pane and clips its own tail; on the fixed renderer the lines stay separate and the pane
+    // scrolls to the end. Either way the block far exceeds the pane, so the test is about *which*
+    // end of an over-tall turn survives.
     let mut first_text = String::new();
-    for n in 0..26 {
-        first_text.push_str(&format!("FIRSTPAD_{n:02}\n"));
+    for n in 0..35 {
+        first_text.push_str(&format!("FIRSTPAD_{n:02} {}\n", "=".repeat(68)));
     }
     first_text.push('\n'); // <-- the blank line inside the first text block
-    for n in 26..50 {
-        first_text.push_str(&format!("FIRSTPAD_{n:02}\n"));
+    for n in 35..70 {
+        first_text.push_str(&format!("FIRSTPAD_{n:02} {}\n", "=".repeat(68)));
     }
     first_text.push_str("PARA_TAIL_QQQ");
 
