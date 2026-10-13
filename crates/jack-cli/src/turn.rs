@@ -737,10 +737,45 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
 ///
 /// Only the `image` and `pdf` types are recognised by name; everything else is left a plain
 /// string, which is what keeps an ordinary text Read from over-wrapping.
+///
+/// **Array payloads (#191).** A `Value::Array` is passed through as wire content blocks ONLY when
+/// every element carries one of these types; any other array is a tool's data digest, not content.
+pub(crate) const WIRE_BLOCK_TYPES: &[&str] = &[
+    "text",
+    "image",
+    "document",
+    "tool_use",
+    "tool_result",
+    "thinking",
+    "redacted_thinking",
+];
+
 pub(crate) fn route_read_payload(data: Option<Value>) -> (Option<Value>, Option<Value>) {
     match data {
-        // A caller-supplied block array is already wire-shaped: pass it through.
-        Some(blocks @ Value::Array(_)) => (Some(blocks), None),
+        // An array is wire-shaped ONLY if it is non-empty AND every element is an object carrying a
+        // RECOGNISED content-block `type`. #191: a blanket passthrough here assumed ANY array was a
+        // block array, so a tool that returned a bare LIST (e.g. `sage_backlog`'s `Vec` of task
+        // objects, none of which carry a `type`) had its human-readable `content` string silently
+        // REPLACED by raw data the model cannot read — an empty board gave the model `"content": []`,
+        // literally nothing, though the string was non-empty. Anything not wire-shaped is a digest:
+        // the string stays the model's content, and the data is kept OFF the wire in the transcript
+        // (the same model-safe channel the `pdf` case uses). An EMPTY array never beats a non-empty
+        // string — it carries no data worth keeping, so it is dropped outright.
+        Some(Value::Array(items)) => {
+            let wire_shaped = !items.is_empty()
+                && items.iter().all(|b| {
+                    b.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| WIRE_BLOCK_TYPES.contains(&t))
+                });
+            if wire_shaped {
+                (Some(Value::Array(items)), None)
+            } else if items.is_empty() {
+                (None, None)
+            } else {
+                (None, Some(Value::Array(items)))
+            }
+        }
         Some(block @ Value::Object(_)) => match block.get("type").and_then(Value::as_str) {
             Some("image") => (Some(Value::Array(vec![block])), None),
             Some("pdf") => (None, Some(Value::Array(vec![block]))),
@@ -1023,6 +1058,81 @@ mod tool_result_tests {
             "a text toolUseResult digest is dropped: the result stays a string"
         );
         assert_eq!(route_read_payload(None), (None, None));
+    }
+
+    /// #191: the array branch. A wire-shaped block array passes through; ANY other array is a
+    /// tool's data digest and must NOT become the model's content. **Negative-controlled:**
+    /// restoring the blanket passthrough (`Some(blocks @ Value::Array(_)) => (Some(blocks), None)`)
+    /// turns every non-wire case below RED.
+    #[test]
+    fn route_read_payload_array_is_digest_unless_wire_shaped() {
+        let blocks = json!([{ "type": "text", "text": "hi" }]);
+        assert_eq!(
+            route_read_payload(Some(blocks.clone())),
+            (Some(blocks), None),
+            "a wire-shaped block array passes through"
+        );
+        // A bare list of task-like objects (none carry a `type`): a digest, not content.
+        let tasks =
+            json!([{ "id": "a", "status": "in_progress" }, { "id": "b", "status": "done" }]);
+        assert_eq!(
+            route_read_payload(Some(tasks.clone())),
+            (None, Some(tasks)),
+            "a non-block array is not content: off the wire, kept in the transcript"
+        );
+        // The empty board (#191): an empty array must NEVER beat a non-empty string.
+        assert_eq!(
+            route_read_payload(Some(json!([]))),
+            (None, None),
+            "an empty array must not become empty model content"
+        );
+        // One non-block element makes the WHOLE array a digest (all, not any).
+        let mixed = json!([{ "type": "text", "text": "ok" }, { "id": "x" }]);
+        assert_eq!(
+            route_read_payload(Some(mixed.clone())),
+            (None, Some(mixed)),
+            "one non-block element makes the whole array a digest"
+        );
+    }
+
+    /// THE GATE (#191): what the MODEL **receives**. For every shape a tool's `data` can take, a
+    /// tool that produced a NON-EMPTY string must reach the model with NON-EMPTY content. This
+    /// asserts the CONSUMER's step (`jack-core`'s `blocks.unwrap_or(Value::String(content))`), NOT
+    /// the Outcome — an Outcome-level check (and `jack --sage-board` itself) sailed straight
+    /// through this defect while green.
+    #[test]
+    fn model_content_is_never_empty_for_a_nonempty_tool_string() {
+        let s = "SAGE board: no open tasks.";
+        let cases: [(Option<Value>, Option<Value>); 6] = [
+            (None, None),
+            (Some(json!([])), None),
+            (Some(json!([{ "id": "a", "status": "done" }])), None),
+            (Some(json!({ "type": "text", "file": {} })), None),
+            (Some(json!({ "anything": 1 })), None),
+            (
+                Some(json!([{ "type": "image", "source": {} }])),
+                Some(json!([{ "type": "image", "source": {} }])),
+            ),
+        ];
+        for (data, want_blocks) in cases {
+            let out = tool_output(jack_tools::Outcome::Ok {
+                content: s.to_string(),
+                data: data.clone(),
+            });
+            assert_eq!(out.blocks, want_blocks, "wrong blocks for {data:?}");
+            // Exactly the consumer's step.
+            let fallback = Value::String(out.content.clone());
+            let model = out.blocks.clone().unwrap_or(fallback);
+            let empty = match &model {
+                Value::String(x) => x.is_empty(),
+                Value::Array(a) => a.is_empty(),
+                _ => false,
+            };
+            assert!(
+                !empty,
+                "a non-empty tool string must not reach the model as empty content; data={data:?}"
+            );
+        }
     }
 
     /// `tool_output` for the plain string / error cases has neither wire blocks nor transcript.
