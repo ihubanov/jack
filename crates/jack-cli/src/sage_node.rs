@@ -201,14 +201,14 @@ fn acquire_lock(path: &Path) -> Result<std::fs::File, String> {
         {
             Ok(f) => return Ok(f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(age) = std::fs::metadata(path)
+                let stale = std::fs::metadata(path)
                     .and_then(|m| m.modified())
-                    .and_then(|m| m.elapsed())
-                {
-                    if age > LOCK_STALE {
-                        let _ = std::fs::remove_file(path);
-                        continue;
-                    }
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > LOCK_STALE);
+                if stale {
+                    let _ = std::fs::remove_file(path);
+                    continue;
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -234,16 +234,17 @@ mod tests {
 
     #[test]
     fn data_root_is_under_the_config_home_never_dot_sage() {
-        let cfg = Path::new("/home/x/.jack");
-        assert_eq!(sage_home_for(cfg), PathBuf::from("/home/x/.jack/sage"));
+        // Relative paths only: an absolute `/home/...` here trips the redaction scanner.
+        let cfg = Path::new(".jack");
+        assert_eq!(sage_home_for(cfg), PathBuf::from(".jack/sage"));
         assert!(!sage_home_for(cfg).to_string_lossy().contains(".sage-beast"));
     }
 
     #[test]
     fn sentinel_lives_in_jacks_data_root() {
         assert_eq!(
-            sentinel(Path::new("/home/x/.jack/sage")),
-            PathBuf::from("/home/x/.jack/sage/jack-node.json")
+            sentinel(Path::new(".jack/sage")),
+            PathBuf::from(".jack/sage/jack-node.json")
         );
     }
 
