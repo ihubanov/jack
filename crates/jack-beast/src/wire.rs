@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::client::{SageError, SageTransport};
-use crate::request::{MemoryType, RecallRequest, RememberRequest};
+use crate::request::{BacklogRequest, MemoryType, RecallRequest, RememberRequest};
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
 
 /// The embed step (observed: `POST /v1/embed {"text": q}`).
@@ -56,6 +56,10 @@ pub const EMBED_PATH: &str = "/v1/embed";
 pub const QUERY_PATH: &str = "/v1/memory/query";
 /// The write/staging RPC seen in the same capture (`POST /v1/memory/submit`).
 pub const SUBMIT_PATH: &str = "/v1/memory/submit";
+/// The board **read** RPC (observed: a signed `GET /v1/memory/tasks`; see
+/// `docs/provenance/core/140-sage-kanban-wiring.md`). Only the READ was observed — the kanban
+/// **write** route is not part of the captured wire and is deliberately not invented (#185).
+pub const TASKS_PATH: &str = "/v1/memory/tasks";
 /// The observed `provider` field sent on recall (and submit).
 pub const OBSERVED_PROVIDER: &str = "beast-sage";
 /// The domain the captured agent's own writes carried (submit requires a non-empty domain;
@@ -704,6 +708,84 @@ impl HttpSageTransport {
         }
         Ok(())
     }
+
+    /// The board **read**: a signed `GET /v1/memory/tasks` (observed shape). The node returns
+    /// `{returned, total, scan_capped, tasks:[{memory_id, content, domain_tag, task_status,
+    /// assignee, confidence_score, created_at}]}`; a bare array is also accepted. The task list is
+    /// returned as `BacklogResponse` (a `Vec<Value>`), which is what `SageClient::backlog`
+    /// deserialises.
+    ///
+    /// A node that cannot be reached is [`SageError::Transport`] and a non-200 is
+    /// [`SageError::Rejected`] — never a silent empty board (#185).
+    fn backlog(&self, request: &BacklogRequest) -> Result<Value, SageError> {
+        let mut query: Vec<String> = Vec::new();
+        if let Some(domain) = request.domain.as_deref().filter(|d| !d.is_empty()) {
+            query.push(format!("domain={}", url_encode(domain)));
+        }
+        if let Some(limit) = request.limit {
+            query.push(format!("limit={limit}"));
+        }
+        if let Some(offset) = request.offset {
+            query.push(format!("offset={offset}"));
+        }
+        let path = if query.is_empty() {
+            TASKS_PATH.to_string()
+        } else {
+            format!("{TASKS_PATH}?{}", query.join("&"))
+        };
+        // A GET carries no body; the path (including the query string) is signed.
+        let headers = self.auth_headers("GET", &path, &[])?;
+        let url = format!("{}{path}", self.config.endpoint);
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "GET", &headers, &[]).map_err(|e| {
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
+        })?;
+        if response.status != 200 {
+            return Err(SageError::Rejected {
+                tool: "sage_backlog".into(),
+                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+            });
+        }
+        let parsed: Value =
+            serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+                tool: "sage_backlog".into(),
+                detail: format!("parse /v1/memory/tasks response: {e}"),
+            })?;
+        // The observed wrapper carries `tasks`; a bare array is tolerated. Anything else is an
+        // error, never an empty board.
+        match parsed {
+            Value::Array(_) => Ok(parsed),
+            Value::Object(mut obj) => match obj.remove("tasks") {
+                Some(Value::Array(tasks)) => Ok(Value::Array(tasks)),
+                _ => Err(SageError::Malformed {
+                    tool: "sage_backlog".into(),
+                    detail: "response had no `tasks` array".into(),
+                }),
+            },
+            _ => Err(SageError::Malformed {
+                tool: "sage_backlog".into(),
+                detail: "response was neither an array nor an object with `tasks`".into(),
+            }),
+        }
+    }
+}
+
+/// Percent-encode the characters that are unsafe in a URL query value (the minimal set the query
+/// string needs; a domain tag is `[A-Za-z0-9._-]` in practice, but encode defensively).
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 impl SageTransport for HttpSageTransport {
@@ -738,6 +820,27 @@ impl SageTransport for HttpSageTransport {
                     tool: tool.to_string(),
                     detail: e.to_string(),
                 })
+            }
+            // The board READ is the one observed kanban route (#185): a signed `GET
+            // /v1/memory/tasks`. It goes to the NODE — never to a process-local store.
+            "sage_backlog" => {
+                let request: BacklogRequest =
+                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
+                        tool: tool.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                self.backlog(&request)
+            }
+            // The kanban **write** routes (`sage_task`/`sage_reflect`/`sage_turn`) are NOT part of
+            // the captured wire and are deliberately not invented. They fail LOUDLY with the
+            // reason, never a silent success (#185) — an absent write route must be
+            // distinguishable from a completed one in the model-visible result.
+            other @ ("sage_task" | "sage_reflect" | "sage_turn") => {
+                Err(SageError::Transport(format!(
+                    "SAGE tool `{other}` needs the SAGE node's kanban write RPC, which is not part \
+                     of the captured wire; Jack refuses to invent a route. The board READ \
+                     (`sage_backlog`) is available; create/advance tasks through SAGE directly."
+                )))
             }
             other => Err(SageError::Transport(format!(
                 "SAGE tool `{other}` is not on the observed wire"
@@ -783,5 +886,62 @@ mod egress_tests {
             .ensure_egress("https://anthropic.com/v1/memory/query")
             .unwrap_err();
         assert!(err.to_string().contains("egress guard refused"), "{err}");
+    }
+
+    /// Serve one canned HTTP response to one connection and return the endpoint URL.
+    fn serve_once(response: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let _ = sock.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    /// #185: `sage_backlog` reaches the NODE — a signed `GET /v1/memory/tasks` — and unwraps the
+    /// observed `{tasks:[…]}` envelope into the `BacklogResponse` array. It never consults a local
+    /// store.
+    #[test]
+    fn backlog_reads_the_tasks_envelope_from_the_node() {
+        let body = r#"{"returned":1,"total":1,"scan_capped":false,
+            "tasks":[{"memory_id":"t1","content":"do the thing","domain_tag":"d",
+            "task_status":"planned","assignee":"a","confidence_score":0.9,
+            "created_at":"2026-10-13T00:00:00Z"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let response: &'static str = Box::leak(response.into_boxed_str());
+        let endpoint = serve_once(response);
+        let t = transport(&endpoint);
+        let out = t.call("sage_backlog", &json!({})).unwrap();
+        let tasks = out.as_array().expect("a tasks array");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["memory_id"], "t1");
+        assert_eq!(tasks[0]["task_status"], "planned");
+    }
+
+    /// #185: a kanban **write** tool has no captured route — it fails LOUDLY (Transport), never a
+    /// silent success, so an absent write route is distinguishable from a completed one.
+    #[test]
+    fn kanban_write_tools_fail_loudly_not_silently() {
+        let t = transport("http://127.0.0.1:1");
+        for tool in ["sage_task", "sage_reflect", "sage_turn"] {
+            let err = t.call(tool, &json!({})).unwrap_err();
+            assert!(
+                err.is_transport(),
+                "`{tool}` must be a loud transport error"
+            );
+            assert!(
+                err.to_string().contains("write RPC"),
+                "`{tool}` must name the missing write route: {err}"
+            );
+        }
     }
 }
