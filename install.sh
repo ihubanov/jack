@@ -186,6 +186,18 @@ elif [ -n "${TMP:-}" ] && [ -x "$TMP/unpacked/sage-gui" ]; then
 fi
 if [ -n "$SAGE_SRC" ]; then
     install -m 0755 "$SAGE_SRC" "$DESTDIR/sage-gui" || die "failed to install sage-gui to $DESTDIR/sage-gui"
+    # The bundle must match the pin (#147). A drifting bundle is REFUSED, not installed
+    # silently: this is the "what goes red when the bundled version drifts" point.
+    # `sage-pin-check.sh` lives next to this script (repo layout); in a bare release
+    # tarball without ops/, the check is skipped with a note rather than faked.
+    PIN_CHECK=""
+    [ -n "$SRCDIR" ] && [ -f "$SRCDIR/ops/sage-pin-check.sh" ] && PIN_CHECK="$SRCDIR/ops/sage-pin-check.sh"
+    if [ -n "$PIN_CHECK" ]; then
+        JACK_SAGE_BIN="$DESTDIR/sage-gui" bash "$PIN_CHECK" ||
+            die "bundled sage-gui does not match sage-version.lock (see ops/sage-pin-check.sh) — refusing to install a drifting bundle"
+    else
+        say "$PROG install: installed sage-gui but could not verify it against the pin (ops/sage-pin-check.sh not present) — verify manually."
+    fi
     say "$PROG install: installed the bundled SAGE node (sage-gui) to $DESTDIR/sage-gui"
 else
     say "$PROG install: no SAGE node bundled — Jack starts its own node only if sage-gui is on PATH or JACK_SAGE_BIN is set; otherwise SAGE recall reports a loud error (never an empty store)."
