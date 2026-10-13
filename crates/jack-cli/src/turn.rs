@@ -437,6 +437,14 @@ async fn prepare(
     if let Some(prompt) = system {
         agent_config.system = Some(prompt.to_string());
     }
+    // #187: APPEND the discovered-skills section to whatever base was chosen — the default identity
+    // or the #155 S1 `--system-prompt` override — so the skills Jack ships reach the model on the
+    // live turn instead of only `--dump-skills`. An empty section leaves the base byte-identical.
+    let skills = crate::skills::skills_section(&config_home, &cwd);
+    if !skills.is_empty() {
+        let base = agent_config.system.take().unwrap_or_default();
+        agent_config.system = Some(format!("{base}{skills}"));
+    }
 
     // The free-lead wiring (#181): one notification channel shared by the `Agent`-tool runner (the
     // child's terminal report lands here) and the lead (which drains it at the top of every turn).

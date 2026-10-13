@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Skills-advertised gate (#187): the SHIPPED BINARY must TELL the model the skills it has.
+#
+#   ops/skills-advertised-gate.sh <binary>
+#   ops/skills-advertised-gate.sh --self-test
+#
+# WHY. The skills loader discovers skills (#67/#176) and `--dump-skills` shows them, but until #187
+# NOTHING in turn construction read them — so the two skills Jack ships were compiled into the
+# binary and invisible to the model. Unit tests (`bundled_skills_are_compiled_in`) stay green
+# straight through that defect: they ask the LIBRARY, not "was any model ever told?".
+#
+# This gate asks the SHIPPED BINARY the question only an advertised skill can answer: it PLANTs a
+# skill on disk and reads back what the binary says the model is SENT (`--dump-system-prompt`).
+# It FAILS when the skill is present on disk but absent from that surface.
+#
+# Exit: 0 GREEN; 1 RED; 2 usage/precondition error.
+set -euo pipefail
+self_path() {
+  local s="$1"
+  case "$s" in
+    */*) printf '%s/%s\n' "$(cd "$(dirname "$s")" && pwd)" "$(basename "$s")" ;;
+    *)   command -v -- "$s" 2>/dev/null || printf '%s\n' "$s" ;;
+  esac
+}
+SELF="$(self_path "$0")"
+HERE="$(cd "$(dirname "$SELF")" && pwd)"
+refuse() { echo "skills-advertised-gate: $1" >&2; exit 2; }
+
+PROBE="probe-skill"
+TOKEN="PROBE_BODY_TOKEN_187"
+
+# gate <bin> [<config-home>] — plant the probe skill, then check the model-facing surface.
+gate() {
+  local bin="$1" cfg="$2"
+  [ -x "$bin" ] || refuse "binary '$bin' not found/executable (pass the path; CI supplies the artifact)"
+  mkdir -p "$cfg/skills/$PROBE"
+  printf -- '---\nname: %s\ndescription: probe skill for the #187 gate\n---\n\n%s\n' \
+    "$PROBE" "$TOKEN" > "$cfg/skills/$PROBE/SKILL.md"
+
+  # `JACK_CONFIG_DIR` is the config home the user-skills layer resolves from; HOME covers a build
+  # that derives it from there instead.
+  local out
+  out="$(JACK_CONFIG_DIR="$cfg" HOME="$cfg" "$bin" --dump-system-prompt 2>&1 || true)"
+
+  echo "skills-advertised-gate: bin=$bin config-home=$cfg"
+  local fail=0
+  printf '%s' "$out" | grep -qF "$PROBE" \
+    || { echo "  MISSING: a skill ON DISK ($PROBE) is absent from what the model is sent" >&2; fail=1; }
+  printf '%s' "$out" | grep -qF "$TOKEN" \
+    || { echo "  MISSING: the probe skill's BODY did not reach the model" >&2; fail=1; }
+  printf '%s' "$out" | grep -qF 'peers' \
+    || { echo "  MISSING: the bundled skill 'peers' is not advertised" >&2; fail=1; }
+  printf '%s' "$out" | grep -qF 'team' \
+    || { echo "  MISSING: the bundled skill 'team' is not advertised" >&2; fail=1; }
+  if [ "$fail" -eq 0 ]; then
+    echo "skills-advertised-gate: GREEN — the on-disk skill and both bundled skills reach the model."
+    return 0
+  fi
+  echo "skills-advertised-gate: RED — a present skill was not advertised to the model." >&2
+  return 1
+}
+
+do_self_test() {
+  local tmp; tmp="$(mktemp -d)"; trap 'rm -rf "${tmp:-}"' EXIT
+  local fails=0
+  ok()  { echo "  ok:   $1"; }
+  bad() { echo "  FAIL: $1" >&2; fails=$((fails + 1)); }
+
+  mkdir -p "$tmp/ops"
+  awk 'NR==1{ print; print "printf \"SKILLS-GATE-COPY\\n\" >&2"; next } { print }' "$SELF" \
+    > "$tmp/ops/skills-advertised-gate.sh"
+  chmod +x "$tmp/ops/skills-advertised-gate.sh"
+  local GATE="$tmp/ops/skills-advertised-gate.sh"
+
+  # A stand-in for the REAL binary: it prints the system prompt it would send, reading the skills
+  # layer the same way the real one does (so planting a skill changes its answer).
+  cat > "$tmp/jack-reads" <<'FAKE'
+#!/usr/bin/env bash
+printf 'You are Jack.\n\n## Skills\n\n### peers\npeer guidance\n### team\nteam guidance\n'
+d="${JACK_CONFIG_DIR:-$HOME/.jack}/skills"
+for s in "$d"/*/SKILL.md; do [ -e "$s" ] && { printf '### %s\n' "$(basename "$(dirname "$s")")"; cat "$s"; }; done
+FAKE
+  chmod +x "$tmp/jack-reads"
+  # The UN-INJECTED stand-in: it never reads the skills layer — the #187 defect as a binary.
+  cat > "$tmp/jack-blind" <<'FAKE'
+#!/usr/bin/env bash
+printf 'You are Jack.\n'
+FAKE
+  chmod +x "$tmp/jack-blind"
+
+  # 1. copy control
+  if out="$("$GATE" "$tmp/jack-reads" "$tmp/cfg-copy" 2>&1)"; then
+    printf '%s' "$out" | grep -q 'SKILLS-GATE-COPY' \
+      && ok "copy control: the run printed the COPY marker (the copy executed, not the original)" \
+      || bad "copy control: marker absent"
+  else
+    bad "copy control: expected GREEN, got: $out"
+  fi
+
+  # 2. GREEN: a binary that advertises the on-disk + bundled skills
+  if out="$("$GATE" "$tmp/jack-reads" "$tmp/cfg-green" 2>&1)"; then
+    ok "GREEN — a skill on disk (probe-skill) and the bundled skills reach the model"
+  else
+    bad "expected GREEN, got: $out"
+  fi
+
+  # 3. RED — the injection removed: the skill is on disk but the binary does not advertise it
+  if out="$("$GATE" "$tmp/jack-blind" "$tmp/cfg-red" 2>&1)"; then
+    bad "un-injected binary: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'MISSING: a skill ON DISK'; then
+    ok "RED — present-on-disk/admin-absent caught: $(printf '%s' "$out" | grep -m1 'MISSING')"
+  else
+    bad "un-injected binary: RED for the WRONG reason: $out"
+  fi
+
+  if [ "$fails" -ne 0 ]; then
+    echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
+  fi
+  echo "SELF-TEST PASS: a binary that advertises its skills is GREEN; the same skill present-on-disk but absent from the model surface is RED; the copy is exercised."
+  exit 0
+}
+
+case "${1:-}" in
+  --self-test) do_self_test ;;
+  ""|--help|-h)
+    echo "usage: ops/skills-advertised-gate.sh <binary>   (CI supplies the artifact path)" >&2
+    echo "       ops/skills-advertised-gate.sh --self-test" >&2
+    exit 2 ;;
+esac
+
+BIN="$1"
+CFG="$(mktemp -d)"; trap 'rm -rf "${CFG:-}"' EXIT
+gate "$BIN" "$CFG"

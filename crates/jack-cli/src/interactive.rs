@@ -252,6 +252,17 @@ pub async fn run_interactive(
     if let Some(prompt) = system {
         agent_config.system = Some(prompt.to_string());
     }
+    // #187: append the discovered-skills section to the chosen base (see `turn.rs`), so the skills
+    // Jack ships reach the model on the interactive path too.
+    let config_home = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()))
+        .home()
+        .to_path_buf();
+    let skills = crate::skills::skills_section(&config_home, &cwd);
+    if !skills.is_empty() {
+        let base = agent_config.system.take().unwrap_or_default();
+        agent_config.system = Some(format!("{base}{skills}"));
+    }
     // The free-lead wiring (#181): one channel shared by the `Agent`-tool runner (where a child's
     // report lands) and the lead (drained at the top of each turn). The interactive loop reuses one
     // `Agent` across turns, so a background report folds in on the next prompt.

@@ -524,6 +524,24 @@ fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+/// `jack --dump-system-prompt [--json]` (#187).
+///
+/// The **system prompt a turn sends to the model**: Jack's identity plus the discovered-skills
+/// section. `--dump-skills` shows what *loaded*; this shows what the model is **TOLD** — the
+/// surface-side view the #187 gate asks about. Emits `{"system_prompt": …}` with `--json`.
+pub fn dump_system_prompt(json_out: bool) -> ExitCode {
+    let Some(ctx) = context() else {
+        return ExitCode::from(2);
+    };
+    let prompt = crate::skills::system_prompt(&ctx.config_home, &ctx.cwd);
+    if json_out {
+        println!("{}", json!({ "system_prompt": prompt }));
+    } else {
+        println!("{prompt}");
+    }
+    ExitCode::SUCCESS
+}
+
 /// `jack --dump-tools [--json]` (#140).
 ///
 /// Print the **advertised model tool array**: the exact `{name, description, input_schema}`
