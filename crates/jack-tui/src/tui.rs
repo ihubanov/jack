@@ -28,7 +28,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Terminal;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -244,9 +244,16 @@ impl<B: Backend> TuiUi<B> {
                 Constraint::Length(1),
             ])
             .split(f.area());
+            // The transcript is a **top rule only** (#173), never a box. `Block::bordered()` drew
+            // all four sides, so every transcript row was flanked by `│` cells and a terminal-native
+            // drag to select a line copied the frame too — the operator's complaint. Selectable
+            // content is never boxed: the reference draws a horizontal rule, not a box, above/below
+            // the input region (the captured frame `conformance/fixtures/tui/pty/main-ui.txt`), and
+            // reserving the side columns for `│` costs two cells of text on every row. Bordered
+            // boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
             let body = Paragraph::new(transcript)
                 .wrap(Wrap { trim: false })
-                .block(Block::bordered().title("jack"));
+                .block(Block::default().borders(Borders::TOP).title("jack"));
             f.render_widget(body, chunks[0]);
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
