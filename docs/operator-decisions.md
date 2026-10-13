@@ -612,3 +612,76 @@ themselves. Jack ships no mechanism that reaches into `~/.claude-local` to do it
 
 **Status: RULED.** #157 amended; the ai-colleague/marketplace ownership-check item struck as out
 of scope rather than answered.
+
+---
+
+## 2026-10-13 — The claude-local inventory, ruled: four calls plus herdr-web parity
+
+**RULED by the operator, 2026-10-13**, on `docs/claude-local-inventory.md` (`a036351`):
+*"yes add SubagentStart, task board is CORE, ship board/team/peers also yes on vendor command
+worth a clean-room rebuild... takeover and herdr-browser are also nice to have, since jack must
+also have the same herdr-web features we built for claude-local"*.
+
+| # | Question | Ruling |
+|---|---|---|
+| 1 | `SubagentStart`, the one hook event of claude-local's 10 that Jack lacks | **ADD** — full 10/10 parity |
+| 2 | Task board (`tasks/<uuid>/`), absent from Jack entirely | **CORE** |
+| 3 | Which of the 8 ours-licensed bundled skills ship | **`board`, `team`, `peers` ship**; **`takeover`, `herdr-browser` nice-to-have**; `open-brain`/`openBrainUrl` fold into #147; `scaffold` still unexamined |
+| 4 | Vendor-derived commands worth a clean-room rebuild | **YES** |
+
+### On #4, the supervisor's reading, stated so it can be cut
+
+The operator said yes without naming a subset. I am taking it as approval of the four I proposed
+— **`remember`, `verify`, `orchestrate`, `loop`** — each **gated on its own provenance row citing
+an execution of the reference, never its source**. If a narrower set was meant, cutting from this
+list costs nothing; nothing has been built. The other 14 vendor-derived commands are **not**
+approved by this ruling.
+
+### The new requirement: herdr-web feature parity
+
+*"jack must also have the same herdr-web features we built for claude-local"*. This promotes herdr
+integration from the two nice-to-have skills to a **requirement on Jack**, and it is cross-repo:
+the work is partly in Jack and partly in `herdr-web` (public, `ihubanov/herdr-web`).
+
+claude-local's own herdr surface is **4 files, 1439 lines**, all confirmed in the live fork diff,
+so **all of it is ours and free to use**: `src/server/herdr/{herdrProtocol,herdrTuiPane,herdrUi,herdrUiCore}.ts`.
+
+Where `herdr-web` special-cases claude-local today — the measured parity list:
+
+| Location | What | Jack's need |
+|---|---|---|
+| `src/server/transcript.ts:38-47` | `TRANSCRIPT_ROOTS` = `CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.claude-local`, each `+/projects` | **must include `~/.jack`** |
+| `src/server/bridge.ts:289` | registration envelope, which claude-local advertises | Jack must advertise it |
+| `src/server/bridge.ts:635` | ctrl+a handling — claude-local's Ink input does not honour it | Jack's TUI needs its own entry |
+| `src/server/send-queue.ts:198` | bracketed-paste swallow workaround for the Ink prompt | Jack's composer needs its own |
+| `src/web/app.js:1256` | `pane.list`'s `agent_session` is never set by claude-local | Jack should set it |
+| `src/server/fleet.ts:124` | `GENERIC_TITLES` — **not** an allowlist, cosmetic only | add `"jack"` |
+
+### A SEQUENCING HAZARD this exposes, which nothing had caught
+
+`TRANSCRIPT_ROOTS` is built from `~/.claude-local/projects`. The clean break (#153) moves Jack's
+transcripts to `~/.jack/projects`. **The moment #153 lands, herdr-web stops finding Jack session
+transcripts** — the fleet's own visibility into Jack regresses as a direct consequence of a change
+being made for correctness.
+
+This is not a blocker and must not be used as one: `transcript.ts:39` honours
+`HERDR_WEB_TRANSCRIPT_ROOTS`, so the gap can be bridged by configuration the same day. But it must
+be handled **in the same change window as #153**, not discovered afterwards. #153 does not depend
+on herdr-web; herdr-web depends on #153.
+
+Also unverified and not to be assumed: `transcript.ts` has a `SKIP` set of "Claude Code
+bookkeeping" record types. Whether Jack's transcript record types (e.g. the `queue-operation`
+entries it writes) are parsed or skipped correctly by herdr-web **has not been measured**.
+
+### Corrections to the inventory this ruling was made on
+
+Two readings in my own measurement were wrong and are fixed here rather than left to mislead:
+`fleet.ts:124` is `GENERIC_TITLES`, cosmetic, **not** an agent-kind allowlist as I first read it;
+and `/media/data/fun-noSync/tools/herdr-web-jack` is a clone on branch `jack/picker` carrying
+terminal fixes, with **nothing jack-aware in `src`** — it is not prior art for this work.
+`jack-herdr-web.sh`, which an earlier note recorded as the durable allowlist shape, **does not
+exist** anywhere on this machine.
+
+**Status: RULED.** `docs/claude-local-inventory.md` moves to RULED. Issues to be created and
+sequenced by jack-architect; the herdr-web parity work is cross-repo and needs its own issue
+against `ihubanov/herdr-web` as well as Jack-side work.

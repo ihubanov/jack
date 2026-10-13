@@ -1,6 +1,6 @@
 # claude-local inventory: agents, hooks, skills, tasks — what Jack needs
 
-**Status: PROPOSED. Nothing here is ruled.** The operator asked for the complete list in order to
+**Status: RULED 2026-10-13.** The four open questions are answered in `docs/operator-decisions.md`; a fifth requirement (herdr-web feature parity) was added by the same ruling. The operator asked for the complete list in order to
 decide. Every recommendation below is the supervisor's, and the NEEDS-RULING section is the part
 that is genuinely theirs to call. Measured 2026-10-13 against
 `/media/data/fun-noSync/tools/claude-local` @ HEAD and `~/.claude-local`.
