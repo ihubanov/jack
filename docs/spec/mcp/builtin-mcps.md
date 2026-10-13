@@ -1,4 +1,4 @@
-# Spec: Built-in MCP servers — Squire, SAGE, jack-explorer
+# Spec: Built-in MCP servers — Squire, SAGE, and the code explorer (`<EXPLORER_NAME>`)
 
 **Area:** `area::mcp` (with `area::beast`, `area::core`) · **Issue:** #157 · **Status:** spec —
 **blocked on #155** for the mechanism
@@ -64,10 +64,16 @@ sessions"). This request adds **one requirement**, folded into #147 rather than 
 (#147 carries the node lifecycle, data root, attach-or-start and identity; this page does not restate
 them.)
 
-### 2.3 jack-explorer — **ours, written by us** (replaces code-explorer)
+### 2.3 `<EXPLORER_NAME>` — **ours, written by us** (replaces code-explorer)
 
 A code explorer over **Jack's own source**: symbol search, call graphs, and "where is this
 implemented", scoped to Jack's `crates/`. Rooted at **Jack's repo**. Its refusal behaviour is §4.
+
+> **The name is a PLACEHOLDER — `<EXPLORER_NAME>`.** The operator approved building our own explorer
+> and is choosing its name now. Specify and build the **behaviour**; write the name as
+> `<EXPLORER_NAME>` and do **not** bake any name into **crate names, binary names, MCP server ids,
+> config keys, or docs** until the operator's pick lands. (This page uses `<EXPLORER_NAME>` for that
+> reason; the rollup of §6's gate is name-agnostic.)
 
 ---
 
@@ -89,7 +95,8 @@ a tool whose job is to defeat Jack's own clean-room guard** — built from unlic
 about to reach testers. That is the one mistake that undoes the reason the rewrite exists (legal /
 open-source freedom).
 
-**Ruling: do not fork, vendor, copy or adapt the unlicensed package. Write `jack-explorer`.** A gate
+**Ruling: do not fork, vendor, copy or adapt the unlicensed package. Write our own explorer (name TBD,
+`<EXPLORER_NAME>`).** A gate
 asserts the ruling mechanically: a grep for the third-party repo owner's handle (**recorded in #157**,
 not repeated in this shipped page) over the shipped tree must return **zero**.
 
@@ -100,7 +107,7 @@ not repeated in this shipped page) over the shipped tree must return **zero**.
 
 ---
 
-## 4. jack-explorer refusal behaviour (the security-critical part)
+## 4. The explorer's refusal behaviour (the security-critical part)
 
 The hard constraint is **what makes it safe to build our own**: its root is Jack's tree, and it must
 **refuse** any root that resolves inside the reference tree.
@@ -125,7 +132,7 @@ The hard constraint is **what makes it safe to build our own**: its root is Jack
   normalized **and** unnormalized cases, both — so one env var cannot turn our own tool into the
   third-party one.
 
-> **Why this is a gate, not a nicety:** without the refusal, `jack-explorer` is one `CLAUDE_CODE_SRC_ROOT`
+> **Why this is a gate, not a nicety:** without the refusal, `<EXPLORER_NAME>` is one `CLAUDE_CODE_SRC_ROOT`
 > away from being exactly the tool §3 rejects.
 
 ---
@@ -146,7 +153,7 @@ or (ii), or matching (iii), is **not** a bundle candidate.
 - `jack --output-format stream-json` shows all three in the init message's `mcp_servers`/`plugins` —
   **non-empty** (fixes the hardcoded `[]`; #155);
 - **Squire driven end-to-end** through Jack (one real tool call), not merely listed;
-- **`jack-explorer` refuses** a root inside the reference tree — paste the refusal;
+- **`<EXPLORER_NAME>` refuses** a root inside the reference tree — paste the refusal;
 - `ops/publish-gate.sh` **green** on the export with all three bundled, and a grep for the
   third-party repo owner's handle (**recorded in #157**, not repeated here) over the shipped tree →
   **zero**;
