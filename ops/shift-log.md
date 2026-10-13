@@ -5774,3 +5774,47 @@ read` — not inferred from `agent_status`, which still read `done` while the pa
 geometry (untested); migration of the operator's existing skills/servers (deliberately out of
 scope, may be proposed as a separate issue); #155's CORE 25 still unsequenced; !255 (#156) still
 in conflict.
+
+## 2026-10-13 — main green again; border fix landed; the installed binary is pre-#153
+
+Measured, not reported. Pipelines on `main`: 3664 (`a18f4f6`) and 3665 (`7d60f98`) **failed** on
+`ip-publication` — my own docs commits leaked three local absolute paths, one of them the
+operator's personal `TJ_PROJECT_DIR`, quoted while I was arguing that Jack had been reading their
+personal config. Redacted in `a0728cc`; **3668 success**. 3670 (`9b4ac418`) also success.
+
+Merged since: `!257` (#139, M8 attribution), `!259` (#173 border). Border fix verified on the
+artifact, not the merge message — `crates/jack-tui/src/tui.rs:256` is now
+`Block::default().borders(Borders::TOP)`; the permission modal at `:320` stays `Block::bordered()`,
+which matches the reference. `JACK_DISABLE_MOUSE` / DEC 1000/1002/1006: **no matches anywhere in
+`crates/`** — mouse capture is unimplemented, so #173's second half is untouched.
+
+All seven rulings now exist as issues: #174 SubagentStart, #175 task board (CORE), #176 bundled
+skills, #177 clean-room rebuilds, #178 herdr-web Jack side, #179 herdr-web cross-repo.
+
+**The installed binary is pre-#153 despite its 09:58 mtime.** Fingerprinted
+`~/.local/libexec/jack-bin`: holds `/etc/claude-code/managed-settings.json`, `.claude-local` and
+`claude_code_version`; holds **no** `/etc/jack/managed-settings.json` and **no** `jack/toolUseId`.
+Main has `MANAGED_SETTINGS_PATH = "/etc/jack/managed-settings.json"` (`jack-config/src/lib.rs:42`).
+So the clean break is on main and not in the operator's hands.
+
+Two consequences of installing a post-#153 build, both found by reading, neither tested:
+1. `~/.local/bin/jack` is a stopgap launcher that supplies the gateway env; its own line 17 warns
+   the release `install.sh` **clobbers** it. Reinstalling without re-applying it leaves Jack with
+   no base URL (`BASE_URL_KEYS = ["JACK_BASE_URL"]`, the `ANTHROPIC_*` fallbacks removed by #153
+   class 2). The launcher already exports `JACK_BASE_URL`/`JACK_MODEL`, so re-applying is enough.
+2. It exports no `JACK_API_KEY`. Harmless: `wire.rs:96` adds `x-api-key` only `if let Some(key)`,
+   and the gateway ignores the token regardless.
+3. #179 bites at that same moment — `herdr-web/src/server/transcript.ts` still has no `jack` string
+   in either checkout, so a post-#153 Jack writing to `~/.jack` becomes invisible to herdr-web.
+
+jack-architect answered the question about my `git checkout origin/main -- .` in the shared tree:
+**nothing of its was lost.** Evidence it gave: clean tracked tree at `00b73c5`; none of its
+artifacts present as modified/untracked; every write this session went to its own worktree. It
+volunteered the right caveat — destroyed unstaged edits are invisible by definition — and noted its
+memory already carries this rule from a *prior* incident of the same shape in that same tree.
+
+**Not covered:** `publish-sync` is still absent from `.gitlab-ci.yml` (`ops/publish-sync.sh` is on
+main; no job invokes it) and GitHub is still at seed `7535845` "Initial import — Jack 0.1.0", 1115
+commits behind. #153 and #173 remain open after their merges — not re-read to decide whether that
+is deliberate scope or bookkeeping. 19 of 35 open issues carry no milestone. The installed 0.2.0's
+two TUI failures are still untested for pty geometry vs regression. `scaffold` still unexamined.
