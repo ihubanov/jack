@@ -1,8 +1,7 @@
 # claude-local inventory: agents, hooks, skills, tasks — what Jack needs
 
 **Status: RULED 2026-10-13.** The four open questions are answered in `docs/operator-decisions.md`; a fifth requirement (herdr-web feature parity) was added by the same ruling. The operator asked for the complete list in order to
-decide. Every recommendation below is the supervisor's, and the NEEDS-RULING section is the part
-that is genuinely theirs to call. Measured 2026-10-13 against
+decide. The recommendations below were the supervisor's; section 5 now records what the operator ruled. Measured 2026-10-13 against
 `/media/data/fun-noSync/tools/claude-local` @ HEAD and `~/.claude-local`.
 
 ## Method, and one trap in it
@@ -103,17 +102,27 @@ lifecycle hooks exist both as the operator's installed copies and as repo files 
 diff. The repo copies are ours; the installed copies are the operator's configuration. Only the
 former could ever ship, and #147 is the issue that decides whether any of it does.
 
-## 5. NEEDS-RULING — the operator's call
+## 5. RULED 2026-10-13 — the operator's answers
 
-1. **`SubagentStart`** — the one missing hook event. Add for parity, or declare a non-goal?
-2. **Task board** — Jack has no equivalent of `tasks/<uuid>/`. The fleet uses it. CORE or non-goal?
-3. **Which of the 8 OURS bundled skills ship as Jack built-ins?** Supervisor recommendation:
-   `board`, `team`, `peers` yes (the fleet already depends on this shape); `takeover` and
-   `herdr-browser` yes if the fleet keeps driving Jack; `open-brain`/`openBrainUrl` fold into
-   #147 rather than shipping separately; `scaffold` unclear — needs a look at what it scaffolds.
-4. **Any vendor-derived command worth a clean-room reimplementation?** `remember`, `verify`,
-   `orchestrate` and `loop` are the plausible ones. Each would need the usual provenance row
-   citing an execution of the reference, never its source.
+Recorded in full, with the supervisor's reasoning, in `docs/operator-decisions.md`.
+
+| Question | Ruling |
+|---|---|
+| `SubagentStart` — the one missing hook event | **ADD.** Full 10/10 parity with claude-local. |
+| Task board (`tasks/<uuid>/`) | **CORE.** |
+| Which of the 8 ours-licensed bundled skills ship | **`board`, `team`, `peers` ship.** `takeover` and `herdr-browser` **nice-to-have**. `open-brain`/`openBrainUrl` fold into #147. `scaffold` still unexamined. |
+| Any vendor-derived command worth a clean-room rebuild | **YES** — taken as the four proposed: `remember`, `verify`, `orchestrate`, `loop`. Each gated on its own provenance row citing an **execution** of the reference, never its source. The other 14 are **not** approved by this ruling. |
+
+**Plus a fifth requirement added by the same ruling:** *"jack must also have the same herdr-web
+features we built for claude-local"*. claude-local's herdr surface is 4 files / 1439 lines
+(`src/server/herdr/*.ts`), **all confirmed ours in the live fork diff**. The measured parity list
+and the cross-repo split are in `docs/operator-decisions.md`.
+
+**Sequencing hazard recorded there, worth repeating here:** herdr-web's `TRANSCRIPT_ROOTS`
+(`src/server/transcript.ts:38-47`) is built from `~/.claude-local/projects`. When #153 moves
+Jack's transcripts to `~/.jack/projects`, **herdr-web stops finding them**. Bridgeable by
+`HERDR_WEB_TRANSCRIPT_ROOTS`, so not a blocker — but it must be handled in the same change window
+as #153, not after.
 
 ## Non-coverage
 
