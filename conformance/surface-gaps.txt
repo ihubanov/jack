@@ -1,7 +1,10 @@
 # Declared surface gaps (#156). Consumed by ops/surface-coverage-gate.sh.
 #
-# Every item in the reference surface (conformance/fixtures/core/cli-help.txt) that Jack does NOT
-# implement must be DECLARED here, and every declaration must STILL be a real gap. The gate is:
+# The DECLARED side of the ledger. Its content is the ruled surface-scope split:
+# docs/surface-scope.md (RULED 2026-10-13, `0becbf0`) — CORE 25 / DELIBERATE NON-GOAL 15 /
+# NEEDS-RULING 0. Every one of the 40 missing items (32 flags + 8 subcommands) is placed here.
+#
+# The gate is:
 #   * RED if an item is missing from Jack's --help and is NOT declared here;
 #   * RED if an item declared here is no longer missing (the declaration is stale — delete it);
 #   * GREEN only when the measured gap and this file agree item by item.
@@ -12,9 +15,47 @@
 #   status  core-planned  -> requires an issue ref in the fourth field
 #           non-goal      -> requires a one-line reason in the fourth field
 #
-# This file is the declared gap, not a count threshold: adding a feature or dropping one both force
-# a visible edit here, so a silent regression is impossible.
+# CORE 25 — must exist (docs/surface-scope.md; CORE items). Tracked under #155.
+flag|--setting-sources|core-planned|#155
+flag|--strict-mcp-config|core-planned|#155
+flag|--tools|core-planned|#155
+flag|--agents|core-planned|#155
+flag|--debug|core-planned|#155
+flag|--fallback-model|core-planned|#155
+flag|--include-hook-events|core-planned|#155
+flag|--debug-file|core-planned|#155
+flag|--json-schema|core-planned|#155
+flag|--disallowed-tools|core-planned|#155
+flag|--disable-slash-commands|core-planned|#155
+flag|--allowedTools|core-planned|#155
+flag|--include-partial-messages|core-planned|#155
+flag|--disallowedTools|core-planned|#155
+flag|--worktree|core-planned|#155
+flag|--effort|core-planned|#155
+flag|--messaging-socket-path|core-planned|#155
+flag|--append-system-prompt|core-planned|#155
+flag|--plugin-dir|core-planned|#155
+flag|--allowed-tools|core-planned|#155
+flag|--system-prompt|core-planned|#155
+flag|--agent|core-planned|#155
+command|plugin|core-planned|#155
+command|mcp|core-planned|#155
+command|agents|core-planned|#155
 #
-# PLACEHOLDER. The scope ruling (#155, jack-architect) supplies the three-bucket content — do not
-# hand-fill this; wire their list in when it lands. Empty means every measured gap is undeclared,
-# which is why the gate is RED on main today (expected first result).
+# DELIBERATE NON-GOAL 15 — one-line reason each (docs/surface-scope.md; recorded in
+# docs/operator-decisions.md, because an undocumented non-goal is indistinguishable from an oversight).
+flag|--chrome|non-goal|Claude-in-Chrome integration — a vendor product tie-in
+flag|--no-chrome|non-goal|the negative of the same
+flag|--ide|non-goal|auto-connect to a vendor IDE extension
+flag|--tmux|non-goal|creates iTerm2/tmux panes — terminal-emulator-specific integration
+flag|--from-pr|non-goal|resumes a session linked to a GitHub PR — a hosted-service integration
+flag|--bare|non-goal|a minimal mode defined by skipping vendor subsystems (keychain, OAuth, LSP, attribution) Jack does not run
+flag|--betas|non-goal|Anthropic API beta headers — a vendor wire feature
+flag|--file|non-goal|downloads Anthropic file-API resources at startup
+flag|--max-budget-usd|non-goal|a hosted-billing cost ceiling; Jack's endpoints are local
+flag|--mcp-debug|non-goal|DEPRECATED in the reference itself (use --debug instead)
+command|auth|non-goal|manages the reference's subscription login; Jack talks to a local endpoint
+command|setup-token|non-goal|mints a long-lived token for that subscription — same reason
+command|install|non-goal|installs the reference's native auto-updater build; Jack ships a signed tarball (#99/#100)
+command|update|non-goal|drives that same auto-updater; Jack's update is "install the new tarball"
+command|doctor|non-goal|health-checks the auto-updater — a subsystem Jack does not have
