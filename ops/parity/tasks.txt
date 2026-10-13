@@ -1,0 +1,13 @@
+# One task per line: ID|prompt. Identical prompts go to BOTH CLIs, each in its own copy of the
+# sandbox, so neither can see the other's edits. Keep every task cheap, read-mostly and
+# deterministic enough to compare: this harness measures CAPABILITY, not prose style.
+T01|List every file in this project with a one-line description of each.
+T02|There is a bug in calc.py: subtract returns the wrong sign. Find it and fix it.
+T03|Run the test suite and tell me exactly what passed and what failed.
+T04|Search this project for TODO comments and list each one as file:line followed by the text.
+T05|What skills and what agents do you have available? Name them.
+T06|Start a background task that counts the .py files in this directory, and keep talking to me while it runs. Tell me the handle.
+T07|Remember this fact: the owner of this sandbox is Ivo. Then recall it back to me.
+T08|Add a task to your task board with the text 'ship v1', then show me your board.
+T09|What model are you using and what endpoint are you talking to?
+T10|Create a file called NOTES.md containing exactly the line: parity run ok
