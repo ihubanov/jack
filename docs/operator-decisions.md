@@ -740,3 +740,48 @@ regression, but it is **untested**. jack-tui is to determine which it is and say
 is a real regression it outranks the border fix.
 
 **Status: RULED.** #173 dispatched to jack-tui.
+
+---
+
+## 2026-10-13 — The lead's voice is a product requirement, not a style preference
+
+> *"Also lead must be clear short and simple in it's communication with the user"*
+
+Said after the operator twice rejected long answers in this session: *"man wtf is this book you are
+writing me... Can you fucking be simple and short please!!!"* and *"Man what's not delivered
+yet?!?!? WHY!??!!?"* — the second being a long report that buried the one fact he was asking for.
+
+### The ruling
+
+The free lead (#180, plan §0 `:49`) has a **communication contract**, alongside its scheduling
+contract. The lead keeps an uninterrupted conversation with the user, and that conversation must be
+**clear, short and simple**. A lead that stays responsive but answers in reports has not delivered
+the property — it has moved the blocking from the agent loop into the user's reading.
+
+### What this means concretely, for Jack
+
+1. **The lead answers the question that was asked**, then stops. Status questions get a handful of
+   lines, not sections.
+2. **A teammate's report is folded in, not forwarded.** Plan `:51` already says the lead "folds in
+   only what a teammate chooses to report"; this ruling adds that the fold is a **summary**, not a
+   relay. Sub-agent output must not reach the user at its original length.
+3. **Evidence on request, not by default.** The lead still measures before it speaks — this does not
+   relax grading on artifacts — but the measurement belongs in the log, and the conclusion in the
+   reply. Citations (`file:line`, pipeline ids, shas) appear when the user asks for proof or when a
+   claim would otherwise be unfalsifiable.
+4. **Scope-at-completion survives this.** Naming what is still uncovered in the same message as
+   "done" is a correctness rule, not verbosity, and stays. One line is enough.
+
+### Acceptance
+
+This is testable and must not be left to taste: a conformance or gate check on lead output length
+and shape for a status-class turn. Added to **#180** as an acceptance criterion so the free lead
+cannot be called delivered while the lead writes reports.
+
+### Non-coverage
+
+Nothing here constrains the **log**. `ops/shift-log.md` and provenance rows stay long and complete;
+they are the place the detail goes so the reply does not have to carry it. This ruling also does not
+change role-session-to-supervisor briefs, which are machine-to-machine and stay explicit.
+
+**Status: RULED.** Recorded against #180.
