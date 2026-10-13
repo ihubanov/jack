@@ -403,6 +403,23 @@ m8-clean-container-gate-selftest:
 # the newest surface change is NOT an ancestor of the sha in docs/gates/m8-clean-container-gate.evidence.
 # Cheap: an ancestry test, no container. Runs on the default branch (the loop that keeps the gate
 # honest between the architect's out-of-band re-runs); --self-test proves BOTH branches.
+#
+# DEADLOCK, and why this job is allow_failure ON THE DEFAULT BRANCH ONLY (#184). Measured on
+# 2026-10-13, the first time this gate ever went red: !261 moved Cargo.toml and !263 moved
+# install.sh, so main became legitimately STALE. A failed `lint` job skips every later stage,
+# including `build` — and `build` produces the ONLY artifact the clean-container re-run can be
+# taken against. So the gate blocked the single action that clears it: red main, no artifact, no
+# way to refresh the evidence. The gate was the lock AND the key.
+#
+# The fix is NOT to weaken the gate, because the gate's PREVENTION does not live here. On main the
+# surface has ALREADY moved; failing main's pipeline prevents nothing — the merge happened — it only
+# removes the means of repair. Prevention lives on the MR axis: an MR whose TARGET (main) is stale
+# is hard-blocked and cannot merge until the evidence is refreshed (ops/m8_gate_staleness.sh, axis 1
+# in MR context, #181). That block is untouched and stays non-allow_failure, so nothing stale can
+# still ship. On the default branch the verdict becomes a WARNING that does not skip `build`.
+#
+# If you are tempted to drop the `if:` and make this allow_failure everywhere: that re-opens the
+# hole, because then a stale surface could merge. The asymmetry is the whole point.
 m8-gate-staleness:
   image: rust:1-bookworm
   stage: lint
@@ -411,8 +428,12 @@ m8-gate-staleness:
   variables:
     GIT_DEPTH: "0"
   rules:
+    # Default branch: report, do not block the build that produces the artifact for the re-run.
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      allow_failure: true
+    # Everywhere else (MR pipelines above all): hard-blocking, exactly as before.
     - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "licensing/**/*", "docs/gates/m8-clean-container-gate.evidence", "ops/m8_gate_staleness.sh", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", ".gitlab-ci.yml"]
+      allow_failure: false
   script:
     - bash ops/m8_gate_staleness.sh --self-test
     - bash ops/m8_gate_staleness.sh
