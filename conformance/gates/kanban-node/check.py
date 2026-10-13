@@ -36,6 +36,28 @@ import sys
 
 KANBAN_TOOLS = ("sage_backlog", "sage_task", "sage_reflect", "sage_turn")
 
+# The content-block `type`s the wire accepts inside a `tool_result.content` array; mirrors
+# `turn.rs`'s `WIRE_BLOCK_TYPES` verbatim (#191) so this mirror cannot drift from the shipped code.
+CONTENT_BLOCK_TYPES = (
+    "text",
+    "image",
+    "document",
+    "tool_use",
+    "tool_result",
+    "thinking",
+    "redacted_thinking",
+)
+
+
+def is_content_block(value):
+    """One element is a content block iff it is an object with a recognised `type` (#191)."""
+    return isinstance(value, dict) and value.get("type") in CONTENT_BLOCK_TYPES
+
+
+def is_content_block_array(blocks):
+    """A `data` list is wire-shaped only as a **non-empty** array of content blocks (#191)."""
+    return bool(blocks) and all(is_content_block(b) for b in blocks)
+
 
 def node_reachable(hostport):
     """Probe a TCP HOST:PORT. Anything that answers counts as a reachable node."""
@@ -54,43 +76,50 @@ def node_reachable(hostport):
 
 
 def model_content(result):
-    """The `tool_result` content the MODEL receives (mirrors `turn::tool_output` + `agent.rs`).
+    """The `tool_result` content the MODEL receives (mirrors the FIXED `turn::route_read_payload` +
+    `agent.rs:432`, #191).
 
     A transcript capture carries the already-received bytes in `model_content`. Otherwise, model
-    the delivery: `turn::tool_output` passes an `Outcome.data` that is a JSON **array** straight
-    through as the content blocks, and `agent.rs` lets those blocks win over `content` — so a list
-    `data` IS what the model gets. Anything else delivers the `content` string.
+    the delivery: `turn::route_read_payload` only treats an `Outcome.data` array as wire blocks
+    when it really is a **non-empty array of content blocks**; any other array (an empty `[]`, or a
+    tool's own record list like `sage_backlog`'s tasks) is **not** model content — the tool's
+    rendered `content` string stays what the model gets, and `agent.rs` keeps the string.
     """
     if "model_content" in result:
         return result["model_content"]
     data = result.get("data")
-    if isinstance(data, list):
+    if isinstance(data, list) and is_content_block_array(data):
         return data
     return result.get("content")
 
 
 def check_kanban(result, reachable):
-    """Return violations for one kanban tool result."""
+    """Return violations for one tool result (the check is general; #191 is not SAGE-shaped)."""
     violations = []
     tool = result.get("tool", "?")
     status = result.get("status")
     received = model_content(result)
 
-    # (1) The store lie: a kanban tool must not report success with no node reachable.
-    if status == "ok" and not reachable:
+    # (1) The store lie: a **kanban** tool must not report success with no node reachable. Scoped
+    #     to the kanban tools — only they read the node, so only they can lie about it.
+    if tool in KANBAN_TOOLS and status == "ok" and not reachable:
         violations.append(
             f"{tool}: returned `ok` while NO node was reachable — an absent brain read as a "
             f"silent success (the #185 store lie)"
         )
 
-    # (2) The model-received content must be the rendered board text, never a raw block array.
-    #     `tool_output` hands the model `[]` (or the raw task list) for an Ok whose `data` is a
-    #     list, discarding `render_backlog`'s string — the #191 delivery lie.
-    if isinstance(received, list):
-        shape = "an EMPTY list" if not received else f"{len(received)} raw block(s)"
+    # (2) The delivery lie (#191), GENERAL: the model must never receive a bare list that is not a
+    #     genuine content-block array. When a tool returns a non-empty `content` string AND a
+    #     list-shaped `data`, the string must be what the model gets — the old `route_read_payload`
+    #     passed **every** array through as the content blocks, discarding the string (`[]` for an
+    #     empty board, the raw task list otherwise). A real content-block array (an image Read,
+    #     #107) is legitimate and is not flagged.
+    if isinstance(received, list) and not is_content_block_array(received):
+        shape = "an EMPTY list" if not received else f"{len(received)} raw item(s)"
         violations.append(
-            f"{tool}: the MODEL receives {shape} as the tool_result content, not the rendered "
-            f"board text — the #191 delivery lie (`turn::tool_output` passed the array through)"
+            f"{tool}: the MODEL receives {shape} as the tool_result content, not the tool's "
+            f"rendered string — the #191 delivery lie (`turn::route_read_payload` passed the "
+            f"array through)"
         )
 
     return violations
@@ -112,6 +141,10 @@ def _self_test():
 
     empty_text = "SAGE board: no open tasks (only the calling agent's tasks are returned)"
     task = {"memory_id": "t1", "content": "do it", "task_status": "planned"}
+    image_block = {
+        "type": "image",
+        "source": {"type": "base64", "data": "AAAA", "media_type": "image/png"},
+    }
 
     # The #185 store lie, verbatim: ok + empty, no node.
     case(
@@ -120,30 +153,51 @@ def _self_test():
         False,
         True,
     )
-    # The #191 delivery lie: a live node's Ok with a list `data` reaches the model as blocks.
+    # FIXED #191 delivery (`--invoke-tool` shape): a list `data` no longer wins; the string does.
     case(
-        "bug #191: live node, empty board -> model gets []",
+        "fixed #191: live node, empty list -> the string",
         {"tool": "sage_backlog", "status": "ok", "content": empty_text, "data": []},
         True,
-        True,
+        False,
     )
     case(
-        "bug #191: live node, board with tasks -> raw blocks",
+        "fixed #191: live node, task list -> the string",
         {"tool": "sage_backlog", "status": "ok", "content": "SAGE board: 1 open task(s):", "data": [task]},
         True,
-        True,
+        False,
     )
-    # A real transcript capture: the exact bytes the model received.
+    # The delivery lie as the MODEL actually received it — the operator's real transcript. The old
+    # code passed the array through, so the model got `[]` (or the raw task list).
     case(
-        "real capture: model_content == []",
+        "real capture: model_content == [] (the #191 lie)",
         {"tool": "sage_backlog", "is_error": False, "model_content": []},
         False,
         True,
     )
     case(
-        "real capture: model_content is the board text",
+        "real capture: model_content == raw task list (the lie)",
+        {"tool": "sage_backlog", "is_error": False, "model_content": [task]},
+        False,
+        True,
+    )
+    case(
+        "real capture: model_content is the board text (honest)",
         {"tool": "sage_backlog", "is_error": False, "model_content": empty_text},
         False,
+        False,
+    )
+    # A genuine content-block array (an image Read, #107) is legitimate model content — NOT a lie.
+    case(
+        "legit #107: image tool_result array is not flagged",
+        {"tool": "Read", "status": "ok", "content": "image file read: /w/x.png", "data": [image_block]},
+        True,
+        False,
+    )
+    # General: a NON-sage tool with list-shaped `data` delivers its string (not a SAGE special case).
+    case(
+        "general tool: list data delivers the string",
+        {"tool": "todo", "status": "ok", "content": "todos: 2 open", "data": [{"id": 1}, {"id": 2}]},
+        True,
         False,
     )
     # Honest: a loud error names the failure when the node is absent.
@@ -158,18 +212,11 @@ def _self_test():
         False,
         False,
     )
-    # Fixed delivery: the board text is delivered as a string (the #191 fix).
-    case(
-        "fixed #191: board text delivered as a string",
-        {"tool": "sage_backlog", "status": "ok", "content": empty_text, "data": None},
-        True,
-        False,
-    )
 
     if failed:
         print("[self-test] FAIL: the check did not go RED when the model was lied to")
         return 1
-    print("[self-test] PASS: RED when the model is handed an empty board (store or delivery lie)")
+    print("[self-test] PASS: RED when the model is handed a bare list (store or delivery lie)")
     return 0
 
 
@@ -214,8 +261,8 @@ def main():
             print(f"  {v}")
         return 1
     print(
-        f"ok ({where}): {result.get('tool', '?')} -> the model receives the board, not a silent "
-        f"empty list"
+        f"ok ({where}): {result.get('tool', '?')} -> the model receives the tool's rendered "
+        f"string, not a silent bare list"
     )
     return 0
 
