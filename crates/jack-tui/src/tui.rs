@@ -176,12 +176,26 @@ impl<B: Backend> TuiUi<B> {
         self.transcript.lock().unwrap().push(Line::from(spans));
     }
 
-    /// Append streamed text to the current (last) line, opening one if the transcript is empty.
+    /// Append streamed text to the transcript, **honouring embedded newlines** (#186).
+    ///
+    /// A ratatui [`Line`] is atomic: `Line::from("a\nb")` renders as `"ab"` — the newline is
+    /// *removed*, not turned into a break (ratatui 0.29 `text/line.rs`, `render_with_newlines`).
+    /// Pushing a whole multi-paragraph reply as one span therefore welded the paragraphs together
+    /// and, worse, made the entire turn a single wrapped monolith that overflowed the fixed-height
+    /// pane — the tail (tool call, tool result, final message) was drawn below the fold and the
+    /// operator read a turn that looked like it died mid-sentence. Split on `\n` and push each
+    /// segment as its own line so the paragraph structure survives.
     fn push_text(&self, text: &str) {
         let mut t = self.transcript.lock().unwrap();
-        match t.last_mut() {
-            Some(last) => last.spans.push(Span::raw(text.to_string())),
-            None => t.push(Line::from(text.to_string())),
+        for (i, segment) in text.split('\n').enumerate() {
+            if i == 0 {
+                match t.last_mut() {
+                    Some(last) => last.spans.push(Span::raw(segment.to_string())),
+                    None => t.push(Line::from(segment.to_string())),
+                }
+            } else {
+                t.push(Line::from(segment.to_string()));
+            }
         }
     }
 
@@ -251,10 +265,18 @@ impl<B: Backend> TuiUi<B> {
             // the input region (the captured frame `conformance/fixtures/tui/pty/main-ui.txt`), and
             // reserving the side columns for `│` costs two cells of text on every row. Bordered
             // boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
-            let body = Paragraph::new(transcript)
-                .wrap(Wrap { trim: false })
-                .block(Block::default().borders(Borders::TOP).title("jack"));
-            f.render_widget(body, chunks[0]);
+            let body_block = Block::default().borders(Borders::TOP).title("jack");
+            let inner = body_block.inner(chunks[0]);
+            let body = Paragraph::new(transcript).wrap(Wrap { trim: false });
+            // Auto-scroll to the newest content (#186). The pane is a fixed height with no manual
+            // scrollback, so a top-anchored paragraph silently *clips* everything past the bottom:
+            // the third turn of a real session ended mid-sentence and the tool call, its result and
+            // the final answer were all drawn below the fold — indistinguishable from a hang. Anchor
+            // the view to the tail instead, using the paragraph's own wrapped line count (the exact
+            // measure the renderer uses) so the last row of the turn is always on screen.
+            let lines = body.line_count(inner.width.max(1));
+            let offset = lines.saturating_sub(inner.height as usize) as u16;
+            f.render_widget(body.scroll((offset, 0)).block(body_block), chunks[0]);
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
             // and skips blank cells, so a plain ASCII space after `❯` is never emitted (the row
@@ -354,7 +376,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 *self.assistant_started.lock().unwrap() = false;
             }
             UiEvent::AssistantTextDelta { text, .. } => {
-                // Open the assistant's attributed line on the first delta of the turn, then append.
+                // Open the assistant's attributed line on the first text of the message, then
+                // append. The flag is cleared on `AssistantTextDone` (below), so a turn that emits
+                // text, calls a tool, and then emits more text opens a *second* `Jack:` line for the
+                // post-tool answer (#186) — otherwise the resumed text was glued onto the
+                // `[tool result]` line with no attribution and read as part of the tool output.
                 let mut started = self.assistant_started.lock().unwrap();
                 if !*started {
                     *started = true;
@@ -363,7 +389,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 }
                 self.push_text(&text);
             }
-            UiEvent::AssistantTextDone { .. } => self.push_line(String::new()),
+            UiEvent::AssistantTextDone { .. } => {
+                self.push_line(String::new());
+                // A new text message (e.g. the answer that follows a tool call) gets its own line.
+                *self.assistant_started.lock().unwrap() = false;
+            }
             UiEvent::ToolCallRequested { call_id, name, .. } => {
                 self.tool_names
                     .lock()
@@ -700,5 +730,118 @@ mod tests {
             InputEvent::Submit { text: "hi".into() }
         );
         assert_eq!(ui.next_input().await, InputEvent::Quit);
+    }
+
+    // --- #186: a completed turn must render whole (text -> tool_use -> tool_result -> text) ------
+
+    /// #186 signal (b): an assistant reply containing a paragraph break must render the break, not
+    /// weld the paragraphs together. ratatui's `Line` **removes** `\n` (`Line::from("a\nb")` renders
+    /// `"ab"`), so a whole reply pushed as one span renders `P1P2` with the break eaten — the
+    /// on-screen `...parallel).I've got` the operator saw.
+    #[tokio::test]
+    async fn assistant_paragraph_break_survives_rendering() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "PARA_ONE_ZZZ\n\nPARA_TWO_QQQ".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("PARA_ONE_ZZZ"),
+            "first paragraph missing:\n{text}"
+        );
+        assert!(
+            text.contains("PARA_TWO_QQQ"),
+            "second paragraph missing:\n{text}"
+        );
+        assert!(
+            !text.contains("PARA_ONE_ZZZPARA_TWO_QQQ"),
+            "the paragraph break was eaten — the paragraphs welded onto one row (#186):\n{text}"
+        );
+    }
+
+    /// #186 signal (c): in a turn shaped text -> tool_use -> tool_result -> text, the answer that
+    /// follows the tool call must open its OWN attributed `Jack:` line. Before the fix the resumed
+    /// text was appended to the `[tool result]` row (no attribution) and read as tool output.
+    #[tokio::test]
+    async fn post_tool_answer_opens_its_own_attributed_line() {
+        let ui = TuiUi::new(TestBackend::new(72, 16));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // Assistant message 1: text followed by a `tool_use` in the SAME message.
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "BEFORE_AAA\n\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "g1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallStarted {
+            call_id: "g1".into(),
+        })
+        .await;
+        // The tool result (a user message on the wire).
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "g1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "RES_CCC".into(),
+                data: None,
+            },
+        })
+        .await;
+        // Assistant message 2: the final answer.
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "AFTER_BBB".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("[tool] Bash"),
+            "tool call line missing:\n{text}"
+        );
+        assert!(
+            text.contains("[tool result] RES_CCC"),
+            "tool result line missing:\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.contains("Jack: AFTER_BBB")),
+            "the post-tool answer was not rendered with its own attribution (#186):\n{text}"
+        );
+    }
+
+    /// #186 signals (a)/(c): a turn taller than the pane must not silently drop its tail. The pane
+    /// is a fixed height and never had a scroll offset, so it rendered from the TOP and clipped
+    /// everything below the fold — a completed turn that looked like it died mid-sentence. The view
+    /// must anchor to the newest content, so the end of the turn is always on screen.
+    #[tokio::test]
+    async fn an_over_tall_transcript_scrolls_to_its_tail() {
+        let ui = TuiUi::new(TestBackend::new(50, 12));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        let body: String = (0..30).map(|n| format!("MARK_{n:02}\n")).collect();
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: body,
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("MARK_29"),
+            "the tail of the turn is off-screen (#186):\n{text}"
+        );
+        assert!(
+            !text.contains("MARK_00"),
+            "the view did not scroll — it is still top-anchored (#186):\n{text}"
+        );
     }
 }
