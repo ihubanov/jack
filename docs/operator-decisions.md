@@ -481,3 +481,88 @@ The three former NEEDS-RULING items (`--messaging-socket-path`, `--strict-mcp-co
 **Status: RULED. `docs/surface-scope.md` is now the declared surface**, and it is the input to
 `ops/surface-coverage-gate.sh` (#156) — the gate goes green only when the measured gap and this
 declared gap agree item by item.
+
+---
+
+## 2026-10-13 — Config home: a CLEAN BREAK from `.claude-local`, no read-through
+
+**RULED by the operator, 2026-10-13**, in their own words: *"yes clean break, stop reading
+.claude-local entirely"*.
+
+### What prompted it
+
+The operator asked where their installed Jack stood and whether it would start its own SAGE.
+Measuring the binary on their PATH (`jack 0.2.0`, main `00b73c5`) answered a question they had
+not asked:
+
+```
+$ jack --dump-config mcpServers
+{"docx":{...".claude-local/mcp-servers/docx/server.py"...},
+ "duckdb-tj":{..."TJ_PROJECT_DIR":"/media/data/fun-noSync/dwork/T_and_J-07Mar2026"}}
+```
+
+Jack read the operator's **personal** `~/.claude-local/settings.json` and reported their own MCP
+servers as its own configuration. This is not a cosmetic string: `resolve_config_home()`
+(`crates/jack-config/src/lib.rs:87-92`) terminates at `LEGACY_CONFIG_DIR_NAME = ".claude-local"`.
+
+The vendor scrub was ruled earlier the same day and recorded as #153, but #153 — along with #155,
+#157 and #162 — sat **open and unassigned**. The decision had been recorded and the code had not
+been staffed. That gap is the supervisor's, not a role session's.
+
+### The ruling
+
+`~/.jack` is the **only** config home Jack reads or writes. There is **no** legacy read-through
+of any kind — not as a fallback, not behind a flag, not with a printed notice.
+
+| Path | Before | After |
+|---|---|---|
+| `~/.claude-local` | live fallback, actually read | **not read at all** |
+| `~/.claude` (official Claude) | read-through (`UPSTREAM_CONFIG_DIR_NAME`) | **not read at all** |
+| `<cwd>/.claude-local` | `PROJECT_SETTINGS_DIR` | `<cwd>/.jack` |
+| `/etc/claude-code/*` | managed settings + content | Jack's own managed path |
+| `~/.jack` | returned first by a function **nothing called** | the single resolved config home |
+
+`LEGACY_CONFIG_DIR_NAME` and `UPSTREAM_CONFIG_DIR_NAME` cease to exist as **live** constants
+rather than being re-pointed. `jack_config_home_candidates()` returning a candidate *list* is now
+the wrong shape — a clean break has exactly one config home — so it collapses to a single
+resolver. A one-element `Vec` kept to preserve the signature does not satisfy this.
+
+Two conflicting definitions existed (`jack-config/src/lib.rs:48` and
+`jack-core/src/session.rs:35`); one survives.
+
+### The accepted consequence
+
+The operator's existing `~/.claude-local` content becomes **invisible** to Jack. This is real
+content, not a hypothetical: `~/.claude-local/skills/` holds `ntfy-notify`, `unifi-udm-edit`,
+`owasp-top10`, `shodan-*`, `burp-*` and others, and `settings.json` holds the `docx` and
+`duckdb-tj` MCP servers. The operator accepted this when ruling.
+
+Nothing is migrated on their behalf and nothing is auto-copied — silently copying a personal
+config into `~/.jack` is not what was asked for. A migration helper may be **proposed** as a
+separate issue; it is not part of #153 and is not covered by this ruling.
+
+### The gate is a NEGATIVE assertion
+
+This is the point of the MR, and the direction matters. In a `HOME` that **has** a populated
+`~/.claude-local` (a `settings.json` with `mcpServers`, plus `skills/`) and **no** `~/.jack`, the
+built binary must report **no** claude-local servers and **no** claude-local skills:
+
+- `jack --dump-config mcpServers` must **not** contain `docx` or `duckdb-tj`
+- the skills dump must **not** contain claude-local's skills
+
+A test that only checks `~/.jack` is *preferred when present* is a **vacuous pass** here: the
+whole ruling concerns what happens when `~/.jack` is absent and `~/.claude-local` is sitting
+right there. The absence must be asserted with the legacy directory populated.
+
+### Unaffected (restated so the scrub cannot over-reach)
+
+`anthropic-version` / `anthropic-beta` (`crates/jack-provider/src/wire.rs:89,90`) are the Messages
+API wire format. `DENYLIST` and `PURPOSE_INFERENCE` (`crates/jack-sandbox/src/egress.rs:23,35`)
+**block** vendor telemetry — scrubbing them re-enables egress; #162 re-aims that denylist and must
+re-aim `vendor-voice-gate`'s direction-B check at a still-blocked purpose in the same MR, never
+weaken it. `conformance/fixtures/mcp/bridging.json:19`, `docs/provenance/mcp.md:11,14` and
+`docs/provenance/mcp/000-legacy.md` are **evidence** of observed reference behaviour and are not
+edited.
+
+**Status: RULED. Dispatched to jack-core on #153**, superseding the supervisor's earlier
+fallback-with-notice proposal, which was never implemented.
