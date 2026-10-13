@@ -9,7 +9,7 @@
 - gateway: `<gateway>`
 - SAGE: `<sage>` (up=True)
 
-**verdict: PASS**
+**verdict: NOT-PASS**
 
 | check | outcome | detail |
 |---|---|---|
@@ -17,8 +17,9 @@
 | 2 | PASS | recall round-trips a live SAGE record (direct surface) |
 | 3 | PASS | vision: image block on a PNG read, none on a text read (bridge OFF) |
 | 4 | PASS | recall/record works with anthropic.com blocked |
+| 5 | INVALID | free lead — no transcript (the Agent background path is not exercised) |
 
-summary: PASS=4 FAIL=0 BLOCKED=0 INVALID=0
+summary: PASS=4 FAIL=0 BLOCKED=0 INVALID=1
 
 ## Bounds (generated)
 

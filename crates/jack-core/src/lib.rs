@@ -34,10 +34,14 @@ mod stop;
 pub mod team;
 pub mod testing;
 
-pub use agent::{Agent, AgentConfig, RunResult, ToolOutput, ToolRunner, JACK_SYSTEM_PROMPT};
+pub use agent::{
+    Agent, AgentConfig, CompletionNotification, NotificationChannel, RunResult, SpawnHandle,
+    ToolOutput, ToolRunner, JACK_SYSTEM_PROMPT,
+};
 pub use agents::{
-    agent_tool_definition, AgentToolRunner, ChildAgentFactory, Isolation, PermissionMode,
-    SubagentRunner, SubagentSpawner, SubagentSpec, SubagentSpecError, ToolAllowlist,
+    agent_tool_definition, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,
+    Isolation, PermissionMode, SubagentRunner, SubagentSpawner, SubagentSpec, SubagentSpecError,
+    ToolAllowlist,
 };
 pub use stop::{StopCondition, TurnOutcome};
 pub use team::{

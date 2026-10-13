@@ -10,6 +10,8 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
+use std::sync::{Arc, Mutex};
+
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use jack_provider::{
@@ -86,6 +88,94 @@ pub struct ToolOutput {
     pub is_error: bool,
 }
 
+/// A handle to a subagent spawned in the **background** — returned to the lead the instant the
+/// child is dispatched, so the lead's turn does not block on the child's whole run (the free-lead
+/// property, plan §0). The id is minted once and reused for the completion notification, so a
+/// report is **attributable to the spawn that produced it**.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnHandle {
+    /// A stable id for this spawn (minted once, reused on completion).
+    pub id: String,
+    /// The short description carried from the `Agent` invocation.
+    pub description: String,
+}
+
+impl SpawnHandle {
+    /// Build a handle from an id and the invocation's description.
+    pub fn new(id: impl Into<String>, description: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            description: description.into(),
+        }
+    }
+}
+
+/// A background child's **terminal report**, attributed to its [`SpawnHandle`]. This is what a
+/// completed teammate folds back to the lead — the result, not the transcript (§5, invariant 9).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompletionNotification {
+    /// The spawn that produced this report.
+    pub handle: SpawnHandle,
+    /// The child's final report text.
+    pub report: String,
+    /// Whether the child ended in failure.
+    pub is_error: bool,
+}
+
+impl CompletionNotification {
+    /// The one user-facing line the lead folds in: the spawn it belongs to, then the report.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let status = if self.is_error { "failed" } else { "completed" };
+        format!(
+            "[background subagent {} (\"{}\") {status}]\n{}",
+            self.handle.id, self.handle.description, self.report
+        )
+    }
+}
+
+/// The scheduler/notification channel `agents.rs:329` names as missing from the spawn seam: where a
+/// background child deposits its report (the sink) and where the lead collects it (the source).
+/// Cheap to clone; every clone shares one queue, so the runner and the lead can each hold one.
+///
+/// The lead drains it at the top of every turn ([`Agent::with_background_reports`]), so a child's
+/// report reaches the lead **without the user prompting** for it.
+#[derive(Debug, Clone, Default)]
+pub struct NotificationChannel {
+    queue: Arc<Mutex<Vec<CompletionNotification>>>,
+}
+
+impl NotificationChannel {
+    /// A fresh, empty channel.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deposit a completed child's report (called by the background scheduler).
+    pub fn notify(&self, notification: CompletionNotification) {
+        self.queue
+            .lock()
+            .expect("notification queue poisoned")
+            .push(notification);
+    }
+
+    /// Take every pending notification, oldest first (called by the lead).
+    #[must_use]
+    pub fn drain(&self) -> Vec<CompletionNotification> {
+        std::mem::take(&mut *self.queue.lock().expect("notification queue poisoned"))
+    }
+
+    /// Whether any report is pending, without taking it.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue
+            .lock()
+            .expect("notification queue poisoned")
+            .is_empty()
+    }
+}
+
 /// Executes a tool call for the loop: name + parsed input → [`ToolOutput`].
 #[async_trait]
 pub trait ToolRunner: Send + Sync {
@@ -110,6 +200,7 @@ pub struct Agent {
     config: AgentConfig,
     tools: Vec<ToolDefinition>,
     runner: Box<dyn ToolRunner>,
+    reports: Option<NotificationChannel>,
 }
 
 impl Agent {
@@ -120,6 +211,7 @@ impl Agent {
             config,
             tools: Vec::new(),
             runner: Box::new(NoToolRunner),
+            reports: None,
         }
     }
 
@@ -127,6 +219,17 @@ impl Agent {
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>, runner: Box<dyn ToolRunner>) -> Self {
         self.tools = tools;
         self.runner = runner;
+        self
+    }
+
+    /// Fold background teammate reports back into this agent's context.
+    ///
+    /// This is the lead's half of the free-lead seam: the same [`NotificationChannel`] a background
+    /// runner deposits into is drained at the top of every turn, so a child's terminal report
+    /// reaches the lead on its next turn **without the user prompting for it**, attributed to the
+    /// spawn that produced it ([`CompletionNotification::render`]).
+    pub fn with_background_reports(mut self, channel: NotificationChannel) -> Self {
+        self.reports = Some(channel);
         self
     }
 
@@ -163,6 +266,11 @@ impl Agent {
                     turns,
                 });
             }
+
+            // Fold any teammate that finished since the last turn back into the lead's context,
+            // before the model is asked again. This is how a background report reaches the lead
+            // without a user prompt (§4.1: required result-return; §7 invariant 9).
+            self.fold_background_reports(&mut messages);
 
             let quirks = self.provider.quirks();
             let streamed = matches!(
@@ -257,6 +365,32 @@ impl Agent {
             return TurnOutcome::StopCondition(StopCondition::NarratedToolCall);
         }
         TurnOutcome::EndTurn
+    }
+
+    /// Drain the background-report channel and inject anything pending as a lead-visible user
+    /// turn. Merged into a trailing user message when one is present (so two user messages never
+    /// sit back-to-back), else appended as a fresh one.
+    fn fold_background_reports(&self, messages: &mut Vec<Message>) {
+        let Some(channel) = &self.reports else {
+            return;
+        };
+        let reports = channel.drain();
+        if reports.is_empty() {
+            return;
+        }
+        let text = reports
+            .iter()
+            .map(CompletionNotification::render)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let block = ContentBlock::Text { text };
+        match messages.last_mut() {
+            Some(last) if last.role == Role::User => last.content.push(block),
+            _ => messages.push(Message {
+                role: Role::User,
+                content: vec![block],
+            }),
+        }
     }
 }
 
@@ -727,5 +861,90 @@ mod tests {
 
         assert_eq!(result.outcome, TurnOutcome::MaxTurns);
         assert_eq!(result.turns, 2);
+    }
+
+    #[tokio::test]
+    async fn background_report_reaches_the_lead_without_a_user_prompt() {
+        // A teammate finished while the lead was idle: the scheduler deposited its report,
+        // attributed to the spawn that produced it.
+        let channel = NotificationChannel::new();
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-7", "find the bug"),
+            report: "the bug is on line 7".into(),
+            is_error: false,
+        });
+
+        // The lead opens a fresh turn — NO user prompt about the teammate.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "Thanks — folding that in.".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(channel.clone());
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+            }])
+            .await
+            .unwrap();
+
+        // The model's FIRST request carried the attributed report — no user asked for it.
+        let folded = provider.requests()[0].messages.iter().any(|m| {
+            m.role == Role::User
+                && m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text }
+                    if text.contains("spawn-7")
+                        && text.contains("find the bug")
+                        && text.contains("the bug is on line 7"))
+                })
+        });
+        assert!(
+            folded,
+            "the lead's next request must carry the attributed teammate report"
+        );
+        assert!(
+            channel.is_empty(),
+            "the report is drained, not re-folded every turn"
+        );
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    #[tokio::test]
+    async fn no_report_channel_means_no_injection() {
+        // Non-vacuous pair: without a channel the lead's context is unchanged (a plain run still
+        // sends exactly the caller's messages).
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta { text: "ok".into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(Box::new(provider.clone()), AgentConfig::default());
+        agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+            }])
+            .await
+            .unwrap();
+        let requests = provider.requests();
+        assert_eq!(
+            requests[0].messages.len(),
+            1,
+            "no report seam => no injected turn"
+        );
+        assert_eq!(requests[0].messages[0].role, Role::User);
     }
 }

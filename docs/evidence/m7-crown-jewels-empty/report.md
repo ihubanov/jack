@@ -17,8 +17,9 @@
 | 2 | INVALID | recall/record — SAGE unreachable (<sage>) |
 | 3 | INVALID | vision bridge — empty transcript (png/txt) |
 | 4 | INVALID | interaction — SAGE unreachable |
+| 5 | INVALID | free lead — no transcript (the Agent background path is not exercised) |
 
-summary: PASS=0 FAIL=0 BLOCKED=0 INVALID=4
+summary: PASS=0 FAIL=0 BLOCKED=0 INVALID=5
 
 ## Bounds (generated)
 

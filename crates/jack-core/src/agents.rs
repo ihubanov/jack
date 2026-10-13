@@ -17,12 +17,20 @@
 //! - [`AgentToolRunner`] — a [`ToolRunner`] that intercepts the `Agent` tool, parses the
 //!   spec, and delegates to the spawner; every other tool is passed to an inner runner so
 //!   the agent loop can carry a full tool set behind one entry point.
+//!
+//! A `run_in_background` spec is the **free-lead** path (plan §0): [`BackgroundDispatcher`] runs
+//! the child off the lead's turn, an [`SpawnHandle`] is returned immediately, and the child's
+//! terminal report lands on a [`NotificationChannel`] attributed to that handle, where the lead
+//! folds it in on its next turn ([`Agent::with_background_reports`]). The dispatcher owns the
+//! execution (a runtime, a thread pool); jack-core stays runtime-agnostic and owns only the seam.
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition};
 use serde_json::Value;
 
-use crate::agent::{Agent, ToolOutput, ToolRunner};
+use crate::agent::{Agent, NotificationChannel, SpawnHandle, ToolOutput, ToolRunner};
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -311,31 +319,78 @@ where
     }
 }
 
+/// Dispatch a background child so the lead's turn does not block on it.
+///
+/// This is the "scheduler/notification channel that is not part of this seam" (`agents.rs:330`):
+/// jack-core owns the **contract**, the caller owns the **execution** — a thread pool, a task on
+/// the caller's own async runtime, or a separate process. The contract is what makes the free lead
+/// (`JACK_REWRITE_PLAN.md:49`) possible at this layer:
+///
+/// - `dispatch` **must return before the child finishes** — that is the whole point; the lead
+///   keeps its turn;
+/// - the child's terminal report **must** be deposited on the job's [`NotificationChannel`],
+///   attributed to its [`SpawnHandle`], so nothing completes silently (orchestration spec §4.1,
+///   invariant 9).
+///
+/// jack-core stays runtime-agnostic: this trait names no executor.
+pub trait BackgroundDispatcher: Send + Sync {
+    /// Start `job.child` running in the background. Returns immediately (does not await the child).
+    fn dispatch(&self, job: BackgroundJob);
+}
+
+/// One unit of background work handed to a [`BackgroundDispatcher`].
+pub struct BackgroundJob {
+    /// The spawn identity the completion notification must carry back to the lead.
+    pub handle: SpawnHandle,
+    /// The child agent, already built with the spec's prompt and tool allowlist.
+    pub child: Agent,
+    /// The task prompt — the child's sole initial context.
+    pub prompt: String,
+    /// Where the child's terminal report is deposited (attributed to [`Self::handle`]).
+    pub channel: NotificationChannel,
+}
+
 /// The real [`SubagentSpawner`]: build a child agent and run it to completion.
+///
+/// Foreground by default; when a [`BackgroundDispatcher`] is attached with
+/// [`SubagentRunner::with_background`], a `run_in_background` spec is dispatched and a
+/// [`SpawnHandle`] is returned **immediately** — the child's report arrives later on the channel.
 pub struct SubagentRunner<F: ChildAgentFactory> {
     factory: F,
+    dispatcher: Option<Arc<dyn BackgroundDispatcher>>,
+    channel: Option<NotificationChannel>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
-    /// Build a spawner over `factory`.
+    /// Build a spawner over `factory`. With no dispatcher, `run_in_background` is refused (there is
+    /// no scheduler to run the child on) — attach one with [`Self::with_background`].
     pub fn new(factory: F) -> Self {
-        Self { factory }
+        Self {
+            factory,
+            dispatcher: None,
+            channel: None,
+        }
+    }
+
+    /// Enable background spawns. `dispatch` runs a `run_in_background` child off the lead's turn;
+    /// `channel` receives its terminal report. Hand the **same** channel to the lead through
+    /// [`Agent::with_background_reports`] so the report is folded back.
+    pub fn with_background(
+        mut self,
+        dispatcher: Arc<dyn BackgroundDispatcher>,
+        channel: NotificationChannel,
+    ) -> Self {
+        self.dispatcher = Some(dispatcher);
+        self.channel = Some(channel);
+        self
     }
 }
 
 #[async_trait]
 impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
     async fn spawn(&self, spec: SubagentSpec) -> ToolOutput {
-        // Background agents need a scheduler/notification channel that is not part of this
-        // seam (and whose semantics are not observed). Run foreground only; say so plainly
-        // rather than pretend.
         if spec.run_in_background {
-            return ToolOutput {
-                content: "run_in_background subagents are not yet supported".into(),
-                blocks: None,
-                transcript: None,
-                is_error: true,
-            };
+            return self.spawn_background(spec);
         }
         let child = self.factory.build(&spec);
         // The child's own context: a single user message carrying the task prompt, no
@@ -359,6 +414,44 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 transcript: None,
                 is_error: true,
             },
+        }
+    }
+}
+
+impl<F: ChildAgentFactory> SubagentRunner<F> {
+    /// Dispatch a `run_in_background` child and return its handle at once. The child is built here
+    /// (so the factory applies the allowlist) but **run by the dispatcher**, not on this turn.
+    fn spawn_background(&self, spec: SubagentSpec) -> ToolOutput {
+        let (Some(dispatcher), Some(channel)) = (&self.dispatcher, &self.channel) else {
+            // No scheduler is wired: say so plainly rather than pretend. This is the error branch
+            // the M7 free-lead check watches for — the string is the regression sentinel
+            // (`conformance/gates/m7-crown-jewels/gate.py`).
+            return ToolOutput {
+                content: "run_in_background subagents are not yet supported (no background \
+                          dispatcher is configured)"
+                    .into(),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            };
+        };
+        let handle = SpawnHandle::new(uuid::Uuid::new_v4().to_string(), spec.description.clone());
+        let child = self.factory.build(&spec);
+        dispatcher.dispatch(BackgroundJob {
+            handle: handle.clone(),
+            child,
+            prompt: spec.prompt.clone(),
+            channel: channel.clone(),
+        });
+        ToolOutput {
+            content: format!(
+                "Spawned background subagent {} (\"{}\"). It runs while you continue; its report \
+                 will arrive as a teammate notification, attributed to this spawn.",
+                handle.id, handle.description
+            ),
+            blocks: None,
+            transcript: None,
+            is_error: false,
         }
     }
 }
@@ -445,6 +538,7 @@ fn subagent_error(err: &ProviderError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::CompletionNotification;
     use crate::testing::{SharedStub, StubProvider};
     use jack_provider::{Event, Quirks, StopReason};
 
@@ -622,8 +716,175 @@ mod tests {
         }
     }
 
+    /// A scripted turn that spawns a **background** subagent.
+    fn bg_spawn_turn(prompt: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: "a1".into(),
+                name: Some(AGENT_TOOL_NAME.into()),
+                arguments_json: serde_json::json!({
+                    "description": "find the bug",
+                    "prompt": prompt,
+                    "run_in_background": true,
+                })
+                .to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    fn user(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }
+    }
+
+    /// A [`BackgroundDispatcher`] that queues jobs and never runs them, so a test can drive the
+    /// child's completion at a moment of its choosing.
+    #[derive(Default)]
+    struct StubDispatcher {
+        jobs: std::sync::Mutex<Vec<BackgroundJob>>,
+    }
+
+    impl StubDispatcher {
+        fn dispatched(&self) -> usize {
+            self.jobs.lock().unwrap().len()
+        }
+        fn take_job(&self) -> BackgroundJob {
+            self.jobs
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("a background job was dispatched")
+        }
+    }
+
+    impl BackgroundDispatcher for StubDispatcher {
+        fn dispatch(&self, job: BackgroundJob) {
+            self.jobs.lock().unwrap().push(job);
+        }
+    }
+
     #[tokio::test]
-    async fn background_spawn_is_reported_unsupported() {
+    async fn background_spawn_returns_a_handle_without_running_the_child() {
+        // The free lead, at the seam: the runner hands the child to the dispatcher and returns a
+        // handle at once. The lead never blocks on the child's run.
+        let dispatcher = Arc::new(StubDispatcher::default());
+        let channel = NotificationChannel::new();
+        let factory = |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::default()),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner =
+            SubagentRunner::new(factory).with_background(dispatcher.clone(), channel.clone());
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find the bug", "prompt": "look at src/", "run_in_background": true
+        }))
+        .unwrap();
+
+        let out = runner.spawn(spec).await;
+
+        assert!(
+            !out.is_error,
+            "background spawn must not error: {}",
+            out.content
+        );
+        // The child is queued, NOT run: it is the dispatcher's to execute.
+        assert_eq!(dispatcher.dispatched(), 1);
+        let job = dispatcher.take_job();
+        assert!(
+            out.content.contains(&job.handle.id),
+            "the returned handle must name the spawn: {} / {}",
+            out.content,
+            job.handle.id
+        );
+        assert_eq!(job.handle.description, "find the bug");
+        // No report yet — the child has not finished.
+        assert!(channel.is_empty(), "no report until the child terminates");
+    }
+
+    #[tokio::test]
+    async fn a_terminated_background_child_reports_to_the_lead_attributed_to_its_spawn() {
+        let dispatcher = Arc::new(StubDispatcher::default());
+        let channel = NotificationChannel::new();
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock().unwrap().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = AgentToolRunner::only(
+            SubagentRunner::new(factory).with_background(dispatcher.clone(), channel.clone()),
+        );
+
+        // Lead turn: delegates in the background, then keeps going (its provider is scripted to
+        // end — the point is the lead did NOT wait for the child).
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(bg_spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?")),
+        );
+        let agent = Agent::new(Box::new(lead), crate::AgentConfig::default())
+            .with_tools(vec![agent_tool_definition()], Box::new(runner))
+            .with_background_reports(channel.clone());
+        let first = agent.run(vec![user("delegate this")]).await.unwrap();
+
+        // The lead's tool result is a HANDLE — not an error, not the child's report.
+        match &first.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error, "background spawn returned an error: {content}");
+                assert!(content
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("background subagent"));
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        assert!(channel.is_empty(), "the child has not finished yet");
+
+        // The child terminates on the scheduler; its report lands on the channel, attributed.
+        let job = dispatcher.take_job();
+        let handle = job.handle.clone();
+        channel.notify(CompletionNotification {
+            handle: handle.clone(),
+            report: "the bug is on line 7".into(),
+            is_error: false,
+        });
+
+        // The lead's NEXT turn folds the report in with NO user prompt naming the teammate.
+        let lead2 =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("got it")));
+        let agent2 = Agent::new(Box::new(lead2.clone()), crate::AgentConfig::default())
+            .with_background_reports(channel.clone());
+        agent2.run(first.messages.clone()).await.unwrap();
+
+        let folded = lead2.requests()[0].messages.iter().any(|m| {
+            m.role == Role::User
+                && m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text }
+                    if text.contains(&handle.id) && text.contains("the bug is on line 7"))
+                })
+        });
+        assert!(
+            folded,
+            "the lead's next turn must carry the report, attributed to its spawn, with no user prompt"
+        );
+        assert!(channel.is_empty(), "the report is drained, not re-folded");
+    }
+
+    #[tokio::test]
+    async fn background_spawn_without_a_dispatcher_is_reported_unsupported() {
+        // Honest, not silent: with no scheduler wired there is no background to run on. The string
+        // is the M7 free-lead regression sentinel.
         let runner = SubagentRunner::new(|_spec: &SubagentSpec| {
             Agent::new(
                 Box::new(StubProvider::default()),
