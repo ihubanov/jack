@@ -14,7 +14,8 @@
 #                                                    # cargo-needing artifact must be REJECTED
 #
 # Env: JACK_ARTIFACT (the #99 tarball) / JACK_ARTIFACT_URL, M8_IMAGE (default debian:bookworm-slim),
-#      CONTAINER_ENGINE (docker|podman), ANTHROPIC_BASE_URL (gateway for the one -p turn).
+#      CONTAINER_ENGINE (docker|podman), JACK_BASE_URL (gateway for the one -p turn; #153 renamed
+#      it — `M8_GATEWAY_URL` is the gate's own override, which takes precedence).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
