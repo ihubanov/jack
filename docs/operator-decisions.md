@@ -566,3 +566,49 @@ edited.
 
 **Status: RULED. Dispatched to jack-core on #153**, superseding the supervisor's earlier
 fallback-with-notice proposal, which was never implemented.
+
+---
+
+## 2026-10-13 — Built-in vs user-local: the operator's personal content never ships
+
+**RULED by the operator, 2026-10-13**, on being shown which of their files the clean break would
+hide: *"These are my personal, so I don't want them built-in to jack"* — referring to
+`ntfy-notify`, `unifi-udm-edit`, `owasp-top10`, `shodan-*`, `burp-*`.
+
+This is a **separate** rule from the clean break. "Jack does not read `~/.claude-local`" says
+nothing about what Jack *ships*; without this, the obvious next move — "then let's bundle the
+operator's skills so they don't lose them" — would have been wrong in the opposite direction.
+
+### The two categories
+
+| | Built-in (ships in Jack's source and release, present for every user) | User-local (`~/.jack/`, one person's own, never shipped) |
+|---|---|---|
+| What qualifies | written **for Jack as a product**, and the operator asked for it by name | anything personal, environment-specific, or credential-bound |
+| Current members | `jackdaw`, Squire, SAGE (#147) | the operator's skills and MCP servers |
+| Who puts it there | us, in-repo | the operator, by their own hand |
+
+**Not built-in, and not to be ownership-checked as port candidates:** `ntfy-notify`,
+`unifi-udm-edit`, `owasp-top10`, `shodan-*`, `burp-*`, `ai-colleague`, and the official
+marketplace. #157 previously listed `ai-colleague` and the official marketplace as needing "the
+same ownership/licence check" — that item is **struck**: the question is not whether we *may*
+ship them, it is that we are **not shipping** them regardless of the answer. Licence does not
+decide this; scope does.
+
+Several of these are credential-bound (`ntfy-notify` carries push credentials, `shodan-*` and
+`burp-*` carry API keys, `unifi-udm-edit` reaches the operator's own network). A built-in that
+expects a personal credential is a defect even when the licence permits it.
+
+**Squire stays built-in**, and the reason matters so it does not get "tidied away": it is in
+scope because the operator asked for it by name as one of Jack's own MCPs
+(*"developed/added by us not official claude, so we can use freely"*, 2026-10-13) and it is theirs
+under Apache-2.0 — **not** because it was found installed in `~/.claude-local`. Presence in
+claude-local is not an argument for shipping anything.
+
+### Consequence for the clean break
+
+Reinforces it: nothing migrates, nothing auto-copies, **and** nothing gets bundled instead. If
+the operator wants a personal skill available to Jack they place it in `~/.jack/skills/`
+themselves. Jack ships no mechanism that reaches into `~/.claude-local` to do it for them.
+
+**Status: RULED.** #157 amended; the ai-colleague/marketplace ownership-check item struck as out
+of scope rather than answered.
