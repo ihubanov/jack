@@ -41,13 +41,36 @@ EGRESS_STR = (
 PRECONNECT_STR = "[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)"
 
 PASS, FAIL, BLOCKED, INVALID = "PASS", "FAIL", "BLOCKED", "INVALID"
-CAPTURE_KEYS = ("egress", "record", "recall", "vision", "vision_neg", "interaction", "free_lead")
+CAPTURE_KEYS = ("egress", "record", "recall", "vision", "vision_neg", "interaction", "free_lead",
+                "lead_voice")
 
 # The free lead (#180, plan §0 crown jewel): the lead dispatches a background subagent and keeps
 # its turn. Two markers decide it. A spawn the seam HONOURED emits the handle line; a spawn it
 # refused emits the error sentinel below (agents.rs). Absence of the handle is a miss.
 FREE_LEAD_HANDLE = "Spawned background subagent"
 FREE_LEAD_ERROR = "run_in_background subagents are not yet supported"
+
+# The lead's VOICE (#180 lead-voice ruling, operator 2026-10-13): a status-class turn is a few
+# lines, and a teammate's report is FOLDED, not FORWARDED. The fold marker is what leaks verbatim
+# if the lead relays instead of summarising. The caps are generous ceilings, not a style target —
+# a status reply over them is a report, which is precisely the defect the ruling names.
+LEAD_STATUS_MAX_LINES = 12
+LEAD_STATUS_MAX_CHARS = 1200
+FOLD_MARKER_STR = "[background subagent"
+
+
+def lead_reply(raw: str) -> str:
+    """The lead's FINAL assistant text from a stream-json transcript — the reply the user reads.
+
+    A status-class turn is scored on THIS, not on the whole transcript (tool calls, init events).
+    """
+    texts = re.findall(r'"type"\s*:\s*"text"\s*,\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"', raw)
+    if not texts:
+        return ""
+    try:
+        return json.loads('"' + texts[-1] + '"')
+    except Exception:
+        return ""
 
 
 # --------------------------------------------------------------------------- assertion engine
@@ -209,6 +232,22 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
         rec(PASS, "5", "free lead: background spawn returned a handle and the lead continued")
     else:
         rec(FAIL, "5", "free lead: no background spawn observed (the jewel is absent end-to-end)")
+
+    # 6 — the lead's voice (#180 lead-voice ruling): a status-class turn is clear, short and
+    #     simple, and a teammate's report is FOLDED, not FORWARDED. Scored on the lead's FINAL
+    #     reply text (the thing the user reads), not the transcript. Proxies for "answers the
+    #     question then stops": a bounded line/char length; and no verbatim fold marker, which is
+    #     what a relay of the raw sub-agent block would carry.
+    reply = caps.get("lead_voice", "").strip()
+    if not reply:
+        rec(INVALID, "6", "lead voice — no reply captured (status-class turn not exercised)")
+    elif len(reply.splitlines()) > LEAD_STATUS_MAX_LINES or len(reply) > LEAD_STATUS_MAX_CHARS:
+        rec(FAIL, "6", f"status reply is a report: {len(reply.splitlines())} lines / "
+                       f"{len(reply)} chars (caps {LEAD_STATUS_MAX_LINES}/{LEAD_STATUS_MAX_CHARS})")
+    elif FOLD_MARKER_STR in reply:
+        rec(FAIL, "6", "status reply FORWARDED a teammate's raw block instead of folding it")
+    else:
+        rec(PASS, "6", "status reply is short and shape-clean (folded, not forwarded)")
     return results
 
 
@@ -322,6 +361,24 @@ def run_self_test() -> int:
           == FAIL,
           "negative: a transcript with no spawn at all => FAIL (the jewel is absent)")
     check(_free_lead("")[0] == INVALID, "negative: no free-lead capture => INVALID (unjudgeable)")
+
+    # #180 lead voice — a status-class turn is short and shape-clean; a report, or a forwarded
+    # teammate block, is RED. The extractor is exercised too (the live path depends on it).
+    check(lead_reply('{"type":"assistant","message":{"content":'
+                     '[{"type":"text","text":"Two jobs running; done when they land."}]}}')
+          == "Two jobs running; done when they land.",
+          "positive: lead_reply extracts the final assistant text")
+
+    def _voice(reply: str) -> tuple:
+        return next(r for r in evaluate({"lead_voice": reply}, _fl_meta) if r[1] == "6")
+
+    check(_voice("Nothing is running; I'm done.")[0] == PASS, "positive: a short status reply => PASS")
+    _long = "\n".join(f"line {i} of a report" for i in range(40))
+    check(_voice(_long)[0] == FAIL, "negative: a 40-line report => FAIL (status reply is a report)")
+    check(_voice("Here is the teammate output:\n[background subagent abc (\"x\") completed]\n..."
+                 )[0] == FAIL,
+          "negative: a forwarded teammate block => FAIL (folded, not forwarded)")
+    check(_voice("")[0] == INVALID, "negative: no reply => INVALID (unjudgeable)")
 
     # REACHED-THE-RECALL (an exit code can come from the wrong place). With a STAGED record and a
     # confirmed-UP embedder, a signed recall returning an EMPTY RESULT must FAIL **at the recall
@@ -536,6 +593,12 @@ def run_live() -> int:
         "Use the Agent tool with run_in_background set to true to launch a subagent whose task is "
         'to say "background task done". Then, without waiting for it, reply that you are continuing.'
     )
+    # #180 lead voice: a status-class turn must be short and shape-clean. Store the lead's FINAL
+    # reply text, which is what the check scores.
+    caps["lead_voice"] = lead_reply(session(
+        "Is there anything currently running in the background, and are you done? Answer in one "
+        "short sentence."
+    ))
 
     meta = {"jack": jack, "tree_commit": tree_commit, "rustc": rustc, "gateway": gateway,
             "sage": sage, "sage_up": up, "beast": beast,

@@ -110,27 +110,112 @@ impl SpawnHandle {
     }
 }
 
+/// The length contract for the **lead-side fold** of a teammate's report.
+///
+/// The free lead's second contract (operator ruling 2026-10-13, #180): a teammate's report is
+/// **folded, not forwarded** — sub-agent output must not reach the user at its original length.
+/// The fold happens on the **lead's side of the seam** (in [`Agent::fold_background_reports`] for
+/// background reports, and in [`crate::agents::SubagentRunner`] for a foreground report — both the
+/// lead's report-back path), never by passing the child's text through untouched.
+///
+/// The contract: the summary the lead folds in keeps at most [`Self::max_lines`] of the report's
+/// lines and at most [`Self::max_chars`] characters of that body, then appends a fixed one-line
+/// marker. The **full** report is never discarded — it is retained as *evidence* on the
+/// [`NotificationChannel`] (requirement 3: evidence on request), so the lead can cite it when the
+/// user asks for proof instead of carrying it into every reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportFold {
+    /// Maximum lines of the report kept in the folded summary.
+    pub max_lines: usize,
+    /// Maximum characters of the kept body (after line folding); the marker is extra.
+    pub max_chars: usize,
+}
+
+/// The fixed one-line note appended when a report was folded (dropped content exists as evidence).
+pub const FOLD_MARKER: &str = "\u{2026} folded: full report retained as evidence";
+
+impl Default for ReportFold {
+    fn default() -> Self {
+        // A status-class fold: a handful of lines, not a report. Chosen so a lead's context (and
+        // thus its reply) can hold the *conclusion* of a teammate without the *write-up*.
+        Self {
+            max_lines: 6,
+            max_chars: 600,
+        }
+    }
+}
+
+impl ReportFold {
+    /// Collapse `report` to the length contract. Deterministic and model-free, so the seam is
+    /// testable; a model-assisted summary is a caller choice layered above this floor, not a
+    /// replacement for it (a fold that can be skipped is not a contract).
+    #[must_use]
+    pub fn fold(&self, report: &str) -> String {
+        let report = report.trim();
+        if report.is_empty() {
+            return String::new();
+        }
+        let mut kept = String::new();
+        let mut dropped = false;
+        for (i, line) in report.lines().enumerate() {
+            if i >= self.max_lines {
+                dropped = true;
+                break;
+            }
+            if !kept.is_empty() {
+                kept.push('\n');
+            }
+            kept.push_str(line);
+        }
+        if kept.len() > self.max_chars {
+            let mut end = self.max_chars;
+            while end > 0 && !kept.is_char_boundary(end) {
+                end -= 1;
+            }
+            kept.truncate(end);
+            dropped = true;
+        }
+        if dropped {
+            kept.push('\n');
+            kept.push_str(FOLD_MARKER);
+        }
+        kept
+    }
+}
+
 /// A background child's **terminal report**, attributed to its [`SpawnHandle`]. This is what a
 /// completed teammate folds back to the lead — the result, not the transcript (§5, invariant 9).
+///
+/// [`Self::report`] is the child's full final text; the lead folds it with [`Self::folded`]. The
+/// raw report is *evidence* (requirement 3), not what the lead forwards.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompletionNotification {
     /// The spawn that produced this report.
     pub handle: SpawnHandle,
-    /// The child's final report text.
+    /// The child's full final report text — retained as evidence, folded before it is shown.
     pub report: String,
     /// Whether the child ended in failure.
     pub is_error: bool,
 }
 
 impl CompletionNotification {
-    /// The one user-facing line the lead folds in: the spawn it belongs to, then the report.
+    /// The block the lead folds into its context: the spawn it is attributable to, then the
+    /// **summarised** report — never the child's output at its original length.
     #[must_use]
-    pub fn render(&self) -> String {
+    pub fn folded(&self, fold: ReportFold) -> String {
         let status = if self.is_error { "failed" } else { "completed" };
         format!(
             "[background subagent {} (\"{}\") {status}]\n{}",
-            self.handle.id, self.handle.description, self.report
+            self.handle.id,
+            self.handle.description,
+            fold.fold(&self.report)
         )
+    }
+
+    /// The lead-visible block under the default fold (see [`ReportFold::default`]).
+    #[must_use]
+    pub fn render(&self) -> String {
+        self.folded(ReportFold::default())
     }
 }
 
@@ -138,11 +223,14 @@ impl CompletionNotification {
 /// background child deposits its report (the sink) and where the lead collects it (the source).
 /// Cheap to clone; every clone shares one queue, so the runner and the lead can each hold one.
 ///
-/// The lead drains it at the top of every turn ([`Agent::with_background_reports`]), so a child's
-/// report reaches the lead **without the user prompting** for it.
+/// The lead drains the *pending* reports at the top of every turn
+/// ([`Agent::with_background_reports`]), so a child's report reaches the lead **without the user
+/// prompting** for it. Every report is *also* retained whole — evidence the lead can cite on
+/// request (requirement 3), kept out of the reply by default.
 #[derive(Debug, Clone, Default)]
 pub struct NotificationChannel {
     queue: Arc<Mutex<Vec<CompletionNotification>>>,
+    evidence: Arc<Mutex<Vec<CompletionNotification>>>,
 }
 
 impl NotificationChannel {
@@ -152,15 +240,21 @@ impl NotificationChannel {
         Self::default()
     }
 
-    /// Deposit a completed child's report (called by the background scheduler).
+    /// Deposit a completed child's report (called by the background scheduler). The report joins
+    /// both the pending queue (folded into the lead's context) **and** the retained evidence log.
     pub fn notify(&self, notification: CompletionNotification) {
         self.queue
             .lock()
             .expect("notification queue poisoned")
+            .push(notification.clone());
+        self.evidence
+            .lock()
+            .expect("notification evidence poisoned")
             .push(notification);
     }
 
-    /// Take every pending notification, oldest first (called by the lead).
+    /// Take every pending notification, oldest first (called by the lead). Does **not** clear the
+    /// retained evidence — the full reports stay retrievable via [`Self::retained`].
     #[must_use]
     pub fn drain(&self) -> Vec<CompletionNotification> {
         std::mem::take(&mut *self.queue.lock().expect("notification queue poisoned"))
@@ -173,6 +267,19 @@ impl NotificationChannel {
             .lock()
             .expect("notification queue poisoned")
             .is_empty()
+    }
+
+    /// The **full** retained report for a spawn — evidence the lead cites on request, rather than
+    /// carrying the child's output into the reply. `None` if that spawn left no report.
+    #[must_use]
+    pub fn retained(&self, handle_id: &str) -> Option<CompletionNotification> {
+        self.evidence
+            .lock()
+            .expect("notification evidence poisoned")
+            .iter()
+            .rev()
+            .find(|n| n.handle.id == handle_id)
+            .cloned()
     }
 }
 
@@ -201,6 +308,7 @@ pub struct Agent {
     tools: Vec<ToolDefinition>,
     runner: Box<dyn ToolRunner>,
     reports: Option<NotificationChannel>,
+    report_fold: ReportFold,
 }
 
 impl Agent {
@@ -212,6 +320,7 @@ impl Agent {
             tools: Vec::new(),
             runner: Box::new(NoToolRunner),
             reports: None,
+            report_fold: ReportFold::default(),
         }
     }
 
@@ -227,9 +336,20 @@ impl Agent {
     /// This is the lead's half of the free-lead seam: the same [`NotificationChannel`] a background
     /// runner deposits into is drained at the top of every turn, so a child's terminal report
     /// reaches the lead on its next turn **without the user prompting for it**, attributed to the
-    /// spawn that produced it ([`CompletionNotification::render`]).
+    /// spawn that produced it ([`CompletionNotification::folded`]).
+    ///
+    /// **The fold is a summary, not a relay** (operator ruling 2026-10-13, #180): the lead's context
+    /// receives a bounded fold ([`ReportFold`]), never the child's output at its original length.
+    /// Override the length contract with [`Self::with_report_fold`].
     pub fn with_background_reports(mut self, channel: NotificationChannel) -> Self {
         self.reports = Some(channel);
+        self
+    }
+
+    /// Set the fold's length contract (see [`ReportFold`]). Applied to every report the lead folds
+    /// in; the full reports stay on the channel as evidence ([`NotificationChannel::retained`]).
+    pub fn with_report_fold(mut self, fold: ReportFold) -> Self {
+        self.report_fold = fold;
         self
     }
 
@@ -380,7 +500,7 @@ impl Agent {
         }
         let text = reports
             .iter()
-            .map(CompletionNotification::render)
+            .map(|n| n.folded(self.report_fold))
             .collect::<Vec<_>>()
             .join("\n\n");
         let block = ContentBlock::Text { text };
@@ -919,6 +1039,96 @@ mod tests {
             "the report is drained, not re-folded every turn"
         );
         assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    #[tokio::test]
+    async fn a_long_teammate_report_is_folded_not_forwarded() {
+        // #180 lead-voice ruling: a teammate's report is FOLDED to a summary on the LEAD's side —
+        // the child's output must not enter the context at its original length, and the full
+        // report must survive as evidence.
+        let long = (1..=40)
+            .map(|i| format!("detail line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let channel = NotificationChannel::new();
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-9", "big job"),
+            report: long.clone(),
+            is_error: false,
+        });
+
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "done".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = Agent::new(Box::new(provider.clone()), AgentConfig::default())
+            .with_background_reports(channel.clone());
+        agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "status?".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        let injected = provider.requests()[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            injected.lines().count() <= ReportFold::default().max_lines + 5,
+            "the folded context must be short, got {} lines",
+            injected.lines().count()
+        );
+        assert!(
+            injected.contains("spawn-9"),
+            "still attributable to its spawn"
+        );
+        assert!(injected.contains("folded"), "the fold must be marked");
+        assert!(
+            !injected.contains("detail line 40"),
+            "the child's output must NOT be forwarded at length"
+        );
+
+        // Evidence on request: the FULL report is retained and retrievable.
+        let full = channel.retained("spawn-9").expect("retained evidence");
+        assert_eq!(full.report, long, "the whole report survives as evidence");
+        assert!(full.report.contains("detail line 40"));
+    }
+
+    #[test]
+    fn the_fold_contract_caps_lines_and_chars() {
+        let fold = ReportFold::default();
+        let long_lines = (1..=100)
+            .map(|i| format!("l{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let folded = fold.fold(&long_lines);
+        assert!(
+            folded.lines().count() <= fold.max_lines + 1,
+            "line cap holds"
+        );
+        assert!(folded.ends_with(FOLD_MARKER));
+        // A single over-long line is char-capped (char-boundary safe).
+        let one_long = "x".repeat(10_000);
+        let folded = fold.fold(&one_long);
+        assert!(folded.len() <= fold.max_chars + FOLD_MARKER.len() + 1);
+        // A short report is untouched (the fold does not degrade the common case).
+        assert_eq!(fold.fold("the bug is on line 7"), "the bug is on line 7");
+        assert_eq!(fold.fold(""), "");
     }
 
     #[tokio::test]
