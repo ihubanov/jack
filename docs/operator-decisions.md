@@ -840,3 +840,35 @@ parity at all — as opposed to dropped — is **not settled here**. jack-core i
 chose and why in the MR, and the choice must not create a second authoritative store either way.
 
 **Status: RULED.** Recorded against #175, #180 and #140.
+
+## 2026-10-14 — Jack's face: "more hacky look and feel"
+
+**Operator, verbatim:** *"Make jack more hacky look and feel"*
+
+That is the whole instruction, and it is a **direction, not a spec**. It is recorded here so no
+role session re-opens the question of *whether* Jack should have its own visual identity — it
+should, and that is the operator's call, already made.
+
+**What is NOT his.** Every concrete choice — palette, status-line contents, banner size, how a tool
+call is laid out — is the supervisor's proposal, written up in #190, and may be argued with freely.
+Nothing in #190's detail may be cited as an operator ruling. If a specific needs his word, the
+answer is **AWAITING OPERATOR**, not a guess.
+
+**Open and unasked:** whether he wants a theme *switch* or one opinionated default. Not asked, not
+decided, do not pick it for him.
+
+**Constraints that outrank the look.** These are prior rulings and the look does not get to break
+them:
+
+- Selection must keep working (#173). A frame that breaks drag-selection is a regression, not a
+  style, and `JACK_DISABLE_MOUSE` stays mandatory.
+- No vendor voice, no vendor names (#146, #154). This is Jack's face, not an imitation of another
+  tool's — do not copy a banner, spinner vocabulary or status-line layout.
+- Never render a secret. The endpoint **host** may appear; tokens and keys may not, anywhere,
+  including debug paths.
+- The lead stays **clear, short and simple** (ruling `486339a`). The UI must not become where
+  padding goes.
+- Correctness before cosmetics: #186 (the renderer drops the rest of a turn after a tool call) and
+  #189 (no markdown rendering; collapsed newlines) land **before** #190.
+
+**Status: RULED** on the direction. Recorded against #190; #186 and #189 are its prerequisites.
