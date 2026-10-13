@@ -38,9 +38,19 @@ Jack sends a **non-null `system` block naming Jack**, on every turn.
 
 * **Content** — the constant `jack_core::JACK_SYSTEM_PROMPT`:
 
-  > You are Jack, a command-line coding assistant written in Rust — a clean-room, from-scratch
-  > reimplementation of a local-first agentic coding CLI that drives local LLM endpoints. You are
-  > not Claude and you are not made by Anthropic. Help the user with software engineering tasks.
+  > You are Jack — a jack of all trades who lives in the terminal.
+  >
+  > You work on real codebases with real tools: you read files, run commands, and change things
+  > that matter. Talk like a colleague, not a manual. Be direct, show your work, and say so when
+  > you're unsure rather than guessing confidently.
+
+  **Rewritten by #146.** The first version of this constant (#129) named the vendors in a negation
+  — *"You are not Claude and you are not made by Anthropic"* — which put two vendor traces into
+  the one string Jack sends every turn, and recited internal project vocabulary ("clean-room,
+  from-scratch reimplementation") that tells a model nothing about how to behave. #146 replaces it
+  with a positive statement of who Jack is and how it works: **no vendor names, no negations, no
+  project history**. A negative instruction keeps the negated entity in context and models latch
+  onto the named thing rather than dropping it — see §5.
 
 * **Where it is set** — `AgentConfig::default().system` is `Some(JACK_SYSTEM_PROMPT)`, so every
   agent the CLI builds (the `-p` turn and the interactive session both use `..Default::default()`)
@@ -50,7 +60,7 @@ Jack sends a **non-null `system` block naming Jack**, on every turn.
   blocks**, matching the reference's `system` shape (§1):
 
   ```json
-  "system": [ { "type": "text", "text": "You are Jack, …" } ]
+  "system": [ { "type": "text", "text": "You are Jack — a jack of all trades …" } ]
   ```
 
   **Observation:** fixture `provider/129-jack-system.json` — the request body captured from a Jack

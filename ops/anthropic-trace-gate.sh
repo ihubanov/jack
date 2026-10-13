@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforce the Anthropic-trace KEEP-LIST (#130; #127 required-item 4; wired by #131).
+# Enforce the Anthropic-trace KEEP-LIST (#130; #127 required-item 4; wired by #131; strings by #146).
 #
 #   ops/anthropic-trace-gate.sh [path]        # scan a tree (default: this repo root)
 #   ops/anthropic-trace-gate.sh --self-test   # prove the gate FAILS on a seeded trace
@@ -8,18 +8,33 @@
 # protocol — `anthropic-version` / `anthropic-beta`, the `/v1/messages` path, the `anthropic-wire`
 # adapter name, everything in jack-provider/egress.rs (which exists to REFUSE Anthropic hosts), and
 # the NOTICE interop sentence. Rename them and no turn completes. The defect is not the NAME; it is
-# Jack CONSUMING a vendor name as its own configuration.
+# Jack CONSUMING a vendor name as its own configuration **or saying it in its own voice**.
 #
-# THE DISCRIMINABLE CLASS is therefore: a DIRECT read of a vendor env var as Jack's config —
-# `env::var("ANTHROPIC_*")` / `env::var("CLAUDE_*")` (and the `_os` / `option_env!` spellings) in
-# NON-TEST Rust source. That is #127's required-item 4, verbatim. The wire-protocol names above are
-# NOT env reads, so this rule can never flag them; the keep/remove line was drawn on purpose
-# (#131 publishes the full triage).
+# TWO RULES.
+#   A) ENV READS (#130; #127 required-item 4).  A DIRECT read of a vendor env var as Jack's config —
+#      `env::var("ANTHROPIC_*")` / `env::var("CLAUDE_*")` (and the `_os` / `option_env!` spellings)
+#      in NON-TEST Rust source. The wire-protocol names above are NOT env reads, so this rule can
+#      never flag them.
+#   B) EMITTED STRINGS (#146).  A vendor NAME — the whole word `Anthropic` or `Claude` — on a
+#      non-comment Rust source line. This is what rule A could not see: the identity fix put
+#      "You are not Claude and you are not made by Anthropic" into the one string Jack sends every
+#      turn, and a vendor name inside a user-facing string constant (system prompt, help text, error
+#      message) sailed straight past an env-read-only scan. Rule A is case-sensitive on the whole
+#      word, which is why the KEPT names stay invisible to it: the protocol literals are lowercase
+#      (`anthropic-version`, `/v1/messages`, `anthropic.com`), and the adapter's Rust identifier
+#      `AnthropicWire` has no word boundary between `Anthropic` and `Wire`.
 #
 # RATCHET.  Every keep-list entry must match at least one LIVE line. When the config issue (#127)
 # landed — routing the six LEGACY reads through `jack_config::first_set` — the former entries went
-# STALE and this gate went RED until they were deleted, so the exemption list can only shrink; it is
-# now empty. A check you can only ever see pass is a claim, not a gate (JACK_REWRITE_PLAN.md §6.4.1).
+# STALE and this gate went RED until they were deleted, so the exemption list can only shrink. A
+# check you can only ever see pass is a claim, not a gate (JACK_REWRITE_PLAN.md §6.4.1).
+#
+# THE STRING KEEP-LIST (#146).  Rule B's exemptions are the SAME KIND of exception rule A never
+# needed: names that are a byte-exact OBSERVED-REFERENCE contract Jack must reproduce, or in-crate
+# test code. `jack-sandbox/src/egress.rs` (named in the issue) is the egress REFUSAL; `webfetch.rs`
+# is its tool-side twin; `jack-peer/src/registry.rs` is the reference's no-peers sentence; and
+# `jack-core/src/session.rs` is the reference's peer-message warning. Renaming any of them breaks
+# captured parity, which is the opposite of a trace.
 #
 # SELF-REFERENCE (the publish-push.sh trap).  ops/publish-push.sh --self-test re-invokes
 # `"$HERE/publish-push.sh"` — a reconstructed path — so a copy's self-test silently tests the
@@ -28,7 +43,11 @@
 #
 # NON-COVERAGE (state this in the MR).  A grep gate catches *new* traces in the paths it scans. It
 # does not prove the existing tree is clean, and it cannot see traces in a binary or in generated
-# output.
+# output. Rule B is per-line and text-based: a vendor name inside a multi-line string whose opening
+# quote is on an earlier line is still caught (it matches the word on its own line), but a vendor
+# name in a TRAILING comment on an otherwise-code line, or one split across a line break, is not —
+# and rule B keys on whole words, so a vendor name glued into an identifier or a protocol token is
+# deliberately invisible.
 set -euo pipefail
 
 # --- resolve THIS script's real path from $0, so a COPY exercises ITSELF -----------------------
@@ -43,21 +62,39 @@ SELF="$(self_path "$0")"
 HERE="$(cd "$(dirname "$SELF")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 
-# A direct vendor env-read in code. `env::var("ANTHROPIC_x")`, `env::var_os("CLAUDE_y")`,
+# Rule A: a direct vendor env-read in code. `env::var("ANTHROPIC_x")`, `env::var_os("CLAUDE_y")`,
 # `option_env!("ANTHROPIC_z")` all match. The wire-protocol strings do not: they are header values
 # and path literals, not env names.
 VIOLATION_RE='(env::var(_os)?|option_env!)[[:space:]]*\([[:space:]]*"(ANTHROPIC_|CLAUDE_)'
 
-# --- keep-list: "path-suffix|line-regex|note"; a candidate is exempt iff BOTH match -------------
-# EMPTY as of #127: the six LEGACY direct reads (base-url, api-key, and the model / config-dir
-# names) are now routed through `jack_config::first_set`, so the stale-ratchet above went RED on
-# their former entries (#127 caught them) and this list was emptied — exactly as its design
-# requires; an exemption list can only shrink. The wire-protocol names the issue protects
-# (anthropic-version/-beta headers, /v1/messages, the anthropic-wire adapter, egress.rs) are NOT
-# listed here because they are not env reads — the rule cannot see them; that IS the distinction.
+# Rule B: a vendor NAME as a whole word in Jack's own source. Case-SENSITIVE (capital A / C): the
+# wire protocol is lowercase (`anthropic-version`, `anthropic-beta`, `/v1/messages`,
+# `api.anthropic.com`), and the adapter identifier `AnthropicWire` has no boundary before `Wire`,
+# so neither is visible to this pattern. Only prose — a system prompt, help text, error message —
+# matches.
+EMITTED_RE='\b(Anthropic|Claude)\b'
+
+# --- keep-list A: "path-suffix|line-regex|note"; a candidate is exempt iff BOTH match -----------
+# EMPTY as of #127: the six LEGACY direct reads are now routed through `jack_config::first_set`, so
+# the stale-ratchet went RED on their former entries and this list was emptied. The wire-protocol
+# names the issue protects are NOT env reads — rule A cannot see them; that IS the distinction.
 KEEP=()
+
+# --- keep-list B: the string names that are an observed contract, not a trace (#146) -------------
+# Each entry: path-suffix|line-regex|note. A rule-B candidate is exempt iff the file path ends with
+# the suffix AND the line matches the regex. All five are byte-exact OBSERVED-REFERENCE behaviour
+# (egress refusal; the peer registry's no-peers sentence; the peer-message warning) or in-crate
+# test code — exactly the class the issue names with `egress.rs`.
+KEEP_STR=(
+  "crates/jack-sandbox/src/egress.rs|Anthropic|byte-exact observed egress refusal + in-crate tests"
+  "crates/jack-tools/src/webfetch.rs|Anthropic/Claude hosts|byte-exact observed egress refusal (tool side)"
+  "crates/jack-peer/src/registry.rs|No other Claude Code sessions|byte-exact observed no-peers sentence"
+  "crates/jack-core/src/session.rs|another Claude Code session|byte-exact observed peer-message warning"
+  "crates/jack-provider/src/wire.rs|Anthropic/Claude hosts|the anthropic-wire adapter's in-crate test string"
+)
+
 # Self-test seam ONLY: extra "path-suffix|line-regex|note" entries (newline-separated) appended to
-# the keep-list, so the stale-ratchet branch can still be exercised now the real list is empty.
+# keep-list A, so the stale-ratchet branch can still be exercised now the real list is empty.
 if [ -n "${ANTHROPIC_TRACE_KEEP_EXTRA:-}" ]; then
   while IFS= read -r _line; do [ -n "$_line" ] && KEEP+=("$_line"); done <<< "$ANTHROPIC_TRACE_KEEP_EXTRA"
 fi
@@ -65,13 +102,16 @@ fi
 # run_gate <scan-dir> <stale-check 0|1> ; returns non-zero iff a violation or a stale keep entry.
 run_gate() {
   local scan="$1" stale_check="$2"
-  local -a matched=()
-  local i f ln text covered
+  local -a matched=() matched_str=()
+  local i f ln text covered stripped
   for i in "${!KEEP[@]}"; do matched[$i]=0; done
-  local viol=0 nkeep=0
+  for i in "${!KEEP_STR[@]}"; do matched_str[$i]=0; done
+  local viol=0 viol_str=0 nkeep=0 nkeep_str=0
 
   while IFS= read -r f; do
     case "$f" in */tests/*) continue ;; esac          # Rust test code: excluded (#127 says non-test)
+
+    # Rule A — direct vendor env reads.
     while IFS=: read -r ln text; do
       [ -n "$ln" ] || continue
       covered=0
@@ -91,6 +131,29 @@ run_gate() {
         viol=$((viol + 1))
       fi
     done < <(grep -nE -- "$VIOLATION_RE" "$f" 2>/dev/null || true)
+
+    # Rule B — a vendor NAME in Jack's own emitted string, on a NON-COMMENT line.
+    while IFS=: read -r ln text; do
+      [ -n "$ln" ] || continue
+      stripped="${text#"${text%%[![:space:]]*}"}"     # text with leading whitespace removed
+      case "$stripped" in //*|'*'*|/\**) continue ;; esac
+      covered=0
+      for i in "${!KEEP_STR[@]}"; do
+        local kp kre _e
+        IFS='|' read -r kp kre _e <<< "${KEEP_STR[$i]}"
+        case "$f" in
+          *"$kp")
+            if printf '%s' "$text" | grep -qE -- "$kre"; then
+              covered=1; matched_str[$i]=1; nkeep_str=$((nkeep_str + 1))
+            fi
+            ;;
+        esac
+      done
+      if [ "$covered" -eq 0 ]; then
+        printf 'VIOLATION %s:%s: %s\n' "$f" "$ln" "$text" >&2
+        viol_str=$((viol_str + 1))
+      fi
+    done < <(grep -nE -- "$EMITTED_RE" "$f" 2>/dev/null || true)
   done < <(find "$scan" \
              \( -type d \( -name .git -o -name target -o -name node_modules \) \) -prune -o \
              -type f -name '*.rs' -print 2>/dev/null)
@@ -103,13 +166,19 @@ run_gate() {
         stale=$((stale + 1))
       fi
     done
+    for i in "${!KEEP_STR[@]}"; do
+      if [ "${matched_str[$i]}" -eq 0 ]; then
+        printf 'STALE string keep entry (matched nothing): %s\n' "${KEEP_STR[$i]}" >&2
+        stale=$((stale + 1))
+      fi
+    done
   fi
 
   local verdict="PASS"
-  [ $((viol + stale)) -eq 0 ] || verdict="FAIL"
-  printf 'anthropic-trace-gate: %s — %d unexempted vendor env-read(s), %d keep-listed line(s), %d stale keep-entry(ies)\n' \
-    "$verdict" "$viol" "$nkeep" "$stale"
-  [ $((viol + stale)) -eq 0 ]
+  [ $((viol + viol_str + stale)) -eq 0 ] || verdict="FAIL"
+  printf 'anthropic-trace-gate: %s — %d unexempted vendor env-read(s), %d unexempted emitted vendor name(s), %d keep-listed line(s), %d stale keep-entry(ies)\n' \
+    "$verdict" "$viol" "$viol_str" "$((nkeep + nkeep_str))" "$stale"
+  [ $((viol + viol_str + stale)) -eq 0 ]
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -130,7 +199,8 @@ do_self_test() {
   # BAD: a FRESH direct vendor read at a path NOT on the keep-list, plus a test-dir read to ignore.
   printf 'fn f() { let _ = std::env::var("ANTHROPIC_BASE_URL").unwrap(); }\n' > "$tmp/bad/crates/p/new.rs"
   printf 'let _ = std::env::var("ANTHROPIC_BASE_URL");\n' > "$tmp/bad/tests/it.rs"
-  # GOOD: the protected wire-protocol names are NOT env reads; a first_set fallback array is fine.
+  # GOOD: the protected wire-protocol names are NOT env reads and NOT emitted names; a first_set
+  # fallback array is fine.
   {
     printf 'pub const V: &str = "anthropic-version";\n'
     printf 'pub const A: &str = "/v1/messages?beta=true";\n'
@@ -171,6 +241,45 @@ do_self_test() {
     bad "keep-listed names: expected PASS, got FAIL: $out"
   fi
 
+  # 2b) RULE B — the EXACT old line that shipped in agent.rs (#146) must be caught. This is the
+  #     fail-first seed: a real violation, not a synthetic one. Seeded at the real path so it lands
+  #     exactly where the rule scans and is NOT on the string keep-list.
+  mkdir -p "$tmp/emit/crates/jack-core/src"
+  {
+    printf 'pub const JACK_SYSTEM_PROMPT: &str = "You are Jack, a command-line coding assistant '
+    printf 'written in \\\n'
+    printf 'Rust — a clean-room, from-scratch reimplementation of a local-first agentic coding CLI '
+    printf 'that \\\n'
+    printf 'drives local LLM endpoints. You are not Claude and you are not made by Anthropic. '
+    printf 'Help the user \\\n'
+    printf 'with software engineering tasks.";\n'
+  } > "$tmp/emit/crates/jack-core/src/agent.rs"
+  if out="$("$tmp/gate-copy.sh" "$tmp/emit" 2>&1)"; then
+    bad "rule-B seed: expected FAIL on the shipped old prompt, got PASS"
+  elif printf '%s' "$out" | grep -q 'VIOLATION .*agent\.rs.*You are not Claude'; then
+    ok "rule-B seed RED on the SHIPPED line — $(printf '%s' "$out" | grep -m1 'VIOLATION' | cut -c1-96)"
+  else
+    bad "rule-B seed: failed for the WRONG reason: $out"
+  fi
+
+  # 2c) RULE B keep-list: the observed-contract strings + the lowercase protocol stay GREEN, and a
+  #     comment line naming a vendor is NOT a violation (rule B sees only EMITTED strings).
+  mkdir -p "$tmp/emitok/crates/jack-provider/src" "$tmp/emitok/crates/jack-peer/src" "$tmp/emitok/crates/p"
+  {
+    printf 'pub const V: &str = "anthropic-version";\n'                    # lowercase protocol: invisible
+    printf 'let w = AnthropicWire::with_transport(base);\n'               # identifier: no word boundary
+    printf '/// it introduced itself as "Claude, made by Anthropic".\n'   # comment: not emitted
+  } > "$tmp/emitok/crates/p/ok.rs"
+  printf 'let d = "This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.";\n' \
+    > "$tmp/emitok/crates/jack-provider/src/wire.rs"                      # keep-listed (in-crate test string)
+  printf 'return "No other Claude Code sessions are running on this machine.";\n' \
+    > "$tmp/emitok/crates/jack-peer/src/registry.rs"                      # keep-listed (observed contract)
+  if out="$("$tmp/gate-copy.sh" "$tmp/emitok" 2>&1)"; then
+    ok "rule-B keep-list GREEN — protocol, identifier, comment and observed-contract strings all pass"
+  else
+    bad "rule-B keep-list: expected PASS, got FAIL: $out"
+  fi
+
   # 3) the ratchet: a keep entry that matches nothing FAILS. The real KEEP is now EMPTY (#127
   #    routed the six LEGACY reads), so the branch is exercised via the self-test seam with a
   #    synthetic entry that matches nothing on $tmp/good.
@@ -185,7 +294,7 @@ do_self_test() {
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: seeded violation + stale ratchet RED; keep-listed names + tests/ exclusion GREEN; the copy exercises itself."
+  echo "SELF-TEST PASS: rule-A seeded read + rule-B seeded SHIPPED prompt + stale ratchet RED; keep-listed names + tests/ exclusion + rule-B keep-list GREEN; the copy exercises itself."
   exit 0
 }
 
