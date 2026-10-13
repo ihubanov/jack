@@ -1,5 +1,7 @@
-//! Hidden, test-only surfaces (#56, #70): `jack --dump-config <key>`, `jack --dump-mcp [--json]`,
-//! `jack --dump-skills [--json]`, `jack --dump-hooks [--json]`, and `jack --dump-session [--json]`.
+//! Hidden, test-only surfaces (#56, #70, #175): `jack --dump-config <key>`,
+//! `jack --dump-mcp [--json]`, `jack --dump-skills [--json]`, `jack --dump-hooks [--json]`,
+//! `jack --dump-session [--json]`, `jack --dump-tasks [--json]`, and `jack --tasks-sage-wins
+//! [--json]`.
 //!
 //! These are siblings of `--invoke-tool` (#46): absent from `--help`, present in the default
 //! build, and **exit 2 on a harness/usage error** (unknown key, unreadable input) while exit 0
@@ -541,4 +543,177 @@ pub fn dump_tools(json_out: bool) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// `jack --dump-tasks [--json]` (#175).
+///
+/// Render the **SAGE-backed task board** (`docs/spec/core/task-board.md`): it asks SAGE
+/// (`sage_backlog`, #140's client) for the tasks and accounts them per `status`. There is **no
+/// local store** — SAGE is authoritative (operator ruling `143cabe`). The one local artefact is the
+/// non-authoritative pending-write journal under `<config-home>/tasks-journal`, which can only
+/// *add* a clearly-`pending` row and can never change a SAGE task's status.
+///
+/// **Empty vs broken is preserved:** a SAGE reply with zero tasks is an empty board (exit 0); a
+/// SAGE call that could not be made is **broken** (exit 2), never a silent empty board.
+pub fn dump_tasks(json_out: bool) -> ExitCode {
+    let Some(ctx) = context() else {
+        return ExitCode::from(2);
+    };
+    let surface = crate::sage::SageSurface::for_session();
+    let backlog = match surface.backlog(&json!({})) {
+        jack_tools::Outcome::Ok {
+            data: Some(value), ..
+        } => value,
+        jack_tools::Outcome::Ok { data: None, .. } => Value::Array(Vec::new()),
+        jack_tools::Outcome::Error { message } => {
+            eprintln!("error: SAGE board is broken, not empty: {message}");
+            return ExitCode::from(2);
+        }
+        jack_tools::Outcome::Denied { reason } => {
+            eprintln!("error: SAGE board read was denied: {reason}");
+            return ExitCode::from(2);
+        }
+    };
+    let sage = match jack_tasks::Board::from_sage_backlog(&backlog) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let journal = jack_tasks::Journal::new(&ctx.config_home);
+    let view = match jack_tasks::resolve_view(&sage, &journal) {
+        Ok(view) => view,
+        Err(err) => {
+            eprintln!("error: cannot read the tasks journal: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let counts = view.count_by_status();
+    if json_out {
+        let row_json = |r: &jack_tasks::TaskRow| {
+            json!({
+                "id": r.id,
+                "content": r.content,
+                "status": r.status,
+                "domain": r.domain,
+                "pending": r.pending,
+            })
+        };
+        // `sage` is the raw authoritative board; `view` is the resolved view. The gate compares
+        // them and requires them to agree on every SAGE-known task (the direction under test).
+        let sage_rows: Vec<Value> = sage.rows().iter().map(row_json).collect();
+        let tasks: Vec<Value> = view.rows().iter().map(row_json).collect();
+        let value = json!({
+            "source": "sage",
+            "count": view.rows().len(),
+            "pending": view.rows().iter().filter(|r| r.pending).count(),
+            "counts": {
+                "planned": counts.planned,
+                "in_progress": counts.in_progress,
+                "done": counts.done,
+                "dropped": counts.dropped,
+                "other": counts.other,
+            },
+            "sage": sage_rows,
+            "view": tasks,
+        });
+        println!("{value}");
+    } else {
+        if view.rows().is_empty() {
+            println!("SAGE board: no tasks");
+        }
+        for r in view.rows() {
+            let mark = if r.pending {
+                " (pending, not in SAGE)"
+            } else {
+                ""
+            };
+            println!("{}\t{}\t{}{mark}", r.id, r.status, r.content);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `jack --tasks-sage-wins [--json]` (#175).
+///
+/// A **self-contained** proof of the board's one load-bearing direction: **SAGE wins on
+/// disagreement.** Builds a synthetic SAGE board (`t1` = `in_progress`), stages a *disagreeing*
+/// local journal entry (`t1` = `done`) plus a journal-only write SAGE does not know, resolves the
+/// view, and asserts that (a) `t1` still reads `in_progress` — the local file did **not** win — and
+/// (b) the journal-only write appears only as a `pending`, non-authoritative row. Prints one step
+/// per line; exits non-zero if SAGE did not win. Needs no live node and no provider, so a CI
+/// artifact can prove the direction without touching real state.
+pub fn tasks_sage_wins(json_out: bool) -> ExitCode {
+    let scratch = std::env::temp_dir().join(format!(
+        "jack-tasks-sage-wins-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut steps: Vec<String> = Vec::new();
+    let mut ok = true;
+    let mut check = |name: String, good: bool| {
+        steps.push(format!("{}: {name}", if good { "ok" } else { "FAIL" }));
+        if !good {
+            ok = false;
+        }
+    };
+
+    // The authoritative side: SAGE says t1 is in_progress.
+    let sage = match jack_tasks::Board::from_sage_backlog(&json!([
+        {"memory_id": "t1", "content": "a real task", "task_status": "in_progress"},
+    ])) {
+        Ok(board) => board,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let journal = jack_tasks::Journal::new(&scratch);
+    // The competing local record: the journal wants t1 to be done.
+    let staged = journal
+        .stage("t1", "done")
+        .and_then(|()| journal.stage("idem-pending", "planned"));
+    check(
+        "journal staged a disagreeing write".to_string(),
+        staged.is_ok(),
+    );
+
+    let view = match jack_tasks::resolve_view(&sage, &journal) {
+        Ok(view) => view,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let t1 = view.get("t1").map(|r| r.status.clone()).unwrap_or_default();
+    check(
+        format!("SAGE wins: t1 reads `{t1}` (not the journal's `done`)"),
+        t1 == "in_progress",
+    );
+    check(
+        "SAGE's row is authoritative (not pending)".to_string(),
+        view.get("t1").map(|r| !r.pending).unwrap_or(false),
+    );
+    let pending_only = view.get("idem-pending").map(|r| r.pending).unwrap_or(false);
+    check(
+        "a journal-only write surfaces only as pending".to_string(),
+        pending_only,
+    );
+
+    if json_out {
+        println!("{}", json!({"ok": ok, "steps": steps, "t1_status": t1}));
+    } else {
+        for step in &steps {
+            println!("{step}");
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }

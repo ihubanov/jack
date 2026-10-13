@@ -921,6 +921,7 @@ dependencies = [
  "jack-peer",
  "jack-perm",
  "jack-provider",
+ "jack-tasks",
  "jack-tools",
  "jack-tui",
  "libc",
@@ -1032,6 +1033,14 @@ name = "jack-skills"
 version = "0.2.0"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "jack-tasks"
+version = "0.2.0"
+dependencies = [
+ "jack-config",
  "serde_json",
 ]
 

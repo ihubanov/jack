@@ -172,6 +172,20 @@ struct Cli {
     #[arg(long = "dump-tools", hide = true)]
     dump_tools: bool,
 
+    /// Jack's own test surface (#175): render the **SAGE-backed task board** — ask SAGE
+    /// (`sage_backlog`) for the tasks and account them per status. SAGE is authoritative
+    /// (operator ruling 143cabe); there is no local store. A SAGE call that cannot be made is
+    /// **broken** (exit 2), never a silent empty board. Hidden — not part of the reference CLI
+    /// surface.
+    #[arg(long = "dump-tasks", hide = true)]
+    dump_tasks: bool,
+
+    /// Jack's own test surface (#175): a **self-contained** proof that **SAGE wins on
+    /// disagreement** — stage a local journal write that disagrees with a synthetic SAGE board and
+    /// verify the resolved view keeps SAGE's status. Exits non-zero if the local file won. Hidden.
+    #[arg(long = "tasks-sage-wins", hide = true)]
+    tasks_sage_wins: bool,
+
     /// Jack's own test surface (#140): run a **SAGE kanban round trip** through the registered
     /// model tools — create a task (`sage_task`), read it back (`sage_backlog`), then move it
     /// `planned → in_progress → done` — printing the raw outcome of each step. Exits non-zero if
@@ -303,6 +317,12 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_tools {
         return dump::dump_tools(cli.json);
+    }
+    if cli.dump_tasks {
+        return dump::dump_tasks(cli.json);
+    }
+    if cli.tasks_sage_wins {
+        return dump::tasks_sage_wins(cli.json);
     }
     if cli.sage_board {
         let (steps, ok) = sage::board_roundtrip().await;
