@@ -31,7 +31,9 @@ jack-config.workspace = true
 jack-core.workspace = true
 jack-provider.workspace = true
 # The on-disk task board (`<config-home>/tasks`, #175) behind the hidden `--dump-tasks` surface.
-jack-tasks.workspace = true
+# A path dep like jack-beast: the crate joins the workspace via the `crates/*` glob, so the root
+# manifest needs no edit (and touching it would flip the m8 release-surface staleness gate).
+jack-tasks = { path = "../jack-tasks" }
 jack-tools.workspace = true
 jack-perm.workspace = true
 # The peer transport (#85): a held session binds its unix-socket inbox and publishes the
