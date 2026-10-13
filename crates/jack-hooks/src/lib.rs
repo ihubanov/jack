@@ -9,7 +9,10 @@
 //!   (§1). A command hook receives the event payload as **JSON on stdin**.
 //! - The **event set + order** (§2): [`SESSION_START`] → [`USER_PROMPT_SUBMIT`] →
 //!   [`PRE_TOOL_USE`] → [`POST_TOOL_USE`] → [`STOP`] → [`SESSION_END`], plus the
-//!   configured-but-not-fired names [`NOTIFICATION`], [`SUBAGENT_STOP`], [`PRE_COMPACT`].
+//!   configured-but-not-fired names [`NOTIFICATION`], [`SUBAGENT_STOP`], [`PRE_COMPACT`], and
+//!   [`SUBAGENT_START`] — the **10th** event, fired when a **subagent spawns** (§3.1, observed on
+//!   a real `Agent`-tool spawn; jack-spec #174). [`subagent_start_payload`] builds its payload and
+//!   [`HooksConfig::emit`] is the fire path.
 //! - [`run_command_hooks`] — runs an event's **command** hooks, feeding the payload (§3) on
 //!   stdin, **fail-open** (plan §5): a hook that is not a command, has no command, exits
 //!   non-zero, or times out is **warned and skipped — never blocks** the turn.
@@ -61,6 +64,9 @@ pub const NOTIFICATION: &str = "Notification";
 pub const SUBAGENT_STOP: &str = "SubagentStop";
 /// Configured-but-not-fired in the observed run (§2).
 pub const PRE_COMPACT: &str = "PreCompact";
+/// `SubagentStart` — the **10th** event, fired when a **subagent spawns** (§2/§3.1, jack-spec
+/// #174). Carries `agent_id` + `agent_type`; see [`subagent_start_payload`].
+pub const SUBAGENT_START: &str = "SubagentStart";
 
 /// The fired event order observed for a one-tool `-p` turn (§2).
 pub const FIRING_ORDER: &[&str] = &[
@@ -111,6 +117,38 @@ impl HooksConfig {
     pub fn for_event(&self, event: &str) -> &[HookMatcher] {
         self.0.get(event).map(Vec::as_slice).unwrap_or(&[])
     }
+
+    /// **Emit** an event on the bus: run its **command** hooks with `payload` (§3) on stdin,
+    /// fail-open (plan §5). The thin fire path used by the lifecycle seam — e.g. the subagent
+    /// spawn calls `emit(SUBAGENT_START, &subagent_start_payload(..), cwd)`.
+    #[must_use]
+    pub fn emit(&self, event: &str, payload: &Value, cwd: &Path) -> Vec<HookOutcome> {
+        run_command_hooks(self.for_event(event), payload, cwd)
+    }
+}
+
+/// The **`SubagentStart`** payload (§3.1) — built when a subagent spawns (jack-spec #174).
+///
+/// Observed from a running reference `Agent`-tool spawn (fixture `hooks/subagent-start.json`): the
+/// **common** four fields (`session_id`, `transcript_path`, `cwd`, `hook_event_name`) plus
+/// `agent_id` and `agent_type`. It carries **no** `permission_mode` — unlike its sibling
+/// `SubagentStop`. `transcript_path` is the **parent** session's transcript, not the child's.
+#[must_use]
+pub fn subagent_start_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    agent_id: &str,
+    agent_type: &str,
+) -> Value {
+    serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "agent_id": agent_id,
+        "agent_type": agent_type,
+        "hook_event_name": SUBAGENT_START,
+    })
 }
 
 /// The result of running one hook entry.
@@ -502,5 +540,49 @@ mod tests {
                 "SessionEnd"
             ]
         );
+    }
+
+    #[test]
+    fn subagent_start_payload_has_the_observed_fields() {
+        // §3.1 (fixture hooks/subagent-start.json): the common four + agent_id + agent_type,
+        // and NO permission_mode.
+        let p = subagent_start_payload(
+            "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab",
+            "/cfg/projects/-tmp-cwd/0f8a6c2e.jsonl",
+            "/tmp/cwd",
+            "a7540b846934e3f71",
+            "general-purpose",
+        );
+        assert_eq!(p["hook_event_name"], "SubagentStart");
+        assert_eq!(p["agent_id"], "a7540b846934e3f71");
+        assert_eq!(p["agent_type"], "general-purpose");
+        assert_eq!(p["cwd"], "/tmp/cwd");
+        assert!(
+            p.get("permission_mode").is_none(),
+            "no permission_mode: {p}"
+        );
+    }
+
+    #[test]
+    fn subagent_start_emit_runs_configured_hooks() {
+        // The fire path: a SubagentStart command hook receives the payload on stdin when the
+        // spawn seam emits the event.
+        let dir = tmp();
+        let out_file = dir.join("subagent-start.log");
+        let _ = std::fs::remove_file(&out_file);
+        let cmd = format!("cat > {}", out_file.display());
+        let cfg: HooksConfig = serde_json::from_value(json!({
+            "SubagentStart": [
+                { "hooks": [ { "type": "command", "command": cmd, "timeout": 5 } ] }
+            ]
+        }))
+        .unwrap();
+        let payload = subagent_start_payload("s", "t", "/cwd", "agent-1", "general-purpose");
+        let outcomes = cfg.emit(SUBAGENT_START, &payload, &dir);
+        assert!(matches!(outcomes[0], HookOutcome::Ok { .. }));
+        let back: Value =
+            serde_json::from_str(std::fs::read_to_string(&out_file).unwrap().trim()).unwrap();
+        assert_eq!(back["hook_event_name"], "SubagentStart");
+        assert_eq!(back["agent_type"], "general-purpose");
     }
 }
