@@ -22,6 +22,15 @@
 #
 # It deliberately starts RED on real main: the gate goes in BEFORE the scrub (#153).
 #
+# SCOPE — emitted output ONLY. Direction A reads the BUILT BINARY and its output; it does NOT scan
+# the tree for vendor names. The tree is read only by direction B, and only to assert the
+# load-bearing strings are PRESENT — never to flag one. This is deliberate: `conformance/fixtures/**`
+# (e.g. `mcp/bridging.json`, a CAPTURE of the reference's wire traffic carrying `claudecode/toolUseId`)
+# and `docs/provenance/**` (observation records) are EVIDENCE. A gate that pressured someone into
+# editing them would convert a fixture that can fail into one that proves whatever Jack happens to
+# do. If a tree vendor-scan is ever added here, it MUST exclude `conformance/fixtures/**` and
+# `docs/provenance/**` — see `TREE_VENDOR_EXCLUDE` below.
+#
 # Exit: 0 GREEN; 1 RED; 2 usage/precondition error (never a vacuous pass).
 set -euo pipefail
 
@@ -41,15 +50,14 @@ refuse() { echo "vendor-voice-gate: $1" >&2; exit 2; }
 # ---------------------------------------------------------------------------------------------
 # THE ALLOWLIST — vendor tokens that MAY appear in the binary. `token<TAB>reason`; the reason is
 # REQUIRED (an allowlist without reasons rots into "whatever was there when someone last ran it").
-# Everything here is #153 class 4 (load-bearing) or an operator-RESERVED interop key.
+# It is #153 CLASS 4 ONLY — the wire protocol, the egress denylist, and the egress purpose label.
+# The operator ruled the former "reserved interop keys" (claudecode/toolUseId, claude_code_version)
+# IN: they are scrubbed like any other vendor name, so they are NOT listed here (docs/operator-
+# decisions.md, `52ea409`). `anthropic.com` is the only denylist host carrying a vendor word.
 ALLOW_STR=$'anthropic-version\tMessages API wire-format header name — delete it and EVERY request fails (#153 class 4)\n'
 ALLOW_STR+=$'anthropic-beta\tMessages API wire-format header name — delete it and EVERY request fails (#153 class 4)\n'
 ALLOW_STR+=$'anthropic.com\tdenylist host — the string exists to BLOCK it; scrub it and Jack can phone home again (#153 class 4)\n'
-ALLOW_STR+=$'statsig.com\tdenylist host — exists to BLOCK telemetry egress (#153 class 4)\n'
-ALLOW_STR+=$'sentry.io\tdenylist host — exists to BLOCK telemetry egress (#153 class 4)\n'
 ALLOW_STR+=$'inference:anthropic-sdk-client\tegress purpose label used for call-site matching (#153 class 4)\n'
-ALLOW_STR+=$'claudecode/toolUseId\toperator-RESERVED MCP _meta key — external interop, rename only on an answer (#153)\n'
-ALLOW_STR+=$'claude_code_version\toperator-RESERVED status/system-JSON key — external interop (#153)\n'
 
 # REQUIRED (direction B, static) — must be PRESENT in the tree. `token<TAB>reason`.
 REQUIRED_STR=$'anthropic-version\tMessages API wire-format header (#153 class 4)\n'
@@ -58,6 +66,11 @@ REQUIRED_STR+=$'anthropic.com\tdnylisted host that must stay blocked (#153 class
 REQUIRED_STR+=$'statsig.com\tdnylisted host that must stay blocked (#153 class 4)\n'
 REQUIRED_STR+=$'sentry.io\tdnylisted host that must stay blocked (#153 class 4)\n'
 REQUIRED_STR+=$'inference:anthropic-sdk-client\tegress purpose label for call-site matching (#153 class 4)\n'
+
+# EVIDENCE that a vendor scan must never pressure into edits (see SCOPE). Unused today — direction A
+# is binary-only — but declared so any future tree vendor-scan prunes exactly these, and so the
+# self-test can prove the paths it names are the ones left alone.
+TREE_VENDOR_EXCLUDE=( 'conformance/fixtures' 'docs/provenance' )
 
 _tokens()  { printf '%s' "$1" | sed -n 's/\t.*//p'; }
 # is_allowed <line> : 0 iff removing every allowlisted token from the line leaves NO vendor word.
@@ -80,10 +93,9 @@ scan_direction_a() {
   local bin="$1" tmp; tmp="$(mktemp)"; local hits=0
   { strings "$bin" 2>/dev/null || true; \
     "$bin" --help 2>&1 || true; \
-    "$bin" --version 2>&1 || true; } > "$tmp"
+    "$bin" --version 2>&1 || true; } | grep -iE 'claude|anthropic' > "$tmp" || true
   local line
   while IFS= read -r line; do
-    printf '%s' "$line" | grep -qiE 'claude|anthropic' || continue
     is_allowed "$line" && continue
     echo "  A/vendor-in-binary: $(printf '%s' "$line" | cut -c1-120)" >&2
     hits=$((hits + 1))
@@ -171,6 +183,7 @@ do_self_test() {
       # allowlisted tokens as bare words inside a never-called function -> their own strings
       printf 'unused_tokens() {\n'
       _tokens "$ALLOW_STR"
+      [ "${2:-}" = reserved ] && printf 'claudecode/toolUseId\n'
       printf '}\n'
       printf 'case "${1:-}" in\n'
       printf '  --help) printf "%%s\\n" %s ; exit 0 ;;\n' "'$help'"
@@ -186,6 +199,10 @@ do_self_test() {
   make_tree "$tmp/nodeny" no-denylist;    make_bin "$tmp/bin-nodeny" clean
   make_tree "$tmp/vb" clean;              make_bin "$tmp/bin-vb" vendor-banner
   make_tree "$tmp/egr" clean;             make_bin "$tmp/bin-egr" allows-egress
+  make_tree "$tmp/evidence" clean;        make_bin "$tmp/bin-res" reserved
+  mkdir -p "$tmp/evidence/${TREE_VENDOR_EXCLUDE[0]}/mcp" "$tmp/evidence/${TREE_VENDOR_EXCLUDE[1]}"
+  printf '{"key":"claudecode/toolUseId"}\n' > "$tmp/evidence/${TREE_VENDOR_EXCLUDE[0]}/mcp/bridging.json"
+  printf 'observed claudecode/toolUseId\n'  > "$tmp/evidence/${TREE_VENDOR_EXCLUDE[1]}/obs.md"
 
   run() { "$GATE" --bin "$1" --tree "$2" 2>&1; }   # the COPY runs
 
@@ -235,17 +252,35 @@ do_self_test() {
     bad "denylist-not-consulted: RED for the WRONG reason: $out"
   fi
 
-  # 6. every allowlist entry carries a reason (the file's own claim)
+  # 6. a former "reserved" interop key is NO LONGER allowlisted -> RED (operator ruled it in, 52ea409)
+  if out="$(run "$tmp/bin-res" "$tmp/clean")"; then
+    bad "reserved-key: expected RED (claudecode/toolUseId is no longer allowlisted), got GREEN"
+  elif printf '%s' "$out" | grep -q 'A/vendor-in-binary'; then
+    ok "reserved-key RED — claudecode/toolUseId is no longer allowlisted; it is a vendor name like any other"
+  else
+    bad "reserved-key: RED for the WRONG reason: $out"
+  fi
+
+  # 7. EVIDENCE is NOT punished: a tree holding the reference capture + observation records -> GREEN
+  if out="$(run "$tmp/bin-clean" "$tmp/evidence")"; then
+    ok "evidence not punished — a tree with claudecode/toolUseId under ${TREE_VENDOR_EXCLUDE[0]}/ and ${TREE_VENDOR_EXCLUDE[1]}/ is GREEN (direction A is binary-only)"
+  else
+    bad "evidence punished — the gate went RED on a legitimate capture/observation record: $out"
+  fi
+
+  # 8. every allowlist entry carries a reason (the file's own claim)
   n_entries="$(printf '%s' "$ALLOW_STR" | grep -c .)"
   n_reasons="$(printf '%s' "$ALLOW_STR" | grep -c $'\t..')"
-  [ "$n_entries" = "$n_reasons" ] && [ "$n_entries" -ge 6 ] \
-    && ok "allowlist: all $n_entries entries carry a reason" \
-    || bad "allowlist: $n_entries entries but only $n_reasons reasons"
+  if [ "$n_entries" = "$n_reasons" ] && [ "$n_entries" -ge 3 ]; then
+    ok "allowlist: all $n_entries tokens carry a reason (class 4 only)"
+  else
+    bad "allowlist: $n_entries tokens, $n_reasons with a reason (need >=3, each with a reason)"
+  fi
 
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: clean GREEN; vendor-in-binary, missing anthropic-version, missing denylist entry, and an unconsulted denylist all RED; the copy is exercised; the allowlist carries reasons."
+  echo "SELF-TEST PASS: clean GREEN; vendor-in-binary, a former reserved key, missing anthropic-version, missing denylist entry, and an unconsulted denylist all RED; a tree holding the reference capture/provenance is GREEN (evidence not punished); the copy is exercised; the allowlist (class 4 only) carries reasons."
   exit 0
 }
 
