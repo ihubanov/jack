@@ -5,8 +5,11 @@
 #   conformance/gates/kanban-node/run.sh --self-test                 # prove the check distinguishes
 #   conformance/gates/kanban-node/run.sh --tool-result FILE --node HOST:PORT
 #
-# The check FAILS when a kanban tool (`sage_backlog`/`sage_task`/`sage_reflect`/`sage_turn`) returns
-# `ok` with no node reachable — the #185 "empty board as fact" defect.
+# The check reads what the MODEL receives. It FAILS when (a) a kanban tool
+# (`sage_backlog`/`sage_task`/`sage_reflect`/`sage_turn`) returns `ok` with no node reachable — the
+# #185 "empty board as fact" defect — or (b) ANY tool's model-received content is a bare non-block
+# list (an empty `[]` or a raw record list) instead of the tool's rendered string — the #191
+# delivery defect.
 #
 # Exit: 0 clean; 1 a violation (or a self-test failure).
 set -uo pipefail
