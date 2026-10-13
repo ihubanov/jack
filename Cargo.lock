@@ -921,6 +921,7 @@ dependencies = [
  "jack-peer",
  "jack-perm",
  "jack-provider",
+ "jack-skills",
  "jack-tasks",
  "jack-tools",
  "jack-tui",
