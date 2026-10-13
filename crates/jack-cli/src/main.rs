@@ -87,6 +87,16 @@ struct Cli {
     #[arg(long, value_name = "model")]
     model: Option<String>,
 
+    /// Replace the system prompt for this session (#155 S1). Jack otherwise sends its default
+    /// identity prompt (`JACK_SYSTEM_PROMPT`, #129); this flag overrides it entirely.
+    #[arg(long = "system-prompt", value_name = "prompt")]
+    system_prompt: Option<String>,
+
+    /// Append to the default system prompt for this session (#155 S1). Ignored when
+    /// `--system-prompt` is also given (that replaces rather than appends).
+    #[arg(long = "append-system-prompt", value_name = "prompt")]
+    append_system_prompt: Option<String>,
+
     /// Set a display name for this session (#142). It is the identity a workspace manager and
     /// the peer/task board address the session by: the discovery entry's `name`, and the sender
     /// name on a peer `SendMessage`. The reference's `-n` short alias is intentionally NOT added
@@ -332,6 +342,13 @@ async fn run(cli: Cli) -> ExitCode {
     let skip_permissions = cli.no_guardrails;
     let _ = cli.allow_no_guardrails;
 
+    // #155 S1: compose the system-prompt override ONCE, BEFORE `cli.prompt` is moved out of `cli`
+    // (a later `&cli` borrow is a borrow-after-partial-move) and before the branches that consume it.
+    // Gated on the features that consume it: with neither enabled, no branch reads `sys`, and
+    // `cargo clippy --workspace --all-targets -- -D warnings` refuses dead code.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    let sys = system_override(&cli);
+
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
     // prompt is needed; a supplied one is ignored in this mode.
@@ -345,6 +362,7 @@ async fn run(cli: Cli) -> ExitCode {
                 turn::Launch {
                     model: model.as_deref(),
                     mcp_config: mcp_config.as_deref(),
+                    system: sys.as_deref(),
                     permission_mode: permission_mode.as_deref(),
                     name: cli.name.as_deref(),
                     plan: &plan,
@@ -387,6 +405,7 @@ async fn run(cli: Cli) -> ExitCode {
                 &plan,
                 skip_permissions,
                 &cli.add_dir,
+                sys.as_deref(),
             )
             .await;
         }
@@ -410,6 +429,7 @@ async fn run(cli: Cli) -> ExitCode {
             turn::Launch {
                 model: model.as_deref(),
                 mcp_config: mcp_config.as_deref(),
+                system: sys.as_deref(),
                 permission_mode: permission_mode.as_deref(),
                 name: cli.name.as_deref(),
                 plan: &plan,
@@ -439,6 +459,25 @@ async fn run(cli: Cli) -> ExitCode {
         );
         ExitCode::from(1)
     }
+}
+
+/// The system-prompt OVERRIDE for this session (#155 S1).
+///
+/// `--system-prompt P` REPLACES the default identity prompt (`JACK_SYSTEM_PROMPT`, #129);
+/// `--append-system-prompt A` appends to it; **neither → `None`**, so the default applies.
+/// `--system-prompt` wins when both are given. The result is `None` (not `Some("")`) when there is
+/// nothing to override, so `AgentConfig::system` is left at its default.
+///
+/// Gated on the features that call it — with neither `live-transport` nor `tui` there is no caller,
+/// and `cargo clippy --workspace --all-targets -- -D warnings` refuses dead code.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+fn system_override(cli: &Cli) -> Option<String> {
+    if let Some(replace) = &cli.system_prompt {
+        return Some(replace.clone());
+    }
+    cli.append_system_prompt
+        .as_ref()
+        .map(|append| format!("{}\n\n{}", jack_core::JACK_SYSTEM_PROMPT, append))
 }
 
 /// Resolve the CLI's session flags into a [`SessionPlan`], applying the observed error contract

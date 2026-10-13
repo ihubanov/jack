@@ -163,6 +163,7 @@ pub async fn run_interactive(
     plan: &SessionPlan,
     skip_permissions: bool,
     add_dir: &[PathBuf],
+    system: Option<&str>,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -231,15 +232,18 @@ pub async fn run_interactive(
     tools.extend(mcp_defs);
 
     let model = crate::resolve_model(model);
-    let agent = Agent::new(
-        Box::new(provider),
-        AgentConfig {
-            model,
-            max_turns: 8,
-            ..Default::default()
-        },
-    )
-    .with_tools(
+    let mut agent_config = AgentConfig {
+        model,
+        max_turns: 8,
+        ..Default::default()
+    };
+    // #155 S1: an explicit `--system-prompt` / `--append-system-prompt` REPLACES the default
+    // identity prompt. Set the field ONLY when a flag was given — `AgentConfig::system == None`
+    // means "send NO system block", which is not the same as keeping the default.
+    if let Some(prompt) = system {
+        agent_config.system = Some(prompt.to_string());
+    }
+    let agent = Agent::new(Box::new(provider), agent_config).with_tools(
         tools,
         Box::new(SessionRunner {
             runtime,

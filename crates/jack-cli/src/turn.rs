@@ -39,6 +39,9 @@ pub struct Launch<'a> {
     pub model: Option<&'a str>,
     /// `--mcp-config`.
     pub mcp_config: Option<&'a str>,
+    /// The system-prompt OVERRIDE (#155 S1), already composed from `--system-prompt` /
+    /// `--append-system-prompt`. `None` keeps the default (`JACK_SYSTEM_PROMPT`, #129).
+    pub system: Option<&'a str>,
     /// `--permission-mode`.
     pub permission_mode: Option<&'a str>,
     /// `--name` (#142): the session's reported identity, used by the held session's discovery
@@ -65,12 +68,13 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let Launch {
         model,
         mcp_config,
+        system,
         plan,
         skip_permissions,
         add_dir,
         ..
     } = launch;
-    let mut prep = match prepare(model, mcp_config, plan, skip_permissions, add_dir).await {
+    let mut prep = match prepare(model, mcp_config, plan, skip_permissions, add_dir, system).await {
         Ok(prep) => prep,
         Err(code) => return code,
     };
@@ -139,6 +143,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     let Launch {
         model,
         mcp_config,
+        system,
         permission_mode,
         name,
         plan,
@@ -147,7 +152,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
     let _ = format;
-    let mut prep = match prepare(model, mcp_config, plan, skip_permissions, add_dir).await {
+    let mut prep = match prepare(model, mcp_config, plan, skip_permissions, add_dir, system).await {
         Ok(prep) => prep,
         Err(code) => return code,
     };
@@ -352,6 +357,7 @@ async fn prepare(
     plan: &SessionPlan,
     skip_permissions: bool,
     add_dir: &[PathBuf],
+    system: Option<&str>,
 ) -> Result<Prepared, ExitCode> {
     let provider = AnthropicWire::live_from_env().map_err(|err| {
         eprintln!("error: {err}");
@@ -416,15 +422,18 @@ async fn prepare(
     let runner = SendMessageRunner::new(bus).with_inner(Box::new(inner));
 
     let model = crate::resolve_model(model);
-    let agent = Agent::new(
-        Box::new(provider),
-        AgentConfig {
-            model: model.clone(),
-            max_turns: 8,
-            ..Default::default()
-        },
-    )
-    .with_tools(tools, Box::new(runner));
+    let mut agent_config = AgentConfig {
+        model: model.clone(),
+        max_turns: 8,
+        ..Default::default()
+    };
+    // #155 S1: an explicit `--system-prompt` / `--append-system-prompt` REPLACES the default
+    // identity prompt. We set the field ONLY when a flag was given — `AgentConfig::system == None`
+    // means "send NO system block", which is not the same as keeping the default.
+    if let Some(prompt) = system {
+        agent_config.system = Some(prompt.to_string());
+    }
+    let agent = Agent::new(Box::new(provider), agent_config).with_tools(tools, Box::new(runner));
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).
