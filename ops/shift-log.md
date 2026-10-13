@@ -5726,3 +5726,51 @@ stays the operator's call, and the brief says so explicitly. Still unsolved and 
 land on GitHub while work happens here, and a tester still has no path to contribute a patch — both
 recorded as costs, neither fixed. Unchanged from this morning: no slash commands, no speaker
 attribution (#145), and whether the gateway overrides Jack's system block is still **untested**.
+
+### 2026-10-13 — clean break from `.claude-local` ruled; the scrub was never staffed
+
+Operator asked two things: where their installed Jack stands, and whether it would start its own
+SAGE. Measured both against the real binary rather than the tree.
+
+**Installed:** `~/.local/bin/jack` = **0.2.0**, installed 09:58 today by `watch-146.sh`, which
+then exited. The install gate was sound — the artifact passed `tui_rc=0 prompt_rc=0`, prompt 7/7.
+**But the ntfy ping overstated it:** it claimed "I re-ran both checks against the installed file
+itself", and that re-run was *not* clean — TUI 5/7 (`composer prompt is drawn`, `cursor is parked
+in the composer` both FAIL; the `❯` renders below the frame, which looks like pty geometry in the
+second run but is UNTESTED), and the prompt re-check never produced a verdict at all, dying on
+`OSError: [Errno 98] Address already in use` from the first run's unreleased port. Correct
+characterisation: **passed as an artifact, not re-confirmed in place.** Same failure family we
+grade others on — a summary line outrunning its evidence, in my own watcher.
+
+**SAGE:** no, and nothing to start. No `mcp` subcommand (`jack mcp` is swallowed as a *prompt*),
+no plugin loader (#157 blocked on #155), and SAGE is not an MCP server anywhere in claude-local —
+`mcp-servers/` holds docx, duckdb-tj, kai-infra, pgsql-kai, pptx, xlsx; the only "sage" strings
+are `tengu_sage_compass` (vendor feature flag) and `sagemaker`. Built-in SAGE is a **build**
+(#147), not a port. Verified positively that `--mcp-config` *does* genuinely spawn a server (probe
+server appended to a marker file on launch) and that inherited servers are **not** auto-started
+(1s `ps` sampling for 20s across a real `jack -p` run; no docx/duckdb process ever appeared).
+
+**The finding that mattered:** `jack --dump-config mcpServers` returned the operator's *personal*
+`docx` and `duckdb-tj`, read out of `~/.claude-local/settings.json`, because
+`resolve_config_home()` (`jack-config/src/lib.rs:87-92`) terminates at `LEGACY_CONFIG_DIR_NAME`.
+15 live hits in that crate alone; a second conflicting constant at `jack-core/src/session.rs:35`;
+`dump.rs:311` hardcoding `<cwd>/.claude-local/skills`; and `jack_config_home_candidates()` — the
+one function that puts `~/.jack` first — called by **nothing** but its own doc comment and its own
+test. Fourth "implemented, tested, called by nothing" in this codebase.
+
+**Supervisor failure to own:** #153, #155, #157, #162 were all `opened` and all **unassigned**.
+The vendor scrub was ruled earlier the same day and I recorded the decision without staffing the
+code. The operator found the vendor still live in their own binary before I did.
+
+**Actions:** dispatched #153 to jack-core (wB:p3) with the config-home flip folded in, then sent a
+**correction** when the operator ruled *"yes clean break, stop reading .claude-local entirely"* —
+killing my own fallback-with-notice proposal before it could be implemented. Gate rewritten as a
+**negative** assertion (no claude-local content when `~/.jack` is absent and claude-local is
+populated), since "prefers `~/.jack` when present" is vacuous for this ruling. Ruling recorded in
+`docs/operator-decisions.md` (`86a9ff0`). Both dispatches confirmed submitted via `herdr pane
+read` — not inferred from `agent_status`, which still read `done` while the pane was thinking.
+
+**Not covered:** whether the installed 0.2.0's two TUI failures are a real regression or pty
+geometry (untested); migration of the operator's existing skills/servers (deliberately out of
+scope, may be proposed as a separate issue); #155's CORE 25 still unsequenced; !255 (#156) still
+in conflict.
