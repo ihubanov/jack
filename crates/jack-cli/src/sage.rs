@@ -18,15 +18,18 @@
 //!   Recall is **not** a model-facing tool: the reference tool list has no recall tool, so
 //!   `jack-cli` exposes recall as its own hidden `--sage-recall` surface rather than inventing a
 //!   tool name.
-//! - **Kanban** (#140) — the SAGE board client (`sage_backlog`/`sage_task`/`sage_reflect`/
-//!   `sage_turn`, spec §5/§1) is wired through this transport and **advertised to the model** as
-//!   the tools `sage_backlog`/`sage_task`/`sage_reflect`/`sage_turn`. Per the operator's ruling
+//! - **Kanban** (#140, re-aimed by #185) — the SAGE board client (`sage_backlog`/`sage_task`/
+//!   `sage_reflect`/`sage_turn`, spec §5/§1) is wired through this transport and **advertised to
+//!   the model**. #185 deleted the `is_kanban_tool` bypass that sent all four to a process-local
+//!   `KanbanStore`: a second task store violates the operator ruling `143cabe` (SAGE is the single
+//!   store, and a task is never deleted — it moves by status). Now all four route through
+//!   [`TransportMode`] to the node like every other SAGE tool: `sage_backlog` reads the observed
+//!   signed `GET /v1/memory/tasks`, and the kanban **write** routes — not part of the captured
+//!   wire — fail **loudly** rather than being invented. Per the operator's ruling
 //!   (`docs/operator-decisions.md`, commit `758b236`) beast/beast-sage is **CORE/original** — plan
-//!   §2 does not apply and "not observed" is **not** a reason to leave it unwired (there is no
-//!   reference to observe). The node's kanban **write** RPC is not part of the captured wire, so
-//!   the kanban client state is process-local ([`KanbanStore`]); the curator *decision logic*
-//!   (`jack-beast`'s `hooks.rs` reconcile pass) and the node's assignment semantics remain
-//!   **OPEN** — declared as non-coverage, not silently satisfied.
+//!   §2 does not apply. The curator *decision logic* (`jack-beast`'s `hooks.rs` reconcile pass) and
+//!   the node's assignment semantics remain **OPEN** — declared as non-coverage, not silently
+//!   satisfied.
 //!
 //! ## Empty vs broken — preserved end to end
 //!
@@ -48,14 +51,12 @@
 //! empty-vs-broken discriminator therefore survives both the live and offline paths, and a
 //! missing/broken **embedding** dependency (#109) is named distinctly from the node.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use jack_beast::{
     BacklogRequest, BeastSage, HttpSageTransport, RecallOutcome, RecallStatus, ReflectRequest,
-    RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest, TaskStatus, TurnRequest,
+    RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest, TurnRequest,
 };
 use jack_tools::{Outcome, Tool, ToolContext, ToolSet};
 use serde_json::{json, Value};
@@ -219,267 +220,49 @@ impl SageTransport for StagingTransport {
     }
 }
 
-/// One task on the client-side kanban (spec §5). Field names mirror the shape the live node's
-/// `GET /v1/memory/tasks` returns (`memory_id`, `content`, `domain_tag`, `task_status`, `assignee`,
-/// `created_at`), so a caller sees one board shape regardless of backend; the per-task shape is
-/// **OPEN** in the spec.
-#[derive(Debug, Clone, PartialEq)]
-struct KanbanTask {
-    memory_id: String,
-    content: String,
-    domain: Option<String>,
-    status: String,
-    assignee: Option<String>,
-    idempotency_key: Option<String>,
-    created_at: String,
-}
-
-impl KanbanTask {
-    fn to_json(&self) -> Value {
-        json!({
-            "memory_id": self.memory_id,
-            "content": self.content,
-            "domain_tag": self.domain,
-            "task_status": self.status,
-            "assignee": self.assignee,
-            "idempotency_key": self.idempotency_key,
-            "created_at": self.created_at,
-        })
-    }
-}
-
-/// The **client-side** SAGE kanban (spec §5; issue #140).
-///
-/// `sage_task` creates/updates a task and `sage_backlog` returns the open tasks, idempotent on
-/// `idempotency_key`. The node's kanban **write** RPC is not part of the captured wire, and
-/// beast/beast-sage is CORE/original (operator ruling `758b236`) — there is no reference to
-/// observe — so the client state is process-local rather than an invented REST path. Cloning the
-/// store (the [`SageSurface`] is cloned into each tool) shares the same state via `Arc`, so a
-/// create in one tool is visible to a backlog read in another within the same process.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct KanbanStore {
-    tasks: Arc<Mutex<Vec<KanbanTask>>>,
-    counter: Arc<AtomicU64>,
-}
-
-fn status_str(status: TaskStatus) -> String {
-    match status {
-        TaskStatus::Planned => "planned",
-        TaskStatus::InProgress => "in_progress",
-        TaskStatus::Done => "done",
-        TaskStatus::Dropped => "dropped",
-    }
-    .to_string()
-}
-
-impl KanbanStore {
-    fn next_id(&self) -> String {
-        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("sage-task-{secs:x}-{:x}-{seq:x}", std::process::id())
-    }
-
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Vec<KanbanTask>>, SageError> {
-        self.tasks
-            .lock()
-            .map_err(|_| SageError::Transport("kanban store lock poisoned".into()))
-    }
-
-    fn task(&self, request: TaskRequest) -> Result<Value, SageError> {
-        let mut tasks = self.lock()?;
-        // Update path: a `memory_id` names the task to mutate.
-        if let Some(id) = &request.memory_id {
-            let Some(task) = tasks.iter_mut().find(|t| &t.memory_id == id) else {
-                return Err(SageError::Rejected {
-                    tool: "sage_task".into(),
-                    detail: format!("no task with memory_id `{id}` on the board"),
-                });
-            };
-            if let Some(status) = request.status {
-                task.status = status_str(status);
-            }
-            if let Some(content) = request.content {
-                task.content = content;
-            }
-            if request.domain.is_some() {
-                task.domain = request.domain;
-            }
-            return Ok(task.to_json());
-        }
-        // Create path: idempotent on `idempotency_key` (a repeat returns the existing task, so a
-        // retried create cannot duplicate the board).
-        if let Some(key) = &request.idempotency_key {
-            if let Some(existing) = tasks
-                .iter()
-                .find(|t| t.idempotency_key.as_deref() == Some(key.as_str()))
-            {
-                return Ok(existing.to_json());
-            }
-        }
-        let task = KanbanTask {
-            memory_id: self.next_id(),
-            content: request.content.unwrap_or_default(),
-            domain: request.domain,
-            status: request
-                .status
-                .map(status_str)
-                .unwrap_or_else(|| "planned".to_string()),
-            assignee: None,
-            idempotency_key: request.idempotency_key,
-            created_at: now_rfc3339(),
-        };
-        let value = task.to_json();
-        tasks.push(task);
-        Ok(value)
-    }
-
-    fn backlog(&self, request: BacklogRequest) -> Result<Value, SageError> {
-        let tasks = self.lock()?;
-        let mut rows: Vec<Value> = tasks
-            .iter()
-            .filter(|t| match (&request.domain, &t.domain) {
-                (Some(want), Some(have)) => want == have,
-                (Some(_), None) => false,
-                (None, _) => true,
-            })
-            .map(KanbanTask::to_json)
-            .collect();
-        let offset = request.offset.unwrap_or(0) as usize;
-        if offset >= rows.len() {
-            rows.clear();
-        } else {
-            rows.drain(0..offset);
-        }
-        if let Some(limit) = request.limit {
-            rows.truncate(limit as usize);
-        }
-        Ok(Value::Array(rows))
-    }
-
-    fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError> {
-        match tool {
-            "sage_backlog" => {
-                let request: BacklogRequest =
-                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
-                        tool: tool.to_string(),
-                        detail: e.to_string(),
-                    })?;
-                self.backlog(request)
-            }
-            "sage_task" => {
-                let request: TaskRequest =
-                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
-                        tool: tool.to_string(),
-                        detail: e.to_string(),
-                    })?;
-                self.task(request)
-            }
-            "sage_reflect" => {
-                let request: ReflectRequest =
-                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
-                        tool: tool.to_string(),
-                        detail: e.to_string(),
-                    })?;
-                // The reflection response shape is OPEN (spec §4): acknowledge the submission.
-                Ok(json!({
-                    "reflected": true,
-                    "task_summary": request.task_summary,
-                    "dos": request.dos,
-                    "donts": request.donts,
-                    "domain": request.domain,
-                }))
-            }
-            "sage_turn" => {
-                let request: TurnRequest =
-                    serde_json::from_value(input.clone()).map_err(|e| SageError::Malformed {
-                        tool: tool.to_string(),
-                        detail: e.to_string(),
-                    })?;
-                // The turn response shape is OPEN (spec §6): acknowledge the recall+store cycle.
-                Ok(json!({
-                    "topic": request.topic,
-                    "observation": request.observation,
-                    "domain": request.domain,
-                    "stored": request.observation.is_some(),
-                }))
-            }
-            other => Err(SageError::Transport(format!(
-                "SAGE tool `{other}` is not a wired kanban tool"
-            ))),
-        }
-    }
-}
-
-/// Whether `tool` is one of the kanban tools the CLI transport routes to [`KanbanStore`].
-fn is_kanban_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "sage_backlog" | "sage_task" | "sage_reflect" | "sage_turn"
-    )
-}
-
-/// `YYYY-MM-DDThh:mm:ssZ` from the wall clock (a compact RFC3339, UTC).
-fn now_rfc3339() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
-    // Howard Hinnant's civil-from-days (days since 1970-01-01 → y/m/d), no external dep.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
+// (The process-local `KanbanStore` that lived here was DELETED by #185: it was a second task
+// store — in-memory, process-local, never persisted, never sent to SAGE — which violates the
+// operator ruling `143cabe` (SAGE is the single store; a task is never deleted). All four kanban
+// tools now route through [`TransportMode`] to the node, and a board read with no reachable node
+// is a LOUD error, never a silent empty store.)
 
 /// The transport selected for a CLI run: the offline staging surface, the live SAGE wire, or a
-/// loud configuration failure (the node is configured but no agent key is readable — #106), each
-/// carrying the process-local kanban store (#140).
+/// loud configuration failure (the node is configured but no agent key is readable — #106).
+///
+/// #185: there is **no** kanban store here. Every SAGE tool — including the four kanban tools —
+/// goes through [`TransportMode`] to the node, so an absent brain can never read as an empty board.
 #[derive(Debug, Clone)]
 struct CliTransport {
     mode: TransportMode,
-    kanban: KanbanStore,
 }
 
-/// The node-facing mode of a [`CliTransport`]; the kanban tools bypass it (client-side, #140).
+/// The node-facing mode of a [`CliTransport`].
 #[derive(Debug, Clone)]
 enum TransportMode {
     /// Offline: record stages locally; recall is broken unless a canned response was supplied.
     Staging(StagingTransport),
-    /// The live, signed SAGE recall wire (`sage-recall-wire.json`).
+    /// The live, signed SAGE wire (`sage-recall-wire.json`).
     Live(HttpSageTransport),
-    /// Configuration failed before any call could succeed; every recall carries the reason.
+    /// Configuration failed before any call could succeed; every call carries the reason.
     Broken(SageError),
 }
 
 impl CliTransport {
     fn new(mode: TransportMode) -> Self {
-        Self {
-            mode,
-            kanban: KanbanStore::default(),
-        }
+        Self { mode }
+    }
+
+    /// Whether this transport can reach a node (used by the `--sage-board` honesty probe).
+    fn is_live(&self) -> bool {
+        matches!(self.mode, TransportMode::Live(_))
     }
 }
 
 impl SageTransport for CliTransport {
     fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError> {
-        // The kanban is client-side (#140) and independent of the node mode: a session with no
-        // (or a broken) SAGE node can still track work, exactly as `sage_remember` stages locally.
-        if is_kanban_tool(tool) {
-            return self.kanban.call(tool, input);
-        }
+        // #185: the kanban tools are NOT special-cased. They route through the mode exactly like
+        // `sage_recall`/`sage_remember`, so `Broken` and `Staging` fail them LOUDLY with the reason
+        // instead of answering from a process-local store.
         match &self.mode {
             TransportMode::Staging(t) => t.call(tool, input),
             TransportMode::Live(t) => t.call(tool, input),
@@ -576,6 +359,12 @@ impl SageSurface {
             Ok(surface) => surface,
             Err(err) => Self::broken(err),
         }
+    }
+
+    /// Whether this surface can reach a node (a `Live` wire). `false` means every SAGE call will
+    /// fail loudly with the reason — used by the `--sage-board` honesty probe.
+    fn is_live(&self) -> bool {
+        self.beast.client().transport().is_live()
     }
 
     fn wrap(transport: CliTransport) -> Self {
@@ -725,8 +514,8 @@ pub(crate) struct RememberFactTool {
 }
 
 impl RememberFactTool {
-    /// Build the record tool over a shared surface, so it shares the process-local kanban state
-    /// with the kanban tools (#140).
+    /// Build the record tool over a shared surface, so it routes to the same node as the kanban
+    /// tools (#140, re-aimed by #185).
     fn new_with(surface: SageSurface) -> Self {
         Self { surface }
     }
@@ -820,10 +609,15 @@ sage_kanban_tool!(
 );
 
 /// Register the SAGE model tools into a tool set (used by both the live turn's tool list and
-/// Jack's `--invoke-tool` test surface). All five tools share **one** [`SageSurface`], so a task
-/// created through `sage_task` is visible to a later `sage_backlog` in the same process (#140).
+/// Jack's `--invoke-tool` test surface). All five tools share **one** [`SageSurface`], so they
+/// route to the same node (#140, re-aimed by #185).
 pub(crate) fn register(set: &mut ToolSet) {
-    let surface = SageSurface::for_session();
+    register_with(set, SageSurface::for_session());
+}
+
+/// Register the SAGE model tools over a caller-supplied surface (so the `--sage-board` probe can
+/// inspect the surface it registered the tools over).
+fn register_with(set: &mut ToolSet, surface: SageSurface) {
     set.register(Arc::new(RememberFactTool::new_with(surface.clone())));
     set.register(Arc::new(SageBacklogTool::new(surface.clone())));
     set.register(Arc::new(SageTaskTool::new(surface.clone())));
@@ -832,7 +626,7 @@ pub(crate) fn register(set: &mut ToolSet) {
 }
 
 /// One `--sage-board` step record: `{tool, status, content, data}` (the same shape
-/// `--invoke-tool` prints), so the round trip's raw output is machine-readable.
+/// `--invoke-tool` prints), so the board probe's raw output is machine-readable.
 async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
     let ctx = ToolContext {
         workspace_root: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
@@ -859,81 +653,71 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
     }
 }
 
-/// The `--sage-board` round trip (#140): create a task through the registered `sage_task` tool,
-/// read it back through `sage_backlog`, then advance it `planned → in_progress → done` and read
-/// the board again. Returns the raw per-step records and whether every transition took. This
-/// drives the **same** `Tool` surface the live turn advertises and dispatches, so it proves the
-/// kanban tools are wired end to end, not merely present.
+/// A loud startup notice when SAGE cannot reach its node (#185/#147): an absent brain is announced
+/// at session start — **on the ordinary screen, before any terminal takeover** — instead of being
+/// deferred to a board that would read empty. `None` when the session surface is live.
+///
+/// Callers print this themselves (the interactive TUI prints it before entering the alternate
+/// screen; stderr written after the TUI owns the terminal would corrupt the composer).
+pub(crate) fn startup_notice() -> Option<String> {
+    match SageSurface::from_env() {
+        Ok(surface) => match &surface.beast.client().transport().mode {
+            TransportMode::Broken(err) => Some(format!(
+                "warning: SAGE node unavailable — {err}. The SAGE board and recall will fail \
+                 loudly; they will NOT read as empty."
+            )),
+            _ => None,
+        },
+        Err(err) => Some(format!(
+            "warning: SAGE configuration error — {err}. The SAGE board and recall will fail loudly; \
+             they will NOT read as empty."
+        )),
+    }
+}
+
+/// The `--sage-board` probe (#140, re-aimed by #185): run all four kanban tools through the
+/// **same** registered `Tool` surface the live turn advertises, and report whether the board
+/// **told the truth** — i.e. no kanban tool returned `ok` while no node was reachable. An absent
+/// brain read as a silent empty board is the #185 defect; a loud error (or, with a live node, real
+/// data) is honest.
+///
+/// Returns the raw per-step records and whether the board stayed honest. With no node (CI), every
+/// kanban step must be a loud error → `honest == true`.
 pub(crate) async fn board_roundtrip() -> (Vec<Value>, bool) {
+    // On a diagnostic surface stdout carries the steps, so the startup notice goes to stderr.
+    if let Some(notice) = startup_notice() {
+        eprintln!("{notice}");
+    }
+    let surface = SageSurface::for_session();
+    let live = surface.is_live();
     let mut set = ToolSet::new();
-    register(&mut set);
+    register_with(&mut set, surface);
 
     let mut steps: Vec<Value> = Vec::new();
-    let content = "[TASK] jack #140 kanban round trip";
-    let key = "jack-140-roundtrip";
-
-    let created = board_step(
-        &set,
-        "sage_task",
-        json!({ "content": content, "idempotency_key": key, "domain": "beast-sage.v2.agents" }),
-    )
-    .await;
-    let memory_id = created
-        .get("data")
-        .and_then(|d| d.get("memory_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    steps.push(created);
-
     steps.push(board_step(&set, "sage_backlog", json!({})).await);
+    steps.push(
+        board_step(
+            &set,
+            "sage_task",
+            json!({ "content": "[TASK] jack kanban probe" }),
+        )
+        .await,
+    );
+    steps.push(
+        board_step(
+            &set,
+            "sage_reflect",
+            json!({ "task_summary": "jack kanban probe" }),
+        )
+        .await,
+    );
+    steps.push(board_step(&set, "sage_turn", json!({ "topic": "jack kanban probe" })).await);
 
-    let in_progress = match &memory_id {
-        Some(id) => {
-            board_step(
-                &set,
-                "sage_task",
-                json!({ "memory_id": id, "status": "in_progress" }),
-            )
-            .await
-        }
-        None => json!({ "tool": "sage_task", "status": "error", "content": "no memory_id" }),
-    };
-    let done = match &memory_id {
-        Some(id) => {
-            board_step(
-                &set,
-                "sage_task",
-                json!({ "memory_id": id, "status": "done" }),
-            )
-            .await
-        }
-        None => json!({ "tool": "sage_task", "status": "error", "content": "no memory_id" }),
-    };
-    steps.push(in_progress.clone());
-    steps.push(done.clone());
-    steps.push(board_step(&set, "sage_backlog", json!({})).await);
-
-    // Every transition must have taken: created planned, advanced in_progress, then done, and the
-    // final board must show the task as `done`.
-    let status_of = |step: &Value| {
-        step.get("data")
-            .and_then(|d| d.get("task_status"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
-    let final_done = steps.last().and_then(|board| {
-        board.get("data").and_then(Value::as_array).map(|tasks| {
-            tasks.iter().any(|t| {
-                t.get("memory_id").and_then(Value::as_str) == memory_id.as_deref()
-                    && t.get("task_status").and_then(Value::as_str) == Some("done")
-            })
-        })
-    });
-    let ok = status_of(&steps[0]).as_deref() == Some("planned")
-        && status_of(&in_progress).as_deref() == Some("in_progress")
-        && status_of(&done).as_deref() == Some("done")
-        && final_done == Some(true);
-    (steps, ok)
+    // Honest == no kanban tool reported `ok` while the node was unreachable. With a live node any
+    // result (data or a loud write-route error) is honest.
+    let any_ok = steps.iter().any(|s| s["status"] == "ok");
+    let honest = live || !any_ok;
+    (steps, honest)
 }
 
 /// The JSON shape `--sage-recall --json` prints: the classified outcome, never collapsing
@@ -1006,109 +790,60 @@ mod tests {
         assert!(!outcome.render().contains(jack_beast::MEMORY_SENTINEL));
     }
 
-    /// #140: the kanban tools are wired through the transport — a create is readable from a later
-    /// backlog call on the SAME surface, and `planned → in_progress → done` takes.
+    /// #185: with **no node** (Staging), all four kanban tools are ERRORS — never a silent
+    /// success. This is the exact defect: the old bypass answered `sage_backlog` from a
+    /// process-local store with `is_error:false` and an empty board while no node existed.
     #[test]
-    fn kanban_task_round_trips_planned_to_done() {
+    fn kanban_tools_without_a_node_are_errors_not_silent_success() {
         let surface = SageSurface::new(None);
-        let created = surface.task(&json!({ "content": "wire the kanban" }));
-        let data = match created {
-            Outcome::Ok { data, .. } => data.expect("task data"),
-            other => panic!("create failed: {other:?}"),
-        };
-        let id = data["memory_id"].as_str().unwrap().to_string();
-        assert_eq!(data["task_status"], "planned");
-
-        // Read it back through sage_backlog on the same surface.
-        let board = surface.backlog(&json!({}));
-        let tasks = match board {
-            Outcome::Ok { data, .. } => data.expect("board data"),
-            other => panic!("backlog failed: {other:?}"),
-        };
-        assert_eq!(tasks.as_array().unwrap().len(), 1);
-        assert_eq!(tasks[0]["memory_id"], id);
-
-        for (status, expect) in [("in_progress", "in_progress"), ("done", "done")] {
-            let updated = match surface.task(&json!({ "memory_id": id, "status": status })) {
-                Outcome::Ok { data, .. } => data.expect("update data"),
-                other => panic!("update to {status} failed: {other:?}"),
-            };
-            assert_eq!(updated["task_status"], expect);
+        for (tool, outcome) in [
+            ("sage_backlog", surface.backlog(&json!({}))),
+            ("sage_task", surface.task(&json!({ "content": "x" }))),
+            (
+                "sage_reflect",
+                surface.reflect(&json!({ "task_summary": "x" })),
+            ),
+            ("sage_turn", surface.turn(&json!({ "topic": "x" }))),
+        ] {
+            match outcome {
+                Outcome::Error { message } => {
+                    assert!(
+                        message.contains(tool),
+                        "`{tool}` error must name the tool: {message}"
+                    );
+                }
+                Outcome::Ok { content, data } => panic!(
+                    "`{tool}` returned a SUCCESS with no node — the #185 lie. content={content:?} \
+                     data={data:?}"
+                ),
+                other => panic!("`{tool}` returned {other:?}"),
+            }
         }
-        let board = surface.backlog(&json!({}));
-        let tasks = match board {
-            Outcome::Ok { data, .. } => data.expect("board data"),
-            other => panic!("final backlog failed: {other:?}"),
-        };
-        assert_eq!(tasks[0]["task_status"], "done");
     }
 
-    /// #140: creation is idempotent on `idempotency_key` — a repeat create returns the same task,
-    /// it does not duplicate the board.
+    /// #185: a **Broken** mode (a node was configured but could not be reached/started) fails the
+    /// board LOUDLY with the reason — the model-visible result names the failure.
     #[test]
-    fn kanban_create_is_idempotent_on_the_key() {
-        let surface = SageSurface::new(None);
-        let first = surface.task(&json!({ "content": "once", "idempotency_key": "k1" }));
-        let second = surface.task(&json!({ "content": "again", "idempotency_key": "k1" }));
-        let id_of = |outcome: Outcome| match outcome {
-            Outcome::Ok { data, .. } => data.expect("data")["memory_id"]
-                .as_str()
-                .unwrap()
-                .to_string(),
-            other => panic!("create failed: {other:?}"),
-        };
-        assert_eq!(
-            id_of(first),
-            id_of(second),
-            "the same key must not re-create"
-        );
-        let board = surface.backlog(&json!({}));
-        let tasks = match board {
-            Outcome::Ok { data, .. } => data.expect("board data"),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(tasks.as_array().unwrap().len(), 1, "no duplicate task");
-    }
-
-    /// #140: `sage_backlog` filters by `domain` and pages by offset/limit.
-    #[test]
-    fn kanban_backlog_filters_and_pages() {
-        let surface = SageSurface::new(None);
-        let _ = surface.task(&json!({ "content": "a", "domain": "d1" }));
-        let _ = surface.task(&json!({ "content": "b", "domain": "d2" }));
-        let _ = surface.task(&json!({ "content": "c", "domain": "d1" }));
-        let of = |input: Value| match surface.backlog(&input) {
-            Outcome::Ok { data, .. } => data.expect("data").as_array().unwrap().len(),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(of(json!({})), 3, "no filter returns all");
-        assert_eq!(of(json!({ "domain": "d1" })), 2, "domain filter");
-        assert_eq!(of(json!({ "limit": 1 })), 1, "limit");
-        assert_eq!(of(json!({ "offset": 2 })), 1, "offset");
-    }
-
-    /// #140: an update against an unknown `memory_id` is an error, not a silent no-op.
-    #[test]
-    fn kanban_update_unknown_id_errors() {
-        let surface = SageSurface::new(None);
-        let outcome = surface.task(&json!({ "memory_id": "nope", "status": "done" }));
-        assert!(
-            matches!(outcome, Outcome::Error { .. }),
-            "expected an error"
-        );
-    }
-
-    /// #140: `sage_reflect`/`sage_turn` are wired (acknowledged), not refused.
-    #[test]
-    fn reflect_and_turn_are_wired() {
-        let surface = SageSurface::new(None);
-        assert!(matches!(
-            surface.reflect(&json!({ "task_summary": "did it" })),
-            Outcome::Ok { .. }
+    fn broken_mode_fails_the_board_loudly_with_the_reason() {
+        let surface = SageSurface::broken(SageError::Transport(
+            "no node listening on 127.0.0.1:8097".into(),
         ));
-        assert!(matches!(
-            surface.turn(&json!({ "topic": "the task" })),
-            Outcome::Ok { .. }
-        ));
+        match surface.backlog(&json!({})) {
+            Outcome::Error { message } => assert!(
+                message.contains("no node listening on 127.0.0.1:8097"),
+                "the broken reason must reach the model-visible result: {message}"
+            ),
+            other => panic!("an absent brain must not read as an empty board: {other:?}"),
+        }
+        for outcome in [
+            surface.task(&json!({ "content": "x" })),
+            surface.reflect(&json!({ "task_summary": "x" })),
+            surface.turn(&json!({ "topic": "x" })),
+        ] {
+            assert!(
+                matches!(outcome, Outcome::Error { .. }),
+                "a broken node must fail every kanban tool: {outcome:?}"
+            );
+        }
     }
 }
