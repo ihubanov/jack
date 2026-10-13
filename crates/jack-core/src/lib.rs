@@ -35,8 +35,8 @@ pub mod team;
 pub mod testing;
 
 pub use agent::{
-    Agent, AgentConfig, CompletionNotification, NotificationChannel, RunResult, SpawnHandle,
-    ToolOutput, ToolRunner, JACK_SYSTEM_PROMPT,
+    Agent, AgentConfig, CompletionNotification, NotificationChannel, ReportFold, RunResult,
+    SpawnHandle, ToolOutput, ToolRunner, FOLD_MARKER, JACK_SYSTEM_PROMPT,
 };
 pub use agents::{
     agent_tool_definition, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,

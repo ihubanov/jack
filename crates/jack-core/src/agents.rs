@@ -30,7 +30,7 @@ use async_trait::async_trait;
 use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition};
 use serde_json::Value;
 
-use crate::agent::{Agent, NotificationChannel, SpawnHandle, ToolOutput, ToolRunner};
+use crate::agent::{Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutput, ToolRunner};
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -359,6 +359,7 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     factory: F,
     dispatcher: Option<Arc<dyn BackgroundDispatcher>>,
     channel: Option<NotificationChannel>,
+    report_fold: ReportFold,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -369,6 +370,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             factory,
             dispatcher: None,
             channel: None,
+            report_fold: ReportFold::default(),
         }
     }
 
@@ -382,6 +384,14 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
     ) -> Self {
         self.dispatcher = Some(dispatcher);
         self.channel = Some(channel);
+        self
+    }
+
+    /// Set the fold's length contract (see [`ReportFold`]). This is the **lead's side of the
+    /// seam** for a *foreground* child's report: a child's full output is folded to a summary before
+    /// it becomes the lead's tool result — folded, not forwarded (operator ruling 2026-10-13, #180).
+    pub fn with_report_fold(mut self, fold: ReportFold) -> Self {
+        self.report_fold = fold;
         self
     }
 }
@@ -403,7 +413,9 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         }];
         match child.run(messages).await {
             Ok(result) => ToolOutput {
-                content: final_report(&result.messages),
+                // Folded, not forwarded: the lead receives a bounded summary of the child's report,
+                // never its output at original length (#180 lead-voice ruling, `ReportFold`).
+                content: self.report_fold.fold(&final_report(&result.messages)),
                 blocks: None,
                 transcript: None,
                 is_error: false,
@@ -898,5 +910,57 @@ mod tests {
         let out = runner.spawn(spec).await;
         assert!(out.is_error);
         assert!(out.content.contains("run_in_background"));
+    }
+
+    #[tokio::test]
+    async fn a_foreground_child_report_is_folded_not_forwarded() {
+        // #180 lead-voice ruling: this is the report-back path in agents.rs. A long child report
+        // must reach the lead as a bounded SUMMARY, not at its original length.
+        let long = (1..=30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let factory = move |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn(&long))),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = SubagentRunner::new(factory);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "big", "prompt": "do a lot"
+        }))
+        .unwrap();
+
+        let out = runner.spawn(spec).await;
+
+        assert!(!out.is_error);
+        assert!(
+            out.content.contains("folded"),
+            "a long report must be folded: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("line 30"),
+            "the child's output must not be forwarded whole"
+        );
+        assert!(out.content.lines().count() <= ReportFold::default().max_lines + 1);
+        // A short report is untouched (the fold does not degrade the common case).
+        let short_factory = |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(text_turn("the bug is on line 7")),
+                ),
+                crate::AgentConfig::default(),
+            )
+        };
+        let out = SubagentRunner::new(short_factory)
+            .spawn(
+                SubagentSpec::from_input(&serde_json::json!({"description": "s", "prompt": "p"}))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(out.content, "the bug is on line 7");
     }
 }

@@ -18,8 +18,9 @@
 | 3 | PASS | vision: image block on a PNG read, none on a text read (bridge OFF) |
 | 4 | PASS | recall/record works with anthropic.com blocked |
 | 5 | INVALID | free lead — no transcript (the Agent background path is not exercised) |
+| 6 | INVALID | lead voice — no reply captured (status-class turn not exercised) |
 
-summary: PASS=4 FAIL=0 BLOCKED=0 INVALID=1
+summary: PASS=4 FAIL=0 BLOCKED=0 INVALID=2
 
 ## Bounds (generated)
 
