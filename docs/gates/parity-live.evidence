@@ -1,0 +1,20 @@
+# #192 behavioural parity harness — last LIVE PASS evidence. Updated on each manual run.
+#
+# Read by ops/parity/staleness.sh (and, once wired, a CI `parity-staleness` job). The check has TWO
+# staleness axes, and `gate_sha` must be a DESCENDANT of the newest change on BOTH — else it FAILS:
+#   axis 1 (SUBJECT):  Jack's CAPABILITY — crates/**, Cargo.toml. The ten tasks measure what Jack can
+#                      DO; a capability change means the last run no longer speaks for this tree.
+#   axis 2 (TEST):     the HARNESS — ops/parity/** (tasks, sandbox, scorers). A scorer edit silently
+#                      changes what a past verdict meant, so the verdict is only PROVISIONAL.
+#
+# INVARIANT: gate_sha must be a commit the CHECKING TREE CONTAINS (else the check reports
+# INDETERMINATE, not STALE). Name a commit that is an ancestor of the branch.
+#
+# NOT YET RUN. The harness landed 2026-10-14 without a live run (it makes real model turns on BOTH
+# CLIs — the M7/M8 cost shape — so the architect runs it out-of-band). Until gate_sha is set, the
+# staleness check reports INDETERMINATE (exit 3), never a pass. Leaving gate_sha empty is the honest
+# state: a sha here would claim a run that did not happen.
+gate_sha:
+runner: bash ops/parity/run.sh --jack <bin> --ref <cmd> --out <dir>
+runner_note: live run is MANUAL (real model turns on BOTH CLIs); the CI half is `bash ops/parity/run.sh --self-test`, which makes no model calls
+nonce: PARITY-unrun
