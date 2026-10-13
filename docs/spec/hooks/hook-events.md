@@ -51,6 +51,11 @@ SessionStart → UserPromptSubmit → PreToolUse → PostToolUse → Stop → Se
 `SubagentStop`, `PreCompact` — no matching trigger occurred, and their presence in the config did
 not prevent the others from firing.
 
+**`SubagentStart` (observed, #174):** a run whose one turn issued a single **`Agent` tool call**
+(spawning a child) fired **`SubagentStart`** on the spawn and **`SubagentStop`** on the child's
+completion (§3.1). `SubagentStart` is the **10th** event — so it is not in the one-tool order
+above (that run spawned no subagent), and it did not appear in `hook-payloads.json`.
+
 ---
 
 ## 3. Payload shapes (stdin JSON)
@@ -66,6 +71,7 @@ Event-specific additions:
 | `PostToolUse` | `permission_mode`, `tool_name`, `tool_input`, `tool_response`, `tool_use_id` |
 | `Stop` | `permission_mode`, `stop_hook_active` (bool), `last_assistant_message` |
 | `SessionEnd` | `reason` (e.g. `"other"`) |
+| `SubagentStart` | `agent_id`, `agent_type` (§3.1) |
 
 **Observations (examples):**
 
@@ -91,6 +97,33 @@ Fixture `hooks/hook-payloads.json` (authoritative).
 
 **Cross-reference:** `tool_response` is the same structured outcome stored as `toolUseResult` in
 the transcript (`session/session-store.md` §4.3) and surfaced by `PostToolUse`.
+
+### 3.1 Subagent lifecycle payloads *(observed, #174)*
+
+A run whose one turn issued a single **`Agent` tool call** (`subagent_type: "general-purpose"`)
+fired `SubagentStart` on the spawn and `SubagentStop` when the child returned. The payloads:
+
+```json
+// SubagentStart
+{"session_id":"<uuid>","transcript_path":"<cfg>/projects/<slug>/<uuid>.jsonl",
+ "cwd":"<cwd>","agent_id":"a7540b846934e3f71","agent_type":"general-purpose",
+ "hook_event_name":"SubagentStart"}
+
+// SubagentStop
+{"session_id":"<uuid>","transcript_path":"<cfg>/projects/<slug>/<uuid>.jsonl","cwd":"<cwd>",
+ "permission_mode":"bypassPermissions","agent_id":"a7540b846934e3f71",
+ "agent_type":"general-purpose","hook_event_name":"SubagentStop","stop_hook_active":false,
+ "agent_transcript_path":"<cfg>/projects/<slug>/<uuid>/subagents/agent-a7540b846934e3f71.jsonl",
+ "last_assistant_message":"SUBOK"}
+```
+
+- `SubagentStart` carries the **common four** + `agent_id` + `agent_type`, and **no
+  `permission_mode`** (unlike `SubagentStop`, which does — because `SubagentStop` follows the same
+  tool-permission envelope as `Stop`).
+- `transcript_path` on both is the **parent** session's transcript; only `SubagentStop` adds the
+  child's own file under `agent_transcript_path` (only known once the child has written one).
+
+**Observation:** fixture `hooks/subagent-start.json` (the exact stdin bytes each hook received).
 
 ---
 
@@ -143,8 +176,8 @@ pinned here.
 
 ## 7. Open questions / not reproduced
 
-- **`Notification` / `SubagentStop` / `PreCompact` payloads** — configured but not triggered; their
-  field sets are unknown.
+- **`Notification` / `PreCompact` payloads** — configured but not triggered; their field sets are
+  unknown. (`SubagentStart` / `SubagentStop` are now observed — §3.1.)
 - **Matcher semantics** — whether a `matcher` key on the outer element restricts a hook to specific
   tools (e.g. only `Bash`), and the match grammar.
 - **Hook output / control decisions** — whether a hook's **stdout** JSON can block, allow, or modify

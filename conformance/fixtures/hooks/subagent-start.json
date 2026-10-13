@@ -1,0 +1,27 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local+g77c04285d.20261004",
+  "issue": 174,
+  "oracle": "node <reference>/dist/cli.mjs -p 'Use the Agent tool exactly once with subagent_type \"general-purpose\" and prompt \"Reply with exactly: SUBOK\". After it returns, reply done.' --session-id 0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab --permission-mode bypassPermissions --settings <hooks-file> --output-format json, with CLAUDE_CONFIG_DIR=/tmp/jsub/cfg HOME=/tmp/jsub/home and cwd=/tmp/jsub/cwd.",
+  "instrument": "each command hook runs `bash /tmp/jsub/hook.sh <Event>`, which reads the event JSON on STDIN and appends '=== <Event> ===' + the payload to a log file. Captures the EXACT bytes the CLI sends a command hook.",
+  "trigger": "a single `Agent` tool call (subagent_type=general-purpose) in a one-turn `-p` run; the child replied 'SUBOK' and the parent then replied 'done'. The spawn fired SubagentStart once; the child's completion fired SubagentStop.",
+  "common_fields": ["session_id", "transcript_path", "cwd", "hook_event_name"],
+  "events_fired": {
+    "SubagentStart": {
+      "raw": "{\"session_id\":\"0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab\",\"transcript_path\":\"/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl\",\"cwd\":\"/tmp/jsub/cwd\",\"agent_id\":\"a7540b846934e3f71\",\"agent_type\":\"general-purpose\",\"hook_event_name\":\"SubagentStart\"}",
+      "payload": {"session_id": "<uuid>", "transcript_path": "<cfg>/projects/<slug>/<uuid>.jsonl", "cwd": "<cwd>", "agent_id": "<opaque-hex-id>", "agent_type": "general-purpose", "hook_event_name": "SubagentStart"},
+      "extra_fields": ["agent_id", "agent_type"],
+      "absent_fields": ["permission_mode", "source"],
+      "note": "transcript_path is the PARENT session transcript (the same value SessionStart carried), not the subagent's own file. agent_id is a stable opaque hex id shared with the eventual SubagentStop."
+    },
+    "SubagentStop": {
+      "raw": "{\"session_id\":\"0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab\",\"transcript_path\":\"/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl\",\"cwd\":\"/tmp/jsub/cwd\",\"permission_mode\":\"bypassPermissions\",\"agent_id\":\"a7540b846934e3f71\",\"agent_type\":\"general-purpose\",\"hook_event_name\":\"SubagentStop\",\"stop_hook_active\":false,\"agent_transcript_path\":\"/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab/subagents/agent-a7540b846934e3f71.jsonl\",\"last_assistant_message\":\"SUBOK\"}",
+      "payload": {"session_id": "<uuid>", "transcript_path": "<cfg>/projects/<slug>/<uuid>.jsonl", "cwd": "<cwd>", "permission_mode": "bypassPermissions", "agent_id": "<opaque-hex-id>", "agent_type": "general-purpose", "hook_event_name": "SubagentStop", "stop_hook_active": false, "agent_transcript_path": "<cfg>/projects/<slug>/<uuid>/subagents/agent-<id>.jsonl", "last_assistant_message": "SUBOK"},
+      "extra_fields": ["permission_mode", "agent_id", "agent_type", "stop_hook_active", "agent_transcript_path", "last_assistant_message"],
+      "note": "Captured in the SAME run (bonus): refines hooks/hook-payloads.json, which listed SubagentStop as 'configured but not fired' because that M0 run never spawned a subagent. Unlike SubagentStart, SubagentStop carries permission_mode and the child's agent_transcript_path."
+    }
+  },
+  "session_start_control": {"session_id": "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab", "transcript_path": "<cfg>/projects/<slug>/<uuid>.jsonl", "cwd": "<cwd>", "hook_event_name": "SessionStart", "source": "startup"},
+  "session_end_control": {"session_id": "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab", "transcript_path": "<cfg>/projects/<slug>/<uuid>.jsonl", "cwd": "<cwd>", "hook_event_name": "SessionEnd", "reason": "other"},
+  "note": "New evidence for issue #174. SubagentStart was NOT configured in the M0 run behind hooks/hook-payloads.json, so it appears in no earlier fixture. No reference SOURCE was read — the reference was EXECUTED and its hook stdin captured."
+}
