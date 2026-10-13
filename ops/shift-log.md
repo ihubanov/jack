@@ -5860,3 +5860,71 @@ unmeasured against Jack's record types, so a found transcript may still render t
 is still absent from `.gitlab-ci.yml` and GitHub is still at the seed commit — the operator has not
 chosen that work. The installed build's earlier 5/7 TUI test result was never retested for pty
 geometry vs regression. 19 of 34 open issues still carry no milestone. `scaffold` still unexamined.
+
+## 2026-10-13 (evening) — the crown jewel was never built, and I described the shortfall as the design
+
+The operator asked whether Jack keeps the main agent free while working in the background. The
+answer is no, and the chain of failures behind that answer is worse than the gap itself.
+
+**The capability.** `crates/jack-core/src/agents.rs:330` returns
+`"run_in_background subagents are not yet supported"`. The `Agent` tool advertises the flag at
+`:66` and errors on it, so every subagent runs foreground and the lead blocks for the whole child
+run. `JACK_REWRITE_PLAN.md:49` states the property and `:197` labels it a **Crown jewel**. #141
+specced it; #141 and #144 were **closed**. Closed meant written down.
+
+**Why nothing went red.** `conformance/gates/m7-crown-jewels/gate.py:44` —
+`CAPTURE_KEYS = ("egress","record","recall","vision","vision_neg","interaction")`. The free lead is
+not a key, so the crown-jewels gate cannot fail for the crown jewel being absent. The CI job
+`m7-crown-jewels-report` only diffs a generated report against its captures (report freshness, not
+capability) and `exit 0`s when no evidence dir is present. Vacuous-pass family: a gate that scores
+everything except the thing it is named for.
+
+**My own error, twice.** Asked whether agent-to-agent and the task board run on SAGE, I answered
+from the implementation — "jack-peer, not SAGE; the board is on disk" — as though that were the
+design. The plan says the opposite. `:53`: the property "is produced by a specific layer —
+auto-dispatch, idle/liveness reaping, and self-prune, **with the SAGE-backed bus/board** — sitting
+on inherited swarm primitives… The two are **separable**: keep the primitives and drop the layer,
+and **the lead is no longer free**." That sentence is a description of main @ `9b4ac41`: the
+primitives shipped, the layer never did. Peering is the declared **fallback** (`:609`), used until
+a SAGE identity clears the operator approval gate — Jack ships only the fallback. The operator
+corrected me; the plan had predicted the failure mode verbatim.
+
+Second error, smaller: I called SAGE "an HTTP node" while arguing Jack needs an on-disk board. It is
+localhost HTTP, and the operator was right to push back. That weakened the offline/local-first
+reason. Three reasons survive and were verified: `TaskRequest` is
+`content/domain/memory_id/status/idempotency_key/link_to` with **no delete surface anywhere in
+`jack-beast`**; SAGE writes return indeterminate (twice in this fleet within the hour — jack-tui got
+`submit task outcome indeterminate (tx … may still commit): do not resubmit; reconcile by tx_hash`,
+jack-core reported the signer fence cycling mid-board-write); and identities are approval-gated.
+
+**Jack has no brain at all right now.** `SAGE_API_URL` is unset in `~/.local/bin/jack` and in
+claude-local's `.env.profile`, so `SageSurface::from_env()` takes `StagingTransport`: `sage_recall`
+returns `SageError::Transport` and every tool but `sage_remember` is BROKEN. A node **is** running —
+claude-local's vendored `sage-gui serve`, up ~1d5h — so the only way to give Jack a brain today is
+to inherit claude-local's memory, which #147 exists to prevent. #147 was filed **2026-10-12 from
+the operator's own words** and sat unstaffed for a day. That is a supervision miss and is recorded
+as one on the issue.
+
+**Actions.** Filed #180 (crown jewel missing) with the gate gap as a first-class part of its scope;
+then **corrected** it, because my original §Non-coverage called the board/SAGE relationship
+"unruled" when `:49-58` rules it. Annotated #141 and #144 so their closure is not later read as
+evidence the capability exists. Re-briefed jack-core (#180 ahead of #175/#174) with the plan's own
+spec: bus topics (`jack.plan`/`jack.review`/`jack.blocked`/`jack.integration`), message types
+(`claim`/`handoff`/`review-request`/`blocked`/`question`/`done`), the board↔bus bridge, and
+`sage_backlog`/`sage_task` as the existing client surface. Dispatched #147 to jack-spec with an
+ownership-check constraint: "attach if listening" must verify **whose** node is listening, or option
+(c) degrades to "inherit whatever brain is up".
+
+**Rulings I made, under precedent, NOT the operator's** — not written to `docs/operator-decisions.md`
+and the sessions were told not to attribute them: built-in skills are **compiled in** rather than
+delivered by the unshipped plugin mechanism (jack-tools and jack-architect reached this independently);
+`team`/`peers` ship now and `board` holds until #175 lands; **#147 sequences before #180's SAGE half**.
+
+**Not covered.** #180 and #147 are dispatched, not delivered — no code graded. !256 still unmerged.
+Whether #175's reference-parity on-disk `tasks/<uuid>/` is the durable store behind the SAGE board or
+a separate surface is **AWAITING OPERATOR**; I recommended one board / two tiers / one-way disk→SAGE
+sync keyed on `idempotency_key`, and he has not ruled. Nobody has audited the OTHER closed spec
+issues for the same closed-on-a-spec defect — #141/#144 were found by following one question, not by
+a sweep, so the same shape may sit in other closures. The crown-jewels gate has not been re-read to
+see whether its other five keys assert capability or only report freshness. herdr-web PR #5 still
+unmerged and untypechecked. `publish-sync` still absent from CI; GitHub still at the seed commit.
