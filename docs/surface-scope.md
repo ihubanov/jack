@@ -5,7 +5,8 @@ functionality!?!?"* This doc holds the whole missing surface in one view and sor
 thing that was never done, and its absence is *how* the gap stayed invisible through green
 milestones.
 
-**This is a proposal for the operator's ruling. Nothing is implemented from it until it is ruled.**
+**RULED 2026-10-13 by the operator: CORE 25 · DELIBERATE NON-GOAL 15 · NEEDS-RULING 0.** Every one
+of the 40 missing items is placed; nothing is left unplaced. This is now the declared surface.
 
 ## The measured gap
 
@@ -27,7 +28,10 @@ out of scope, with a one-line reason (these go into `docs/operator-decisions.md`
 undocumented non-goal is indistinguishable from an oversight). `NEEDS-RULING` = I cannot justify it
 in one line; the operator must place it.
 
-### CORE — must exist (22)
+### CORE — must exist (25)
+
+Three of these were ruled CORE 2026-10-13 from the NEEDS-RULING set (see below): `--messaging-socket-path`,
+`--strict-mcp-config`, `--include-partial-messages`.
 
 | item | why |
 |---|---|
@@ -72,15 +76,15 @@ in one line; the operator must place it.
 | `--max-budget-usd` | a **hosted-billing** cost ceiling; Jack's endpoints are local |
 | `--mcp-debug` | **DEPRECATED in the reference itself** ("use `--debug` instead") |
 
-### NEEDS A RULING (3) — my lean in brackets
+### NEEDS-RULING (3) — RULED CORE 2026-10-13
 
-| item | question | my lean |
-|---|---|---|
-| `--messaging-socket-path` | Jack *has* a UDS messaging/peer server; do we expose its path, or keep it internal? | **CORE** — it is the peer surface Jack already has |
-| `--strict-mcp-config` | ignore all MCP config except `--mcp-config`; a determinism control Jack's MCP layer could honour | **CORE** |
-| `--include-partial-messages` | stream-json option for partial chunks; it sits beside `--include-hook-events`, which I bucket CORE | **CORE** |
+The operator placed all three in CORE (now counted in the CORE table above):
 
-If the operator confirms all three leans, CORE becomes **25** and NEEDS-RULING **0**.
+| item | why CORE |
+|---|---|
+| `--messaging-socket-path` | exposes the UDS messaging server Jack already has (peering) |
+| `--strict-mcp-config` | an MCP determinism control Jack's MCP layer can honour |
+| `--include-partial-messages` | a stream-json option, alongside `--include-hook-events` (CORE) |
 
 ## Where I disagree with the issue's read
 

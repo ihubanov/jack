@@ -378,13 +378,15 @@ point; each issue links here.*
 
 ---
 
-## Surface scope — deliberate NON-GOALS (#155) — **AWAITING OPERATOR RULING (proposed 2026-10-13)**
+## Surface scope — three-bucket ruling (#155) — **RULED 2026-10-13: CORE 25 · NON-GOAL 15 · NEEDS-RULING 0**
 
 The reference CLI has **52 flags / 8 subcommands**; Jack has **21 / 0** — 32 flags and all 8
-subcommands missing (#155). Every missing item is sorted into CORE / NON-GOAL / NEEDS-RULING in
-**`docs/surface-scope.md`**. The items below are the **proposed deliberate non-goals**, one line of
-reason each — recorded here because an undocumented non-goal is indistinguishable from an oversight,
-which is exactly how this gap went unnoticed. **Proposals until the operator confirms.**
+subcommands missing (#155). Every missing item is sorted into CORE (**25**) / NON-GOAL (**15**) /
+NEEDS-RULING (**0**) in **`docs/surface-scope.md`**, ruled by the operator 2026-10-13. The items
+below are the **ruled deliberate non-goals**, one line of reason each — recorded here because an
+undocumented non-goal is indistinguishable from an oversight, which is exactly how this gap went
+unnoticed. The three former NEEDS-RULING items (`--messaging-socket-path`, `--strict-mcp-config`,
+`--include-partial-messages`) were ruled **CORE**.
 
 | item | reason |
 |---|---|
