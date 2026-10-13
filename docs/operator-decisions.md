@@ -785,3 +785,58 @@ they are the place the detail goes so the reply does not have to carry it. This 
 change role-session-to-supervisor briefs, which are machine-to-machine and stay explicit.
 
 **Status: RULED.** Recorded against #180.
+
+---
+
+## 2026-10-13 — SAGE is the single task store, and a done task is never deleted
+
+> *"If sage will handle all I don't want two things doing same... plus deleting task done, removes
+> all traces from this was was ever being done... that's why sage doesn't 'forget' these shits..."*
+
+### The ruling
+
+1. **One store: SAGE.** The task board is SAGE-backed. There is no second store doing the same job.
+2. **Tasks are never deleted.** A finished task moves by **status**, never by removal. The record
+   that a thing was once planned, claimed, worked and finished is the point of the board, not
+   residue to be cleaned up. SAGE's refusal to forget is a **designed property**, not a gap.
+
+### This corrects an argument I made
+
+Asked whether disk was needed at all when SAGE already holds the board, I gave four reasons. The
+first was *"SAGE can't delete — `TaskRequest` has no delete surface, so finished tasks accumulate
+forever."* That reads the absence of delete as a defect. It is the opposite: the accumulation **is
+the audit trail**, and `TaskRequest`'s `status` field is the whole mechanism. Argument withdrawn.
+
+The offline/local-first reason was already withdrawn earlier — SAGE runs on localhost, so "HTTP
+node" was misleading. Of the four, the two that survive are narrower than I made them sound:
+
+- **Indeterminate writes are real** (`submit task outcome indeterminate (tx … may still commit): do
+  not resubmit; reconcile by tx_hash`, hit twice in the fleet on 2026-10-13). This is an
+  **idempotency** problem, handled by `TaskRequest.idempotency_key`, **not** a reason for a second
+  board. Reconcile against SAGE; never write a competing record.
+- **Identities are approval-gated** (plan `:609`). That is a reason for the **transport** to fall
+  back to local peering, which the plan already specifies. It is not a reason for the **store** to
+  fork.
+
+### Consequence for #175 / !260 — must be re-aimed before merge
+
+`!260` builds a `jack-tasks` crate writing `<config-home>/tasks/<id>/` as a store. Under this
+ruling that is the second thing doing the same job. Re-aim it:
+
+- **SAGE is authoritative.** Reference parity may keep the *surface* (the CLI shape, `--dump-*`
+  accounting), but the *record* lives in SAGE.
+- Any local files are a **pending-write journal or cache only**: reconstructible from SAGE, never
+  authoritative, and never the thing a reader consults for truth. If a local file can disagree with
+  SAGE and win, it is a second store and is wrong.
+- **No delete path anywhere.** Status transitions only.
+
+**#140 is now a hard prerequisite for #175, not a sibling** — the board cannot be SAGE-backed while
+`sage_task`/`sage_backlog` are refused at `jack-cli/src/sage.rs:128` and unadvertised.
+
+### Non-coverage
+
+Whether the reference's on-disk `tasks/<uuid>/` shape must still be reproduced for conformance
+parity at all — as opposed to dropped — is **not settled here**. jack-core is to state which it
+chose and why in the MR, and the choice must not create a second authoritative store either way.
+
+**Status: RULED.** Recorded against #175, #180 and #140.
