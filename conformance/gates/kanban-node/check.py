@@ -31,13 +31,18 @@ perturbing exactly what the check compares against.
 """
 import argparse
 import json
+import os
+import re
 import socket
 import sys
 
 KANBAN_TOOLS = ("sage_backlog", "sage_task", "sage_reflect", "sage_turn")
 
-# The content-block `type`s the wire accepts inside a `tool_result.content` array; mirrors
-# `turn.rs`'s `WIRE_BLOCK_TYPES` verbatim (#191) so this mirror cannot drift from the shipped code.
+# The content-block `type`s the wire accepts inside a `tool_result.content` array. This MUST equal
+# `turn.rs`'s `WIRE_BLOCK_TYPES` (#191); `wire_mirror_violation` READS that constant out of the
+# source and asserts equality on every run, so the mirror cannot silently drift from the shipped
+# code. A hand-copied constant whose comment claims correctness is how three gates rotted (#191
+# follow-up): the comment is not a check, this is.
 CONTENT_BLOCK_TYPES = (
     "text",
     "image",
@@ -47,6 +52,65 @@ CONTENT_BLOCK_TYPES = (
     "thinking",
     "redacted_thinking",
 )
+
+# Where the shipped constant lives, relative to the repo root (check.py sits three dirs below it).
+WIRE_SOURCE_REL = os.path.join("crates", "jack-cli", "src", "turn.rs")
+
+# `pub(crate) const WIRE_BLOCK_TYPES: &[&str] = &[ ... ];` — capture the array body only.
+_WIRE_CONST_RE = re.compile(
+    r"pub\(crate\)\s+const\s+WIRE_BLOCK_TYPES\s*:\s*&\s*\[\s*&str\s*\]\s*=\s*&\s*\[(.*?)\]\s*;",
+    re.DOTALL,
+)
+
+
+def _repo_root():
+    """The repo root, located relative to THIS file (never the caller's cwd)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    # <root>/conformance/gates/kanban-node/check.py -> three dirs up.
+    return os.path.dirname(os.path.dirname(os.path.dirname(here)))
+
+
+def parse_wire_block_types(source):
+    """Ordered list of string literals inside the `WIRE_BLOCK_TYPES` const in `turn.rs`.
+
+    Strips `//` and `/* */` comments first, so a commented-out or comment-injected value cannot
+    enter the comparison. Raises ValueError if the const is absent or holds no string literals —
+    a source we cannot parse must FAIL, never silently pass.
+    """
+    match = _WIRE_CONST_RE.search(source)
+    if not match:
+        raise ValueError("WIRE_BLOCK_TYPES const not found (pattern did not match)")
+    body = match.group(1)
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.DOTALL)
+    body = re.sub(r"//[^\n]*", "", body)
+    values = re.findall(r'"((?:[^"\\]|\\.)*)"', body)
+    if not values:
+        raise ValueError("WIRE_BLOCK_TYPES matched but contained no string literals")
+    return values
+
+
+def wire_mirror_violation():
+    """Return a violation string if the gate's list does NOT equal `turn.rs`'s, else None.
+
+    Fails loudly (returns a violation) when the source file or the const cannot be read/parsed,
+    so a missing constant is a RED self-test rather than a silent pass.
+    """
+    path = os.path.join(_repo_root(), WIRE_SOURCE_REL)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            source = handle.read()
+    except OSError as err:
+        return f"cannot read {WIRE_SOURCE_REL} to verify the #191 mirror: {err}"
+    try:
+        parsed = parse_wire_block_types(source)
+    except ValueError as err:
+        return f"cannot parse WIRE_BLOCK_TYPES in {WIRE_SOURCE_REL}: {err}"
+    if parsed != list(CONTENT_BLOCK_TYPES):
+        return (
+            f"DRIFT: {WIRE_SOURCE_REL} WIRE_BLOCK_TYPES = {parsed} != gate "
+            f"CONTENT_BLOCK_TYPES = {list(CONTENT_BLOCK_TYPES)}"
+        )
+    return None
 
 
 def is_content_block(value):
@@ -127,6 +191,18 @@ def check_kanban(result, reachable):
 
 def _self_test():
     failed = False
+
+    # The mirror is the point of this gate's existence for #191: prove the gate's list still EQUALS
+    # the shipped `turn.rs` constant. RED if it drifted OR if the const could not be parsed.
+    mirror = wire_mirror_violation()
+    if mirror:
+        failed = True
+    print(
+        f"[self-test] {'mirror: gate list == turn.rs WIRE_BLOCK_TYPES':56s} -> "
+        f"{'RED' if mirror else 'GREEN':5s} (want GREEN) "
+        f"{'MISMATCH' if mirror else 'ok'}"
+        f"{': ' + mirror if mirror else ''}"
+    )
 
     def case(label, result, reachable, want_red):
         nonlocal failed
@@ -214,9 +290,15 @@ def _self_test():
     )
 
     if failed:
-        print("[self-test] FAIL: the check did not go RED when the model was lied to")
+        print(
+            "[self-test] FAIL: the check did not go RED under a lie, or the #191 mirror "
+            "(turn.rs WIRE_BLOCK_TYPES) did not match"
+        )
         return 1
-    print("[self-test] PASS: RED when the model is handed a bare list (store or delivery lie)")
+    print(
+        "[self-test] PASS: RED when the model is handed a bare list (store or delivery lie); "
+        "the gate's CONTENT_BLOCK_TYPES == turn.rs WIRE_BLOCK_TYPES"
+    )
     return 0
 
 
@@ -240,6 +322,13 @@ def main():
 
     if args.self_test:
         return _self_test()
+
+    # Enforce the #191 mirror on the non-self-test path too: a gate that only checked its own
+    # constant when explicitly asked to self-test could still drift silently in CI.
+    mirror = wire_mirror_violation()
+    if mirror:
+        print(f"FAIL: {mirror}")
+        return 1
 
     try:
         result = json.load(open(args.tool_result, encoding="utf-8"))
