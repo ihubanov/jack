@@ -1,0 +1,132 @@
+# claude-local inventory: agents, hooks, skills, tasks — what Jack needs
+
+**Status: PROPOSED. Nothing here is ruled.** The operator asked for the complete list in order to
+decide. Every recommendation below is the supervisor's, and the NEEDS-RULING section is the part
+that is genuinely theirs to call. Measured 2026-10-13 against
+`/media/data/fun-noSync/tools/claude-local` @ HEAD and `~/.claude-local`.
+
+## Method, and one trap in it
+
+Licence class is decided by whether a file existed in the **fork-import commit** `e68bd97`:
+
+```
+LC_ALL=C comm -13 <(git ls-tree -r --name-only e68bd97 | LC_ALL=C sort) \
+                  <(git ls-tree -r --name-only HEAD   | LC_ALL=C sort)
+```
+
+**`LICENSE-ORIGINAL-WORK.SCOPE` is stale and must not be used for this.** It lists **357** files;
+recomputing the same diff today yields **443**. The 86 missing files are all post-dated additions,
+and the staleness changes answers: `src/skills/bundled/herdrBrowser.ts` is absent from the scope
+file and so reads as vendor-derived, when herdr is the repo's own work. Classifying from the
+stale file gave 7 ours / 19 vendor; the live recomputation gives **8 ours / 18 vendor**.
+
+That file is what anyone would consult to decide what is safe to reuse, so its staleness is a
+licence-hygiene defect in claude-local itself — see "Side-finding" at the end.
+
+`LC_ALL=C` is not optional in any of the above: without it `comm` emits a wrong diff and only
+warns on stderr.
+
+## 1. Mechanisms — the actual question
+
+Porting content is not the issue; having the mechanism is. What Jack has today:
+
+| Mechanism | claude-local | Jack today | Gap |
+|---|---|---|---|
+| Skills loader | 3 layers (managed/user/project) | `crates/jack-skills` | paths point at `.claude-local` — #153 fixes |
+| Hooks | **10** events | **9** implemented | **`SubagentStart` missing** |
+| Agents / subagents | 10 built-in types | `crates/jack-core/src/agents.rs` | present; coverage unmeasured |
+| Team / peer messaging | `teams/`, `inboxes/` | `crates/jack-core/src/team.rs` | writes to `.claude-local` — #153 |
+| Task board | `tasks/<uuid>/{.lock,.highwatermark}`, 62 live | **no crate** | **absent** |
+| Plugins | marketplaces + installed_plugins.json | **no crate** | **absent — #155** |
+
+Hook events in claude-local: `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`,
+`SubagentStart`, `SubagentStop`, `PreCompact`, `SessionStart`, `SessionEnd`, `Notification`.
+Jack implements all but **`SubagentStart`**.
+
+## 2. claude-local's bundled skills (26 files, 25 commands)
+
+**OURS — free to use in Jack (8).** In the fork diff, so authored by this repo:
+
+| Command | File | Note |
+|---|---|---|
+| `board` | `board.ts` | task board — pairs with the missing task-board mechanism above |
+| `team` | `team.ts` | team/inbox — Jack already has `team.rs` |
+| `peers` | `peers.ts` | peer messaging between sessions |
+| `takeover` | `takeover.ts` | the `claude-takeover` agent type |
+| `herdr-browser` | `herdrBrowser.ts` | herdr integration — fleet-facing |
+| `open-brain` | `openBrain.ts` | brain viewer — overlaps SAGE (#147) |
+| — | `openBrainUrl.ts` | helper for the above |
+| `scaffold` | `scaffold.ts` | scaffolding |
+
+**VENDOR-DERIVED — clean-room only (18).** Present in the fork import. These may be
+**reimplemented from observed behaviour** under the existing provenance discipline; they may not
+be lifted:
+
+`batch`, `claude-api` (+`claudeApiContent.ts`), `claude-in-chrome`, `debug`, `keybindings-help`,
+`loop`, `lorem-ipsum`, `orchestrate`, `remember`, `schedule`, `simplify`, `skillify`, `stuck`,
+`update-config`, `verify` (+`verifyContent.ts`), `index.ts`.
+
+Several are non-goals regardless of licence: `claude-in-chrome` is the vendor Chrome tie-in
+already declared a non-goal in `docs/surface-scope.md`; `lorem-ipsum` is test filler;
+`keybindings-help` and `debug` are shell for vendor subsystems Jack does not run.
+
+## 3. Built-in agent types (10)
+
+`general-purpose`, `Explore`, `Plan`, `statusline-setup`, `claude-takeover`, `magic-docs`,
+`main-session`, `subagent`, `teammate`, `verification`.
+
+These are **type names**, not content — the names themselves carry no licence weight, but any
+implementation lifted from the fork does. `main-session`, `subagent` and `teammate` are internal
+roles rather than user-selectable agents.
+
+## 4. The operator's personal content — already ruled OUT as built-ins
+
+Listed only so the decision can be seen to be complete. Ruled 2026-10-13: *"These are my
+personal, so I don't want them built-in to jack"* (`docs/operator-decisions.md`, `3eb4330`).
+
+- **31 agents**: 15 `beast-*`/`beast-sage-*` (SAGE fleet), 8 `kai-*` (6 are `.md-backup`,
+  i.e. disabled), 4 delegate agents (`data-access-*`, `deployment-*`), `pfsense-admin`,
+  `unifi-admin`, 2 `retrieval-*`.
+- **25 skills**: 7 `shodan-*`, 2 `burp-*`, 7 `kai-ui-*`/`kai-session-*` (all `.md-backup`),
+  `ntfy-notify`, `owasp-top10`, `pfsense-edit`, `unifi-udm-edit`, `belief-check`,
+  `llm-bool-judge`, `collaborative-session-pair`, `inter-session-coordination`,
+  `translate-trilingual`.
+- **9 hooks**: 5 `sage-*` (session lifecycle), 2 `comm-channel-guardian*`, `kai-data-guardian`,
+  1 `.md-backup`.
+
+Most are credential-bound or host-specific (`ntfy-notify` carries push credentials, `shodan-*` and
+`burp-*` carry API keys, `unifi-udm-edit`/`pfsense-edit` reach the operator's own network). **A
+built-in that expects a personal credential is a defect even where the licence permits it.**
+
+Note `~/.claude-local/hooks/sage-*.sh` and `beast-sage/hooks/sage-*.sh` overlap: the SAGE
+lifecycle hooks exist both as the operator's installed copies and as repo files inside the fork
+diff. The repo copies are ours; the installed copies are the operator's configuration. Only the
+former could ever ship, and #147 is the issue that decides whether any of it does.
+
+## 5. NEEDS-RULING — the operator's call
+
+1. **`SubagentStart`** — the one missing hook event. Add for parity, or declare a non-goal?
+2. **Task board** — Jack has no equivalent of `tasks/<uuid>/`. The fleet uses it. CORE or non-goal?
+3. **Which of the 8 OURS bundled skills ship as Jack built-ins?** Supervisor recommendation:
+   `board`, `team`, `peers` yes (the fleet already depends on this shape); `takeover` and
+   `herdr-browser` yes if the fleet keeps driving Jack; `open-brain`/`openBrainUrl` fold into
+   #147 rather than shipping separately; `scaffold` unclear — needs a look at what it scaffolds.
+4. **Any vendor-derived command worth a clean-room reimplementation?** `remember`, `verify`,
+   `orchestrate` and `loop` are the plausible ones. Each would need the usual provenance row
+   citing an execution of the reference, never its source.
+
+## Non-coverage
+
+This is an inventory, not a design. It does not say how built-ins are discovered or loaded (that
+is #155's plugin milestone), does not re-open the clean break (#153), and does not decide SAGE
+(#147). It does **not** audit the 443 post-fork files for anything other than the bundled-skill
+classification above — in particular `src/plugins/bundled/` (appium) and `src/server/herdr/` are
+in the fork diff and unexamined here. Agent-type **coverage** in `jack-core/src/agents.rs` is
+named as present but was not measured against the 10 claude-local types.
+
+## Side-finding (claude-local, not Jack)
+
+`LICENSE-ORIGINAL-WORK.SCOPE` is 86 files behind HEAD. Its own header documents the command that
+regenerates it. Because it is the file consulted to decide what is reusable, a stale copy
+understates the repo's own work and risks treating original work as vendor-derived. Worth
+regenerating in claude-local — the operator's repo, so their call, not a Jack issue.
