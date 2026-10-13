@@ -354,6 +354,18 @@ mod tests {
             if w["type"] == "result" {
                 expected.remove("modelUsage"); // documented M1 omission
             }
+            if i == 0 {
+                // #153 class 5 — a declared, intentional divergence: Jack emits `jack_code_version`
+                // where the pinned reference fixture says `claude_code_version`. Swap the KEY in the
+                // EXPECTED set; the fixture itself is NOT edited (it is a capture of the reference;
+                // docs/spec/tui/stream-json.md §4.1 pins Jack's spelling). Every other init key must
+                // still match key-for-key.
+                assert!(
+                    expected.remove("claude_code_version"),
+                    "the pinned fixture is expected to carry the reference key `claude_code_version`"
+                );
+                expected.insert("jack_code_version".to_string());
+            }
             assert_eq!(keyset(g), expected, "top-level keys of line {i}");
         }
         // The assistant message's nested shape must match too.
