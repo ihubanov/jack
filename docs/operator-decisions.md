@@ -685,3 +685,58 @@ exist** anywhere on this machine.
 **Status: RULED.** `docs/claude-local-inventory.md` moves to RULED. Issues to be created and
 sequenced by jack-architect; the herdr-web parity work is cross-repo and needs its own issue
 against `ihubanov/herdr-web` as well as Jack-side work.
+
+---
+
+## 2026-10-13 — TUI mouse parity is CORE; the border fix ships ahead of it
+
+**RULED by the operator, 2026-10-13**: *"The TUI needs to implement the complete mouse
+functionality from claude-local as well.. because right now it's selecting also the frame `|`"*.
+
+Filed as **#173**. This adds mouse support to the declared surface, where it was previously
+absent from `docs/surface-scope.md` altogether — neither CORE nor non-goal, simply unconsidered.
+
+### Two pieces of work, in this order, and the order is the ruling's substance
+
+**1. The border fix — ships first, on its own.** `crates/jack-tui/src/tui.rs:237` uses
+`Block::bordered()`, which draws all four sides, so every transcript row is flanked by `│` cells
+and a drag copies them. The reference **never boxes selectable content**: `src/screens/REPL.tsx`
+uses `borderStyle` exactly twice and both are a **top rule only**
+(`borderBottom={false} borderLeft={false} borderRight={false}`), with chrome additionally marked
+`noSelect={true}`. Bordered boxes are retained for **dialogs**, so `tui.rs:295`'s bordered
+permission modal matches the reference and is **not** part of the bug.
+
+**2. SGR mouse tracking — clean-room, after.** DEC 1000/1002/1006, wheel scroll, a disable
+opt-out, a clicks-ignored/wheel-still-works mode, and the `tmux -CC` auto-disable.
+
+### Why the order is not a preference
+
+Enabling DEC 1000/1002 makes the **application** the consumer of mouse events, which takes native
+drag-selection away from the terminal. claude-local's `src/utils/fullscreen.ts` carries escape
+hatches for precisely this conflict — a disable-mouse env var, a separate clicks-disabled mode,
+and an auto-disable under `tmux -CC` where alt-screen plus mouse tracking is *unrecoverable*
+(double-click corrupts terminal state, the wheel is dead).
+
+So landing mouse capture before or without the border fix would make the reported symptom **worse**.
+The border fix is one line, is the actual complaint, and is correct regardless of what happens to
+mouse capture. It must not be bundled into the mouse work.
+
+### Licence and naming
+
+`src/utils/fullscreen.ts` (203 lines) is **VENDOR-DERIVED** — present in the fork-import commit
+`e68bd97`, verified against the live diff. **Clean-room only**: reimplement from observed
+behaviour with a provenance row citing an **execution** of the reference, never its source.
+Env vars are `JACK_*` — `JACK_DISABLE_MOUSE`, never `CLAUDE_CODE_DISABLE_MOUSE`.
+
+Jack has **zero** mouse handling today (`grep -i mouse crates/jack-tui/src` → 0 hits) and does not
+enter the alternate screen, so this is new construction rather than a repair.
+
+### Carried into #173 as an open question, not an assumption
+
+The installed `0.2.0` re-verification failed `the composer prompt is drawn` and `the cursor is
+parked in the composer` (5/7) while the same checks passed 7/7 against the CI artifact, with the
+`❯` rendering **below** the frame. That looks like pty geometry in the second run rather than a
+regression, but it is **untested**. jack-tui is to determine which it is and say so plainly; if it
+is a real regression it outranks the border fix.
+
+**Status: RULED.** #173 dispatched to jack-tui.
