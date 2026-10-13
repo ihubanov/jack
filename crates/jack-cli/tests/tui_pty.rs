@@ -24,7 +24,9 @@
 //!   9. **the cursor is shown, parked in the composer** (#145) — `ESC[?25h` after the `ESC[?25l`
 //!      that used to be the only cursor control ever emitted;
 //!  10. **the footer advertises no feature that does not exist** (#145) — no `? for shortcuts`, no
-//!      `/effort`.
+//!      `/effort`;
+//!  11. **a transcript row is not flanked by a pane border** (#173) — a column-range copy of the
+//!      row yields the message text alone: no `│` cell at its start or end.
 //!
 //! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
 
@@ -723,6 +725,51 @@ fn gate10_footer_advertises_no_absent_feature() {
     assert!(
         !grid.contains("/effort"),
         "the footer advertises `/effort`, which does nothing (no slash-command dispatch):\n{grid}"
+    );
+}
+
+/// GATE 11 (#173) — a transcript row is **not flanked by the pane border**: a drag / column-range
+/// copy of that row must yield the message text alone, with no `│` cell at its start or end.
+///
+/// The operator dragged to select a transcript line and the copy included the frame `│`. The
+/// transcript pane was a `Block::bordered()` box, so every row was flanked by `│`; the fix draws a
+/// **top rule only**. This asserts the property a terminal's column-range copy depends on — the
+/// row's edge cells are not a border glyph. It does **not** prove the behaviour in every terminal
+/// emulator: emulators differ in what a drag across a row captures (trailing blanks, the cursor
+/// cell, the edges of wide glyphs), so this is a necessary, not sufficient, condition. The mock
+/// gateway replies `"ok"`; the row under test is the `You: <marker>` transcript line.
+#[test]
+fn gate11_transcript_row_is_not_flanked_by_the_border() {
+    let _serial = pty_lock();
+    const MARKER: &str = "BORDERMARK_Q4M";
+    let sess = boot();
+    for ch in MARKER.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    let user_line = format!("{USER_LABEL}{MARKER}");
+    assert!(
+        sess.wait_for(25, |s| s.grid_rows().iter().any(|l| l.contains(&user_line))),
+        "the transcript row never appeared; grid:\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let row = rows.iter().find(|l| l.contains(&user_line)).unwrap();
+    // A short message leaves trailing blanks to the pane's right edge; compare the trimmed row so
+    // a right border — if present — is still the last cell.
+    let trimmed = row.trim_end();
+    assert!(
+        !trimmed.starts_with('\u{2502}'),
+        "the transcript row STARTS with the pane border `│` — a column-range copy grabs it:\n{row:?}"
+    );
+    assert!(
+        !trimmed.ends_with('\u{2502}'),
+        "the transcript row ENDS with the pane border `│` — a column-range copy grabs it:\n{row:?}"
+    );
+    assert!(
+        !row.contains('\u{2502}'),
+        "a `│` border glyph is drawn on the transcript content row:\n{row:?}"
     );
 }
 
