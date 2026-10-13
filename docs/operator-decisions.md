@@ -22,6 +22,7 @@ showing closed questions as open.
 | **`--name` / `--add-dir`** | **KEEP as-is** | 2026-10-12 | operator ruling; generic flag names are not borrowed branding. The `--no-guardrails` precedent covers distinctive/branded names, not ordinary words |
 | **`--dangerously-skip-permissions`** | **REMOVE it. Jack's own flag is `--no-guardrails`** | 2026-10-12 | operator ruling; a deliberate divergence from captured reference parity — `conformance/fixtures/core/cli-help.txt:13,20` and `docs/spec/core/cli-surface.md:66,73` change with it |
 | **where development lives** | **GitLab stays the development home; GitHub is kept CONTINUOUSLY CURRENT with a fresh export on every green `main`** | 2026-10-12 | operator ruling; supersedes BOTH the earlier "move everything" choice and the same-day "per release" cadence — the operator wants to build from latest, not from the last tag |
+| **the code explorer** | **BUILD OURS, named `jackdaw`.** The claude-local `code-explorer` MCP is NOT adopted | 2026-10-13 | operator ruling; #157. The configured one is third-party (`nirholas/claude-code`), `license: None`, and exists to serve the **reference's** source — the tree `clean-room-guard.sh:47` denies reads under |
 | **vendor names in Jack's own text** | **SCRUB.** Jack is not a fork; its user-facing text names no vendor. `LICENSE`/`NOTICE` are the entire attribution surface | 2026-10-13 | operator ruling; amends `JACK_REWRITE_PLAN.md:27`, which had *permitted* it — see the four classes and the DO-NOT-SCRUB list in #153 |
 | **beast / beast-sage scope** | **CORE of Jack — not deferrable, not optional; ships in the public repo** | 2026-10-12 | operator ruling; closes the open question at `JACK_REWRITE_PLAN.md:375`; `jack-beast` is already absent from `ops/publish-exclude.txt`, so it ships today — this makes that deliberate rather than incidental |
 | **#139 — M8 evidence on a version bump?** | **A version-string-only bump does NOT invalidate the M8 clean-container PASS** — advance `gate_sha` by ruling, NO re-run | 2026-10-12 | operator ruling; `docs/gates/m8-clean-container-gate.evidence`. The exemption is on the container-gate **assertions** (installs / no-toolchain / the `-p` nonce turn), which the version string cannot change — NOT on byte-identity: the version IS compiled in, so the shipped bytes differ (a stated compromise). Also motivated by the no-local-builds rule: the v0.2.0 artifact can only come from CI, whose `build` job is blocked by this very lint check |
@@ -103,6 +104,42 @@ changes **how often** that export is built, and nothing about what may be in it.
 
 **Already done:** `ihubanov/jack` is seeded (private, one commit, 468 files, verified clean —
 no excluded paths, zero hits for the internal host or domain). The sync mechanism itself is **#151**.
+
+### `jackdaw` — Jack's own code explorer, and why the existing one was refused — ruled 2026-10-13
+
+> *"We also need to have the code-explorer/sage/squire as built-in mcps/plugins same we have in
+> claude-local... these are developed/added by us not official claude, so we can use freely!"*
+> *"ok on jack-explorer... we can even change the name to something more cool"*
+
+The premise held for **two of three**, and the third mattered:
+
+| ask | ruling |
+|---|---|
+| **Squire** | **ADOPT.** `@sniffski/squire` 1.29.0, author `ihubanov`, **Apache-2.0** with a LICENSE file. Ours outright. Apache-2.0 §4(d) means Squire's NOTICE content travels into Jack's `NOTICE` |
+| **SAGE** | **ADOPT — already #147.** Adds one requirement: a **built-in**, not an MCP the user wires by hand |
+| **code-explorer** | **REFUSED.** Build ours instead, named **`jackdaw`** |
+
+**Why `code-explorer` was refused** — three independent reasons, each sufficient. What is actually
+configured in `~/.claude-local/.claude.json` is `claude-code-explorer-mcp` 1.1.0, repository
+`github.com/nirholas/claude-code.git`, **`license: None`**, described as *"MCP server for exploring
+the Claude Code source code"*, rooted at the reference tree:
+
+1. **not ours** — a third party's repo, not `ihubanov/*`, so the stated premise does not apply;
+2. **no licence at all** — unlicensed third-party code cannot be redistributed, let alone bundled
+   into the repo we are about to hand to testers;
+3. **its purpose is the one thing this project exists not to do.** `clean-room-guard.sh:47` sets
+   `REF` to that same tree and **denies** reads under it, with a CI self-test proving the deny on
+   normalized and unnormalized paths. Bundling it would ship, inside Jack, a tool whose job is to
+   defeat Jack's own clean-room guard — against the plan's first stated driver, *"legal / open-source
+   freedom"*.
+
+**`jackdaw`** is the replacement and is strictly better than adopting: a jackdaw is the corvid that
+collects and caches things, it carries "jack" without being a compound, and "gathers and retrieves"
+is the function. Written by us over `crates/`, never forked or adapted from the refused package.
+
+**The one invariant that must be tested, not asserted:** `jackdaw`'s root is Jack's own tree and it
+must **refuse** a root resolving inside the reference tree. Without that test, a single environment
+variable turns our own tool into the thing refused above.
 
 ### Jack is not a fork — scrub the vendor from its own voice — ruled 2026-10-13
 
