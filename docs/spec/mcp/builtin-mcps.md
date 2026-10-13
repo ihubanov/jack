@@ -1,4 +1,4 @@
-# Spec: Built-in MCP servers — Squire, SAGE, and the code explorer (`<EXPLORER_NAME>`)
+# Spec: Built-in MCP servers — Squire, SAGE, and the code explorer (`jackdaw`)
 
 **Area:** `area::mcp` (with `area::beast`, `area::core`) · **Issue:** #157 · **Status:** spec —
 **blocked on #155** for the mechanism
@@ -64,16 +64,22 @@ sessions"). This request adds **one requirement**, folded into #147 rather than 
 (#147 carries the node lifecycle, data root, attach-or-start and identity; this page does not restate
 them.)
 
-### 2.3 `<EXPLORER_NAME>` — **ours, written by us** (replaces code-explorer)
+### 2.3 `jackdaw` — **ours, written by us** (replaces code-explorer)
 
 A code explorer over **Jack's own source**: symbol search, call graphs, and "where is this
 implemented", scoped to Jack's `crates/`. Rooted at **Jack's repo**. Its refusal behaviour is §4.
 
-> **The name is a PLACEHOLDER — `<EXPLORER_NAME>`.** The operator approved building our own explorer
-> and is choosing its name now. Specify and build the **behaviour**; write the name as
-> `<EXPLORER_NAME>` and do **not** bake any name into **crate names, binary names, MCP server ids,
-> config keys, or docs** until the operator's pick lands. (This page uses `<EXPLORER_NAME>` for that
-> reason; the rollup of §6's gate is name-agnostic.)
+> **The name is ruled: `jackdaw`** (operator, `docs/operator-decisions.md`). A jackdaw is the corvid
+> that collects and caches — the name carries *"jack"* without being a compound, and *"gathers and
+> retrieves"* is the function, so the name holds up against the tool. **Fixed here so implementers
+> don't invent identifiers:**
+> - **crate** — **`crates/jackdaw`**, package name `jackdaw` (chosen over `jack-jackdaw`: the operator's
+>   point is that the name carries *jack* without being a compound, so the `jack-*` crate prefix is
+>   not forced here); **binary** — `jackdaw`;
+> - **built-in / MCP server id** — `jackdaw` (this is the id that must appear in the init message
+>   `mcp_servers`/`plugins`);
+> - **its own root config** — env var **`JACKDAW_ROOT`** (its own variable; never the third party's,
+>   and never the reference tree).
 
 ---
 
@@ -95,8 +101,8 @@ a tool whose job is to defeat Jack's own clean-room guard** — built from unlic
 about to reach testers. That is the one mistake that undoes the reason the rewrite exists (legal /
 open-source freedom).
 
-**Ruling: do not fork, vendor, copy or adapt the unlicensed package. Write our own explorer (name TBD,
-`<EXPLORER_NAME>`).** A gate
+**Ruling: do not fork, vendor, copy or adapt the unlicensed package. Write our own explorer —
+`jackdaw`.** A gate
 asserts the ruling mechanically: a grep for the third-party repo owner's handle (**recorded in #157**,
 not repeated in this shipped page) over the shipped tree must return **zero**.
 
@@ -107,14 +113,14 @@ not repeated in this shipped page) over the shipped tree must return **zero**.
 
 ---
 
-## 4. The explorer's refusal behaviour (the security-critical part)
+## 4. jackdaw's refusal behaviour (the security-critical part)
 
 The hard constraint is **what makes it safe to build our own**: its root is Jack's tree, and it must
 **refuse** any root that resolves inside the reference tree.
 
 **Required behaviour:**
 
-1. **Root** — the explorer's root comes from config (a flag or env var). The default is Jack's repo.
+1. **Root** — comes from config, `JACKDAW_ROOT` (or a `--root` flag). The default is Jack's repo.
 2. **Resolve, then check** — before serving anything, **canonicalize** the configured root (resolve
    `..`, follow symlinks) and compare it to the reference tree, **also canonicalized**. If the root
    **is** or is **inside** the reference tree → **refuse**, loudly, with a non-zero exit / explicit
@@ -132,7 +138,7 @@ The hard constraint is **what makes it safe to build our own**: its root is Jack
   normalized **and** unnormalized cases, both — so one env var cannot turn our own tool into the
   third-party one.
 
-> **Why this is a gate, not a nicety:** without the refusal, `<EXPLORER_NAME>` is one `CLAUDE_CODE_SRC_ROOT`
+> **Why this is a gate, not a nicety:** without the refusal, `jackdaw` is one misplaced `JACKDAW_ROOT`
 > away from being exactly the tool §3 rejects.
 
 ---
@@ -153,7 +159,7 @@ or (ii), or matching (iii), is **not** a bundle candidate.
 - `jack --output-format stream-json` shows all three in the init message's `mcp_servers`/`plugins` —
   **non-empty** (fixes the hardcoded `[]`; #155);
 - **Squire driven end-to-end** through Jack (one real tool call), not merely listed;
-- **`<EXPLORER_NAME>` refuses** a root inside the reference tree — paste the refusal;
+- **`jackdaw` refuses** a root inside the reference tree — paste the refusal;
 - `ops/publish-gate.sh` **green** on the export with all three bundled, and a grep for the
   third-party repo owner's handle (**recorded in #157**, not repeated here) over the shipped tree →
   **zero**;
