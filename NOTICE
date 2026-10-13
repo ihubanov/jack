@@ -16,6 +16,21 @@ with `cargo about generate` (or an equivalent tool) and ship it alongside this
 file. No third-party notice is reproduced inline here because the dependency set
 is pinned in `Cargo.lock` and changes over time.
 
+Bundled third-party executables
+-------------------------------
+Jack bundles two third-party executables, both under the Apache License, Version
+2.0 (http://www.apache.org/licenses/LICENSE-2.0). Under Apache-2.0 §4, this
+attribution travels with them:
+
+- **SAGE** (`sage-gui`) — Jack's own memory node (#147). Source:
+  https://github.com/l33tdawg/sage. Copyright its authors. Redistributing a SAGE
+  bundle publicly is subject to confirming the arrangement with its author (see
+  #147) — this notice satisfies the licence obligation, not that confirmation.
+- **Squire** — a built-in MCP server (#157). Source:
+  https://github.com/ihubanov/appium-mcp. Copyright its author.
+
+Each carries its own `LICENSE`; ship those files alongside the respective binary.
+
 Interoperability note
 ---------------------
 Jack speaks wire protocols implemented by other projects (the Anthropic Messages
