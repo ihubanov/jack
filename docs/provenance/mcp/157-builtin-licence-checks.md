@@ -1,0 +1,7 @@
+# Provenance — mcp — #157 built-in MCP ownership & licence checks
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-13 | **Squire is the operator's own work under a permissive licence** — `@sniffski/squire` 1.29.0, author `ihubanov`, `license: Apache-2.0`, and a `LICENSE` file is present — so bundling it with Jack is clean (carrying the Apache-2.0 §4(d) NOTICE obligation into Jack's `NOTICE`). | Read the Squire package's own `package.json` (`name`/`version`/`author`/`license`/`repository`) and confirmed a `LICENSE` file exists alongside it. Package metadata outside the reference tree — not the reference source. | `docs/spec/mcp/builtin-mcps.md` §2.1 | — |
+| 2026-10-13 | **The code explorer configured in claude-local is a third-party, unlicensed server whose configured root is the reference tree's `src`** — so bundling it would ship a tool whose job is to defeat Jack's own clean-room guard. | Read claude-local's local MCP config file (`mcpServers.claude-code-explorer` → env `CLAUDE_CODE_SRC_ROOT`). The config file, not the reference tree; no reference source read. | `docs/spec/mcp/builtin-mcps.md` §3 | — |
+| 2026-10-13 | **Jack's session init message hardcodes six empty capability lists** (`tools`, `mcp_servers`, `slash_commands`, `agents`, `skills`, `plugins`), so a client cannot tell "nothing configured" from "not implemented". | Read Jack's own source `crates/jack-tui/src/stream_json.rs` (the init-message struct fields). | `docs/spec/mcp/builtin-mcps.md` §1 | — |
