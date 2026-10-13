@@ -11,8 +11,10 @@ milestones.
 > operator"* and *"The operator placed all three in CORE"*. **Neither happened.** The 40-item list has
 > never been shown to the operator. The attribution is struck and the three items are back in
 > NEEDS-RULING where the body of this document already had them. Nothing here is settled until it is
-> in `docs/operator-decisions.md` without this warning. Every one
-of the 40 missing items is placed; nothing is left unplaced. This is now the declared surface.
+> in `docs/operator-decisions.md` without this warning.
+
+Every one of the 40 missing items is **placed**; nothing is left unsorted. It becomes the declared
+surface once ruled.
 
 ## The measured gap
 
