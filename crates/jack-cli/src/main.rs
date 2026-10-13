@@ -38,10 +38,10 @@ mod peer;
 #[cfg(feature = "live-transport")]
 mod turn;
 
-/// Resolve the model for a run (issue #127): the explicit `--model` wins, else the plan §4.4
-/// env chain `JACK_MODEL` → `CLAUDE_MODEL` → `ANTHROPIC_MODEL` (the vendor name is the documented
-/// legacy fallback), else the empty string (the adapter/gateway decides). Shared by the live
-/// `-p` turn and the interactive launch so the two paths cannot drift.
+/// Resolve the model for a run: the explicit `--model` wins, else `JACK_MODEL`, else the empty
+/// string (the adapter/gateway decides). The legacy `CLAUDE_MODEL` / `ANTHROPIC_MODEL` fallbacks
+/// were removed (#153 class 2). Shared by the live `-p` turn and the interactive launch so the two
+/// paths cannot drift.
 ///
 /// Gated on the features that actually run a live turn — with neither enabled it has no caller,
 /// and `cargo clippy -- -D warnings` refuses dead code.
@@ -442,8 +442,8 @@ async fn run(cli: Cli) -> ExitCode {
 }
 
 /// Resolve the CLI's session flags into a [`SessionPlan`], applying the observed error contract
-/// (spec session-store §6). The store's home is `JACK_CONFIG_DIR` → `CLAUDE_CONFIG_DIR` →
-/// `$HOME/.claude-local`; if no home can be resolved, a cwd-rooted store is used (the plan is
+/// (spec session-store §6). The store's home is `JACK_CONFIG_DIR` else `$HOME/.jack`; if no home
+/// can be resolved, a cwd-rooted store is used (the plan is
 /// still valid, it just cannot be persisted).
 fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -623,28 +623,31 @@ fn render_option(flag: &str) -> String {
 mod resolve_model_tests {
     use super::resolve_model;
 
-    /// Locks the plan §4.4 precedence for the model name (#127): explicit `--model` wins; else
-    /// `JACK_MODEL` → `CLAUDE_MODEL` → `ANTHROPIC_MODEL`; else empty. This unit test binary is the
-    /// ONLY place that touches these process-global vars, so it cannot race a sibling test.
+    /// Locks the model-name resolution: explicit `--model` wins; else `JACK_MODEL`; else empty.
+    /// The vendored `CLAUDE_MODEL` / `ANTHROPIC_MODEL` fallbacks are GONE (#153 class 2) — a
+    /// vendor env var must NOT resolve. This unit test binary is the ONLY place that touches these
+    /// process-global vars, so it cannot race a sibling test.
     #[test]
-    fn model_resolution_prefers_jack_then_falls_back_to_the_vendor_name() {
+    fn model_resolution_is_explicit_else_jack_only() {
         for k in ["JACK_MODEL", "CLAUDE_MODEL", "ANTHROPIC_MODEL"] {
             std::env::remove_var(k);
         }
         // explicit wins over everything.
         std::env::set_var("JACK_MODEL", "from-jack");
         assert_eq!(resolve_model(Some("explicit")), "explicit");
-        // JACK_MODEL primary.
+        // JACK_MODEL is the only env name.
         assert_eq!(resolve_model(None), "from-jack");
-        // CLAUDE_MODEL is the second fallback.
+        // A legacy vendor var must NOT resolve now (the fallback was removed).
         std::env::remove_var("JACK_MODEL");
         std::env::set_var("CLAUDE_MODEL", "from-claude");
-        assert_eq!(resolve_model(None), "from-claude");
-        // ANTHROPIC_MODEL is the documented LAST fallback.
-        std::env::remove_var("CLAUDE_MODEL");
         std::env::set_var("ANTHROPIC_MODEL", "from-anthropic");
-        assert_eq!(resolve_model(None), "from-anthropic");
+        assert_eq!(
+            resolve_model(None),
+            "",
+            "a legacy vendor var must not resolve"
+        );
         // nothing set → empty (the gateway decides).
+        std::env::remove_var("CLAUDE_MODEL");
         std::env::remove_var("ANTHROPIC_MODEL");
         assert_eq!(resolve_model(None), "");
     }

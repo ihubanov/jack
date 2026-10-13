@@ -1,8 +1,8 @@
 //! The **live HTTP transport** for [`AnthropicWire`](crate::AnthropicWire) (issue #27; plan §6.1).
 //!
 //! [`ReqwestTransport`] implements [`Transport`] over `reqwest` + `rustls`, so the adapter
-//! streams a real turn against the gateway at `JACK_BASE_URL` (the plan §4.4 chain; the legacy
-//! `ANTHROPIC_BASE_URL` still resolves — issue #127).
+//! streams a real turn against the gateway at `JACK_BASE_URL` (the legacy `ANTHROPIC_BASE_URL`
+//! fallback was removed — #153 class 2).
 //!
 //! ## Why a dedicated thread
 //!

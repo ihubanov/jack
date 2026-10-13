@@ -73,8 +73,9 @@ pub struct SessionInit {
     /// API-key source (reference shows `"none"`).
     #[serde(rename = "apiKeySource")]
     pub api_key_source: String,
-    /// Build version string (Jack's own `jack <ver>`).
-    pub claude_code_version: String,
+    /// Build version string (Jack's own `jack <ver>`). The status-JSON KEY is Jack's
+    /// (`jack_code_version`) — the vendored `claude_code_version` key was renamed (#153 class 5).
+    pub jack_code_version: String,
     /// Output style (reference shows `"default"`).
     pub output_style: String,
     /// Agent names, or `None` if the agent subsystem is absent.
@@ -111,7 +112,7 @@ impl SessionInit {
             permission_mode: "bypassPermissions".into(),
             slash_commands: None,
             api_key_source: "none".into(),
-            claude_code_version: format!("jack {}", env!("CARGO_PKG_VERSION")),
+            jack_code_version: format!("jack {}", env!("CARGO_PKG_VERSION")),
             output_style: "default".into(),
             agents: None,
             skills: None,
@@ -332,7 +333,7 @@ mod tests {
         "permissionMode",
         "slash_commands",
         "apiKeySource",
-        "claude_code_version",
+        "jack_code_version",
         "output_style",
         "agents",
         "skills",

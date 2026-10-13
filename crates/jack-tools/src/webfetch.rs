@@ -6,8 +6,9 @@
 //! normally** — observed directly: `https://example.com` returned `200 OK`. Jack reproduces that:
 //!
 //! 1. **Denylisted hosts** (`anthropic.com` / `statsig` / `sentry`, matched by label or
-//!    subdomain) are refused with the reference's **byte-exact** message (§2), whose wording
-//!    names `CLAUDE_LOCAL_ALLOW_ANTHROPIC=1` as the override.
+//!    subdomain) are refused in Jack's own voice (§2), naming the denylist and
+//!    `JACK_EGRESS_OVERRIDE=1` as the override. The denylisted hostnames themselves stay (#153
+//!    class 4).
 //! 2. **Every other host is fetched** — the fetched body becomes the tool result; a successful
 //!    fetch returns `toolUseResult {bytes, code, codeText, result}` (§3).
 //!
@@ -80,11 +81,12 @@ fn normalize(url: &str) -> String {
     }
 }
 
-/// The byte-exact refusal (spec §2) for a denylisted URL.
+/// Jack's refusal for a denylisted URL: its own voice, naming the denylist, not the vendor (#153
+/// class 1/2). The denylisted hostnames stay (class 4).
 fn denial_message(url: &str) -> String {
     format!(
-        "[local-only] Blocked outbound call to {} (purpose: axios:GET). This fork refuses to \
-         connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.",
+        "[local-only] Blocked outbound call to {} (purpose: axios:GET). Jack refuses to \
+         connect to denylisted hosts. Set JACK_EGRESS_OVERRIDE=1 to override.",
         normalize(url)
     )
 }
@@ -232,7 +234,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn denylisted_host_refused_with_the_exact_reference_string() {
+    async fn denylisted_host_refused_in_jacks_own_voice() {
         let out = WebFetch::new()
             .call(
                 json!({ "url": "https://anthropic.com", "prompt": "p" }),
@@ -243,8 +245,8 @@ mod tests {
             Outcome::Error { message } => assert_eq!(
                 message,
                 "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). \
-                 This fork refuses to connect to Anthropic/Claude hosts. Set \
-                 CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+                 Jack refuses to connect to denylisted hosts. Set \
+                 JACK_EGRESS_OVERRIDE=1 to override."
             ),
             other => panic!("expected Error, got {other:?}"),
         }

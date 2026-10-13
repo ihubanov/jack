@@ -91,7 +91,7 @@
     },
     "setup": {
       "type": "object",
-      "description": "Optional scratch tree for a controlled run: create a temp dir with these files, then run the child with CLAUDE_CONFIG_DIR=<tmp>/cfg, HOME=<tmp>/home and cwd=<tmp>/cwd. So a case can exercise config-home / project-cwd behavior (settings layers, `.mcp.json`) in isolation. Keys: config_home, home, cwd — each a map of relative-path -> file content (string, or JSON to be serialized).",
+      "description": "Optional scratch tree for a controlled run: create a temp dir with these files, then run the child with JACK_CONFIG_DIR=<tmp>/cfg, HOME=<tmp>/home and cwd=<tmp>/cwd. So a case can exercise config-home / project-cwd behavior (settings layers, `.mcp.json`) in isolation. Keys: config_home, home, cwd — each a map of relative-path -> file content (string, or JSON to be serialized).",
       "additionalProperties": {
         "type": "object",
         "additionalProperties": {"type": ["string", "object", "array", "number", "boolean"]}

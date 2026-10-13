@@ -163,13 +163,20 @@ A model tool call to `mcp__<server>__<tool>` is forwarded to the server stripped
 |---|---|
 | `name: "mcp__probe__probe_echo"` | `tools/call` with `params.name = "probe_echo"` |
 | `input: { "text": "hello-from-model" }` | `params.arguments = { "text": "hello-from-model" }` |
-| — | `params._meta = { "claudecode/toolUseId": "<tool_use id>", "progressToken": <n> }` |
+| — | `params._meta = { "jack/toolUseId": "<tool_use id>", "progressToken": <n> }` |
 
 The server's result `content` array is passed back to the model verbatim:
 `[{ "type": "text", "text": "echo:hello-from-model" }]`.
 
 **Observation:** fixture `mcp/bridging.json` (`call_translation`); the probe server logged the
 exact `tools/call` it received.
+
+**INTENTIONAL DIVERGENCE (#153 class 5, operator ruling 2026-10-13).** The reference's captured
+`_meta` key is `claudecode/toolUseId`; Jack emits `jack/toolUseId`. This is a deliberate interop
+break (Jack has no users yet). The capture `mcp/bridging.json` is EVIDENCE and is NOT edited; the
+divergence is declared in `mcp/bridging.meta.json`. An MCP server written against the reference
+that keys on `claudecode/toolUseId` will not find Jack's tool-use id; it must key on
+`jack/toolUseId`.
 
 ---
 

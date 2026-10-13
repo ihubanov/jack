@@ -133,10 +133,10 @@ impl Drop for Screen {
 
 /// The first-run diagnostic when the provider cannot be resolved (#128).
 ///
-/// Names **Jack's own** variable and shows the expected form. It deliberately does not present a
-/// vendor variable as the thing to set: a user who has never set `ANTHROPIC_*` cannot act on an
-/// instruction to set it. Only the endpoint-unset case gets this wording; any other resolution
-/// failure surfaces its own cause verbatim.
+/// Names **Jack's own** variable (`JACK_BASE_URL`) and shows the expected form. It never presents
+/// a vendor variable as the thing to set — Jack has no vendor env surface at all (#153 class 2).
+/// Only the endpoint-unset case gets this wording; any other resolution failure surfaces its own
+/// cause verbatim.
 fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
     match err {
         jack_provider::ProviderError::Unsupported(_) => concat!(

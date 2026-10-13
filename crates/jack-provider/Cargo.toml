@@ -13,8 +13,8 @@ description = "Jack's model-provider seam: the Provider trait, wire-neutral stre
 live-transport = ["dep:reqwest", "dep:tokio"]
 
 [dependencies]
-# The plan §4.4 env chain (`JACK_*` → `CLAUDE_*` → `ANTHROPIC_*`) for the base URL / API key
-# (#127). A dep-light leaf (serde only); adds no transport.
+# Jack's env names for the base URL / API key (`JACK_*` only — the legacy fallbacks were removed,
+# #153 class 2). A dep-light leaf (serde only); adds no transport.
 jack-config.workspace = true
 futures-core.workspace = true
 serde.workspace = true

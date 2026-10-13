@@ -4,21 +4,20 @@
 #   ops/first-set-gate.sh [--live]     dead-port probes against the REAL `jack` binary
 #   ops/first-set-gate.sh --self-test  prove the probes FAIL on a wrong binary (harness control)
 #
-# WHY THIS EXISTS. `jack_config::first_set` implemented the plan §4.4 chain (§4.4: `JACK_*` →
-# `CLAUDE_*` → `ANTHROPIC_*`) and was called by NOTHING (#127). The static half of #127 — "no
-# direct vendor env read in non-test src" — is enforced by `ops/anthropic-trace-gate.sh` (#130,
-# whose keep-list RATCHET forces this routing to land). THIS script covers the other half: does the
-# shipped binary, given only `JACK_BASE_URL`, actually target it? A gate only seen to pass is a
-# claim (plan §6.4.1), so every probe below must be shown FAILING first (see --self-test and the
-# MR evidence).
+# WHY THIS EXISTS. `jack_config::first_set` resolves Jack's own env names (plan §4.4). The static
+# half — "no direct vendor env read in non-test src" — is enforced by `ops/anthropic-trace-gate.sh`
+# (#130). THIS script covers the runtime half: does the shipped binary, given only `JACK_BASE_URL`,
+# actually target it — and NOT a legacy vendor name? A gate only seen to pass is a claim (plan
+# §6.4.1), so every probe below must be shown FAILING first (see --self-test and the MR evidence).
 #
 # HOW. No gateway is needed. Point the resolved base URL at a dead port; the real transport fails
 # and its error NAMES the URL, so the observed port proves which name the binary resolved.
-#   (1) only JACK_BASE_URL         → the primary is targeted;
-#   (2) only ANTHROPIC_BASE_URL    → the documented legacy fallback still resolves;
+#   (1) only JACK_BASE_URL         → the name is targeted;
+#   (2) only ANTHROPIC_BASE_URL    → NOT resolved (#153 class 2 removed the legacy fallback); the
+#                                    binary reports "no base URL set" and names NEITHER port;
 #   (3) both, JACK wins            → the failure control: if the binary ignored JACK, it would name
 #                                    the ANTHROPIC port instead, and probe 3 forbids it;
-#   (4) none set                   → the unset error names the JACK_ primary.
+#   (4) none set                   → the unset error names JACK_BASE_URL.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -55,8 +54,8 @@ run_live() {
   probe "only JACK_BASE_URL → targets it" \
     ":53991/v1/messages" "" \
     -u ANTHROPIC_BASE_URL -u CLAUDE_BASE_URL JACK_BASE_URL=http://127.0.0.1:53991 || fails=$((fails+1))
-  probe "only ANTHROPIC_BASE_URL → legacy still resolves" \
-    ":53992/v1/messages" "" \
+  probe "only ANTHROPIC_BASE_URL → NOT resolved (legacy removed)" \
+    "no base URL set" ":53992/" \
     -u JACK_BASE_URL -u CLAUDE_BASE_URL ANTHROPIC_BASE_URL=http://127.0.0.1:53992 || fails=$((fails+1))
   probe "JACK_BASE_URL wins over ANTHROPIC_BASE_URL" \
     ":53993/v1/messages" ":53994/" \

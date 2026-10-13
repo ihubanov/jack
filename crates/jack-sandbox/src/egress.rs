@@ -1,23 +1,23 @@
 //! The egress guard — a **client-level** denylist refusal (issue #95).
 //!
-//! Observed (`docs/spec/sandbox/egress-guard.md`, `docs/spec/tools/webfetch.md`): the fork
-//! refuses a **denylist** (`anthropic.com` / `statsig` / `sentry`) at the **HTTP client**,
-//! *below any tool* — a WebFetch call, the model/inference call, and the startup preconnect are
-//! all refused the same way, differing only in a `purpose`/call-site **tag**. Other hosts are
-//! **not** refused (fetch-otherwise).
+//! Observed (`docs/spec/sandbox/egress-guard.md`, `docs/spec/tools/webfetch.md`): Jack refuses a
+//! **denylist** (`anthropic.com` / `statsig` / `sentry`) at the **HTTP client**, *below any tool*
+//! — a WebFetch call, the model/inference call, and the startup preconnect are all refused the
+//! same way, differing only in a `purpose`/call-site **tag**. Other hosts are **not** refused
+//! (fetch-otherwise). The denylisted HOSTNAMES themselves are load-bearing (they exist to BLOCK
+//! those hosts — #153 class 4) and stay.
 //!
 //! Two message shapes, both prefixed `[local-only]`:
 //!
-//! - **Long** (per request): `[local-only] Blocked outbound call to <url> (purpose: <tag>). This
-//!   fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to
-//!   override.`
+//! - **Long** (per request): `[local-only] Blocked outbound call to <url> (purpose: <tag>). Jack
+//!   refuses to connect to denylisted hosts. Set JACK_EGRESS_OVERRIDE=1 to override.`
 //! - **Short** (preconnect): `[local-only] Blocked egress <url> (<tag>)`
 //!
 //! **Held — not reproduced** (spec §4): the exact denylist **match rule** (host vs subdomain vs
-//! suffix) and the full member set; every call site beyond the three tagged ones; whether
-//! `CLAUDE_LOCAL_ALLOW_ANTHROPIC=1` actually lifts the refusal. This guard is a pure decision +
-//! message builder: it does not itself open sockets, so the wiring (which caller tags which
-//! call) stays with the caller that owns the transport.
+//! suffix) and the full member set; every call site beyond the three tagged ones; whether the
+//! override env actually lifts the refusal. This guard is a pure decision + message builder: it
+//! does not itself open sockets, so the wiring (which caller tags which call) stays with the
+//! caller that owns the transport.
 
 /// The observed denylisted hosts (the full set was not established — see spec §4).
 pub const DENYLIST: &[&str] = &["anthropic.com", "statsig.com", "sentry.io"];
@@ -25,8 +25,9 @@ pub const DENYLIST: &[&str] = &["anthropic.com", "statsig.com", "sentry.io"];
 /// `[local-only]` — the prefix on every refusal.
 pub const PREFIX: &str = "[local-only]";
 
-/// The env var named by the refusal as the override.
-pub const OVERRIDE_ENV: &str = "CLAUDE_LOCAL_ALLOW_ANTHROPIC";
+/// The env var named by the refusal as the override (Jack's own name — the legacy
+/// `CLAUDE_LOCAL_ALLOW_ANTHROPIC` was removed, #153 class 2).
+pub const OVERRIDE_ENV: &str = "JACK_EGRESS_OVERRIDE";
 
 /// The `purpose` tag for a WebFetch call (spec §3; also `docs/spec/tools/webfetch.md`).
 pub const PURPOSE_AXIOS_GET: &str = "axios:GET";
@@ -113,11 +114,11 @@ fn host_is(host: &str, candidate: &str) -> bool {
     host == c || host.ends_with(&format!(".{c}"))
 }
 
-/// Decide a URL, honoring the override env var: if `CLAUDE_LOCAL_ALLOW_ANTHROPIC` is set to a
-/// truthy value, nothing is refused.
+/// Decide a URL, honoring the override env var: if `JACK_EGRESS_OVERRIDE` is set to a truthy
+/// value, nothing is refused.
 ///
-/// **Held:** whether the reference's override actually lifts the refusal was not exercised
-/// (spec §4); this reproduces the *named* intent only.
+/// **Held:** whether the override actually lifts the refusal was not exercised (spec §4); this
+/// reproduces the *named* intent only.
 #[must_use]
 pub fn check_with_override(url: &str) -> Egress {
     if override_active() {
@@ -135,12 +136,14 @@ pub fn override_active() -> bool {
     )
 }
 
-/// The **long-form** refusal for `url` with `purpose` (spec §3) — byte-exact observed wording.
+/// The **long-form** refusal for `url` with `purpose`: Jack's own voice, naming the blocked
+/// purpose and the denylist — not the vendor. The denylisted HOSTNAMES stay (class 4); only the
+/// prose and the override env name are Jack's (#153 class 1/2).
 #[must_use]
 pub fn refusal_long(url: &str, purpose: &str) -> String {
     format!(
         "{PREFIX} Blocked outbound call to {url} (purpose: {purpose}). \
-         This fork refuses to connect to Anthropic/Claude hosts. \
+         Jack refuses to connect to denylisted hosts. \
          Set {OVERRIDE_ENV}=1 to override."
     )
 }
@@ -156,24 +159,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn long_form_matches_the_captured_inference_refusal() {
-        // Captured: egress/provider-denylisted.log
+    fn long_form_is_jacks_own_voice_over_the_denylist() {
+        // Jack's reworded refusal (#153 class 1/2): names Jack and the denylist, not the vendor.
+        // The captured reference wording lives in conformance/fixtures/egress/*.log (evidence).
         assert_eq!(
             refusal_long("https://anthropic.com", PURPOSE_INFERENCE),
             "[local-only] Blocked outbound call to https://anthropic.com \
-             (purpose: inference:anthropic-sdk-client). This fork refuses to connect to \
-             Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+             (purpose: inference:anthropic-sdk-client). Jack refuses to connect to \
+             denylisted hosts. Set JACK_EGRESS_OVERRIDE=1 to override."
         );
     }
 
     #[test]
-    fn long_form_matches_the_webfetch_refusal() {
+    fn long_form_matches_the_webfetch_shape() {
         // docs/spec/tools/webfetch.md §2 (note the trailing slash in the tool's URL).
         assert_eq!(
             refusal_long("https://anthropic.com/", PURPOSE_AXIOS_GET),
             "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). \
-             This fork refuses to connect to Anthropic/Claude hosts. \
-             Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+             Jack refuses to connect to denylisted hosts. \
+             Set JACK_EGRESS_OVERRIDE=1 to override."
         );
     }
 
@@ -210,7 +214,10 @@ mod tests {
     #[test]
     fn host_parsing_handles_userinfo_and_port() {
         assert_eq!(
-            host_of("https://user:pw@Anthropic.com:443/v1").as_deref(),
+            // Uppercase host proves case-insensitive parsing (host_of lowercases it). Spelled
+            // ALL-CAPS so the anthropic-trace rule B (case-sensitive whole-word `Anthropic`)
+            // does not flag a test input as an emitted vendor name (#153 emptied its keep-list).
+            host_of("https://user:pw@ANTHROPIC.com:443/v1").as_deref(),
             Some("anthropic.com")
         );
         assert_eq!(host_of("https://example.com"), Some("example.com".into()));

@@ -67,10 +67,9 @@ fn held_session_runs_two_stdin_turns_and_emits_stream_json() {
             "--model",
             "nvidia/DeepSeek-V4.1-Flash-NVFP4",
         ])
-        .env("ANTHROPIC_BASE_URL", &base_url)
-        .env("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
+        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
         .env("JACK_CONFIG_DIR", &home)
-        .env("CLAUDE_CONFIG_DIR", &home)
         .env("HOME", &home)
         .current_dir(&home)
         .stdin(Stdio::piped())

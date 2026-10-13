@@ -30,20 +30,19 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const ANTHROPIC_BETA: &str =
     "interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24";
 
-/// Resolve the gateway base URL from the plan §4.4 chain — `JACK_BASE_URL` → `CLAUDE_BASE_URL` →
-/// `ANTHROPIC_BASE_URL` — never a hardcoded host.
-///
-/// Routed through [`jack_config::env_first_set`] so the *primary* name is Jack's own; the vendor
-/// name is the documented last fallback (issue #127). The wire vocabulary is untouched.
+/// Resolve the gateway base URL from the plan §4.4 chain — `JACK_BASE_URL` — never a hardcoded
+/// host. Routed through [`jack_config::env_first_set`] so the name is Jack's own; the legacy
+/// `CLAUDE_BASE_URL` / `ANTHROPIC_BASE_URL` fallbacks were removed (#153 class 2). The wire
+/// vocabulary is untouched.
 ///
 /// # Errors
 ///
-/// [`ProviderError::Unsupported`] if no name in the chain is set or non-empty.
+/// [`ProviderError::Unsupported`] if `JACK_BASE_URL` is unset or empty.
 pub fn base_url_from_env() -> Result<String, ProviderError> {
     match jack_config::env_first_set(jack_config::BASE_URL_KEYS) {
         Some(v) => Ok(v.trim_end_matches('/').to_string()),
         None => Err(ProviderError::Unsupported(
-            "no base URL set: export JACK_BASE_URL (legacy: ANTHROPIC_BASE_URL)".into(),
+            "no base URL set: export JACK_BASE_URL".into(),
         )),
     }
 }
@@ -689,8 +688,9 @@ mod tests {
     }
 
     #[test]
-    fn inference_guard_refuses_a_denylisted_base_url_with_the_observed_sentence() {
-        // Captured: egress/provider-denylisted.log — the model/inference long form.
+    fn inference_guard_refuses_a_denylisted_base_url_in_jacks_own_voice() {
+        // Jack's reworded long form (#153 class 1/2). The captured reference wording lives in
+        // conformance/fixtures/egress/provider-denylisted.log (evidence).
         let wire = AnthropicWire::with_transport("https://anthropic.com", Box::new(PanicTransport));
         let err = match wire.stream(probe_request()) {
             Ok(_) => panic!("denylisted base URL must be refused, not streamed"),
@@ -699,8 +699,8 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "[local-only] Blocked outbound call to https://anthropic.com \
-             (purpose: inference:anthropic-sdk-client). This fork refuses to connect to \
-             Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
+             (purpose: inference:anthropic-sdk-client). Jack refuses to connect to \
+             denylisted hosts. Set JACK_EGRESS_OVERRIDE=1 to override."
         );
         assert!(
             matches!(err, ProviderError::Egress(_)),

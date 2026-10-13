@@ -11,16 +11,16 @@
 //! 1. the startup preconnect short form `[local-only] Blocked egress <url> (apiPreconnect:HEAD)`,
 //!    then
 //! 2. the inference long form `[local-only] Blocked outbound call to <url>
-//!    (purpose: inference:anthropic-sdk-client). This fork refuses to connect to Anthropic/Claude
-//!    hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.`
+//!    (purpose: inference:anthropic-sdk-client). Jack refuses to connect to denylisted hosts. Set
+//!    JACK_EGRESS_OVERRIDE=1 to override.`
 //!
 //! An allowed host is **not** refused (fetch-otherwise; `provider-allowed.log`). The guard opens
 //! no socket, so the refusal happens before the request is encoded or sent.
 //!
 //! **Held — not reproduced** (spec §4): the override's actual effect. Jack calls the pure
 //! [`jack_sandbox::egress::check`] decision, which refuses the denylist regardless of
-//! `CLAUDE_LOCAL_ALLOW_ANTHROPIC`; the override was never observed to *lift* a refusal, so it is
-//! not inferred here.
+//! `JACK_EGRESS_OVERRIDE`; the override was never observed to *lift* a refusal, so it is not
+//! inferred here.
 
 use crate::ProviderError;
 use jack_sandbox::egress;

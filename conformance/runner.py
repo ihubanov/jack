@@ -434,7 +434,9 @@ def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, l
                 p = base / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(content if isinstance(content, str) else json.dumps(content))
-        env["CLAUDE_CONFIG_DIR"] = str(dirs["config_home"])
+        # Jack resolves its config home from JACK_CONFIG_DIR (the only name; #153 class 2). The
+        # scratch tree points it here so a case can exercise config-home behavior in isolation.
+        env["JACK_CONFIG_DIR"] = str(dirs["config_home"])
         env["HOME"] = str(dirs["home"])
         cwd = str(dirs["cwd"])
 

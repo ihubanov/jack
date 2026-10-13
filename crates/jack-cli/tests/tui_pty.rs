@@ -275,11 +275,10 @@ impl Session {
 
         if pid == 0 {
             std::env::set_var("TERM", "xterm-256color");
-            std::env::set_var("ANTHROPIC_BASE_URL", base_url);
-            std::env::set_var("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4");
-            std::env::set_var("ANTHROPIC_AUTH_TOKEN", "placeholder");
+            std::env::set_var("JACK_BASE_URL", base_url);
+            std::env::set_var("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4");
+            std::env::set_var("JACK_API_KEY", "placeholder");
             std::env::set_var("JACK_CONFIG_DIR", home);
-            std::env::set_var("CLAUDE_CONFIG_DIR", home);
             std::env::set_var("HOME", home);
             let script = format!(
                 "i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \

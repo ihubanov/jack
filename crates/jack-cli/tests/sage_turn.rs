@@ -148,10 +148,9 @@ fn a_turn_calling_remember_fact_feeds_back_the_staging_result() {
             "test-model",
             &format!("Use the remember_fact tool to record exactly: \"{fact}\""),
         ])
-        .env("ANTHROPIC_BASE_URL", &base_url)
-        .env("ANTHROPIC_MODEL", "test-model")
+        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_MODEL", "test-model")
         .env("JACK_CONFIG_DIR", &home)
-        .env("CLAUDE_CONFIG_DIR", &home)
         .env("HOME", &home)
         .current_dir(&home)
         .output()

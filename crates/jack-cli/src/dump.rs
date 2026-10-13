@@ -11,8 +11,8 @@
 //!
 //! * `--dump-config <key>` resolves a top-level settings key through the **established**
 //!   precedence (`docs/spec/config/config-resolution.md` §2.1), highest first: `--settings` (CLI),
-//!   then **local** (`<cwd>/.claude-local/settings.local.json`), then **project**
-//!   (`<cwd>/.claude-local/settings.json`), then **user** (`<config-home>/settings.json`). The
+//!   then **local** (`<cwd>/.jack/settings.local.json`), then **project**
+//!   (`<cwd>/.jack/settings.json`), then **user** (`<config-home>/settings.json`). The
 //!   resolved value is printed as a **bare string** (no JSON quoting) followed by a newline — the
 //!   fixture compares stdout exactly. The **managed** layer's position is *not* established (§2.1)
 //!   and is deliberately not consulted.
@@ -21,10 +21,9 @@
 //!   `name → {command,args} | {type,url}` map declared in `.mcp.json`-style files, in
 //!   `settings.json`, and via `--mcp-config`). Full discovery **precedence** across sources is
 //!   pending jack-spec #58; the ordering below is provisional and flagged as a gap.
-//! * `--dump-skills [--json]` accounts skills per load layer from the **observed** paths
-//!   (`docs/spec/agents/skills-subagents-teams.md` §1.1): managed
-//!   `/etc/claude-code/.claude-local/skills`, user `<config-home>/skills`, project
-//!   `<cwd>/.claude-local/skills`. A *skill* is a directory directly under a layer's `skills/`
+//! * `--dump-skills [--json]` accounts skills per load layer from Jack's own paths: managed
+//!   `/etc/jack/skills`, user `<config-home>/skills`, project
+//!   `<cwd>/.jack/skills`. A *skill* is a directory directly under a layer's `skills/`
 //!   (name = its directory name). The #67 skill loader's validation/conditional gating is a
 //!   separate seam; this surface reports directory accounting only.
 //! * `--dump-hooks [--json]` flattens the `hooks` block (schema in
@@ -308,7 +307,11 @@ pub fn dump_skills(json_out: bool) -> ExitCode {
     };
     let managed = skill_names(&jack_config::managed_content_dir().join("skills"));
     let user = skill_names(&ctx.config_home.join("skills"));
-    let project = skill_names(&ctx.cwd.join(".claude-local").join("skills"));
+    let project = skill_names(
+        &ctx.cwd
+            .join(jack_config::PROJECT_SETTINGS_DIR)
+            .join("skills"),
+    );
 
     let value = json!({
         "managed": managed,
