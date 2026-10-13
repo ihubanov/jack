@@ -128,9 +128,28 @@ one of them would break the product.** Measured on the shipped binary (`99043004
 required HTTP header and a security denylist, and the result still compiles. The gate therefore has
 to assert those strings are **present**, not absent — the inverse of the rest of the scrub.
 
-**Reserved to the operator, not decided here:** `claudecode/toolUseId` (the MCP `_meta` key) and
-`claude_code_version` (in the status JSON). These are **external compatibility** surfaces — an MCP
-server or a downstream tool may key on them. Renaming is an interop break, not a rename.
+**The two reserved keys are now RULED IN — scrub them too (operator, 2026-10-13: *"yes scrub those
+too"*).** `claudecode/toolUseId` (the MCP `_meta` key) and `claude_code_version` (the status-JSON
+key). Both are **external compatibility** surfaces, so this is an interop break taken deliberately:
+an MCP server written against the reference may read that `_meta` key, and anything parsing Jack's
+stream-JSON reads that field name. Jack has no users yet, which is exactly why now is the moment and
+not later. Note `stream_json.rs:106` already emits the **value** `"jack <version>"` — only the key
+was still vendored.
+
+**The renames have a tail, and getting it wrong destroys evidence rather than code.** Three kinds of
+file mention these keys and they must be treated differently:
+
+| file kind | example | what happens to it |
+|---|---|---|
+| **Jack's emitted code** | `crates/jack-mcp/src/lib.rs:268`, `crates/jack-tui/src/stream_json.rs:69,327` | **rename** — this is the scrub |
+| **Captured reference fixtures** | `conformance/fixtures/mcp/bridging.json:19` | **DO NOT EDIT.** It is a capture of the reference's wire traffic. Editing it to match Jack turns evidence into a tautology — the fixture would then "prove" whatever Jack does |
+| **Provenance rows** | `docs/provenance/mcp.md:11,14`, `docs/provenance/mcp/000-legacy.md` | **DO NOT EDIT.** Each row records *what was observed of the reference*. Rewriting one falsifies an observation |
+
+**So the rename forces a declared conformance divergence**, the same mechanism `--no-guardrails`
+needed: Jack emits `jack/toolUseId`, the captured fixture still says `claudecode/toolUseId`, and the
+conformance case must be marked as an **intentional divergence with a reason** — exactly what
+`conformance/fixtures/core/cli-help.meta.json` does. Without that mechanism the scrub either turns
+the conformance suite red or, far worse, someone makes it green by editing the capture.
 
 ### #112 is PARKED, not pending — 2026-10-12
 
