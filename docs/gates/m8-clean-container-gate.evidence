@@ -11,36 +11,30 @@
 # INDETERMINATE, not STALE). So name a commit that is an ancestor of the branch — NOT a later main
 # tip the branch predates (which superseded a wrong "STALE" verdict in the first cut of #123's fix).
 #
-gate_sha: 5756aeeb10f666a780e0ada32837355e106fe99d
-artifact: jack-v0.1.0-gd1141df-linux-x64.tar.gz
-artifact_sha256: 8e9a9e5cfe6ab7f422659e7890e4b8f7bfb8b1ed9225f4aa03fb5a7acfccc289
-artifact_source_sha: d1141df14cdba7df71a7d0cbcce325d8c2bc072f
+gate_sha: 5810910c58ecad36ada2959555ffe7a103464f16
+artifact: jack-v0.2.0-gb183b3e-linux-x64.tar.gz
+artifact_sha256: 91e8b83b191c6ceca48a0f2c70845b7c9a5f3aecbfbdebf9de338c2010610260
+artifact_source_sha: b183b3e71464f659905034dea96f0fecfc3603db
 container_image: debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
-gate_runner_sha: 3f8cfd92b860138b44b95d7411b3f5c7a58cf151
-nonce: M8-d9e97a5f6b42
+gate_runner_sha: 5810910c58ecad36ada2959555ffe7a103464f16
+nonce: M8-d1cb9fe59592
 # Notes (why this PASS is honest):
-# - Taken under the FIXED A5 (#122 / !213): the response is the nonce ALONE — out/turn.txt is the
-#   16-byte nonce, not a prompt echo — so this verdict is NOT licensable by the retired containment
-#   assertion that #97/#121 rested on.
-# - gate_sha names THIS BRANCH's tip (159c7a0, the #117 "declare the PLAIN floor 1.86" commit), a
-#   DESCENDANT of BOTH surface changes: the floor change (Cargo.toml) AND the licence (licensing +
-#   Cargo.toml, d7e5b44, merged on main). So axis 1 is covered by commits the branch contains. The
-#   gate runner is unchanged (3f8cfd9), so axis 2 holds.
-# - The artifact's compiled inputs are UNCHANGED: licence and rust-version are METADATA, not compiled,
-#   so the run's binary equals what this tree ships. The PASS is re-taken (new nonce above) rather
-#   than assumed from the prior run.
-# - 2026-10-12 (#139) — PROVISIONAL, NOT EXEMPT. A prior note here claimed an "OPERATOR RULING"
-#   exempting a version-string-only bump; **that attribution was fabricated** (a role-session commit
-#   with no operator quote, contradicted by the operator's own #139 dispatch: "re-run now"). It has
-#   been struck. THE TRUTH: #139 raised `[workspace.package].version` 0.1.0 → 0.2.0 and made
-#   ops/release.sh derive the artifact name, so the release surface moved (axis 1). `gate_sha` was
-#   advanced to the #139 commit (5756aee) with NO re-run, so this PASS is **STALE / PROVISIONAL** —
-#   the `m8-gate-staleness` fire that #139 tripped was CORRECT.
-#   HONEST LIMIT: the artifact fields above describe the LAST ACTUAL container run (the v0.1.0
-#   artifact). The version IS compiled into the binary (`jack --version`, the stream-json
-#   `claude_code_version`), so the 0.2.0 bytes DIFFER — there is NO metadata precedent to exempt
-#   this (the licence/rust-version precedent covers non-compiled metadata only).
-#   FIX (operator-directed, "re-run now"): build a v0.2.0 artifact in CI, run
-#   `ops/m8-clean-container-gate.sh --artifact <fresh tarball>` against it, and record the REAL
-#   nonce/artifact fields here. Until then this evidence is not a PASS.
-
+# - 2026-10-13 (#181): a GENUINE re-run, not a re-taken or exempted one. A fresh **v0.2.0** artifact
+#   (`jack-v0.2.0-gb183b3e-…`, built by the CI `build` job 23374 on `main` @ b183b3e7 — NOT built on
+#   the laptop) was installed inside the pinned container, its binary ran (`jack --version` →
+#   `jack 0.2.0`), the one real `-p` turn executed, and the response was the fresh nonce ALONE
+#   (A5). This is the first run against a 0.2.0 artifact.
+# - It was UNRUNNABLE, not merely stale, before this: the gate carried `ANTHROPIC_BASE_URL` into the
+#   container, but #153 deleted the `ANTHROPIC_*` fallbacks (`BASE_URL_KEYS = ["JACK_BASE_URL"]`),
+#   so the turn failed with "no base URL set" on any 0.2.0 artifact. The runner now hands the
+#   container `JACK_BASE_URL` (`ENDPOINT_VARS` / the env args / the in-container guard) — the name
+#   the BINARY reads — and the self-test gains the discriminator it lacked: the DELETED vendor name
+#   must NOT satisfy the endpoint. That is why the prior evidence stayed pinned to a 0.1.0 tarball.
+# - The prior note (2026-10-12) recorded a PROVISIONAL/stale state: a fabricated "operator ruling"
+#   had advanced `gate_sha` with NO re-run. That attribution was struck (it was never the operator's;
+#   the operator's own #139 dispatch said "re-run now"). This entry is the re-run it called for, so
+#   the PROVISIONAL state is now RESOLVED BY EVIDENCE.
+# - `gate_sha` (5810910) is a descendant of BOTH axes on this branch: the newest release-surface
+#   change (5756aee, the #139 version single-sourcing) and the newest gate-runner change (5810910,
+#   the #181 endpoint fix). The gate runner and the evidence therefore agree on the assertion that
+#   produced this verdict.
