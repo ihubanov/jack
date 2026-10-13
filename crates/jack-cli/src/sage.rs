@@ -354,29 +354,10 @@ impl SageSurface {
 
     /// The surface used for a live session / the record tool: live when configured, staging
     /// otherwise, and a loud broken surface when the configuration is invalid.
-    ///
-    /// #185/#147: if the node could not be reached or started, that is announced **loudly on
-    /// stderr at startup** — a silently-absent brain is the same class of defect as a board that
-    /// silently reads empty. The board/recall will then fail at call time too, but the operator
-    /// learns about it when the session opens, not from a board that reads empty.
     pub(crate) fn for_session() -> Self {
         match Self::from_env() {
-            Ok(surface) => {
-                if let TransportMode::Broken(err) = &surface.beast.client().transport().mode {
-                    eprintln!(
-                        "warning: SAGE node unavailable — {err}. The SAGE board and recall will \
-                         fail loudly; they will NOT read as empty."
-                    );
-                }
-                surface
-            }
-            Err(err) => {
-                eprintln!(
-                    "warning: SAGE configuration error — {err}. The SAGE board and recall will \
-                     fail loudly; they will NOT read as empty."
-                );
-                Self::broken(err)
-            }
+            Ok(surface) => surface,
+            Err(err) => Self::broken(err),
         }
     }
 
@@ -672,6 +653,28 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
     }
 }
 
+/// A loud startup notice when SAGE cannot reach its node (#185/#147): an absent brain is announced
+/// at session start — **on the ordinary screen, before any terminal takeover** — instead of being
+/// deferred to a board that would read empty. `None` when the session surface is live.
+///
+/// Callers print this themselves (the interactive TUI prints it before entering the alternate
+/// screen; stderr written after the TUI owns the terminal would corrupt the composer).
+pub(crate) fn startup_notice() -> Option<String> {
+    match SageSurface::from_env() {
+        Ok(surface) => match &surface.beast.client().transport().mode {
+            TransportMode::Broken(err) => Some(format!(
+                "warning: SAGE node unavailable — {err}. The SAGE board and recall will fail \
+                 loudly; they will NOT read as empty."
+            )),
+            _ => None,
+        },
+        Err(err) => Some(format!(
+            "warning: SAGE configuration error — {err}. The SAGE board and recall will fail loudly; \
+             they will NOT read as empty."
+        )),
+    }
+}
+
 /// The `--sage-board` probe (#140, re-aimed by #185): run all four kanban tools through the
 /// **same** registered `Tool` surface the live turn advertises, and report whether the board
 /// **told the truth** — i.e. no kanban tool returned `ok` while no node was reachable. An absent
@@ -681,6 +684,10 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
 /// Returns the raw per-step records and whether the board stayed honest. With no node (CI), every
 /// kanban step must be a loud error → `honest == true`.
 pub(crate) async fn board_roundtrip() -> (Vec<Value>, bool) {
+    // On a diagnostic surface stdout carries the steps, so the startup notice goes to stderr.
+    if let Some(notice) = startup_notice() {
+        eprintln!("{notice}");
+    }
     let surface = SageSurface::for_session();
     let live = surface.is_live();
     let mut set = ToolSet::new();

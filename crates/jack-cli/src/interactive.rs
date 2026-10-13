@@ -185,6 +185,13 @@ pub async fn run_interactive(
         }
     };
 
+    // 1b. Announce an absent/unstartable SAGE node (#185/#147) on the ORDINARY screen, before the
+    //     TUI takes over — a silently-absent brain is the same class of defect as a board that
+    //     reads empty, and stderr written after the screen grab would corrupt the composer.
+    if let Some(notice) = crate::sage::startup_notice() {
+        eprintln!("{notice}");
+    }
+
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.
     let _screen = match Screen::enter() {

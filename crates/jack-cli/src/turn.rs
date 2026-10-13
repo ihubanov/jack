@@ -367,6 +367,12 @@ async fn prepare(
         ExitCode::from(1)
     })?);
 
+    // #185/#147: announce an absent/unstartable SAGE node at session start (there is no terminal
+    // takeover on the `-p` path, so stderr is safe here).
+    if let Some(notice) = crate::sage::startup_notice() {
+        eprintln!("{notice}");
+    }
+
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     // The config home is resolved before the tool runners because the teammate bus
