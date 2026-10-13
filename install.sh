@@ -172,6 +172,25 @@ DESTDIR="$PREFIX/bin"
 mkdir -p "$DESTDIR" || die "cannot create $DESTDIR"
 install -m 0755 "$BINARY" "$DESTDIR/$PROG" || die "failed to install to $DESTDIR/$PROG"
 
+# --- 2b. Jack's own SAGE node (optional bundle, #147) ---------------------------------
+# Jack starts its OWN SAGE node for its brain (#147). If a `sage-gui` was shipped alongside the
+# artifact, install it too (found via PATH or JACK_SAGE_BIN). Absent, Jack stays LOUD-broken
+# (never a silent empty store) until a node binary is supplied.
+SAGE_SRC=""
+if [ -n "${JACK_SAGE_BIN:-}" ] && [ -x "$JACK_SAGE_BIN" ]; then
+    SAGE_SRC="$JACK_SAGE_BIN"
+elif [ -n "$SRCDIR" ] && [ -x "$SRCDIR/sage-gui" ]; then
+    SAGE_SRC="$SRCDIR/sage-gui"
+elif [ -n "${TMP:-}" ] && [ -x "$TMP/unpacked/sage-gui" ]; then
+    SAGE_SRC="$TMP/unpacked/sage-gui"
+fi
+if [ -n "$SAGE_SRC" ]; then
+    install -m 0755 "$SAGE_SRC" "$DESTDIR/sage-gui" || die "failed to install sage-gui to $DESTDIR/sage-gui"
+    say "$PROG install: installed the bundled SAGE node (sage-gui) to $DESTDIR/sage-gui"
+else
+    say "$PROG install: no SAGE node bundled — Jack starts its own node only if sage-gui is on PATH or JACK_SAGE_BIN is set; otherwise SAGE recall reports a loud error (never an empty store)."
+fi
+
 # --- 3. verify it runs (no toolchain needed) ------------------------------------------
 VER=$("$DESTDIR/$PROG" --version 2>/dev/null) || die "installed binary failed to run: $DESTDIR/$PROG"
 say "$PROG install: installed $VER to $DESTDIR/$PROG"

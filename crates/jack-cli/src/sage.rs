@@ -520,7 +520,8 @@ impl SageSurface {
     }
 
     /// Build the surface over the **live** SAGE wire when `SAGE_API_URL` is configured; otherwise
-    /// the offline staging transport (a session with no SAGE keeps the broken-not-empty signal).
+    /// use **Jack's own** SAGE node — attach if it is listening, else start it (#147) — and fall
+    /// back to a loud broken surface when even that is unavailable.
     ///
     /// # Errors
     ///
@@ -528,7 +529,37 @@ impl SageSurface {
     pub(crate) fn from_env() -> Result<Self, SageError> {
         let transport = match HttpSageTransport::from_env()? {
             Some(live) => CliTransport::new(TransportMode::Live(live)),
-            None => CliTransport::new(TransportMode::Staging(StagingTransport::default())),
+            None => {
+                // No explicit `SAGE_API_URL`: use Jack's OWN node. This can never attach to
+                // another project's brain — `sage_node` probes only Jack's own address and
+                // requires Jack's own sentinel (see `sage_node`).
+                match crate::sage_node::ensure() {
+                    Ok(url) => {
+                        // Point the existing transport at Jack's own node (and key) for this
+                        // process only; no global config is written.
+                        std::env::set_var("SAGE_API_URL", &url);
+                        let key_unset = std::env::var("SAGE_AGENT_KEY")
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true);
+                        if key_unset {
+                            if let Some(key) = crate::sage_node::agent_key_path() {
+                                std::env::set_var("SAGE_AGENT_KEY", key);
+                            }
+                        }
+                        match HttpSageTransport::from_env()? {
+                            Some(live) => CliTransport::new(TransportMode::Live(live)),
+                            None => CliTransport::new(TransportMode::Staging(
+                                StagingTransport::default(),
+                            )),
+                        }
+                    }
+                    // Node unreachable/unstartable: keep the **loud** broken signal — an absent
+                    // brain must never read as a silent empty store.
+                    Err(reason) => {
+                        CliTransport::new(TransportMode::Broken(SageError::Transport(reason)))
+                    }
+                }
+            }
         };
         Ok(Self::wrap(transport))
     }

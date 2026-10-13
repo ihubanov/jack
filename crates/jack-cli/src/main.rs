@@ -30,6 +30,8 @@ mod dump;
 // The beast/SAGE surface (#103): the observed `remember_fact` record tool + the recall surface,
 // both over jack-beast's client seam (#93).
 mod sage;
+// Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
+mod sage_node;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
