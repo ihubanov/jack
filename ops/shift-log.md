@@ -5818,3 +5818,45 @@ main; no job invokes it) and GitHub is still at seed `7535845` "Initial import �
 commits behind. #153 and #173 remain open after their merges — not re-read to decide whether that
 is deliberate scope or bookkeeping. 19 of 35 open issues carry no milestone. The installed 0.2.0's
 two TUI failures are still untested for pty geometry vs regression. `scaffold` still unexamined.
+
+## 2026-10-13 (later) — operator is on a post-#153 build; four issues dispatched
+
+Operator: "ship open issues then re-build... I want to start using it already".
+
+**Rebuild: no laptop compile.** Pipeline 3670 (main @ `9b4ac41`) had already run `build` and
+`install-smoke` green — the `build` job's rules fire on `crates/**` changes, and !259 was one. Job
+22857's artifact was downloaded, `sha256sum -c` OK, and unpacked into its own empty directory.
+
+Fingerprinted before installing: `/etc/jack/managed-settings.json` 1, `jack_code_version` 1,
+`JACK_CONFIG_DIR` 1; `/etc/claude-code` 0, `claude_code_version` 0, `CLAUDE_CONFIG_DIR` 0.
+
+Installed to `~/.local/libexec/jack-bin` (old one kept as `jack-bin.pre153.bak`), deliberately NOT
+via the release `install.sh`, which writes `~/.local/bin/jack` and would clobber the stopgap
+launcher that supplies the gateway env. Launcher md5 unchanged after install.
+
+Live verification: `jack -p "Reply with exactly: JACK-SMOKE-OK"` returned `JACK-SMOKE-OK`. A
+before/after `find | LC_ALL=C sort` of `~/.claude-local` shows **0 new files**; a new transcript
+appeared at `~/.jack/projects/-home-sniffski/8ba4ebe9-….jsonl`. Both sides of the clean break, on
+the artifact the operator actually runs. #153 closed with that evidence.
+
+**#179 fixed cross-repo.** `herdr-web/src/server/transcript.ts` gained `~/.jack` and
+`JACK_CONFIG_DIR` in `TRANSCRIPT_ROOTS`. Pushed as a branch and opened as PR #5 rather than
+straight to `main`, matching that repo's PR convention; commit identity was the `ihubanov`
+noreply. herdr-web was not running, and `bun src/server/bridge.ts` runs the source, so there is
+nothing to rebuild.
+
+**Dispatched:** jack-tui → #173 part 2 (SGR 1000/1002/1006, `JACK_DISABLE_MOUSE`, clicks-disabled
+mode, tmux -CC auto-disable; clean-room from `fullscreen.ts`, which is vendor-derived). jack-core →
+#175 task board then #174 SubagentStart, warned not to reintroduce a second config-dir constant.
+jack-tools → #176 ship board/team/peers then #177 clean-room rebuilds, with the personal-content
+rule restated and the stale-SCOPE trap named. jack-architect → rebase and land !256, then #178,
+told the !259 ip-publication failure was mine. All four panes confirmed working via `pane read`.
+
+**Not covered:** !256 is not yet green or merged — only dispatched. #173's mouse half, #174–#178
+are dispatched, not delivered; no code from them has been graded. herdr-web PR #5 is unmerged and
+was NOT typechecked (`tsc --noEmit` is a compile, and compiles do not run on this laptop) — it is
+a five-line array literal reviewed by eye, not a proven build. herdr-web's `SKIP` set is still
+unmeasured against Jack's record types, so a found transcript may still render thin. `publish-sync`
+is still absent from `.gitlab-ci.yml` and GitHub is still at the seed commit — the operator has not
+chosen that work. The installed build's earlier 5/7 TUI test result was never retested for pty
+geometry vs regression. 19 of 34 open issues still carry no milestone. `scaffold` still unexamined.
