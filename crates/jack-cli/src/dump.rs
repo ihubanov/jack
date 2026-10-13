@@ -1,5 +1,7 @@
-//! Hidden, test-only surfaces (#56, #70): `jack --dump-config <key>`, `jack --dump-mcp [--json]`,
-//! `jack --dump-skills [--json]`, `jack --dump-hooks [--json]`, and `jack --dump-session [--json]`.
+//! Hidden, test-only surfaces (#56, #70, #175): `jack --dump-config <key>`,
+//! `jack --dump-mcp [--json]`, `jack --dump-skills [--json]`, `jack --dump-hooks [--json]`,
+//! `jack --dump-session [--json]`, `jack --dump-tasks [--json]`, and `jack --tasks-roundtrip
+//! [--json]`.
 //!
 //! These are siblings of `--invoke-tool` (#46): absent from `--help`, present in the default
 //! build, and **exit 2 on a harness/usage error** (unknown key, unreadable input) while exit 0
@@ -43,6 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use jack_config::{read_layer, read_mcp_servers, resolve_config_home, SettingsLayers};
+use jack_tasks::TaskBoard;
 use serde_json::{json, Value};
 
 /// The cwd, config home, and resolved settings-layer paths every dump surface needs.
@@ -541,4 +544,149 @@ pub fn dump_tools(json_out: bool) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// `jack --dump-tasks [--json]` (#175).
+///
+/// List the **on-disk task board** at `<config-home>/tasks` (`docs/spec/core/task-board.md` §1):
+/// one directory per entry, each with a `.lock` (empty) and a `.highwatermark` (a bare decimal).
+/// The board root comes from the ONE config-home resolver (via [`Context::config_home`]). With
+/// `--json` the whole board is one JSON value; otherwise one `id` per line. A missing board root
+/// is an **empty** board, not an error; an entry whose `.highwatermark` is present but not a
+/// canonical decimal is a harness error (exit 2), not a silent zero.
+pub fn dump_tasks(json_out: bool) -> ExitCode {
+    let Some(ctx) = context() else {
+        return ExitCode::from(2);
+    };
+    let board = TaskBoard::new(&ctx.config_home);
+    let entries = match board.list() {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!(
+                "error: cannot read the task board at {}: {err}",
+                board.root().display()
+            );
+            return ExitCode::from(2);
+        }
+    };
+    if json_out {
+        let items: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "highwatermark": e.highwatermark,
+                    "locked": e.locked,
+                })
+            })
+            .collect();
+        let value = json!({
+            "board": board.root().to_string_lossy(),
+            "count": entries.len(),
+            "entries": items,
+        });
+        println!("{value}");
+    } else {
+        for e in &entries {
+            let hwm = e
+                .highwatermark
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_owned());
+            println!("{}\t{}\t{}", e.id, hwm, e.locked);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `jack --tasks-roundtrip [--json]` (#175).
+///
+/// A **self-contained** board read/write proof through the shipped binary: create a scratch board
+/// (never the operator's config home), write three entries with `.lock` + `.highwatermark`, read
+/// them back, and verify each `.lock` is empty and each `.highwatermark` round-trips byte-exactly
+/// (`docs/spec/core/task-board.md` §2/§3). Prints one step per line; exits non-zero if any
+/// invariant does not hold. Mirrors `--sage-board`: a round trip that needs no live node and no
+/// provider, so a CI artifact can prove the surface without touching real state.
+pub fn tasks_roundtrip(json_out: bool) -> ExitCode {
+    use std::fs;
+
+    let scratch = std::env::temp_dir().join(format!(
+        "jack-tasks-roundtrip-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut steps: Vec<String> = Vec::new();
+    let mut ok = true;
+    let check = |name: &str, good: bool, steps: &mut Vec<String>, ok: &mut bool| {
+        steps.push(format!("{}: {name}", if good { "ok" } else { "FAIL" }));
+        if !good {
+            *ok = false;
+        }
+    };
+
+    let board = TaskBoard::new(&scratch);
+    check(
+        "board rooted in a scratch dir",
+        board.root().starts_with(&scratch),
+        &mut steps,
+        &mut ok,
+    );
+
+    for (id, hwm) in [("t-1", 1u64), ("t-2", 2), ("t-3", 3)] {
+        let created = board
+            .create_entry(id)
+            .and_then(|_| board.set_highwatermark(id, hwm));
+        check(
+            &format!("create {id}"),
+            created.is_ok(),
+            &mut steps,
+            &mut ok,
+        );
+    }
+
+    // `.lock` is empty (0 bytes) — the observed shape (§3).
+    for id in ["t-1", "t-2", "t-3"] {
+        let empty = fs::metadata(board.lock_path(id))
+            .map(|m| m.len() == 0)
+            .unwrap_or(false);
+        check(&format!("{id} .lock is empty"), empty, &mut steps, &mut ok);
+    }
+
+    // The high-water mark round-trips, byte-exact and with NO trailing newline (§2).
+    for (id, hwm) in [("t-1", 1u64), ("t-2", 2), ("t-3", 3)] {
+        let read = board.read_highwatermark(id).ok().flatten();
+        check(
+            &format!("{id} .highwatermark == {hwm}"),
+            read == Some(hwm),
+            &mut steps,
+            &mut ok,
+        );
+        let raw = fs::read(board.highwatermark_path(id)).unwrap_or_default();
+        check(
+            &format!("{id} raw bytes == {:?}", hwm.to_string()),
+            raw == hwm.to_string().into_bytes(),
+            &mut steps,
+            &mut ok,
+        );
+    }
+
+    let _ = fs::remove_dir_all(&scratch);
+
+    if json_out {
+        println!(
+            "{}",
+            json!({"board": scratch.to_string_lossy(), "ok": ok, "steps": steps})
+        );
+    } else {
+        for step in &steps {
+            println!("{step}");
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }

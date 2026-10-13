@@ -172,6 +172,19 @@ struct Cli {
     #[arg(long = "dump-tools", hide = true)]
     dump_tools: bool,
 
+    /// Jack's own test surface (#175): list the **on-disk task board** at `<config-home>/tasks`
+    /// — one directory per entry, each with a `.lock` (empty) and a `.highwatermark` (bare
+    /// decimal). `--json` emits the whole board; otherwise one id per line. Hidden — not part of
+    /// the reference CLI surface.
+    #[arg(long = "dump-tasks", hide = true)]
+    dump_tasks: bool,
+
+    /// Jack's own test surface (#175): a **self-contained** board read/write round trip — create a
+    /// scratch board (never the operator's config home), write entries with `.lock` +
+    /// `.highwatermark`, read them back and verify. Exits non-zero on any mismatch. Hidden.
+    #[arg(long = "tasks-roundtrip", hide = true)]
+    tasks_roundtrip: bool,
+
     /// Jack's own test surface (#140): run a **SAGE kanban round trip** through the registered
     /// model tools — create a task (`sage_task`), read it back (`sage_backlog`), then move it
     /// `planned → in_progress → done` — printing the raw outcome of each step. Exits non-zero if
@@ -303,6 +316,12 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_tools {
         return dump::dump_tools(cli.json);
+    }
+    if cli.dump_tasks {
+        return dump::dump_tasks(cli.json);
+    }
+    if cli.tasks_roundtrip {
+        return dump::tasks_roundtrip(cli.json);
     }
     if cli.sage_board {
         let (steps, ok) = sage::board_roundtrip().await;

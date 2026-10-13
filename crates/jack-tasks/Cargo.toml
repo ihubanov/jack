@@ -1,0 +1,15 @@
+[package]
+name = "jack-tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Jack's on-disk task board: the <config-home>/tasks/<id>/ subsystem (.lock + .highwatermark), spec docs/spec/core/task-board.md (issue #175)."
+
+[dependencies]
+# The ONE config-home resolver (JACK_CONFIG_DIR else ~/.jack, #153). The board path is derived
+# from it — never from a second config-dir constant.
+jack-config = { path = "../jack-config" }
+# The advisory lock on the persistent `.lock` (flock). Dep-light; already in the workspace tree.
+libc = "0.2"

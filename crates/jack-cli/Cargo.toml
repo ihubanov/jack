@@ -30,6 +30,8 @@ tui = ["jack-tui/tui", "dep:crossterm", "dep:libc", "live-transport"]
 jack-config.workspace = true
 jack-core.workspace = true
 jack-provider.workspace = true
+# The on-disk task board (`<config-home>/tasks`, #175) behind the hidden `--dump-tasks` surface.
+jack-tasks.workspace = true
 jack-tools.workspace = true
 jack-perm.workspace = true
 # The peer transport (#85): a held session binds its unix-socket inbox and publishes the
