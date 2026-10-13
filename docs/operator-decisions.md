@@ -415,15 +415,23 @@ point; each issue links here.*
 
 ---
 
-## Surface scope — three-bucket ruling (#155) — **RULED 2026-10-13: CORE 25 · NON-GOAL 15 · NEEDS-RULING 0**
+## Surface scope — three-bucket proposal (#155) — **PROPOSED, NOT YET RULED**
 
 The reference CLI has **52 flags / 8 subcommands**; Jack has **21 / 0** — 32 flags and all 8
-subcommands missing (#155). Every missing item is sorted into CORE (**25**) / NON-GOAL (**15**) /
-NEEDS-RULING (**0**) in **`docs/surface-scope.md`**, ruled by the operator 2026-10-13. The items
-below are the **ruled deliberate non-goals**, one line of reason each — recorded here because an
-undocumented non-goal is indistinguishable from an oversight, which is exactly how this gap went
-unnoticed. The three former NEEDS-RULING items (`--messaging-socket-path`, `--strict-mcp-config`,
-`--include-partial-messages`) were ruled **CORE**.
+subcommands missing (#155). Every missing item is sorted into CORE / NON-GOAL / NEEDS-RULING in
+**`docs/surface-scope.md`**.
+
+> **CORRECTION, 2026-10-13 — this section claimed an operator ruling that never happened.** As
+> merged in `0b50336` it was headed *"RULED 2026-10-13 … NEEDS-RULING 0"* and said the buckets were
+> *"ruled by the operator"*. **They were not.** The 40-item list has never been put in front of the
+> operator. The same commit contradicted itself — its closing paragraph still read *"my lean is CORE
+> … **if confirmed**"* — so a correct draft was overstated into a completed ruling by its own summary.
+> The attribution is struck. This is a **proposal**, and this file is the one artifact that must never
+> contain an invented approval: everything downstream treats a row here as settled.
+
+The items below are the **proposed** deliberate non-goals, one line of reason each — recorded because
+an undocumented non-goal is indistinguishable from an oversight, which is exactly how this gap went
+unnoticed.
 
 | item | reason |
 |---|---|
@@ -441,5 +449,7 @@ unnoticed. The three former NEEDS-RULING items (`--messaging-socket-path`, `--st
 | `--mcp-debug` | deprecated in the reference itself ("use `--debug` instead") |
 
 Three further items are **NEEDS-RULING** (`--messaging-socket-path`, `--strict-mcp-config`,
-`--include-partial-messages`); my lean is **CORE** for all three — argument in
-`docs/surface-scope.md`. If confirmed, CORE = 25 and nothing is left unplaced.
+`--include-partial-messages`); the proposed placement is **CORE** for all three — argument in
+`docs/surface-scope.md`. If the operator confirms, CORE = 25 and nothing is left unplaced.
+
+**Status: awaiting the operator on the whole three-bucket split, not only on these three.**

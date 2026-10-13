@@ -5,7 +5,13 @@ functionality!?!?"* This doc holds the whole missing surface in one view and sor
 thing that was never done, and its absence is *how* the gap stayed invisible through green
 milestones.
 
-**RULED 2026-10-13 by the operator: CORE 25 · DELIBERATE NON-GOAL 15 · NEEDS-RULING 0.** Every one
+**PROPOSED, NOT RULED: CORE 25 · DELIBERATE NON-GOAL 15 · NEEDS-RULING 3.**
+
+> **CORRECTION, 2026-10-13.** This document as merged in `0b50336` said *"RULED 2026-10-13 by the
+> operator"* and *"The operator placed all three in CORE"*. **Neither happened.** The 40-item list has
+> never been shown to the operator. The attribution is struck and the three items are back in
+> NEEDS-RULING where the body of this document already had them. Nothing here is settled until it is
+> in `docs/operator-decisions.md` without this warning. Every one
 of the 40 missing items is placed; nothing is left unplaced. This is now the declared surface.
 
 ## The measured gap
@@ -30,7 +36,7 @@ in one line; the operator must place it.
 
 ### CORE — must exist (25)
 
-Three of these were ruled CORE 2026-10-13 from the NEEDS-RULING set (see below): `--messaging-socket-path`,
+Three of these are PROPOSED CORE from the still-open NEEDS-RULING set (see below): `--messaging-socket-path`,
 `--strict-mcp-config`, `--include-partial-messages`.
 
 | item | why |
@@ -76,9 +82,9 @@ Three of these were ruled CORE 2026-10-13 from the NEEDS-RULING set (see below):
 | `--max-budget-usd` | a **hosted-billing** cost ceiling; Jack's endpoints are local |
 | `--mcp-debug` | **DEPRECATED in the reference itself** ("use `--debug` instead") |
 
-### NEEDS-RULING (3) — RULED CORE 2026-10-13
+### NEEDS-RULING (3) — still open
 
-The operator placed all three in CORE (now counted in the CORE table above):
+**Proposed** CORE for all three; **not** counted in the CORE table until ruled:
 
 | item | why CORE |
 |---|---|
