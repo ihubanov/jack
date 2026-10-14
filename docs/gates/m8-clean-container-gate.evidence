@@ -18,14 +18,23 @@
 # target is what produced THREE staleness events in one hour on 2026-10-14 — see #198 for the
 # generate-and-drift-check design, and #196/#197 for why a stale value could not be fixed at all.
 #
-gate_sha: 19953d863bdfd5d094d5bb59143298e9f0c8c1a2
+gate_sha: e14664344699a10e75a594e7dee51cbf788b9b58
 artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz
 artifact_sha256: 721857f64f0678db1a2ee494872f174c20a8879dd87d34a34d9e525764024bc3
 artifact_source_sha: 19953d863bdfd5d094d5bb59143298e9f0c8c1a2
 container_image: debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
-gate_runner_sha: 5810910c58ecad36ada2959555ffe7a103464f16
-nonce: M8-77a3a271139d
+gate_runner_sha: e14664344699a10e75a594e7dee51cbf788b9b58
+nonce: M8-b5dc2da1742b
 # Notes (why this PASS is honest):
+# - RE-RUN ON THIS BRANCH under the #193 gate runner. This MR CHANGES ops/m8_clean_container_gate.py,
+#   so the main evidence (gate_sha 19953d86) could not cover it — the irreducible case the staleness
+#   check exists for: the MR *is* the test change. Same artifact, same image digest, new runner, new
+#   nonce. artifact_source_sha therefore stays 19953d86 while gate_sha moves; the two fields
+#   are separate precisely so this can be stated rather than smudged.
+# - The new A0 was verified by REPRODUCING the failure it prevents: with JACK_MODEL unset the gate
+#   now exits non-zero with "no model: set JACK_MODEL ...", where the previous runner would have run
+#   the turn, got zero content blocks back, and reported an A5 nonce failure against a GOOD artifact.
+#   That is this morning's harness error, caught at the caller instead of blamed on the binary.
 # - Re-run 2026-10-14 against the artifact CI built at 19953d86 (pipeline 3794, job 25207),
 #   downloaded and checksum-verified (`sha256sum -c`: OK) before the gate saw it. Engine podman
 #   5.7.0; image pinned by the SAME digest the three previous PASSes used, so the verdicts compare.
