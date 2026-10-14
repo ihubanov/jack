@@ -40,23 +40,19 @@ command|plugin|core-planned|#155
 command|mcp|core-planned|#155
 command|agents|core-planned|#155
 #
-# DELIBERATE NON-GOAL 15 — one-line reason each (docs/surface-scope.md; recorded in
-# docs/operator-decisions.md, because an undocumented non-goal is indistinguishable from an oversight).
-flag|--chrome|non-goal|Claude-in-Chrome integration — a vendor product tie-in
-flag|--no-chrome|non-goal|the negative of the same
-flag|--ide|non-goal|auto-connect to a vendor IDE extension
-flag|--tmux|non-goal|creates iTerm2/tmux panes — terminal-emulator-specific integration
-flag|--from-pr|non-goal|resumes a session linked to a GitHub PR — a hosted-service integration
-flag|--bare|non-goal|a minimal mode defined by skipping vendor subsystems (keychain, OAuth, LSP, attribution) Jack does not run
-flag|--betas|non-goal|Anthropic API beta headers — a vendor wire feature
-flag|--file|non-goal|downloads Anthropic file-API resources at startup
-flag|--max-budget-usd|non-goal|a hosted-billing cost ceiling; Jack's endpoints are local
-flag|--mcp-debug|non-goal|DEPRECATED in the reference itself (use --debug instead)
-command|auth|non-goal|manages the reference's subscription login; Jack talks to a local endpoint
-command|setup-token|non-goal|mints a long-lived token for that subscription — same reason
-command|install|non-goal|installs the reference's native auto-updater build; Jack ships a signed tarball (#99/#100)
-command|update|non-goal|drives that same auto-updater; Jack's update is "install the new tarball"
-command|doctor|non-goal|health-checks the auto-updater — a subsystem Jack does not have
+# LANDED as ACCEPT-AND-IGNORE (#155 bucket A, docs/surface-plan.md): the ten flags below now PARSE
+# and do NOTHING, so they appear in Jack's --help and are no longer GAPS — their declarations were
+# deleted here (a declaration that outlives implementation goes STALE and REDs the gate). The reason
+# each is safe to ignore now lives on its flag in crates/jack-cli/src/main.rs:
+#   --chrome --no-chrome --ide --tmux --from-pr --max-budget-usd --betas --file --bare --mcp-debug
+#
+# LANDED as REFUSED subcommands (#155 bucket D): install, update, doctor, setup-token exist by name
+# and refuse with a named reason, so the gate counts them present as commands. Their declarations
+# were deleted here for the same reason.
+#
+# STILL A NON-GOAL (AWAITING OPERATOR, #155): `auth` — a local gateway may need none of it; the
+# operator has not placed it (C or D). Its subcommands inherit that, below.
+command|auth|non-goal|manages the reference's subscription login; Jack talks to a local endpoint (AWAITING OPERATOR: C-or-D)
 #
 # LEVEL 2 — subcommands (#164-#172 observation sweep, docs/spec/core/observation-sweep-noninteractive.md).
 # 19 subcommands under mcp (8) / plugin (8) / auth (3); every one is measured as MISSING from Jack

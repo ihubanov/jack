@@ -86,6 +86,54 @@ fn a_leading_token_is_a_prompt_not_a_subcommand_error() {
 }
 
 #[test]
+fn the_ten_accept_and_ignore_flags_parse_and_change_nothing() {
+    // #155 bucket A (docs/surface-plan.md). Without this test, A1 is a claim: it proves each flag
+    // PARSES (not an unknown-option error) AND does not change a deterministic surface. `--version`
+    // short-circuits after clap has parsed every argument, so identical output with and without the
+    // flag is exactly "accepted, and no behaviour change". Invocations mirror the reference arity
+    // (bools take none; `--from-pr [value]`; `--max-budget-usd <amount>`; `--betas`/`--file` one+).
+    let (vcode, vout, verr) = run(&["--version"]);
+    assert_eq!(vcode, Some(0), "{verr:?}");
+    let cases: &[&[&str]] = &[
+        &["--chrome"],
+        &["--no-chrome"],
+        &["--ide"],
+        &["--tmux"],
+        &["--bare"],
+        &["--mcp-debug"],
+        &["--from-pr"],
+        &["--from-pr", "123"],
+        &["--max-budget-usd", "5"],
+        &["--betas", "x"],
+        &["--file", "file_id:rel/path"],
+    ];
+    for extra in cases {
+        let mut args = vec!["--version"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run(&args);
+        assert_eq!(code, Some(0), "{extra:?} must be accepted: {err:?}");
+        assert_eq!(out, vout, "{extra:?} changed the output");
+        assert_eq!(err, verr, "{extra:?} wrote to stderr: {err:?}");
+    }
+}
+
+#[test]
+fn the_four_refused_commands_refuse_by_name() {
+    // #155 bucket D. They exist (so the surface gate counts them present) only to refuse, naming
+    // what Jack does INSTEAD — never to act.
+    for (cmd, needle) in [
+        ("install", "signed tarball"),
+        ("update", "install the new tarball"),
+        ("doctor", "auto-updater"),
+        ("setup-token", "local endpoint"),
+    ] {
+        let (code, _out, err) = run(&[cmd]);
+        assert_ne!(code, Some(0), "`{cmd}` must refuse, not act");
+        assert!(err.contains(needle), "`{cmd}` must name what Jack does instead: {err:?}");
+    }
+}
+
+#[test]
 fn help_exposes_the_held_session_surface() {
     // #96 / M6 gate contract C1: the long-lived session needs both flags visible.
     let (code, stdout, _) = run(&["--help"]);
