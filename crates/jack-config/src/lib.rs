@@ -133,6 +133,16 @@ pub const MODEL_KEYS: &[&str] = &["JACK_MODEL"];
 /// The env name for the **config dir**: `JACK_CONFIG_DIR` (the legacy `CLAUDE_CONFIG_DIR`
 /// fallback was removed, #153 class 2).
 pub const CONFIG_DIR_KEYS: &[&str] = &["JACK_CONFIG_DIR"];
+/// The env name for the **SAGE node URL opt-in** (plan §4.4; #207): `JACK_SAGE_URL`. Pointing
+/// Jack at an external SAGE node is a deliberate act by someone configuring *Jack*, so it is
+/// Jack's own name like every other knob.
+///
+/// `SAGE_API_URL` is deliberately **NOT** a fallback and is never read. It is a name
+/// claude-local's `.env.profile` exports for its own node, so a shared name means an unrelated
+/// tool's profile can silently redirect Jack's brain — the #153 class-2 vendor-shared-name defect
+/// (#207). Reading it is what let Jack answer from another tool's store while every output looked
+/// right.
+pub const SAGE_URL_KEYS: &[&str] = &["JACK_SAGE_URL"];
 
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
@@ -277,7 +287,13 @@ mod tests {
     /// re-admit legacy resolution, so this is asserted, not assumed.
     #[test]
     fn env_key_chains_are_jack_only() {
-        for chain in [BASE_URL_KEYS, API_KEY_KEYS, MODEL_KEYS, CONFIG_DIR_KEYS] {
+        for chain in [
+            BASE_URL_KEYS,
+            API_KEY_KEYS,
+            MODEL_KEYS,
+            CONFIG_DIR_KEYS,
+            SAGE_URL_KEYS,
+        ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(
                 chain[0].starts_with("JACK_"),
@@ -288,6 +304,20 @@ mod tests {
                 "no vendor fallback may remain: {chain:?}"
             );
         }
+    }
+
+    /// #207: the SAGE node opt-in is Jack's OWN name. `SAGE_API_URL` is a name claude-local's
+    /// `.env.profile` exports for its own node; a shared name let another tool's profile silently
+    /// redirect Jack's brain. Assert the chain NEVER names it, so it cannot be re-admitted as a
+    /// fallback without this going RED.
+    #[test]
+    fn sage_url_chain_is_jack_sage_url_never_the_vendor_shared_name() {
+        assert_eq!(SAGE_URL_KEYS.len(), 1);
+        assert_eq!(SAGE_URL_KEYS[0], "JACK_SAGE_URL");
+        assert!(
+            !SAGE_URL_KEYS.iter().any(|k| k.contains("SAGE_API_URL")),
+            "SAGE_API_URL must never be a SAGE URL key: {SAGE_URL_KEYS:?}"
+        );
     }
 
     /// `env_first_set` reads the real process environment through [`first_set`]. Proven WITHOUT

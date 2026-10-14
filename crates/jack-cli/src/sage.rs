@@ -44,7 +44,8 @@
 //!
 //! Spec §7 is now **(captured)** (fixture `beast/sage-recall-wire.json`): a recall is the live
 //! two-step embed→query path, signed. [`SageSurface::from_env`] uses `jack-beast`'s
-//! [`HttpSageTransport`] when `SAGE_API_URL` is configured; otherwise the offline
+//! [`HttpSageTransport`] when **`JACK_SAGE_URL`** (Jack's own opt-in name, #207 — never the
+//! vendor-shared `SAGE_API_URL`) is configured and the node is provably Jack's own; otherwise the offline
 //! [`StagingTransport`] reproduces only the **observed, client-side record staging** (the M0
 //! capture shows the staging result with **no wired SAGE node** — `docs/spec/beast/
 //! beast-sage-bridges.md` §2) and reports recall as **BROKEN** (the node cannot be asked). The
@@ -208,8 +209,8 @@ impl SageTransport for StagingTransport {
             "sage_recall" => match &self.recall_response {
                 Some(response) => Ok(response.clone()),
                 None => Err(SageError::Transport(
-                    "SAGE node not configured: set SAGE_API_URL (and an agent key) to use the \
-                     captured recall wire, or pass --sage-response for an offline envelope"
+                    "SAGE node not configured: set JACK_SAGE_URL (and an agent key) to point Jack \
+                     at its own external node, or pass --sage-response for an offline envelope"
                         .into(),
                 )),
             },
@@ -302,33 +303,67 @@ impl SageSurface {
         Self { beast }
     }
 
-    /// Build the surface over the **live** SAGE wire when `SAGE_API_URL` is configured; otherwise
+    /// Build the surface over the **live** SAGE wire when `JACK_SAGE_URL` is configured; otherwise
     /// use **Jack's own** SAGE node — attach if it is listening, else start it (#147) — and fall
     /// back to a loud broken surface when even that is unavailable.
     ///
+    /// #207: the opt-in is Jack's OWN env name (`JACK_SAGE_URL`, via `jack_config::env_first_set`).
+    /// `SAGE_API_URL` is **never** read — it is a name claude-local's `.env.profile` exports for its
+    /// own node, and a shared name let another tool's profile silently redirect Jack's brain
+    /// (#153 class 2). And the ownership check runs on **every** path, including this explicit
+    /// opt-in: a configured node we cannot prove is Jack's own is refused **loudly, naming the
+    /// address**, never read silently.
+    ///
     /// # Errors
     ///
-    /// [`SageError::Config`] when the node is configured but the agent key is missing/invalid.
+    /// [`SageError::Config`] when a Jack-owned node is configured but the agent key is
+    /// missing/invalid.
     pub(crate) fn from_env() -> Result<Self, SageError> {
-        let transport = match HttpSageTransport::from_env()? {
-            Some(live) => CliTransport::new(TransportMode::Live(live)),
+        // The ONLY node knobs jack-cli consults. A stray `SAGE_API_URL` in the environment (e.g.
+        // every claude-local session's `.env.profile`) is invisible here.
+        let explicit = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
+        let transport = match explicit {
+            Some(url) => {
+                // THE OWNERSHIP CHECK RUNS HERE TOO. The node at `url` must be provably Jack's OWN
+                // (Jack's live sentinel records exactly this address). A foreign brain — the
+                // operator's working node on another tool's port, say — is refused and NAMED, not
+                // read: reading a stranger's brain and presenting it as Jack's board is the
+                // silent-dead-path family, where the answer looks perfect and is attributed to the
+                // wrong store (#207).
+                if !crate::sage_node::owns_url(&url) {
+                    let reason = format!(
+                        "refusing SAGE node at {url}: it is not provably Jack's own (no live Jack \
+                         node sentinel records this address). Unset JACK_SAGE_URL to let Jack \
+                         start and use its own node, or point it at Jack's own node's address."
+                    );
+                    CliTransport::new(TransportMode::Broken(SageError::Transport(reason)))
+                } else {
+                    // Jack's own node, named explicitly: wire the transport for this process only
+                    // (no global config is written). `url` is already set in the env, but
+                    // normalise it and ensure a readable key, exactly as the own-node path does.
+                    std::env::set_var("JACK_SAGE_URL", &url);
+                    Self::ensure_key();
+                    match HttpSageTransport::from_env()? {
+                        Some(live) => CliTransport::new(TransportMode::Live(live)),
+                        None => {
+                            CliTransport::new(TransportMode::Staging(StagingTransport::default()))
+                        }
+                    }
+                }
+            }
             None => {
-                // No explicit `SAGE_API_URL`: use Jack's OWN node. This can never attach to
-                // another project's brain — `sage_node` probes only Jack's own address and
-                // requires Jack's own sentinel (see `sage_node`).
+                // No explicit opt-in: use Jack's OWN node. This can never attach to another
+                // project's brain — `sage_node::ensure` probes only Jack's own address and requires
+                // Jack's own sentinel (see `sage_node`), refusing a foreign node that answers there.
                 match crate::sage_node::ensure() {
                     Ok(url) => {
                         // Point the existing transport at Jack's own node (and key) for this
                         // process only; no global config is written.
-                        std::env::set_var("SAGE_API_URL", &url);
-                        let key_unset = std::env::var("SAGE_AGENT_KEY")
-                            .map(|s| s.trim().is_empty())
-                            .unwrap_or(true);
-                        if key_unset {
-                            if let Some(key) = crate::sage_node::agent_key_path() {
-                                std::env::set_var("SAGE_AGENT_KEY", key);
-                            }
-                        }
+                        std::env::set_var("JACK_SAGE_URL", &url);
+                        Self::ensure_key();
                         match HttpSageTransport::from_env()? {
                             Some(live) => CliTransport::new(TransportMode::Live(live)),
                             None => CliTransport::new(TransportMode::Staging(
@@ -345,6 +380,19 @@ impl SageSurface {
             }
         };
         Ok(Self::wrap(transport))
+    }
+
+    /// Make sure a readable agent key is available to the wire: if `SAGE_AGENT_KEY` is unset or
+    /// empty, point it at Jack's own key file for this process only (`sage_node::agent_key_path`).
+    fn ensure_key() {
+        let key_unset = std::env::var("SAGE_AGENT_KEY")
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if key_unset {
+            if let Some(key) = crate::sage_node::agent_key_path() {
+                std::env::set_var("SAGE_AGENT_KEY", key);
+            }
+        }
     }
 
     /// A surface whose recall reports `err` (used when a live transport could not be built).

@@ -14,6 +14,8 @@ use std::process::Command;
 fn run_board() -> (Option<i32>, Vec<serde_json::Value>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--sage-board")
+        // Jack's own name (#207); `SAGE_API_URL` is ignored now, removed only for documentation.
+        .env_remove("JACK_SAGE_URL")
         .env_remove("SAGE_API_URL")
         .env_remove("JACK_EMBED_URL")
         .env_remove("SAGE_AGENT_KEY")

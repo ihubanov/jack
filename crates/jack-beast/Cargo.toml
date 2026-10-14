@@ -19,6 +19,10 @@ jack-hooks = { path = "../jack-hooks" }
 # (its node + embedding endpoints) via `egress::check_allowing`, so the recall path's permission
 # is explicit rather than permitted by denylist-omission (spec sage-client.md §2.4).
 jack-sandbox.workspace = true
+# The SAGE node URL is resolved through `jack_config::env_first_set` (Jack's OWN `JACK_*` chain),
+# so the wire reads the same single source of truth as every other knob — never a vendor-shared
+# name (#207).
+jack-config.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
