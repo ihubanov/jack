@@ -812,7 +812,7 @@ conformance:
 # `sage-node`, `build` and `sage-bundle` so their `needs` DAG never has a SKIPPED dependency.
 .release-inputs: &release-inputs
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "sage-version.lock", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "sage-version.lock", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -882,10 +882,12 @@ install-smoke:
   image: rust:1-bookworm
   stage: build
   needs: [build]
-  # Same rules as `build` — it consumes build's artifact, so it must not be created without it.
-  rules:
-    - if: '$CI_COMMIT_TAG'
-    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/install-smoke-bootstrap.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
+  # #204: this said "same rules as `build`" and was a COPY of build's list, which had already
+  # drifted — it added `ops/install-smoke-bootstrap.sh`, a path build does not match, so a commit
+  # touching only that file created this job with no `build` and the pipeline could not be created
+  # at all. The anchor is now the single source: that path moved INTO `.release-inputs` (it is a
+  # release-surface input) and this job shares build's scope by reference, not by transcription.
+  rules: *release-inputs
   before_script: []
   # No compilation here — do not restore the (heavy) default target/ + registry cache.
   cache: { key: "install-smoke", paths: [] }
@@ -926,15 +928,23 @@ install-smoke:
 # recorded address answers = `sage_node::node_is_jacks`), with the foreign-brain refusal as its own
 # case. A node that will not start is a RED with a NAMED reason, never a silent skip (#185/#193).
 #
-# NO `changes:` RULE ON PURPOSE (the #194 lesson): a rule is one more thing that can be narrowed
-# until the job silently stops running — and a gate nobody runs is indistinguishable from one nobody
-# wrote. It already runs only when `build` does (`needs: [build]`), and `build` is itself rule-scoped
-# to release inputs. If this proves too slow on every such pipeline, bring a MEASUREMENT and we
-# decide together — do not narrow it back to a `changes:` list.
+# The #194 lesson still holds — a gate nobody runs is indistinguishable from one nobody wrote — but
+# the line that used to stand here, "it already runs only when `build` does (`needs: [build]`)", was
+# FALSE and cost every docs-only pipeline (#204). `needs:` decides what a job waits for, never
+# whether it is created: with `build` filtered out, this job was still created, needed a job that
+# was not there, and GitLab rejected the WHOLE pipeline — zero jobs, on main and on !293.
+#
+# `rules: *release-inputs` is NOT the narrowing #194 warns about: it is `build`'s OWN scope, shared
+# by reference to the same anchor, so this gate runs on exactly the pipelines where there is a
+# freshly built artifact to run it against — and the anchor now also carries this gate's own
+# directory, so editing the gate runs it. There is no pipeline that builds an artifact and skips
+# this. If it proves too slow, bring a MEASUREMENT — do not give it a `changes:` list of its own,
+# because a second list is a second thing to narrow (the #204 defect in `install-smoke`).
 kanban-e2e:
   image: rust:1-bookworm
   stage: build
   needs: [build]
+  rules: *release-inputs
   before_script: []
   cache: { key: "kanban-e2e", paths: [] }
   script:
