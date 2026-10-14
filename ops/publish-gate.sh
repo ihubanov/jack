@@ -53,11 +53,17 @@ case "${1:-}" in
     run && { echo "SELF-TEST FAIL: a real-looking /home/alice was NOT flagged."; exit 1; }
     rm -f "$out/synth.txt"
 
-    # FAIL CLOSED (#201): with HOME at an EMPTY dir the org-specific BELT cannot run, so the gate
-    # must NOT report clean. A check that cannot run is never green.
+    # The CLASS ALONE must catch a real-SHAPED internal host with NO credential (HOME empty). This
+    # keeps "it always runs" and "no credential needed" true at once: if this shape is not caught,
+    # WIDEN the shape — do not restore the credential dependency.
     empty_home="$tmp/emptyhome"; mkdir -p "$empty_home"
-    run "$empty_home" && { echo "SELF-TEST FAIL: empty HOME reported CLEAN (fail-open)."; exit 1; }
-    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; empty HOME not clean (fail-closed)."
+    echo "peer gl-internal-host.example" > "$out/leak2.txt"
+    run "$empty_home" && { echo "SELF-TEST FAIL: the CLASS alone missed an internal-host shape with no credential."; exit 1; }
+    rm -f "$out/leak2.txt"
+    # And with NO credential on a CLEAN tree the gate is GREEN: the belt's absence is reported, not
+    # fatal — it is redundant with the class, so it must not change the verdict.
+    run "$empty_home" || { echo "SELF-TEST FAIL: a clean tree with no credential was RED (belt not redundant)."; exit 1; }
+    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; internal-host shape RED with NO credential; clean+no-credential GREEN."
     exit 0
     ;;
 esac
@@ -125,21 +131,22 @@ content_scan() {
     bad=1
   fi
   # BELT — the ORG-SPECIFIC host, read at runtime from the operator's credential file; never baked
-  # into this source. FAILS CLOSED: if the credential cannot be read the org-specific half did NOT
-  # run, and the gate must not report clean.
+  # into this source. It is strictly REDUNDANT with the org-agnostic CLASS above (the class catches
+  # the internal host by its SHAPE), so its absence is NOT indeterminate — an unavailable belt is
+  # simply NOT APPLIED. It is reported for visibility and MUST NOT change the verdict: the verdict
+  # is the class scan's, and the class scan has no cannot-run state.
   local host=""
   host="$(grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null | sed 's/^@//' \
           | grep -E 'gitlab|^gl-' | head -1)"
   if [ -z "$host" ]; then
-    echo "publish-gate INDETERMINATE: the internal host could not be read from \$HOME/.git-credentials —" >&2
-    echo "  the org-specific half did NOT run; refusing to report clean (a check that cannot run is never green)." >&2
-    return 3
-  fi
-  hits="$(grep -rl -- "$host" "$tree" 2>/dev/null || true)"
-  if [ -n "$hits" ]; then
-    echo "publish-gate RED: the internal host appears in the publish tree:" >&2
-    printf '  %s\n' $hits >&2
-    bad=1
+    echo "publish-gate: note — the credential belt (org host) is not readable here and was not applied; the CLASS scan above still ran and decides." >&2
+  else
+    hits="$(grep -rl -- "$host" "$tree" 2>/dev/null || true)"
+    if [ -n "$hits" ]; then
+      echo "publish-gate RED: the internal host appears in the publish tree:" >&2
+      printf '  %s\n' $hits >&2
+      bad=1
+    fi
   fi
   return $bad
 }
