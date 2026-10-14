@@ -384,6 +384,27 @@ enum RefusedCommand {
     Doctor,
     /// Not supported: `setup-token` mints a subscription login token; Jack talks to a local endpoint.
     SetupToken,
+    /// Not supported: Jack is for openai/anthropic-compatible endpoints the USER supplies — there is
+    /// no account to log in to. Configure `JACK_BASE_URL` / `JACK_API_KEY` / `JACK_MODEL` instead.
+    /// (Operator ruling, 2026-10-14: Jack "is designed to use openai and anthropic compatible llm
+    /// endpoints … not user/pass product for accessing llms we provide".)
+    Auth {
+        #[command(subcommand)]
+        cmd: Option<AuthRefused>,
+    },
+}
+
+/// The reference's `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
+/// ruling: Jack fronts no LLMs of its own, so there is no account — users bring their OWN
+/// openai/anthropic-compatible endpoint. They exist only to refuse BY NAME, never silently absent.
+#[derive(Debug, Subcommand)]
+enum AuthRefused {
+    /// Not supported: no account exists; set `JACK_BASE_URL` / `JACK_API_KEY` for your own endpoint.
+    Login,
+    /// Not supported: there is nothing to log out of; your endpoint config is `JACK_*` env vars.
+    Logout,
+    /// Not supported: no subscription status exists; check that `JACK_BASE_URL` reaches your gateway.
+    Status,
 }
 
 /// The reason each refused command prints, naming what Jack does INSTEAD (#155 D).
@@ -400,6 +421,10 @@ fn refused_reason(cmd: &RefusedCommand) -> &'static str {
         }
         RefusedCommand::SetupToken => {
             "jack: `setup-token` is not supported: Jack has no subscription; it talks to a local endpoint"
+        }
+        RefusedCommand::Auth { .. } => {
+            "jack: `auth` is not supported: Jack has no account — it uses openai/anthropic-compatible \
+             endpoints YOU supply. Set JACK_BASE_URL / JACK_API_KEY / JACK_MODEL for your own endpoint"
         }
     }
 }

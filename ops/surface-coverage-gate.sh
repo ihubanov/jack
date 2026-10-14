@@ -172,6 +172,32 @@ gate() {
     fi
   done
 
+  # A NON-GOAL must be DEMONSTRATED BY EXECUTION, not merely declared (#155, operator ruling
+  # 2026-10-14): run the shipped binary with the absent item and require a NON-ZERO exit AND a
+  # message. A non-goal that is absent but SILENT is RED — silence is indistinguishable from an
+  # oversight, which is the whole failure mode this file exists to end.
+  local nong=0
+  local kind name out rc
+  local -a args=()
+  for k in "${!DECL[@]}"; do
+    [ "${DECL[$k]%%|*}" = non-goal ] || continue
+    nong=$((nong + 1))
+    kind="${k%%:*}"; name="${k#*:}"
+    case "$kind" in
+      subcommand) args=("${name%%/*}" "${name#*/}") ;;
+      *)          args=("$name") ;;
+    esac
+    # `set -e` is on: capture the (EXPECTED) non-zero without aborting.
+    if out="$("$bin" "${args[@]}" 2>&1)"; then rc=0; else rc=$?; fi
+    # Non-zero AND a message that NAMES what Jack does instead — a pointer to the bring-your-own-
+    # endpoint config (`JACK_*`). Silent, or a message that does not say what to use, is RED.
+    if [ "$rc" -eq 0 ] || ! printf '%s' "$out" | grep -q 'JACK_'; then
+      echo "  SILENT NON-GOAL: $k exits $rc without naming what Jack does instead (JACK_*) — an absent non-goal must REFUSE by name (#155)" >&2
+      bad=$((bad + 1))
+    fi
+  done
+  echo "  non-goal:  declared $nong (counted SEPARATELY from missing; each DEMONSTRATED: non-zero exit + a named reason)"
+
   # extra is informational only — Jack's own flags (--no-guardrails, --dump-config) are legitimate.
   {
     while IFS= read -r line; do [ -n "$line" ] && echo "  extra flag (ok): $line"; done < "$tmp/extra_f"
@@ -215,6 +241,18 @@ Commands:
 CAP
 
   make_bin() {  # $1=path ; $2=help body
+    {
+      printf '#!/usr/bin/env bash\n'
+      # `--help` prints the help; a BARE first arg with no --help models a REFUSED non-goal: non-zero
+      # exit AND a message naming what Jack does instead (JACK_*). The #155 non-goal-execution check
+      # requires exactly that, so the stub must be able to satisfy it (a silent stub is the RED case).
+      printf 'case " $* " in *" --help "*) ;; *) if [ -n "$1" ] && [ "${1#-}" = "$1" ]; then echo "jack: \x27$1\x27 is not supported — set JACK_BASE_URL / JACK_API_KEY" >&2; exit 1; fi ;; esac\n'
+      printf 'cat <<"HELPEOF"\n'; printf '%s\n' "$2"; printf 'HELPEOF\n'
+    } > "$1"
+    chmod +x "$1"
+  }
+  # A SILENT stub: absent-and-silent must be RED (the negative control for the non-goal check).
+  make_silent_bin() {  # $1=path ; $2=help body
     { printf '#!/usr/bin/env bash\n'; printf 'cat <<"HELPEOF"\n'; printf '%s\n' "$2"; printf 'HELPEOF\n'; } > "$1"
     chmod +x "$1"
   }
@@ -247,6 +285,7 @@ Commands:
   make_bin "$tmp/bin-full"    "$FULL"
   make_bin "$tmp/bin-missing" "$MISSING"
   make_bin "$tmp/bin-extra"   "$EXTRA"
+  make_silent_bin "$tmp/bin-silent" "$MISSING"   # absent AND silent — the non-goal negative control
 
   # the declared file: the three gaps --gamma, mcp, plugin
   cat > "$tmp/decl-all.txt" <<'DECL'
@@ -269,6 +308,15 @@ DECL
     ok "full surface -> GREEN (nothing missing, nothing declared)"
   else
     bad "full: expected GREEN, got: $out"
+  fi
+
+  # 1b. a NON-GOAL absent but SILENT -> RED (#155: silence is indistinguishable from an oversight)
+  if out="$(run "$tmp/bin-silent" "$tmp/decl-all.txt")"; then
+    bad "silent non-goal: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'SILENT NON-GOAL'; then
+    ok "silent non-goal RED — $(printf '%s' "$out" | grep -m1 'SILENT NON-GOAL')"
+  else
+    bad "silent non-goal: RED but not for the silent reason: $out"
   fi
 
   # 1. missing & undeclared -> RED

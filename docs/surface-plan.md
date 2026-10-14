@@ -131,3 +131,36 @@ This plan sizes and sorts; it implements nothing and changes no gate. It does no
 scope ruling (`docs/surface-scope.md`: CORE 25 / NON-GOAL 15), does not decide the plugin
 config-home question (#161), and does not estimate the *flagship* features the 59 gaps do not name
 (the agent loop, the TUI, MCP transport) — those are not surface gaps.
+
+## RULING — auth is a permanent non-goal (operator, 2026-10-14)
+
+> "It's designed to use openai and anthropic compatible llm endpoints... not user/pass product for
+> accessing llms we provide... users will use their own llm endpoints... either local or from
+> providers like open router etc..."
+
+Settled: **login / logout / token-setup / any account or subscription flow = NON-GOAL, permanently.**
+Jack is not a product that fronts LLMs we host, so there is no account to log in to. The bring-your-
+own-endpoint config **is** the auth story — `JACK_BASE_URL` / `JACK_API_KEY` / `JACK_MODEL`
+(`crates/jack-config/src/lib.rs:126,129,132`); the #153-class-2 removal of the vendor-named fallbacks
+stays. `auth` therefore leaves the "C or D?" question: it is **D**, and its bucket-C entry is withdrawn.
+
+Under the bucket-D ruling a non-goal may sit in `non-goal` **only if the gate DEMONSTRATES the
+deliberate absence BY EXECUTION** — so this is not zero work: `jack auth` (and `auth/login`,
+`auth/logout`, `auth/status`) must exit non-zero **and name what Jack does instead** (a `JACK_*`
+pointer). A non-goal that is absent but silent is RED.
+
+### CORRECTION — the ruling moves a row, it does not shrink the surface
+
+His sentence has a second half the plan never accounted for: "**openai AND anthropic** compatible".
+Jack speaks only the Anthropic Messages wire (`encode_request`, `crates/jack-provider/src/wire.rs:69`
+always emits an Anthropic body, `x-api-key` at `:100`), yet `crates/jack-provider/src/lib.rs:4` and
+`:55` BOTH document `openai-compat` as an adapter that exists. Declared in two places, implemented in
+neither. Filed as **#206**.
+
+| new row (#155 accounting) | status | note |
+|---|---|---|
+| `openai-compat` wire adapter | **MISSING — real work, never a non-goal** | needs a captured turn from a real OpenAI-compatible endpoint first, on the runner, never the operator's laptop |
+
+It is NOT one of the 52 flags; it is a new row that GREW while the auth row shrank. Out of scope here:
+implementing #206, touching `JACK_BASE_URL`/`JACK_API_KEY`/`JACK_MODEL`, the `anthropic-version` /
+`anthropic-beta` headers (keep-list #130).

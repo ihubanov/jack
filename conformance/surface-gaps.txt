@@ -38,9 +38,28 @@ command|plugin|core-planned|#155
 command|mcp|core-planned|#155
 command|agents|core-planned|#155
 #
-# DELIBERATE NON-GOAL 15 — one-line reason each (docs/surface-scope.md; recorded in
-# docs/operator-decisions.md, because an undocumented non-goal is indistinguishable from an oversight).
-command|auth|non-goal|manages the reference's subscription login; Jack talks to a local endpoint
+# LANDED as ACCEPT-AND-IGNORE (#155 bucket A, docs/surface-plan.md): the ten flags below now PARSE
+# and do NOTHING, so they appear in Jack's --help and are no longer GAPS — their declarations were
+# deleted here (a declaration that outlives implementation goes STALE and REDs the gate). The reason
+# each is safe to ignore now lives on its flag in crates/jack-cli/src/main.rs:
+#   --chrome --no-chrome --ide --tmux --from-pr --max-budget-usd --betas --file --bare --mcp-debug
+#
+# LANDED as REFUSED subcommands (#155 bucket D): install, update, doctor, setup-token exist by name
+# and refuse with a named reason, so the gate counts them present as commands. Their declarations
+# were deleted here for the same reason.
+#
+# STILL A NON-GOAL (AWAITING OPERATOR, #155): `auth` — a local gateway may need none of it; the
+# operator has not placed it (C or D). Its subcommands inherit that, below.
+# RULED NON-GOAL, operator 2026-10-14 (his words): Jack "is designed to use openai and anthropic
+# compatible llm endpoints ... not user/pass product for accessing llms we provide ... users will use
+# their own llm endpoints". So there is NO account to log in to — auth and every account flow is a
+# permanent non-goal. The auth story IS the bring-your-own-endpoint config: JACK_BASE_URL /
+# JACK_API_KEY / JACK_MODEL (crates/jack-config/src/lib.rs). Each row below refuses BY NAME (non-zero
+# exit + this reason) — a non-goal that is absent but SILENT is RED.
+command|auth|non-goal|Jack has no account: it uses openai/anthropic-compatible endpoints YOU supply — set JACK_BASE_URL / JACK_API_KEY / JACK_MODEL (operator ruling 2026-10-14)
+subcommand|auth/login|non-goal|no account to log in to: configure JACK_BASE_URL / JACK_API_KEY for your own endpoint (operator 2026-10-14)
+subcommand|auth/logout|non-goal|nothing to log out of: your endpoint config is the JACK_* env vars (operator 2026-10-14)
+subcommand|auth/status|non-goal|no subscription status exists: check JACK_BASE_URL reaches your gateway (operator 2026-10-14)
 #
 # LEVEL 2 — subcommands (#164-#172 observation sweep, docs/spec/core/observation-sweep-noninteractive.md).
 # 19 subcommands under mcp (8) / plugin (8) / auth (3); every one is measured as MISSING from Jack
@@ -63,9 +82,6 @@ subcommand|plugin/marketplace|core-planned|#172
 subcommand|plugin/uninstall|core-planned|#172
 subcommand|plugin/update|core-planned|#172
 subcommand|plugin/validate|core-planned|#172
-subcommand|auth/login|non-goal|auth is a non-goal (subscription login); its subcommands inherit that
-subcommand|auth/logout|non-goal|same — auth is a non-goal
-subcommand|auth/status|non-goal|same — auth is a non-goal
 #
 # LANDED this MR (#155 buckets A + D), so deleted from the ledger above:
 #   A (accept-and-ignore, parse+no-op): --chrome --no-chrome --ide --tmux --from-pr --max-budget-usd
