@@ -1239,6 +1239,9 @@ mod tests {
         assert_eq!(ui.ask_workspace_trust(std::path::Path::new("/tmp/x")), None);
         // A queued index comes back verbatim (0 = the "Yes, I trust" option).
         ui.queue_trust_answer(0);
-        assert_eq!(ui.ask_workspace_trust(std::path::Path::new("/tmp/x")), Some(0));
+        assert_eq!(
+            ui.ask_workspace_trust(std::path::Path::new("/tmp/x")),
+            Some(0)
+        );
     }
 }

@@ -379,7 +379,10 @@ mod tests {
     fn workspace_trust_dialog_matches_the_fixture_shape() {
         let d = PermissionDialog::workspace_trust(std::path::Path::new("/tmp/x"));
         assert_eq!(d.header, "Accessing workspace:");
-        assert_eq!(d.options, vec!["1. Yes, I trust this folder", "2. No, exit"]);
+        assert_eq!(
+            d.options,
+            vec!["1. Yes, I trust this folder", "2. No, exit"]
+        );
         assert_eq!(d.footer, "Enter to confirm \u{b7} Esc to cancel");
         assert!(
             d.body.iter().any(|l| l == "/tmp/x"),
@@ -393,6 +396,9 @@ mod tests {
         );
         // Jack's own voice: no vendor product name anywhere (#146/#154).
         let all = format!("{} {:?}", d.header, d.body);
-        assert!(!all.contains("Claude"), "no vendor name in Jack's dialog: {all}");
+        assert!(
+            !all.contains("Claude"),
+            "no vendor name in Jack's dialog: {all}"
+        );
     }
 }

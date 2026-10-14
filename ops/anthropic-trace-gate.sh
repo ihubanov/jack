@@ -76,10 +76,15 @@ VIOLATION_RE='(env::var(_os)?|option_env!)[[:space:]]*\([[:space:]]*"(ANTHROPIC_
 EMITTED_RE='\b(Anthropic|Claude)\b'
 
 # --- keep-list A: "path-suffix|line-regex|note"; a candidate is exempt iff BOTH match -----------
-# EMPTY as of #127: the six LEGACY direct reads are now routed through `jack_config::first_set`, so
-# the stale-ratchet went RED on their former entries and this list was emptied. The wire-protocol
-# names the issue protects are NOT env reads — rule A cannot see them; that IS the distinction.
-KEEP=()
+# #202: the vendor literal in the trust-dialog test exists ONLY inside a NEGATIVE assertion — the
+# dialog must emit no vendor name. The gate cannot distinguish EMITTING a name from ASSERTING one is
+# absent, so this is kept by path+line rather than by teaching the gate a bypass pattern (a syntactic
+# bypass would let anyone emit a name by wrapping it in a negative-looking assertion). The
+# stale-ratchet fails this entry the moment the assertion stops matching, so it cannot rot; removing
+# this keep makes the GATE red, not the test wrong.
+KEEP=(
+  "crates/jack-tui/src/permission_dialog.rs|contains.*Claude|#202: vendor literal inside a negative assertion (the trust dialog emits no vendor name)"
+)
 
 # --- keep-list B: the string names that are an observed contract, not a trace (#146) -------------
 # Each entry: path-suffix|line-regex|note. A rule-B candidate is exempt iff the file path ends with
