@@ -350,13 +350,14 @@ impl<B: Backend> TuiUi<B> {
     fn push_tool_result(&self, tool: Option<&str>, content: &str) {
         const CAP: usize = 12;
         let is_read = matches!(tool, Some("Read"));
-        let strip = |l: &str| if is_read { strip_read_gutter(l) } else { l };
-        let lines: Vec<&str> = content.split('\n').collect();
+        let lines: Vec<&str> = content.lines().collect();
         let shown = lines.len().min(CAP);
         let first = lines.first().copied().unwrap_or("");
-        self.push_line(format!("[tool result] {}", strip(first)));
-        for line in lines.iter().skip(1).take(shown.saturating_sub(1)) {
-            self.push_line(format!("  {}", strip(line)));
+        let first_text = if is_read { strip_read_gutter(first) } else { first };
+        self.push_line(format!("[tool result] {first_text}"));
+        for line in lines.iter().skip(1).take(shown.saturating_sub(1)).copied() {
+            let text = if is_read { strip_read_gutter(line) } else { line };
+            self.push_line(format!("  {text}"));
         }
         let remainder = lines.len().saturating_sub(shown);
         if remainder > 0 {
