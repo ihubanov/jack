@@ -131,9 +131,8 @@ gate() {
   LC_ALL=C comm -23 "$tmp/ref_s" "$tmp/jk_s" > "$tmp/miss_s"
 
   echo "surface-coverage-gate: bin=$bin"
-  echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(wc -l < "$tmp/miss_f") | extra $(wc -l < "$tmp/extra_f")"
-  echo "  commands:  implemented $(wc -l < "$tmp/impl_c") | missing $(wc -l < "$tmp/miss_c") | extra $(wc -l < "$tmp/extra_c")"
-  echo "  subcmds:   implemented $(wc -l < "$tmp/impl_s") | missing $(wc -l < "$tmp/miss_s")"
+  # The three counts are printed AFTER the declaration is parsed (below), so `missing` can EXCLUDE
+  # declared non-goals and `non-goal` can be its own column (#155).
 
   # declared gaps: kind|name|status|ref-or-reason
   local -A DECL=()
@@ -196,7 +195,21 @@ gate() {
       bad=$((bad + 1))
     fi
   done
-  echo "  non-goal:  declared $nong (counted SEPARATELY from missing; each DEMONSTRATED: non-zero exit + a named reason)"
+  # THE THREE COUNTS (#155): implemented | missing | non-goal. `missing` EXCLUDES declared non-goals —
+  # a non-goal is a deliberate absence, not a gap — and `non-goal` is its own column, DEMONSTRATED by
+  # execution above. A declared non-goal the binary actually implements already REDs as STALE.
+  nong_f=0; nong_c=0; nong_s=0
+  for k in "${!DECL[@]}"; do
+    [ "${DECL[$k]%%|*}" = non-goal ] || continue
+    case "${k%%:*}" in
+      flag)       nong_f=$((nong_f + 1)) ;;
+      command)    nong_c=$((nong_c + 1)) ;;
+      subcommand) nong_s=$((nong_s + 1)) ;;
+    esac
+  done
+  echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(( $(wc -l < "$tmp/miss_f") - nong_f )) | non-goal $nong_f | extra $(wc -l < "$tmp/extra_f")"
+  echo "  commands:  implemented $(wc -l < "$tmp/impl_c") | missing $(( $(wc -l < "$tmp/miss_c") - nong_c )) | non-goal $nong_c | extra $(wc -l < "$tmp/extra_c")"
+  echo "  subcmds:   implemented $(wc -l < "$tmp/impl_s") | missing $(( $(wc -l < "$tmp/miss_s") - nong_s )) | non-goal $nong_s"
 
   # extra is informational only — Jack's own flags (--no-guardrails, --dump-config) are legitimate.
   {
