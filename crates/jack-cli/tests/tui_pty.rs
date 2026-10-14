@@ -922,6 +922,51 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     );
 }
 
+/// GATE 13 (#189) — assistant markdown is RENDERED, not drawn as source.
+///
+/// The operator, reading the installed binary, saw literal `|`/`*`: a GFM pipe table was drawn
+/// verbatim (raw `| File | Description |` rows) and emphasis as asterisks. The reference renders
+/// tables as **aligned, bordered columns** (observed from an execution of the reference — the
+/// operator's side-by-side run; the exact glyphs here are Jack's own choice, the *shape* is the
+/// observed axis). This drives the shipped binary under a pty with a table-plus-emphasis turn and
+/// asserts the rendered grid: the raw source must NOT survive, and the table must be drawn as
+/// bordered columns. Shown **failing first** on the pre-renderer binary (the raw pipe row appears).
+///
+/// **Non-coverage:** this does not prove pixel parity in every terminal emulator, nor full
+/// CommonMark coverage (only the constructs seen in the report: pipe tables, emphasis).
+#[test]
+fn gate13_assistant_markdown_renders_a_table_as_aligned_columns() {
+    let _serial = pty_lock();
+    const TABLE: &str = "Here is the inventory:\n\n\
+        | File | Description |\n\
+        |---|---|\n\
+        | README.md | the readme |\n\
+        | calc.py | has a bug |\n\n\
+        That is **all** of it.";
+    let sess = boot_reply(TABLE);
+    sess.send(b"inventory");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // The table's top-left corner must be drawn — the visible signal of a rendered table.
+    assert!(
+        sess.wait_for(25, |s| s.grid_text().contains('\u{250c}')), // ┌
+        "the markdown table was not rendered as a bordered table (#189); grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    // The RAW markdown source must not survive — an unrendered pipe row is the defect.
+    assert!(
+        !grid.contains("| File | Description |"),
+        "the markdown source was drawn verbatim — no markdown rendering (#189):\n{grid}"
+    );
+    // The table is drawn with a column separator and its cells appear.
+    assert!(
+        grid.contains('\u{2502}') && grid.contains("README.md") && grid.contains("calc.py"),
+        "the table columns/cells were not drawn (#189):\n{grid}"
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
