@@ -1068,6 +1068,55 @@ fn gate15_text_tool_text_render_in_order() {
     );
 }
 
+/// GATE 16 (#200) — the mouse WHEEL scrolls the transcript.
+///
+/// Jack had no mouse support at all. Feed SGR wheel events (`CSI < 64;col;row M` = wheel up,
+/// `65` = wheel down) through the pty and assert the view moves: a tall turn shows only its tail,
+/// wheel-up reveals the head, wheel-down returns to the tail.
+///
+/// **Non-coverage:** emulators differ in SGR reporting and in scroll speed; this pins the wheel
+/// wiring, not a universal feel.
+#[test]
+fn gate16_mouse_wheel_scrolls_the_transcript() {
+    let _serial = pty_lock();
+    // 60 numbered lines so the pane (~35 rows) can only show the tail.
+    let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
+    let sess = boot_reply(&reply);
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_for(25, |s| s.grid_text().contains("SCROLL_59")),
+        "the tail never rendered:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("SCROLL_00"),
+        "the head is already visible — the pane is too tall for this test to mean anything:\n{}",
+        sess.grid_text()
+    );
+    // Wheel up hard (SGR button 64) — the view must scroll back toward the head.
+    for _ in 0..12 {
+        sess.send(b"\x1b[<64;10;10M");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        sess.wait_for(10, |s| s.grid_text().contains("SCROLL_00")),
+        "the mouse wheel did not scroll the transcript (#200):\n{}",
+        sess.grid_text()
+    );
+    // Wheel down (SGR button 65) returns to the tail.
+    for _ in 0..12 {
+        sess.send(b"\x1b[<65;10;10M");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        sess.wait_for(10, |s| s.grid_text().contains("SCROLL_59")),
+        "the mouse wheel did not return to the tail (#200):\n{}",
+        sess.grid_text()
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
