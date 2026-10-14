@@ -80,6 +80,53 @@ licence-coherence:
     - bash conformance/gates/licence-coherence/run.sh --self-test
     - bash conformance/gates/licence-coherence/run.sh
 
+# Gate-wiring meta-gate (#194) — is every gate in conformance/gates/ actually EXECUTED?
+# A count on 2026-10-14 found TWO gates that no job ran: `kanban-node` (#185/#191) and `task-board`
+# (#175) — the gates written FOR the defects that then survived a fully green pipeline. Both were
+# green and negative-controlled; nothing invoked them. `conformance/runner.py` discovers
+# `fixtures/**/*.meta.json` and NOTHING ELSE, so dropping a gate into conformance/gates/ wires it to
+# nothing: being named in THIS FILE is the only thing that runs a gate. That is capability-present /
+# surface-absent (#140 #181 #187 #188 #147) turned on the verification layer, and it is worse than
+# an absent gate, because the directory listing reads as coverage.
+# NO `changes:` RULE ON PURPOSE. The defect is a gate ADDED without wiring; a rule scoped to
+# conformance/gates/** would still catch that, but a rule is one more thing that can be narrowed
+# later until the job stops running — which is the very failure being fixed. It is a sub-second
+# bash+grep check, so it runs on every pipeline.
+gate-wiring:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - bash conformance/gates/gate-wiring/check.sh --self-test
+
+# #185 (a kanban tool returning ok with no node reachable) and #191 (the model handed a bare
+# non-content-block list, destroying the real content). Both shipped on green BECAUSE this gate was
+# never run. `--self-test` is the whole job: it proves RED is reachable for both lies AND enforces
+# the #191 mirror by PARSING `WIRE_BLOCK_TYPES` out of crates/jack-cli/src/turn.rs and comparing —
+# a hand-copied list with a comment asserting its own correctness is the stale-env family in soft
+# form, and this gate was sent back twice for exactly that. A source it cannot parse FAILS.
+# Unconditional: the drift it guards is in turn.rs, and a `changes:` rule that forgot that path
+# would make the mirror silently optional.
+kanban-node-gate:
+  image: rust:1-bookworm
+  stage: lint
+  script:
+    - python3 conformance/gates/kanban-node/check.py --self-test
+
+# #175 — SAGE is the single task store (operator ruling 143cabe) and the board is a VIEW over it.
+# This gate checks the DIRECTION, not an on-disk shape: an on-disk-shape check would pass a second
+# store happily. `--self-test` proves all five sage-wins branches plus both no-delete branches go
+# RED when they should; `--no-delete` then runs against the real crate, where a finished task must
+# move by STATUS — a task is never deleted, the trail is the point.
+task-board-gate:
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - changes: ["crates/jack-tasks/**/*", "crates/jack-cli/src/sage.rs", "conformance/gates/task-board/**/*"]
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - bash conformance/gates/task-board/run.sh --self-test
+    - bash conformance/gates/task-board/run.sh --no-delete crates/jack-tasks/src/lib.rs
+
 # MR auto-close guard. GitLab's instance issue_closing_pattern is case-insensitive and matches
 # ANYWHERE in the title/description — and it is evaluated against the MERGE COMMIT GitLab generates
 # from the MR — so a closing keyword next to an issue reference auto-closes that issue on merge,
