@@ -907,3 +907,45 @@ absence for a defect.
 
 **Status: RULED.** Recorded against #198; #196 and #197 remain prerequisites — they are the
 deadlock, and generation prevents staleness arising without unlocking it once it exists.
+
+## 2026-10-14 — SAGE ports are SELECTED FREE at start, not moved to different constants
+
+**Asked:** nothing. The supervisor had already issued an instruction on #195 — *move both CometBFT
+ports off SAGE's defaults* — and the operator read it and replaced it unprompted:
+
+> *"Also can we have some sort of free port select for SAGE?"*
+
+**Status: RULED, and it supersedes the supervisor's instruction.** It is recorded here because it
+overrode a decision already given to a role session, and because the reasoning generalises well
+beyond ports.
+
+**Why his direction is better, stated plainly so nobody re-derives the worse one.** "Move the ports
+off the defaults" swaps one set of hardcoded numbers for another. It fixes the one collision that was
+observed and leaves the class intact: the next tool on the host picks the new pair, or SAGE changes
+its defaults, and Jack breaks again in exactly the same way. An invariant of the form *"our constants
+happen not to clash with theirs"* degrades the moment the environment changes, and it degrades
+**silently** — which is precisely how #195 arose. REST was asserted not to be claude-local's port;
+the CometBFT pair was never checked, and Jack's RPC had been set to another node's P2P port.
+
+A port chosen **because it was observed free** cannot be a port something else holds, by
+construction. That is a different kind of claim from a lucky constant, and it is the kind that
+survives a changing host.
+
+**What this licensed, as built in !280:** all four ports (REST, TLS, CMT RPC, CMT P2P) selected by
+binding port 0 and releasing; mutual distinctness by construction, each selection told what is
+already taken; discovery from the node's **own sentinel** rather than a constant, so the address is
+Jack's by construction and not by two numbers agreeing; a fixed-port override kept for anyone with
+firewall rules, and an explicitly-set override **verified free** so a held one fails loudly instead
+of being silently reused; the probe-to-bind race handled by bounded retry with a **named** error
+(#195.4) rather than a 30-second timeout that hides the cause.
+
+**What it did NOT license:** relaxing the foreign-brain refusal. `node_is_jacks()` still requires a
+live sentinel pid **and** a live port — dynamic selection is not a reason to accept "something is
+answering". The gate's assertion changes shape with the design: from *"Jack's port is not
+claude-local's"* (true for the port that was checked) to *"every port was verified free at
+selection, the four are distinct, and none fell back to a hardcoded value"*, negative-controlled by
+injecting an occupied port.
+
+**The general rule, for the next time this shape appears:** prefer an invariant that holds by
+construction over one that holds by coincidence, and treat "these numbers happen not to clash" as an
+unverified assumption wearing a constant's clothing.
