@@ -18,28 +18,44 @@
 # target is what produced THREE staleness events in one hour on 2026-10-14 — see #198 for the
 # generate-and-drift-check design, and #196/#197 for why a stale value could not be fixed at all.
 #
-gate_sha: 3d5d804e6a80e2a4df69408d27117e86fb19e9fd
-artifact: jack-v0.2.0-g3d5d804-linux-x64.tar.gz
-artifact_sha256: 51cbdd590d8c120cdde40fca369fba390067d9b131984502776fcb5094330a2f
-artifact_source_sha: 3d5d804e6a80e2a4df69408d27117e86fb19e9fd
+gate_sha: 19953d863bdfd5d094d5bb59143298e9f0c8c1a2
+artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz
+artifact_sha256: 721857f64f0678db1a2ee494872f174c20a8879dd87d34a34d9e525764024bc3
+artifact_source_sha: 19953d863bdfd5d094d5bb59143298e9f0c8c1a2
 container_image: debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
 gate_runner_sha: 5810910c58ecad36ada2959555ffe7a103464f16
-nonce: M8-f9cbbdf7abe5
+nonce: M8-77a3a271139d
 # Notes (why this PASS is honest):
-# - Re-run 2026-10-14 against the artifact CI built from THIS commit (pipeline 3777, job 24846),
+# - Re-run 2026-10-14 against the artifact CI built at 19953d86 (pipeline 3794, job 25207),
 #   downloaded and checksum-verified (`sha256sum -c`: OK) before the gate saw it. Engine podman
-#   5.7.0; image pinned by the SAME digest the two previous PASSes used, so the verdicts compare.
-# - Order of operations: `--self-test` (28 assertions, PASS) BEFORE the gate, so the engine was
-#   shown capable of failing first. A5 was satisfied by the nonce ALONE in out/turn.txt, under the
-#   post-#122 assertion — not licensable by the retired containment claim #97/#121 rested on.
-# - This is the SECOND refresh today. The first (e178026, artifact g3110131) was correct and went
-#   stale TEN MINUTES later when !273 moved install.sh. That is #198's whole argument: the staleness
-#   was not negligence, it is what a hand-maintained mirror of a moving target does.
-# - NOT covered, and known: the artifact ships NO SAGE node (#147 open; bundle in !278, held as
-#   Draft because CI would still build a node-less tarball). Beyond that, #195 means Jack's node
-#   could not start on this host even with the node bundled — it hands sage-gui a CometBFT RPC port
-#   that the other local node already holds. The gate asserts install + version + one real turn; it
-#   does NOT assert a reachable board, and nothing here should be read as evidence that SAGE works.
+#   5.7.0; image pinned by the SAME digest the three previous PASSes used, so the verdicts compare.
+# - Order of operations: `--self-test` (11 assertions, PASS) BEFORE the gate, so the engine was
+#   shown capable of failing first, and `--negative-control` AFTER it, which rejected a crafted
+#   cargo-needing artifact (`exit 127; execlp cargo: No such file or directory`). A PASS flanked by
+#   a demonstrated FAIL is the only kind worth recording. A5 was satisfied by the nonce ALONE in
+#   out/turn.txt, under the post-#122 assertion.
+# - FIRST refresh against an artifact that SHIPS THE NODE. `tar tzf` lists `./sage-gui` beside
+#   `./jack` and `./install.sh`, and the `sage-bundle` job proved it executable and matching the
+#   pin (v11.23.23, 96c297521ea5790029f1d0dffca0087db402d6e6) before this gate ran. The previous
+#   three PASSes were all node-less tarballs (#147 was open).
+# - Why this sha and not main's tip: 19953d86 is a DESCENDANT of the newest release-surface change
+#   (9c8b7eb45a) and of the newest gate-runner change (5810910c), and is CONTAINED in main — the
+#   three conditions the staleness check actually tests. Rebuilding main's tip would have changed
+#   neither axis, and three successive main builds were cancelled trying (#197): a docs-only commit
+#   to main cancels an in-flight build and creates a successor with NO build job, because `build`'s
+#   `changes:` rules match nothing in a docs commit.
+# - This is the THIRD refresh in one day. The first (e178026, g3110131) went stale TEN MINUTES
+#   later when !273 moved install.sh; the second (e4963ae, g3d5d804) went stale when !278 moved
+#   ops/release.sh. That is #198's whole argument: the staleness is not negligence, it is what a
+#   hand-maintained mirror of a moving target does. #198's generator (!283) replaces six of these
+#   seven values with generated ones; this refresh is its bootstrap.
+# - NOT covered, and known: the gate asserts install + version + one real turn. It does NOT start
+#   the bundled node and does NOT assert a reachable board, so nothing here is evidence that SAGE
+#   works end to end — that is #191, in !287. #195 (the CometBFT port collision that stopped Jack's
+#   node starting on a host already running one) is FIXED and merged: all four ports are now
+#   selected free at start rather than hardcoded.
 # - Harness note: the gate forwards only JACK_MODEL / JACK_API_KEY / JACK_BASE_URL. Run it with
 #   JACK_MODEL UNSET and the container's turn comes back EMPTY while jack still exits 0 — #193 —
-#   which reads as an A5 nonce failure and points at the artifact instead of at the caller.
+#   which reads as an A5 nonce failure and points at the artifact instead of at the caller. This
+#   run pre-flighted both values before invoking the gate. !282 makes A0 refuse an unset model so
+#   the next caller cannot make that mistake silently.
