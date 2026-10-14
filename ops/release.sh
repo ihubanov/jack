@@ -187,7 +187,7 @@ elif [ -n "$SAGE_GUI" ]; then
     JACK_SAGE_BIN="$GUI_DEST" bash "$ROOT/ops/sage-pin-check.sh" ||
         { echo "release: ERROR: --sage-gui does not match sage-version.lock" >&2; exit 1; }
     echo "release: bundled sage-gui from $SAGE_GUI"
-elif bash "$ROOT/ops/sage-vendor.sh" "$GUI_DEST" >/dev/null 2>&1; then
+elif bash "$ROOT/ops/sage-vendor.sh" "$GUI_DEST"; then
     echo "release: bundled the pinned sage-gui (built from source at the pinned sha)"
 else
     WARN="release: WARNING: no sage-gui bundled — the artifact installs with NO SAGE node. Provide a Go toolchain, or --sage-gui <verified binary>."

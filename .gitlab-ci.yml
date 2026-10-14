@@ -788,18 +788,38 @@ conformance:
 # wraps it — with `install.sh` — as `dist/jack-<version>-linux-x64.tar.gz` (+ .sha256).
 # It runs on every pipeline (not just main/tags) so the artifact and its installer are proven
 # on each MR; the tags-only publish to the generic package registry is #100's job.
+# Release-surface inputs — the packaging job, the SAGE node it bundles, and the crates. Shared by
+# `sage-node`, `build` and `sage-bundle` so their `needs` DAG never has a SKIPPED dependency.
+.release-inputs: &release-inputs
+  - if: '$CI_COMMIT_TAG'
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "sage-version.lock", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
+
+# --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
+# `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
+# CGO_ENABLED=0), so a plain golang image builds it. SAGE has no vendor/, so `go build` fetches
+# modules (network). ops/sage-vendor.sh embeds the pinned tag + FULL sha and verifies against the lock.
+sage-node:
+  image: golang:1.26-bookworm
+  stage: build
+  rules: *release-inputs
+  script:
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates
+    - bash ops/sage-vendor.sh sage-gui
+  artifacts:
+    paths: [sage-gui]
+    expire_in: 1 week
+
 build:
   extends: .cargo-job
   stage: build
+  needs: [sage-node]
   # The musl release build is a PACKAGING artifact and the heaviest job (~9 min). Run it on a TAG
   # (a release always builds) and whenever a packaging/dependency/crate input changes — NOT on a
   # docs-only or ops-only merge, even on the default branch: the supervisor measured ~96 jobs of
   # bookkeeping from markdown shift-log commits competing for the same slots as MR pipelines. The
   # artifact from the last code-changing merge remains the current binary; a tag always rebuilds.
   # Per-MR correctness is fmt-clippy/test/conformance.
-  rules:
-    - if: '$CI_COMMIT_TAG'
-    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
+  rules: *release-inputs
   script:
     # SHIPPED libc is musl-static (M8 decision, #99): `ops/release.sh` defaults to
     # x86_64-unknown-linux-musl. That needs the rust target plus a musl C cross-compiler for
@@ -808,13 +828,30 @@ build:
       rustup target add x86_64-unknown-linux-musl
       apt-get update -qq
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq musl-tools
-    - bash ops/release.sh --out dist
+    # --sage-gui <path> uses the node `sage-node` produced; --require-sage-bundle makes a missing
+    # node a FAILURE, so CI can no longer produce (and exit 0 on) a node-less tarball.
+    - bash ops/release.sh --out dist --sage-gui sage-gui --require-sage-bundle
   artifacts:
     # Scope to the tarball + digest, not the release tree — `target/release/` grew past the
     # coordinator's upload limit once jack-mcp pulled reqwest/rustls/hyper, failing every rust
     # MR at artifact upload (413 Request Entity Too Large) even though the build succeeded.
     paths: [dist/*.tar.gz, dist/*.sha256]
     expire_in: 1 week
+
+# --- the ARTIFACT-CONTENTS gate (#147). A gate nothing runs is not a gate (#194): this job is what
+# turns a node-less artifact into a RED pipeline instead of a green one nobody checked. Self-test
+# FIRST (negative-controlled on all four branches), then the live check over the built tarball, then
+# the plain-manifest listing as the human-readable evidence line.
+sage-bundle:
+  image: rust:1-bookworm
+  stage: build
+  needs: [build]
+  rules: *release-inputs
+  before_script: []
+  script:
+    - bash ops/sage-bundle-gate.sh --self-test
+    - bash ops/sage-bundle-gate.sh dist/jack-*.tar.gz
+    - tar tzf dist/jack-*.tar.gz | grep -x './sage-gui'
 
 # In-repo proxy for the #97 clean-container gate: take the artifact `build` produced, install
 # it with the installer, and run it — WITHOUT cargo/rustc on PATH (`env -i`). Proves the

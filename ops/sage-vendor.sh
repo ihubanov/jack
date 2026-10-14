@@ -45,7 +45,15 @@ build_from_source() {
         echo "      job must add one (CI item for jack-architect), or pass --from <verified binary>." >&2
         exit 1
     }
-    ( cd "$src" && go build -o "$dest" ./cmd/sage-gui ) || { echo "FAIL: go build ./cmd/sage-gui" >&2; exit 1; }
+    # CGO_ENABLED=0 matches upstream's goreleaser build (sage-gui is pure Go — no GUI/native deps),
+    # so it builds in a plain golang image. The ldflags embed the PINNED tag + FULL sha into the
+    # binary's own `version` output, so ops/sage-pin-check.sh can confirm what it was built from
+    # (upstream's goreleaser embeds only the SHORT commit; we embed the full sha).
+    local tag
+    tag="$(read_pin SAGE_TAG)"
+    ( cd "$src" && CGO_ENABLED=0 go build \
+        -ldflags "-s -w -X main.version=$tag -X main.commit=$sha -X main.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        -o "$dest" ./cmd/sage-gui ) || { echo "FAIL: go build ./cmd/sage-gui" >&2; exit 1; }
 }
 
 _self_test() {
