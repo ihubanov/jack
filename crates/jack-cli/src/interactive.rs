@@ -43,7 +43,7 @@ use jack_core::{
 use jack_perm::{PermissionEngine, WorkspaceTrust};
 use jack_provider::{AnthropicWire, ContentBlock, Message, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
-use jack_tui::{InputEvent, StopReason, TuiUi, Ui, UiEvent};
+use jack_tui::{InputEvent, MouseHint, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
 
 /// Takes over the terminal for the interactive session: enables raw mode, switches to the
@@ -56,7 +56,11 @@ use serde_json::Value;
 /// (#132): a run that exited via `Ctrl-C` left the tty with `-echo -icanon`, breaking the shell.
 /// The restore therefore also runs from a **signal** handler, which is the path a `Drop` cannot
 /// reach.
-struct Screen;
+struct Screen {
+    /// Whether stdout is a terminal. When it is not, the alternate screen and mouse reporting are
+    /// never emitted (#200) — a redirected run must not hijack or track a non-terminal.
+    is_tty: bool,
+}
 
 /// The terminal line settings from just before raw mode was enabled — what a signal-path restore
 /// returns to. Stored in atomics because a signal handler cannot lock or allocate.
@@ -78,7 +82,9 @@ fn restore_line_settings() {
             tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
         }
-        let seq = b"\x1b[?1049l\x1b[?25h"; // leave the alternate screen, show the cursor
+        // Disable mouse reporting, leave the alternate screen, show the cursor (#200). A Jack that
+        // dies leaving the terminal in alt-screen with mouse capture on is worse than no TUI.
+        let seq = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h";
         libc::write(
             libc::STDOUT_FILENO,
             seq.as_ptr() as *const libc::c_void,
@@ -98,7 +104,13 @@ extern "C" fn restore_on_signal(sig: libc::c_int) {
 
 impl Screen {
     fn enter() -> std::io::Result<Self> {
+        // Only take over a REAL terminal (#200): a redirected/piped run must not emit the
+        // alternate-screen or mouse-reporting sequences, and must install no signal handler.
+        if !crossterm::tty::IsTty::is_tty(&std::io::stdout()) {
+            return Ok(Self { is_tty: false });
+        }
         use crossterm::cursor::Hide;
+        use crossterm::event::EnableMouseCapture;
         use crossterm::terminal::EnterAlternateScreen;
         // Capture the pre-launch line settings and arm the signal path before raw mode goes on.
         unsafe {
@@ -118,19 +130,27 @@ impl Screen {
             );
         }
         crossterm::terminal::enable_raw_mode()?;
+        // Enter the alternate screen AND enable mouse reporting TOGETHER (#200): the reference
+        // couples mode and tracking — inline (default) has tracking OFF so the terminal's own
+        // drag-select works; the alternate screen turns it ON. Jack now matches that coupling —
+        // it never tracks in a mode where the user still expects native selection.
         let mut out = std::io::stdout();
-        crossterm::execute!(out, EnterAlternateScreen, Hide)?;
-        Ok(Self)
+        crossterm::execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        Ok(Self { is_tty: true })
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        if !self.is_tty {
+            return;
+        }
         use crossterm::cursor::Show;
+        use crossterm::event::DisableMouseCapture;
         use crossterm::terminal::LeaveAlternateScreen;
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
-        let _ = crossterm::execute!(out, LeaveAlternateScreen, Show);
+        let _ = crossterm::execute!(out, DisableMouseCapture, LeaveAlternateScreen, Show);
     }
 }
 
@@ -336,7 +356,12 @@ pub async fn run_interactive(
     //    edit echoes the composer through the shared renderer so the user sees what they type.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let composer_ui = Arc::clone(&ui);
-    spawn_key_reader(tx, move |text| composer_ui.set_composer(text));
+    let mouse_ui = Arc::clone(&ui);
+    spawn_key_reader(
+        tx,
+        move |text| composer_ui.set_composer(text),
+        move |hint| mouse_ui.on_mouse(hint),
+    );
 
     // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;
@@ -502,9 +527,13 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
 ///
 /// Raw mode is owned by [`Screen`] (enabled before this thread starts, restored on exit incl.
 /// signals); this thread must not toggle it, or the restore races process exit.
-fn spawn_key_reader<F>(tx: tokio::sync::mpsc::UnboundedSender<InputEvent>, on_edit: F)
-where
+fn spawn_key_reader<F, M>(
+    tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
+    on_edit: F,
+    on_mouse: M,
+) where
     F: Fn(String) + Send + 'static,
+    M: Fn(MouseHint) + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
@@ -540,7 +569,22 @@ where
                         _ => {}
                     }
                 }
-                // Non-key events (resize, mouse, focus) do not affect the composer.
+                // Mouse (#200): the wheel scrolls the transcript, a left click moves the composer
+                // caret. Jack enables mouse *reporting* (so it receives these), which means the
+                // terminal's own drag-select is bypassed — that is the cost of the alternate screen,
+                // which is entered only when stdout is a tty (see [`Screen`]).
+                Ok(Event::Mouse(m)) => {
+                    use crossterm::event::{MouseButton, MouseEventKind};
+                    match m.kind {
+                        MouseEventKind::ScrollUp => on_mouse(MouseHint::ScrollUp),
+                        MouseEventKind::ScrollDown => on_mouse(MouseHint::ScrollDown),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            on_mouse(MouseHint::Click(m.column, m.row));
+                        }
+                        _ => {}
+                    }
+                }
+                // Other non-key events (resize, focus) do not affect the composer.
                 Ok(_) => {}
                 Err(_) => {
                     let _ = tx.send(InputEvent::Quit);

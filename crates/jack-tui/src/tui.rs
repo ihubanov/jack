@@ -43,6 +43,18 @@ const USER_PREFIX: &str = "You: ";
 /// Transcript attribution (#145): the label drawn before the assistant's reply.
 const ASSISTANT_PREFIX: &str = "Jack: ";
 
+/// A mouse interaction routed from the terminal to the renderer (#200). The renderer never sees
+/// crossterm types — the CLI translates [`crossterm::event::MouseEvent`] into this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseHint {
+    /// Wheel up — scroll the transcript toward older content.
+    ScrollUp,
+    /// Wheel down — scroll toward the newest content.
+    ScrollDown,
+    /// A left click at a terminal cell `(column, row)` — positions the composer cursor.
+    Click(u16, u16),
+}
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -79,6 +91,11 @@ pub struct TuiUi<B: Backend> {
     /// truncates back to here and re-emits, so the message is drawn exactly once and updated in
     /// place as more text arrives.
     assistant_start: Mutex<usize>,
+    /// Lines scrolled **up** from the auto-anchored tail (#200): 0 follows the newest content.
+    /// Wheel up increments, wheel down decrements — the transcript is otherwise tail-anchored.
+    scroll_back: Mutex<u16>,
+    /// The composer caret's column within the composer text (0-based), moved by a click (#200).
+    composer_cursor: Mutex<u16>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -102,6 +119,8 @@ impl<B: Backend> TuiUi<B> {
             composer: Mutex::new(String::new()),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
+            scroll_back: Mutex::new(0),
+            composer_cursor: Mutex::new(0),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -115,6 +134,44 @@ impl<B: Backend> TuiUi<B> {
     /// the user sees what they type. Passing an empty string clears the composer (on submit).
     pub fn set_composer(&self, text: impl Into<String>) {
         *self.composer.lock().unwrap() = text.into();
+        self.draw();
+    }
+
+    /// Handle a mouse interaction (#200): the wheel scrolls the transcript, a left click places the
+    /// composer caret. Jack does not consume the drag — text selection stays the terminal's own
+    /// (enable mouse *reporting*, not selection) — so a drag still copies with the terminal's
+    /// selection, which is clean because the pane is a top rule and results carry no gutter.
+    pub fn on_mouse(&self, hint: MouseHint) {
+        match hint {
+            MouseHint::ScrollUp => self.scroll_up(3),
+            MouseHint::ScrollDown => self.scroll_down(3),
+            MouseHint::Click(col, _) => self.click_composer(col),
+        }
+    }
+
+    /// Scroll the transcript up, toward older content, by `n` lines (#200). The view is otherwise
+    /// tail-anchored; scrolling back to zero resumes following the newest content.
+    pub fn scroll_up(&self, n: u16) {
+        let mut s = self.scroll_back.lock().unwrap();
+        *s = s.saturating_add(n);
+        drop(s);
+        self.draw();
+    }
+
+    /// Scroll the transcript down, toward the newest content, by `n` lines (#200).
+    pub fn scroll_down(&self, n: u16) {
+        let mut s = self.scroll_back.lock().unwrap();
+        *s = s.saturating_sub(n);
+        drop(s);
+        self.draw();
+    }
+
+    /// Place the composer caret at terminal column `col` (#200). The composer text starts at column
+    /// 2 (past `❯ `); the caret index is the column past that, clamped to the composer's length.
+    pub fn click_composer(&self, col: u16) {
+        let len = self.composer.lock().unwrap().chars().count() as u16;
+        let idx = col.saturating_sub(2).min(len);
+        *self.composer_cursor.lock().unwrap() = idx;
         self.draw();
     }
 
@@ -290,8 +347,10 @@ impl<B: Backend> TuiUi<B> {
             // Panes: transcript (fills), the composer `❯` line, and a status row (§4).
             let chunks = Layout::vertical([
                 Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
+                Constraint::Length(1), // rule above the composer (#200)
+                Constraint::Length(1), // composer
+                Constraint::Length(1), // rule below the composer (#200)
+                Constraint::Length(1), // status
             ])
             .split(f.area());
             // The transcript is a **top rule only** (#173), never a box. `Block::bordered()` drew
@@ -311,7 +370,11 @@ impl<B: Backend> TuiUi<B> {
             // the view to the tail instead, using the paragraph's own wrapped line count (the exact
             // measure the renderer uses) so the last row of the turn is always on screen.
             let lines = body.line_count(inner.width.max(1));
-            let offset = lines.saturating_sub(inner.height as usize) as u16;
+            // Anchor to the tail, then let a wheel scroll BACK from it (#200): `scroll_back` is how
+            // many lines up from the newest content the view sits.
+            let tail = lines.saturating_sub(inner.height as usize);
+            let back = *self.scroll_back.lock().unwrap() as usize;
+            let offset = tail.saturating_sub(back) as u16;
             f.render_widget(body.scroll((offset, 0)).block(body_block), chunks[0]);
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
@@ -321,26 +384,34 @@ impl<B: Backend> TuiUi<B> {
             // + U+0020) — the M5 liveness needle. The composer text is a second span so it redraws
             // as it grows/shrinks (and vacated cells are cleared by the diff).
             let composer_width = composer.chars().count() as u16;
+            // The composer is bounded ABOVE and BELOW by a horizontal rule (#200; the oracle
+            // `conformance/fixtures/tui/pty/main-ui.txt`): a visibly bounded input with no side
+            // borders, so a drag never grabs a frame glyph and the input no longer looks adrift.
+            let rule = "\u{2500}".repeat(f.area().width as usize);
+            f.render_widget(Paragraph::new(rule.clone()), chunks[1]);
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled("\u{276f} ", Style::default().fg(Color::Green)),
                     Span::raw(composer),
                 ])),
-                chunks[1],
+                chunks[2],
             );
+            f.render_widget(Paragraph::new(rule), chunks[3]);
             // Park the real terminal cursor at the end of the composer (#145). ratatui emits
             // `ESC[?25h` + a CUP for any frame that sets a cursor position, and `ESC[?25l`
             // otherwise — before this nothing ever set one, so the cursor was hidden 27× and
             // shown 0×: no blinking caret, nothing showing where typing goes. The cell is 2 in
             // (past `❯ `) plus the composer's width, clamped to the row.
-            let cursor_x = (chunks[1].x + 2 + composer_width)
-                .min(chunks[1].x + chunks[1].width.saturating_sub(1));
-            f.set_cursor_position((cursor_x, chunks[1].y));
+            // The caret sits at `composer_cursor` (a click moves it, #200), clamped to the text.
+            let caret = (*self.composer_cursor.lock().unwrap()).min(composer_width);
+            let cursor_x = (chunks[2].x + 2 + caret)
+                .min(chunks[2].x + chunks[2].width.saturating_sub(1));
+            f.set_cursor_position((cursor_x, chunks[2].y));
             // Status row: only real state. `? for shortcuts` and `/effort` were drawn here but
             // neither worked — there is no slash-command dispatch anywhere — so drawing them
             // advertised features that do not exist (#145). The status is the turn label during a
             // turn and a plain-English stop label (or nothing, for a normal end) after it.
-            f.render_widget(Paragraph::new(status), chunks[2]);
+            f.render_widget(Paragraph::new(status), chunks[4]);
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }

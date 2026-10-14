@@ -56,7 +56,7 @@ pub use permission_dialog::PermissionDialog;
 pub use status::effort_status_token;
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 #[cfg(feature = "tui")]
-pub use tui::TuiUi;
+pub use tui::{MouseHint, TuiUi};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
