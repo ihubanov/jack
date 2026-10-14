@@ -195,3 +195,26 @@ denominator; but the ledger must never imply the raw 47 is 47 units of untouched
 **Also folded, and it changes a claim on the board:** jack-spec's **#207** finding — with `SAGE_API_URL`
 set (it is, in the operator's shell) Jack connects to the **foreign** node `127.0.0.1:8099`, so every
 "the board is X" claim read through that path may be reading another tool's brain, not Jack's. Escalated.
+
+## THE REMAINING-WORK NUMBER — audited, 2026-10-14
+
+**Source of truth: jack-spec's audit, executed against the SHIPPED binary and the shipped gate
+scripts (`~/.local/libexec/jack-bin`), not inferred from MR text.** That is why this number, not the
+raw board, is the one to plan against.
+
+| state | count | what it means for planning |
+|---|---|---|
+| **done** | **5** | closed **with a demonstration**, not a merged-MR citation: #140 #183 #188 #201 #204 |
+| **partly done** | **~21** | an MR landed adjacent work; the row **stays open** with its remainder named (#133 #147 #149 #154 #156 #157 #176 #180 #181 #185 #187 #189 #190 #192 #196 #197 #198 #199 #200 #202 #205) |
+| **untouched** | **~23** | no merged MR, or an unchanged context citation: the ~12 mentioned-only (#158 #161 #164–#172 #174) + the 11 with no merged MR at all (#148 #159 #160 #162 #177 #178 #179 #182 #184 #203 #206) |
+| *(not work)* | 2 | #155 is this accounting itself; #112 is PARKED by the operator |
+
+**Three counts, kept honest.** The number of *issues* is **~44 that are not done** (21 + 23); the
+number of *MRs to build* is the plan's **~45–53** (a unit count, not an issue count — they are not the
+same denominator). **The raw board shows 47 open; that is NOT 47 units of untouched work** — roughly
+the 21 partly-done rows inflate it, and an MR that *cites* an issue is not that issue done. The audit
+is the number; the board is the index.
+
+**Dated and attributed:** jack-spec, 2026-10-14, artifact-backed (executed the shipped binary). Folded
+here by jack-architect the same day. If this number moves later, it must move by **what actually
+merged**, not by what was mentioned — anything else is the ledger lying in the direction of done.
