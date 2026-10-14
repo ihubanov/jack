@@ -872,3 +872,38 @@ them:
   #189 (no markdown rendering; collapsed newlines) land **before** #190.
 
 **Status: RULED** on the direction. Recorded against #190; #186 and #189 are its prerequisites.
+
+## 2026-10-14 — The M8 evidence syncs by GENERATION, and the live-turn gate stays internal-only
+
+**Asked:** whether the #97 clean-container gate should become fully automatic in CI — which needed
+the GitLab runner allowed through to the model endpoint, since the gate's A5 assertion makes one
+real turn and the runner gets `403` where the laptop gets `200`.
+
+**RULED — the six-field sync, not full automation.** In his words: *"the six-field sync sounds most
+appropriate to me... this CI won't pass on GitHub for example..."*
+
+So:
+
+- **`docs/gates/m8-clean-container-gate.evidence` is a GENERATED file.** The six values derivable
+  from the pipeline that built the artifact — `gate_sha`, `artifact`, `artifact_sha256`,
+  `artifact_source_sha`, `container_image`, `gate_runner_sha` — are regenerated and drift-checked
+  against that artifact, so they can never disagree with what shipped. It is not hand-edited. This
+  is the same rule already in force for the provenance rollups and `Cargo.lock`.
+- **`nonce` and the A5 verdict stay a manual re-run.** A gate whose job is to prove a real turn
+  happened must not be synthesisable from git metadata.
+- **No allowlist entry on the gateway.** The runner is not being let through, and nobody is to ask
+  for it as part of this work.
+
+**His reason is the load-bearing part, and it outranks the convenience:** a gate that depends on a
+reachable model endpoint cannot pass anywhere that has no endpoint. The repo is intended for
+publication, so a check a public mirror or a contributor's fork can never satisfy is not a check —
+it is a wall for everyone outside this network. The portable half must be the half that gates.
+
+**What this does NOT license:** the live-turn gate is not being weakened or dropped. A0 already
+hard-FAILS when the endpoint is unset or unreachable rather than skipping quietly (#106), and that
+stays — an absent endpoint must never read as a pass. The gate remains the internal release check,
+run by hand, and it must be documented as requiring an endpoint so nobody outside mistakes its
+absence for a defect.
+
+**Status: RULED.** Recorded against #198; #196 and #197 remain prerequisites — they are the
+deadlock, and generation prevents staleness arising without unlocking it once it exists.
