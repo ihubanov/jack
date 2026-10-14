@@ -26,7 +26,7 @@ use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Terminal;
@@ -69,10 +69,10 @@ pub struct TuiUi<B: Backend> {
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
-    /// Whether the current turn's assistant line has been opened with its attribution yet (#145).
-    /// Reset at each [`UiEvent::TurnStarted`]; the first [`UiEvent::AssistantTextDelta`] opens the
-    /// `Jack:` line, later deltas append to it.
-    assistant_started: Mutex<bool>,
+    /// Buffered assistant text for the current message (#189). Rendered through the markdown pass
+    /// at [`UiEvent::AssistantTextDone`], not per streaming chunk: a GFM pipe table cannot be
+    /// aligned until all its rows have arrived, so markdown rendering is a message-end step.
+    assistant_buf: Mutex<String>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -94,7 +94,7 @@ impl<B: Backend> TuiUi<B> {
             input_queue: Mutex::new(VecDeque::new()),
             dialog_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
-            assistant_started: Mutex::new(false),
+            assistant_buf: Mutex::new(String::new()),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -176,27 +176,22 @@ impl<B: Backend> TuiUi<B> {
         self.transcript.lock().unwrap().push(Line::from(spans));
     }
 
-    /// Append streamed text to the transcript, **honouring embedded newlines** (#186).
+    /// Render one complete assistant message through the markdown pass (#189), attributed (#145).
     ///
-    /// A ratatui [`Line`] is atomic: `Line::from("a\nb")` renders as `"ab"` — the newline is
-    /// *removed*, not turned into a break (ratatui 0.29 `text/line.rs`, `render_with_newlines`).
-    /// Pushing a whole multi-paragraph reply as one span therefore welded the paragraphs together
-    /// and, worse, made the entire turn a single wrapped monolith that overflowed the fixed-height
-    /// pane — the tail (tool call, tool result, final message) was drawn below the fold and the
-    /// operator read a turn that looked like it died mid-sentence. Split on `\n` and push each
-    /// segment as its own line so the paragraph structure survives.
-    fn push_text(&self, text: &str) {
-        let mut t = self.transcript.lock().unwrap();
-        for (i, segment) in text.split('\n').enumerate() {
-            if i == 0 {
-                match t.last_mut() {
-                    Some(last) => last.spans.push(Span::raw(segment.to_string())),
-                    None => t.push(Line::from(segment.to_string())),
-                }
-            } else {
-                t.push(Line::from(segment.to_string()));
-            }
+    /// The `Jack:` prefix is drawn on the message's first line (so a post-tool answer gets its own
+    /// attributed line, #186); the markdown-rendered lines follow. Called with the *whole* buffered
+    /// message at [`UiEvent::AssistantTextDone`], so a table can be aligned before it is drawn.
+    fn push_markdown(&self, message: &str) {
+        let mut lines = render_markdown(message);
+        if lines.is_empty() {
+            lines.push(Line::from(""));
         }
+        let first = lines.remove(0);
+        let mut spans: Vec<Span<'static>> = vec![Span::raw(ASSISTANT_PREFIX)];
+        spans.extend(first.spans);
+        let mut t = self.transcript.lock().unwrap();
+        t.push(Line::from(spans));
+        t.extend(lines);
     }
 
     /// Append a tool result as a **multi-line** block (#189).
@@ -387,38 +382,235 @@ fn strip_read_gutter(line: &str) -> &str {
     }
 }
 
+/// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
+/// headings, `-`/`*` list items, and inline `**emphasis**` / `` `code` ``. Anything it does not
+/// recognise falls through as plain text, so no content is ever dropped.
+///
+/// Clean-room: this renderer is Jack's own. The *shape* it targets — a table drawn as aligned
+/// columns with borders — was established from an EXECUTION of the reference (the operator's
+/// side-by-side run), never its source; the exact glyphs are Jack's choice.
+fn render_markdown(text: &str) -> Vec<Line<'static>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        // A GFM table: a `|`-row immediately followed by a delimiter row.
+        if lines[i].trim_start().starts_with('|')
+            && i + 1 < lines.len()
+            && is_table_delimiter(lines[i + 1])
+        {
+            let mut rows = vec![table_cells(lines[i])];
+            i += 2; // header + delimiter row
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                rows.push(table_cells(lines[i]));
+                i += 1;
+            }
+            out.extend(render_table(&rows));
+            continue;
+        }
+        let line = lines[i];
+        if let Some(heading) = heading_text(line) {
+            out.push(Line::from(Span::styled(
+                heading,
+                Style::default().add_modifier(Modifier::BOLD),
+            )));
+        } else if line.trim().is_empty() {
+            out.push(Line::from(""));
+        } else if let Some(item) = list_item(line) {
+            let mut spans = vec![Span::raw("\u{2022} ")];
+            spans.extend(inline_spans(item));
+            out.push(Line::from(spans));
+        } else {
+            out.push(Line::from(inline_spans(line)));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The text of an ATX heading (`## Title` → `Title`), or `None` if `line` is not a heading.
+fn heading_text(line: &str) -> Option<String> {
+    let t = line.trim_start();
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+        Some(t[hashes..].trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// The body of a `-`/`*` list item, or `None`.
+fn list_item(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    t.strip_prefix("- ").or_else(|| t.strip_prefix("* "))
+}
+
+/// Whether `line` is a GFM table delimiter row (`|---|:--:|`).
+fn is_table_delimiter(line: &str) -> bool {
+    if !line.trim_start().starts_with('|') {
+        return false;
+    }
+    let cells = table_cells(line);
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let c = c.trim();
+            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+        })
+}
+
+/// Split a table row into trimmed cells (`| a | b |` → `["a", "b"]`).
+fn table_cells(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(|c| c.trim().to_string())
+        .collect()
+}
+
+/// Draw table `rows` (header first) as aligned, bordered columns.
+fn render_table(rows: &[Vec<String>]) -> Vec<Line<'static>> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut widths = vec![0usize; cols];
+    for row in rows {
+        for (c, cell) in row.iter().enumerate() {
+            widths[c] = widths[c].max(cell.chars().count());
+        }
+    }
+    let mut out = Vec::new();
+    out.push(Line::from(table_rule(
+        &widths,
+        '\u{250c}',
+        '\u{252c}',
+        '\u{2510}',
+    )));
+    for (ri, row) in rows.iter().enumerate() {
+        let mut cells: Vec<String> = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let cell = row.get(c).map(String::as_str).unwrap_or("");
+            let pad = widths[c].saturating_sub(cell.chars().count());
+            cells.push(format!(" {cell}{} ", " ".repeat(pad)));
+        }
+        out.push(Line::from(format!(
+            "\u{2502}{}\u{2502}",
+            cells.join("\u{2502}")
+        )));
+        if ri == 0 {
+            out.push(Line::from(table_rule(
+                &widths,
+                '\u{251c}',
+                '\u{253c}',
+                '\u{2524}',
+            )));
+        }
+    }
+    out.push(Line::from(table_rule(
+        &widths,
+        '\u{2514}',
+        '\u{2534}',
+        '\u{2518}',
+    )));
+    out
+}
+
+/// A horizontal table rule spanning `widths` (each column padded by the cell's two side spaces).
+fn table_rule(widths: &[usize], left: char, mid: char, right: char) -> String {
+    let mut s = String::new();
+    s.push(left);
+    for (i, w) in widths.iter().enumerate() {
+        if i > 0 {
+            s.push(mid);
+        }
+        for _ in 0..(w + 2) {
+            s.push('\u{2500}');
+        }
+    }
+    s.push(right);
+    s
+}
+
+/// Split `text` into styled spans, recognising `**bold**` and `` `code` `` (no nesting). An
+/// unterminated marker is emitted literally rather than swallowing the rest of the line.
+fn inline_spans(text: &str) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut rest = text;
+    loop {
+        let next = match (rest.find("**"), rest.find('`')) {
+            (Some(b), Some(c)) => Some(if b <= c { (b, true) } else { (c, false) }),
+            (Some(b), None) => Some((b, true)),
+            (None, Some(c)) => Some((c, false)),
+            (None, None) => None,
+        };
+        let Some((idx, is_bold)) = next else {
+            break;
+        };
+        if idx > 0 {
+            spans.push(Span::raw(rest[..idx].to_string()));
+        }
+        if is_bold {
+            if let Some(end) = rest[idx + 2..].find("**") {
+                let bold = &rest[idx + 2..idx + 2 + end];
+                spans.push(Span::styled(
+                    bold.to_string(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                rest = &rest[idx + 2 + end + 2..];
+                continue;
+            }
+            spans.push(Span::raw("**".to_string()));
+            rest = &rest[idx + 2..];
+        } else if let Some(end) = rest[idx + 1..].find('`') {
+            let code = &rest[idx + 1..idx + 1 + end];
+            spans.push(Span::styled(
+                code.to_string(),
+                Style::default().fg(Color::Yellow),
+            ));
+            rest = &rest[idx + 1 + end + 1..];
+        } else {
+            spans.push(Span::raw("`".to_string()));
+            rest = &rest[idx + 1..];
+        }
+    }
+    if !rest.is_empty() {
+        spans.push(Span::raw(rest.to_string()));
+    }
+    if spans.is_empty() {
+        spans.push(Span::raw(String::new()));
+    }
+    spans
+}
+
 #[async_trait]
 impl<B: Backend + Send> Ui for TuiUi<B> {
     async fn emit(&self, event: UiEvent) {
         match event {
             UiEvent::TurnStarted { turn } => {
                 self.set_status(format!("turn {turn}"));
-                *self.assistant_started.lock().unwrap() = false;
+                self.assistant_buf.lock().unwrap().clear();
             }
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
                 self.push_line(format!("{USER_PREFIX}{text}"));
-                *self.assistant_started.lock().unwrap() = false;
+                self.assistant_buf.lock().unwrap().clear();
             }
             UiEvent::AssistantTextDelta { text, .. } => {
-                // Open the assistant's attributed line on the first text of the message, then
-                // append. The flag is cleared on `AssistantTextDone` (below), so a turn that emits
-                // text, calls a tool, and then emits more text opens a *second* `Jack:` line for the
-                // post-tool answer (#186) — otherwise the resumed text was glued onto the
-                // `[tool result]` line with no attribution and read as part of the tool output.
-                let mut started = self.assistant_started.lock().unwrap();
-                if !*started {
-                    *started = true;
-                    drop(started);
-                    self.push_line(ASSISTANT_PREFIX);
-                }
-                self.push_text(&text);
+                // Buffer the message (#189): markdown is rendered at `AssistantTextDone`, once the
+                // whole message — and any table rows in it — has arrived. Streaming a table row at a
+                // time cannot align its columns.
+                self.assistant_buf.lock().unwrap().push_str(&text);
             }
             UiEvent::AssistantTextDone { .. } => {
+                // Render the buffered message through the markdown pass (#189), attributed (#145),
+                // then a blank separator. A message that follows a tool call gets its own `Jack:`
+                // line rather than being glued onto the `[tool result]` row (#186).
+                let message = std::mem::take(&mut *self.assistant_buf.lock().unwrap());
+                if !message.is_empty() {
+                    self.push_markdown(&message);
+                }
                 self.push_line(String::new());
-                // A new text message (e.g. the answer that follows a tool call) gets its own line.
-                *self.assistant_started.lock().unwrap() = false;
             }
             UiEvent::ToolCallRequested { call_id, name, .. } => {
                 self.tool_names
