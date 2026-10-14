@@ -1,0 +1,17 @@
+# Gates that are DELIBERATELY not run by CI, one per line as `<path>  # <reason>`.
+#
+# A gate that is hand-run on purpose is legitimate — a milestone gate needing a live model
+# endpoint cannot pass on a runner that gets 403 from it (#198). A gate that is ACCIDENTALLY
+# never run is not legitimate, and the only difference between the two is whether somebody
+# wrote the reason down. That is what this file is for.
+#
+# An entry with no reason FAILS the check: this list must not become a place to silence things.
+# It is visible debt and the count can only go down. Every entry below is UNCLASSIFIED — added
+# by #203 so the check could be widened without turning main red, and each needs its owner to
+# either wire it or replace the TODO with a real reason.
+ops/ip-provenance-gate.sh         # TODO(#203) unclassified — owner to wire or justify
+ops/m3-mcp-gate.sh                # TODO(#203) unclassified — owner to wire or justify
+ops/skills-advertised-gate.sh     # TODO(#203) unclassified — owner to wire or justify
+ops/surface-coverage-gate.sh      # TODO(#203) unclassified — jack-core is folding the sweep into it
+ops/vendor-voice-gate.sh          # TODO(#203) unclassified — owner to wire or justify
+ops/workspace-trust-gate.sh       # TODO(#203) unclassified — the #188 gate, never executed
