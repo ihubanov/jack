@@ -962,3 +962,13 @@ So the two are complementary axes rather than competing versions of one thing:
 - top-level `beast/` (30 files, `beastServer.ts`) — the **HTTP server**, which is `src/server/beast/` upstream; the basename collided on copy.
 
 One is prompt/configuration material, the other is §1.6's long-running server mode (B25). Porting one while believing it the other would be a long confusion.
+
+### 7.12 Read the modules — the port is smaller than the plan implied, and part of it needs no endpoint
+
+Read the staged source rather than planning around its description. Two things change the sequencing:
+
+**Size.** The whole dynamic-memory layer is **637 lines of TypeScript across six modules** — `requestVirtualize` 90, `decisionsTier` 72, `hybridRecall` 103, `vectorStore` 105, `recallPrecisionJudge` 109, `virtualizeWiring` 158. That is a port, not a subsystem rewrite, and the rows H-58/H-59 should be read at that scale. The functions are small and mostly pure (`shouldVirtualize`, `splitTail`, `combineRecall` are total functions over their inputs), which is also why the existing unit tests port cleanly (H-63).
+
+**`vectorStore` is embedding-agnostic — so it is portable and testable NOW, with no endpoint.** Its own header says it: *"callers pass vectors in, and the query vector to search, so it has no network"*. It is JSONL on disk, cosine ∪ BM25 fused by RRF. **The 1536-dim embedding endpoint (H-56) therefore blocks `virtualizeWiring`, not the store** — the store, `hybridRecall`'s fusion, and `requestVirtualize`'s pure functions can all be ported and tested against **fixture vectors** before any endpoint exists. That removes H-56 from the critical path of three of the six modules.
+
+**And the fail-open invariant is more explicit in the code than in the manifest**, which is good news for porting it faithfully: `maybeVirtualize` returns the input `messages` at **five** separate guards — flag off, history below budget, no older messages, no cues, and recall empty (that last one carrying the comment *"INVARIANT 3: nothing to replace older history with → keep it all"*) — plus a catch-all `return messages` on any thrown error. A Rust port must reproduce **all five**, not a single early return, and each deserves its own test: five guards collapsed into one is how a fail-open path quietly becomes a fail-closed one.
