@@ -20,6 +20,11 @@
 #
 # Usage:
 #   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256] [--print-version]
+#                  [--sage-gui PATH] [--no-sage] [--require-sage-bundle]
+#   SAGE node bundling (#147): the artifact carries the pinned sage-gui, sourced by ops/sage-vendor.sh
+#   (build from the pinned source) or --sage-gui <verified binary>. --no-sage omits it (dev only);
+#   --require-sage-bundle makes a missing node a FAILURE (the shipping path sets this). The
+#   artifact's CONTENTS are checked independently by ops/sage-bundle-gate.sh.
 #
 # Version resolution: --version, else $CI_COMMIT_TAG, else `v<workspace.version>-g<short-sha>`,
 # where <workspace.version> is read from `[workspace.package]` in the root Cargo.toml — NEVER a
@@ -41,6 +46,14 @@ VERSION="${CI_COMMIT_TAG:-}"
 TRIPLE="x86_64-unknown-linux-musl"
 OUT="$ROOT/dist"
 DO_SHA=1
+# SAGE node bundling (#147). The artifact MUST carry the pinned node, else install.sh's
+# `$SRCDIR/sage-gui` branch is unreachable and Jack ships brainless. Sourced by ops/sage-vendor.sh
+# (build from the pinned source, or --sage-gui <verified binary>). A missing node WARNS by default;
+# the SHIPPING path sets --require-sage-bundle (or JACK_REQUIRE_SAGE_BUNDLE=1) to FAIL, and
+# ops/sage-bundle-gate.sh independently inspects the artifact's contents.
+SAGE_GUI="${JACK_SAGE_GUI:-}"
+NO_SAGE=0
+REQUIRE_SAGE="${JACK_REQUIRE_SAGE_BUNDLE:-0}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -51,8 +64,12 @@ while [ $# -gt 0 ]; do
         --out)      OUT=$2; shift 2 ;;
         --out=*)    OUT=${1#*=}; shift ;;
         --no-sha256) DO_SHA=0; shift ;;
+        --sage-gui)  SAGE_GUI=$2; shift 2 ;;
+        --sage-gui=*) SAGE_GUI=${1#*=}; shift ;;
+        --no-sage)   NO_SAGE=1; shift ;;
+        --require-sage-bundle) REQUIRE_SAGE=1; shift ;;
         --print-version) PRINT_VERSION=1; shift ;;
-        -h|--help)  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "release: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -159,6 +176,28 @@ for extra in LICENSE NOTICE; do
         install -m 0644 "$ROOT/$extra" "$STAGE/$extra"
     fi
 done
+
+# --- bundle the pinned SAGE node (#147) ------------------------------------------------
+# Without this the artifact is brainless and install.sh's `$SRCDIR/sage-gui` branch never fires.
+GUI_DEST="$STAGE/sage-gui"
+if [ "$NO_SAGE" = 1 ]; then
+    echo "release: --no-sage: the artifact will NOT contain sage-gui (dev build only)" >&2
+elif [ -n "$SAGE_GUI" ]; then
+    install -m 0755 "$SAGE_GUI" "$GUI_DEST"
+    JACK_SAGE_BIN="$GUI_DEST" bash "$ROOT/ops/sage-pin-check.sh" ||
+        { echo "release: ERROR: --sage-gui does not match sage-version.lock" >&2; exit 1; }
+    echo "release: bundled sage-gui from $SAGE_GUI"
+elif bash "$ROOT/ops/sage-vendor.sh" "$GUI_DEST"; then
+    echo "release: bundled the pinned sage-gui (built from source at the pinned sha)"
+else
+    WARN="release: WARNING: no sage-gui bundled — the artifact installs with NO SAGE node. Provide a Go toolchain, or --sage-gui <verified binary>."
+    if [ "$REQUIRE_SAGE" = 1 ]; then
+        echo "$WARN" >&2
+        echo "release: --require-sage-bundle: refusing to ship a node-less artifact" >&2
+        exit 1
+    fi
+    echo "$WARN" >&2
+fi
 
 mkdir -p "$OUT"
 tar -czf "$OUT/$NAME" -C "$STAGE" .
