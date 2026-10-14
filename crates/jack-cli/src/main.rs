@@ -159,6 +159,35 @@ struct Cli {
     )]
     disallowed_tools: Vec<String>,
 
+    /// Include hook lifecycle events in the output stream (#166, surface parity S4). **Observed:
+    /// the reference enforces NO prerequisite for this flag** — it is accepted on a plain `-p`
+    /// run, unlike its sibling `--include-partial-messages` (the asymmetry §#166 records). When
+    /// `--output-format=stream-json` is active, hook events surface as `type:"system"` frames
+    /// (`subtype` `hook_started` before a hook runs, `hook_response` after it exits;
+    /// `docs/spec/hooks/hook-events.md` §4). No guard is added here.
+    #[arg(long = "include-hook-events", action = ArgAction::SetTrue)]
+    include_hook_events: bool,
+
+    /// Include partial message chunks (#166, surface parity S4). **Observed: requires BOTH
+    /// `--print` and `--output-format=stream-json`** — otherwise the reference exits 1 with the
+    /// 83-byte line `Error: --include-partial-messages requires --print and --output-format=stream-json.`
+    /// (no trailing newline; the asymmetry against the unguarded `--include-hook-events`). The
+    /// frame additions are `stream_event` objects (shape now captured — `docs/provenance/core/166-s4-flags.md`)
+    /// but are **not emitted**: Jack's `-p` turn is buffered, so emitting them needs the
+    /// streaming-provider path (non-coverage).
+    #[arg(long = "include-partial-messages", action = ArgAction::SetTrue)]
+    include_partial_messages: bool,
+
+    /// JSON Schema for structured output validation (#166, surface parity S4). **Observed: an
+    /// invalid value is NOT refused — the reference logs `Unhandled promise rejection
+    /// (continuing): SyntaxError: … is not valid JSON` and then either continues (exit 0, stdin
+    /// at EOF) or blocks on stdin (an apparent hang).** Jack refuses an invalid value with a
+    /// named error and exits 1: an unvalidated "success" must not read as one. A valid schema
+    /// validates the run's final text (the `type`/`required` subset; full keyword support is
+    /// non-coverage).
+    #[arg(long = "json-schema", value_name = "schema")]
+    json_schema: Option<String>,
+
     /// Set a display name for this session (#142). It is the identity a workspace manager and
     /// the peer/task board address the session by: the discovery entry's `name`, and the sender
     /// name on a peer `SendMessage`. The reference's `-n` short alias is intentionally NOT added
@@ -375,6 +404,33 @@ async fn run(cli: Cli) -> ExitCode {
         }
     }
 
+    // #166 S4: `--include-partial-messages` guards on `--print` + `--output-format=stream-json`.
+    // The sibling `--include-hook-events` enforces **no** prerequisite — the observed asymmetry
+    // (`docs/spec/core/observation-sweep-noninteractive.md` §#166); do NOT add a guard for it.
+    if cli.include_partial_messages
+        && !(cli.print && cli.output_format.as_deref() == Some("stream-json"))
+    {
+        // Byte-faithful to the reference: the observed guard line is written with **no trailing
+        // newline** (83 bytes, ending in `.`). `eprint!`, not `eprintln!`.
+        eprint!(
+            "Error: --include-partial-messages requires --print and --output-format=stream-json."
+        );
+        return ExitCode::from(1);
+    }
+    // #166 S4: `--json-schema` must be valid JSON. The reference logs an unhandled `SyntaxError`
+    // promise rejection and then **HANGS** (it never exits — §#166); Jack refuses with a named
+    // error and exits 1. A hang is a defect, not an observable contract to reproduce.
+    let json_schema = match cli.json_schema.as_deref() {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                eprintln!("Error: --json-schema is not valid JSON: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+
     // Debug mode + the debug-log sink (#165): `--debug [filter]` / `--debug-file <path>`.
     // `--debug-file` (append mode) wins; `--debug` alone writes under the config home. A path whose
     // directory does not exist is a startup failure — the reference's observed uncaught-ENOENT
@@ -553,6 +609,7 @@ async fn run(cli: Cli) -> ExitCode {
                     add_dir: &cli.add_dir,
                     allowed_tools: &cli.allowed_tools,
                     disallowed_tools: &cli.disallowed_tools,
+                    json_schema: json_schema.clone(),
                     trust,
                 },
             )
@@ -569,6 +626,7 @@ async fn run(cli: Cli) -> ExitCode {
                 skip_permissions,
                 &cli.add_dir,
                 &cli.allowed_tools,
+                &json_schema,
             );
             eprintln!(
                 "error: this build was compiled without the live provider transport; \
@@ -607,6 +665,7 @@ async fn run(cli: Cli) -> ExitCode {
                 skip_permissions,
                 &cli.add_dir,
                 &cli.allowed_tools,
+                &json_schema,
             );
             eprintln!(
                 "error: this build was compiled without the interactive TUI; \
@@ -633,6 +692,7 @@ async fn run(cli: Cli) -> ExitCode {
                 add_dir: &cli.add_dir,
                 allowed_tools: &cli.allowed_tools,
                 disallowed_tools: &cli.disallowed_tools,
+                json_schema,
                 trust,
             },
         )
@@ -651,6 +711,7 @@ async fn run(cli: Cli) -> ExitCode {
             plan,
             skip_permissions,
             &cli.add_dir,
+            &json_schema,
         );
         eprintln!(
             "error: this build was compiled without the live provider transport; \

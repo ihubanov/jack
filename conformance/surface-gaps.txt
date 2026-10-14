@@ -19,16 +19,15 @@
 #           non-goal      -> requires a one-line reason in the fourth field
 #
 # CORE 25 — must exist (docs/surface-scope.md; CORE items). Tracked under #155.
-# #165 landed `--debug` / `--debug-file`, so 23 remain declared below (the count only goes down).
+# #165 landed `--debug` / `--debug-file`; #166 landed `--include-hook-events` /
+# `--include-partial-messages` / `--json-schema` (S4) — 20 remain declared below (the count only
+# goes down).
 flag|--setting-sources|core-planned|#155
 flag|--strict-mcp-config|core-planned|#155
 flag|--tools|core-planned|#155
 flag|--agents|core-planned|#155
 flag|--fallback-model|core-planned|#155
-flag|--include-hook-events|core-planned|#155
-flag|--json-schema|core-planned|#155
 flag|--disable-slash-commands|core-planned|#155
-flag|--include-partial-messages|core-planned|#155
 flag|--worktree|core-planned|#155
 flag|--effort|core-planned|#155
 flag|--messaging-socket-path|core-planned|#155

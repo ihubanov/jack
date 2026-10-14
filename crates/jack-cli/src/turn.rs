@@ -60,6 +60,10 @@ pub struct Launch<'a> {
     /// `--disallowed-tools` / `--disallowedTools` (#164) values as given. Removes the named bare
     /// tools from the session (advertised set + dispatch).
     pub disallowed_tools: &'a [String],
+    /// `--json-schema` (#166), already parsed by `main` (an invalid value never reaches here —
+    /// it is refused at startup). When present, the run's final text must satisfy the schema;
+    /// a mismatch is a NAMED failure (`exit 1`). Held sessions ignore it (`..`).
+    pub json_schema: Option<Value>,
     /// The **resolved** workspace trust (#188) — never a literal. `main` resolves it BEFORE any
     /// bypass flag is consulted; a child inherits the parent's value and has no path to `Trusted`.
     pub trust: WorkspaceTrust,
@@ -84,6 +88,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         add_dir,
         allowed_tools,
         disallowed_tools,
+        json_schema,
         trust,
         ..
     } = launch;
@@ -149,6 +154,16 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // WHICH empty case it is (no model vs no content); the envelope carries a non-success
             // subtype and the process exits non-zero, so an empty turn can never read as an answer.
             let verdict = result.verdict(&prep.model);
+            // #166 S4: `--json-schema <schema>` — structured-output validation. The run's final
+            // text must satisfy the schema (the subset `schema_check` implements); a mismatch is a
+            // named failure and exit 1. An invalid schema never reaches here (refused at startup).
+            if let Some(schema) = json_schema.as_ref() {
+                if let Err(reason) = schema_check(schema, &final_text(&result.messages)) {
+                    eprintln!("Error: --json-schema validation failed: {reason}");
+                    return ExitCode::from(1);
+                }
+            }
+
             emit(&result, format, &prep.session_id, verdict);
             if let Some(reason) = verdict.empty_reason() {
                 eprintln!("error: {reason}");
@@ -184,6 +199,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         allowed_tools,
         disallowed_tools,
         trust,
+        ..
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
     let _ = format;
@@ -612,6 +628,67 @@ pub(crate) fn final_text(messages: &[Message]) -> String {
             (!joined.is_empty()).then_some(joined)
         })
         .unwrap_or_default()
+}
+
+/// Check a run's final text against a `--json-schema` (#166, surface parity S4).
+///
+/// The observed contract (`docs/spec/core/observation-sweep-noninteractive.md` §#166,
+/// `docs/spec/core/cli-surface.md` §3) is *structured-output validation*: the model returns a
+/// value that must satisfy the schema. Jack implements the **subset** it can defend from
+/// observation — the output must be valid JSON, its `type` must match, and every name in the
+/// schema's `required` array must be present. The full JSON-Schema keyword set (properties,
+/// `$ref`, `oneOf`, …) is **non-coverage** (#166). The value is returned as a `String` reason on
+/// mismatch so the caller can print it after `Error: --json-schema validation failed: `.
+fn schema_check(schema: &Value, output: &str) -> Result<(), String> {
+    let value: Value = serde_json::from_str(output)
+        .map_err(|err| format!("the run's output is not valid JSON: {err}"))?;
+    check_schema(schema, &value)
+}
+
+/// The JSON-Schema subset described on [`schema_check`], over already-parsed values.
+fn check_schema(schema: &Value, value: &Value) -> Result<(), String> {
+    if let Some(expected) = schema.get("type").and_then(Value::as_str) {
+        let ok = match expected {
+            // `integer` is a numeric JSON-Schema type; `number` also admits a float.
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            other => return Err(format!("unsupported schema type `{other}`")),
+        };
+        if !ok {
+            return Err(format!(
+                "expected type `{expected}`, got `{}`",
+                type_name(value)
+            ));
+        }
+    }
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        let object = value
+            .as_object()
+            .ok_or_else(|| "`required` applies only to an object output".to_string())?;
+        for key in required.iter().filter_map(Value::as_str) {
+            if !object.contains_key(key) {
+                return Err(format!("missing required property `{key}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The JSON type name of a value, for the diagnostic in [`check_schema`].
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 /// Extract the user text from one observed `stream-json` input frame:
@@ -1349,5 +1426,51 @@ mod tool_result_tests {
             mapped.content,
             format!("image file read: {} (12 bytes)", path.display())
         );
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A well-formed output that satisfies an object schema with a required property passes.
+    #[test]
+    fn schema_check_accepts_a_matching_output() {
+        let schema = json!({"type": "object", "required": ["answer"]});
+        assert!(schema_check(&schema, r#"{"answer": 42}"#).is_ok());
+    }
+
+    /// `type` mismatch is named, not silently accepted.
+    #[test]
+    fn schema_check_names_a_type_mismatch() {
+        let schema = json!({"type": "string"});
+        let err = schema_check(&schema, "42").unwrap_err();
+        assert!(err.contains("expected type `string`"), "{err}");
+    }
+
+    /// A missing `required` property is named.
+    #[test]
+    fn schema_check_names_a_missing_required_property() {
+        let schema = json!({"type": "object", "required": ["answer"]});
+        let err = schema_check(&schema, "{}").unwrap_err();
+        assert!(err.contains("missing required property `answer`"), "{err}");
+    }
+
+    /// Output that is not JSON at all is rejected — the observed defect is a HANG, so Jack must
+    /// fail loudly instead.
+    #[test]
+    fn schema_check_rejects_non_json_output() {
+        let schema = json!({"type": "object"});
+        let err = schema_check(&schema, "not json").unwrap_err();
+        assert!(err.contains("not valid JSON"), "{err}");
+    }
+
+    /// `integer` admits an integer and rejects a float; `number` admits both (the numeric split).
+    #[test]
+    fn schema_check_distinguishes_integer_from_number() {
+        assert!(schema_check(&json!({"type": "integer"}), "3").is_ok());
+        assert!(schema_check(&json!({"type": "integer"}), "3.5").is_err());
+        assert!(schema_check(&json!({"type": "number"}), "3.5").is_ok());
     }
 }

@@ -1,0 +1,17 @@
+{
+  "name": "jack-s4-include-partial-messages-guard",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/core/observation-sweep-noninteractive.md §#166",
+  "runner": { "args": ["--include-partial-messages", "-p", "hi"] },
+  "expect": {
+    "exit_code": 1,
+    "stderr": {
+      "compare": "exact",
+      "value": "Error: --include-partial-messages requires --print and --output-format=stream-json."
+    }
+  },
+  "notes": "#166 S4: the observed prerequisite — `--include-partial-messages` requires BOTH `--print` and `--output-format=stream-json`; a plain `-p` run exits 1 with this byte-exact line (83 bytes, NO trailing newline)."
+}

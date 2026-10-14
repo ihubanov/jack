@@ -257,3 +257,66 @@ fn debug_alone_writes_under_the_config_home() {
     );
     std::fs::remove_dir_all(&home).ok();
 }
+
+#[test]
+fn s4_flags_are_visible_in_help() {
+    // #166 (surface parity S4): all three flags must be on the `--help` surface — the
+    // surface-coverage gate reads `--help`, so their declared gap rows can be dropped.
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    for flag in [
+        "--include-hook-events",
+        "--include-partial-messages",
+        "--json-schema",
+    ] {
+        assert!(stdout.contains(flag), "help must list {flag}: {stdout:?}");
+    }
+}
+
+#[test]
+fn include_partial_messages_enforces_the_print_streamjson_guard() {
+    // #166: the observed guard — `requires --print and --output-format=stream-json`, exit 1,
+    // byte-exact stderr.
+    let (code, stdout, stderr) = run(&["--include-partial-messages", "-p", "hi"]);
+    assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
+    // Byte-faithful: the reference's guard line has NO trailing newline (observed 83 bytes).
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "Error: --include-partial-messages requires --print and --output-format=stream-json."
+    );
+}
+
+#[test]
+fn include_hook_events_enforces_no_prerequisite() {
+    // #166: the observed ASYMMETRY — unlike its sibling, `--include-hook-events` guards on
+    // nothing: a plain `-p` run must NOT hit the partial-messages guard.
+    let (_, _, stderr) = run(&["--include-hook-events", "-p", "hi"]);
+    assert!(
+        !stderr.contains("--include-partial-messages requires"),
+        "no prerequisite may be enforced for --include-hook-events: {stderr:?}"
+    );
+    let (_, _, stderr) = run(&["--include-hook-events", "--version"]);
+    assert!(!stderr.contains("unknown option"), "{stderr:?}");
+}
+
+#[test]
+fn json_schema_rejects_invalid_json_without_hanging() {
+    // #166: the reference logs an unhandled SyntaxError and then HANGS (never exits). Jack
+    // refuses with a NAMED error and exits 1 — a hang is a defect, not a contract to reproduce.
+    let (code, _, stderr) = run(&["--json-schema", "notjson", "-p", "hi"]);
+    assert_eq!(code, Some(1), "stderr={stderr:?}");
+    assert!(
+        stderr.contains("--json-schema is not valid JSON"),
+        "the refusal must name the flag and be a JSON error: {stderr:?}"
+    );
+}
+
+#[test]
+fn json_schema_accepts_a_valid_schema() {
+    // A valid schema parses (no clap error, no JSON refusal). The run itself then needs a
+    // provider, which the default build lacks — the parse acceptance is what is asserted.
+    let (_, _, stderr) = run(&["--json-schema", r#"{"type":"object"}"#, "--version"]);
+    assert!(!stderr.contains("unknown option"), "{stderr:?}");
+    assert!(!stderr.contains("not valid JSON"), "{stderr:?}");
+}
