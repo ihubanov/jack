@@ -287,4 +287,51 @@ mod tests {
             Egress::Allowed
         );
     }
+
+    #[test]
+    fn purpose_split_is_real_not_a_global_allow() {
+        // #162: the split is BY PURPOSE. The SAME host is Allowed for a user-initiated WebFetch and
+        // Blocked for inference — this is what proves the scope is real, not a global removal of
+        // `anthropic.com`. If someone "fixes" #162 by deleting the host from DENYLIST wholesale,
+        // the second assertion goes RED.
+        let doc_host = "https://docs.anthropic.com/en/api/messages";
+        assert_eq!(check_for(doc_host, PURPOSE_AXIOS_GET), Egress::Allowed);
+        assert_eq!(check_for(doc_host, PURPOSE_INFERENCE), Egress::Blocked);
+        // Bare host, same split (subdomain rule is the same in each list).
+        assert_eq!(
+            check_for("https://anthropic.com", PURPOSE_AXIOS_GET),
+            Egress::Allowed
+        );
+        assert_eq!(
+            check_for("https://anthropic.com", PURPOSE_INFERENCE),
+            Egress::Blocked
+        );
+        // The preconnect purpose keeps the FULL denylist too (anthropic.com still blocked).
+        assert_eq!(
+            check_for("https://anthropic.com", TAG_API_PRECONNECT),
+            Egress::Blocked
+        );
+        // The TELEMETRY hosts are refused for BOTH purposes — a WebFetch buys nothing there.
+        assert_eq!(
+            check_for("https://statsig.com/x", PURPOSE_AXIOS_GET),
+            Egress::Blocked
+        );
+        assert_eq!(
+            check_for("https://statsig.com/x", PURPOSE_INFERENCE),
+            Egress::Blocked
+        );
+        assert_eq!(
+            check_for("https://sentry.io/x", PURPOSE_AXIOS_GET),
+            Egress::Blocked
+        );
+        // A non-denylisted host is Allowed for either purpose (fetch-otherwise is unchanged).
+        assert_eq!(
+            check_for("https://example.com", PURPOSE_AXIOS_GET),
+            Egress::Allowed
+        );
+        assert_eq!(
+            check_for("https://example.com", PURPOSE_INFERENCE),
+            Egress::Allowed
+        );
+    }
 }
