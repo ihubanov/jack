@@ -1,0 +1,14 @@
+{
+  "name": "jack-s4-include-partial-messages-flag",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/core/observation-sweep-noninteractive.md §#166",
+  "runner": { "args": ["--help"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "contains", "value": "--include-partial-messages" }
+  },
+  "notes": "#166 S4: the kebab `--include-partial-messages` must stay on the surface."
+}
