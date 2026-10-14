@@ -95,6 +95,10 @@ impl TrustStore {
 /// The refusal text for an untrusted workspace: **loud, named, and actionable** — never empty, the
 /// #185/#193 lesson (a silent-success path cost a false "the release is broken" reading). It names
 /// the directory, says what is refused, and gives the one-line command that records trust.
+/// Gated on the features that run a live session, matching `workspace_trust` in `main` — its only
+/// caller is behind the same cfg, and `cargo clippy --all-targets -- -D warnings` refuses dead code
+/// in the bin target. The `test` arm keeps the property test below compiling with no features on.
+#[cfg(any(feature = "live-transport", feature = "tui", test))]
 #[must_use]
 pub(crate) fn refusal(cwd: &Path) -> String {
     format!(
@@ -104,4 +108,31 @@ pub(crate) fn refusal(cwd: &Path) -> String {
         cwd.display(),
         cwd.display()
     )
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// The refusal's whole value is being loud, named and actionable (#185/#193). That was asserted
+    /// by nobody — the function had no test and no caller outside a feature-gated path, which is
+    /// how it reached CI as dead code. Assert the PROPERTIES, not the prose, so the wording stays
+    /// the author's to change.
+    #[test]
+    fn the_refusal_names_the_directory_and_the_command_that_fixes_it() {
+        let text = refusal(Path::new("/tmp/not-trusted-xyz"));
+        assert!(!text.trim().is_empty(), "a silent refusal is a #193");
+        assert!(
+            text.contains("/tmp/not-trusted-xyz"),
+            "the refusal must name the directory it refused:\n{text}"
+        );
+        assert!(
+            text.contains("--trust-workspace"),
+            "the refusal must name the one-line command that resolves it:\n{text}"
+        );
+        assert!(
+            text.to_lowercase().contains("refus"),
+            "the refusal must say that it refused, not merely describe a state:\n{text}"
+        );
+    }
 }
