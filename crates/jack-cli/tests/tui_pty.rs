@@ -1068,6 +1068,104 @@ fn gate15_text_tool_text_render_in_order() {
     );
 }
 
+/// GATE 16 (#200) — the mouse WHEEL scrolls the transcript.
+///
+/// Jack had no mouse support at all. Feed SGR wheel events (`CSI < 64;col;row M` = wheel up,
+/// `65` = wheel down) through the pty and assert the view moves: a tall turn shows only its tail,
+/// wheel-up reveals the head, wheel-down returns to the tail.
+///
+/// **Non-coverage:** emulators differ in SGR reporting and in scroll speed; this pins the wheel
+/// wiring, not a universal feel.
+#[test]
+fn gate16_mouse_wheel_scrolls_the_transcript() {
+    let _serial = pty_lock();
+    // 60 numbered lines so the pane (~35 rows) can only show the tail.
+    let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
+    let sess = boot_reply(&reply);
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_for(25, |s| s.grid_text().contains("SCROLL_59")),
+        "the tail never rendered:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("SCROLL_00"),
+        "the head is already visible — the pane is too tall for this test to mean anything:\n{}",
+        sess.grid_text()
+    );
+    // Wheel up hard (SGR button 64) — the view must scroll back toward the head.
+    for _ in 0..12 {
+        sess.send(b"\x1b[<64;10;10M");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        sess.wait_for(10, |s| s.grid_text().contains("SCROLL_00")),
+        "the mouse wheel did not scroll the transcript (#200):\n{}",
+        sess.grid_text()
+    );
+    // Wheel down (SGR button 65) returns to the tail.
+    for _ in 0..12 {
+        sess.send(b"\x1b[<65;10;10M");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        sess.wait_for(10, |s| s.grid_text().contains("SCROLL_59")),
+        "the mouse wheel did not return to the tail (#200):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 17 (#200) — the EXACT set of DEC mouse modes Jack emits on enter and on leave.
+///
+/// The #200 regression was not "no mouse": crossterm's `EnableMouseCapture` also sets 1002/1003
+/// (motion / drag tracking), which makes the APPLICATION the consumer of a drag and so suppresses
+/// the terminal's own selection — the operator's actual complaint. Pin the exact set: **enter
+/// enables 1000 + 1006 ONLY** (no motion tracking), and the leave disables exactly those, so a
+/// future change cannot silently turn motion tracking back on and the restore is proven to undo
+/// everything the enter set. This is pty-observable; selection behaviour itself is the terminal's,
+/// which is precisely why the mode SET is the thing we pin.
+#[test]
+fn gate17_emits_exactly_1000_and_1006_no_motion_tracking() {
+    let _serial = pty_lock();
+    let sess = boot();
+    let raw = sess.raw_bytes();
+    assert!(
+        contains(&raw, b"\x1b[?1000h"),
+        "mouse button reporting (1000) not enabled on enter (#200)"
+    );
+    assert!(
+        contains(&raw, b"\x1b[?1006h"),
+        "SGR encoding (1006) not enabled on enter (#200)"
+    );
+    assert!(
+        !contains(&raw, b"\x1b[?1002h"),
+        "1002 (button-event / drag tracking) IS enabled — it suppresses the terminal's own \
+         selection (#200)"
+    );
+    assert!(
+        !contains(&raw, b"\x1b[?1003h"),
+        "1003 (any-event tracking) IS enabled — it suppresses the terminal's own selection (#200)"
+    );
+    // On exit the leave must disable exactly what the enter enabled.
+    sess.expect_raw_mode();
+    sess.send(&[0x03]); // Ctrl-C → Quit → the Screen guard restores the terminal
+    assert!(
+        sess.wait_for(6, |s| {
+            let r = s.raw_bytes();
+            contains(&r, b"\x1b[?1000l") && contains(&r, b"\x1b[?1006l")
+        }),
+        "the exit did not disable mouse reporting (1000l + 1006l) (#200):\n{:?}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+    );
+    let after = sess.raw_bytes();
+    assert!(
+        !contains(&after, b"\x1b[?1002h") && !contains(&after, b"\x1b[?1003h"),
+        "motion tracking was enabled at some point — it must never be (#200)"
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
