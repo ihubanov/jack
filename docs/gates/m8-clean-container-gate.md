@@ -12,6 +12,71 @@ generic package `jack-<tag>-linux-x64.tar.gz`).
 > (exit 0 = PASS). Clean-room: the runner **executes** only Jack's own artifact inside a stock
 > container; it reads no reference source and reproduces no reference behavior.
 
+> **THE LIVE TURN REQUIRES A MODEL ENDPOINT — and that is deliberate (#198, #106).** The one real
+> `-p` turn inside the container needs a reachable gateway, and A0 **hard-fails** when the endpoint
+> is unset or unreachable — it must **never skip**. Two readers this protects: **outside this
+> network**, the live-turn gate's absence is not a defect in your fork — it cannot run without an
+> endpoint, and this repo is meant to be published, so the half that *gates* (the five-field
+> drift-check, `m8-evidence-drift`) is the half that runs anywhere; **inside**, do **not** "fix" an
+> A0 failure by making it skip — an absent endpoint reading as a pass is exactly the vacuous-pass
+> failure (#106). The live turn is the **internal release check** the operator/architect runs; do not
+> ask for a gateway allowlist for CI (operator ruling 2026-10-14: the runner is rejected by source
+> address, and no allowlist is to be added).
+
+## What gates, and where (#196 / #198) — the ONE residual assertion
+
+The evidence has **seven** values. **Five are GENERATED** by `ops/m8-evidence-generate.py` from the
+pipeline that built the artifact and drift-checked by the **`m8-evidence-drift`** job
+(`gate_sha`, `artifact`, `artifact_sha256`, `artifact_source_sha`, `gate_runner_sha`). Two are
+**measured by the manual A5 re-run**, not derivable: the **`nonce`** (proves a real turn happened)
+and **`container_image`** — the *resolved* digest of the base image, which only a container engine
+can produce (`image_digest()` → `image inspect`), and the drift job deliberately has none (#198
+flaw 3: pinning the digest as a string would defeat the point, since it is recorded precisely to
+catch the mutable TAG resolving differently).
+
+**`gate_sha` is the newest commit touching EITHER axis** (the release surface or the gate runner),
+**not** the pipeline's own commit (#198 flaw 1: recording the pipeline's own sha is self-referential —
+`--write` at A, commit to B, red at B, for ever after). It moves exactly when the surface or the
+runner moves, which is when the evidence *should* go stale, and committing the evidence does not
+perturb it.
+
+Both shas are read with **`--no-merges`** (#198 flaw 4). `git log -1 -- <path>` is checkout-dependent:
+history simplification can report a *merge* that merely combines two branches as the newest "touch" of
+a path in a merge-result graph (what CI checks out) and not in a local one — the same tree, two
+answers, a RED nobody can fix from the branch. CI hit exactly this (a merge that `git show --stat`
+proves touches the runner **not at all**). Excluding merges makes each value the newest commit that
+actually *changed* the file. The job also sets `GIT_DEPTH: "0"` so a shallow clone cannot cut the
+traversal off before the axis commit.
+
+`ops/m8_gate_staleness.sh` no longer checks the release surface or the gate runner: both are caught
+by `m8-evidence-drift` **from the branch**, naming the drifted field. What generation cannot answer —
+and the only thing left to check — is whether the **manual A5 verdict** was taken under the **current**
+gate runner. `--write` regenerates the `gate_runner_sha` field while leaving the old nonce, so a
+`--check` green can sit over a **provisional** verdict, silently. The check is therefore:
+
+```
+STALE  iff  verdict_runner_sha (MANUAL)  !=  gate_runner_sha (GENERATED)
+```
+
+**`verdict_runner_sha` is a manual field**: it records the gate-runner commit the current nonce was
+minted under, and is set **with** the nonce on every A5 re-run. A gate proving a real model turn
+happened must not be synthesisable from git metadata.
+
+The drift job **never walls a pipeline it cannot satisfy (#198 flaw 2).** Its `needs: [build]` is
+`optional: true`, so an evidence-only commit — which creates the job (it is in `changes:`) but no
+`build` — still runs `--check` against the git-derived fields and leaves the artifact lines exactly
+as committed. And the artifact-bound fields are derived **only on the shipping pipeline** (the
+default branch or a tag): a branch/MR pipeline rebuilds the tarball from its *own* commit
+(`jack-…-g<short-sha>`), so its artifact can never equal the committed one — comparing it there would
+red every code MR. Both are the #196 lesson applied to this job: a check whose verdict does not
+depend on the branch must not block the branch.
+
+**Where it blocks (#196).** BLOCKING on a **tag/release** pipeline — a provisional verdict must stop a
+ship. **Reporting** (`allow_failure: true`) everywhere else, **including MR pipelines**: the check is
+branch-independent, so blocking an MR on it is the wall this reduces. The job's rules are deliberately
+**not** narrowed to a `changes:` list — the job must always fire, so it can never quietly stop running.
+
+
 ---
 
 ## 1. The one command
