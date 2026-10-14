@@ -131,13 +131,21 @@ def scan(root):
             base_name = fn
             if base_name == ".git":                                    # worktree gitfile
                 continue
-            # Redaction TOOLS/LEDGERS contain the hunted strings BY CONSTRUCTION (a scanner holds its
-            # search patterns; an apply-script holds its find/replace pairs; a ledger lists examples).
-            # Skipping them is the same call as accepting scan.py — not a leak, self-reference.
+            # Which exemptions are LOAD-BEARING? An exemption is load-bearing only if removing it
+            # would neuter the thing it protects. So the test is PATTERNS vs COPIES (#201):
+            #   * a SCANNER/redactor holds PATTERNS (its own regex; its find/replace pairs) — its
+            #     self-reference is by construction, nothing real escapes -> exempt (scan.py,
+            #     publish-scope.sh);
+            #   * a LEDGER that lists the LITERAL values is not self-reference, it is a COPY of the
+            #     leak -> NOT exempt; redact it and let the scanner guard it like any other file.
+            #     (The two ledgers were `<placeholders>`-only after #201's redaction, so un-exempting
+            #     them loses nothing — and the scanner now covers them.)
+            #   * sage-signing-observed.json carries the agent's PUBLIC identity BY DESIGN (it is
+            #     what makes the captured goldens verifiable) -> exempt, operator's deployment call.
             if ("conformance/gates/" in path            # any gate's scanner code holds patterns by construction
-                    or base_name in {"fixtures-publication-scan.md", "publication-audit-non-fixture.md",
-                                     "publish-scope.sh",
-                                     "sage-signing-observed.json"}):  # goldens carry the PUBLIC identity BY DESIGN
+                    or base_name in {"publish-scope.sh",        # a REDACTOR: its find/replace pairs ARE its job
+                                     "publish-gate.sh",         # the publication gate: its class PATTERNS ARE its job (#201)
+                                     "sage-signing-observed.json"}):  # public identity BY DESIGN
                 # NB: shift-log.md is NOT listed here — it is excluded by ops/publish-exclude.txt
                 # (the one canonical list) and skipped above, so listing it again would be the drift.
                 continue

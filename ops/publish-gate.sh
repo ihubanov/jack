@@ -41,7 +41,16 @@ case "${1:-}" in
     if ! "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
       echo "SELF-TEST FAIL: gate RED again after the plant was removed."; exit 1
     fi
-    echo "SELF-TEST PASS: clean tree GREEN; planted '$pat' RED; removed -> GREEN."
+    # CONTENT-scan control (#201): an internal-CLASS value must go RED, and it must do so with HOME
+    # pointed at an EMPTY dir (no credential file) — proving the scan RUNS without one instead of
+    # SKIPPING to green. Uses a synthetic RFC1918 (documentation space), not a real value.
+    empty_home="$(mktemp -d)"
+    printf 'gateway 10.11.12.13:1234\n' > "$out/leak.txt"
+    if HOME="$empty_home" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
+      echo "SELF-TEST FAIL: content scan stayed GREEN on an internal-class value with no credential."; rm -rf "$empty_home"; exit 1
+    fi
+    rm -f "$out/leak.txt"; rm -rf "$empty_home"
+    echo "SELF-TEST PASS: clean tree GREEN; planted '$pat' RED; removed -> GREEN; internal-class value RED (no credential)."
     exit 0
     ;;
 esac
@@ -87,29 +96,38 @@ echo "publish-gate GREEN: no excluded path in the publish tree."
 # audit report leaking the thing it audits. #106 has two halves (exclude AND redact) and only
 # the first was gated.
 #
-# The host is never baked into this script either: it is read from the operator's credential
-# file at runtime, exactly as ops/jack_ops.py does.
+# #201: this scan used to READ the internal host from the operator's credential file and, when
+# that file was absent (a CI runner, a contributor clone — every machine but the operator's),
+# print "content scan SKIPPED (not passed)" and `return 0`, which the caller read as CLEAN. A
+# check that cannot run must never be green. It also grepped only the one host string it had been
+# taught. Both are fixed by scanning the CLASS with PATTERNS that need NO credential — the same
+# regex family conformance/gates/ip-fixtures/scan.py matches. It therefore has no "cannot run"
+# state: it always runs, and it catches values it was never told about.
 content_scan() {
-  local tree="$1" bad=0 host=""
+  local tree="$1" bad=0 hits
+  #: RFC1918 literals (with an optional :port), the internal-domain family, local absolute paths.
+  local CLASS='\b(10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b'
+  local DOMAIN='([A-Za-z0-9.-]*infosec-consult\.com|gl-dcnf|dreamteam%2Fjack)'
+  local PATHY='(/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*)'
+  hits="$(grep -rlE "$CLASS|$DOMAIN|$PATHY" "$tree" 2>/dev/null || true)"
+  if [ -n "$hits" ]; then
+    echo "publish-gate RED: an internal-class value appears in the publish tree:" >&2
+    printf '  %s\n' $hits >&2
+    bad=1
+  fi
+  # BELT (not the gate): if the credential file IS readable, also grep the host it names. This is
+  # redundant with DOMAIN above (the host's domain matches), which is the point — the gate does
+  # not DEPEND on this file, so its absence can never make the scan pass silently.
+  local host=""
   host="$(grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null | sed 's/^@//' \
           | grep -E 'gitlab|^gl-' | head -1)"
-  if [ -z "$host" ]; then
-    echo "publish-gate: WARNING - could not read the internal host; content scan SKIPPED (not passed)" >&2
-    return 0
-  fi
-  local hits
-  hits="$(grep -rl -- "$host" "$tree" 2>/dev/null || true)"
-  if [ -n "$hits" ]; then
-    echo "publish-gate RED: the internal host appears in the publish tree:" >&2
-    printf '  %s\n' $hits >&2
-    bad=1
-  fi
-  # the bare internal domain, which is just as identifying
-  hits="$(grep -rl -- 'infosec-consult\.com' "$tree" 2>/dev/null || true)"
-  if [ -n "$hits" ]; then
-    echo "publish-gate RED: the internal domain appears in the publish tree:" >&2
-    printf '  %s\n' $hits >&2
-    bad=1
+  if [ -n "$host" ]; then
+    hits="$(grep -rl -- "$host" "$tree" 2>/dev/null || true)"
+    if [ -n "$hits" ]; then
+      echo "publish-gate RED: the internal host appears in the publish tree:" >&2
+      printf '  %s\n' $hits >&2
+      bad=1
+    fi
   fi
   return $bad
 }
@@ -118,4 +136,4 @@ if ! content_scan "${TREE:-${1:-}}"; then
   echo "publish-gate: FAILED on content (see above). Redact, then re-run." >&2
   exit 1
 fi
-echo "publish-gate: content scan clean (no internal host or domain in the tree)."
+echo "publish-gate: content scan clean (internal-class values: RFC1918 / internal domain / local paths)."
