@@ -63,7 +63,19 @@ case "${1:-}" in
     # And with NO credential on a CLEAN tree the gate is GREEN: the belt's absence is reported, not
     # fatal — it is redundant with the class, so it must not change the verdict.
     run "$empty_home" || { echo "SELF-TEST FAIL: a clean tree with no credential was RED (belt not redundant)."; exit 1; }
-    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; internal-host shape RED with NO credential; clean+no-credential GREEN."
+
+    # CONTENT-SCAN exemptions (#201): per-FILE, reason-required, never a blanket.
+    mkdir -p "$out/conformance/gates/ip-fixtures" "$out/conformance/other"
+    echo "peer gl-internal.example" > "$out/conformance/gates/ip-fixtures/scan.py"  # an EXEMPT path
+    run "$fhome" || { echo "SELF-TEST FAIL: an EXEMPT scanner file was flagged (exemption not applied)."; exit 1; }
+    echo "peer gl-internal.example" > "$out/conformance/other/mod.py"               # the SAME value, NOT exempt
+    run "$fhome" && { echo "SELF-TEST FAIL: a NON-exempt file with the same value stayed GREEN (blanket exemption)."; exit 1; }
+    rm -rf "$out/conformance"
+    printf 'conformance/gates/ip-fixtures/scan.py\n' > "$tmp/badexempt.txt"         # an entry with NO reason
+    if CONTENT_SCAN_EXEMPT="$tmp/badexempt.txt" HOME="$fhome" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
+      echo "SELF-TEST FAIL: a reason-less exemption entry did NOT fail the gate."; exit 1
+    fi
+    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; internal-host shape RED with NO credential; clean+no-credential GREEN; exempt file GREEN; same value non-exempt RED; reason-less exemption RED."
     exit 0
     ;;
 esac
@@ -117,14 +129,40 @@ echo "publish-gate GREEN: no excluded path in the publish tree."
 #   * the BELT half is the ORG-SPECIFIC host, read at runtime and never baked in, and it FAILS
 #     CLOSED when the credential cannot be read (never a silent clean).
 content_scan() {
-  local tree="$1" bad=0 hits
+  local tree="$1" bad=0 hits ex="" line pth reason
   #: The CLASS — org-agnostic, NO literal internal value here (so the file could ship without
   #: leaking one). Same family as conformance/gates/ip-fixtures/scan.py: local absolute paths,
   #: RFC1918 literals, a generic internal-host prefix shape, a URL-encoded path separator.
   local CLASS='/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*|\b(10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\bgl-[a-z0-9][a-z0-9-]*\b|[A-Za-z0-9._%-]+%2F[A-Za-z0-9._-]+'
+
+  # CONTENT-SCAN exemptions (#201): files that hold a PATTERN by construction — a detector's own
+  # regex, or its self-test fixture (which MUST contain a flagged string or it tests nothing). ONE
+  # list; every entry MUST carry a reason, because an unreasoned exemption is how a scan quietly
+  # stops looking — so a reason-less entry is itself a FAILURE. Per-FILE, never a directory, and
+  # nothing under crates/ or docs/ (a value there is a leak, not self-reference). This is NOT the
+  # publish-exclude list: a file can be publishable and still hold a pattern.
+  local EXEMPT="${CONTENT_SCAN_EXEMPT:-$HERE/content-scan-exempt.txt}"
+  if [ -f "$EXEMPT" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in ''|\#*) continue ;; esac
+      pth="${line%%#*}"
+      case "$line" in *'#'*) reason="${line#*#}" ;; *) reason="" ;; esac
+      if [ -z "${reason//[[:space:]]/}" ]; then
+        echo "publish-gate RED: content-scan exemption with NO reason: $line" >&2
+        bad=1
+        continue
+      fi
+      pth="$(printf '%s' "$pth" | xargs 2>/dev/null || printf '%s' "$pth")"
+      ex="${ex:+$ex|}$pth"
+    done < "$EXEMPT"
+  fi
+
   # The `/home/u/` synthetic placeholder is accepted by construction (the same rule scan.py
   # carries) — a test home, not a real one. Filtered per MATCH, so a real /home/alice/ is RED.
-  hits="$(grep -rnE "$CLASS" "$tree" 2>/dev/null | grep -vE '/home/u/' || true)"
+  local filt='/home/u/'
+  [ -n "$ex" ] && filt="$filt|$ex"
+  hits="$(grep -rnE "$CLASS" "$tree" 2>/dev/null | grep -vE "$filt" || true)"
   if [ -n "$hits" ]; then
     echo "publish-gate RED: an internal-class value appears in the publish tree:" >&2
     printf '  %s\n' "$hits" >&2
