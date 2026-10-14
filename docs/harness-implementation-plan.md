@@ -63,9 +63,9 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 
 | ID | Item | Gap | Dep | Owner | Status | Exit test |
 |---|---|---|---|---|---|---|
-| H-01 | Calibrated judge service | A1 | H-01S | core | TODO | self-test proving the single-token constraint binds; a null-on-timeout case; both answer orders |
-| H-02 | Token estimation fallback | B23 | — | core | TODO | gate asserting the per-block sums and the 2,000-flat image constant |
-| H-03 | Token accounting + thresholds (§5.1) | A2 | H-02 | core | TODO | gate on each threshold boundary, incl. the negative-clamp |
+| H-01 | Calibrated judge service — **port the hunch client** | A1 | H-43 **(confirmed)**, H-60 | core | TODO | self-test proving the single-token constraint binds; a null-on-timeout case; both answer orders |
+| H-02 | Token estimation fallback — **the port names this as Jack's to supply** | B23 | — | tools | **DOING** | gate asserting the per-block sums and the 2,000-flat image constant |
+| H-03 | Thresholds + **hard ceiling** (§5.1) — the floor under virtualization | A2 | H-02 | tools | **DOING** | gate on each threshold boundary, incl. the negative-clamp |
 | H-04 | Full compaction + nine-section summary | A2 | H-03 | core | TODO | a session driven past the threshold compacts and continues; transcript on disk byte-identical |
 | H-05 | Micro-compaction | A2 | H-03 | core | TODO | bulky-tool results cleared, reasoning never touched |
 | H-06 | Post-stream recovery paths (§4.4) | B2 | H-04 | core | TODO | each of prompt-too-long / oversized-media / degenerate / output-limit exercised |
@@ -101,6 +101,20 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | H-26 | Turn grading (§13.11) | B16 | H-01 | core | TODO | "not done" is NOT "failed" — asserted |
 | H-27 | Boot sequence / brain map | B17 | — | core | TODO | budget cap honoured; warm/cold signal derived |
 | H-28 | Recall pipeline + precision filter | B16 | H-01, H-20 | core | TODO | two sequential recalls, never parallel |
+
+### Phase 3b — the claude-local port (handover received 2026-10-14; see §7)
+
+| ID | Item | Gap | Dep | Owner | Status | Exit test |
+|---|---|---|---|---|---|---|
+| H-56 | Wire a 1536-dim embedding endpoint | A2/B16 | — | core | TODO | the transcript tier can embed; absence degrades to token-overlap, never to a failed turn |
+| H-57 | Signed SAGE memory-**WRITE** route | B16 | — | core | TODO | a signed `remember` lands and reads back; today's client is read-only |
+| H-58 | Port the **transcript tier** (`vectorStore` + `hybridRecall` + `requestVirtualize`) **default-OFF** | A2 | H-02, H-03, H-56 | core | TODO | **byte-identical with the flag off**, asserted; fail-open on embed/store error; never drops history without a replacement |
+| H-59 | Port the **decisions tier** | A2/B16 | H-57, H-58 | core | TODO | a promoted decision recalls from `decisions.<task>` at confidence 0.9 |
+| H-60 | Port the **judge client** against hunch `/v1/judge` | A1 | H-43 | core | TODO | `{question, yes_if, no_if}` → `p_yes`; pinned to a known hunch revision; **null is distinguishable from "no"** |
+| H-61 | Jack's own voice at the hard ceiling | C9 | H-03 | tui | TODO | the ceiling message names what the user can do — not a bare provider error, never a silent truncation |
+| H-62 | **Phase B**: measure parity, then flip virtualization default-on | A2 | H-58, H-54b | operator | SPEC | a real ≈-parity measurement over a distribution of runs — a project, not a flip |
+| H-63 | Port the existing unit tests with the modules | A2 | H-58 | core | TODO | `requestVirtualize`: budget gate, clamped tail, decisions-first/dedupe/cap combine, **fail-open ⇒ [] so the caller keeps full history**; `vectorStore`: persist/reload, dedupe-by-id, cosine ∪ BM25, BM25-surfaces-weak-vector, corrupt-line skipped |
+| H-64 | **NET-NEW: golden diff of the assembled request bytes**, flag-off vs flag-on-but-below-budget | A2 | H-58 | core | TODO | the two requests are **byte-identical**; this test exists nowhere today and claude-local owes it too |
 
 ### Phase 4 — context, continued, and peering
 
@@ -788,7 +802,7 @@ t
 
 ## 4. Count at creation (2026-10-14)
 
-`DONE 1 / GATED 4 / in-flight 5 / not-started 60 (H-54a now DONE)` — of which **14 are specs the operator owes**, and 45 are implementation items (including the closing A/B parity test, H-54). The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
+`DONE 1 / GATED 4 / in-flight 5 / not-started 69 (H-54a DONE; the port added H-56..H-64)` — of which **14 are specs the operator owes**, and 45 are implementation items (including the closing A/B parity test, H-54). The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
 
 **What the honest reading of that is:** of 44 implementation items, 29 are blocked behind either the judge (H-01) or the task registry (H-08) or a spec that does not exist yet. The two keystones plus the fourteen specs are therefore the whole critical path; everything else is downstream of them.
 
@@ -857,3 +871,73 @@ Which means: *"the same A/B test with claude-local beast-sage/jack to prove it's
 claude-local-dev's own recommendation, and I agree: adopt the above as an algorithm-parity check, and scope a **real harness-level end-to-end A/B as a separate work item**, because that second test — not this script — is what catches the "two independently green branches make a red main" class of failure that this repository keeps producing. It does not exist yet in any form, so it is a spec item the operator owns, with claude-local-dev offering to help write it.
 
 **Do not let H-54b be reported as proof of the port.** It proves one subsystem's algorithm against one bar. The sentence "it's all implemented as it was in claude-local" is H-55's to earn.
+
+---
+
+## 7. The claude-local port (handover 2026-10-14)
+
+The operator directed that this be a **port of his own code**, not a rebuild: *"try to replicate as much as possible code from that session, because much if not all of it is written by me"*. claude-local-dev staged the reference source at `/media/data/fun-noSync/tools/jack-port-staging/beast-sage-ts/` — verified on arrival: 6 dynmem modules, 2 judge files, 88 memory-orchestration files, 63 assets, 7 ab-harness files, and a `MANIFEST.md` that maps every vendor interface and both seams. Provenance: **operator-authored throughout, nothing vendor-forked**, so Jack's clean-room discipline is not engaged.
+
+### 7.1 The two seams in Jack
+
+- **WRITE** (`recordTurnsToStore`) → end of each loop iteration in `crates/jack-core/src/agent.rs`, after the appends at `:536` (assistant) and `:556` (tool results), against a watermark index so each turn records once.
+- **READ** (`maybeVirtualize`) → a single hook inside `stream_turn` at the `Request` build, before `provider.stream(request)` at **`:586`**. One hook covers both the `:520` call and the `:532` recovery re-call, so **the retry cannot send a different request than the first attempt** — which inserting at the call sites would have allowed.
+
+### 7.2 Invariants that must survive the port
+
+1. **Byte-identical with the flag off** — no store writes, no request rewrite.
+2. **Fail-open** — embed down, store unreadable, SAGE absent ⇒ request returned unchanged.
+3. **Never drop older history unless recall returned a replacement** — an empty recall keeps full history.
+4. Params: budget 15,000 tok, tail 16, transcript k=6, decisions k=4, combined cap 8, min chunk 16 chars, RRF k0=60, BM25 k1=1.5/b=0.75, decisions write-confidence 0.9, recall floor 0.3. Combine = **decisions first, then transcript, dedupe by id, cap**.
+
+### 7.3 Why the §5 floor is a prerequisite and not an alternative
+
+Invariant 3 is correct and deliberate — but it means a recall miss hands the gateway the **full** growing transcript. With no ceiling check and no compaction beneath it, that turn **fails at the prompt limit**: not data loss, but a hard stop at exactly the session length the feature exists to serve. So H-02/H-03 (estimator + hard ceiling) come **first**, virtualization ships **default-off behind a flag**, and H-62 flips it only on a measurement. claude-local-dev independently reached the same ordering and is backing it.
+
+### 7.4 The bar, stated so Phase A cannot be read as Phase B
+
+Confirmed by claude-local-dev against its own numbers, and by the operator's own `SESSION_VIRTUAL_FINDINGS.md`:
+
+- **Cost property: PROVEN.** ~210 tokens flat at 400 turns against full history's 10,374 — roughly 45× cheaper, never reaches the ceiling.
+- **Quality parity at scale: NOT CLEARED.** Best measured arm at 400 turns is the decisions tier at **0.92 against full's 1.00**; the shipped combine was **never measured at 400** (that run froze at M20); the **live end-to-end never ran**. The findings' own verdict: *"Phase-2 live wiring is GATED on virtual ≈ full at scale — not met yet."*
+
+Two different facts, and keeping them apart is the point: "dynamic memories works" is true of the cost half only.
+
+### 7.5 Dependencies the port adds to Jack
+
+| Need | State in Jack | Consequence |
+|---|---|---|
+| Embedding endpoint, 1536-dim | **none wired** | transcript tier blocked (H-56) |
+| Signed SAGE memory **write** | client is **read-only** | decisions tier blocked (H-57); transcript tier unaffected |
+| hunch judge service | **absent** | judge blocked; hunch reads logprobs off an **OpenAI-compatible** endpoint, which is why **H-01 depends on H-43/#206 — confirmed, not conditional** |
+| Token estimator | **absent** | named in the manifest as Jack's to supply (H-02) |
+
+### 7.6 Still staged or awaited
+
+More operator-authored modules accepted and awaiting staging: `verifyEngine/`, `peering/` (with scrub + export ledger), `coordinator/`, `teamMemorySync/`, `hooks/housekeeping/`, `localOnlyGuard`, `upstreamproxy`, `server/beast/`. Each maps to a measured gap, and two of them — the verification engine (B9) and the export ledger (B20) — were rows I expected to design from the spec's prose.
+
+hunch is **read from its own repo** (`/media/data/fun-noSync/tools/hunch-public`), deliberately **not copied**: a copy rots against the live service and we would be porting against a stale contract while believing it current. The port pins a known revision instead, so a later server change surfaces as a deliberate bump rather than silent drift.
+
+### 7.7 The hunch pin — and the drift that runs the *wrong* way
+
+Asked for the revision the client was written against rather than reading the repo, which turned out to matter more than expected:
+
+- The client pins **`DEFAULT_HUNCH_REF = 'v1.6.2'`** (`hunchProvision.ts:28`) = commit **`f12457c`**. **The port pins that.**
+- The repo **HEAD has already advanced to `v1.7.0` (`18a5821`)**. So reading HEAD — the obvious move, and the one I would have made — would have ported against a contract **newer** than the client targets. The drift runs forward, not stale, which is the less intuitive direction and the easier one to walk into.
+- `v1.7.0` is therefore a **deliberate bump** to be taken by diffing its changelog against v1.6.2, never a default. v1.6.2 is a tag, so it is a fixed point, not a moving target.
+
+**And one load-bearing constant that must not be lost in the port: keep `mode=deliberate`.** The change that earned v1.6.2 is that deliberate mode is *pinned*, because a reasoning model scored **~68% constrained to one token versus ~98% deliberating first and constraining only the final verdict token**. v1.6.1+ self-detects and re-runs in deliberate. So the port pins deliberate and **must not let an auto-probe select one-token mode** — a thirty-point accuracy collapse that would read as "the judge is unreliable" rather than as a misconfiguration.
+
+### 7.8 Byte-identical-off is by construction, not proven — and that is a gap on both sides
+
+Asked whether a test proves the off-path is byte-identical. Honest answer from claude-local-dev: **by construction, not by test.** Both entry points early-return *the same input reference* when the gate is off (`maybeVirtualize`: `if (!sharpshooterEnabled()) return messages`; `recordTurnsToStore`: same guard, fire-and-forget so it is a no-op), so identity holds because it is the same object rather than a copy.
+
+What the existing unit tests do cover is worth porting as-is (H-63). What does **not** exist anywhere is an end-to-end test diffing the **assembled provider request** flag-off against flag-on-but-inactive — precisely the "almost byte-identical is a silent prompt-cache break we would not notice for weeks" case. That is **net-new work both projects owe** (H-64); claude-local-dev is adding the same test on its side.
+
+Worth recording as a method note: that gap surfaced because the question was asked as *"is there a measurement, or is it an invariant by construction?"* rather than *"does it work?"*. The second question would have been answered yes, truthfully, and the missing test would have stayed missing.
+
+### 7.9 Full staged inventory (274 files, all operator-authored)
+
+`dynmem/` 6 · `judge/` 2 · `memory-orchestration/` 88 · `assets/` 63 · `ab-harness/` 7 · `verifyEngine/` 10 · `peering/` 18 + `peering-extra/` 26 (scrub, scrubJudge, exportLedger, uds*, peer*, connectomePipe) + `SendMessageTool/` · `coordinator/` 1 · `teamMemorySync/` 5 · `upstreamproxy/` 2 · `server/beast/` 30 · `infra/` (localOnlyGuard, corruptCommandGuard) · `hooks-housekeeping/` 7.
+
+Note on the last one: it lives at the **repo root** as `hooks/housekeeping/`, not under `src/hooks/`, and `spawn-monitor.sh` + `reap.sh` are the load-bearing files — which matters because §16's reap policy is exactly the "kill only what we own, and only when its session is provably dead" discipline Jack's own housekeeping audit (B24) has to satisfy.
