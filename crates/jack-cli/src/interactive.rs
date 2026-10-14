@@ -167,6 +167,7 @@ pub async fn run_interactive(
     skip_permissions: bool,
     add_dir: &[PathBuf],
     system: Option<&str>,
+    trust: WorkspaceTrust,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -231,8 +232,7 @@ pub async fn run_interactive(
     tools.push(agent_tool_definition());
     let engine: Arc<dyn PermissionEngine> =
         Arc::new(crate::turn::engine_from_env(skip_permissions));
-    let runtime =
-        jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), WorkspaceTrust::Trusted);
+    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
     let (mcp_tools, mcp_defs) = match mcp_config {
@@ -280,6 +280,7 @@ pub async fn run_interactive(
         cwd.clone(),
         engine.clone(),
         add_dir.to_vec(),
+        trust,
         channel.clone(),
         Box::new(SessionRunner {
             runtime,

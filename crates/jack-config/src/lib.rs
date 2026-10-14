@@ -50,6 +50,13 @@ pub const PROJECT_SETTINGS_DIR: &str = ".jack";
 /// `.claude` read-through were removed.
 pub const JACK_CONFIG_DIR_NAME: &str = ".jack";
 
+/// The per-user **workspace-trust** record (#188): a JSON allow-list of the workspace roots this
+/// user has trusted, kept under Jack's own config home (`<config-home>/trusted-workspaces.json`).
+/// The *shape* — a per-workspace boolean, a first-run prompt, and a persisted allow-list — is
+/// **observed** from the reference's behaviour; the **storage location and key are Jack's own
+/// design** (the reference's format is not copied).
+pub const TRUST_RECORD_NAME: &str = "trusted-workspaces.json";
+
 /// The four settings layers, by their observed file paths (§2).
 ///
 /// Only the *paths* are modelled; their relative precedence is **not** established (§2.1) and is

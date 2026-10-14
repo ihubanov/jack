@@ -96,6 +96,8 @@ struct ChildFactory {
     cwd: PathBuf,
     engine: Arc<dyn PermissionEngine>,
     allowed_roots: Vec<PathBuf>,
+    /// The parent's **resolved** trust (#188): a child INHERITS it and has no path to `Trusted`.
+    trust: WorkspaceTrust,
 }
 
 impl ChildAgentFactory for ChildFactory {
@@ -113,12 +115,8 @@ impl ChildAgentFactory for ChildFactory {
                 input_schema: tool.schema(),
             })
             .collect();
-        let runtime = jack_tools::ToolRuntime::new(
-            set,
-            self.engine.clone(),
-            self.cwd.clone(),
-            WorkspaceTrust::Trusted,
-        );
+        let runtime =
+            jack_tools::ToolRuntime::new(set, self.engine.clone(), self.cwd.clone(), self.trust);
         let runner = crate::turn::PermittedRunner::new(
             runtime,
             self.cwd.clone(),
@@ -155,6 +153,7 @@ pub fn agent_tool_runner(
     cwd: PathBuf,
     engine: Arc<dyn PermissionEngine>,
     allowed_roots: Vec<PathBuf>,
+    trust: WorkspaceTrust,
     channel: NotificationChannel,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
@@ -164,6 +163,7 @@ pub fn agent_tool_runner(
         cwd,
         engine,
         allowed_roots,
+        trust,
     };
     let spawner =
         SubagentRunner::new(factory).with_background(Arc::new(RuntimeDispatcher), channel);
