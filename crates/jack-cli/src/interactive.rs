@@ -159,6 +159,7 @@ fn provider_unavailable(err: &jack_provider::ProviderError) -> String {
 ///
 /// `model`, `mcp_config` and `permission_mode` are the CLI's session options; `plan` is the
 /// resolved session (new / resume / fork) from `main`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_interactive(
     model: Option<&str>,
     mcp_config: Option<&str>,
@@ -167,6 +168,8 @@ pub async fn run_interactive(
     skip_permissions: bool,
     add_dir: &[PathBuf],
     system: Option<&str>,
+    allowed_tools: &[String],
+    disallowed_tools: &[String],
     trust: WorkspaceTrust,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -218,6 +221,9 @@ pub async fn run_interactive(
     // beast/SAGE `remember_fact` record tool (#103) is advertised here too.
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
+    // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
+    // the `-p` path applies), so the two launch paths cannot drift.
+    set.disallow(&crate::toolsel::denied_names(disallowed_tools));
     let mut tools: Vec<ToolDefinition> = set
         .names()
         .filter_map(|name| set.get(name))
@@ -230,8 +236,10 @@ pub async fn run_interactive(
     // The `Agent` tool (#181): advertised so the model can call `run_in_background`, with its
     // runner wired to the real dispatcher below.
     tools.push(agent_tool_definition());
-    let engine: Arc<dyn PermissionEngine> =
-        Arc::new(crate::turn::engine_from_env(skip_permissions));
+    let engine: Arc<dyn PermissionEngine> = Arc::new(crate::turn::engine_from_env(
+        skip_permissions,
+        allowed_tools,
+    ));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).

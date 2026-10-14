@@ -41,6 +41,8 @@ interactive session and are not pinned here.
 | `--disallowedTools <names>` | `--disallowedTools Bash` then asking for Bash → the call fails as an unknown tool | **disables** the named tool(s) for the session |
 | `--settings '{"permissions":{"deny":["Bash"]}}'` | same observable as `--disallowedTools` (tool unavailable) | settings-level deny; a **bare tool name** behaves like disallow |
 | `--settings '{"permissions":{"deny":["Bash(echo:*)"]}}'` | Bash stays available, but the matching call is refused with a *denied* message | settings-level **scoped** deny; pattern matches the invocation |
+| `--allowed-tools <names>` | kebab twin of `--allowedTools` — same option, byte-identical effect | ONE option, two accepted spellings |
+| `--disallowed-tools <names>` | kebab twin of `--disallowedTools` — same option, byte-identical effect | ONE option, two accepted spellings |
 
 **Observation:** fixtures `perm/tool-surface-controls.json` (rows above) and
 `perm/deny-outcomes.json` (`tool-unavailable`, `scoped-rule-denied`).
@@ -48,6 +50,30 @@ interactive session and are not pinned here.
 **Note:** the settings `permissions` object is accepted via `--settings` as a JSON string. Only
 the `deny` key is exercised here; `allow` / `ask` sub-keys and the full pattern grammar are **not
 reproduced**.
+
+### 2.1 Separator, repetition, and edge cases (#164)
+
+Observed by execution against the pinned reference (`g77c04285d`, v2.1.299): a local capture
+gateway (`conformance/tools/capture_gateway.py`) recorded the exact `POST /v1/messages` request
+body for each turn, and the top-level `tools` array was read. A tool the session *removes* is
+absent from that array; a tool it merely pre-approves is still present. The `--tools` flag is
+**not** part of this table — it selects the available set wholesale (`""` = none, `default` = all)
+and is its own surface item.
+
+| Case | Command shape | Observed | Semantics |
+|---|---|---|---|
+| comma separator | `--disallowed-tools "Read,Write"` | both `Read` and `Write` gone from `tools` | a value splits on `,` |
+| space separator | `--disallowed-tools Read Write` | both gone | the flag is multi-value (space-separated) as well |
+| repetition | `--disallowed-tools Read --disallowed-tools Write` | both gone, exit 0 (no *used-more-than-once* error) | the flag **accumulates** |
+| unknown tool | `--disallowed-tools NotATool` | `tools` unchanged, exit 0 | an unknown name is **silently ignored** |
+| scoped pattern | `--disallowed-tools "Bash(git:*)"` | `Bash` STILL in `tools` | a `name(pattern)` entry is invocation-scoped; it does **not** remove the tool |
+| allow ∩ deny, same tool | `--allowed-tools Bash --disallowed-tools Bash` | `Bash` gone — **either order** | **deny beats allow** (consistent with §3.4) |
+| missing value | `--allowed-tools` (no value) | stderr `error: option '--allowedTools, --allowed-tools <tools...>' argument missing`, exit 1 | the value is required |
+| camel ⇄ kebab | `--disallowedTools Bash` vs `--disallowed-tools Bash` | **byte-identical** `tools` array | the two spellings are one option |
+
+**Jack-side replay:** `--dump-tools` reproduces the *removal* rows (the available set) without a
+model: `conformance/fixtures/harness/jack-disallowed-tools-*.meta.json`. The reference-side
+captures for this table are the raw gateway requests described above.
 
 ---
 

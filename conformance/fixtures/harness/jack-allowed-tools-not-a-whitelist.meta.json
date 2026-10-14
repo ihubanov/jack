@@ -1,0 +1,14 @@
+{
+  "name": "jack-allowed-tools-not-a-whitelist",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/perm/permission-model.md §2.1",
+  "runner": { "args": ["--dump-tools", "--allowed-tools", "Read"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "contains", "value": "Bash" }
+  },
+  "notes": "#164: `--allowed-tools Read` is a PRE-APPROVAL list, NOT a whitelist — Bash (not named) is still advertised. This is the reference's observed 'Bash still ran'."
+}
