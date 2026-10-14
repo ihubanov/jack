@@ -25,12 +25,16 @@ use std::time::{Duration, Instant};
 /// the sentinel and no `JACK_NODE_ADDR` override is set. The source of truth for a running node is
 /// the address it recorded in its own sentinel (#195, operator direction).
 pub(crate) const JACK_NODE_ADDR: &str = "127.0.0.1:8097";
-/// Jack's own HTTPS/MCP listen address — the FALLBACK (`JACK_TLS_ADDR` overrides).
+// TLS and the CometBFT pair have **no production fallback constant**, and that is deliberate:
+// unset override == dynamic selection. These three exist only so the gate can assert that no
+// hardcoded number ever comes back (see `fallback_port` below), which is why they are test-only.
+// Calling them "the FALLBACK" in a doc comment, as an earlier revision did, described behaviour
+// the code does not have — the kind of comment that outlives the code it describes.
+#[cfg(test)]
 const JACK_TLS_ADDR: &str = "127.0.0.1:8442";
-/// Jack's CometBFT fallback addresses — the FALLBACKS (`JACK_CMT_RPC_ADDR`/`JACK_CMT_P2P_ADDR`
-/// override). Chosen off SAGE's defaults (26657 RPC / 26656 P2P) only so the *fallback* cannot
-/// collide; the dynamic path sidesteps the question entirely.
+#[cfg(test)]
 const JACK_CMT_RPC_ADDR: &str = "tcp://127.0.0.1:26658";
+#[cfg(test)]
 const JACK_CMT_P2P_ADDR: &str = "tcp://127.0.0.1:26659";
 
 /// How many times to re-probe a free port before failing with a NAMED error (#195.4).
@@ -61,6 +65,15 @@ impl NodePorts {
             ("CMT RPC", self.cmt_rpc),
             ("CMT P2P", self.cmt_p2p),
         ]
+    }
+
+    /// The four ports, named, for an error message a human can act on.
+    fn describe(&self) -> String {
+        self.all()
+            .iter()
+            .map(|(name, port)| format!("{name}={port}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -281,16 +294,20 @@ fn start(home: &Path) -> Result<(), String> {
     // binding it, something else can take it — so a failed start retries with a NEW selection,
     // bounded, and exhaustion fails with a NAMED error (never a 30s timeout hiding the cause).
     let mut last = String::new();
+    let mut tried = String::new();
     for _ in 0..START_ATTEMPTS {
         let ports = select_ports()?;
+        tried = ports.describe();
         match spawn_and_wait(home, &bin, ports) {
             Ok(()) => return Ok(()),
             Err(e) => last = e,
         }
     }
+    // Name the ports in the failure. A start error that does not say WHICH ports were tried sends
+    // the reader hunting for a hardcoded number that is no longer there (#195.4).
     Err(format!(
         "Jack's SAGE node could not start after {START_ATTEMPTS} attempts, each with freshly \
-         selected ports: {last}"
+         selected ports (last attempt: {tried}): {last}"
     ))
 }
 
