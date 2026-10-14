@@ -898,6 +898,38 @@ install-smoke:
     - bash ops/install-smoke-bootstrap.sh --self-test
     - bash ops/install-smoke-bootstrap.sh "$ART"
 
+# --- the #191 END-TO-END gate. Consumes the SHIPPED artifact, installs it with the installer, and
+# exercises the self-hosted SAGE path end to end: the shipped binary starts its OWN node (bundled by
+# !278) under a scratch JACK_CONFIG_DIR, a task is seeded through the node's own auto-import, and the
+# board is read back THROUGH that node — asserting the DELIVERED content is the rendered board (not
+# `[]`, the #191 lie) and that the node that answered was JACK's own (sentinel pid alive AND the
+# recorded address answers = `sage_node::node_is_jacks`), with the foreign-brain refusal as its own
+# case. A node that will not start is a RED with a NAMED reason, never a silent skip (#185/#193).
+#
+# NO `changes:` RULE ON PURPOSE (the #194 lesson): a rule is one more thing that can be narrowed
+# until the job silently stops running — and a gate nobody runs is indistinguishable from one nobody
+# wrote. It already runs only when `build` does (`needs: [build]`), and `build` is itself rule-scoped
+# to release inputs. If this proves too slow on every such pipeline, bring a MEASUREMENT and we
+# decide together — do not narrow it back to a `changes:` list.
+kanban-e2e:
+  image: rust:1-bookworm
+  stage: build
+  needs: [build]
+  before_script: []
+  cache: { key: "kanban-e2e", paths: [] }
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "kanban-e2e artifact $ART"'
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    # No toolchain on PATH (env -i), same discipline as install-smoke: the bundled node is the only
+    # sage-gui in play, so this tests the node WE SHIP, not one compiled for the test.
+    - env -i PATH=/usr/bin:/bin HOME=/tmp "$D/install.sh" --prefix /tmp/jack-e2e
+    - export JACK_BIN=/tmp/jack-e2e/bin/jack JACK_SAGE_BIN=/tmp/jack-e2e/bin/sage-gui
+    # Self-test FIRST (negative-controlled: the #191 lie, the wrong-node and the ownership cases go
+    # RED), then the live end-to-end run against the shipped artifact.
+    - bash conformance/gates/kanban-e2e/run.sh --self-test
+    - bash conformance/gates/kanban-e2e/run.sh --e2e
+
 # Publish the release artifact to the generic package registry on a tag (#100) — the "one
 # artifact" a consumer installs from, versioned by the tag, fetchable by URL:
 #   $CI_API_V4_URL/projects/:id/packages/generic/jack/<tag>/jack-<tag>-linux-x64.tar.gz
