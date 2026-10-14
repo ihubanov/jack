@@ -1,0 +1,133 @@
+# Surface plan — the 59 declared gaps, sized (#198 follow-up)
+
+**Question this answers:** *when is Jack FULL-BUILT?* The honest answer needs the declared gap
+(`conformance/surface-gaps.txt`, #156) turned into work with a **defensible** number, not a feeling.
+Every one of the **59** declared gaps lands in **exactly one** of four buckets below — no TBD.
+
+**Basis for the numbers** (measured off the board, not invented): **16 merge requests landed today,
+2026-10-14**, between `03:50:38` and `12:29:26` — a span of **8.65 h**, so **≈1.85 MR/h**, i.e.
+**16 MRs per 8-hour fleet-day**. A "fleet-day" here = one 8-hour fleet working day at *today's* rate.
+Everything below is `MRs ÷ 16`, rounded to one decimal. If the fleet runs longer than 8 h/day the
+days shrink proportionally; the MR counts do not change.
+
+> CORE 25 / DELIBERATE NON-GOAL 15 (the *scope* ruling) is `docs/surface-scope.md`. This plan is a
+> different axis: it re-cuts the same 59 items by **what the work actually is**, so it can be sized.
+
+## Counts
+
+| bucket | items | what it is |
+|---|---|---|
+| **A — ACCEPT-AND-IGNORE** | **10** | a flag Jack parses and deliberately no-ops; ignoring is CORRECT |
+| **B — SMALL AND REAL** | **18** | behaviour Jack must actually have, ≤1 MR each |
+| **C — SUBSYSTEMS** | **27** | `mcp` / `plugin` / `agents` / `auth` — each a milestone |
+| **D — NOT OURS** | **4** | the reference's behaviour Jack should never implement |
+| | **59** | |
+
+## A — ACCEPT-AND-IGNORE (10)
+
+A flag Jack **accepts** (it appears in `--help` and does not error) and **does nothing** with, because
+doing nothing is the correct behaviour for a local-gateway build. Once accepted, the surface gate sees
+it present and **counts it implemented** — so a wrong A is a lie that reports as done; each one is
+justified on its own line below.
+
+| flag | why ignoring it is correct |
+|---|---|
+| `--chrome` | Claude-in-Chrome integration — Jack is not a browser client and ships no Chrome bridge |
+| `--no-chrome` | the negation of the above; same reason |
+| `--ide` | auto-connect to a vendor IDE extension — Jack has no IDE extension to connect to |
+| `--tmux` | creates iTerm2/tmux panes — a terminal-emulator-specific integration Jack does not drive |
+| `--from-pr` | resumes a session linked to a **GitHub** PR — a hosted-service integration; Jack's sessions are local |
+| `--max-budget-usd` | a **hosted-billing** cost ceiling; Jack's endpoints are local and cost nothing to meter |
+| `--betas` | Anthropic **API beta headers** — a vendor wire feature the local gateway decides, not the client |
+| `--file` | downloads **Anthropic file-API** resources at startup; Jack has no vendor file store to fetch from |
+| `--bare` | a minimal mode defined by *skipping* vendor subsystems (keychain, OAuth, LSP, attribution) — Jack runs none of them, so the mode is already its default |
+| `--mcp-debug` | **DEPRECATED in the reference itself** ("use `--debug` instead") — accept it; `--debug` is the behaviour |
+
+## B — SMALL AND REAL (18)
+
+Behaviour Jack must actually have. Each is implementable inside **one MR**.
+
+| flag | behaviour |
+|---|---|
+| `--debug` | debug mode (verbose diagnostics) |
+| `--debug-file` | write the debug log to a file |
+| `--effort` | model effort/reasoning level — a control Jack already resolves |
+| `--fallback-model` | fallback model on overload — Jack has a provider layer |
+| `--json-schema` | structured-output validation — a `--print` contract |
+| `--include-partial-messages` | stream-json partial-message events |
+| `--include-hook-events` | surface hook events — hooks are a Jack subsystem |
+| `--allowed-tools` | tool allowlist (kebab) |
+| `--allowedTools` | tool allowlist (camelCase twin) |
+| `--disallowed-tools` | tool denylist (kebab) |
+| `--disallowedTools` | tool denylist (camelCase twin) |
+| `--tools` | select the available tool set |
+| `--system-prompt` | replace the system prompt — Jack has one (#129) |
+| `--append-system-prompt` | append to it |
+| `--setting-sources` | which settings layers to load — Jack has layer precedence |
+| `--worktree` | create a git worktree for the session |
+| `--messaging-socket-path` | expose the UDS messaging server Jack already has (peering) |
+| `--disable-slash-commands` | implies **slash commands**, which ship with the CORE-25 S-issues |
+
+## C — SUBSYSTEMS (27)
+
+Each is a **milestone, not an MR**. A subcommand is ~1 MR each, but a *subsystem* also needs
+infrastructure the subcommand list does not show (a plugin loader, an MCP config store, a marketplace
+protocol), so the MR count below is the floor, not the ceiling.
+
+| subsystem | items | smallest useful slice |
+|---|---|---|
+| **plugin** | `plugin` (cmd) · `--plugin-dir` · `plugin/{disable,enable,install,list,marketplace,uninstall,update,validate}` | **load the dev fleet's own plugin** from `--plugin-dir` — the one plugin the operator actually touches — before marketplace/install exist |
+| **mcp** | `mcp` (cmd) · `--strict-mcp-config` · `mcp/{add,add-from-claude-desktop,add-json,get,list,remove,reset-project-choices,serve}` | `mcp/list` + `mcp/add` over the config Jack already reads (`--mcp-config`), since `jack-mcp` (the client) exists |
+| **agents** | `agents` (cmd) · `--agent` · `--agents` | list the agents Jack already has; `--agent` selects one |
+| **auth** | `auth` (cmd) · `auth/{login,logout,status}` | **AWAITING OPERATOR** — my reading is a local-gateway build needs **none** of it (see D); if so, the whole `auth` family is a NON-GOAL and this subsystem has *no* MRs. I will not place it in D unilaterally. |
+
+## D — NOT OURS (4)
+
+Behaviour the reference performs that Jack should **never** do. Jack omits the command (or refuses it
+with a named reason); the surface gate declares it a deliberate non-goal.
+
+| command | why Jack should never implement it |
+|---|---|
+| `install` | installs the reference's **native auto-updater build**; Jack ships a signed tarball (#99/#100) |
+| `update` | drives that same auto-updater; Jack's update is "install the new tarball" |
+| `doctor` | health-checks the **auto-updater** — a subsystem Jack does not have |
+| `setup-token` | mints a long-lived token for the reference's **subscription** login; Jack has no subscription |
+
+`auth` *lives in C, not D*, per the operator's grouping — but if his reading (and mine) is that a local
+gateway needs no subscription login, its correct home is D and its MR count is zero. **AWAITING
+OPERATOR.**
+
+## Effort — MRs and fleet-days
+
+| bucket | MRs | fleet-days @ 16/day | basis |
+|---|---|---|---|
+| A | **2** | **0.1** | one MR accepts the ten no-op flags + help; one exercises them so the gate counts them present |
+| B | **18** | **1.1** | one MR per flag, by construction (18 flags) |
+| C | **27–35** | **1.7–2.2** | 19 subcommands + 4 commands + 4 coupled flags, ≈1 MR each, plus subsystem infrastructure (the floor is 27) |
+| D | **1** | **0.1** | one MR: omit/refuse the four commands and declare them non-goal |
+| **total** | **48–56** | **≈3.0–3.5** | `MRs ÷ 16` at today's measured rate |
+
+**The number to defend**: **≈3 fleet-days (48–56 MRs)** to close all 59 declared gaps, at the rate the
+fleet actually ran today (16 MRs, 2026-10-14, 8.65 h). The bound is C: a *subsystem* can need more
+than one MR per subcommand once its protocol is written (a marketplace, a config store), so treat
+3.5 as the floor of the *upper* bound and re-measure C after its first slice lands. A+B+D alone —
+everything that is not a subsystem — is **21 MRs ≈ 1.3 fleet-days**.
+
+## Rules this plan holds itself to
+
+- **All 59 placed.** A=10, B=18, C=27, D=4 → 59. None left as TBD.
+- **Nothing reclassified into A to shrink the count.** A is exactly the ten flags already ruled
+  deliberate non-goals; no CORE flag was moved there. An A entry asserts "ignoring this is CORRECT" —
+  the surface gate will count it as implemented — so each carries its own reason.
+- **If one could not be classified it went to C** with what to observe. (The only such item is `auth`:
+  observe whether a local gateway ever needs a login; it is in C and flagged AWAITING OPERATOR.)
+- **Nothing here is an operator decision.** The two calls that are his — whether `auth` is C or D, and
+  whether Jack should *accept* the A flags versus merely declare them — are marked **AWAITING
+  OPERATOR**, not asserted.
+
+## Non-coverage
+
+This plan sizes and sorts; it implements nothing and changes no gate. It does not re-open the
+scope ruling (`docs/surface-scope.md`: CORE 25 / NON-GOAL 15), does not decide the plugin
+config-home question (#161), and does not estimate the *flagship* features the 59 gaps do not name
+(the agent loop, the TUI, MCP transport) — those are not surface gaps.
