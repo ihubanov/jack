@@ -19,8 +19,15 @@ Outcomes: PASS | FAIL | BLOCKED | INVALID. INVALID means "could not judge": an e
 unreachable SAGE, or a recall that produced no output at all. A reachable store that returns no
 record for the probe is FAIL ("empty result") — judged and wrong, never a pass by agreement-on-absence.
 
-Env: JACK_BIN, JACK_BASE_URL, SAGE_HEALTH (http://127.0.0.1:8099/health), JACK_TIMEOUT (120),
-     M7_GATE_OUT (output dir; default conformance/out/m7-crown-jewels).
+Env: JACK_BIN, JACK_BASE_URL, JACK_TIMEOUT (120), M7_GATE_OUT (output dir; default
+     conformance/out/m7-crown-jewels), JACK_CONFIG_DIR (scratch home for Jack's OWN SAGE node —
+     a temp dir is made if unset).
+
+#207: the shipped binary reads Jack's OWN node opt-in (`JACK_SAGE_URL`) and REFUSES a node it
+cannot prove is its own; `SAGE_API_URL` is never read. So this gate drives Jack's OWN node under a
+scratch config home (no external node URL is set) — the previous `SAGE_API_URL` pointing at the
+reference's node on :8099 was the foreign-brain read the #207 ruling forbids, and after #207 it
+was a no-op that would have silently stopped testing what this gate claims.
 """
 from __future__ import annotations
 
@@ -31,6 +38,7 @@ import re
 import subprocess
 import sys
 import secrets
+import tempfile
 import time
 
 EGRESS_STR = (
@@ -464,11 +472,11 @@ def _tree_commit() -> str:
 
 
 def await_recallable(jack: str, probe: str, timeout: int = 240) -> bool:
-    """Wait (bounded) until a just-recorded fact is recallable from the live node.
+    """Wait (bounded) until a just-recorded fact is recallable from Jack's OWN node.
 
     SAGE commits a submission **asynchronously** through consensus: the node holds it (status
     `proposed`) for ~2-30s before it becomes `status=committed` (observed: the node log prints
-    `committed held_for=…s attempts=…`, and the fixture's record shape has `committed_at` ~32s
+    `committed held_for=…s attempts=…`, and the fixture record shape has `committed_at` ~32s
     after `created_at`). The recall query filters on `committed`, so a direct recall run
     immediately after a ~10s record turn races that hold and returns an EMPTY result even though
     the wiring is correct. This polls the observed signed recall surface for the FULL probe (the
@@ -476,9 +484,11 @@ def await_recallable(jack: str, probe: str, timeout: int = 240) -> bool:
 
     This does NOT weaken non-vacuity: the caller still cues the PREFIX for the captured recall,
     and the full random-suffix probe can only match a record the store actually holds.
+
+    #207: no `SAGE_API_URL` is set (it is never read). The scratch `JACK_CONFIG_DIR` inherited via
+    `os.environ` makes Jack use its OWN node.
     """
-    env = {**os.environ,
-           "SAGE_API_URL": os.environ.get("SAGE_API_URL", "http://127.0.0.1:8099")}
+    env = dict(os.environ)
     deadline = time.time() + timeout
     while True:
         try:
@@ -514,7 +524,6 @@ def run_live() -> int:
     # deleted name would let the gate launch the binary with NO base URL, and would block on a
     # variable Jack no longer consults. See the BLOCKS-when-unset self-test below.
     gateway = os.environ.get("JACK_BASE_URL")
-    sage = os.environ.get("SAGE_HEALTH", "http://127.0.0.1:8099/health")
     timeout = int(os.environ.get("JACK_TIMEOUT", "120"))
     tree_commit = _tree_commit()
     rustc = _rustc_version()
@@ -526,6 +535,28 @@ def run_live() -> int:
     if not gateway:
         print("BLOCKED: JACK_BASE_URL unset")
         return 2
+
+    # #207: drive Jack's OWN node. A scratch config home isolates it; NO external node URL is set
+    # (`SAGE_API_URL` is never read, and a foreign `JACK_SAGE_URL` would be — correctly — refused).
+    config_dir = os.environ.get("JACK_CONFIG_DIR") or tempfile.mkdtemp(prefix="m7-sage-")
+    os.environ["JACK_CONFIG_DIR"] = config_dir
+
+    def own_node_addr() -> str | None:
+        """The address Jack's OWN node recorded in its sentinel, if it started."""
+        try:
+            return json.loads(
+                (pathlib.Path(config_dir) / "sage" / "jack-node.json").read_text()
+            ).get("addr")
+        except Exception:
+            return None
+
+    # Start Jack's own node once (a board read is enough) so the sentinel names its address.
+    try:
+        subprocess.run([jack, "--dump-tasks"], capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        pass
+    addr = own_node_addr()
+    sage = f"http://{addr}/health" if addr else "<Jack's own node — not started>"
 
     def session(prompt: str) -> str:
         # jack's CLI surface: `--permission-mode bypassPermissions`. The reference's
@@ -572,6 +603,12 @@ def run_live() -> int:
             embed_up = False
     print(f"jack: {jack}   beast crate: {beast}   SAGE {'up' if up else 'DOWN'}   "
           f"embedding {'up' if embed_up else ('DOWN' if embed_up is False else '?')}")
+    # FAIL LOUDLY when Jack's own node cannot be stood up — the SAGE checks (2, 4) can then only be
+    # INVALID, so the verdict is NOT-PASS. This never skips to green: the reader is told WHY there
+    # is no SAGE coverage rather than reading a pass the run did not earn (#207).
+    if beast and not up:
+        print(f"BLOCKED: Jack's own SAGE node is not reachable ({sage}); the SAGE record/recall "
+              f"checks cannot be exercised — verdict will be NOT-PASS, never a skip to green")
 
     # NON-VACUOUS recall (#107): the probe has a random suffix that appears ONLY in the record
     # prompt. The recall prompt references the PREFIX alone, so a probe match in the recall
@@ -598,7 +635,9 @@ def run_live() -> int:
             r = subprocess.run(
                 [jack, "--sage-recall", prefix],
                 capture_output=True, text=True, timeout=60,
-                env={**os.environ, "SAGE_API_URL": os.environ.get("SAGE_API_URL", "http://127.0.0.1:8099")},
+                # #207: inherit the scratch JACK_CONFIG_DIR; NO SAGE_API_URL (never read) — Jack
+                # uses its OWN node.
+                env=dict(os.environ),
             )
             caps["recall"] = r.stdout + r.stderr
         except subprocess.TimeoutExpired as e:
@@ -657,6 +696,27 @@ def run_live() -> int:
           f"BLOCKED={counts[BLOCKED]} INVALID={counts[INVALID]} ==")
     print(f"== verdict: {verdict_of(results)} ==")
     print(f"captures: {capdir}   report: {outdir / 'report.md'}")
+    # Best-effort cleanup: stop the SAGE node WE started (pid from its own sentinel), never another.
+    # Terminate, then FORCE — a detached `sage-gui serve` can ignore SIGTERM, and a Jack node that
+    # outlives its probe is what wedged the fleet's probe lock when it inherited the probe's fd
+    # (2026-10-14). Never leave one.
+    try:
+        pid = json.loads(
+            (pathlib.Path(config_dir) / "sage" / "jack-node.json").read_text()
+        ).get("pid")
+        if pid:
+            pid = int(pid)
+            os.kill(pid, 15)
+            for _ in range(5):
+                time.sleep(0.3)
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+            else:
+                os.kill(pid, 9)
+    except Exception:
+        pass
     return 0 if verdict_of(results) == "PASS" else 1
 
 

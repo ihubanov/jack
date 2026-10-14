@@ -215,6 +215,24 @@ fn is_alive(pid: u64) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
+/// Is the node at `url` **provably Jack's own**?
+///
+/// True only when Jack's own sentinel records exactly that address **and** the recorded node is
+/// alive and answering ([`node_is_jacks`]). Any other address — including a live, perfectly
+/// healthy foreign brain — is **not** Jack's and must be refused.
+///
+/// This is the ownership check the explicit `JACK_SAGE_URL` opt-in runs (#207). Before #207 the
+/// check lived only inside [`ensure`], i.e. only on the *unset* path, which inverted the risk:
+/// the dangerous case (a node pointed at from the environment) was the one that skipped the
+/// guard. `owns_url` lets the configured-URL path run the SAME check, so a node we cannot prove
+/// is ours is named and declined rather than read silently.
+pub(crate) fn owns_url(url: &str) -> bool {
+    let Some(home) = sage_home() else {
+        return false;
+    };
+    url.trim().trim_end_matches('/') == node_url(&home) && node_is_jacks(&home)
+}
+
 /// Locate the `sage-gui` binary: `JACK_SAGE_BIN`, else `<data root>/bin/sage-gui` (where
 /// `install.sh` places the bundled copy), else `sage-gui` on `PATH`.
 fn find_bin(home: &Path) -> Option<PathBuf> {

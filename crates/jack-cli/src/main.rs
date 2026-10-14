@@ -1005,7 +1005,8 @@ fn sage_recall(query: &str, response: Option<&str>, json: bool) -> ExitCode {
     };
 
     // A canned `--sage-response` drives the offline surface; otherwise the live SAGE wire
-    // (configured by `SAGE_API_URL`) is used, and an unconfigured node keeps the broken signal.
+    // (configured by Jack's own `JACK_SAGE_URL`, #207) is used, and an unconfigured node keeps the
+    // broken signal.
     let surface = match &response {
         Some(_) => sage::SageSurface::new(response.clone()),
         None => sage::SageSurface::for_session(),
