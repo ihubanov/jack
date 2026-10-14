@@ -3,6 +3,8 @@
 # The DECLARED side of the ledger. Its content is the ruled surface-scope split:
 # docs/surface-scope.md (RULED 2026-10-13, `0becbf0`) — CORE 25 / DELIBERATE NON-GOAL 15 /
 # NEEDS-RULING 0. Every one of the 40 missing items (32 flags + 8 subcommands) is placed here.
+# LEVEL 2 (#164-#172): the 19 subcommands under those 8 commands are placed at the foot of this file
+# (kind `subcommand`), measured from the sibling capture `cli-subcommands-help.txt`.
 #
 # The gate is:
 #   * RED if an item is missing from Jack's --help and is NOT declared here;
@@ -10,8 +12,9 @@
 #   * GREEN only when the measured gap and this file agree item by item.
 #
 # One item per line:   kind|name|status|ref-or-reason
-#   kind    flag | command
-#   name    the flag's long form (e.g. --mcp-config) or the command name (e.g. mcp)
+#   kind    flag | command | subcommand
+#   name    the flag's long form (e.g. --mcp-config), the command name (e.g. mcp),
+#           or `cmd/sub` for a subcommand (e.g. mcp/add)
 #   status  core-planned  -> requires an issue ref in the fourth field
 #           non-goal      -> requires a one-line reason in the fourth field
 #
@@ -59,3 +62,28 @@ command|setup-token|non-goal|mints a long-lived token for that subscription — 
 command|install|non-goal|installs the reference's native auto-updater build; Jack ships a signed tarball (#99/#100)
 command|update|non-goal|drives that same auto-updater; Jack's update is "install the new tarball"
 command|doctor|non-goal|health-checks the auto-updater — a subsystem Jack does not have
+#
+# LEVEL 2 — subcommands (#164-#172 observation sweep, docs/spec/core/observation-sweep-noninteractive.md).
+# 19 subcommands under mcp (8) / plugin (8) / auth (3); every one is measured as MISSING from Jack
+# today, so every one must be declared. Rows here are measured from the committed sibling capture
+# `conformance/fixtures/core/cli-subcommands-help.txt`; deleting one that lands as a stale
+# declaration is the "count can only go down" behaviour.
+subcommand|mcp/add|core-planned|#170
+subcommand|mcp/add-from-claude-desktop|core-planned|#170
+subcommand|mcp/add-json|core-planned|#170
+subcommand|mcp/get|core-planned|#170
+subcommand|mcp/list|core-planned|#170
+subcommand|mcp/remove|core-planned|#170
+subcommand|mcp/reset-project-choices|core-planned|#170
+subcommand|mcp/serve|core-planned|#170
+subcommand|plugin/disable|core-planned|#172
+subcommand|plugin/enable|core-planned|#172
+subcommand|plugin/install|core-planned|#172
+subcommand|plugin/list|core-planned|#172
+subcommand|plugin/marketplace|core-planned|#172
+subcommand|plugin/uninstall|core-planned|#172
+subcommand|plugin/update|core-planned|#172
+subcommand|plugin/validate|core-planned|#172
+subcommand|auth/login|non-goal|auth is a non-goal (subscription login); its subcommands inherit that
+subcommand|auth/logout|non-goal|same — auth is a non-goal
+subcommand|auth/status|non-goal|same — auth is a non-goal
