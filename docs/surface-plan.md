@@ -174,3 +174,24 @@ implementing #206, touching `JACK_BASE_URL`/`JACK_API_KEY`/`JACK_MODEL`, the `an
 - **Remaining effort: ~45–53 MRs** (the 48–56 of the plan, less A=2 and D=1), i.e. **≈2.8–3.3 fleet-days** at 16 MRs/fleet-day.
 - **Open issues: 47** (was 56 at the last sweep; 9 closed on merged-MR + a named passing gate).
 - **NOT yet folded in: jack-spec's corrected audit** of which open issues are really done. Until it lands, the 47 is the raw board, not the audited number — do not treat it as final.
+
+### FOLDED IN — jack-spec's corrected audit (#155, 2026-10-14 17:44), and the divergence it exposes
+
+Jack-spec re-audited the board by **executing** the shipped binary and gate scripts, not by reading MR
+text. Its totals, which supersede the raw board count above:
+
+| shape | count | note |
+|---|---|---|
+| **GENUINELY DONE** (closed with a demonstration) | **5** — #140 #183 #188 #201 #204 | its own audit closures |
+| **PARTLY DONE** (adjacent MR landed; remains named) | **~21** | #133 #147 #149 #154 #156 #157 #176 #180 #181 #185 #187 #189 #190 #192 #196 #197 #198 #199 #200 #202 #205 |
+| **UNTOUCHED / MENTIONED-ONLY** | **~23** | #158 #161 #164–#172 #174 + #158… and the 11 with no merged MR: #148 #159 #160 #162 #177 #178 #179 #182 #184 #203 #206 |
+
+**The divergence IS the defect.** The raw board showed **47**; the audit separates those into ~21
+partly-done (an MR cited the issue while doing adjacent work) and ~5 genuinely done — so the *raw*
+count over-states "open work that is actually untouched" by roughly the partly-done set. The plan's
+**~45–53 MRs** is a *unit* count (MRs to build), not an *issue* count, so the two are not the same
+denominator; but the ledger must never imply the raw 47 is 47 units of untouched work. It is not.
+
+**Also folded, and it changes a claim on the board:** jack-spec's **#207** finding — with `SAGE_API_URL`
+set (it is, in the operator's shell) Jack connects to the **foreign** node `127.0.0.1:8099`, so every
+"the board is X" claim read through that path may be reading another tool's brain, not Jack's. Escalated.
