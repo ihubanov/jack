@@ -141,13 +141,14 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | H-51 | Long-running server mode | B25 | H-06S | core | TODO | bearer token mandatory off-localhost |
 | H-52 | Conversation-engine terminal subtypes | B28 | H-07 | core | TODO | max-budget and structured-output-retry caps reachable |
 | H-53 | Rename the two colliding crates or the spec | Part D | — | architect | TODO | no reader can confuse board-reader with task-registry, or egress-sandbox with checker-sandbox |
-| H-54 | **Final A/B parity test: claude-local vs Jack** | — | all | TODO | the same A/B test that proved dynamic memories sound, re-run with Jack in place of claude-local, showing parity — **runner only, never the operator's laptop** |
+| H-54a | **Adopt the EXACT A/B harness from claude-local** | — | — | supervisor | TODO | the harness files, the verbatim invocation, and today's baseline numbers are in hand; the claude-local-specific seams are named |
+| H-54b | **Run it with Jack substituted** | — | H-54a | all | TODO | Jack's arm run on the runner, compared against claude-local's **same-day baseline**, unchanged except at the named seams — **runner only, never the operator's laptop** |
 
 ---
 
 ## 4. Count at creation (2026-10-14)
 
-`DONE 0 / GATED 4 / in-flight 5 / not-started 59` — of which **14 are specs the operator owes**, and 45 are implementation items (including the closing A/B parity test, H-54). The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
+`DONE 0 / GATED 4 / in-flight 5 / not-started 60` — of which **14 are specs the operator owes**, and 45 are implementation items (including the closing A/B parity test, H-54). The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
 
 **What the honest reading of that is:** of 44 implementation items, 29 are blocked behind either the judge (H-01) or the task registry (H-08) or a spec that does not exist yet. The two keystones plus the fourteen specs are therefore the whole critical path; everything else is downstream of them.
 
@@ -173,9 +174,17 @@ So the plan does not end at "every row DONE". It ends at a **measured parity cla
 
 **Hard constraint, from a measured incident.** The dynamic-memory A/B harness (`run_session_virtual` / the `run_*.py` family) **executes test code locally and froze this laptop by swap-thrash on 2026-10-14**. It is not merely CPU-heavy; it took the machine out. Therefore:
 
-- H-54 runs **on the runner or another host. Never on the operator's laptop.** No exception for "just one arm" or "just a short run".
+- H-54b runs **on the runner or another host. Never on the operator's laptop.** No exception for "just one arm" or "just a short run".
 - If the harness cannot be made to run on the runner, that is itself a work item to solve before H-54, not a reason to run it locally.
 - The fleet-wide interlock (`/tmp/jack-fleet/probe-run`) does **not** make this safe — it bounds concurrency and load, not memory, and swap-thrash is a memory failure.
+
+
+**The operator's correction on shape, and why it is not pedantic:** *"You need to get exact A/B test from claude-local-dev and adopt it for jack."* This is a **handover, not a description**. A reimplementation would be a different test, and a parity claim measured by a different test is worth nothing — so H-54a is "we hold the exact harness and today's baseline numbers", and only then does H-54b run it.
+
+Two consequences worth writing down because they are easy to erode:
+
+- **Today's actual results from claude-local's run are part of the handover**, not something to re-derive later. Jack's arm must be comparable against the baseline that was actually cleared; a bar we reconstruct afterwards is a bar we chose.
+- **We adopt it unchanged except at the seams claude-local-dev names.** If anyone finds themselves editing the task set, the metric, or the scoring, comparability is broken — stop and go back to claude-local-dev rather than quietly producing a prettier number. That rule is the whole value of using their harness instead of ours.
 
 **What has to be settled before H-54 can be scheduled** (ask claude-local-dev, who owns the harness):
 
