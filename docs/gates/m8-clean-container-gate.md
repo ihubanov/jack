@@ -12,6 +12,17 @@ generic package `jack-<tag>-linux-x64.tar.gz`).
 > (exit 0 = PASS). Clean-room: the runner **executes** only Jack's own artifact inside a stock
 > container; it reads no reference source and reproduces no reference behavior.
 
+> **THE LIVE TURN REQUIRES A MODEL ENDPOINT — and that is deliberate (#198, #106).** The one real
+> `-p` turn inside the container needs a reachable gateway, and A0 **hard-fails** when the endpoint
+> is unset or unreachable — it must **never skip**. Two readers this protects: **outside this
+> network**, the live-turn gate's absence is not a defect in your fork — it cannot run without an
+> endpoint, and this repo is meant to be published, so the half that *gates* (the six-field
+> drift-check, `m8-evidence-drift`) is the half that runs anywhere; **inside**, do **not** "fix" an
+> A0 failure by making it skip — an absent endpoint reading as a pass is exactly the vacuous-pass
+> failure (#106). The live turn is the **internal release check** the operator/architect runs; do not
+> ask for a gateway allowlist for CI (operator ruling 2026-10-14: the runner is rejected by source
+> address, and no allowlist is to be added).
+
 ---
 
 ## 1. The one command
