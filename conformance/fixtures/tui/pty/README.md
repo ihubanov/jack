@@ -34,3 +34,31 @@ kind of thing a later reader would trust the wrong half of.
 
 **Not covered by any of these:** Escape **on the slash menu**, and an **unknown command** — no
 frame reached either. Recorded in the spec (`docs/spec/tui/slash-commands.md` §5), not filled in.
+
+## The 2026-10-14 first-run ONBOARDING (a SECOND vintage — recorded, not reconciled)
+
+These were captured later the same day, and their **grid header reads a different bundle**:
+**`1.0.0-local+gfc2a543f4.20261014`** — not the `gb9a9adacf` the table above names. The reference on
+disk was **rebuilt mid-sweep**; the header is authoritative, so the vintage is recorded as observed,
+not smoothed to match. The flow was captured from a **scratch `$HOME` + scratch `$CLAUDE_CONFIG_DIR`**
+(both empty, so onboarding is shown from scratch) and the launch was **network-isolated**
+(`unshare -rn`) — which is load-bearing: the same launch WITHOUT isolation was observed to
+`git clone https://github.com/ihubanov/hunch.git` + pip-install into `$HOME` (a session-start
+provision; see the provenance fragment).
+
+| capture | what the frame SHOWS | status |
+|---|---|---|
+| `20261014-09-onboarding-theme` | the **theme picker** (`Let's get started.` / `Choose the text style…` / `❯ 1. Dark mode ✔` … `6. Light mode (ANSI colors only)`) | **ACTIVE** |
+| `20261014-10-onboarding-security-notes` | the **security-notes** screen: `Security notes: 1. Claude can make mistakes… 2. Due to prompt injection risks… Press Enter to continue…` | **ACTIVE** |
+| `20261014-11-onboarding-workspace-trust` | the **workspace-trust** dialog (same shape as `workspace-trust.txt`, here with the scratch path) | **ACTIVE** |
+
+**Order observed (Enter at each prompt): theme picker → security notes → workspace-trust →
+composer.** Every frame carries a startup line `Unhandled promise rejection …
+resourceFromAttributes is not a function` — a **genuine startup error in this vintage**, shown
+verbatim (only host paths scrubbed to `<bundle>`), not hidden.
+
+**The seed — `onboarding-seed.json`.** The config file the reference **itself wrote** as the flow
+completed. The load-bearing keys are `hasCompletedOnboarding: true` and
+`projects.<workspace>.hasTrustDialogAccepted: true`; the exact minimal subset was **not** tested
+(only the full file was observed), so the file records the observation and names the two keys as the
+gates, rather than asserting an untested two-key minimum.

@@ -1,0 +1,32 @@
+{
+  "_note": "Observed, not invented: this is the config file the reference itself WRITES after a first-run session is taken through the onboarding flow (theme -> security notes -> workspace-trust -> composer). Captured from the reference's own output during the 2026-10-14 sweep (bundle header v1.0.0-local+gfc2a543f4.20261014). It is the SEED that lets a later session start PAST onboarding: write it to $CLAUDE_CONFIG_DIR/.claude.json to skip the theme/security/trust prompts.",
+  "_onboarding_gates": [
+    "hasCompletedOnboarding: true  -- suppresses the theme picker + security notes",
+    "projects.<workspace>.hasTrustDialogAccepted: true  -- suppresses the workspace-trust dialog for that cwd"
+  ],
+  "_not_verified_minimal": "Only the FULL file below was observed. The two keys above are the ones the prompts logically gate on; whether a two-key subset (without the migration/notice keys) is sufficient was NOT tested -- treat this file as the observed seed, and the two keys as the load-bearing ones.",
+  "observed": {
+    "numStartups": 1,
+    "firstStartTime": "2026-10-14T18:23:16.789Z",
+    "opusProMigrationComplete": true,
+    "sonnet1m45MigrationComplete": true,
+    "migrationVersion": 11,
+    "hasCompletedOnboarding": true,
+    "lastOnboardingVersion": "1.0.0-local+gfc2a543f4.20261014",
+    "projects": {
+      "<workspace>": {
+        "allowedTools": [],
+        "mcpContextUris": [],
+        "mcpServers": {},
+        "enabledMcpjsonServers": [],
+        "disabledMcpjsonServers": [],
+        "hasTrustDialogAccepted": true,
+        "projectOnboardingSeenCount": 1,
+        "hasClaudeMdExternalIncludesApproved": false,
+        "hasClaudeMdExternalIncludesWarningShown": false
+      }
+    },
+    "opus1mMergeNoticeSeenCount": 1,
+    "lastReleaseNotesSeen": "1.0.0-local+gfc2a543f4.20261014"
+  }
+}
