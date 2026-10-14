@@ -53,12 +53,21 @@ reproduced**.
 
 ### 2.1 Separator, repetition, and edge cases (#164)
 
-Observed by execution against the pinned reference (`g77c04285d`, v2.1.299): a local capture
-gateway (`conformance/tools/capture_gateway.py`) recorded the exact `POST /v1/messages` request
-body for each turn, and the top-level `tools` array was read. A tool the session *removes* is
-absent from that array; a tool it merely pre-approves is still present. The `--tools` flag is
-**not** part of this table — it selects the available set wholesale (`""` = none, `default` = all)
-and is its own surface item.
+Observed by execution against the claude-local reference — the running fork reports
+`1.0.0-local+gfc2a543f4.20261014 (Claude Code)` (note: advanced past the `g77c04285d` fixture
+pin), driven at its entrypoint `node dist/cli.mjs`. The `run.sh` launcher (reached via
+`probe-reference.sh`) is **NOT** the oracle — it mangles argv and suppresses stderr
+(`docs/spec/core/observation-sweep-noninteractive.md` §1). To observe the tool set, a local
+capture gateway (`conformance/tools/capture_gateway.py`) was placed at `ANTHROPIC_BASE_URL` and
+recorded the exact `POST /v1/messages` request body; the top-level `tools` array was read (29
+tools at baseline). A tool the session *removes* is absent from that array; a tool it merely
+pre-approves is still present. The `--tools` flag is **not** part of this table — it selects the
+available set wholesale (`""` = none, `default` = all) and is its own surface item.
+
+> Re-grounded 2026-10-14: this table was first observed against the wrong binary
+> (`~/.local/bin/claude`, the official 2.1.299 ELF, not the fork) and re-probed against the
+> claude-local fork above. All rows reproduced identically — the official and the fork agree on
+> these seven behaviors.
 
 | Case | Command shape | Observed | Semantics |
 |---|---|---|---|
