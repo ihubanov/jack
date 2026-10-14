@@ -69,7 +69,7 @@ impl Thresholds {
     /// Derive the thresholds for a model with no overrides.
     #[must_use]
     pub fn new(context_window: i64, model_max_output: i64) -> Self {
-        unimplemented!()
+        Self::with_overrides(context_window, model_max_output, Overrides::default())
     }
 
     /// Derive the thresholds with [`Overrides`] applied.
@@ -79,37 +79,66 @@ impl Thresholds {
         model_max_output: i64,
         overrides: Overrides,
     ) -> Self {
-        unimplemented!()
+        let window = match overrides.window_ceiling {
+            Some(ceiling) => context_window.min(ceiling),
+            None => context_window,
+        };
+        // The summary reserve, capped by what the model could actually emit.
+        let reserve = model_max_output.min(SUMMARY_RESERVE);
+        // LOAD-BEARING CLAMP: a negative effective window would make the threshold trip forever.
+        let effective_window = (window - reserve).max(0);
+        let auto_compact_threshold = match overrides.threshold_percent {
+            Some(pct) => (effective_window * i64::from(pct) + 50) / 100,
+            None => effective_window - AUTO_COMPACT_BUFFER,
+        };
+        let blocking_limit = match overrides.blocking_limit {
+            Some(limit) => limit,
+            None => effective_window - BLOCKING_BUFFER,
+        };
+        Self {
+            context_window,
+            model_max_output,
+            effective_window,
+            auto_compact_threshold,
+            warning_at: auto_compact_threshold - WARNING_BUFFER,
+            error_at: auto_compact_threshold - ERROR_BUFFER,
+            blocking_limit,
+        }
     }
 
     /// Whether auto-compaction should fire at `usage`.
     #[must_use]
     pub fn should_auto_compact(&self, usage: i64) -> bool {
-        unimplemented!()
+        usage >= self.auto_compact_threshold
     }
 
     /// Whether the warning band is active at `usage`.
     #[must_use]
     pub fn is_warning(&self, usage: i64) -> bool {
-        unimplemented!()
+        usage >= self.warning_at
     }
 
     /// Whether the error band is active at `usage`.
     #[must_use]
     pub fn is_error(&self, usage: i64) -> bool {
-        unimplemented!()
+        usage >= self.error_at
     }
 
     /// Whether `usage` is at or above the hard blocking limit.
     #[must_use]
     pub fn is_blocking(&self, usage: i64) -> bool {
-        unimplemented!()
+        usage >= self.blocking_limit
     }
 
     /// The percent-remaining the user is shown, floored at 0.
     #[must_use]
     pub fn percent_remaining(&self, usage: i64) -> i64 {
-        unimplemented!()
+        let threshold = self.auto_compact_threshold;
+        if threshold <= 0 {
+            return 0;
+        }
+        let pct = ((threshold - usage) as f64 / threshold as f64 * 100.0).round() as i64;
+        pct.max(0)
     }
 
     /// Jack's **own-voice refusal** for the §5.1 hard blocking limit.
@@ -121,7 +150,15 @@ impl Thresholds {
     /// panic, **not** a silent truncation, and **not** a bare provider error.
     #[must_use]
     pub fn blocking_refusal(&self, usage: i64) -> String {
-        unimplemented!()
+        format!(
+            "Context window is full: this session reached the blocking limit (~{usage} of \
+             {effective} tokens used; the limit is {limit}). Jack will not send another request, \
+             because it would exceed the model's prompt limit. Start a new conversation to keep \
+             working — this session's history is kept.",
+            usage = usage,
+            effective = self.effective_window,
+            limit = self.blocking_limit,
+        )
     }
 }
 
@@ -243,7 +280,10 @@ mod tests {
         // It is Jack's voice — not a panic, not a silent truncation, not a bare provider string.
         let lower = msg.to_lowercase();
         assert!(!lower.contains("panic"), "must not panic: {msg}");
-        assert!(!lower.starts_with("error:"), "not a bare provider error: {msg}");
+        assert!(
+            !lower.starts_with("error:"),
+            "not a bare provider error: {msg}"
+        );
         assert!(
             !msg.contains("api.anthropic.com") && !msg.contains("prompt too long"),
             "must not surface the provider's wording: {msg}"
