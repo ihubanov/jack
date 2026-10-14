@@ -9,8 +9,9 @@
 #
 # Honesty (the #183 lesson): a pin with no staleness check rots silently — the same
 # shape as m8-gate-staleness. So this exits NON-ZERO on drift, is INDETERMINATE
-# (stated, exit 0) when there is no bundle to inspect, and `--self-test` proves it
-# goes RED on a mismatched bundle instead of only ever printing OK.
+# (stated, exit 3) when there is no bundle to inspect, and `--self-test` proves it
+# goes RED on a mismatched bundle instead of only ever printing OK. (exit 3, not 0:
+# a caller VERIFYING a binary it just produced must not read "nothing to check" as a pass.)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,6 +67,9 @@ BIN="${JACK_SAGE_BIN:-}"
 [ -n "$BIN" ] || BIN="$(command -v sage-gui 2>/dev/null || true)"
 if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
     echo "INDETERMINATE: no sage-gui to check against pin $(read_pin SAGE_TAG) ($(read_pin SAGE_SHA)) — set JACK_SAGE_BIN or install the bundle"
-    exit 0
+    # exit 3, NOT 0: a caller that uses this to VERIFY a binary it just produced must treat
+    # "nothing to check" as a FAILURE, not a pass. (Caught in CI: a mis-built sage-gui that landed
+    # nowhere made sage-vendor print INDETERMINATE and still report success.)
+    exit 3
 fi
 check "$BIN"

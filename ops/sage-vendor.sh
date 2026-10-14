@@ -94,6 +94,10 @@ while [ $# -gt 0 ]; do
 done
 
 mkdir -p "$(dirname "$DEST")"
+# ABSOLUTE dest. build_from_source runs `go build -o "$dest"` INSIDE the clone dir, so a relative
+# dest would land inside the clone and vanish with the trap — the CI bug that made sage-vendor print
+# success while producing no file. Resolve against the CALLER's cwd, before any `cd`.
+DEST="$(cd "$(dirname "$DEST")" && pwd)/$(basename "$DEST")"
 if [ -n "$FROM" ]; then
     [ -x "$FROM" ] || { echo "FAIL: --from $FROM is not an executable" >&2; exit 1; }
     install -m 0755 "$FROM" "$DEST"
