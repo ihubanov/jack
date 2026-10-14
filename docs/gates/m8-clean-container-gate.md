@@ -49,17 +49,21 @@ actually *changed* the file. The job also sets `GIT_DEPTH: "0"` so a shallow clo
 traversal off before the axis commit.
 
 **Two kinds of wrong, and they are not treated the same (#198 ruling, operator, 2026-10-14).**
-`m8-evidence-drift` does NOT return one verdict; it splits by WHAT KIND OF WRONG:
+`--check` does NOT return one verdict; it splits by WHAT KIND OF WRONG, and **one CI job carries
+each kind** — a single job cannot split them, because `rules:allow_failure` takes only a boolean and
+the job-level `allow_failure.exit_codes` object is IGNORED when `rules:` is present (measured on main,
+pipeline 3867). So `--check --only git` and `--check --only artifact` are two jobs:
 
 ```
 DRIFT  = FALSIFICATION — a GIT-AXIS field (gate_sha, gate_runner_sha) disagrees with what THIS tree
-                         derives. A false git claim. `--write` clears it (no measurement). Exit 1.
-                         -> BLOCKING on every pipeline, main and MRs.
+                         derives. A false git claim. `--write` clears it (no measurement).
+                         job `m8-evidence-drift` (`--only git`) -> BLOCKING on every pipeline, main
+                         and MRs included.
 STALE  = STALENESS     — ONLY the artifact trio (artifact, artifact_sha256, artifact_source_sha)
                          disagrees. The evidence is still TRUE about the artifact it was MEASURED
-                         against, merely stale for the one just built. Exit 2.
-                         -> allow_failure off-tag; BLOCKING on CI_COMMIT_TAG (and the tags-only
-                            publish path — that is where the claim ships).
+                         against, merely stale for the one just built.
+                         job `m8-evidence-staleness` (`--only artifact`) -> allow_failure off-tag;
+                         BLOCKING on CI_COMMIT_TAG (and the tags-only publish path — where it ships).
 ```
 
 **Why the split is forced, and why `STALE` must never say "regenerate".** `--write` rewrites the

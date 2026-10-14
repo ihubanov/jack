@@ -9,12 +9,16 @@ TWO KINDS OF WRONG, with different remedies (#198 ruling, operator, 2026-10-14).
 return one verdict; it distinguishes:
   * DRIFT  = FALSIFICATION — a GIT-AXIS field (`gate_sha`, `gate_runner_sha`) disagrees with what THIS
     tree derives: the evidence asserts a git fact that is false. `--write` fixes it with no measurement.
-    Exit 1 -> BLOCKING on every pipeline (the job's `allow_failure.exit_codes` does not list 1).
   * STALE  = STALENESS — ONLY the artifact trio disagrees: the evidence is still TRUE about the artifact
-    it was MEASURED against, merely stale for the one just built. Exit 2 -> `allow_failure` off-tag
-    (BLOCKING on a tag, where the claim ships). The remedy is NOT `--write`: that rewrites the trio
-    while PRESERVING `nonce` and `container_image`, so it would assert a PASS for an artifact the A5 gate
-    never saw — a fresh A5 run against THIS artifact is the only honest clear. See `remedy()`.
+    it was MEASURED against, merely stale for the one just built. The remedy is NOT `--write`: that
+    rewrites the trio while PRESERVING `nonce` and `container_image`, so it would assert a PASS for an
+    artifact the A5 gate never saw — a fresh A5 run against THIS artifact is the only honest clear.
+
+Since `rules:allow_failure` accepts only a boolean, the two kinds are carried by **two CI jobs**, each
+scoping `--check` with `--only`: `m8-evidence-drift` (`--only git`) BLOCKS everywhere;
+`m8-evidence-staleness` (`--only artifact`) is `allow_failure` off-tag and BLOCKING on a tag (and the
+tags-only publish path). A single job with `allow_failure.exit_codes` was tried and does not work: the
+object is IGNORED when `rules:` is present. `ci_wiring_ok()` gates that wiring.
 
 WHY (#198, operator ruling 2026-10-14). `docs/gates/m8-clean-container-gate.evidence` is a GENERATED
 file nobody was generating, and it went stale FOUR times in one day — hand-maintaining a mirror of a
@@ -179,7 +183,12 @@ def drift(committed: str, fields: dict[str, str]) -> str | None:
 # claim about git and is fixed for free. The ARTIFACT TRIO names an artifact; a disagreement there is
 # the evidence being STALE, not false. They are different wrongs with different remedies (#198 ruling).
 GIT_AXES = ("gate_sha", "gate_runner_sha")
-STALE_EXIT = 2  # the CI exit code for STALENESS, mapped to allow_failure off-tag
+
+# The two CI jobs that carry this check, one per KIND of wrong. A job per kind, because
+# `rules:allow_failure` takes only a boolean and the job-level `allow_failure.exit_codes` object is
+# IGNORED when `rules:` is present (measured on main: the drift job failed with allow_failure=False).
+FALSIFICATION_JOB = "m8-evidence-drift"        # --only git       -> BLOCKING everywhere
+STALENESS_JOB = "m8-evidence-staleness"        # --only artifact  -> allow_failure off-tag; blocks on a tag
 
 
 def classify(committed: str, fields: dict[str, str]) -> tuple[str, str | None]:
@@ -220,18 +229,31 @@ def remedy(verdict: str, detail: str) -> str:
     )
 
 
+def _job_block(src: str, name: str) -> str | None:
+    m = re.search(rf"^{re.escape(name)}:\n(.*?)(?=^\S)", src, re.M | re.S)
+    return m.group(1) if m else None
+
+
 def ci_wiring_ok() -> bool:
-    """Gate the gate's own wiring (#198 ruling): FALSIFICATION (any non-zero not in the allow-list)
-    blocks everywhere; STALENESS (exit STALE_EXIT) is allow_failure off-tag; a TAG still blocks both.
+    """Gate the gate's own wiring (#198 ruling): ONE job per KIND of wrong.
+
+    * `m8-evidence-drift` runs `--only git` and BLOCKS everywhere (no `allow_failure: true`).
+    * `m8-evidence-staleness` runs `--only artifact`, is `allow_failure: true` off-tag, and BLOCKS on
+      a tag via its own `$CI_COMMIT_TAG` rule with `allow_failure: false`.
     A job whose own wiring cannot be checked is reviewed on a promise (#194)."""
     src = (pathlib.Path(__file__).resolve().parent.parent / ".gitlab-ci.yml").read_text()
-    m = re.search(r"^m8-evidence-drift:\n(.*?)(?=^\S)", src, re.M | re.S)
-    if not m:
+    fals = _job_block(src, FALSIFICATION_JOB)
+    stale = _job_block(src, STALENESS_JOB)
+    if fals is None or stale is None:
         return False
-    block = m.group(1)
-    tag_blocks = bool(re.search(r"\$CI_COMMIT_TAG", block)) and "allow_failure: false" in block
-    stale_allowed = bool(re.search(rf"exit_codes:\s*\[\s*{STALE_EXIT}\s*\]", block))
-    return tag_blocks and stale_allowed
+    fals_blocking = "--only git" in fals and "allow_failure: true" not in fals
+    stale_ok = (
+        "--only artifact" in stale
+        and "allow_failure: true" in stale
+        and bool(re.search(r"\$CI_COMMIT_TAG", stale))
+        and "allow_failure: false" in stale
+    )
+    return fals_blocking and stale_ok
 
 
 def self_test() -> int:
@@ -325,11 +347,11 @@ def self_test() -> int:
     else:
         bad("the DRIFT remedy must recommend --write")
 
-    # WIRING GATE (#198 ruling): FALSIFICATION blocks everywhere; STALENESS is allow_failure off-tag.
+    # WIRING GATE (#198 ruling): ONE job per kind — falsification BLOCKS, staleness REPORTS off-tag.
     if ci_wiring_ok():
-        ok(".gitlab-ci.yml: m8-evidence-drift blocks on DRIFT, allows exit 2 (STALE) off-tag")
+        ok(".gitlab-ci.yml: drift job blocks; staleness job is allow_failure off-tag, blocks on a tag")
     else:
-        bad(".gitlab-ci.yml: the drift job's allow_failure/exit_codes wiring is wrong")
+        bad(".gitlab-ci.yml: the two-job allow_failure wiring is wrong")
 
     # FLAW 2 (#198): a pipeline with NO artifact derives only the git-derived fields; the artifact
     # lines are left EXACTLY as committed -> no drift, so the check is satisfiable without a build.
@@ -451,6 +473,11 @@ def main() -> int:
     g.add_argument("--write", action="store_true", help="regenerate the generated fields in place")
     g.add_argument("--check", action="store_true", help="fail if the committed fields drift")
     g.add_argument("--self-test", action="store_true", help="negative-controlled self-check")
+    ap.add_argument(
+        "--only", choices=("both", "git", "artifact"), default="both",
+        help="scope --check to one KIND of wrong: `git` (falsification) or `artifact` (staleness). "
+             "The two CI jobs use this so each can carry its own allow_failure; `both` is for local use.",
+    )
     args = ap.parse_args()
 
     if args.self_test:
@@ -469,6 +496,13 @@ def main() -> int:
         commit = ci
 
     fields = derive(root, commit, include_artifact=shipping_pipeline())
+    # Scope to ONE kind of wrong (the two CI jobs). A scoped check exits 1 on its own failure, so the
+    # job that owns the kind can carry a boolean allow_failure — `rules:allow_failure` takes only a
+    # boolean, and the job-level `allow_failure.exit_codes` object was IGNORED under `rules:` (#198).
+    if args.only == "git":
+        fields = {k: v for k, v in fields.items() if k in GIT_AXES}
+    elif args.only == "artifact":
+        fields = {k: v for k, v in fields.items() if k not in GIT_AXES}
     committed = ev.read_text()
     if args.write:
         # --write clears the GIT AXES only. It PRESERVES nonce + container_image, so it must never be
@@ -485,11 +519,12 @@ def main() -> int:
         else:
             print(f"{EVIDENCE}: OK — git-derived fields agree (no artifact this pipeline; artifact lines kept as committed)")
         return 0
-    # DRIFT (falsification) => exit 1, blocking on every pipeline. STALE => exit STALE_EXIT, which the
-    # job maps to allow_failure off-tag (#198 ruling: the evidence is true, merely stale).
+    # Non-OK => exit 1. WHICH job runs this decides what a failure means (#198 ruling): the
+    # FALSIFICATION job (`--only git`) BLOCKS everywhere; the STALENESS job (`--only artifact`) is
+    # `allow_failure` off-tag and blocking on a tag. The verdict itself (DRIFT/STALE) is in the message.
     print(f"{EVIDENCE}:", file=sys.stderr)
     print(remedy(verdict, detail), file=sys.stderr)
-    return 1 if verdict == "DRIFT" else STALE_EXIT
+    return 1
 
 
 if __name__ == "__main__":
