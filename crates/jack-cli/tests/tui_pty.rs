@@ -1010,6 +1010,52 @@ fn gate14_interleaved_text_and_table_render_in_order() {
     );
 }
 
+/// GATE 15 (#189) — a turn shaped text → tool call → text renders all three, IN ORDER.
+///
+/// A message block owns only its OWN lines: re-rendering it must not reclaim lines belonging to
+/// another block. The "truncate back to the message start and re-render" renderer erased the
+/// tool-call line between the two text messages. Assert the first text, the tool-call line and the
+/// final text are all present and in that vertical order on the final screen.
+#[test]
+fn gate15_text_tool_text_render_in_order() {
+    let _serial = pty_lock();
+    let base = serve_turn_shape(
+        "FIRSTMARK_AAA\n",
+        "call_189",
+        "Bash",
+        "{\"command\":\"echo TTMARK\"}",
+        "FINALMARK_BBB",
+    );
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_for(10, |s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_for(30, |s| s.grid_text().contains("FINALMARK_BBB")),
+        "the final text never rendered (#189); grid:\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let first = rows.iter().position(|l| l.contains("Jack: FIRSTMARK_AAA"));
+    let tool = rows.iter().position(|l| l.contains("[tool] Bash"));
+    let last = rows.iter().position(|l| l.contains("Jack: FINALMARK_BBB"));
+    assert!(
+        first.is_some() && tool.is_some() && last.is_some(),
+        "the three blocks are not all present (first {first:?}, tool {tool:?}, final {last:?}):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        first < tool && tool < last,
+        "text / tool / text did not render in order:\n{}",
+        sess.grid_text()
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
