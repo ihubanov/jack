@@ -164,3 +164,13 @@ neither. Filed as **#206**.
 It is NOT one of the 52 flags; it is a new row that GREW while the auth row shrank. Out of scope here:
 implementing #206, touching `JACK_BASE_URL`/`JACK_API_KEY`/`JACK_MODEL`, the `anthropic-version` /
 `anthropic-beta` headers (keep-list #130).
+
+## LEDGER — as of 2026-10-14 (lane 3: keep this number honest)
+
+- **A (10 flags) and D (4 commands): LANDED** in !298 (green pipeline, ledger recomputed against current main). A2's exercise test and the four refusals are boot-checked on the shipped artifact.
+- **auth: RULED non-goal** (operator 2026-10-14) and demonstrated by execution in !306 — refused by name, silent-absence REDs the gate.
+- **The gate now prints three counts** per kind — `implemented | missing | non-goal` — with `missing` excluding declared non-goals; `--self-test` PASSES with the silent-non-goal negative control.
+- **Surface totals (measured against the shipped artifact at `6931412`):** flags **33/52** implemented, commands **4/8**. `#164`/`#165` landed part of bucket B on main independently (tools + debug flags); `#206` (`openai-compat`) added a NEW missing row.
+- **Remaining effort: ~45–53 MRs** (the 48–56 of the plan, less A=2 and D=1), i.e. **≈2.8–3.3 fleet-days** at 16 MRs/fleet-day.
+- **Open issues: 47** (was 56 at the last sweep; 9 closed on merged-MR + a named passing gate).
+- **NOT yet folded in: jack-spec's corrected audit** of which open issues are really done. Until it lands, the 47 is the raw board, not the audited number — do not treat it as final.
