@@ -70,6 +70,21 @@ after the first. The operator's hypothesis that the two are one bug is **partial
 mechanism (a `\n` dropped before rendering) is shared, but they are two distinct code paths, so both
 had to be changed.
 
+# Provenance — tui — #199 tool-result truncation
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-14 | A large **Bash** result is not handed on whole: the reference persists it and gives the model a `<persisted-output>` block that names the size (`Output too large (223.5KB).`), the saved `tool-results/<id>.txt` path, and a `Preview (first 2KB):` slice. | Ran the reference (`dist/cli.mjs` @ 77c0428) `-p` through `conformance/tools/wire_capture_proxy.py` (8890 → local gateway); read the model-facing `tool_result` on the NEXT request's `messages`. A `seq 1 40000` Bash (223.5KB / 40 000 lines) produced the block verbatim. | `docs/spec/tui/tool-result-truncation.md` §1.1 | `conformance/fixtures/tui/199-tool-result-truncation.json` |
+| 2026-10-14 | A whole-file **Read** above the cap is **refused**, not truncated — it names the size and the remedy: `File content (620KB) exceeds maximum allowed size (256KB). Use offset and limit parameters …`. A Read within the cap is returned in full (observed: 4 000 lines / 38KB, untruncated). | Same run: a 620KB file `Read` produced the refusal; a 38KB file `Read` returned every line. | `docs/spec/tui/tool-result-truncation.md` §1.2 | `conformance/fixtures/tui/199-tool-result-truncation.json` |
+
+**Not observed (recorded so it is not mistaken for evidence):** the literal `… +N lines` suffix named in
+#199's prose. The executions produced the two wordings above. Per the #199 gate, the cap and its
+wording are what the execution produced.
+
+**Jack design is NOT a row here.** Jack's intent (cap the rendered tool result; the `strip_read_gutter`
+over-application is jack-tui's own bug) is stated in the spec page §2, separated from this
+observation axis.
+
 | 2026-10-04 | jack-tui permission dialog (#75) realizes the observed §5/§5.1 pins: `PermissionDialog::from_request` builds the **tool-specific** dialog — Write/Edit → header `● Write(<basename>)`, title `Create file`, question `Do you want to create <basename>?`, options `Yes` / `Yes, allow all edits during this session (shift+tab)` / `No`, footer `Esc to cancel · Tab to amend`; Bash → header `● Bash(<command>)`, title `Bash command`, question `Do you want to proceed?`, options `Yes` / `Yes, and always allow access to <dir>/ from this project` / `No`, footer `… · ctrl+e to explain` — `<dir>` is the **command path's parent** (verified path-derived, not cwd: cwd `/tmp/x` + `touch /var/tmp/f` → `tmp/`); §5.2: option 2 is rendered **per command shape** — a compound `A && B` gives `Yes, and allow access to <dir>/ and <A> commands`. `TuiUi` draws it as a centered overlay; `resolve(1)`→`Allow`, `resolve(2)`→`AllowAlways` (when present), else `Deny`. **Unobserved tools**: generic question, allow-always **held, not invented**. **Not reproduced**: live key capture (input loop = #77) | Design realization of the observed §5/§5.1 contract, graded by in-crate unit tests asserting the pinned strings (`permission_dialog::tests::*`, `tui::tests::permission_dialog_overlay_*`); no reference source read | `docs/spec/tui/interactive.md` §5, §5.1 | `tui/pty/permission-dialog.txt`, `tui/pty/permission-dialog-bash.txt` |
 
 | 2026-10-04 | Status-line **effort token** = `● <level> · /effort` (observed `● high · /effort`) — the pinned element of the main UI; the rest of the status line (model name, context usage, cost) and the `/model` picker are **not reproduced** | PTY capture of the main UI | `docs/spec/tui/interactive.md` §4 | `tui/pty/main-ui.txt` |
