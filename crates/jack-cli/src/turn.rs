@@ -40,6 +40,10 @@ pub struct Launch<'a> {
     pub model: Option<&'a str>,
     /// `--mcp-config`.
     pub mcp_config: Option<&'a str>,
+    /// `--messaging-socket-path` (#168): the held session's peer inbox socket path, when given.
+    /// `None` uses Jack's per-uid `<tmp>/jack-<uid>/<pid>.sock`. Only the held session binds an
+    /// inbox; a plain `-p` turn ignores this. The path is taken as given (never validated).
+    pub messaging_socket_path: Option<&'a std::path::Path>,
     /// The system-prompt OVERRIDE (#155 S1), already composed from `--system-prompt` /
     /// `--append-system-prompt`. `None` keeps the default (`JACK_SYSTEM_PROMPT`, #129).
     pub system: Option<&'a str>,
@@ -196,6 +200,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     let Launch {
         model,
         mcp_config,
+        messaging_socket_path,
         system,
         permission_mode,
         name,
@@ -253,6 +258,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         &prep.session_id,
         &prep.cwd,
         name.map(str::to_string),
+        messaging_socket_path,
         move |frame| {
             let jack_peer::Frame::Message {
                 from,

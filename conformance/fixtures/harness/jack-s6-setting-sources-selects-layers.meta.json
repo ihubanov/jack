@@ -1,0 +1,18 @@
+{
+  "name": "jack-s6-setting-sources-selects-layers",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/config/config-resolution.md §2.1",
+  "setup": {
+    "config_home": { "settings.json": { "k": "from-user" } },
+    "cwd": { ".jack/settings.json": { "k": "from-project" } }
+  },
+  "runner": { "args": ["--setting-sources", "user", "--dump-config", "k"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "exact", "value": "from-user\n" }
+  },
+  "notes": "#168 S6: `--setting-sources user` DROPS the project layer, so the user layer's value wins (without the flag, project outranks user and `k` resolves to `from-project`). Proves the selection is not a no-op."
+}

@@ -323,6 +323,30 @@ struct Cli {
     #[arg(long = "mcp-config", value_name = "configs")]
     mcp_config: Option<String>,
 
+    /// Comma-separated list of setting sources to load (#168, surface parity S6): `user`, `project`,
+    /// `local`. The reference **validates** this value — an unknown source is refused with a named
+    /// error and exit 1 — while the sibling `--messaging-socket-path` is **not** validated. The next
+    /// token is taken as the value even when it looks like a flag (`--setting-sources -p` validates
+    /// `-p` as a source), so `allow_hyphen_values` reproduces the greedy-value contract. The
+    /// selection gates which settings layers the config surfaces read; the whole list is accepted
+    /// when empty (the observed `--setting-sources "" -p hi` runs).
+    #[arg(long = "setting-sources", value_name = "sources", allow_hyphen_values = true)]
+    setting_sources: Option<String>,
+
+    /// Only use MCP servers from `--mcp-config`, ignoring all other MCP configurations (#168,
+    /// surface parity S6). A **boolean** (the reference's `--strict-mcp-config` takes no value);
+    /// when set, MCP discovery consults `--mcp-config` alone and ignores the settings layers and
+    /// `.mcp.json`.
+    #[arg(long = "strict-mcp-config", action = ArgAction::SetTrue)]
+    strict_mcp_config: bool,
+
+    /// Unix domain socket path for the UDS messaging server (#168, surface parity S6). Defaults to
+    /// Jack's per-uid `<tmp>/jack-<uid>/<pid>.sock`; the held session binds the peer inbox here.
+    /// The path is **NOT validated** (the observed reference behavior — a path whose directory does
+    /// not exist is accepted, not refused).
+    #[arg(long = "messaging-socket-path", value_name = "path")]
+    messaging_socket_path: Option<PathBuf>,
+
     /// Permission mode for the session (§3): `acceptEdits`, `bypassPermissions`, `default`,
     /// `dontAsk`, or `plan`. Drives the permission engine; the interactive path (#81) records it
     /// for the status line and asks the renderer for decisions (#75).
@@ -592,6 +616,20 @@ async fn run(cli: Cli) -> ExitCode {
         },
         None => None,
     };
+    // #168 S6: `--setting-sources` VALIDATES its value — the reference refuses an unknown source
+    // with this exact sentence and exit 1 (unlike `--messaging-socket-path`, which is not
+    // validated). Each comma-separated element must be one of user/project/local; the whole list is
+    // accepted when empty. This runs before any surface consumes the selection, so the refusal
+    // holds for `--dump-config` too.
+    if let Some(sources) = &cli.setting_sources {
+        if let Some(bad) = invalid_setting_source(sources) {
+            eprintln!(
+                "Error processing --setting-sources: Invalid setting source: {bad}. \
+                 Valid options are: user, project, local"
+            );
+            return ExitCode::from(1);
+        }
+    }
 
     // Debug mode + the debug-log sink (#165): `--debug [filter]` / `--debug-file <path>`.
     // `--debug-file` (append mode) wins; `--debug` alone writes under the config home. A path whose
@@ -634,10 +672,10 @@ async fn run(cli: Cli) -> ExitCode {
         return dump::dump_effort(&effort, cli.json);
     }
     if let Some(key) = cli.dump_config.clone() {
-        return dump::dump_config(&key, cli.settings.as_deref());
+        return dump::dump_config(&key, cli.settings.as_deref(), cli.setting_sources.as_deref());
     }
     if cli.dump_mcp {
-        return dump::dump_mcp(cli.json, cli.mcp_config.as_deref());
+        return dump::dump_mcp(cli.json, cli.mcp_config.as_deref(), cli.strict_mcp_config);
     }
     if cli.dump_skills {
         return dump::dump_skills(cli.json);
@@ -766,6 +804,7 @@ async fn run(cli: Cli) -> ExitCode {
                 turn::Launch {
                     model: model.as_deref(),
                     mcp_config: mcp_config.as_deref(),
+                    messaging_socket_path: cli.messaging_socket_path.as_deref(),
                     system: sys.as_deref(),
                     permission_mode: permission_mode.as_deref(),
                     name: cli.name.as_deref(),
@@ -851,6 +890,7 @@ async fn run(cli: Cli) -> ExitCode {
             turn::Launch {
                 model: model.as_deref(),
                 mcp_config: mcp_config.as_deref(),
+                messaging_socket_path: cli.messaging_socket_path.as_deref(),
                 system: sys.as_deref(),
                 permission_mode: permission_mode.as_deref(),
                 name: cli.name.as_deref(),
@@ -887,6 +927,19 @@ async fn run(cli: Cli) -> ExitCode {
         );
         ExitCode::from(1)
     }
+}
+
+/// The first comma-separated `--setting-sources` element that is not a valid source (`user`,
+/// `project`, `local`), or `None` when every element is valid. Empty elements are skipped, so the
+/// whole list is accepted when empty (#168: the observed `--setting-sources "" -p hi` runs).
+///
+/// The raw element is returned verbatim (no trimming): the reference names the offending token in
+/// its refusal and there is no observation that it trims, so a padded `"user, project"` keeps its
+/// leading space in the diagnostic.
+fn invalid_setting_source(sources: &str) -> Option<&str> {
+    sources
+        .split(',')
+        .find(|s| !s.is_empty() && !matches!(*s, "user" | "project" | "local"))
 }
 
 /// Jack's config home (#188, #153): resolved through `jack-config`, never a path constant here.

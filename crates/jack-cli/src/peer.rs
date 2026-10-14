@@ -87,7 +87,8 @@ impl SessionPeer {
     ///
     /// `session_id` is the session UUID (`RegistryEntry.sessionId`); `cwd` is the launch working
     /// directory; `name` is the session's `--name` identity (#142), or `None` when not given.
-    /// The socket dir is Jack's own per-uid `/tmp/jack-<uid>` (#153 class 3).
+    /// `socket_path` is the `--messaging-socket-path` override (#168), or `None` for Jack's own
+    /// per-uid `/tmp/jack-<uid>/<pid>.sock` (#153 class 3).
     ///
     /// `on_message` is called for every inbound `message` frame after the transport ack — the
     /// observed receive path acknowledges `delivered` **and** journals the frame as a
@@ -98,10 +99,15 @@ impl SessionPeer {
         session_id: &str,
         cwd: &Path,
         name: Option<String>,
+        socket_path: Option<&Path>,
         on_message: impl Fn(Frame) + Send + 'static,
     ) -> io::Result<Self> {
         let pid = std::process::id();
-        let socket_path = PeerInbox::socket_path(default_socket_dir(current_uid()), pid);
+        // #168 S6: `--messaging-socket-path` overrides the default per-uid socket path. The path is
+        // taken as given (the reference does not validate it); `PeerInbox::bind` creates its parent.
+        let socket_path = socket_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PeerInbox::socket_path(default_socket_dir(current_uid()), pid));
         let inbox = PeerInbox::bind(&socket_path)?;
 
         let entry = RegistryEntry {

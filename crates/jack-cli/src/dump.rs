@@ -78,12 +78,37 @@ fn context() -> Option<Context> {
     })
 }
 
+/// Which settings layers `--setting-sources` selects (#168 S6). `None` (the flag absent) selects
+/// all three — the reference's default, which loads every layer. An explicit list selects exactly
+/// the named sources; an empty list selects none. The value is already validated by `main` (an
+/// unknown source is refused there), so elements are valid names or empty strings.
+struct LayerSelection {
+    local: bool,
+    project: bool,
+    user: bool,
+}
+
+fn selected_layers(sources: Option<&str>) -> LayerSelection {
+    let Some(sources) = sources else {
+        return LayerSelection {
+            local: true,
+            project: true,
+            user: true,
+        };
+    };
+    LayerSelection {
+        local: sources.split(',').any(|s| s == "local"),
+        project: sources.split(',').any(|s| s == "project"),
+        user: sources.split(',').any(|s| s == "user"),
+    }
+}
+
 /// `jack --dump-config <key> [--settings <file-or-json>]`.
 ///
 /// Resolve `<key>` across the settings layers in precedence order and print the winning value
 /// as a bare string + newline. Exit 2 when the key is absent from every layer, when a layer is
 /// malformed, or when `--settings` cannot be parsed.
-pub fn dump_config(key: &str, settings: Option<&str>) -> ExitCode {
+pub fn dump_config(key: &str, settings: Option<&str>, setting_sources: Option<&str>) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
@@ -104,15 +129,21 @@ pub fn dump_config(key: &str, settings: Option<&str>) -> ExitCode {
 
     // Highest precedence first (§2.1). The managed layer is omitted: its position is not
     // established and is not part of the documented order.
+    let selected = selected_layers(setting_sources);
     let mut ordered: Vec<Value> = Vec::new();
     if let Some(value) = cli_settings {
         ordered.push(value);
     }
-    for (label, path) in [
-        ("local", &ctx.layers.local),
-        ("project", &ctx.layers.project),
-        ("user", &ctx.layers.user),
+    for (label, path, on) in [
+        ("local", &ctx.layers.local, selected.local),
+        ("project", &ctx.layers.project, selected.project),
+        ("user", &ctx.layers.user, selected.user),
     ] {
+        if !on {
+            // #168 S6: `--setting-sources` selects which layers load; an unselected layer is
+            // skipped, not read.
+            continue;
+        }
         match read_layer(path) {
             Ok(Some(value)) => ordered.push(value),
             Ok(None) => {}
@@ -149,7 +180,7 @@ struct DiscoveredServer {
 /// Discover `mcpServers` from the spec-established locations and print them. With `--json` the
 /// output is a JSON array of `{name, source, command, args}`; without it, one tab-separated line
 /// per server. Exit 2 on a malformed `--mcp-config`.
-pub fn dump_mcp(json_out: bool, mcp_config: Option<&str>) -> ExitCode {
+pub fn dump_mcp(json_out: bool, mcp_config: Option<&str>, strict: bool) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
@@ -157,12 +188,19 @@ pub fn dump_mcp(json_out: bool, mcp_config: Option<&str>) -> ExitCode {
     // Discovery order — **provisional pending #58**. It uses the established settings precedence
     // (local > project > user, §2.1) and treats `--mcp-config` as highest (CLI input, §1); the
     // rank of a project `.mcp.json` relative to the settings layers is *not* established.
-    let sources: Vec<(&'static str, PathBuf)> = vec![
-        ("local-settings", ctx.layers.local.clone()),
-        ("project-settings", ctx.layers.project.clone()),
-        ("project-mcp-file", ctx.cwd.join(".mcp.json")),
-        ("user-settings", ctx.layers.user.clone()),
-    ];
+    //
+    // #168 S6: `--strict-mcp-config` restricts discovery to `--mcp-config` alone, ignoring the
+    // settings layers and `.mcp.json`. The file sources are dropped; `--mcp-config` is still read.
+    let sources: Vec<(&'static str, PathBuf)> = if strict {
+        Vec::new()
+    } else {
+        vec![
+            ("local-settings", ctx.layers.local.clone()),
+            ("project-settings", ctx.layers.project.clone()),
+            ("project-mcp-file", ctx.cwd.join(".mcp.json")),
+            ("user-settings", ctx.layers.user.clone()),
+        ]
+    };
 
     let mut found: Vec<DiscoveredServer> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
