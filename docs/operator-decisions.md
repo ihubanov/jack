@@ -949,3 +949,42 @@ injecting an occupied port.
 **The general rule, for the next time this shape appears:** prefer an invariant that holds by
 construction over one that holds by coincidence, and treat "these numbers happen not to clash" as an
 unverified assumption wearing a constant's clothing.
+
+## 2026-10-14 — ONE opinionated default theme, not a theme switch
+
+**Asked:** the supervisor put it to him directly, having recorded it as unasked since #190 was
+filed:
+
+> *"Still your call, and I'm not guessing it: theme switch, or one opinionated default?"*
+
+**His answer, in full:**
+
+> *"one opinionated default"*
+
+**Status: RULED.** There is **no theme switch, no theme config key, no `--theme` flag, and no
+palette table.** Jack ships one look and that look is a decision, not a preference the user is
+asked to make.
+
+**What this settles, so nobody re-opens it:** a theme system is the kind of feature that looks free
+and is not. It doubles every visual assertion (each gate must now hold under N palettes or quietly
+cover only one), it turns every colour into a lookup that can be misconfigured, and it answers a
+question the operator did not ask. He asked for the UI to look good and be intuitive — a switch
+does neither, it delegates both back to him.
+
+**It does NOT license shipping something arbitrary.** One default means the single look carries the
+whole burden of being right, which is a higher bar than a switch, not a lower one. Two constraints
+follow and both are already pinned elsewhere:
+
+- **Legibility is not optional.** The one theme must be readable on a light terminal and a dark one,
+  because the user's terminal background is not ours to choose and there is now no second theme to
+  escape to. Respecting the terminal's own default background — rather than painting our own — is
+  the cheap way to get this right; a palette that assumes dark is a palette that is wrong half the
+  time.
+- **Parity first, style second.** The observed reference main screen
+  (`conformance/fixtures/tui/pty/main-ui.txt`) is the oracle for *structure* and *affordances* —
+  state shown beside the command that changes it, an empty state that teaches, the composer bounded
+  by rules above and below. The operator's "hacky" look is a separate axis applied **on top of**
+  that, and the provenance fragment must say which of the two any given choice came from.
+
+**Sequencing unchanged:** #190 stays behind #200. Theming a layout that is about to change produces
+a prettier version of the wrong screen.
