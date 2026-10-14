@@ -54,6 +54,12 @@ pub struct Launch<'a> {
     pub skip_permissions: bool,
     /// `--add-dir` (#142): additional readable roots (a scope gate, not a permission bypass).
     pub add_dir: &'a [PathBuf],
+    /// `--allowed-tools` / `--allowedTools` (#164) values as given. A **pre-approval** list, not
+    /// a whitelist — recorded as `Allow` rules in the permission engine; it removes nothing.
+    pub allowed_tools: &'a [String],
+    /// `--disallowed-tools` / `--disallowedTools` (#164) values as given. Removes the named bare
+    /// tools from the session (advertised set + dispatch).
+    pub disallowed_tools: &'a [String],
     /// The **resolved** workspace trust (#188) — never a literal. `main` resolves it BEFORE any
     /// bypass flag is consulted; a child inherits the parent's value and has no path to `Trusted`.
     pub trust: WorkspaceTrust,
@@ -76,6 +82,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         plan,
         skip_permissions,
         add_dir,
+        allowed_tools,
+        disallowed_tools,
         trust,
         ..
     } = launch;
@@ -86,6 +94,8 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         skip_permissions,
         add_dir,
         system,
+        allowed_tools,
+        disallowed_tools,
         trust,
     )
     .await
@@ -171,6 +181,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         plan,
         skip_permissions,
         add_dir,
+        allowed_tools,
+        disallowed_tools,
         trust,
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
@@ -182,6 +194,8 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         skip_permissions,
         add_dir,
         system,
+        allowed_tools,
+        disallowed_tools,
         trust,
     )
     .await
@@ -384,6 +398,7 @@ struct Prepared {
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
 /// held session so both wire identically.
+#[allow(clippy::too_many_arguments)]
 async fn prepare(
     model: Option<&str>,
     mcp_config: Option<&str>,
@@ -391,6 +406,8 @@ async fn prepare(
     skip_permissions: bool,
     add_dir: &[PathBuf],
     system: Option<&str>,
+    allowed_tools: &[String],
+    disallowed_tools: &[String],
     trust: WorkspaceTrust,
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
@@ -419,6 +436,9 @@ async fn prepare(
     // observed staging result appears in the transcript.
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
+    // #164: `--disallowed-tools` REMOVES the named bare tools (unknown names ignored; a scoped
+    // `Bash(git:*)` entry does not remove). Applied before the set is advertised or dispatched.
+    set.disallow(&crate::toolsel::denied_names(disallowed_tools));
     let mut tools: Vec<ToolDefinition> = set
         .names()
         .filter_map(|name| set.get(name))
@@ -435,7 +455,8 @@ async fn prepare(
     // `run_in_background`; without it the free-lead jewel was unreachable from the binary (the
     // #140 shape). Its runner is wired to a real dispatcher below.
     tools.push(agent_tool_definition());
-    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(skip_permissions));
+    let engine: Arc<dyn PermissionEngine> =
+        Arc::new(engine_from_env(skip_permissions, allowed_tools));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
@@ -944,13 +965,20 @@ impl ToolRunner for PermittedRunner {
 /// `is_error: true`, and the tool never executes.
 ///
 /// `skip_permissions` (Jack's own `--no-guardrails`, §3) short-circuits to allow-all.
-pub(crate) fn engine_from_env(skip_permissions: bool) -> RulesEngine {
+///
+/// `allowed_tools` is the `--allowed-tools` / `--allowedTools` **pre-approval** list (#164): each
+/// named tool becomes an `Allow` rule. It is NOT a whitelist — a tool that is not named keeps the
+/// engine's default (`Allow`), so nothing is removed (matching the observed reference). With the
+/// default engine already allow-all this is a no-op in effect; it is recorded as a rule so the
+/// pre-approval is real, and the engine's `deny beats allow` still governs a tool that is also in
+/// `JACK_PERM_DENY` (§3.4).
+pub(crate) fn engine_from_env(skip_permissions: bool, allowed_tools: &[String]) -> RulesEngine {
     // `--no-guardrails` bypasses every check, including `JACK_PERM_DENY`
     // (docs/spec/core/cli-surface.md §3: "Bypass all permission checks").
     if skip_permissions {
         return RulesEngine::allow_all();
     }
-    let rules: Vec<PermissionRule> = std::env::var("JACK_PERM_DENY")
+    let mut rules: Vec<PermissionRule> = std::env::var("JACK_PERM_DENY")
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
@@ -963,6 +991,16 @@ pub(crate) fn engine_from_env(skip_permissions: bool) -> RulesEngine {
             note: None,
         })
         .collect();
+    // #164: record the pre-approval list as `Allow` rules (deny still wins — see doc above).
+    rules.extend(
+        crate::toolsel::split_names(allowed_tools)
+            .into_iter()
+            .map(|name| PermissionRule {
+                tool: name,
+                action: Decision::Allow,
+                note: None,
+            }),
+    );
     if rules.is_empty() {
         RulesEngine::allow_all()
     } else {
@@ -998,7 +1036,7 @@ mod engine_tests {
         std::env::set_var("JACK_PERM_DENY", "Bash");
         assert!(
             matches!(
-                engine_from_env(false)
+                engine_from_env(false, &[])
                     .evaluate(&request("Bash"), &ctx())
                     .await,
                 Decision::Deny { .. }
@@ -1006,13 +1044,36 @@ mod engine_tests {
             "JACK_PERM_DENY must deny Bash when the flag is absent"
         );
         assert_eq!(
-            engine_from_env(true)
+            engine_from_env(true, &[])
                 .evaluate(&request("Bash"), &ctx())
                 .await,
             Decision::Allow,
             "the bypass flag must allow every check"
         );
         std::env::remove_var("JACK_PERM_DENY");
+    }
+
+    /// #164: `--allowed-tools` is a **pre-approval list**, not a whitelist. A tool that is not
+    /// named keeps the engine default (`Allow`) — nothing is removed. (The deny-beats-allow
+    /// precedence for a tool named in both is covered at the engine level in `jack-perm::RulesEngine`.)
+    #[tokio::test]
+    async fn allowed_tools_is_a_preapproval_list_not_a_whitelist() {
+        let allowed = vec!["Read".to_string(), "Bash".to_string()];
+        // A tool NOT in the allow list keeps the default (Allow) — not a whitelist.
+        assert_eq!(
+            engine_from_env(false, &allowed)
+                .evaluate(&request("Write"), &ctx())
+                .await,
+            Decision::Allow,
+            "an unnamed tool must not be removed by --allowed-tools"
+        );
+        // A tool in the allow list is allowed.
+        assert_eq!(
+            engine_from_env(false, &allowed)
+                .evaluate(&request("Read"), &ctx())
+                .await,
+            Decision::Allow,
+        );
     }
 }
 

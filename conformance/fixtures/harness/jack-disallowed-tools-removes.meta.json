@@ -1,0 +1,23 @@
+{
+  "name": "jack-disallowed-tools-removes",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/perm/permission-model.md §2.1",
+  "runner": {
+    "args": [
+      "--dump-tools",
+      "--disallowed-tools",
+      "Bash"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "regex",
+      "value": "(?s)\\A(?!.*\\bBash\\b)"
+    }
+  },
+  "notes": "#164: `--disallowed-tools Bash` REMOVES Bash from the advertised set. The regex is a negative lookahead anchored at the start, so it matches (passes) only when NO line names Bash. `--dump-tools` is the wire-side view, so this proves removal without a live model."
+}

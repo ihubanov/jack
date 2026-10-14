@@ -1,0 +1,24 @@
+{
+  "name": "jack-disallowed-tools-space-separated",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/perm/permission-model.md §2.1",
+  "runner": {
+    "args": [
+      "--dump-tools",
+      "--disallowed-tools",
+      "Read",
+      "Write"
+    ]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "regex",
+      "value": "(?s)\\A(?!.*\\bRead\\b)(?!.*\\bWrite\\b)"
+    }
+  },
+  "notes": "#164: the flag is multi-value — `--disallowed-tools Read Write` (space separated) removes BOTH. Word boundaries keep `TodoWrite` from counting as `Write`."
+}

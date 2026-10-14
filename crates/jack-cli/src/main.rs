@@ -32,6 +32,10 @@ use serde_json::{json, Value};
 mod dump;
 // Debug mode + the debug-log sink (#165): `--debug [filter]` / `--debug-file <path>`.
 mod debug;
+// The tool-selection surface (#164): `--allowed-tools`/`--allowedTools` and
+// `--disallowed-tools`/`--disallowedTools`. Unconditional — the `--dump-tools` path (default
+// build) applies the removal half, so the flag cannot silently no-op.
+mod toolsel;
 // The beast/SAGE surface (#103): the observed `remember_fact` record tool + the recall surface,
 // both over jack-beast's client seam (#93).
 mod sage;
@@ -128,6 +132,32 @@ struct Cli {
     /// `--system-prompt` is also given (that replaces rather than appends).
     #[arg(long = "append-system-prompt", value_name = "prompt")]
     append_system_prompt: Option<String>,
+
+    /// Pre-approve tools for this session (#164, surface parity S2). A **pre-approval list**,
+    /// NOT a whitelist: a tool that is not named is **not** removed. The kebab and camelCase
+    /// spellings are one option; the value is a comma- or space-separated list and the flag is
+    /// repeatable. The `visible_alias` keeps BOTH spellings on the `--help` surface (the
+    /// surface-coverage gate reads `--help`, so a hidden alias would read as still-missing).
+    #[arg(
+        long = "allowed-tools",
+        visible_alias = "allowedTools",
+        value_name = "tools",
+        num_args = 1..
+    )]
+    allowed_tools: Vec<String>,
+
+    /// Remove tools from this session (#164, surface parity S2). A named tool is dropped from the
+    /// advertised set and its dispatch fails as "No such tool available" — a bare name only (a
+    /// scoped `Bash(git:*)` entry does not remove the tool; an unknown name is ignored). Kebab and
+    /// camelCase spellings are one option; comma- or space-separated; repeatable. A tool that is
+    /// both allowed and disallowed is **disallowed** (the deny wins).
+    #[arg(
+        long = "disallowed-tools",
+        visible_alias = "disallowedTools",
+        value_name = "tools",
+        num_args = 1..
+    )]
+    disallowed_tools: Vec<String>,
 
     /// Set a display name for this session (#142). It is the identity a workspace manager and
     /// the peer/task board address the session by: the discovery entry's `name`, and the sender
@@ -398,7 +428,7 @@ async fn run(cli: Cli) -> ExitCode {
         return dump::dump_session(cli.json);
     }
     if cli.dump_tools {
-        return dump::dump_tools(cli.json);
+        return dump::dump_tools(cli.json, &cli.disallowed_tools);
     }
     if cli.dump_system_prompt {
         return dump::dump_system_prompt(cli.json);
@@ -521,6 +551,8 @@ async fn run(cli: Cli) -> ExitCode {
                     plan: &plan,
                     skip_permissions,
                     add_dir: &cli.add_dir,
+                    allowed_tools: &cli.allowed_tools,
+                    disallowed_tools: &cli.disallowed_tools,
                     trust,
                 },
             )
@@ -536,6 +568,7 @@ async fn run(cli: Cli) -> ExitCode {
                 plan,
                 skip_permissions,
                 &cli.add_dir,
+                &cli.allowed_tools,
             );
             eprintln!(
                 "error: this build was compiled without the live provider transport; \
@@ -560,13 +593,21 @@ async fn run(cli: Cli) -> ExitCode {
                 skip_permissions,
                 &cli.add_dir,
                 sys.as_deref(),
+                &cli.allowed_tools,
+                &cli.disallowed_tools,
                 trust,
             )
             .await;
         }
         #[cfg(not(feature = "tui"))]
         {
-            let _ = (&permission_mode, &plan, skip_permissions, &cli.add_dir);
+            let _ = (
+                &permission_mode,
+                &plan,
+                skip_permissions,
+                &cli.add_dir,
+                &cli.allowed_tools,
+            );
             eprintln!(
                 "error: this build was compiled without the interactive TUI; \
                  rebuild with `--features tui`"
@@ -590,6 +631,8 @@ async fn run(cli: Cli) -> ExitCode {
                 plan: &plan,
                 skip_permissions,
                 add_dir: &cli.add_dir,
+                allowed_tools: &cli.allowed_tools,
+                disallowed_tools: &cli.disallowed_tools,
                 trust,
             },
         )

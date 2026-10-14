@@ -30,7 +30,7 @@
 
 #![deny(missing_docs)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -234,6 +234,16 @@ impl ToolSet {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty()
+    }
+
+    /// Remove every registered tool whose exact name is in `names`.
+    ///
+    /// This is the *removal* half of the tool-selection surface (`--disallowed-tools`, #164): a
+    /// disallowed tool must become **unavailable** — not merely denied — so the model sees the
+    /// observed "No such tool available" outcome and the tool is dropped from the advertised set.
+    /// A name that matches nothing is ignored (the reference silently ignores an unknown tool).
+    pub fn disallow(&mut self, names: &BTreeSet<String>) {
+        self.tools.retain(|name, _| !names.contains(name));
     }
 
     /// The model-facing tool definitions: `{ name, description, input_schema }` per tool.

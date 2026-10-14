@@ -1,0 +1,14 @@
+{
+  "name": "jack-disallowed-tools-unknown-ignored",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/perm/permission-model.md §2.1",
+  "runner": { "args": ["--dump-tools", "--disallowed-tools", "NotARealTool"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "contains", "value": "Bash" }
+  },
+  "notes": "#164: an UNKNOWN tool name is silently ignored — the set is unchanged (Bash still advertised), exit 0."
+}

@@ -549,9 +549,14 @@ pub fn dump_system_prompt(json_out: bool) -> ExitCode {
 /// plus the beast/SAGE tools ([`crate::sage::register`]). With `--json` the whole array is emitted
 /// as one JSON value; otherwise one tool name per line. This is the wire-side answer to "which
 /// tools can the model call", and the artifact that proves the SAGE kanban tools are advertised.
-pub fn dump_tools(json_out: bool) -> ExitCode {
+///
+/// The `--disallowed-tools` removal (#164) is applied here too, so the flag's effect on the
+/// advertised set is observable without a live model. `--allowed-tools` is a pre-approval list
+/// and does not change the set (that is the whole point of it — see `crate::toolsel`).
+pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
+    set.disallow(&crate::toolsel::denied_names(disallowed));
     let defs: Vec<Value> = set
         .names()
         .filter_map(|name| set.get(name))

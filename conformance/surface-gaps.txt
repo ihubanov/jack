@@ -2,7 +2,7 @@
 #
 # The DECLARED side of the ledger. Its content is the ruled surface-scope split:
 # docs/surface-scope.md (RULED 2026-10-13, `0becbf0`) — CORE 25 / DELIBERATE NON-GOAL 15 /
-# NEEDS-RULING 0. Every one of the 40 missing items (32 flags + 8 subcommands) is placed here.
+# NEEDS-RULING 0. Every one of the 34 missing items (26 flags + 8 subcommands) is placed here.
 # LEVEL 2 (#164-#172): the 19 subcommands under those 8 commands are placed at the foot of this file
 # (kind `subcommand`), measured from the sibling capture `cli-subcommands-help.txt`.
 #
@@ -27,17 +27,13 @@ flag|--agents|core-planned|#155
 flag|--fallback-model|core-planned|#155
 flag|--include-hook-events|core-planned|#155
 flag|--json-schema|core-planned|#155
-flag|--disallowed-tools|core-planned|#155
 flag|--disable-slash-commands|core-planned|#155
-flag|--allowedTools|core-planned|#155
 flag|--include-partial-messages|core-planned|#155
-flag|--disallowedTools|core-planned|#155
 flag|--worktree|core-planned|#155
 flag|--effort|core-planned|#155
 flag|--messaging-socket-path|core-planned|#155
 flag|--append-system-prompt|core-planned|#155
 flag|--plugin-dir|core-planned|#155
-flag|--allowed-tools|core-planned|#155
 flag|--system-prompt|core-planned|#155
 flag|--agent|core-planned|#155
 command|plugin|core-planned|#155

@@ -1,0 +1,14 @@
+{
+  "name": "jack-disallowed-tools-pattern-keeps",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/perm/permission-model.md §2.1",
+  "runner": { "args": ["--dump-tools", "--disallowed-tools", "Bash(git:*)"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "contains", "value": "Bash" }
+  },
+  "notes": "#164: a SCOPED pattern `Bash(git:*)` is invocation-scoped — it does NOT remove the tool, so Bash stays advertised (the reference keeps it available). Only a bare name removes."
+}
