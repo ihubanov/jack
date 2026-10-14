@@ -3,6 +3,13 @@
 # workspace lands (M1) and never blocks early board/plugin commits.
 stages: [lint, test, conformance, build]
 
+# #206 stage 1 — the OpenAI-compatible wire capture harness. `local:` include (job-only file) keeps
+# this single-writer file's diff to one line and lets the job inherit `default:` rather than
+# re-declaring it. The job fires only on a change to the capture INPUTS (its rules anchor), never on
+# a fixture commit.
+include:
+  - local: ci/openai-obs.yml
+
 # Deduplicate pipelines (#150). With no `workflow:` block, a push to a branch that has an OPEN MR
 # creates BOTH a branch (push) pipeline AND an MR pipeline for the SAME commit — measured at 22 of
 # 38 recent commits (a ~2x multiplier). The MR pipeline is the one whose result gates the merge, so
