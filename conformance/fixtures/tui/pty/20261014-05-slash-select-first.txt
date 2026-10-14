@@ -1,0 +1,40 @@
+│                     ▝▜█████▛▘                    │ No recent activity                                   │
+│                       ▘▘ ▝▝                      │                                                      │
+│                                                  │                                                      │
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │
+│                /tmp/tuiparity-cwd                │                                                      │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+❯ /mcp
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Manage MCP servers
+  8 servers
+
+    User MCPs (<home>/.claude-local/.claude.json)
+  ❯ appium-mcp · ◯ connecting…
+    claude-code-explorer · ✔ connected
+
+    Agent MCPs
+
+    @beast-sage-worker-1
+    w1sage · ◯ agent-only
+
+    @beast-sage-worker-2
+    w2sage · ◯ agent-only
+
+    @beast-sage-worker-3
+    w3sage · ◯ agent-only
+
+    @beast-sage-worker-4
+    w4sage · ◯ agent-only
+
+    @beast-sage-worker-5
+    w5sage · ◯ agent-only
+
+    Built-in MCPs (always available)
+    plugin:squire:squire · ✔ connected
+
+  https://code.claude.com/docs/en/mcp for help
+ ↑↓ to navigate · Enter to confirm · Esc to cancel
+
