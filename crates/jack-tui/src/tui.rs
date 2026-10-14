@@ -404,8 +404,8 @@ impl<B: Backend> TuiUi<B> {
             // (past `❯ `) plus the composer's width, clamped to the row.
             // The caret sits at `composer_cursor` (a click moves it, #200), clamped to the text.
             let caret = (*self.composer_cursor.lock().unwrap()).min(composer_width);
-            let cursor_x = (chunks[2].x + 2 + caret)
-                .min(chunks[2].x + chunks[2].width.saturating_sub(1));
+            let cursor_x =
+                (chunks[2].x + 2 + caret).min(chunks[2].x + chunks[2].width.saturating_sub(1));
             f.set_cursor_position((cursor_x, chunks[2].y));
             // Status row: only real state. `? for shortcuts` and `/effort` were drawn here but
             // neither worked — there is no slash-command dispatch anywhere — so drawing them
