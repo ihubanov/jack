@@ -98,6 +98,24 @@ gate-wiring:
   script:
     - bash conformance/gates/gate-wiring/check.sh --self-test
 
+# needs-coherence (#204). `gate-wiring` answers "is every gate RUN?"; this answers the question one
+# level down — "can the pipeline that runs them EXIST?". A job that carries `needs: [X]` but is
+# created on pipelines where X is filtered out does not fail: it makes GitLab reject the WHOLE
+# pipeline at creation, so ZERO jobs run and the merge request shows a red X with nothing behind it.
+# `kanban-e2e` did exactly that to both of today's docs-only merges to main (pipelines 3873, 3879)
+# and to !293's merge-request pipeline three times. `needs:` does not decide whether a job is
+# CREATED — the comment on kanban-e2e asserting otherwise is the defect in one line.
+# Unconditional and without `needs:` of its own: a broken graph breaks every pipeline, including the
+# ones a `changes:` rule would have excluded from this check.
+ci-needs-coherence:
+  image: rust:1-bookworm
+  stage: lint
+  before_script: []
+  cache: { key: "ci-needs-coherence", paths: [] }
+  script:
+    - python3 conformance/gates/ci-needs-coherence/check.py --self-test
+    - python3 conformance/gates/ci-needs-coherence/check.py
+
 # #185 (a kanban tool returning ok with no node reachable) and #191 (the model handed a bare
 # non-content-block list, destroying the real content). Both shipped on green BECAUSE this gate was
 # never run. `--self-test` is the whole job: it proves RED is reachable for both lies AND enforces
