@@ -30,6 +30,8 @@ use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
 mod dump;
+// Debug mode + the debug-log sink (#165): `--debug [filter]` / `--debug-file <path>`.
+mod debug;
 // The beast/SAGE surface (#103): the observed `remember_fact` record tool + the recall surface,
 // both over jack-beast's client seam (#93).
 mod sage;
@@ -99,6 +101,19 @@ struct Cli {
     /// output; Jack does not gate its own output on it.
     #[arg(long, action = ArgAction::SetTrue)]
     verbose: bool,
+
+    /// Enable debug mode with an optional category filter (#165): `-d, --debug [filter]`
+    /// (e.g. `--debug api,hooks`). Debug diagnostics are written to a file under the config home
+    /// (`<home>/debug/jack-<pid>.txt`), never to stderr — the observed file-sink shape.
+    /// Category filtering is DEFERRED (#165): the filter is accepted and recorded, not applied.
+    #[arg(short = 'd', long, value_name = "filter", num_args = 0..=1, default_missing_value = "")]
+    debug: Option<String>,
+
+    /// Write debug logs to a specific file path (#165). Implies debug mode. The log is APPENDED
+    /// (`create` + `append`), matching the reference; a path whose directory does not exist is a
+    /// startup failure (exit 1), reproducing the reference's observed uncaught-ENOENT outcome.
+    #[arg(long = "debug-file", value_name = "path")]
+    debug_file: Option<PathBuf>,
 
     /// Model alias (`sonnet`, `opus`) or full name.
     #[arg(long, value_name = "model")]
@@ -326,6 +341,39 @@ async fn run(cli: Cli) -> ExitCode {
                 "error: option '--permission-mode <mode>' argument '{mode}' is invalid. \
                  Allowed choices are acceptEdits, bypassPermissions, default, dontAsk, plan."
             );
+            return ExitCode::from(1);
+        }
+    }
+
+    // Debug mode + the debug-log sink (#165): `--debug [filter]` / `--debug-file <path>`.
+    // `--debug-file` (append mode) wins; `--debug` alone writes under the config home. A path whose
+    // directory does not exist is a startup failure — the reference's observed uncaught-ENOENT
+    // crash, reproduced here as exit 1 with the path named (Jack's own error style, not a stack).
+    if let Some(path) = debug::sink(cli.debug.as_deref(), cli.debug_file.as_deref(), &config_home())
+    {
+        // Jack's OWN default sink lives under the config home; create its parent. A user-supplied
+        // `--debug-file` path is taken as given — the reference creates no parents (#165).
+        let parent = if cli.debug_file.is_none() {
+            path.parent()
+        } else {
+            None
+        };
+        if let Some(parent) = parent {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let filter = cli
+            .debug
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("none");
+        if let Err(err) = debug::line(
+            &path,
+            &format!(
+                "jack {} debug mode enabled (filter={filter})",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ) {
+            eprintln!("Error: {}: {err}", path.display());
             return ExitCode::from(1);
         }
     }

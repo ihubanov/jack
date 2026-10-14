@@ -11,6 +11,20 @@ fn jack() -> Command {
     Command::new(env!("CARGO_BIN_EXE_jack"))
 }
 
+/// A unique scratch dir under the system temp dir (no `tempfile` dep).
+fn scratch(name: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "jack-cli-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn run(args: &[&str]) -> (Option<i32>, String, String) {
     let out = jack().args(args).output().expect("run jack");
     (
@@ -159,4 +173,87 @@ fn no_guardrails_is_an_accepted_flag() {
         stderr.contains("--dangerously-skip-permissions"),
         "the unknown-argument error should name the rejected flag: {stderr:?}"
     );
+}
+
+#[test]
+fn debug_flags_are_accepted_and_visible_in_help() {
+    // #165: `-d, --debug [filter]` and `--debug-file <path>`. Both must parse (the run then
+    // needs a provider, which the default build may not have) and appear in help.
+    for args in [
+        &["--debug", "--version"][..],
+        &["--debug", "api,hooks", "--version"][..],
+        &["-d", "--version"][..],
+        &["--debug-file", "/tmp/jack-x.log", "--version"][..],
+    ] {
+        let (_, _, stderr) = run(args);
+        assert!(!stderr.contains("unknown option"), "{args:?}: {stderr:?}");
+    }
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("--debug"), "help must list --debug: {stdout:?}");
+    assert!(
+        stdout.contains("--debug-file"),
+        "help must list --debug-file: {stdout:?}"
+    );
+}
+
+#[test]
+fn debug_file_writes_the_observed_line_shape_and_appends() {
+    // #165: the observed line shape is `<rfc3339-millis>Z [DEBUG] <message>`; the sink is
+    // APPEND (a second run grows the file). The default (non-live) build still reaches the
+    // debug sink, because the sink is set up before the provider-gated turn.
+    let dir = scratch("debug");
+    let path = dir.join("jack-debug.log");
+    let p = path.to_str().unwrap();
+    let (_, _, _) = run(&["--debug-file", p, "hi"]);
+    let first = std::fs::read_to_string(&path).expect("debug file created");
+    assert!(first.contains("Z [DEBUG] "), "line shape: {first:?}");
+    let len1 = first.lines().count();
+
+    let (_, _, _) = run(&["--debug-file", p, "hi"]);
+    let second = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        second.lines().count() > len1,
+        "the sink must APPEND, not truncate: {second:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn debug_file_with_a_bad_directory_exits_nonzero_naming_the_path() {
+    // #165: the reference's uncaught-ENOENT startup crash, reproduced as exit 1 with the path
+    // named (Jack's own error style, not a Node stack trace).
+    let dir = scratch("baddir");
+    let path = dir.join("no-such-subdir").join("x.log");
+    let p = path.to_str().unwrap();
+    let (code, _, stderr) = run(&["--debug-file", p, "hi"]);
+    assert_ne!(code, Some(0), "a bad --debug-file path must exit non-zero");
+    assert!(
+        stderr.contains(p),
+        "the diagnostic must name the path: {stderr:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn debug_alone_writes_under_the_config_home() {
+    // #165: `--debug` alone writes to a FILE under the config home, NOT to stderr. Point the
+    // config home at a scratch dir so the assertion is hermetic.
+    let home = scratch("cfghome");
+    let out = jack()
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .args(["--debug", "hi"])
+        .output()
+        .expect("run jack");
+    let dbg = home.join("debug");
+    let wrote_a_file = std::fs::read_dir(&dbg)
+        .map(|rd| rd.flatten().next().is_some())
+        .unwrap_or(false);
+    assert!(
+        wrote_a_file,
+        "`--debug` must write a file under <config-home>/debug (stderr={:?})",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&home).ok();
 }
