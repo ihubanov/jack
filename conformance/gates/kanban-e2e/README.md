@@ -1,0 +1,94 @@
+# Gate — end-to-end board read THROUGH Jack's own SAGE node (#191)
+
+The kanban-to-node gate (`../kanban-node/`) is **unit-tested only**: it parses `turn.rs`, proves the
+`WIRE_BLOCK_TYPES` mirror, and applies the delivery mapping to a captured tool result — but **no
+test has ever read a board through Jack's own SAGE node**. #185 moved the kanban tools onto the
+node; #191 fixed the delivery; the live path was never exercised. This gate stands it up for real.
+
+## What it does, step by step
+
+1. **Jack's own node.** `jack --invoke-tool sage_backlog` under a scratch `JACK_CONFIG_DIR` makes
+   `sage_node::ensure()` start Jack's **own** node and attach (attach-or-start, #147). The harness
+   does **not** stand up a node itself — it drives the shipped binary, so the path under test is the
+   shipped one. (The port is mirrored from `sage_node.rs`, never invented here.)
+2. **A task really exists on that node.** A seed task is created through the **node's own API** —
+   never a process-local store (operator ruling `143cabe`).
+3. **Which write path.** Jack has **no** task-write route: `sage_task` fails loudly naming the
+   missing write RPC (`crates/jack-beast/src/wire.rs`, `HttpSageTransport::call`). So the seed goes
+   through **the node's own auto-import**: a `pending-import.json` under Jack's SAGE data root,
+   which the node signs and submits with its OWN key at startup (`cmd/sage-gui`, `autoImport`;
+   `memory_type=task`, `task_status=planned`). The path used is printed either way.
+4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
+   content must be the rendered **string** carrying the task — not the raw task array and not `[]`
+   (the #191 delivery lie) — and the node's `data` must be the non-empty task list.
+5. **The foreign-brain refusal is provable.** With Jack's own node ABSENT (no sentinel) and a
+   FOREIGN listener answering on Jack's own port, `sage_backlog` must **REFUSE**, naming the foreign
+   brain — never attach. This step runs FIRST, before any real node exists.
+
+## Usage
+
+```
+run.sh --self-test                                    # CI-safe; no node, no network
+run.sh --e2e                                          # the live driver
+run.sh --assert-delivery FILE [--marker M]            # one captured `--invoke-tool` result
+run.sh --assert-ownership FILE                        # one captured result is the refusal
+```
+
+`--e2e` env: `JACK_BIN` (required, the installed binary), `JACK_SAGE_BIN` (installed `sage-gui`;
+optional — the bundle beside the binary is found via `find_bin`), `JACK_E2E_TIMEOUT` (default 90s).
+
+## Why the gate reads the MODEL's content
+
+A gate on the `Outcome` (or on `--sage-board`) sails through #191: `--sage-board` is green and the
+model got `[]`. So the check applies the **delivery mapping** — a list `data` wins as the model's
+content **only** when it is a genuine content-block array, else the string does
+(`turn::route_read_payload` + `agent.rs:432`) — and asserts on that.
+
+## Negative control (`--self-test`, plan §6.4.1)
+
+The RED branches are planted and the check must go RED: the model handed `[]` for a non-empty
+board; the model handed the raw task array; `ok` with no marker task; `ok` with an empty string;
+`ok` when the node is absent; **and** jack attaching to a foreign node on its own port. The
+`WIRE_BLOCK_TYPES` mirror and `JACK_NODE_ADDR` are re-parsed from the shipped source on every run.
+
+## What this gate does NOT cover
+
+- **The task WRITE route through Jack.** `sage_task` is unimplemented and fails loudly; the seed
+  uses the node's own auto-import. This gate does not make Jack's write route work, and does not
+  assert one — it asserts the READ delivery end-to-end.
+- **Exact assignee isolation across agents.** The seed and the read use the same agent key, so the
+  board's `assignee = caller` filter is exercised for the same agent only.
+- **Tenancy / multi-agent / governance onboarding.**
+- **The pinned `sage-gui` build's behaviour on the operator's host.** The gate runs on the runner
+  (isolated network namespace), never against the host's live node on 8099/26656.
+
+## Why it runs on the runner, not the laptop
+
+Starting a second node on the operator's host risks a CometBFT peer dial to the live node on
+`26656` (#195). A CI job gives an isolated network namespace for free: the node binds its own
+loopback ports and cannot reach the host. The gate is written to run **after** #195's free-port
+path lands; the harness itself is portable and runs in any isolated namespace.
+
+## CI wiring — an ASSIGNED item (jack-architect owns `.gitlab-ci.yml`)
+
+Requested wiring, mirroring the other artifact-consuming jobs:
+
+```yaml
+kanban-e2e-gate:
+  image: rust:1-bookworm
+  stage: build
+  needs: [build]
+  rules:
+    - changes: ["conformance/gates/kanban-e2e/**/*", "crates/jack-cli/src/sage_node.rs", "crates/jack-cli/src/sage.rs", "crates/jack-beast/**/*", ".gitlab-ci.yml"]
+  before_script: []
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    - env -i PATH=/usr/bin:/bin HOME=/tmp "$D/install.sh" --prefix /tmp/jack-e2e
+    - export JACK_BIN=/tmp/jack-e2e/bin/jack JACK_SAGE_BIN=/tmp/jack-e2e/bin/sage-gui
+    - bash conformance/gates/kanban-e2e/run.sh --self-test
+    - bash conformance/gates/kanban-e2e/run.sh --e2e
+```
+
+Adding this directory makes the `gate-wiring` meta-gate (#194) go **RED** until the job above is
+added — by design: a gate that nothing runs is the defect that meta-gate exists to deny.
