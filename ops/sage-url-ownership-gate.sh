@@ -174,7 +174,15 @@ PY
       echo "  ok:   CASE C — unset starts Jack's OWN node (${verdict#OK })"
       # Clean up the node WE started (its pid is in the sentinel); never the live node.
       local npid; npid="$(printf '%s' "${verdict#OK }" | sed -n 's/^pid=\([0-9]*\).*/\1/p')"
-      [ -n "$npid" ] && kill "$npid" 2>/dev/null && echo "        (stopped our node pid $npid)"
+      # Terminate, then FORCE: a detached `sage-gui serve` can ignore SIGTERM. A stray node left
+      # behind is not cosmetic — a Jack node that outlives its probe is what wedged the fleet's
+      # probe lock when it inherited the probe's fd (2026-10-14). Never leave one.
+      if [ -n "$npid" ]; then
+        kill "$npid" 2>/dev/null
+        for _ in 1 2 3 4 5; do kill -0 "$npid" 2>/dev/null || break; sleep 0.3; done
+        kill -0 "$npid" 2>/dev/null && kill -9 "$npid" 2>/dev/null
+        echo "        (stopped our node pid $npid)"
+      fi
       ;;
     NONE*)
       if [ -n "$sage_bin" ] && [ -x "$sage_bin" ]; then

@@ -697,12 +697,24 @@ def run_live() -> int:
     print(f"== verdict: {verdict_of(results)} ==")
     print(f"captures: {capdir}   report: {outdir / 'report.md'}")
     # Best-effort cleanup: stop the SAGE node WE started (pid from its own sentinel), never another.
+    # Terminate, then FORCE — a detached `sage-gui serve` can ignore SIGTERM, and a Jack node that
+    # outlives its probe is what wedged the fleet's probe lock when it inherited the probe's fd
+    # (2026-10-14). Never leave one.
     try:
         pid = json.loads(
             (pathlib.Path(config_dir) / "sage" / "jack-node.json").read_text()
         ).get("pid")
         if pid:
-            os.kill(int(pid), 15)
+            pid = int(pid)
+            os.kill(pid, 15)
+            for _ in range(5):
+                time.sleep(0.3)
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+            else:
+                os.kill(pid, 9)
     except Exception:
         pass
     return 0 if verdict_of(results) == "PASS" else 1
