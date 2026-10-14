@@ -18,11 +18,14 @@
 
 use std::process::ExitCode;
 
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::error::{ContextKind, ErrorKind};
 use clap::{ArgAction, Parser};
 use jack_core::session::{resolve_session, SessionOptions, SessionPlan, SessionStore};
+use jack_perm::WorkspaceTrust;
 use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
@@ -32,6 +35,8 @@ mod dump;
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
+// Workspace trust (#188): the first-run decision, the persisted allow-list, and the refusal path.
+mod trust;
 // Discovered skills → the system prompt the model is sent (#187).
 mod skills;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
@@ -179,6 +184,17 @@ struct Cli {
     /// kanban tools are advertised. Hidden — not part of the reference CLI surface.
     #[arg(long = "dump-tools", hide = true)]
     dump_tools: bool,
+
+    /// Record the **current directory** as trusted (#188) and exit. This is the one-line command
+    /// the first-run refusal names. Jack's own design; the trust record lives in Jack's config home.
+    #[arg(long = "trust-workspace")]
+    trust_workspace: bool,
+
+    /// Jack's own test surface (#188): print the **resolved workspace trust** for the current
+    /// directory — `trusted` or `untrusted`. This is the surface `ops/workspace-trust-gate.sh`
+    /// asks the binary (never the library). Hidden — not part of the reference CLI surface.
+    #[arg(long = "dump-trust", hide = true)]
+    dump_trust: bool,
 
     /// Jack's own test surface (#187): print the **system prompt a turn sends to the model** —
     /// Jack's default identity plus the discovered-skills section. This is the wire-side view of
@@ -336,6 +352,38 @@ async fn run(cli: Cli) -> ExitCode {
     if cli.dump_system_prompt {
         return dump::dump_system_prompt(cli.json);
     }
+    // #188: the trust record surfaces. `--trust-workspace` is the one-line command the refusal
+    // names; `--dump-trust` is what the gate asks the BINARY (never the library).
+    if cli.trust_workspace {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut store = trust::TrustStore::open(&config_home());
+        match store.record(&cwd) {
+            Ok(path) => {
+                println!(
+                    "jack: trusted {} (recorded in {})",
+                    cwd.display(),
+                    path.display()
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("jack: could not record trust for {}: {err}", cwd.display());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if cli.dump_trust {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let store = trust::TrustStore::open(&config_home());
+        println!(
+            "{}",
+            match store.trust_for(&cwd) {
+                WorkspaceTrust::Trusted => "trusted",
+                WorkspaceTrust::Untrusted => "untrusted",
+            }
+        );
+        return ExitCode::SUCCESS;
+    }
     if cli.dump_tasks {
         return dump::dump_tasks(cli.json);
     }
@@ -391,6 +439,18 @@ async fn run(cli: Cli) -> ExitCode {
     #[cfg(any(feature = "live-transport", feature = "tui"))]
     let sys = system_override(&cli);
 
+    // #188: workspace trust resolves STRICTLY HERE — before `--no-guardrails` / `bypassPermissions`
+    // is ever consulted, and before a provider or a tool set is built. `Untrusted` REFUSES the
+    // session (the supervisor ruling); a refusal exits, it never reduces the tool set. A scripted
+    // `-p` run — or any path without a TTY — FAILS with the named refusal, never hangs on stdin.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    let trust = match workspace_trust(&cli) {
+        Ok(trust) => trust,
+        Err(code) => return code,
+    };
+    #[cfg(feature = "live-transport")]
+    let _ = trust;
+
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
     // prompt is needed; a supplied one is ignored in this mode.
@@ -410,6 +470,7 @@ async fn run(cli: Cli) -> ExitCode {
                     plan: &plan,
                     skip_permissions,
                     add_dir: &cli.add_dir,
+                    trust,
                 },
             )
             .await;
@@ -448,6 +509,7 @@ async fn run(cli: Cli) -> ExitCode {
                 skip_permissions,
                 &cli.add_dir,
                 sys.as_deref(),
+                trust,
             )
             .await;
         }
@@ -477,6 +539,7 @@ async fn run(cli: Cli) -> ExitCode {
                 plan: &plan,
                 skip_permissions,
                 add_dir: &cli.add_dir,
+                trust,
             },
         )
         .await
@@ -501,6 +564,63 @@ async fn run(cli: Cli) -> ExitCode {
         );
         ExitCode::from(1)
     }
+}
+
+/// Jack's config home (#188, #153): resolved through `jack-config`, never a path constant here.
+fn config_home() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    jack_config::resolve_config_home(
+        std::env::var(jack_config::CONFIG_DIR_KEYS[0])
+            .ok()
+            .as_deref(),
+        &home,
+    )
+}
+
+/// Resolve the workspace trust (#188) and, on a first-run untrusted **interactive TTY**, ask —
+/// default **no**. Every other untrusted case REFUSES: a `-p` run, or any path without a TTY,
+/// prints the named refusal and exits non-zero **without reading stdin**, so a scripted run can
+/// never hang. Trust is resolved here, strictly before any bypass flag is consulted.
+///
+/// Gated on the features that run a live session — with neither there is no caller, and
+/// `cargo clippy -- -D warnings` refuses dead code.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+fn workspace_trust(cli: &Cli) -> Result<WorkspaceTrust, ExitCode> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut store = trust::TrustStore::open(&config_home());
+    if store.trust_for(&cwd) == WorkspaceTrust::Trusted {
+        return Ok(WorkspaceTrust::Trusted);
+    }
+    let interactive = cli.prompt.is_none() && cli.input_format.as_deref() != Some("stream-json");
+    if interactive && std::io::stdin().is_terminal() {
+        eprintln!(
+            "jack: this directory is not recorded as trusted: {}",
+            cwd.display()
+        );
+        eprint!("jack: trust it and continue? [y/N] ");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if matches!(line.trim(), "y" | "Y" | "yes" | "YES") {
+            return match store.record(&cwd) {
+                Ok(path) => {
+                    eprintln!(
+                        "jack: trusted {} (recorded in {})",
+                        cwd.display(),
+                        path.display()
+                    );
+                    Ok(WorkspaceTrust::Trusted)
+                }
+                Err(err) => {
+                    eprintln!("jack: could not record trust for {}: {err}", cwd.display());
+                    Err(ExitCode::from(1))
+                }
+            };
+        }
+    }
+    eprintln!("{}", trust::refusal(&cwd));
+    Err(ExitCode::from(1))
 }
 
 /// The system-prompt OVERRIDE for this session (#155 S1).

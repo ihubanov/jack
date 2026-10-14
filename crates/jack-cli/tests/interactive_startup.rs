@@ -33,9 +33,28 @@ const EXPECTED_MSG: &str = concat!(
 
 /// Run `jack` with no prompt (the interactive path) and a controlled environment, stdin closed.
 fn jack_interactive(envs: &[(&str, &str)], unset: &[&str]) -> (Option<i32>, Vec<u8>, String) {
+    // #188: the interactive launch is a live session, and a fresh config home holds no trust
+    // record — so the trust gate would refuse BEFORE the provider-resolution failure this test is
+    // about. Opt in exactly as a user does: a scratch config home, and record this cwd in it. The
+    // check is passed legitimately; no env var or cfg bypasses it.
+    let scratch =
+        std::env::temp_dir().join(format!("jack-interactive-startup-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).expect("scratch config home");
+    let cwd = std::env::current_dir().expect("cwd");
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", &scratch)
+        .env("HOME", &scratch)
+        .current_dir(&cwd)
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(status.success(), "recording trust must succeed");
+
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
     // A deterministic environment: never inherit a gateway variable from the test runner.
-    cmd.env_remove("JACK_BASE_URL")
+    cmd.env("JACK_CONFIG_DIR", &scratch)
+        .env("HOME", &scratch)
+        .env_remove("JACK_BASE_URL")
         .env_remove("ANTHROPIC_BASE_URL")
         .stdin(Stdio::null());
     for k in unset {

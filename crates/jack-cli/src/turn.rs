@@ -54,6 +54,9 @@ pub struct Launch<'a> {
     pub skip_permissions: bool,
     /// `--add-dir` (#142): additional readable roots (a scope gate, not a permission bypass).
     pub add_dir: &'a [PathBuf],
+    /// The **resolved** workspace trust (#188) — never a literal. `main` resolves it BEFORE any
+    /// bypass flag is consulted; a child inherits the parent's value and has no path to `Trusted`.
+    pub trust: WorkspaceTrust,
 }
 
 /// Run one turn against the live gateway, printing its transcript.
@@ -73,9 +76,20 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         plan,
         skip_permissions,
         add_dir,
+        trust,
         ..
     } = launch;
-    let mut prep = match prepare(model, mcp_config, plan, skip_permissions, add_dir, system).await {
+    let mut prep = match prepare(
+        model,
+        mcp_config,
+        plan,
+        skip_permissions,
+        add_dir,
+        system,
+        trust,
+    )
+    .await
+    {
         Ok(prep) => prep,
         Err(code) => return code,
     };
@@ -157,10 +171,21 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         plan,
         skip_permissions,
         add_dir,
+        trust,
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
     let _ = format;
-    let mut prep = match prepare(model, mcp_config, plan, skip_permissions, add_dir, system).await {
+    let mut prep = match prepare(
+        model,
+        mcp_config,
+        plan,
+        skip_permissions,
+        add_dir,
+        system,
+        trust,
+    )
+    .await
+    {
         Ok(prep) => prep,
         Err(code) => return code,
     };
@@ -366,6 +391,7 @@ async fn prepare(
     skip_permissions: bool,
     add_dir: &[PathBuf],
     system: Option<&str>,
+    trust: WorkspaceTrust,
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
     // `Arc` (`AnthropicWire` is not `Clone`; see `subagents::shared_provider`). #181.
@@ -410,8 +436,7 @@ async fn prepare(
     // #140 shape). Its runner is wired to a real dispatcher below.
     tools.push(agent_tool_definition());
     let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(skip_permissions));
-    let runtime =
-        jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), WorkspaceTrust::Trusted);
+    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
@@ -483,6 +508,7 @@ async fn prepare(
         cwd.clone(),
         engine.clone(),
         add_dir.to_vec(),
+        trust,
         channel.clone(),
         Box::new(runner),
     );

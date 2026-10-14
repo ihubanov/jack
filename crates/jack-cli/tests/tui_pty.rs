@@ -322,6 +322,18 @@ impl Session {
     /// Fork the shipped `jack` (interactive: no prompt) under a pty, after a shell prints a long
     /// line into the primary screen (the operator's pre-existing terminal content).
     fn start(base_url: &str, home: &std::path::Path) -> Self {
+        // #188: the TUI is a live session; a fresh config home holds no trust record, and the trust
+        // gate REFUSES there by design. Opt in exactly as a user does — record THIS test's cwd (the
+        // forked child inherits it) with the config home at `home` — so the gate is exercised, not
+        // bypassed. No env var or cfg skips the check.
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
+            .arg("--trust-workspace")
+            .env("JACK_CONFIG_DIR", home)
+            .env("HOME", home)
+            .status()
+            .expect("run jack --trust-workspace");
+        assert!(status.success(), "recording trust must succeed");
+
         let mut master: c_int = 0;
         let mut ws = libc::winsize {
             ws_row: ROWS,
