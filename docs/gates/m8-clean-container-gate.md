@@ -23,6 +23,33 @@ generic package `jack-<tag>-linux-x64.tar.gz`).
 > ask for a gateway allowlist for CI (operator ruling 2026-10-14: the runner is rejected by source
 > address, and no allowlist is to be added).
 
+## What gates, and where (#196 / #198) — the ONE residual assertion
+
+The evidence has **seven** values. **Six are GENERATED** by `ops/m8-evidence-generate.py` from the
+pipeline that built the artifact and drift-checked by the **`m8-evidence-drift`** job
+(`gate_sha`, `artifact`, `artifact_sha256`, `artifact_source_sha`, `container_image`,
+`gate_runner_sha`). The seventh is the **`nonce`**, set by the manual A5 re-run.
+
+`ops/m8_gate_staleness.sh` no longer checks the release surface or the gate runner: both are caught
+by `m8-evidence-drift` **from the branch**, naming the drifted field. What generation cannot answer —
+and the only thing left to check — is whether the **manual A5 verdict** was taken under the **current**
+gate runner. `--write` regenerates the `gate_runner_sha` field while leaving the old nonce, so a
+`--check` green can sit over a **provisional** verdict, silently. The check is therefore:
+
+```
+STALE  iff  verdict_runner_sha (MANUAL)  !=  gate_runner_sha (GENERATED)
+```
+
+**`verdict_runner_sha` is a manual field**: it records the gate-runner commit the current nonce was
+minted under, and is set **with** the nonce on every A5 re-run. A gate proving a real model turn
+happened must not be synthesisable from git metadata.
+
+**Where it blocks (#196).** BLOCKING on a **tag/release** pipeline — a provisional verdict must stop a
+ship. **Reporting** (`allow_failure: true`) everywhere else, **including MR pipelines**: the check is
+branch-independent, so blocking an MR on it is the wall this reduces. The job's rules are deliberately
+**not** narrowed to a `changes:` list — the job must always fire, so it can never quietly stop running.
+
+
 ---
 
 ## 1. The one command

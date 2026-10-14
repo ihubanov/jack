@@ -447,29 +447,25 @@ m8-clean-container-gate-selftest:
   script:
     - bash ops/m8-clean-container-gate.sh --self-test
 
-# #97/#121 GATE-STALENESS. The #97 clean-container gate's PASS is commit-scoped; it stops being
-# evidence the moment the RELEASE SURFACE (install.sh, bootstrap.sh, ops/release.sh, Cargo.toml,
-# licensing/**) moves past the sha the gate passed against — found by hand twice. This fails when
-# the newest surface change is NOT an ancestor of the sha in docs/gates/m8-clean-container-gate.evidence.
-# Cheap: an ancestry test, no container. Runs on the default branch (the loop that keeps the gate
-# honest between the architect's out-of-band re-runs); --self-test proves BOTH branches.
+# M8 EVIDENCE FRESHNESS — REDUCED TO ONE ASSERTION by #198/#196 (see ops/m8_gate_staleness.sh's
+# header for the full argument). It used to check two axes against `gate_sha`: the release surface
+# (axis 1) and the gate runner (axis 2). BOTH ARE NOW REDUNDANT, because #198 made six evidence
+# fields GENERATED and drift-checked in the pipeline that BUILT the artifact (`m8-evidence-drift`,
+# generate-then-`git diff --exit-code`): a moved surface or a changed runner now shows up as a FIELD
+# drift caught from the BRANCH — whereas the old axis 1 compared against the MR's TARGET, which is
+# #196's WALL (a verdict that does not depend on the branch under review carries no information
+# about it, and cannot be satisfied from a branch).
 #
-# DEADLOCK, and why this job is allow_failure ON THE DEFAULT BRANCH ONLY (#184). Measured on
-# 2026-10-13, the first time this gate ever went red: !261 moved Cargo.toml and !263 moved
-# install.sh, so main became legitimately STALE. A failed `lint` job skips every later stage,
-# including `build` — and `build` produces the ONLY artifact the clean-container re-run can be
-# taken against. So the gate blocked the single action that clears it: red main, no artifact, no
-# way to refresh the evidence. The gate was the lock AND the key.
+# The ONE residual generation cannot answer: whether the MANUAL A5 verdict (the nonce) was taken
+# under the CURRENT gate runner. `--write` regenerates the `gate_runner_sha` FIELD while leaving the
+# old nonce, so a `--check` green can sit over a PROVISIONAL verdict, silently. That is now the whole
+# check: `verdict_runner_sha` (manual) == `gate_runner_sha` (generated).
 #
-# The fix is NOT to weaken the gate, because the gate's PREVENTION does not live here. On main the
-# surface has ALREADY moved; failing main's pipeline prevents nothing — the merge happened — it only
-# removes the means of repair. Prevention lives on the MR axis: an MR whose TARGET (main) is stale
-# is hard-blocked and cannot merge until the evidence is refreshed (ops/m8_gate_staleness.sh, axis 1
-# in MR context, #181). That block is untouched and stays non-allow_failure, so nothing stale can
-# still ship. On the default branch the verdict becomes a WARNING that does not skip `build`.
-#
-# If you are tempted to drop the `if:` and make this allow_failure everywhere: that re-opens the
-# hole, because then a stale surface could merge. The asymmetry is the whole point.
+# CONTEXT (#196): BLOCKING on a TAG/release pipeline — a provisional verdict must STOP A SHIP.
+# Everywhere else, INCLUDING MR pipelines, it REPORTS (`allow_failure: true`), because the check is
+# branch-independent and blocking an MR on it is the wall again. NOTE: the rules below are NOT
+# narrowed to a `changes:` list — the job must always FIRE, so it can never quietly stop running;
+# `--self-test` runs unconditionally and is negative-controlled.
 m8-gate-staleness:
   image: rust:1-bookworm
   stage: lint
@@ -478,12 +474,18 @@ m8-gate-staleness:
   variables:
     GIT_DEPTH: "0"
   rules:
-    # Default branch: report, do not block the build that produces the artifact for the re-run.
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-      allow_failure: true
-    # Everywhere else (MR pipelines above all): hard-blocking, exactly as before.
-    - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "licensing/**/*", "docs/gates/m8-clean-container-gate.evidence", "ops/m8_gate_staleness.sh", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", ".gitlab-ci.yml"]
+    # TAG / release pipelines: BLOCKING. A provisional A5 verdict must STOP A SHIP — that is the one
+    # place this check is load-bearing, and the reason it still exists at all after #198 reduced it.
+    - if: '$CI_COMMIT_TAG'
       allow_failure: false
+    # Everywhere else — MR pipelines ABOVE ALL, and the default branch: REPORT, do not block. After
+    # #198 this check is BRANCH-INDEPENDENT (both fields live in the evidence), so blocking an MR on
+    # it is the #196 wall: a verdict that does not depend on the branch under review carries no
+    # information about it. The surface/runner axes are gone — `m8-evidence-drift` catches those from
+    # the branch. This rule is NOT narrowed to a `changes:` list: the job must always FIRE, so it can
+    # never quietly stop running; `--self-test` runs unconditionally below.
+    - when: on_success
+      allow_failure: true
   script:
     - bash ops/m8_gate_staleness.sh --self-test
     - bash ops/m8_gate_staleness.sh
