@@ -322,6 +322,12 @@ impl Session {
     /// Fork the shipped `jack` (interactive: no prompt) under a pty, after a shell prints a long
     /// line into the primary screen (the operator's pre-existing terminal content).
     fn start(base_url: &str, home: &std::path::Path) -> Self {
+        Self::start_with(base_url, home, &[])
+    }
+
+    /// As [`Session::start`], but appends `extra` args to the `jack` invocation (e.g.
+    /// `--continue`), so a restored-session gate (#149) can be driven the way the user does.
+    fn start_with(base_url: &str, home: &std::path::Path, extra: &[&str]) -> Self {
         // #188: the TUI is a live session; a fresh config home holds no trust record, and the trust
         // gate REFUSES there by design. Opt in exactly as a user does — record THIS test's cwd (the
         // forked child inherits it) with the config home at `home` — so the gate is exercised, not
@@ -364,9 +370,10 @@ impl Session {
             std::env::set_var("HOME", home);
             let script = format!(
                 "i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
-                 exec '{}' --no-guardrails",
+                 exec '{}' --no-guardrails {}",
                 PREEXISTING,
-                env!("CARGO_BIN_EXE_jack")
+                env!("CARGO_BIN_EXE_jack"),
+                extra.join(" ")
             );
             let sh = std::ffi::CString::new("/bin/sh").unwrap();
             let arg1 = std::ffi::CString::new("-c").unwrap();
@@ -1163,6 +1170,60 @@ fn gate17_emits_exactly_1000_and_1006_no_motion_tracking() {
     assert!(
         !contains(&after, b"\x1b[?1002h") && !contains(&after, b"\x1b[?1003h"),
         "motion tracking was enabled at some point — it must never be (#200)"
+    );
+}
+
+/// GATE 18 (#149) — a continued session renders its history.
+///
+/// A `--continue` session used to start with an EMPTY transcript: the history was loaded into the
+/// model but never emitted to the renderer. Run one turn (creating a session in the scratch home),
+/// exit, then re-launch with `--continue` in the same home and assert the prior user turn AND its
+/// reply both render — with the #145 attribution, which the model cannot fake by quoting.
+#[test]
+fn gate18_a_continued_session_renders_its_history() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let base = serve_sse("PRIORREPLY_ZZZ");
+    // Turn 1: create the session and let it persist to `home`.
+    {
+        let sess = Session::start(&base, &home);
+        assert!(
+            sess.wait_for(10, |s| s.composer_row_index().is_some()),
+            "the composer never appeared (turn 1):\n{}",
+            sess.grid_text()
+        );
+        for b in b"PRIORMARK_123" {
+            sess.send(&[*b]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sess.send(b"\r");
+        assert!(
+            sess.wait_for(20, |s| s.grid_text().contains("Jack: PRIORREPLY_ZZZ")),
+            "turn 1's reply never rendered:\n{}",
+            sess.grid_text()
+        );
+        sess.send(&[0x03]); // Ctrl-C → Quit (the session is already persisted); Drop kills the child
+    }
+    // Turn 2: --continue in the SAME home — the prior turn must render.
+    let sess = Session::start_with(&base, &home, &["--continue"]);
+    assert!(
+        sess.wait_for(10, |s| s.composer_row_index().is_some()),
+        "the composer never appeared (turn 2):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_for(10, |s| s.grid_text().contains("PRIORMARK_123")),
+        "the restored USER turn did not render (#149):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains("You: PRIORMARK_123"),
+        "the restored user turn is not attributed (#149):\n{grid}"
+    );
+    assert!(
+        grid.contains("Jack: PRIORREPLY_ZZZ"),
+        "the restored reply did not render (#149):\n{grid}"
     );
 }
 

@@ -368,6 +368,12 @@ pub async fn run_interactive(
         None => Vec::new(),
     };
 
+    // #149: render the RESTORED history so `--continue`/`--resume` shows the prior turns instead
+    // of an empty transcript. Reuses `emit_messages`, so restored turns carry the same #145
+    // attribution as live ones. The whole history is shown — the issue leaves "all or a tail"
+    // open, and "all" is what `--continue` implies.
+    emit_messages(&*ui, &history, 0).await;
+
     // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
     // (#76). Enforcement of the interactive ask/block semantics is #75's; every observed mode
     // allows a safe command (spec `docs/spec/perm/permission-model.md` §1), so no mode-specific
@@ -508,30 +514,42 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
             }
             Role::User => {
                 for block in &message.content {
-                    if let ContentBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                        ..
-                    } = block
-                    {
-                        let outcome = if *is_error {
-                            jack_tui::ToolOutcome::Error {
-                                message: display_content(content),
-                            }
-                        } else {
-                            // The wire content may be a bare string or a block array (e.g. an
-                            // image, #94); the TUI shows text and keeps the array as `data`.
-                            jack_tui::ToolOutcome::Ok {
-                                content: display_content(content),
-                                data: matches!(content, Value::Array(_)).then(|| content.clone()),
-                            }
-                        };
-                        ui.emit(UiEvent::ToolCallFinished {
-                            call_id: tool_use_id.clone(),
-                            outcome,
-                        })
-                        .await;
+                    match block {
+                        // The user's own turn, attributed (#145, #149) — needed so a RESTORED
+                        // session shows the prior prompt, not just the reply.
+                        ContentBlock::Text { text } => {
+                            ui.emit(UiEvent::UserTurn {
+                                turn,
+                                text: text.clone(),
+                            })
+                            .await;
+                        }
+                        ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                            ..
+                        } => {
+                            let outcome = if *is_error {
+                                jack_tui::ToolOutcome::Error {
+                                    message: display_content(content),
+                                }
+                            } else {
+                                // The wire content may be a bare string or a block array (e.g. an
+                                // image, #94); the TUI shows text and keeps the array as `data`.
+                                jack_tui::ToolOutcome::Ok {
+                                    content: display_content(content),
+                                    data: matches!(content, Value::Array(_))
+                                        .then(|| content.clone()),
+                                }
+                            };
+                            ui.emit(UiEvent::ToolCallFinished {
+                                call_id: tool_use_id.clone(),
+                                outcome,
+                            })
+                            .await;
+                        }
+                        _ => {}
                     }
                 }
             }
