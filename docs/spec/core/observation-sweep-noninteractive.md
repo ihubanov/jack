@@ -218,11 +218,20 @@ The numeric fold stays in `conformance/surface-gaps.txt` (declared) + `ops/surfa
 | slash `/name` (non-interactive) | skill lookup; unknown → `Unknown skill: <name>`, exit 0; no built-in `/help` | absent | missing (core-planned #171) |
 | `auth`, `doctor`, `install`, `setup-token`, `update`/`upgrade` | subcommands exist (§2.2) | absent | missing (non-goal) |
 
-> **Artifact note.** No **current** Jack artifact was handy: the newest local build
-> (`target-core*/debug/jack`) is **stale** — `jack 0.1.0`, no subcommands, and the pre-#146
-> `Jack, a fork of Claude Code` banner. The `jack behaviour` column is therefore taken from the
-> **declared ledger** (`conformance/surface-gaps.txt`) and marked `artifact needed` where the
-> binary's behaviour (not its presence) is the claim. Re-run this table against the CI artifact.
+> **Artifact note.** No **current** Jack artifact was handy *when this table was first written*:
+> the newest local build (`target-core*/debug/jack`) was **stale** — `jack 0.1.0`, no subcommands,
+> and the pre-#146 `Jack, a fork of Claude Code` banner. The `jack behaviour` column is therefore
+> taken from the **declared ledger** (`conformance/surface-gaps.txt`) and marked `artifact needed`
+> where the binary's behaviour (not its presence) is the claim.
+>
+> **Re-measured against the shipped CI artifact** `jack-v0.2.0-gde33324` (build job 26504, pipeline
+> 3859, sha `de33324`), by `ops/surface-coverage-gate.sh` (wired in !291): the shipped binary
+> implements **22 of 52 reference flags, and 0 of 8 reference commands** — measured as `flags:
+> implemented 22 | missing 30 | extra 2` and `commands: implemented 0 | missing 8 | extra 0` (the
+> two extra flags are Jack's own `--dump-config` and `--trust-workspace`, reported `ok`). Level 2:
+> **0 of 19** subcommands. The two CORE flags the artifact gained since this sweep
+> (`--system-prompt`, `--append-system-prompt`, #146) were removed from the declared ledger above;
+> the declared and measured gaps now agree item by item, so the gate is GREEN at this artifact.
 
 ---
 
