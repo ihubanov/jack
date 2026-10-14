@@ -23,7 +23,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::error::{ContextKind, ErrorKind};
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, Subcommand};
 use jack_core::session::{resolve_session, SessionOptions, SessionPlan, SessionStore};
 use jack_perm::WorkspaceTrust;
 use jack_tools::{Outcome, ToolContext};
@@ -321,6 +321,105 @@ struct Cli {
 
     /// The prompt to run. A leading non-option token is a prompt, not a subcommand (§2).
     prompt: Option<String>,
+
+    /// Reference subcommands Jack REFUSES by name (#155 bucket D): `install`, `update`, `doctor`,
+    /// `setup-token` manage the reference's native auto-updater and subscription login. Jack ships a
+    /// signed tarball and installs the new one, so these exist only to say so — they are here, and
+    /// counted present by the surface gate, but they refuse with a named reason and never act.
+    #[command(subcommand)]
+    command: Option<RefusedCommand>,
+
+    // --- #155 bucket A: ACCEPT-AND-IGNORE flags. Each parses and does NOTHING; ignoring is the
+    // correct behaviour for a local-gateway build, and the reason is on each line. They are read
+    // once in `acknowledge_noop_flags` (their entire behaviour) so no dead-code lint hides them. ---
+    /// Accepted and ignored: no Claude-in-Chrome bridge ships in this build (#155 A).
+    #[arg(long = "chrome", action = ArgAction::SetTrue)]
+    chrome: bool,
+    /// Accepted and ignored: the negation of `--chrome`, which Jack never implements (#155 A).
+    #[arg(long = "no-chrome", action = ArgAction::SetTrue)]
+    no_chrome: bool,
+    /// Accepted and ignored: Jack ships no vendor IDE extension to auto-connect to (#155 A).
+    #[arg(long = "ide", action = ArgAction::SetTrue)]
+    ide: bool,
+    /// Accepted and ignored: Jack does not drive iTerm2/tmux panes (#155 A).
+    #[arg(long = "tmux", action = ArgAction::SetTrue)]
+    tmux: bool,
+    /// Accepted and ignored: PR-linked sessions are a hosted-service feature Jack does not have
+    /// (#155 A).
+    #[arg(long = "from-pr", value_name = "pr", num_args = 0..=1)]
+    from_pr: Option<String>,
+    /// Accepted and ignored: Jack's endpoints are local, so there is no hosted cost to meter
+    /// (#155 A).
+    #[arg(long = "max-budget-usd", value_name = "amount")]
+    max_budget_usd: Option<String>,
+    /// Accepted and ignored: API beta headers are a vendor wire feature the local gateway decides,
+    /// not the client (#155 A).
+    #[arg(long = "betas", value_name = "betas", num_args = 1..)]
+    betas: Vec<String>,
+    /// Accepted and ignored: Jack has no vendor file store to download resources from at startup
+    /// (#155 A).
+    #[arg(long = "file", value_name = "specs", num_args = 1..)]
+    file: Vec<String>,
+    /// Accepted and ignored: Jack already runs none of the vendor subsystems `--bare` skips
+    /// (#155 A).
+    #[arg(long = "bare", action = ArgAction::SetTrue)]
+    bare: bool,
+    /// Accepted and ignored: DEPRECATED in the reference itself (use `--debug`); Jack accepts it and
+    /// does nothing (#155 A).
+    #[arg(long = "mcp-debug", action = ArgAction::SetTrue)]
+    mcp_debug: bool,
+}
+
+/// The four reference commands Jack refuses by name (#155 bucket D). Argument-less: each prints a
+/// named reason — what Jack does INSTEAD — and exits non-zero. They are real subcommands so they
+/// appear in `--help` and the surface gate counts them present, and so a reference invocation gets
+/// a refusal rather than silence.
+#[derive(Debug, Subcommand)]
+enum RefusedCommand {
+    /// Not supported: Jack ships a signed tarball; install it with `install.sh`, not an auto-updater.
+    Install,
+    /// Not supported: Jack's update is to install the new tarball (`install.sh`), not a native updater.
+    Update,
+    /// Not supported: `doctor` health-checks the reference's auto-updater, a subsystem Jack has not.
+    Doctor,
+    /// Not supported: `setup-token` mints a subscription login token; Jack talks to a local endpoint.
+    SetupToken,
+}
+
+/// The reason each refused command prints, naming what Jack does INSTEAD (#155 D).
+fn refused_reason(cmd: &RefusedCommand) -> &'static str {
+    match cmd {
+        RefusedCommand::Install => {
+            "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
+        }
+        RefusedCommand::Update => {
+            "jack: `update` is not supported: Jack's update is to install the new tarball (`install.sh`)"
+        }
+        RefusedCommand::Doctor => {
+            "jack: `doctor` is not supported: it health-checks an auto-updater Jack does not have"
+        }
+        RefusedCommand::SetupToken => {
+            "jack: `setup-token` is not supported: Jack has no subscription; it talks to a local endpoint"
+        }
+    }
+}
+
+/// Read the ten accept-and-ignore flags (#155 bucket A). Reading them IS their whole behaviour; the
+/// values are deliberately unused, and naming them here keeps the dead-code lint honest instead of
+/// silencing it. Returns nothing meaningful.
+fn acknowledge_noop_flags(cli: &Cli) {
+    let _accepted_and_ignored = (
+        cli.chrome,
+        cli.no_chrome,
+        cli.ide,
+        cli.tmux,
+        cli.bare,
+        cli.mcp_debug,
+        cli.from_pr.is_some(),
+        cli.max_budget_usd.is_some(),
+        cli.betas.is_empty(),
+        cli.file.is_empty(),
+    );
 }
 
 #[tokio::main]
@@ -338,6 +437,15 @@ async fn run(cli: Cli) -> ExitCode {
         println!("jack {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
+    // counted present by the surface gate) only to refuse — never to act.
+    if let Some(cmd) = &cli.command {
+        eprintln!("{}", refused_reason(cmd));
+        return ExitCode::from(1);
+    }
+    // #155 bucket A: the ten accept-and-ignore flags. Parsing them is the whole contract; this read
+    // is their entire behaviour.
+    acknowledge_noop_flags(&cli);
     if let Some(format) = &cli.output_format {
         if !matches!(format.as_str(), "text" | "json" | "stream-json") {
             eprintln!(

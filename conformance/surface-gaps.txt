@@ -32,9 +32,7 @@ flag|--include-partial-messages|core-planned|#155
 flag|--worktree|core-planned|#155
 flag|--effort|core-planned|#155
 flag|--messaging-socket-path|core-planned|#155
-flag|--append-system-prompt|core-planned|#155
 flag|--plugin-dir|core-planned|#155
-flag|--system-prompt|core-planned|#155
 flag|--agent|core-planned|#155
 command|plugin|core-planned|#155
 command|mcp|core-planned|#155
@@ -42,21 +40,7 @@ command|agents|core-planned|#155
 #
 # DELIBERATE NON-GOAL 15 — one-line reason each (docs/surface-scope.md; recorded in
 # docs/operator-decisions.md, because an undocumented non-goal is indistinguishable from an oversight).
-flag|--chrome|non-goal|Claude-in-Chrome integration — a vendor product tie-in
-flag|--no-chrome|non-goal|the negative of the same
-flag|--ide|non-goal|auto-connect to a vendor IDE extension
-flag|--tmux|non-goal|creates iTerm2/tmux panes — terminal-emulator-specific integration
-flag|--from-pr|non-goal|resumes a session linked to a GitHub PR — a hosted-service integration
-flag|--bare|non-goal|a minimal mode defined by skipping vendor subsystems (keychain, OAuth, LSP, attribution) Jack does not run
-flag|--betas|non-goal|Anthropic API beta headers — a vendor wire feature
-flag|--file|non-goal|downloads Anthropic file-API resources at startup
-flag|--max-budget-usd|non-goal|a hosted-billing cost ceiling; Jack's endpoints are local
-flag|--mcp-debug|non-goal|DEPRECATED in the reference itself (use --debug instead)
 command|auth|non-goal|manages the reference's subscription login; Jack talks to a local endpoint
-command|setup-token|non-goal|mints a long-lived token for that subscription — same reason
-command|install|non-goal|installs the reference's native auto-updater build; Jack ships a signed tarball (#99/#100)
-command|update|non-goal|drives that same auto-updater; Jack's update is "install the new tarball"
-command|doctor|non-goal|health-checks the auto-updater — a subsystem Jack does not have
 #
 # LEVEL 2 — subcommands (#164-#172 observation sweep, docs/spec/core/observation-sweep-noninteractive.md).
 # 19 subcommands under mcp (8) / plugin (8) / auth (3); every one is measured as MISSING from Jack
@@ -82,3 +66,11 @@ subcommand|plugin/validate|core-planned|#172
 subcommand|auth/login|non-goal|auth is a non-goal (subscription login); its subcommands inherit that
 subcommand|auth/logout|non-goal|same — auth is a non-goal
 subcommand|auth/status|non-goal|same — auth is a non-goal
+#
+# LANDED this MR (#155 buckets A + D), so deleted from the ledger above:
+#   A (accept-and-ignore, parse+no-op): --chrome --no-chrome --ide --tmux --from-pr --max-budget-usd
+#      --betas --file --bare --mcp-debug
+#   D (refused by name): command install / update / doctor / setup-token
+#   STALE (implemented by an earlier landing, still declared): --system-prompt --append-system-prompt
+# `auth` stays a non-goal (operator ruling 2026-10-14 — see docs/surface-plan.md); its reason and the
+# demonstration-by-execution land in the auth MR.
