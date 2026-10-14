@@ -255,7 +255,12 @@ mod tests {
         match out {
             Outcome::Error { message } => assert_eq!(
                 message,
-                "[local-only] Blocked outbound call to https://statsig.com (purpose: axios:GET). \
+                // NOTE the trailing slash: `normalize` appends `/` to a bare `scheme://host`
+                // (the reference's message does too — see `long_form_matches_the_webfetch_shape`).
+                // This is the refusal firing with Jack's own wording; the test is unchanged in
+                // meaning from main's (`https://anthropic.com/`), only re-pointed to a host the
+                // WebFetch purpose still blocks.
+                "[local-only] Blocked outbound call to https://statsig.com/ (purpose: axios:GET). \
                  Jack refuses to connect to denylisted hosts. Set \
                  JACK_EGRESS_OVERRIDE=1 to override."
             ),
