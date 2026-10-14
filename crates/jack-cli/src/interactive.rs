@@ -82,9 +82,11 @@ fn restore_line_settings() {
             tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
         }
-        // Disable mouse reporting, leave the alternate screen, show the cursor (#200). A Jack that
-        // dies leaving the terminal in alt-screen with mouse capture on is worse than no TUI.
-        let seq = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h";
+        // Disable mouse reporting, leave the alternate screen, show the cursor (#200) — exactly the
+        // inverse of what `Screen::enter` sets (1000 + 1006, NO motion tracking), so the restore
+        // undoes everything. A Jack that dies leaving the terminal in alt-screen with mouse
+        // reporting on is worse than no TUI.
+        let seq = b"\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25h";
         libc::write(
             libc::STDOUT_FILENO,
             seq.as_ptr() as *const libc::c_void,
@@ -110,7 +112,6 @@ impl Screen {
             return Ok(Self { is_tty: false });
         }
         use crossterm::cursor::Hide;
-        use crossterm::event::EnableMouseCapture;
         use crossterm::terminal::EnterAlternateScreen;
         // Capture the pre-launch line settings and arm the signal path before raw mode goes on.
         unsafe {
@@ -130,12 +131,23 @@ impl Screen {
             );
         }
         crossterm::terminal::enable_raw_mode()?;
-        // Enter the alternate screen AND enable mouse reporting TOGETHER (#200): the reference
-        // couples mode and tracking — inline (default) has tracking OFF so the terminal's own
-        // drag-select works; the alternate screen turns it ON. Jack now matches that coupling —
-        // it never tracks in a mode where the user still expects native selection.
+        // Take the alternate screen, hide the cursor, and enable mouse REPORTING — 1000 (button
+        // press/release, incl. the wheel as buttons 64/65) + 1006 (SGR encoding) ONLY.
+        //
+        // Deliberately NOT crossterm's `EnableMouseCapture`, which also sets 1002/1003 (motion and
+        // drag tracking) — verified: crossterm 0.29 `event.rs:325-333` emits 1000h + 1002h + 1003h
+        // + 1006h. Motion tracking makes the APPLICATION the consumer of a drag and so suppresses
+        // the terminal's own selection; Jack has no drag feature to gain from it, and the operator's
+        // #200 complaint is precisely a lost drag-select.
+        //
+        // This mode/tracking choice is **Jack's own, UNPINNED**: the reference's alternate-screen
+        // and mouse behaviour were NOT observed (`docs/provenance/tui.md`, the #132 row; the #200
+        // DEC capture returned zero and was ruled an INDETERMINATE). Nothing here claims to match it.
+        use std::io::Write as _;
         let mut out = std::io::stdout();
-        crossterm::execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        crossterm::execute!(out, EnterAlternateScreen, Hide)?;
+        out.write_all(b"\x1b[?1000h\x1b[?1006h")?;
+        out.flush()?;
         Ok(Self { is_tty: true })
     }
 }
@@ -146,11 +158,13 @@ impl Drop for Screen {
             return;
         }
         use crossterm::cursor::Show;
-        use crossterm::event::DisableMouseCapture;
         use crossterm::terminal::LeaveAlternateScreen;
+        use std::io::Write as _;
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
-        let _ = crossterm::execute!(out, DisableMouseCapture, LeaveAlternateScreen, Show);
+        // Undo exactly what `enter` set: mouse reporting off (1000 + 1006), then leave alt-screen.
+        let _ = out.write_all(b"\x1b[?1000l\x1b[?1006l");
+        let _ = crossterm::execute!(out, LeaveAlternateScreen, Show);
     }
 }
 
@@ -570,9 +584,10 @@ fn spawn_key_reader<F, M>(
                     }
                 }
                 // Mouse (#200): the wheel scrolls the transcript, a left click moves the composer
-                // caret. Jack enables mouse *reporting* (so it receives these), which means the
-                // terminal's own drag-select is bypassed — that is the cost of the alternate screen,
-                // which is entered only when stdout is a tty (see [`Screen`]).
+                // caret. Jack enables mouse *reporting* without motion tracking (1000 + 1006), so
+                // these arrive while the terminal still owns drag-selection — the operator keeps
+                // his drag-select, which is the whole of #200. Reporting is on only when stdout is
+                // a tty (see [`Screen`]).
                 Ok(Event::Mouse(m)) => {
                     use crossterm::event::{MouseButton, MouseEventKind};
                     match m.kind {
