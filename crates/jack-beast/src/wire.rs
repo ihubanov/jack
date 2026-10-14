@@ -80,12 +80,12 @@ pub const OBSERVED_TOP_K: u32 = 5;
 /// ("recallable, but it will not outrank checked knowledge") actually holds, and below checked
 /// knowledge (0.85–0.9 in the capture).
 pub const DEFAULT_UNGROUNDED_CONFIDENCE: f64 = 0.8;
-/// The SAGE node base URL is read from Jack's OWN env chain — `jack_config::SAGE_URL_KEYS`
-/// (`JACK_SAGE_URL`) through `jack_config::env_first_set`. There is deliberately **no** const here
-/// naming `SAGE_API_URL`: that is the name claude-local's `.env.profile` exports for its own node,
-/// and reading a vendor-shared name let another tool's profile silently redirect Jack's brain
-/// (#153 class 2; #207). The name lives in `jack-config`, the single source of truth for the
-/// `JACK_*` chains, so it cannot drift back.
+// The SAGE node base URL is read from Jack's OWN env chain — `jack_config::SAGE_URL_KEYS`
+// (`JACK_SAGE_URL`) through `jack_config::env_first_set`. There is deliberately no const here
+// naming `SAGE_API_URL`: that is the name claude-local's `.env.profile` exports for its own node,
+// and reading a vendor-shared name let another tool's profile silently redirect Jack's brain
+// (#153 class 2; #207). The name lives in `jack-config`, the single source of truth for the
+// `JACK_*` chains, so it cannot drift back.
 /// The env var naming the **embedding** endpoint base, when the embed service is reached directly.
 /// Issue #109 requires this dependency be declarable rather than a URL in code; if unset, the
 /// observed node `/v1/embed` path is used.
