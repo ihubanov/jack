@@ -199,6 +199,22 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
+    /// Append a tool result as a **multi-line** block (#189).
+    ///
+    /// The old renderer collapsed every result to `content.lines().next()` — a single bare line —
+    /// so a `Read` of a forty-line file showed only its first line (with its line-number gutter)
+    /// and the operator read a truncated inventory. Render the whole output, one `Line` per line
+    /// so embedded newlines survive (#186: a `Line` drops `\n`), with any `Read` gutter stripped so
+    /// the visible text is the file's content, not its line numbers.
+    fn push_tool_result(&self, content: &str) {
+        let mut lines = content.split('\n');
+        let first = lines.next().unwrap_or("");
+        self.push_line(format!("[tool result] {}", strip_read_gutter(first)));
+        for line in lines {
+            self.push_line(format!("  {}", strip_read_gutter(line)));
+        }
+    }
+
     fn set_status(&self, status: impl Into<String>) {
         *self.status.lock().unwrap() = status.into();
     }
@@ -351,13 +367,23 @@ impl TuiUi<CrosstermBackend<Stdout>> {
     }
 }
 
-/// A short single-line rendering of a tool outcome.
-fn summarize(outcome: &crate::ToolOutcome) -> String {
-    use crate::ToolOutcome;
-    match outcome {
-        ToolOutcome::Ok { content, .. } => content.lines().next().unwrap_or("").to_string(),
-        ToolOutcome::Error { message } => format!("error: {message}"),
-        ToolOutcome::Denied { reason } => format!("denied: {reason}"),
+/// Strip a `Read`-style line-number gutter — a leading run of spaces and digits followed by a tab
+/// (`"     1\tuse std;"` → `"use std;"`). Returns the line unchanged when there is no gutter, so a
+/// caller that feeds it ordinary content is never mangled (#189).
+fn strip_read_gutter(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    let digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > digits && i < bytes.len() && bytes[i] == b'\t' {
+        &line[i + 1..]
+    } else {
+        line
     }
 }
 
@@ -415,7 +441,15 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     _ => false,
                 };
                 if !rendered_patch {
-                    self.push_line(format!("[tool result] {}", summarize(&outcome)));
+                    match &outcome {
+                        crate::ToolOutcome::Ok { content, .. } => self.push_tool_result(content),
+                        crate::ToolOutcome::Error { message } => {
+                            self.push_line(format!("[tool result] error: {message}"));
+                        }
+                        crate::ToolOutcome::Denied { reason } => {
+                            self.push_line(format!("[tool result] denied: {reason}"));
+                        }
+                    }
                 }
             }
             UiEvent::Notice { message, .. } => self.push_line(format!("[note] {message}")),
@@ -842,6 +876,47 @@ mod tests {
         assert!(
             !text.contains("MARK_00"),
             "the view did not scroll — it is still top-anchored (#186):\n{text}"
+        );
+    }
+
+    // --- #189: a tool result renders WHOLE, not just its first line -----------------------------
+
+    /// #189: a tool result is rendered in full — every line, newlines preserved — not collapsed to
+    /// its first line, and the `Read` line-number gutter is stripped so the visible text is the
+    /// file's content rather than `     1\t…`.
+    #[tokio::test]
+    async fn a_tool_result_renders_every_line_and_strips_the_read_gutter() {
+        let ui = TuiUi::new(TestBackend::new(80, 16));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "r1".into(),
+            name: "Read".into(),
+            input: serde_json::json!({}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "r1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                // A Read-style body: a line-number gutter on every line; the buggy renderer showed
+                // only the first of these.
+                content: "     1\tfrom calc import add, subtract, multiply\n     2\t# TODO: fix me\n     3\tmultiply(2, 3)".into(),
+                data: None,
+            },
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("from calc import add"),
+            "the first line is missing:\n{text}"
+        );
+        assert!(
+            text.contains("multiply(2, 3)") && text.contains("TODO"),
+            "the tool result was truncated to its first line (#189):\n{text}"
+        );
+        assert!(
+            !text.contains("\t") && !text.contains("     1"),
+            "the Read line-number gutter was not stripped (#189):\n{text}"
         );
     }
 }
