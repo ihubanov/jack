@@ -357,8 +357,6 @@ fn debug_alone_writes_under_the_config_home() {
 #[test]
 fn s4_flags_are_visible_in_help() {
     // #166 (surface parity S4): all three flags must be on the `--help` surface — the
-fn s6_flags_are_visible_in_help() {
-    // #168 (surface parity S6): all three flags must be on the `--help` surface — the
     // surface-coverage gate reads `--help`, so their declared gap rows can be dropped.
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, Some(0));
@@ -366,9 +364,6 @@ fn s6_flags_are_visible_in_help() {
         "--include-hook-events",
         "--include-partial-messages",
         "--json-schema",
-        "--setting-sources",
-        "--strict-mcp-config",
-        "--messaging-socket-path",
     ] {
         assert!(stdout.contains(flag), "help must list {flag}: {stdout:?}");
     }
@@ -385,16 +380,6 @@ fn include_partial_messages_enforces_the_print_streamjson_guard() {
     assert_eq!(
         stderr,
         "Error: --include-partial-messages requires --print and --output-format=stream-json."
-fn setting_sources_validates_its_value() {
-    // #168: the reference VALIDATES `--setting-sources` — an unknown source is refused, exit 1,
-    // byte-exact stderr and empty stdout.
-    let (code, stdout, stderr) = run(&["--setting-sources", "bogus", "-p", "hi"]);
-    assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
-    assert_eq!(stdout, "");
-    assert_eq!(
-        stderr,
-        "Error processing --setting-sources: Invalid setting source: bogus. \
-         Valid options are: user, project, local\n"
     );
 }
 
@@ -430,6 +415,36 @@ fn json_schema_accepts_a_valid_schema() {
     let (_, _, stderr) = run(&["--json-schema", r#"{"type":"object"}"#, "--version"]);
     assert!(!stderr.contains("unknown option"), "{stderr:?}");
     assert!(!stderr.contains("not valid JSON"), "{stderr:?}");
+}
+
+#[test]
+fn s6_flags_are_visible_in_help() {
+    // #168 (surface parity S6): all three flags must be on the `--help` surface — the
+    // surface-coverage gate reads `--help`, so their declared gap rows can be dropped.
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    for flag in [
+        "--setting-sources",
+        "--strict-mcp-config",
+        "--messaging-socket-path",
+    ] {
+        assert!(stdout.contains(flag), "help must list {flag}: {stdout:?}");
+    }
+}
+#[test]
+fn setting_sources_validates_its_value() {
+    // #168: the reference VALIDATES `--setting-sources` — an unknown source is refused, exit 1,
+    // byte-exact stderr and empty stdout.
+    let (code, stdout, stderr) = run(&["--setting-sources", "bogus", "-p", "hi"]);
+    assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "Error processing --setting-sources: Invalid setting source: bogus. \
+         Valid options are: user, project, local\n"
+    );
+}
+#[test]
 fn setting_sources_accepts_valid_sources() {
     // Every observed VALID value parses (no refusal), including the duplicates and the empty list.
     for value in ["user", "project", "local", "user,project", "user,user", ""] {
@@ -441,7 +456,6 @@ fn setting_sources_accepts_valid_sources() {
         assert!(!stderr.contains("unknown option"), "{value:?}: {stderr:?}");
     }
 }
-
 #[test]
 fn setting_sources_takes_the_next_token_as_the_value() {
     // #168: the value is GREEDY — `--setting-sources -p hi` consumes `-p` as the value and then
@@ -455,7 +469,6 @@ fn setting_sources_takes_the_next_token_as_the_value() {
          Valid options are: user, project, local\n"
     );
 }
-
 #[test]
 fn messaging_socket_path_is_not_validated() {
     // #168: the observed ASYMMETRY — `--messaging-socket-path` takes a value and does NOT validate
@@ -468,7 +481,6 @@ fn messaging_socket_path_is_not_validated() {
     assert!(!stderr.contains("unknown option"), "{stderr:?}");
     assert!(!stderr.contains("Invalid"), "{stderr:?}");
 }
-
 #[test]
 fn strict_mcp_config_takes_no_value() {
     // #168: `--strict-mcp-config` is a boolean. The bare flag parses; the value-taking form is
@@ -482,7 +494,6 @@ fn strict_mcp_config_takes_no_value() {
         "a value must not be accepted for a boolean flag"
     );
 }
-
 #[test]
 fn setting_sources_selects_layers_for_dump_config() {
     // #168: the flag GATES which settings layers load. Author a user layer (k=from-user) and a
