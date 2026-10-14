@@ -188,6 +188,12 @@ struct Cli {
     #[arg(long = "json-schema", value_name = "schema")]
     json_schema: Option<String>,
 
+    /// Effort level for the current session (#167): `low`, `medium`, `high`, or `max`; default
+    /// `high`. An invalid value is a parser error (exit 1, the reference's `It must be one of:`
+    /// wording). The resolved level is sent to the provider as `output_config.effort`.
+    #[arg(long = "effort", value_name = "level")]
+    effort: Option<String>,
+
     /// Set a display name for this session (#142). It is the identity a workspace manager and
     /// the peer/task board address the session by: the discovery entry's `name`, and the sender
     /// name on a peer `SendMessage`. The reference's `-n` short alias is intentionally NOT added
@@ -276,6 +282,13 @@ struct Cli {
     /// Hidden — not part of the reference CLI surface.
     #[arg(long = "dump-system-prompt", hide = true)]
     dump_system_prompt: bool,
+
+    /// Jack's own test surface (#167): print the **resolved session effort level** (default
+    /// `high`) — the exact value the provider sends as `output_config.effort`. This is the
+    /// state surface the TUI reads back for its effort token. Hidden — not part of the reference
+    /// CLI surface.
+    #[arg(long = "dump-effort", hide = true)]
+    dump_effort: bool,
 
     /// Jack's own test surface (#175): render the **SAGE-backed task board** — ask SAGE
     /// (`sage_backlog`) for the tasks and account them per status. SAGE is authoritative
@@ -511,6 +524,17 @@ async fn run(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    // #167: `--effort` takes one of four levels. An invalid value is the reference's parser-style
+    // rejection (exit 1, `It must be one of:` — NOT commander's `Allowed choices are`).
+    if let Some(level) = &cli.effort {
+        if !is_valid_effort(level) {
+            eprintln!("{}", effort_error(level));
+            return ExitCode::from(1);
+        }
+    }
+
+    // #167: resolved ONCE so the dump surface and every turn path agree; default `high`.
+    let effort = resolved_effort(&cli);
 
     // #166 S4: `--include-partial-messages` guards on `--print` + `--output-format=stream-json`.
     // The sibling `--include-hook-events` enforces **no** prerequisite — the observed asymmetry
@@ -576,6 +600,9 @@ async fn run(cli: Cli) -> ExitCode {
     }
 
     // Hidden test-only surfaces (#56), siblings of `--invoke-tool`.
+    if cli.dump_effort {
+        return dump::dump_effort(&effort, cli.json);
+    }
     if let Some(key) = cli.dump_config.clone() {
         return dump::dump_config(&key, cli.settings.as_deref());
     }
@@ -719,6 +746,7 @@ async fn run(cli: Cli) -> ExitCode {
                     disallowed_tools: &cli.disallowed_tools,
                     json_schema: json_schema.clone(),
                     trust,
+                    effort: effort.as_str(),
                 },
             )
             .await;
@@ -762,6 +790,7 @@ async fn run(cli: Cli) -> ExitCode {
                 &cli.allowed_tools,
                 &cli.disallowed_tools,
                 trust,
+                effort.as_str(),
             )
             .await;
         }
@@ -802,6 +831,7 @@ async fn run(cli: Cli) -> ExitCode {
                 disallowed_tools: &cli.disallowed_tools,
                 json_schema,
                 trust,
+                effort: effort.as_str(),
             },
         )
         .await
@@ -903,6 +933,39 @@ fn system_override(cli: &Cli) -> Option<String> {
     cli.append_system_prompt
         .as_ref()
         .map(|append| format!("{}\n\n{}", jack_core::JACK_SYSTEM_PROMPT, append))
+}
+
+/// The four effort levels the pinned reference's `--effort` accepts (#167), read from its captured
+/// `--help` (`conformance/fixtures/core/cli-help.txt`): `(low, medium, high, max)`. `xhigh` is
+/// accepted by newer Claude Code builds but **not** by the pinned reference, so it is rejected.
+const EFFORT_LEVELS: [&str; 4] = ["low", "medium", "high", "max"];
+
+/// The reference's default effort level when `--effort` is absent (`high`; observed on the wire as
+/// `output_config.effort` and in the pinned TUI token `● high · /effort`).
+const DEFAULT_EFFORT: &str = "high";
+
+/// Whether `level` is one of the four accepted `--effort` levels (#167).
+fn is_valid_effort(level: &str) -> bool {
+    EFFORT_LEVELS.contains(&level)
+}
+
+/// The reference's exact rejection for an invalid `--effort` value (#167). The value-level parser
+/// uses the **`It must be one of:`** phrasing — *not* commander's `Allowed choices are` — and
+/// exits 1.
+fn effort_error(level: &str) -> String {
+    format!(
+        "error: option '--effort <level>' argument '{level}' is invalid. \
+         It must be one of: low, medium, high, max"
+    )
+}
+
+/// The resolved session effort level (#167): the (already validated) `--effort` value, else the
+/// default `high`. This is what the provider layer sends as `output_config.effort`. Validity is
+/// enforced in [`run`] before this is read.
+fn resolved_effort(cli: &Cli) -> String {
+    cli.effort
+        .clone()
+        .unwrap_or_else(|| DEFAULT_EFFORT.to_string())
 }
 
 /// Resolve the CLI's session flags into a [`SessionPlan`], applying the observed error contract
@@ -1079,6 +1142,7 @@ fn render_option(flag: &str) -> String {
         "--model" => "--model <model>".into(),
         "--output-format" => "--output-format <format>".into(),
         "--input-format" => "--input-format <format>".into(),
+        "--effort" => "--effort <level>".into(),
         other => other.to_string(),
     }
 }
@@ -1114,5 +1178,32 @@ mod resolve_model_tests {
         std::env::remove_var("CLAUDE_MODEL");
         std::env::remove_var("ANTHROPIC_MODEL");
         assert_eq!(resolve_model(None), "");
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::{effort_error, is_valid_effort, DEFAULT_EFFORT};
+
+    /// #167: exactly the four levels the pinned reference's `--help` lists are accepted.
+    #[test]
+    fn accepts_the_four_pinned_levels_and_rejects_others() {
+        for level in ["low", "medium", "high", "max"] {
+            assert!(is_valid_effort(level), "{level} must be accepted");
+        }
+        for level in ["xhigh", "bogus", "LOW", ""] {
+            assert!(!is_valid_effort(level), "{level} must be rejected");
+        }
+        assert_eq!(DEFAULT_EFFORT, "high");
+    }
+
+    /// #167: the rejection carries the reference's `It must be one of:` wording, not commander's.
+    #[test]
+    fn invalid_value_uses_the_reference_wording() {
+        assert_eq!(
+            effort_error("bogus"),
+            "error: option '--effort <level>' argument 'bogus' is invalid. \
+             It must be one of: low, medium, high, max"
+        );
     }
 }

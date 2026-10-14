@@ -64,8 +64,9 @@ pub struct WireRequest {
 ///
 /// `system` is emitted as a **list of text blocks**, not a bare string (§2). The
 /// reference-only gateway knobs (`thinking`, `context_management`, `reasoning_effort`,
-/// `chat_template_kwargs`, `output_config`, `metadata`) are not part of Jack's neutral
-/// request model and are not emitted.
+/// `chat_template_kwargs`, `metadata`) are not part of Jack's neutral request model and are not
+/// emitted. `output_config` **is** emitted now (#167) — `{effort: <level>}` — but only when the
+/// neutral request carries a resolved [`Request::effort`].
 pub fn encode_request(base_url: &str, request: &Request) -> WireRequest {
     let mut body = serde_json::Map::new();
     body.insert("model".into(), json!(request.model));
@@ -82,6 +83,13 @@ pub fn encode_request(base_url: &str, request: &Request) -> WireRequest {
     );
     body.insert("max_tokens".into(), json!(request.max_tokens));
     body.insert("stream".into(), json!(request.stream));
+    // #167: the resolved session effort level rides as `output_config: {effort: <level>}` — the
+    // reference's observed translation (provenance `docs/provenance/core/167-effort-flag.md`).
+    // `None` emits no `output_config`, keeping the neutral request model unchanged for callers
+    // that do not set an effort.
+    if let Some(effort) = &request.effort {
+        body.insert("output_config".into(), json!({ "effort": effort }));
+    }
 
     let mut headers = vec![
         ("content-type".into(), "application/json".into()),
@@ -511,6 +519,7 @@ mod tests {
             }],
             max_tokens: 32000,
             stream: true,
+            effort: None,
         };
         let wire = encode_request("http://127.0.0.1:8789", &request);
         assert_eq!(wire.method, "POST");
@@ -536,6 +545,25 @@ mod tests {
             json!({ "type": "text", "text": "hi" })
         );
         assert_eq!(body["tools"][0]["name"], "Bash");
+    }
+
+    #[test]
+    fn effort_rides_as_output_config_and_absent_by_default() {
+        // #167: a resolved effort level is emitted as `output_config: {effort: <level>}`; no effort
+        // means the key is absent (the neutral default). Mirrors the observed reference mapping.
+        let mut request = probe_request();
+        let without: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
+        assert!(
+            without.get("output_config").is_none(),
+            "no effort -> no output_config, got {}",
+            without["output_config"]
+        );
+
+        request.effort = Some("max".into());
+        let with: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
+        assert_eq!(with["output_config"], json!({ "effort": "max" }));
     }
 
     #[test]
@@ -572,6 +600,7 @@ mod tests {
             tools: vec![],
             max_tokens: 16,
             stream: true,
+            effort: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -611,6 +640,7 @@ mod tests {
             tools: vec![],
             max_tokens: 16,
             stream: true,
+            effort: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -649,6 +679,7 @@ mod tests {
             tools: vec![],
             max_tokens: 16,
             stream: true,
+            effort: None,
         };
         let mut stream = wire.stream(request).unwrap();
         let mut asm = TurnAssembler::new();
@@ -684,6 +715,7 @@ mod tests {
             tools: vec![],
             max_tokens: 16,
             stream: true,
+            effort: None,
         }
     }
 

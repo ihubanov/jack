@@ -205,6 +205,7 @@ pub async fn run_interactive(
     allowed_tools: &[String],
     disallowed_tools: &[String],
     trust: WorkspaceTrust,
+    effort: &str,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -295,6 +296,9 @@ pub async fn run_interactive(
         max_turns: 8,
         ..Default::default()
     };
+    // #167: the resolved `--effort` level (default `high`) rides to the provider as
+    // `output_config.effort` on the interactive path too — same value the TUI could read back.
+    agent_config.effort = Some(effort.to_string());
     // #155 S1: an explicit `--system-prompt` / `--append-system-prompt` REPLACES the default
     // identity prompt. Set the field ONLY when a flag was given — `AgentConfig::system == None`
     // means "send NO system block", which is not the same as keeping the default.

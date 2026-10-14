@@ -67,6 +67,10 @@ pub struct Launch<'a> {
     /// The **resolved** workspace trust (#188) — never a literal. `main` resolves it BEFORE any
     /// bypass flag is consulted; a child inherits the parent's value and has no path to `Trusted`.
     pub trust: WorkspaceTrust,
+    /// The **resolved** session effort level (#167): `low|medium|high|max`, default `high`.
+    /// Already validated in `main` (an invalid `--effort` was rejected there with exit 1), so this
+    /// is always one of the four accepted levels the provider sends as `output_config.effort`.
+    pub effort: &'a str,
 }
 
 /// Run one turn against the live gateway, printing its transcript.
@@ -90,6 +94,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         disallowed_tools,
         json_schema,
         trust,
+        effort,
         ..
     } = launch;
     let mut prep = match prepare(
@@ -102,6 +107,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         allowed_tools,
         disallowed_tools,
         trust,
+        effort,
     )
     .await
     {
@@ -199,6 +205,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         allowed_tools,
         disallowed_tools,
         trust,
+        effort,
         ..
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
@@ -213,6 +220,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         allowed_tools,
         disallowed_tools,
         trust,
+        effort,
     )
     .await
     {
@@ -425,6 +433,7 @@ async fn prepare(
     allowed_tools: &[String],
     disallowed_tools: &[String],
     trust: WorkspaceTrust,
+    effort: &str,
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
     // `Arc` (`AnthropicWire` is not `Clone`; see `subagents::shared_provider`). #181.
@@ -519,6 +528,9 @@ async fn prepare(
         max_turns: 8,
         ..Default::default()
     };
+    // #167: the resolved `--effort` level (default `high`) rides to the provider as
+    // `output_config.effort`. Already validated in `main`, so it is a real level.
+    agent_config.effort = Some(effort.to_string());
     // #155 S1: an explicit `--system-prompt` / `--append-system-prompt` REPLACES the default
     // identity prompt. We set the field ONLY when a flag was given — `AgentConfig::system == None`
     // means "send NO system block", which is not the same as keeping the default.

@@ -236,6 +236,7 @@ mod tests {
             tools: vec![],
             max_tokens: 16,
             stream: true,
+            effort: None,
         };
 
         // The returned stream polls the channel reader synchronously, so a runtime drives it.
@@ -276,6 +277,7 @@ mod tests {
             tools: vec![],
             max_tokens: 16,
             stream: true,
+            effort: None,
         };
         let err = match wire.stream(request) {
             Ok(_) => panic!("expected a setup error, got a stream"),
