@@ -495,12 +495,26 @@ impl Session {
         pred(self)
     }
 
+    /// THE shared deadline for **every** wait in this suite (#209). A fixed tick count measures the
+    /// MACHINE's speed, not Jack's behaviour: on a runner shared with up to a dozen MR pipelines any
+    /// short budget can trip, and each trip reads as a regression in whatever branch happened to be
+    /// building — which is how gate16 and gate18 flaked, twice, costing a bisect and a same-sha
+    /// retry to establish that nothing was broken.
+    ///
+    /// Wall-clock, sized against the **slowest observed case on a contended runner** — not the
+    /// median. Callers pass only the condition; the waiting is not a per-gate judgement. The
+    /// ASSERTION is what differs between gates, and it is unchanged.
+    fn wait_until<F: Fn(&Self) -> bool>(&self, pred: F) -> bool {
+        const PTY_DEADLINE_SECS: u64 = 60;
+        self.wait_for(PTY_DEADLINE_SECS, pred)
+    }
+
     /// Confirm the key reader is in raw mode by typing a byte and awaiting the echo. Without raw
     /// mode the pty's line discipline would turn `Ctrl-C` (0x03) into SIGINT, not a key event.
     fn expect_raw_mode(&self) {
         self.send(b"x");
         assert!(
-            self.wait_for(5, |s| s.composer_row().contains('x')),
+            self.wait_until(|s| s.composer_row().contains('x')),
             "raw mode was not active (no echo); composer row = {:?}",
             self.composer_row()
         );
@@ -539,7 +553,7 @@ fn boot_reply(reply: &str) -> Session {
     // The composer prompt `❯` — not the old `? for shortcuts` hint: #145 stopped drawing that hint
     // (it named a feature with no dispatch), so waiting on it would hang forever.
     assert!(
-        sess.wait_for(10, |s| s.composer_row_index().is_some()),
+        sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
@@ -564,7 +578,7 @@ fn gate1_typing_echoes_into_the_composer() {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert!(
-        sess.wait_for(4, |s| s.composer_row().contains("hello world")),
+        sess.wait_until(|s| s.composer_row().contains("hello world")),
         "typed characters were not echoed; composer row = {:?}",
         sess.composer_row()
     );
@@ -582,7 +596,7 @@ fn gate2_enters_and_leaves_the_alternate_screen() {
     sess.expect_raw_mode();
     sess.send(&[0x03]); // Ctrl-C → Quit → the Screen guard restores the terminal
     assert!(
-        sess.wait_for(6, |_s| contains(&sess.raw_bytes(), b"\x1b[?1049l")),
+        sess.wait_until(|_s| contains(&sess.raw_bytes(), b"\x1b[?1049l")),
         "no alternate-screen leave (ESC[?1049l) on exit"
     );
 }
@@ -605,7 +619,7 @@ fn gate3_erases_before_writing() {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert!(
-        sess.wait_for(4, |s| s.composer_row().contains("hello world")),
+        sess.wait_until(|s| s.composer_row().contains("hello world")),
         "precondition (echo) failed; composer row = {:?}",
         sess.composer_row()
     );
@@ -614,7 +628,7 @@ fn gate3_erases_before_writing() {
         std::thread::sleep(Duration::from_millis(30));
     }
     assert!(
-        sess.wait_for(4, |s| {
+        sess.wait_until(|s| {
             let r = s.composer_row();
             r.trim_end() == "\u{276f}" && !r.contains("hello") && !r.contains("world")
         }),
@@ -639,7 +653,7 @@ fn gate4_no_raw_stop_reason_spelling_is_drawn() {
                       // Wait for a genuinely completed turn (the attributed reply row), so the footer has
                       // actually been through `TurnFinished` — otherwise this is a vacuous pass.
     assert!(
-        sess.wait_for(25, |s| s.has_clean_reply()),
+        sess.wait_until(|s| s.has_clean_reply()),
         "the turn never completed:\n{}",
         sess.grid_text()
     );
@@ -731,7 +745,7 @@ fn gate7_assistant_reply_is_rendered() {
                       // to the residue of the line it overwrote. Assert a *clean* reply row — the reply present with
                       // nothing else on that row.
     assert!(
-        sess.wait_for(25, |s| s.has_clean_reply()),
+        sess.wait_until(|s| s.has_clean_reply()),
         "the assistant's reply did not render cleanly (residue on its row?); grid:\n{}",
         sess.grid_text()
     );
@@ -758,7 +772,7 @@ fn gate8_user_turn_is_attributed_before_the_reply() {
     let user_line = format!("{USER_LABEL}{MARKER}");
     let reply_line = format!("{ASSISTANT_LABEL}{MARKER}");
     assert!(
-        sess.wait_for(25, |s| {
+        sess.wait_until(|s| {
             let rows = s.grid_rows();
             rows.iter().any(|l| l.contains(&user_line))
                 && rows.iter().any(|l| l.contains(&reply_line))
@@ -786,7 +800,7 @@ fn gate9_cursor_is_shown_in_the_composer() {
     let _serial = pty_lock();
     let sess = boot();
     assert!(
-        sess.wait_for(6, |s| contains(&s.raw_bytes(), b"\x1b[?25h")),
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?25h")),
         "the cursor is never shown (no ESC[?25h) — nothing blinks in the composer"
     );
     let raw = sess.raw_bytes();
@@ -843,7 +857,7 @@ fn gate11_transcript_row_is_not_flanked_by_the_border() {
     sess.send(b"\r"); // submit
     let user_line = format!("{USER_LABEL}{MARKER}");
     assert!(
-        sess.wait_for(25, |s| s.grid_rows().iter().any(|l| l.contains(&user_line))),
+        sess.wait_until(|s| s.grid_rows().iter().any(|l| l.contains(&user_line))),
         "the transcript row never appeared; grid:\n{}",
         sess.grid_text()
     );
@@ -906,7 +920,7 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     );
     let sess = Session::start(&base, &temp_home());
     assert!(
-        sess.wait_for(10, |s| s.composer_row_index().is_some()),
+        sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
@@ -917,7 +931,7 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     // 1. The answer that follows the tool call renders, WITH its own `Jack:` attribution (before the
     //    fix it was appended to the `[tool result]` row and then scrolled off the top-anchored pane).
     assert!(
-        sess.wait_for(30, |s| s.has_row("Jack: FINAL_ANSWER_WWW")),
+        sess.wait_until(|s| s.has_row("Jack: FINAL_ANSWER_WWW")),
         "the turn's final answer never rendered with its own attribution (#186); grid:\n{}",
         sess.grid_text()
     );
@@ -969,7 +983,7 @@ fn gate13_assistant_markdown_renders_a_table_as_aligned_columns() {
 
     // The table's top-left corner must be drawn — the visible signal of a rendered table.
     assert!(
-        sess.wait_for(25, |s| s.grid_text().contains('\u{250c}')), // ┌
+        sess.wait_until(|s| s.grid_text().contains('\u{250c}')), // ┌
         "the markdown table was not rendered as a bordered table (#189); grid:\n{}",
         sess.grid_text()
     );
@@ -1004,7 +1018,7 @@ fn gate14_interleaved_text_and_table_render_in_order() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
     assert!(
-        sess.wait_for(25, |s| s.grid_text().contains("OUTRO_QQQ")),
+        sess.wait_until(|s| s.grid_text().contains("OUTRO_QQQ")),
         "the closing text after the table never rendered (#189); grid:\n{}",
         sess.grid_text()
     );
@@ -1047,7 +1061,7 @@ fn gate15_text_tool_text_render_in_order() {
     );
     let sess = Session::start(&base, &temp_home());
     assert!(
-        sess.wait_for(10, |s| s.composer_row_index().is_some()),
+        sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
         sess.grid_text()
     );
@@ -1055,7 +1069,7 @@ fn gate15_text_tool_text_render_in_order() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
     assert!(
-        sess.wait_for(30, |s| s.grid_text().contains("FINALMARK_BBB")),
+        sess.wait_until(|s| s.grid_text().contains("FINALMARK_BBB")),
         "the final text never rendered (#189); grid:\n{}",
         sess.grid_text()
     );
@@ -1093,7 +1107,7 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
     assert!(
-        sess.wait_for(25, |s| s.grid_text().contains("SCROLL_59")),
+        sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the tail never rendered:\n{}",
         sess.grid_text()
     );
@@ -1108,7 +1122,7 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        sess.wait_for(10, |s| s.grid_text().contains("SCROLL_00")),
+        sess.wait_until(|s| s.grid_text().contains("SCROLL_00")),
         "the mouse wheel did not scroll the transcript (#200):\n{}",
         sess.grid_text()
     );
@@ -1118,7 +1132,7 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        sess.wait_for(10, |s| s.grid_text().contains("SCROLL_59")),
+        sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the mouse wheel did not return to the tail (#200):\n{}",
         sess.grid_text()
     );
@@ -1159,7 +1173,7 @@ fn gate17_emits_exactly_1000_and_1006_no_motion_tracking() {
     sess.expect_raw_mode();
     sess.send(&[0x03]); // Ctrl-C → Quit → the Screen guard restores the terminal
     assert!(
-        sess.wait_for(6, |s| {
+        sess.wait_until(|s| {
             let r = s.raw_bytes();
             contains(&r, b"\x1b[?1000l") && contains(&r, b"\x1b[?1006l")
         }),
@@ -1188,7 +1202,7 @@ fn gate18_a_continued_session_renders_its_history() {
     {
         let sess = Session::start(&base, &home);
         assert!(
-            sess.wait_for(10, |s| s.composer_row_index().is_some()),
+            sess.wait_until(|s| s.composer_row_index().is_some()),
             "the composer never appeared (turn 1):\n{}",
             sess.grid_text()
         );
@@ -1198,7 +1212,7 @@ fn gate18_a_continued_session_renders_its_history() {
         }
         sess.send(b"\r");
         assert!(
-            sess.wait_for(20, |s| s.grid_text().contains("Jack: PRIORREPLY_ZZZ")),
+            sess.wait_until(|s| s.grid_text().contains("Jack: PRIORREPLY_ZZZ")),
             "turn 1's reply never rendered:\n{}",
             sess.grid_text()
         );
@@ -1207,12 +1221,12 @@ fn gate18_a_continued_session_renders_its_history() {
     // Turn 2: --continue in the SAME home — the prior turn must render.
     let sess = Session::start_with(&base, &home, &["--continue"]);
     assert!(
-        sess.wait_for(10, |s| s.composer_row_index().is_some()),
+        sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared (turn 2):\n{}",
         sess.grid_text()
     );
     assert!(
-        sess.wait_for(10, |s| s.grid_text().contains("PRIORMARK_123")),
+        sess.wait_until(|s| s.grid_text().contains("PRIORMARK_123")),
         "the restored USER turn did not render (#149):\n{}",
         sess.grid_text()
     );
@@ -1224,6 +1238,33 @@ fn gate18_a_continued_session_renders_its_history() {
     assert!(
         grid.contains("Jack: PRIORREPLY_ZZZ"),
         "the restored reply did not render (#149):\n{grid}"
+    );
+}
+
+/// The shared deadline (helper) behaves: a met condition returns true promptly, and an unmet one
+/// expires to FALSE on wall-clock — never a hang. #209.
+#[test]
+fn wait_until_meets_or_expires() {
+    let _serial = pty_lock();
+    let sess = boot();
+    let t = std::time::Instant::now();
+    assert!(sess.wait_until(|_| true), "a met condition returns true");
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "a met condition is prompt"
+    );
+    // A deliberately SHORT budget, to prove the deadline EXPIRES (not to size a condition wait) —
+    // named, so the #209 guard against bare fixed tick counts does not mistake it for a per-gate
+    // budget.
+    const EXPIRY_PROBE_SECS: u64 = 1;
+    let t = std::time::Instant::now();
+    assert!(
+        !sess.wait_for(EXPIRY_PROBE_SECS, |_| false),
+        "an unmet condition expires to false"
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(15),
+        "the deadline is wall-clock, not a hang"
     );
 }
 

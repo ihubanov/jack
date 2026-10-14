@@ -16,7 +16,7 @@ set -u
 CI="${1:-.gitlab-ci.yml}"
 SUITE="crates/jack-cli/tests/tui_pty.rs"
 # Bump this when a gate is added — and wire a job that NAMES the suite in the same change.
-EXPECTED_GATES=16
+EXPECTED_GATES=18
 
 fail=0
 
@@ -43,6 +43,18 @@ else
   else
     echo "OK: $n gate fn(s), matching EXPECTED_GATES."
   fi
+fi
+
+# (3) No fixed TICK COUNT may return (#209): every wait goes through the shared, documented
+#     deadline (`wait_until`). A per-gate integer measures the MACHINE's speed, not Jack's
+#     behaviour — that is what flaked gate16 and gate18 on a contended runner. A grep-level guard so
+#     the pattern cannot come back one gate at a time.
+if grep -qE 'wait_for\([0-9]' "$SUITE"; then
+  echo "RED: '$SUITE' still has a fixed-tick 'wait_for(<int>)' call site (#209) — use the shared deadline."
+  grep -nE 'wait_for\([0-9]' "$SUITE"
+  fail=1
+else
+  echo "OK: no fixed-tick wait_for call sites — all waits use the shared deadline."
 fi
 
 if [ "$fail" = 0 ]; then
