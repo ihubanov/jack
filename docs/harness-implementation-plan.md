@@ -141,12 +141,13 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | H-51 | Long-running server mode | B25 | H-06S | core | TODO | bearer token mandatory off-localhost |
 | H-52 | Conversation-engine terminal subtypes | B28 | H-07 | core | TODO | max-budget and structured-output-retry caps reachable |
 | H-53 | Rename the two colliding crates or the spec | Part D | — | architect | TODO | no reader can confuse board-reader with task-registry, or egress-sandbox with checker-sandbox |
+| H-54 | **Final A/B parity test: claude-local vs Jack** | — | all | TODO | the same A/B test that proved dynamic memories sound, re-run with Jack in place of claude-local, showing parity — **runner only, never the operator's laptop** |
 
 ---
 
 ## 4. Count at creation (2026-10-14)
 
-`DONE 0 / GATED 4 / in-flight 5 / not-started 58` — of which **14 are specs the operator owes**, and 44 are implementation items. The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
+`DONE 0 / GATED 4 / in-flight 5 / not-started 59` — of which **14 are specs the operator owes**, and 45 are implementation items (including the closing A/B parity test, H-54). The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
 
 **What the honest reading of that is:** of 44 implementation items, 29 are blocked behind either the judge (H-01) or the task registry (H-08) or a spec that does not exist yet. The two keystones plus the fourteen specs are therefore the whole critical path; everything else is downstream of them.
 
@@ -159,3 +160,29 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 - **Assert the mechanism, not the output.** The recurring lesson from this repository: assert the socket a read came from, the DEC mode set emitted, the exact auth header per adapter. An output-shaped assertion cannot tell a correct answer from a correct-looking one.
 - **A declared capability that does not exist is a defect**, not a stub. Two doc comments advertising `openai-compat` cost a day; the spec's own §19 is the honest way to record an absence.
 - **Status moves on evidence.** `GATED` is not `DONE`. A green MR pipeline is not a green main.
+
+---
+
+## 6. The acceptance test (H-54) — how "completely implemented" gets proven
+
+**The operator's requirement, in his words:** *"we did some A/B tests today with claude-local-dev session to prove that dynamic memories is sound and working solution, so at the end after we build all planned would be nice if we do the same A/B test with claude-local beast-sage/jack to prove it's all implemented as it was in claude-local"*.
+
+So the plan does not end at "every row DONE". It ends at a **measured parity claim**: the same A/B test that established dynamic memories as sound, re-run with Jack substituted for claude-local, showing Jack behaves as claude-local did.
+
+**Why this is the right closing gate.** Every other exit test in this register proves one behaviour in isolation. None of them proves the *system* works — and this repository's own history is a list of things that each passed their own gate and were still wrong together (two independently green branches making a red main; a board read that answered perfectly from the wrong store). An end-to-end A/B against the implementation we are porting from is the only exit test that can catch an integration-level divergence, and it is the only one whose result the operator can read directly.
+
+**Hard constraint, from a measured incident.** The dynamic-memory A/B harness (`run_session_virtual` / the `run_*.py` family) **executes test code locally and froze this laptop by swap-thrash on 2026-10-14**. It is not merely CPU-heavy; it took the machine out. Therefore:
+
+- H-54 runs **on the runner or another host. Never on the operator's laptop.** No exception for "just one arm" or "just a short run".
+- If the harness cannot be made to run on the runner, that is itself a work item to solve before H-54, not a reason to run it locally.
+- The fleet-wide interlock (`/tmp/jack-fleet/probe-run`) does **not** make this safe — it bounds concurrency and load, not memory, and swap-thrash is a memory failure.
+
+**What has to be settled before H-54 can be scheduled** (ask claude-local-dev, who owns the harness):
+
+1. What the A/B actually measures — the task set, the arms, the metric, and what counted as "sound" today.
+2. Where the harness lives and what it needs (model endpoint, store, embedding endpoint, fixtures).
+3. Whether the arms can be parameterised by harness-under-test, so Jack can be dropped in where claude-local sits rather than the test being rewritten.
+4. Its resource profile — the memory figure that caused the freeze — so the runner is sized for it.
+5. Whether the result is reproducible from a seed, because a parity claim resting on one noisy run is not a parity claim.
+
+**The claim H-54 is allowed to make.** Exactly what it measured, scoped to the task set and the arms it ran — never "Jack matches claude-local" in general. If it runs against a `.dirty` local build of claude-local, the claim says so in words, because a dirty tree can move between two captures an hour apart.
