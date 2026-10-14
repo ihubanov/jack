@@ -1,0 +1,40 @@
+===== RUN3 TOPK (raw cosine top-k, baseline) =====
+
+================ CONTEXT vs DYNAMIC-MEMORY — real-verified head-to-head ================
+seeds=[1, 2, 3]  k=5  recall_mode=topk(raw cosine)  threshold=0.475  ctx_budget=inf  model=nvidia/DeepSeek-V4.1-Flash-NVFP4
+
+noise |      APPLY green (verified)      |     mean prompt tokens (apply)    | mem/ctx
+      |  baseline   context    memory   |   context        memory           | tok ratio
+------+----------------------------------+-----------------------------------+----------
+  500 |  0.00       0.93       0.86     |     21927           356        |  0.02x  
+ 1000 |  0.00       0.88       0.79     |     43588           357        |  0.01x  
+
+[context truncation] apply/compose prompts that had to drop oldest KB to fit budget = 0
+[memory retrieval]   wrong-top (relevant recipe not ranked #1) = 18/84; recalled-right-but-red (model exec noise) = 15/84
+
+  => VERDICT:
+     context still >= memory on green at every noise level tested (up to 1000). Memory's only win so far is TOKENS (357 vs 43588 at noise 1000 = 0.01x). To make memory WIN on green, push noise higher or set --ctx-budget to force overflow.
+
+[done in 1189s; trace -> scratchpad/dynmem-harness/ctxmem_results/run3_topk_trace.jsonl]
+TOPK_EXIT=0
+===== RUN3 HUNCH (real hunch-public library, same main model, deliberate) =====
+
+================ CONTEXT vs DYNAMIC-MEMORY — real-verified head-to-head ================
+seeds=[1, 2, 3]  k=5  recall_mode=hunch(cand_n=20, p_yes>=0.5, judge=SAME main model)  threshold=0.475  ctx_budget=inf  model=nvidia/DeepSeek-V4.1-Flash-NVFP4
+
+noise |      APPLY green (verified)      |     mean prompt tokens (apply)    | mem/ctx
+      |  baseline   context    memory   |   context        memory           | tok ratio
+------+----------------------------------+-----------------------------------+----------
+  500 |  0.00       0.88       0.86     |     21927           180        |  0.01x  
+ 1000 |  0.00       0.88       0.86     |     43588           181        |  0.00x  
+
+[context truncation] apply/compose prompts that had to drop oldest KB to fit budget = 0
+[memory retrieval]   wrong-top (relevant recipe not ranked #1) = 0/84; recalled-right-but-red (model exec noise) = 6/84
+[hunch selection]    true recipe in cosine pool = 66/72; Hunch injected the true recipe = 0/72; Hunch false-negatives (in pool, rejected) = 66/72
+
+  => VERDICT:
+     context still >= memory on green at every noise level tested (up to 1000). Memory's only win so far is TOKENS (181 vs 43588 at noise 1000 = 0.00x). To make memory WIN on green, push noise higher or set --ctx-budget to force overflow.
+
+[done in 1828s; trace -> scratchpad/dynmem-harness/ctxmem_results/run3_hunch_trace.jsonl]
+HUNCH_EXIT=0
+===== RUN3 DONE =====

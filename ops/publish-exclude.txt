@@ -40,3 +40,4 @@ ops/publish-gate.sh
 ops/publish-export.sh
 ops/publish-push.sh
 ops/publish-sync.sh
+conformance/ab/dynmem/**
