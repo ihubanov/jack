@@ -481,10 +481,7 @@ fn render_table(rows: &[Vec<String>]) -> Vec<Line<'static>> {
     }
     let mut out = Vec::new();
     out.push(Line::from(table_rule(
-        &widths,
-        '\u{250c}',
-        '\u{252c}',
-        '\u{2510}',
+        &widths, '\u{250c}', '\u{252c}', '\u{2510}',
     )));
     for (ri, row) in rows.iter().enumerate() {
         let mut cells: Vec<String> = Vec::with_capacity(cols);
@@ -499,18 +496,12 @@ fn render_table(rows: &[Vec<String>]) -> Vec<Line<'static>> {
         )));
         if ri == 0 {
             out.push(Line::from(table_rule(
-                &widths,
-                '\u{251c}',
-                '\u{253c}',
-                '\u{2524}',
+                &widths, '\u{251c}', '\u{253c}', '\u{2524}',
             )));
         }
     }
     out.push(Line::from(table_rule(
-        &widths,
-        '\u{2514}',
-        '\u{2534}',
-        '\u{2518}',
+        &widths, '\u{2514}', '\u{2534}', '\u{2518}',
     )));
     out
 }
