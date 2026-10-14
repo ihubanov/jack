@@ -922,6 +922,140 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     );
 }
 
+/// GATE 13 (#189) — assistant markdown is RENDERED, not drawn as source.
+///
+/// The operator, reading the installed binary, saw literal `|`/`*`: a GFM pipe table was drawn
+/// verbatim (raw `| File | Description |` rows) and emphasis as asterisks. The reference renders
+/// tables as **aligned, bordered columns** (observed from an execution of the reference — the
+/// operator's side-by-side run; the exact glyphs here are Jack's own choice, the *shape* is the
+/// observed axis). This drives the shipped binary under a pty with a table-plus-emphasis turn and
+/// asserts the rendered grid: the raw source must NOT survive, and the table must be drawn as
+/// bordered columns. Shown **failing first** on the pre-renderer binary (the raw pipe row appears).
+///
+/// **Non-coverage:** this does not prove pixel parity in every terminal emulator, nor full
+/// CommonMark coverage (only the constructs seen in the report: pipe tables, emphasis).
+#[test]
+fn gate13_assistant_markdown_renders_a_table_as_aligned_columns() {
+    let _serial = pty_lock();
+    const TABLE: &str = "Here is the inventory:\n\n\
+        | File | Description |\n\
+        |---|---|\n\
+        | README.md | the readme |\n\
+        | calc.py | has a bug |\n\n\
+        That is **all** of it.";
+    let sess = boot_reply(TABLE);
+    sess.send(b"inventory");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // The table's top-left corner must be drawn — the visible signal of a rendered table.
+    assert!(
+        sess.wait_for(25, |s| s.grid_text().contains('\u{250c}')), // ┌
+        "the markdown table was not rendered as a bordered table (#189); grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    // The RAW markdown source must not survive — an unrendered pipe row is the defect.
+    assert!(
+        !grid.contains("| File | Description |"),
+        "the markdown source was drawn verbatim — no markdown rendering (#189):\n{grid}"
+    );
+    // The table is drawn with a column separator and its cells appear.
+    assert!(
+        grid.contains('\u{2502}') && grid.contains("README.md") && grid.contains("calc.py"),
+        "the table columns/cells were not drawn (#189):\n{grid}"
+    );
+}
+
+/// GATE 14 (#189) — interleaved plain text and a table in ONE turn all render, in order.
+///
+/// The buffer-and-flush renderer made this risky: it held plain text back until a structure
+/// boundary. Assert the streamed sentences and the aligned table are all present and in that
+/// vertical order — the case a message-end flush gets wrong.
+#[test]
+fn gate14_interleaved_text_and_table_render_in_order() {
+    let _serial = pty_lock();
+    const TURN: &str = "INTRO_ZZZ before the table.\n\n\
+        | A | B |\n\
+        |---|---|\n\
+        | a1 | b1 |\n\n\
+        OUTRO_QQQ after the table.";
+    let sess = boot_reply(TURN);
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_for(25, |s| s.grid_text().contains("OUTRO_QQQ")),
+        "the closing text after the table never rendered (#189); grid:\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let intro = rows.iter().position(|l| l.contains("INTRO_ZZZ"));
+    let table = rows.iter().position(|l| l.contains('\u{250c}')); // ┌
+    let outro = rows.iter().position(|l| l.contains("OUTRO_QQQ"));
+    assert!(
+        intro.is_some() && table.is_some() && outro.is_some(),
+        "intro/table/outro not all present (#189):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        intro < table && table < outro,
+        "text and table did not render in order (intro {intro:?}, table {table:?}, outro {outro:?}):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        rows.iter().any(|l| l.contains("a1")),
+        "a table cell is missing (#189):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 15 (#189) — a turn shaped text → tool call → text renders all three, IN ORDER.
+///
+/// A message block owns only its OWN lines: re-rendering it must not reclaim lines belonging to
+/// another block. The "truncate back to the message start and re-render" renderer erased the
+/// tool-call line between the two text messages. Assert the first text, the tool-call line and the
+/// final text are all present and in that vertical order on the final screen.
+#[test]
+fn gate15_text_tool_text_render_in_order() {
+    let _serial = pty_lock();
+    let base = serve_turn_shape(
+        "FIRSTMARK_AAA\n",
+        "call_189",
+        "Bash",
+        "{\"command\":\"echo TTMARK\"}",
+        "FINALMARK_BBB",
+    );
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_for(10, |s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_for(30, |s| s.grid_text().contains("FINALMARK_BBB")),
+        "the final text never rendered (#189); grid:\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let first = rows.iter().position(|l| l.contains("Jack: FIRSTMARK_AAA"));
+    let tool = rows.iter().position(|l| l.contains("[tool] Bash"));
+    let last = rows.iter().position(|l| l.contains("Jack: FINALMARK_BBB"));
+    assert!(
+        first.is_some() && tool.is_some() && last.is_some(),
+        "the three blocks are not all present (first {first:?}, tool {tool:?}, final {last:?}):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        first < tool && tool < last,
+        "text / tool / text did not render in order:\n{}",
+        sess.grid_text()
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
