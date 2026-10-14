@@ -349,8 +349,11 @@ async fn run(cli: Cli) -> ExitCode {
     // `--debug-file` (append mode) wins; `--debug` alone writes under the config home. A path whose
     // directory does not exist is a startup failure — the reference's observed uncaught-ENOENT
     // crash, reproduced here as exit 1 with the path named (Jack's own error style, not a stack).
-    if let Some(path) = debug::sink(cli.debug.as_deref(), cli.debug_file.as_deref(), &config_home())
-    {
+    if let Some(path) = debug::sink(
+        cli.debug.as_deref(),
+        cli.debug_file.as_deref(),
+        &config_home(),
+    ) {
         // Jack's OWN default sink lives under the config home; create its parent. A user-supplied
         // `--debug-file` path is taken as given — the reference creates no parents (#165).
         let parent = if cli.debug_file.is_none() {

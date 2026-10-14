@@ -17,10 +17,7 @@ fn scratch(name: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "jack-cli-{name}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("jack-cli-{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -190,7 +187,10 @@ fn debug_flags_are_accepted_and_visible_in_help() {
     }
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, Some(0));
-    assert!(stdout.contains("--debug"), "help must list --debug: {stdout:?}");
+    assert!(
+        stdout.contains("--debug"),
+        "help must list --debug: {stdout:?}"
+    );
     assert!(
         stdout.contains("--debug-file"),
         "help must list --debug-file: {stdout:?}"

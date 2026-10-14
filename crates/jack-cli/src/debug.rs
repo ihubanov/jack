@@ -92,17 +92,18 @@ mod tests {
     fn debug_file_wins_and_is_used_verbatim() {
         let home = Path::new("/cfg");
         let path = Path::new("/tmp/some/x.log");
-        assert_eq!(
-            sink(Some("api"), Some(path), home).as_deref(),
-            Some(path)
-        );
+        assert_eq!(sink(Some("api"), Some(path), home).as_deref(), Some(path));
     }
 
     #[test]
     fn debug_alone_writes_under_the_config_home() {
         let home = Path::new("/cfg");
         let got = sink(Some(""), None, home).expect("debug on -> a sink");
-        assert_eq!(got, home.join("debug").join(format!("jack-{}.txt", std::process::id())));
+        assert_eq!(
+            got,
+            home.join("debug")
+                .join(format!("jack-{}.txt", std::process::id()))
+        );
     }
 
     #[test]
