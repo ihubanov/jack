@@ -329,6 +329,18 @@ def run_self_test() -> int:
     expect_fail(lambda: assert_endpoint_reachable(f"http://{live_host}:{live_port}", timeout=2),
                 "a SET-but-UNREACHABLE endpoint is rejected (A0)")
 
+    # 3d. Model pre-flight (A0, the #193 lesson): A0 pre-flighted the endpoint but NOT the model,
+    # so a gate run with JACK_MODEL unset reported an A5 nonce failure against a GOOD artifact. A0
+    # must now require a resolvable model and NAME JACK_MODEL when there is none.
+    expect_fail(lambda: resolve_model({}), "an UNSET model is rejected (A0)")
+    # The DISCRIMINATOR: the DELETED vendor name (#153 removed ANTHROPIC_MODEL) must NOT satisfy
+    # the model -- a positive-only control over the stale name would prove nothing.
+    expect_fail(lambda: resolve_model({"ANTHROPIC_MODEL": "stale-model"}),
+                "the DELETED ANTHROPIC_MODEL does NOT satisfy the model (must block)")
+    mvar, mname = resolve_model({"JACK_MODEL": "glm-4.5"})
+    check(mvar == "JACK_MODEL" and mname == "glm-4.5",
+          "the model resolves from JACK_MODEL (the name the binary reads)")
+
     # 4. Artifact validation: the non-vacuity core -- empty/absent MUST fail.
     with tempfile.TemporaryDirectory() as td:
         d = Path(td)
@@ -441,6 +453,30 @@ def resolve_endpoint(env: dict | None = None) -> tuple[str, str]:
         "no model endpoint: set M8_GATEWAY_URL or JACK_BASE_URL to the gateway base URL. "
         "Refusing to run a turn against an unset endpoint -- that would be a silent no-op, not a "
         "PASS"
+    )
+
+
+# JACK_MODEL is the name the BINARY actually reads (#153): `config::MODEL_KEYS = ["JACK_MODEL"]`,
+# the ANTHROPIC_*/CLAUDE_* fallbacks were deleted. A0 asserted the endpoint but NOT the model, so a
+# gate run with JACK_MODEL unset sent the container's turn out with no model; the stream came back
+# with zero content blocks and (pre-#193) jack still exited 0, so the gate reported an A5 nonce
+# failure against a GOOD artifact -- pointing at the artifact instead of the caller. Requiring a
+# resolvable model here names JACK_MODEL BEFORE the container ever runs.
+MODEL_VARS = ("JACK_MODEL",)
+
+
+def resolve_model(env: dict | None = None) -> tuple[str, str]:
+    """Return (var_name, model) for the turn's model, or FAIL if none is resolvable."""
+    env = os.environ if env is None else env
+    for var in MODEL_VARS:
+        val = str(env.get(var, "")).strip()
+        if val:
+            return var, val
+    raise GateFail(
+        "no model: set JACK_MODEL to the model the gateway serves. Refusing to run a turn with no "
+        "model configured -- the request would carry no usable model and the turn would come back "
+        "with zero content blocks (#193), which reads as an A5 failure against the ARTIFACT "
+        "instead of naming the missing model here"
     )
 
 
@@ -635,11 +671,14 @@ def _execute_gate(args: argparse.Namespace, artifact: Path, gateway: str, scratc
 
 
 def run_live(args: argparse.Namespace) -> int:
-    # A0: the endpoint must be SET and REACHABLE before we run anything. A blank or dead
-    # endpoint is a hard FAIL -- never a run that silently does nothing and looks fine.
+    # A0: the endpoint must be SET and REACHABLE, and a model must be RESOLVABLE, before we run
+    # anything. A blank/dead endpoint or an unset model is a hard FAIL -- never a run that
+    # silently does nothing and looks fine (#106, #193).
     endpoint_var, gateway = resolve_endpoint()
     host, port = assert_endpoint_reachable(gateway)
+    model_var, model = resolve_model()
     print(f"endpoint: {gateway} (from {endpoint_var}) reachable at {host}:{port}")
+    print(f"model:    {model} (from {model_var})")
     scratch = Path(tempfile.mkdtemp(prefix="m8-gate-"))
     try:
         artifact = resolve_artifact(args, scratch)
