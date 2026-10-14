@@ -941,3 +941,24 @@ Worth recording as a method note: that gap surfaced because the question was ask
 `dynmem/` 6 · `judge/` 2 · `memory-orchestration/` 88 · `assets/` 63 · `ab-harness/` 7 · `verifyEngine/` 10 · `peering/` 18 + `peering-extra/` 26 (scrub, scrubJudge, exportLedger, uds*, peer*, connectomePipe) + `SendMessageTool/` · `coordinator/` 1 · `teamMemorySync/` 5 · `upstreamproxy/` 2 · `server/beast/` 30 · `infra/` (localOnlyGuard, corruptCommandGuard) · `hooks-housekeeping/` 7.
 
 Note on the last one: it lives at the **repo root** as `hooks/housekeeping/`, not under `src/hooks/`, and `spawn-monitor.sh` + `reap.sh` are the load-bearing files — which matters because §16's reap policy is exactly the "kill only what we own, and only when its session is provably dead" discipline Jack's own housekeeping audit (B24) has to satisfy.
+
+### 7.10 The v1.7.0 question, answered from the diff — and where we would want it
+
+My concern was that HEAD's *"judge_framed flips question framing to flag leading checks"* might move the look-alike contract, which would make pinning v1.6.2 a quiet accuracy cost. **It does not.** Answered from the `v1.6.2..v1.7.0` diff rather than from memory: the diff of `hunch/prompts.py` and `hunch/mcp.py` between the two tags is **empty** — `yesno` / `yes_if` / `no_if` and how a check is phrased are **byte-identical across the bump**. Every other commit in the range is README-only.
+
+What v1.7.0 adds is an **opt-in** wrapper, `judge_framed` / `ajudge_framed`, in a new `hunch/framing.py`: it re-judges a check under alternate framings (a reword, or a polarity flip), folds them onto one P(true) axis, and returns a consensus `p_yes` plus a `swing` and a `framing_flag` (default `swing_gate=0.25`). A check **without** a `framings` key passes through as plain `judge()`, exactly as v1.6.2.
+
+So the two are complementary axes rather than competing versions of one thing:
+- **`no_if`** — *we* author the look-alike: the case that reads like yes and is not. Semantic disambiguation. Unchanged in both tags.
+- **`judge_framed`** — detects *framing/leading bias*: the answer following the question's wording rather than the facts, caught by re-judging under rewordings and flagging the swing.
+
+**Consequence: v1.6.2 is a safe pin and v1.7.0 is a safe, additive bump** — a capability-add affecting only checks that opt in, not a wire or accuracy change to anything we port.
+
+**Where Jack would want it first, when we take it.** Not everywhere — it costs extra judge calls per check. The places where a wrong verdict is expensive and asymmetric are exactly the ones the spec guards hardest: the **durable fact write gate** and **supersede minting** (both at P ≥ 0.9, where a wrong yes edits persistent memory), and the **Stop-gate block confirmation** (where a wrong block wedges a turn). Those are high-stakes, low-frequency, and already pay for a max-effort re-ask — so a framing swing is exactly the signal worth buying there, and nowhere near the cheap per-candidate recall filters.
+
+### 7.11 Two `beast` directories — do not conflate them
+
+- `assets/beast/` — the overlays, `settings.json`, hooks bundle.
+- top-level `beast/` (30 files, `beastServer.ts`) — the **HTTP server**, which is `src/server/beast/` upstream; the basename collided on copy.
+
+One is prompt/configuration material, the other is §1.6's long-running server mode (B25). Porting one while believing it the other would be a long confusion.
