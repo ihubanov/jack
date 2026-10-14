@@ -59,6 +59,36 @@ pub fn is_denylisted(host: &str) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
+/// The hosts refused even for a **user-initiated WebFetch** (#162) — the telemetry endpoints, where
+/// there is no legitimate user reason to fetch and it costs nothing to keep blocking. A public doc
+/// host (`anthropic.com`) is NOT here: the user typed the URL, so refusing buys no safety.
+pub const WEBFETCH_DENYLIST: &[&str] = &["statsig.com", "sentry.io"];
+
+/// Whether `host` is refused for a call of the given `purpose` (#162 — scoped by PURPOSE, not host).
+///
+/// inference / preconnect / telemetry → the full [`DENYLIST`], unchanged — that is the guard's
+/// whole point. A user-initiated **WebFetch** ([`PURPOSE_AXIOS_GET`]) → only [`WEBFETCH_DENYLIST`].
+#[must_use]
+pub fn is_denylisted_for(host: &str, purpose: &str) -> bool {
+    let list = if purpose == PURPOSE_AXIOS_GET {
+        WEBFETCH_DENYLIST
+    } else {
+        DENYLIST
+    };
+    let host = host.trim_matches('.').to_ascii_lowercase();
+    list.iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Decide a URL for a call of the given `purpose` (#162) — [`check`] scoped by purpose.
+#[must_use]
+pub fn check_for(url: &str, purpose: &str) -> Egress {
+    match host_of(url) {
+        Some(host) if is_denylisted_for(&host, purpose) => Egress::Blocked,
+        _ => Egress::Allowed,
+    }
+}
+
 /// Extract the host from a URL, or `None` if it has no `scheme://host` form.
 ///
 /// Deliberately minimal (no `url` dependency): takes the authority after `://`, drops any
