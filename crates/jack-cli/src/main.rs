@@ -330,7 +330,11 @@ struct Cli {
     /// `-p` as a source), so `allow_hyphen_values` reproduces the greedy-value contract. The
     /// selection gates which settings layers the config surfaces read; the whole list is accepted
     /// when empty (the observed `--setting-sources "" -p hi` runs).
-    #[arg(long = "setting-sources", value_name = "sources", allow_hyphen_values = true)]
+    #[arg(
+        long = "setting-sources",
+        value_name = "sources",
+        allow_hyphen_values = true
+    )]
     setting_sources: Option<String>,
 
     /// Only use MCP servers from `--mcp-config`, ignoring all other MCP configurations (#168,
@@ -672,7 +676,11 @@ async fn run(cli: Cli) -> ExitCode {
         return dump::dump_effort(&effort, cli.json);
     }
     if let Some(key) = cli.dump_config.clone() {
-        return dump::dump_config(&key, cli.settings.as_deref(), cli.setting_sources.as_deref());
+        return dump::dump_config(
+            &key,
+            cli.settings.as_deref(),
+            cli.setting_sources.as_deref(),
+        );
     }
     if cli.dump_mcp {
         return dump::dump_mcp(cli.json, cli.mcp_config.as_deref(), cli.strict_mcp_config);

@@ -476,7 +476,11 @@ fn strict_mcp_config_takes_no_value() {
     let (_, _, stderr) = run(&["--strict-mcp-config", "--version"]);
     assert!(!stderr.contains("unknown option"), "{stderr:?}");
     let (code, _, _) = run(&["--strict-mcp-config=bogus", "--version"]);
-    assert_ne!(code, Some(0), "a value must not be accepted for a boolean flag");
+    assert_ne!(
+        code,
+        Some(0),
+        "a value must not be accepted for a boolean flag"
+    );
 }
 
 #[test]
@@ -506,11 +510,19 @@ fn setting_sources_selects_layers_for_dump_config() {
 
     let (code, stdout) = dump(&["--dump-config", "k"]);
     assert_eq!(code, Some(0), "{stdout:?}");
-    assert_eq!(stdout.trim(), "from-project", "default: project outranks user");
+    assert_eq!(
+        stdout.trim(),
+        "from-project",
+        "default: project outranks user"
+    );
 
     let (code, stdout) = dump(&["--setting-sources", "user", "--dump-config", "k"]);
     assert_eq!(code, Some(0), "{stdout:?}");
-    assert_eq!(stdout.trim(), "from-user", "--setting-sources user drops the project layer");
+    assert_eq!(
+        stdout.trim(),
+        "from-user",
+        "--setting-sources user drops the project layer"
+    );
 
     let (code, _) = dump(&["--setting-sources", "local", "--dump-config", "k"]);
     assert_eq!(code, Some(2), "no selected layer carries the key");
