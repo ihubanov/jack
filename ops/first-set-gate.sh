@@ -51,18 +51,25 @@ run_live() {
   fi
   echo "first-set gate --live ($BIN): dead-port resolution probes (no gateway needed)"
   local fails=0
+  # The MODEL is held constant across every probe (#193). This gate measures ONE axis — which
+  # environment variable supplies the base URL — and #193 added an earlier refusal for an unset
+  # model, which fires as soon as a base URL resolves. Leaving the model unset made probes 1 and 3
+  # report "no model set" instead of naming the dead port, so the gate was measuring the refusal
+  # order rather than endpoint resolution. A probe that does not hold its other inputs constant
+  # stops testing what it is named after. The value is never requested: every port below is dead.
+  local M=JACK_MODEL=first-set-gate-probe-model
   probe "only JACK_BASE_URL → targets it" \
     ":53991/v1/messages" "" \
-    -u ANTHROPIC_BASE_URL -u CLAUDE_BASE_URL JACK_BASE_URL=http://127.0.0.1:53991 || fails=$((fails+1))
+    -u ANTHROPIC_BASE_URL -u CLAUDE_BASE_URL "$M" JACK_BASE_URL=http://127.0.0.1:53991 || fails=$((fails+1))
   probe "only ANTHROPIC_BASE_URL → NOT resolved (legacy removed)" \
     "no base URL set" ":53992/" \
-    -u JACK_BASE_URL -u CLAUDE_BASE_URL ANTHROPIC_BASE_URL=http://127.0.0.1:53992 || fails=$((fails+1))
+    -u JACK_BASE_URL -u CLAUDE_BASE_URL "$M" ANTHROPIC_BASE_URL=http://127.0.0.1:53992 || fails=$((fails+1))
   probe "JACK_BASE_URL wins over ANTHROPIC_BASE_URL" \
     ":53993/v1/messages" ":53994/" \
-    -u CLAUDE_BASE_URL JACK_BASE_URL=http://127.0.0.1:53993 ANTHROPIC_BASE_URL=http://127.0.0.1:53994 || fails=$((fails+1))
+    -u CLAUDE_BASE_URL "$M" JACK_BASE_URL=http://127.0.0.1:53993 ANTHROPIC_BASE_URL=http://127.0.0.1:53994 || fails=$((fails+1))
   probe "none set → names JACK_BASE_URL" \
     "no base URL set" "" \
-    -u JACK_BASE_URL -u CLAUDE_BASE_URL -u ANTHROPIC_BASE_URL || fails=$((fails+1))
+    -u JACK_BASE_URL -u CLAUDE_BASE_URL -u ANTHROPIC_BASE_URL "$M" || fails=$((fails+1))
   [ "$fails" -eq 0 ] || return 1
   echo "first-set gate --live: all probes ok."
 }
