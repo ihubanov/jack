@@ -6,12 +6,8 @@
 # wrote the reason down. That is what this file is for.
 #
 # An entry with no reason FAILS the check: this list must not become a place to silence things.
-# It is visible debt and the count can only go down. Every entry below is UNCLASSIFIED — added
-# by #203 so the check could be widened without turning main red, and each needs its owner to
-# either wire it or replace the TODO with a real reason.
-ops/ip-provenance-gate.sh         # TODO(#203) unclassified — owner to wire or justify
-ops/m3-mcp-gate.sh                # TODO(#203) unclassified — owner to wire or justify
-ops/skills-advertised-gate.sh     # TODO(#203) unclassified — owner to wire or justify
-ops/surface-coverage-gate.sh      # TODO(#203) unclassified — jack-core is folding the sweep into it
-ops/vendor-voice-gate.sh          # TODO(#203) unclassified — owner to wire or justify
-ops/workspace-trust-gate.sh       # TODO(#203) unclassified — the #188 gate, never executed
+# It is visible debt and the count can only go down. #203 opened with SIX entries, all of them
+# "unclassified"; five are gone because they were WIRED (four CI jobs over the shipped artifact,
+# and ops/ip-provenance-gate.sh resolved as a thin alias of a target CI already runs), not
+# because the reason got easier to write. One is left, and it names a measured obstacle.
+ops/m3-mcp-gate.sh                # needs the LIVE gateway (JACK_BASE_URL + JACK_MODEL) and npx; the shared runner gets 403 from the endpoint (#198). Hand-run for M3 evidence.

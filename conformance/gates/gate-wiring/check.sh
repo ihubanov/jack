@@ -76,6 +76,11 @@ _scan() {
             unref=$((unref + 1))
         fi
     done
+    # A thin alias's target, from its `exec` line only (a mention in a comment is not wiring).
+    _alias_target() {
+        grep -E '^[[:space:]]*exec[[:space:]]' "$1" 2>/dev/null \
+            | grep -oE 'conformance/gates/[A-Za-z0-9_.-]+' | head -1 | sed 's|^conformance/||'
+    }
     # #203: ops/*gate* scripts are gates too.
     for f in "$root"/ops/*gate*.sh "$root"/ops/*gate*.py; do
         [ -e "$f" ] || continue
@@ -83,6 +88,14 @@ _scan() {
         found=$((found + 1))
         if grep -q "$(basename "$f")" "$ci"; then
             echo "  ok        $rel is run by $CI_REL"
+        elif tgt="$(_alias_target "$f")" && [ -n "$tgt" ] && grep -q "$tgt" "$ci"; then
+            # A THIN ALIAS is wired through its target. `ops/ip-provenance-gate.sh` is one line —
+            # `exec bash <root>/conformance/gates/ip-provenance/run.sh "$@"` — and CI runs that
+            # target under its canonical path. Calling it UNWIRED would be false, and declaring it
+            # manual-only would be worse: it would record a hand-run gate that CI runs every push.
+            # Only an `exec` line counts, and the TARGET must itself be wired — an alias of an
+            # unwired gate stays RED (self-test case (k)), so this cannot launder one.
+            echo "  alias     $rel execs $tgt, which $CI_REL runs"
         else
             _declared "$rel"; case $? in
                 0) echo "  manual    $rel is declared manual-only (with a reason)" ;;
@@ -154,8 +167,24 @@ _self_test() {
     printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/i/.gitlab-ci.yml"
     printf 'ops/orphan-gate.sh\n' > "$tmp/i/conformance/gates/gate-wiring/manual-only.txt"
     _expect FAIL "declared manual-only with NO reason" "$tmp/i"
+    # (j) a thin `exec` ALIAS of a gate CI runs -> GREEN. The alias is wired THROUGH its target.
+    mkdir -p "$tmp/j/conformance/gates/alpha" "$tmp/j/ops" "$tmp/j/conformance/gates/gate-wiring"
+    printf '#!/usr/bin/env bash\nexec bash "$(dirname "$0")/../conformance/gates/alpha/run.sh" "$@"\n' > "$tmp/j/ops/alpha-gate.sh"
+    printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/j/.gitlab-ci.yml"
+    _expect PASS "thin exec-alias of a WIRED gate" "$tmp/j"
+    # (k) the same alias, but its TARGET is unwired -> RED. An alias must not launder an unrun gate.
+    mkdir -p "$tmp/k/conformance/gates/alpha" "$tmp/k/ops" "$tmp/k/conformance/gates/gate-wiring"
+    printf '#!/usr/bin/env bash\nexec bash "$(dirname "$0")/../conformance/gates/alpha/run.sh" "$@"\n' > "$tmp/k/ops/alpha-gate.sh"
+    printf 'script:\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/k/.gitlab-ci.yml"
+    _expect FAIL "thin exec-alias of an UNWIRED gate" "$tmp/k"
+    # (l) the path appears only in a COMMENT, not on an `exec` line -> RED (a mention is not wiring).
+    mkdir -p "$tmp/l/conformance/gates/alpha" "$tmp/l/ops" "$tmp/l/conformance/gates/gate-wiring"
+    printf '#!/usr/bin/env bash\n# see conformance/gates/alpha/run.sh for the real thing\necho hi\n' > "$tmp/l/ops/alpha-gate.sh"
+    printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/l/.gitlab-ci.yml"
+    _expect FAIL "gate that only MENTIONS a wired gate in a comment" "$tmp/l"
     echo "[self-test] PASS — RED is reachable for an unwired conformance gate, an unwired OPS gate,"
-    echo "[self-test] a manual-only declaration with no reason, a missing CI file, and an empty gate set"
+    echo "[self-test] a manual-only declaration with no reason, a missing CI file, an empty gate set,"
+    echo "[self-test] an alias whose TARGET is unwired, and a gate that only MENTIONS a wired one"
     echo "[self-test] KNOWN LIMIT (case e): the match is a substring, so a job naming gates/alpha-extra"
     echo "[self-test] also satisfies gates/alpha. Tightening it needs per-gate entrypoint names, which"
     echo "[self-test] the seven current gates do not share (run.sh vs check.py vs check.sh). Recorded,"

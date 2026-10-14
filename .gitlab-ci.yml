@@ -943,6 +943,64 @@ install-smoke:
     - bash ops/install-smoke-bootstrap.sh --self-test
     - bash ops/install-smoke-bootstrap.sh "$ART"
 
+# --- #203: the four ops/ gates that ask the SHIPPED BINARY a question and ran NOWHERE. --------
+# They were written, reviewed and merged; `gate-wiring` reported 9-of-9 green while looking in one
+# of the TWO places gates live, so none of them had ever executed. A check whose scope is narrower
+# than its name is worse than no check: it is green AND specific. Widening it (#203) found these.
+#
+# Shape, deliberately: ONE JOB PER GATE (a RED names the gate, not "the gates job"), `--self-test`
+# FIRST in every job (a green from a gate that cannot go RED is not evidence), and the SHIPPED
+# tarball as the subject — `target/` here would test a binary nobody installs.
+#
+# NO per-gate `changes:` rule ON PURPOSE (the #194 lesson, as on kanban-e2e): they run whenever
+# `build` does, via `needs: [build]` + the shared *release-inputs. A per-gate list is one more
+# thing that can be narrowed until the job silently stops running.
+.artifact-gate:
+  image: rust:1-bookworm
+  stage: build
+  needs: [build]
+  rules: *release-inputs
+  before_script: []
+  # No compilation here: do not restore the heavy target/ + registry cache.
+  cache: { key: "artifact-gate", paths: [] }
+
+workspace-trust-gate:
+  extends: .artifact-gate
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "workspace-trust-gate artifact $ART"'
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    - test -x "$D/jack" || { echo "the artifact has no executable ./jack"; exit 1; }
+    - bash ops/workspace-trust-gate.sh --self-test
+    - bash ops/workspace-trust-gate.sh "$D/jack"
+
+skills-advertised-gate:
+  extends: .artifact-gate
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "skills-advertised-gate artifact $ART"'
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    - bash ops/skills-advertised-gate.sh --self-test
+    - bash ops/skills-advertised-gate.sh "$D/jack"
+
+surface-coverage-gate:
+  extends: .artifact-gate
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "surface-coverage-gate artifact $ART"'
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    - bash ops/surface-coverage-gate.sh --self-test
+    - bash ops/surface-coverage-gate.sh "$D/jack"
+
+vendor-voice-gate:
+  extends: .artifact-gate
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "vendor-voice-gate artifact $ART"'
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    - bash ops/vendor-voice-gate.sh --self-test
+    - bash ops/vendor-voice-gate.sh --bin "$D/jack" --tree .
+
 # --- the #191 END-TO-END gate. Consumes the SHIPPED artifact, installs it with the installer, and
 # exercises the self-hosted SAGE path end to end: the shipped binary starts its OWN node (bundled by
 # !278) under a scratch JACK_CONFIG_DIR, a task is seeded through the node's own auto-import, and the
