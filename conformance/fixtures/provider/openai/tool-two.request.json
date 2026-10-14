@@ -1,0 +1,13 @@
+{
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "headers": {
+    "Host": "127.0.0.1:8789",
+    "Accept-Encoding": "identity",
+    "Content-Length": "700",
+    "Content-Type": "application/json",
+    "Authorization": "<redacted>",
+    "Accept": "text/event-stream"
+  },
+  "body": "{\"model\":\"local-model\",\"messages\":[{\"role\":\"system\",\"content\":\"You are a helpful assistant with access to functions. When the user asks about two cities, you MUST emit two separate function calls in this one reply - one get_weather call per city - and no prose.\"},{\"role\":\"user\",\"content\":\"What is the weather in Paris and in London? Call get_weather once for each city, both in this same reply.\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get the current weather for a city.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"]}}}],\"tool_choice\":\"auto\",\"stream\":true,\"max_tokens\":256,\"temperature\":0}"
+}
