@@ -121,7 +121,10 @@ task-board-gate:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["crates/jack-tasks/**/*", "crates/jack-cli/src/sage.rs", "conformance/gates/task-board/**/*"]
+    # `.gitlab-ci.yml` is in the list so a change to this job's OWN wiring exercises it. Without
+    # that, the MR that introduced this job could not run it, and the first pipeline to execute it
+    # would be main's — after review. A job whose own MR cannot run it is reviewed on a promise.
+    - changes: ["crates/jack-tasks/**/*", "crates/jack-cli/src/sage.rs", "conformance/gates/task-board/**/*", ".gitlab-ci.yml"]
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
     - bash conformance/gates/task-board/run.sh --self-test
