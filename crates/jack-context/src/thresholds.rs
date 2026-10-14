@@ -111,6 +111,18 @@ impl Thresholds {
     pub fn percent_remaining(&self, usage: i64) -> i64 {
         unimplemented!()
     }
+
+    /// Jack's **own-voice refusal** for the §5.1 hard blocking limit.
+    ///
+    /// This is the one thing standing between the user and an unexplained dead session once
+    /// virtualized requests are on (the virtualization is fail-open, so a recall miss hands the
+    /// gateway a full transcript — the floor beneath it is what stops the turn dying at the
+    /// prompt limit). It must **name the situation and what the user can do**; it is **not** a
+    /// panic, **not** a silent truncation, and **not** a bare provider error.
+    #[must_use]
+    pub fn blocking_refusal(&self, usage: i64) -> String {
+        unimplemented!()
+    }
 }
 
 #[cfg(test)]
@@ -210,5 +222,31 @@ mod tests {
         // threshold = 90% of 80_000
         assert_eq!(t.auto_compact_threshold, 72_000);
         assert_eq!(t.blocking_limit, 95_000); // explicit
+    }
+
+    #[test]
+    fn blocking_refusal_is_jacks_own_voice_and_names_an_action() {
+        let t = big();
+        let msg = t.blocking_refusal(t.blocking_limit);
+
+        // Names the situation, not a bare provider error.
+        assert!(msg.contains("blocking limit"), "must name the limit: {msg}");
+        assert!(
+            msg.contains(&t.blocking_limit.to_string()),
+            "must name the number: {msg}"
+        );
+        // Names what the user can do.
+        assert!(
+            msg.to_lowercase().contains("new conversation"),
+            "must name an action: {msg}"
+        );
+        // It is Jack's voice — not a panic, not a silent truncation, not a bare provider string.
+        let lower = msg.to_lowercase();
+        assert!(!lower.contains("panic"), "must not panic: {msg}");
+        assert!(!lower.starts_with("error:"), "not a bare provider error: {msg}");
+        assert!(
+            !msg.contains("api.anthropic.com") && !msg.contains("prompt too long"),
+            "must not surface the provider's wording: {msg}"
+        );
     }
 }
