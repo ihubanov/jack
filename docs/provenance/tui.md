@@ -91,6 +91,19 @@ wording are what the execution produced.
 over-application is jack-tui's own bug) is stated in the spec page §2, separated from this
 observation axis.
 
+# Provenance — tui — #200 mouse reporting, conditional alt-screen, composer rules
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-14 | The interactive launch enables mouse **reporting without motion tracking** — DEC `1000` (button press/release, incl. the wheel as buttons 64/65) + `1006` (SGR) **only** — and **not** crossterm's `EnableMouseCapture`, which also sets `1002`/`1003` and so makes the application the consumer of a drag, suppressing the terminal's own selection. The alternate screen (and reporting) are taken **only when stdout is a tty**, and a restore runs on every exit path incl. panic/SIGTERM. The composer is bounded above and below by a horizontal rule. | **Jack's OWN design, UNPINNED.** The reference's alternate-screen and mouse behaviour were **NOT observed**: `docs/provenance/tui.md` (the #132 row) says the reference's alternate-screen/keybindings were not observed, and the #200 DEC capture returned **zero** for `?1000h/?1002h/?1003h/?1006h/?1049h` — ruled an **INDETERMINATE**, not a finding. The one verified fact is about a **dependency, not the reference**: crossterm 0.29 `event.rs:325-333` emits `1000h + 1002h + 1003h + 1006h` for `EnableMouseCapture`. No claim here is a reference parity claim | `docs/provenance/tui.md` (#132 row) | — |
+| 2026-10-14 | Graded by `crates/jack-cli/tests/tui_pty.rs::gate16_mouse_wheel_scrolls_the_transcript` (SGR wheel scrolls the transcript, RED-first on the pre-fix ref `996ff2f`) and `::gate17_emits_exactly_1000_and_1006_no_motion_tracking` (the EXACT DEC mode set: enter = 1000+1006, leave = 1000l+1006l, and motion tracking never enabled). | Jack's own; the mode set is pty-observable, which is why it is pinned rather than the selection behaviour | — | — |
+
+## Non-coverage (state honestly)
+
+- **Selection behaviour is the terminal's, not Jack's, and was not measured here.** Which DEC modes suppress native drag-selection in gnome-terminal-server is a *terminal* property; this repo pins the mode **set** Jack emits, not the terminal's response to it. The acceptance test is the operator's own: select three lines of a model answer, paste, and get clean text with no frame glyph and no gutter.
+- Emulators differ in SGR reporting and scroll speed; `gate16` pins the wheel *wiring*, not a universal feel.
+- Not yet gated: click-moves-caret, the tty/non-tty sequence absence, and the full SIGTERM-restore sequence.
+
 # Provenance — tui — #202 workspace-trust dialog
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
