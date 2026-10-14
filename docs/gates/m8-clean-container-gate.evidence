@@ -10,31 +10,36 @@
 # INVARIANT: gate_sha must be a commit the CHECKING TREE CONTAINS (else the check reports
 # INDETERMINATE, not STALE). So name a commit that is an ancestor of the branch — NOT a later main
 # tip the branch predates (which superseded a wrong "STALE" verdict in the first cut of #123's fix).
+# A branch that PREDATES this commit must rebase onto main; INDETERMINATE exits 3 and fails the job
+# just as STALE does.
 #
-gate_sha: 5810910c58ecad36ada2959555ffe7a103464f16
-artifact: jack-v0.2.0-gb183b3e-linux-x64.tar.gz
-artifact_sha256: 91e8b83b191c6ceca48a0f2c70845b7c9a5f3aecbfbdebf9de338c2010610260
-artifact_source_sha: b183b3e71464f659905034dea96f0fecfc3603db
+gate_sha: 31101310bfbde3f9358b558589d700bd4cf38c0e
+artifact: jack-v0.2.0-g3110131-linux-x64.tar.gz
+artifact_sha256: a858b83ab178643344c7ace37c8bbbc56cabb52cb5eb88d80e3ebd57d9db2ab5
+artifact_source_sha: 31101310bfbde3f9358b558589d700bd4cf38c0e
 container_image: debian@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
 gate_runner_sha: 5810910c58ecad36ada2959555ffe7a103464f16
-nonce: M8-d1cb9fe59592
+nonce: M8-df6fcb0dbc48
 # Notes (why this PASS is honest):
-# - 2026-10-13 (#181): a GENUINE re-run, not a re-taken or exempted one. A fresh **v0.2.0** artifact
-#   (`jack-v0.2.0-gb183b3e-…`, built by the CI `build` job 23374 on `main` @ b183b3e7 — NOT built on
-#   the laptop) was installed inside the pinned container, its binary ran (`jack --version` →
-#   `jack 0.2.0`), the one real `-p` turn executed, and the response was the fresh nonce ALONE
-#   (A5). This is the first run against a 0.2.0 artifact.
-# - It was UNRUNNABLE, not merely stale, before this: the gate carried `ANTHROPIC_BASE_URL` into the
-#   container, but #153 deleted the `ANTHROPIC_*` fallbacks (`BASE_URL_KEYS = ["JACK_BASE_URL"]`),
-#   so the turn failed with "no base URL set" on any 0.2.0 artifact. The runner now hands the
-#   container `JACK_BASE_URL` (`ENDPOINT_VARS` / the env args / the in-container guard) — the name
-#   the BINARY reads — and the self-test gains the discriminator it lacked: the DELETED vendor name
-#   must NOT satisfy the endpoint. That is why the prior evidence stayed pinned to a 0.1.0 tarball.
-# - The prior note (2026-10-12) recorded a PROVISIONAL/stale state: a fabricated "operator ruling"
-#   had advanced `gate_sha` with NO re-run. That attribution was struck (it was never the operator's;
-#   the operator's own #139 dispatch said "re-run now"). This entry is the re-run it called for, so
-#   the PROVISIONAL state is now RESOLVED BY EVIDENCE.
-# - `gate_sha` (5810910) is a descendant of BOTH axes on this branch: the newest release-surface
-#   change (5756aee, the #139 version single-sourcing) and the newest gate-runner change (5810910,
-#   the #181 endpoint fix). The gate runner and the evidence therefore agree on the assertion that
-#   produced this verdict.
+# - Re-run independently on 2026-10-14 against the artifact CI built from this very commit
+#   (pipeline 3760, job 24588): jack-v0.2.0-g3110131-linux-x64.tar.gz, sha256 above, downloaded and
+#   checksum-verified before the gate saw it. engine podman 5.7.0, image pinned by the SAME digest
+#   the previous PASS used, so the two verdicts are comparable.
+# - gate_sha names main's tip at the time of the run (3110131), a DESCENDANT of BOTH axis heads:
+#   axis 1 e5782ab9c0 (the #176 bundled-skills merge, which moved install.sh) and axis 2 5810910c58
+#   (the #181 JACK_BASE_URL fix, the newest gate-runner change). The previous evidence named
+#   5810910c58 on axis 1 and so went STALE the moment #176 merged — that STALE verdict was CORRECT
+#   and it is what this re-run clears.
+# - The run is negative-controlled in the same sitting: `--negative-control` was executed and the
+#   gate REJECTED a cargo-needing artifact for the right reason (missing `ran` sentinel, exit 127,
+#   "execlp cargo: No such file or directory"). `--self-test` passed all 28 assertions first. So the
+#   PASS above is a verdict from an engine demonstrated to be capable of failing.
+# - A5 was satisfied by the nonce ALONE (M8-df6fcb0dbc48 in out/turn.txt, nothing else), under the
+#   post-#122 assertion — not licensable by the retired containment claim #97/#121 rested on.
+# - NOT covered, and known: the artifact ships NO SAGE node (#147 is still open — the bundle MR is
+#   !278). The container's install.txt says so out loud and the turn's stderr carried the #185 loud
+#   SAGE error. The gate asserts install+version+one real turn; it does NOT assert a reachable board.
+# - Harness note for the next person: the gate forwards only JACK_MODEL / JACK_API_KEY / JACK_BASE_URL
+#   (config::MODEL_KEYS etc. are JACK_*). Run it with JACK_MODEL UNSET and the container's turn comes
+#   back EMPTY while jack still exits 0 — see #193. A0 pre-flights the endpoint but not the model, so
+#   that shape reads as an A5 nonce failure rather than as "you forgot the model".
