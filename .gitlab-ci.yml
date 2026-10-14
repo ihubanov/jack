@@ -954,35 +954,51 @@ kanban-e2e:
 # The artifact-bound fields are derived ONLY on the SHIPPING pipeline (the default branch or a tag,
 # `shipping_pipeline()`): a branch/MR rebuilds the tarball from its own commit, so comparing it to the
 # committed evidence would red every code MR — the same branch-independence wall #196 removed.
-m8-evidence-drift:
+# ONE JOB PER KIND OF WRONG (#198 ruling). A single job cannot split them: `rules:allow_failure`
+# accepts only a boolean, and the job-level `allow_failure.exit_codes` OBJECT is IGNORED when `rules:`
+# is present — measured on main (pipeline 3867), where the drift job failed with `allow_failure=False`.
+# So the falsification check (git axes) and the staleness check (artifact trio) are two jobs, each
+# scoping `--check` with `--only`, so each can carry a boolean `allow_failure`.
+.evidence-shared: &evidence-shared
   image: rust:1-bookworm
   stage: build
   # The derivation reads shas from git history (`git log -1 --no-merges -- <paths>`). A shallow
-  # (depth-20) clone can cut the traversal off before the newest axis commit, so this job needs the
+  # (depth-20) clone can cut the traversal off before the newest axis commit, so these jobs need the
   # FULL history — the same reason `m8-gate-staleness` sets it.
   variables:
     GIT_DEPTH: "0"
   needs: [{job: build, optional: true}]
-  # The operator ruled the split by WHAT KIND OF WRONG (#198, 2026-10-14). JOB-LEVEL, because
-  # `rules:allow_failure` accepts only a boolean: STALENESS (the artifact trio names a different
-  # artifact, exit 2) is ALLOWED here; FALSIFICATION (a git-axis lie, exit 1) is not in the list and
-  # therefore BLOCKS. The tag rule below overrides this to `false`, so a tag blocks BOTH kinds.
-  allow_failure:
-    exit_codes: [2]
-  rules:
-    # TAG / release — and therefore the publish path, which is tags-only. BLOCK on BOTH kinds of wrong:
-    # this is where the claim ships, so a stale one must STOP A SHIP. (A rule's boolean allow_failure
-    # overrides the job-level object above.)
-    - if: '$CI_COMMIT_TAG'
-      allow_failure: false
-    # Everywhere else (default branch AND MRs). The `changes:` list is NOT narrowed — the job must
-    # still fire so a hand-edit is always seen.
-    - changes: ["docs/gates/m8-clean-container-gate.evidence", "ops/m8-evidence-generate.py", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", "install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
   before_script: []
+  # The `changes:` list is NOT narrowed — the job must still fire so a hand-edit is always seen. (The
+  # `optional: true` above is #198 flaw 2: an evidence-only commit gets a `changes:` match here but no
+  # `build` to need, so `--check` derives only the git fields and leaves the artifact lines committed.)
+  rules:
+    - changes: ["docs/gates/m8-clean-container-gate.evidence", "ops/m8-evidence-generate.py", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", "install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
+
+# (1) FALSIFICATION — a GIT-AXIS field disagrees with what THIS tree derives: a false git claim,
+# cleared for free by `--write`. BLOCKING on EVERY pipeline, main and MRs included.
+m8-evidence-drift:
+  <<: *evidence-shared
   cache: { key: "m8-evidence-drift", paths: [] }
   script:
     - python3 ops/m8-evidence-generate.py --self-test
-    - python3 ops/m8-evidence-generate.py --check
+    - python3 ops/m8-evidence-generate.py --check --only git
+
+# (2) STALENESS — ONLY the artifact trio names a different artifact than this pipeline built. The
+# evidence is still TRUE about the artifact it was measured against; it is STALE, not wrong. REPORT
+# (`allow_failure`), because the tarball name carries the merge's short sha and a trio-blocking main
+# would be red BY DESIGN after every code merge (#197). BLOCKING on a TAG, and therefore on the
+# tags-only publish path, which is where the claim actually ships.
+m8-evidence-staleness:
+  <<: *evidence-shared
+  allow_failure: true
+  cache: { key: "m8-evidence-staleness", paths: [] }
+  rules:
+    - if: '$CI_COMMIT_TAG'
+      allow_failure: false
+    - changes: ["docs/gates/m8-clean-container-gate.evidence", "ops/m8-evidence-generate.py", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", "install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
+  script:
+    - python3 ops/m8-evidence-generate.py --check --only artifact
 
 # Publish the release artifact to the generic package registry on a tag (#100) — the "one
 # artifact" a consumer installs from, versioned by the tag, fetchable by URL:
