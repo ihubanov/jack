@@ -23,11 +23,20 @@ WHAT IT PROVES (the five steps in the issue)
      own API, not a second store. The path used is reported in the output either way.
   4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
      content must be the rendered STRING carrying the task — NOT the raw task array and NOT `[]`
-     (the #191 delivery lie). Asserted on the delivered content, the same property `kanban-node`
-     checks, now over a LIVE node.
-  5. **The foreign-brain refusal is provable.** With Jack's own node ABSENT (no sentinel) and a
-     FOREIGN listener answering on Jack's own port, `sage_backlog` must **REFUSE** (a loud error
-     naming the foreign brain), never attach. A future change that silently attaches goes RED.
+     (the #191 delivery lie). And the read must have come from **Jack's OWN** node: the ownership
+     sentinel has a LIVE pid and its recorded address ANSWERS (`sage_node::node_is_jacks`).
+  5. **The foreign-brain refusal is provable.** `sage_node::ensure()` refuses to attach to a node
+     answering on Jack's recorded address when the ownership sentinel has no LIVE pid. The gate
+     asserts this: a sentinel naming a DEAD pid at Jack's recorded address, a foreign listener
+     there, and `sage_backlog` must REFUSE (naming the foreign brain), never attach. A future
+     change that silently attaches goes RED.
+
+**No port is hardcoded or mirrored (#195).** The address a running node binds is chosen at START
+time (`sage_node.rs`), and it is recorded in Jack's own **sentinel** `<config home>/sage/jack-node.json`
+(`{"pid", "addr", "ports":{...}}`). This gate reads the address **from that sentinel at runtime** for
+both the "the read came from Jack's OWN node" assertion (step 4) and the foreign-listener control
+(step 5). A gate asserting a constant passes today and breaks the moment the host changes — which is
+exactly what #195 was.
 
 MODES
 
@@ -39,8 +48,9 @@ MODES
 Env for `--e2e`: JACK_BIN (installed jack), JACK_SAGE_BIN (installed sage-gui; optional — the
 bundle beside the binary is found via `find_bin`), JACK_E2E_TIMEOUT (default 90s).
 
-The gate FAILS LOUDLY on a missing prerequisite (no binary, node did not answer, seed never
-appeared) — a vacuous PASS is the defect this whole family of gates exists to deny.
+The gate FAILS LOUDLY (a non-zero exit with a NAMED reason) on a missing prerequisite — no binary,
+`sage-gui` absent, the node never answering, the seed never appearing. It never skips to a green: a
+silent skip reading as a pass would be a second #193 inside the gate meant to catch #193s.
 """
 import argparse
 import json
@@ -72,10 +82,10 @@ _WIRE_CONST_RE = re.compile(
     re.DOTALL,
 )
 
-# Jack's own node REST address, mirrored from the shipped constant. `sage_node.rs` is the single
-# source of the port; the harness must not invent its own (a wrong port would test a foreign node).
-SAGE_NODE_SOURCE_REL = os.path.join("crates", "jack-cli", "src", "sage_node.rs")
-_NODE_ADDR_RE = re.compile(r'const\s+JACK_NODE_ADDR\s*:\s*&str\s*=\s*"([^"]+)"\s*;')
+# The owning sentinel, relative to the config home. `sage_node.rs`'s `sentinel()` = `<data root>/
+# jack-node.json`; the data root is `<config home>/sage`. The gate reads the ADDRESS from here at
+# runtime — never a mirrored constant (#195).
+SENTINEL_REL = os.path.join("sage", "jack-node.json")
 
 
 def _repo_root():
@@ -83,23 +93,6 @@ def _repo_root():
     here = os.path.dirname(os.path.abspath(__file__))
     # <root>/conformance/gates/kanban-e2e/check.py -> three dirs up.
     return os.path.dirname(os.path.dirname(os.path.dirname(here)))
-
-
-def _parse_string_const(source, rel, const_re, name):
-    """Ordered string literals of a `const <name>: &str = "…";` in `source`.
-
-    Strips comments first so a commented-out value cannot enter the comparison. Raises ValueError
-    when the const is absent — a source we cannot parse must FAIL, never silently pass.
-    """
-    match = const_re.search(source)
-    if not match:
-        raise ValueError(f"{name} const not found in {rel} (pattern did not match)")
-    body = re.sub(r"/\*.*?\*/", "", match.group(0), flags=re.DOTALL)
-    body = re.sub(r"//[^\n]*", "", body)
-    values = re.findall(r'"((?:[^"\\]|\\.)*)"', body)
-    if not values:
-        raise ValueError(f"{name} matched in {rel} but contained no string literal")
-    return values
 
 
 def wire_mirror_violation():
@@ -126,13 +119,66 @@ def wire_mirror_violation():
     return None
 
 
-def jack_node_addr():
-    """Jack's own node `HOST:PORT`, read from the shipped `sage_node.rs`. Raises on failure."""
-    path = os.path.join(_repo_root(), SAGE_NODE_SOURCE_REL)
-    with open(path, encoding="utf-8") as handle:
-        source = handle.read()
-    values = _parse_string_const(source, SAGE_NODE_SOURCE_REL, _NODE_ADDR_RE, "JACK_NODE_ADDR")
-    return values[0]
+# --- the ownership sentinel (the source of truth for the node's address, #195) -------------------
+
+def read_sentinel(cfg_dir):
+    """Jack's own node sentinel `{"pid", "addr", "ports":{...}}`, or None if absent/unreadable.
+
+    Mirrors `sage_node::sentinel_addr`: the ADDRESS is read from here at runtime, never a constant.
+    """
+    path = os.path.join(cfg_dir, SENTINEL_REL)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def pid_alive(pid):
+    """`sage_node::is_alive` — a pid with a live `/proc/<pid>` entry (Linux; the gate is CI-side)."""
+    return isinstance(pid, int) and pid > 0 and os.path.exists(f"/proc/{pid}")
+
+
+def addr_answers(hostport, timeout=0.5):
+    """`sage_node::addr_answers` — is anything answering on `HOST:PORT`?"""
+    if not hostport:
+        return False
+    host, _, port = hostport.rpartition(":")
+    try:
+        port = int(port)
+    except ValueError:
+        return False
+    try:
+        with socket.create_connection((host or "127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def jacks_node_violations(sentinel):
+    """Step 4: the read must have come from **Jack's OWN** node — a sentinel whose pid is ALIVE and
+    whose recorded address ANSWERS (`sage_node::node_is_jacks`). A bare "something answered" is the
+    foreign-brain case; an e2e that would also pass against another project's node measures nothing.
+    """
+    if not sentinel:
+        return [
+            "no ownership sentinel (sage/jack-node.json) after the board read — the read did not "
+            "come from a node Jack started (a foreign brain, or no node at all)"
+        ]
+    violations = []
+    pid = sentinel.get("pid")
+    addr = sentinel.get("addr")
+    if not pid_alive(pid):
+        violations.append(
+            f"the sentinel's pid {pid!r} is not alive — the board was read from a node that is not "
+            f"Jack's (or from no node)"
+        )
+    if not addr_answers(addr):
+        violations.append(
+            f"the sentinel's address {addr!r} does not answer — the read did not come from Jack's "
+            f"live node"
+        )
+    return violations
 
 
 # --- the delivery mapping (the #191 property, over a LIVE result) --------------------------------
@@ -194,15 +240,13 @@ def board_violations(result, marker):
             f"{result.get('content')!r} — a board through Jack's own node must be readable"
         )
         return violations
-    # The delivered content the model sees must carry the marker task.
     received = delivered_content(result)
-    blob = json.dumps(received) if not isinstance(received, str) else received
+    blob = received if isinstance(received, str) else json.dumps(received)
     if marker not in blob:
         violations.append(
             f"{tool}: the seeded task {marker!r} is NOT in the delivered board — the model was "
             f"handed {blob!r}, not the real board"
         )
-    # The node's own data must be a NON-EMPTY list (the raw board), independent of the string.
     data = result.get("data")
     if not isinstance(data, list) or not data:
         violations.append(
@@ -213,20 +257,18 @@ def board_violations(result, marker):
 
 
 def ownership_violations(result, listener_desc):
-    """Step 5: with a FOREIGN node on Jack's port and no sentinel, Jack must REFUSE, naming it."""
-    violations = []
+    """Step 5: with a FOREIGN node on Jack's recorded address and no LIVE sentinel, Jack must
+    REFUSE, naming it."""
     status = result.get("status")
     content = result.get("content") or ""
     if status == "ok":
-        violations.append(
-            f"jack ATTACHED to {listener_desc} on its OWN port with no ownership sentinel — the "
-            f"deliberate refusal was lost; a foreign brain would be read (state={status!r})"
-        )
-    elif not re.search(r"not\s+Jack'?s|foreign\s+brain", content, re.I):
-        violations.append(
-            f"jack refused the foreign node but did NOT name it as foreign: {content!r}"
-        )
-    return violations
+        return [
+            f"jack ATTACHED to {listener_desc} with no live ownership sentinel — the deliberate "
+            f"refusal was lost; a foreign brain would be read (state={status!r})"
+        ]
+    if not re.search(r"not\s+Jack'?s|foreign\s+brain", content, re.I):
+        return [f"jack refused the foreign node but did NOT name it as foreign: {content!r}"]
+    return []
 
 
 # --- live driver --------------------------------------------------------------------------------
@@ -249,24 +291,53 @@ def _run_jack(jack_bin, tool, env, timeout=60):
         raise RuntimeError(f"`jack --invoke-tool {tool}` stdout was not JSON: {err}: {out[:400]}")
 
 
-def _foreign_listener(host, port):
-    """Bind a bare TCP listener on Jack's own port — the 'foreign node' for the ownership control.
+def _free_port(host):
+    """A currently-free TCP port on `host` (bind 0, read it back). No hardcoded number."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind((host, 0))
+        return probe.getsockname()[1]
 
-    Returns the listening socket; the caller closes it before starting the real node.
-    """
-    family = socket.AF_INET
-    sock = socket.socket(family, socket.SOCK_STREAM)
+
+def _listening_port():
+    """A port that ANSWERS right now (for a synthetic 'Jack's node') — opened and left listening."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    _listening_port._socks = getattr(_listening_port, "_socks", [])
+    _listening_port._socks.append(sock)
+    return sock.getsockname()[1]
+
+
+def _foreign_listener(host, port):
+    """Bind a bare TCP listener — the 'foreign node' for the ownership control."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((host, port))
     sock.listen(8)
     return sock
 
 
+def _stop_node(cfg_dir):
+    """Best-effort: stop any node Jack started (pid in the sentinel) and wait for the port to free,
+    so the ownership control can bind Jack's recorded address itself."""
+    sentinel = read_sentinel(cfg_dir)
+    if not sentinel:
+        return
+    pid = sentinel.get("pid")
+    if pid_alive(pid):
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    for _ in range(50):
+        if not addr_answers(sentinel.get("addr")):
+            return
+        time.sleep(0.2)
+
+
 def e2e(jack_bin, sage_bin, timeout_s):
     """The five-step driver. Returns (ok, report_lines)."""
     report = []
-    host, _, port = jack_node_addr().rpartition(":")
-    port = int(port)
     root = tempfile.mkdtemp(prefix="jack-e2e-")
 
     def env_for(cfg_dir):
@@ -278,28 +349,13 @@ def e2e(jack_bin, sage_bin, timeout_s):
         return env
 
     try:
-        # ---- STEP 5 (run FIRST, before any node exists) — the foreign-brain refusal -------------
-        cfg_foreign = os.path.join(root, "foreign")
-        os.makedirs(os.path.join(cfg_foreign, "sage"), exist_ok=True)
-        listener = _foreign_listener(host or "127.0.0.1", port)
-        try:
-            r = _run_jack(jack_bin, "sage_backlog", env_for(cfg_foreign), timeout=timeout_s)
-        finally:
-            listener.close()
-        v = ownership_violations(r, f"a foreign listener on {host}:{port}")
-        report.append(
-            f"[step5] foreign node on {host}:{port}, no sentinel -> "
-            f"{'REFUSED (ok)' if not v else 'ATTACHED (RED)'}"
-        )
-        if v:
-            return False, report
-
-        # ---- STEPS 2+3 — seed a task through the NODE'S OWN API ----------------------------------
         cfg = os.path.join(root, "node")
         sage_home = os.path.join(cfg, "sage")
         os.makedirs(sage_home, exist_ok=True)
         marker = "jack-e2e-probe-" + os.urandom(4).hex()
-        # The node's own auto-import: it signs and submits each entry with its OWN key at startup
+
+        # ---- STEPS 2+3 — seed a task through the NODE'S OWN API ----------------------------------
+        # The node's own auto-import signs and submits each entry with its OWN key at startup
         # (cmd/sage-gui autoImport). `type:"task"` + the node's REST projection assign the task to
         # the submitting agent, which is the same key Jack reads with. This is the node's API.
         with open(os.path.join(sage_home, "pending-import.json"), "w", encoding="utf-8") as handle:
@@ -329,31 +385,57 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 break
             time.sleep(2)
         if result is None:
-            report.append(f"[step1] Jack's node never answered on {host}:{port} — no board read")
+            report.append(
+                "[step1] Jack's own node never answered (no `sage-gui`, or the node did not come "
+                "up) — the E2E cannot run; refusing to pass"
+            )
             return False, report
         report.append(
             f"[step1/4] board read back THROUGH Jack's own node: "
             f"delivered content = {json.dumps(delivered_content(result))[:200]}"
         )
 
-        # ---- STEP 4 — assert the delivered board -------------------------------------------------
-        v = board_violations(result, marker)
+        # ---- STEP 4 — the delivered board AND that it came from Jack's OWN node -----------------
+        sentinel = read_sentinel(cfg)
+        v = board_violations(result, marker) + jacks_node_violations(sentinel)
+        report.append(
+            f"[step4] ownership: sentinel={json.dumps(sentinel)} -> "
+            f"{'Jack`s own node (ok)' if not jacks_node_violations(sentinel) else 'NOT Jacks (RED)'}"
+        )
         if v:
             report.extend(v)
             return False, report
         report.append("[step4] the DELIVERED board carries the seeded task and is the real list")
+
+        # ---- STEP 5 — the foreign-brain refusal, on the address Jack records --------------------
+        # Jack's node is stopped; a FRESH config home (no LIVE-pid sentinel) records the SAME address
+        # in its own sentinel, and a FOREIGN listener answers there. `ensure()` must refuse.
+        _stop_node(cfg)
+        cfg_foreign = os.path.join(root, "foreign")
+        os.makedirs(os.path.join(cfg_foreign, "sage"), exist_ok=True)
+        # A sentinel naming a DEAD pid at Jack's recorded address — the source of truth for the port
+        # (never a constant).
+        foreign_addr = sentinel.get("addr") if sentinel and sentinel.get("addr") \
+            else f"127.0.0.1:{_free_port('127.0.0.1')}"
+        with open(os.path.join(cfg_foreign, SENTINEL_REL), "w", encoding="utf-8") as handle:
+            json.dump({"pid": 999_999_999, "addr": foreign_addr}, handle)
+        fhost, _, fport = foreign_addr.rpartition(":")
+        listener = _foreign_listener(fhost or "127.0.0.1", int(fport))
+        try:
+            r = _run_jack(jack_bin, "sage_backlog", env_for(cfg_foreign), timeout=timeout_s)
+        finally:
+            listener.close()
+        v = ownership_violations(r, f"a foreign listener on {foreign_addr}")
+        report.append(
+            f"[step5] foreign node on {foreign_addr} (sentinel pid dead) -> "
+            f"{'REFUSED (ok)' if not v else 'ATTACHED (RED)'}"
+        )
+        if v:
+            report.extend(v)
+            return False, report
         return True, report
     finally:
-        # Best-effort teardown: kill any node Jack started (its pid is in the sentinel).
-        for cfg_dir in (os.path.join(root, "node"),):
-            sentinel = os.path.join(cfg_dir, "sage", "jack-node.json")
-            try:
-                with open(sentinel, encoding="utf-8") as handle:
-                    pid = json.load(handle).get("pid")
-                if pid:
-                    os.kill(int(pid), 15)
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
+        _stop_node(os.path.join(root, "node"))
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -368,20 +450,6 @@ def _self_test():
     print(f"[self-test] {'mirror: gate list == turn.rs WIRE_BLOCK_TYPES':54s} -> "
           f"{'RED' if mirror else 'GREEN':5s} (want GREEN){': ' + mirror if mirror else ''}")
 
-    try:
-        addr = jack_node_addr()
-        addr_ok = bool(re.fullmatch(r"127\.0\.0\.1:\d+", addr))
-    except (OSError, ValueError) as err:
-        addr, addr_ok = str(err), False
-    if not addr_ok:
-        failed = True
-    print(f"[self-test] {'JACK_NODE_ADDR mirrored from sage_node.rs':54s} -> "
-          f"{'RED' if not addr_ok else 'GREEN':5s} (want GREEN) {addr}")
-
-    marker = "jack-e2e-probe-abcd1234"
-    task = {"memory_id": "t1", "content": f"[TASK] {marker}", "task_status": "planned"}
-    empty_text = "SAGE board: no open tasks (only the calling agent's tasks are returned)"
-
     def case(label, violations, want_red):
         nonlocal failed
         got = bool(violations)
@@ -391,16 +459,19 @@ def _self_test():
         print(f"[self-test] {label:54s} -> {'RED' if got else 'GREEN':5s} "
               f"(want {'RED' if want_red else 'GREEN'}) {'ok' if ok else 'MISMATCH'}")
 
+    marker = "jack-e2e-probe-abcd1234"
+    task = {"memory_id": "t1", "content": f"[TASK] {marker}", "task_status": "planned"}
+    empty_text = "SAGE board: no open tasks (only the calling agent's tasks are returned)"
+    good_sentinel = {"pid": os.getpid(), "addr": f"127.0.0.1:{_listening_port()}"}
+
     # ---- step 4 (delivery) -------------------------------------------------------------------
     case("step4 honest: live node, marker in the string",
          board_violations({"tool": "sage_backlog", "status": "ok",
                            "content": f"SAGE board: 1 open task(s):\n- [planned] [TASK] {marker}",
                            "data": [task]}, marker), False)
-    # The #191 lie, verbatim: the model receives `[]` (an empty board) while the node has a task.
     case("step4 #191 lie: model gets [] for a non-empty board",
          board_violations({"tool": "sage_backlog", "status": "ok", "content": empty_text,
                            "data": [task]}, marker), True)
-    # The other #191 shape: the raw task list wins as the model content (a real transcript).
     case("step4 #191 lie: model gets the raw task array",
          delivery_violations({"tool": "sage_backlog", "status": "ok",
                               "model_content": [task]}), True)
@@ -415,13 +486,23 @@ def _self_test():
                            "content": "sage_backlog failed: SAGE node unavailable", "data": None},
                           marker), True)
 
-    # ---- step 5 (ownership) ------------------------------------------------------------------
+    # ---- step 4 (ownership: the read came from Jack's OWN node) ------------------------------
+    case("step4 ownership: live sentinel pid + live port = Jack's",
+         jacks_node_violations(good_sentinel), False)
+    case("step4 ownership: a foreign reader (no sentinel) is RED",
+         jacks_node_violations(None), True)
+    case("step4 ownership: sentinel pid dead is RED",
+         jacks_node_violations({"pid": 999_999_999, "addr": good_sentinel["addr"]}), True)
+    case("step4 ownership: sentinel addr does not answer is RED",
+         jacks_node_violations({"pid": os.getpid(), "addr": "127.0.0.1:1"}), True)
+
+    # ---- step 5 (ownership: the foreign-brain refusal) ---------------------------------------
     case("step5 honest refusal names the foreign brain",
          ownership_violations({"tool": "sage_backlog", "status": "error",
-                               "content": "a SAGE node is listening on Jack's address but it is "
-                                          "not Jack's ... refusing to attach to a foreign brain"},
+                               "content": "a SAGE node is listening ... but it is not Jack's ... "
+                                          "refusing to attach to a foreign brain"},
                               "foreign listener"), False)
-    case("step5 RED: attached to a foreign node on Jack's port",
+    case("step5 RED: attached to a foreign node on Jack's address",
          ownership_violations({"tool": "sage_backlog", "status": "ok", "content": empty_text,
                                "data": []}, "foreign listener"), True)
     case("step5 RED: refused but did not name it foreign",
@@ -439,8 +520,8 @@ def _self_test():
     if failed:
         print("[self-test] FAIL: a branch did not go RED/GREEN as required")
         return 1
-    print("[self-test] PASS: step4 (delivery/store) and step5 (ownership) both go RED on a lie; "
-          "the #191 mirror and JACK_NODE_ADDR match the shipped source")
+    print("[self-test] PASS: step4 (delivery/store/ownership) and step5 (foreign refusal) both go "
+          "RED on a lie; the #191 mirror matches the shipped source; no port is hardcoded")
     return 0
 
 
@@ -453,7 +534,6 @@ def main():
                    help="assert one captured `--invoke-tool` result keeps its string")
     g.add_argument("--assert-ownership", metavar="FILE",
                    help="assert one captured result is the foreign-brain refusal")
-    ap.add_argument("--marker", default="jack-e2e-probe", help="task marker for --assert-delivery")
     args = ap.parse_args()
 
     if args.self_test:
@@ -471,10 +551,8 @@ def main():
         except (OSError, json.JSONDecodeError) as err:
             print(f"FAIL: cannot read {path}: {err}")
             return 1
-        if args.assert_ownership:
-            v = ownership_violations(result, "the captured foreign listener")
-        else:
-            v = delivery_violations(result)
+        v = ownership_violations(result, "the captured foreign listener") if args.assert_ownership \
+            else delivery_violations(result)
         if v:
             print("FAIL:")
             for item in v:
@@ -500,7 +578,8 @@ def main():
         print(line)
     if ok:
         print("PASS: a board read THROUGH Jack's own SAGE node delivered the REAL task list to the "
-              "model (not []); the foreign-brain refusal is asserted (step 5)")
+              "model (not []); the read came from Jack's own node (live sentinel pid + live port); "
+              "the foreign-brain refusal is asserted (step 5)")
         return 0
     print("FAIL: the end-to-end board path did not hold (see the named reason above)")
     return 1

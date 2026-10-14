@@ -21,9 +21,17 @@ node; #191 fixed the delivery; the live path was never exercised. This gate stan
 4. **The DELIVERED board is real, not `[]`.** After the seed, the model-received `sage_backlog`
    content must be the rendered **string** carrying the task — not the raw task array and not `[]`
    (the #191 delivery lie) — and the node's `data` must be the non-empty task list.
-5. **The foreign-brain refusal is provable.** With Jack's own node ABSENT (no sentinel) and a
-   FOREIGN listener answering on Jack's own port, `sage_backlog` must **REFUSE**, naming the foreign
-   brain — never attach. This step runs FIRST, before any real node exists.
+5. **The foreign-brain refusal is provable.** With a sentinel naming a **DEAD pid** at Jack's
+   recorded address and a FOREIGN listener answering there, `sage_backlog` must **REFUSE**, naming
+   the foreign brain — never attach (`sage_node::node_is_jacks` requires a LIVE pid **and** a live
+   port).
+
+**No port is hardcoded or mirrored (#195).** The address a running node binds is chosen at START
+time and recorded in Jack's own **sentinel** `<config home>/sage/jack-node.json`
+(`{"pid","addr","ports":{…}}`). The gate reads the address **from that sentinel at runtime**, for
+both the "the read came from Jack's OWN node" assertion (a LIVE sentinel pid + an answering address,
+step 4) and the foreign-listener control (step 5). A gate asserting a constant passes today and
+breaks the moment the host changes — which is exactly what #195 was.
 
 ## Usage
 
@@ -80,15 +88,14 @@ path lands; the harness itself is portable and runs in any isolated namespace.
 
 ## CI wiring — an ASSIGNED item (jack-architect owns `.gitlab-ci.yml`)
 
-Requested wiring, mirroring the other artifact-consuming jobs:
+Requested wiring. **The artifact is the binary source** — since !278 the release tarball bundles the
+pinned `sage-gui`, so the gate tests **what we ship**, not something compiled for the test:
 
 ```yaml
 kanban-e2e-gate:
   image: rust:1-bookworm
   stage: build
   needs: [build]
-  rules:
-    - changes: ["conformance/gates/kanban-e2e/**/*", "crates/jack-cli/src/sage_node.rs", "crates/jack-cli/src/sage.rs", "crates/jack-beast/**/*", ".gitlab-ci.yml"]
   before_script: []
   script:
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
@@ -98,6 +105,13 @@ kanban-e2e-gate:
     - bash conformance/gates/kanban-e2e/run.sh --self-test
     - bash conformance/gates/kanban-e2e/run.sh --e2e
 ```
+
+**No `changes:` rule** — deliberately, matching `gate-wiring` and `kanban-node-gate`. A `changes:`
+rule is one more thing that can be narrowed later until the job stops running, which is how #194
+happened. (If the gate proves too slow for every pipeline, bring a MEASUREMENT and decide together;
+do not guess a rule.) The job goes **RED with a named reason** when `sage-gui` is absent or the node
+will not come up — it never skips to a green (a silent skip reading as a pass would be a second #193
+inside the gate meant to catch #193s).
 
 Adding this directory makes the `gate-wiring` meta-gate (#194) go **RED** until the job above is
 added — by design: a gate that nothing runs is the defect that meta-gate exists to deny.
