@@ -5,6 +5,17 @@
     ops/m8-evidence-generate.py --check        # fail if the committed five fields drift
     ops/m8-evidence-generate.py --self-test    # negative control: a hand-edit MUST be caught
 
+TWO KINDS OF WRONG, with different remedies (#198 ruling, operator, 2026-10-14). `--check` does not
+return one verdict; it distinguishes:
+  * DRIFT  = FALSIFICATION — a GIT-AXIS field (`gate_sha`, `gate_runner_sha`) disagrees with what THIS
+    tree derives: the evidence asserts a git fact that is false. `--write` fixes it with no measurement.
+    Exit 1 -> BLOCKING on every pipeline (the job's `allow_failure.exit_codes` does not list 1).
+  * STALE  = STALENESS — ONLY the artifact trio disagrees: the evidence is still TRUE about the artifact
+    it was MEASURED against, merely stale for the one just built. Exit 2 -> `allow_failure` off-tag
+    (BLOCKING on a tag, where the claim ships). The remedy is NOT `--write`: that rewrites the trio
+    while PRESERVING `nonce` and `container_image`, so it would assert a PASS for an artifact the A5 gate
+    never saw — a fresh A5 run against THIS artifact is the only honest clear. See `remedy()`.
+
 WHY (#198, operator ruling 2026-10-14). `docs/gates/m8-clean-container-gate.evidence` is a GENERATED
 file nobody was generating, and it went stale FOUR times in one day — hand-maintaining a mirror of a
 moving target. Five of its values are derivable from the pipeline that built the artifact, so they
@@ -154,7 +165,7 @@ def render(committed: str, fields: dict[str, str]) -> str:
 
 
 def drift(committed: str, fields: dict[str, str]) -> str | None:
-    """The first generated field that disagrees with `fields`, or None if all six agree."""
+    """The first generated field that disagrees with `fields`, or None if all agree."""
     want = render(committed, fields)
     if want == committed:
         return None
@@ -162,6 +173,65 @@ def drift(committed: str, fields: dict[str, str]) -> str | None:
         if a != b:
             return f"  committed: {a}\n  derived:   {b}"
     return "  (line-count differs)"
+
+
+# The GIT AXES: fields derived purely from the tree, no measurement. A disagreement here is a FALSE
+# claim about git and is fixed for free. The ARTIFACT TRIO names an artifact; a disagreement there is
+# the evidence being STALE, not false. They are different wrongs with different remedies (#198 ruling).
+GIT_AXES = ("gate_sha", "gate_runner_sha")
+STALE_EXIT = 2  # the CI exit code for STALENESS, mapped to allow_failure off-tag
+
+
+def classify(committed: str, fields: dict[str, str]) -> tuple[str, str | None]:
+    """('OK', None) | ('DRIFT', detail) | ('STALE', detail) — the #198 split.
+
+    **DRIFT = FALSIFICATION**: a GIT-AXIS field disagrees with what THIS tree derives. The evidence
+    asserts a git fact that is false; regenerating (`--write`) fixes it with no measurement -> BLOCKING.
+    **STALE = STALENESS**: ONLY the artifact trio disagrees. The evidence is still TRUE about the
+    artifact it was measured against, merely stale for the one just built -> report-only off-tag.
+    """
+    want = render(committed, fields)
+    if want == committed:
+        return ("OK", None)
+    diffs = [(a, b) for a, b in zip(committed.splitlines(), want.splitlines()) if a != b]
+    if not diffs:
+        return ("DRIFT", "  (line-count differs)")
+    keys = {line.split(":", 1)[0].strip() for line, _ in diffs}
+    verdict = "DRIFT" if keys & set(GIT_AXES) else "STALE"
+    return (verdict, f"  committed: {diffs[0][0]}\n  derived:   {diffs[0][1]}")
+
+
+def remedy(verdict: str, detail: str) -> str:
+    """The message for a NON-OK verdict. The STALE remedy must NOT name the writer: `--write` PRESERVES
+    nonce + container_image, so on the trio it FABRICATES — a PASS asserted for an artifact the A5 gate
+    never saw. Only a fresh A5 run against THIS artifact can clear STALENESS."""
+    if verdict == "STALE":
+        return (
+            "STALE (#198): this pipeline built a DIFFERENT artifact than the evidence names. The\n"
+            "evidence is still TRUE about the artifact it was measured against — stale, not wrong.\n"
+            "It CANNOT be cleared by regenerating the fields: that rewrites the artifact trio while\n"
+            "PRESERVING nonce and container_image, asserting a PASS for an artifact the A5 gate never saw.\n"
+            "  fix: re-run the A5 gate against THIS artifact, and record nonce + container_image from that run.\n"
+            + detail
+        )
+    return (
+        "DRIFT (#198): a GIT-AXIS field disagrees with what this tree derives — a false git claim.\n"
+        "  regenerate: ops/m8-evidence-generate.py --write, then commit the result.\n" + detail
+    )
+
+
+def ci_wiring_ok() -> bool:
+    """Gate the gate's own wiring (#198 ruling): FALSIFICATION (any non-zero not in the allow-list)
+    blocks everywhere; STALENESS (exit STALE_EXIT) is allow_failure off-tag; a TAG still blocks both.
+    A job whose own wiring cannot be checked is reviewed on a promise (#194)."""
+    src = (pathlib.Path(__file__).resolve().parent.parent / ".gitlab-ci.yml").read_text()
+    m = re.search(r"^m8-evidence-drift:\n(.*?)(?=^\S)", src, re.M | re.S)
+    if not m:
+        return False
+    block = m.group(1)
+    tag_blocks = bool(re.search(r"\$CI_COMMIT_TAG", block)) and "allow_failure: false" in block
+    stale_allowed = bool(re.search(rf"exit_codes:\s*\[\s*{STALE_EXIT}\s*\]", block))
+    return tag_blocks and stale_allowed
 
 
 def self_test() -> int:
@@ -215,6 +285,51 @@ def self_test() -> int:
         ok("container_image is preserved, never drift")
     else:
         bad("a changed container_image must not be drift — it is measured by the gate")
+
+    # RULING (operator, 2026-10-14): a wrong field is one of TWO KINDS, with different remedies.
+    #   DRIFT (falsification): a GIT-AXIS field disagrees with what THIS tree derives -> the evidence
+    #     asserts a git fact that is FALSE; regenerating costs nothing (no measurement) -> BLOCKING.
+    #   STALE (staleness): ONLY the artifact TRIO disagrees -> the evidence is still TRUE about the
+    #     artifact it was measured against, merely stale for the one just built -> report-only.
+    # The remedy differs because --write FABRICATES on the trio: it rewrites artifact/… while
+    # PRESERVING nonce + container_image, asserting a PASS for an artifact the A5 gate never saw.
+    trio_stale = (
+        f"{EVIDENCE} placeholder header\n"
+        "gate_sha: aaaa\nartifact: jack-v0.2.0-gAAAA-linux-x64.tar.gz\nartifact_sha256: 11\n"
+        "artifact_source_sha: AAAA\ncontainer_image: debian@sha256:22\n"
+        "gate_runner_sha: bbbb\nnonce: M8-oldrun\n"
+    )
+    fields_newart = {
+        "gate_sha": "aaaa", "gate_runner_sha": "bbbb",
+        "artifact": "jack-v0.2.0-gBBBB-linux-x64.tar.gz", "artifact_sha256": "22",
+        "artifact_source_sha": "BBBB",
+    }
+    v, _ = classify(trio_stale, fields_newart)
+    if v == "STALE":
+        ok("git axes agree, trio differs -> STALE (not DRIFT)")
+    else:
+        bad(f"a stale trio must be STALE, got {v!r}")
+    if "--write" not in remedy("STALE", "x"):
+        ok("the STALE remedy does NOT recommend --write (which would fabricate on the trio)")
+    else:
+        bad("the STALE remedy must not recommend --write")
+
+    # A GIT-AXIS disagreement is DRIFT (falsification) — its remedy IS --write.
+    v2, _ = classify(trio_stale.replace("gate_sha: aaaa", "gate_sha: zzzz"), fields_newart)
+    if v2 == "DRIFT":
+        ok("a git-axis disagreement -> DRIFT (falsification)")
+    else:
+        bad(f"a git-axis disagreement must be DRIFT, got {v2!r}")
+    if "--write" in remedy("DRIFT", "x"):
+        ok("the DRIFT remedy recommends --write")
+    else:
+        bad("the DRIFT remedy must recommend --write")
+
+    # WIRING GATE (#198 ruling): FALSIFICATION blocks everywhere; STALENESS is allow_failure off-tag.
+    if ci_wiring_ok():
+        ok(".gitlab-ci.yml: m8-evidence-drift blocks on DRIFT, allows exit 2 (STALE) off-tag")
+    else:
+        bad(".gitlab-ci.yml: the drift job's allow_failure/exit_codes wiring is wrong")
 
     # FLAW 2 (#198): a pipeline with NO artifact derives only the git-derived fields; the artifact
     # lines are left EXACTLY as committed -> no drift, so the check is satisfiable without a build.
@@ -356,11 +471,13 @@ def main() -> int:
     fields = derive(root, commit, include_artifact=shipping_pipeline())
     committed = ev.read_text()
     if args.write:
+        # --write clears the GIT AXES only. It PRESERVES nonce + container_image, so it must never be
+        # used to "clear" a stale artifact trio: that would assert a PASS the A5 gate never took.
         ev.write_text(render(committed, fields))
-        print(f"regenerated {len(GENERATED)} fields in {EVIDENCE}")
+        print(f"regenerated {len(GENERATED)} git-derived fields in {EVIDENCE} (nonce/container_image preserved)")
         return 0
-    d = drift(committed, fields)
-    if d is None:
+    verdict, detail = classify(committed, fields)
+    if verdict == "OK":
         # No-artifact pipeline (#198 flaw 2): only the git-derived fields were available, so the
         # artifact lines were left exactly as committed — say so, rather than claim a check we did not do.
         if "artifact" in fields:
@@ -368,10 +485,11 @@ def main() -> int:
         else:
             print(f"{EVIDENCE}: OK — git-derived fields agree (no artifact this pipeline; artifact lines kept as committed)")
         return 0
-    print(f"ERROR: {EVIDENCE} drifted from the built artifact (#198):", file=sys.stderr)
-    print(d, file=sys.stderr)
-    print("  regenerate: ops/m8-evidence-generate.py --write, then commit the result", file=sys.stderr)
-    return 1
+    # DRIFT (falsification) => exit 1, blocking on every pipeline. STALE => exit STALE_EXIT, which the
+    # job maps to allow_failure off-tag (#198 ruling: the evidence is true, merely stale).
+    print(f"{EVIDENCE}:", file=sys.stderr)
+    print(remedy(verdict, detail), file=sys.stderr)
+    return 1 if verdict == "DRIFT" else STALE_EXIT
 
 
 if __name__ == "__main__":

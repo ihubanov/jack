@@ -963,8 +963,20 @@ m8-evidence-drift:
   variables:
     GIT_DEPTH: "0"
   needs: [{job: build, optional: true}]
+  # The operator ruled the split by WHAT KIND OF WRONG (#198, 2026-10-14). JOB-LEVEL, because
+  # `rules:allow_failure` accepts only a boolean: STALENESS (the artifact trio names a different
+  # artifact, exit 2) is ALLOWED here; FALSIFICATION (a git-axis lie, exit 1) is not in the list and
+  # therefore BLOCKS. The tag rule below overrides this to `false`, so a tag blocks BOTH kinds.
+  allow_failure:
+    exit_codes: [2]
   rules:
+    # TAG / release — and therefore the publish path, which is tags-only. BLOCK on BOTH kinds of wrong:
+    # this is where the claim ships, so a stale one must STOP A SHIP. (A rule's boolean allow_failure
+    # overrides the job-level object above.)
     - if: '$CI_COMMIT_TAG'
+      allow_failure: false
+    # Everywhere else (default branch AND MRs). The `changes:` list is NOT narrowed — the job must
+    # still fire so a hand-edit is always seen.
     - changes: ["docs/gates/m8-clean-container-gate.evidence", "ops/m8-evidence-generate.py", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", "install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
   before_script: []
   cache: { key: "m8-evidence-drift", paths: [] }

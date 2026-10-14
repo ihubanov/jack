@@ -48,6 +48,29 @@ proves touches the runner **not at all**). Excluding merges makes each value the
 actually *changed* the file. The job also sets `GIT_DEPTH: "0"` so a shallow clone cannot cut the
 traversal off before the axis commit.
 
+**Two kinds of wrong, and they are not treated the same (#198 ruling, operator, 2026-10-14).**
+`m8-evidence-drift` does NOT return one verdict; it splits by WHAT KIND OF WRONG:
+
+```
+DRIFT  = FALSIFICATION — a GIT-AXIS field (gate_sha, gate_runner_sha) disagrees with what THIS tree
+                         derives. A false git claim. `--write` clears it (no measurement). Exit 1.
+                         -> BLOCKING on every pipeline, main and MRs.
+STALE  = STALENESS     — ONLY the artifact trio (artifact, artifact_sha256, artifact_source_sha)
+                         disagrees. The evidence is still TRUE about the artifact it was MEASURED
+                         against, merely stale for the one just built. Exit 2.
+                         -> allow_failure off-tag; BLOCKING on CI_COMMIT_TAG (and the tags-only
+                            publish path — that is where the claim ships).
+```
+
+**Why the split is forced, and why `STALE` must never say "regenerate".** `--write` rewrites the
+artifact trio while **preserving** `nonce` and `container_image` (both measurements of the live A5 run,
+`derive()`/`render()`). So following "regenerate, then commit" on a *stale* file yields a file whose
+nonce and image digest came from an A5 run against the OLD artifact while `artifact:` names the NEW
+one — a PASS asserted for an artifact the gate never saw. **The only honest clear of STALENESS is a
+fresh A5 run against THIS artifact, recording `nonce` + `container_image` from that same run.**
+The second reason: the tarball name carries the merge's short sha, so a trio-blocking main is red *by
+design* after every code merge — a check that is red by design trains everyone to ignore red (#197).
+
 `ops/m8_gate_staleness.sh` no longer checks the release surface or the gate runner: both are caught
 by `m8-evidence-drift` **from the branch**, naming the drifted field. What generation cannot answer —
 and the only thing left to check — is whether the **manual A5 verdict** was taken under the **current**
