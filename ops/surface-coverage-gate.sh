@@ -107,7 +107,14 @@ gate() {
     while IFS= read -r c; do
       [ -n "$c" ] || continue
       "$bin" "$c" --help > "$tmp/jc_help" 2>&1 || true
-      extract_subcommands_single "$c" "$tmp/jc_help" >> "$tmp/jk_s"
+      # Only a REAL subcommand may contribute level-2 rows. When `$c` is NOT one of Jack's
+      # subcommands, `jack $c --help` prints the TOP-LEVEL help (the token is a prompt), whose
+      # Commands block would falsely attribute Jack's OWN subcommands to the missing parent — e.g.
+      # `jack plugin --help` would report plugin/install (#155 bucket D). A real subcommand's help
+      # names `jack $c` in its Usage line; the top-level help does not.
+      if grep -qE "^Usage:.*[^A-Za-z-]$c([^A-Za-z-]|$)" "$tmp/jc_help"; then
+        extract_subcommands_single "$c" "$tmp/jc_help" >> "$tmp/jk_s"
+      fi
     done < "$tmp/ref_c"
     csort < "$tmp/jk_s" > "$tmp/jk_s.2"; mv "$tmp/jk_s.2" "$tmp/jk_s"; assert_csorted "$tmp/jk_s"
   else
