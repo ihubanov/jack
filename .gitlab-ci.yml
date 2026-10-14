@@ -900,6 +900,7 @@ install-smoke:
     - bash ops/install-smoke-bootstrap.sh --self-test
     - bash ops/install-smoke-bootstrap.sh "$ART"
 
+<<<<<<< HEAD
 # --- the #191 END-TO-END gate. Consumes the SHIPPED artifact, installs it with the installer, and
 # exercises the self-hosted SAGE path end to end: the shipped binary starts its OWN node (bundled by
 # !278) under a scratch JACK_CONFIG_DIR, a task is seeded through the node's own auto-import, and the
@@ -932,21 +933,32 @@ kanban-e2e:
     - bash conformance/gates/kanban-e2e/run.sh --self-test
     - bash conformance/gates/kanban-e2e/run.sh --e2e
 
-# #198 — the M8 clean-container evidence is GENERATED, not hand-maintained. Six of its seven values
+# #198 — the M8 clean-container evidence is GENERATED, not hand-maintained. Five of its seven values
 # are derivable from the pipeline that BUILT the artifact (gate_sha, artifact, artifact_sha256,
-# artifact_source_sha, container_image, gate_runner_sha), so they are regenerated here and
+# artifact_source_sha, gate_runner_sha), so they are regenerated here and
 # drift-checked with the SAME generate-then-`git diff --exit-code` pattern `ip-provenance-report`
 # uses: if the committed docs/gates/m8-clean-container-gate.evidence disagrees with the tarball this
 # pipeline built, the job FAILS and names the field. It runs AFTER `build` (needs:) so it consumes the
 # real artifact — and, because `needs:` bypasses stage order, a red lint stage cannot hide it.
 # `--self-test` runs FIRST and is negative-controlled: a hand-edited generated field must go RED
-# (§6.4.1; it already caught a real bug in this script). Only `nonce` and the A5 verdict stay a
-# MANUAL re-run — a gate proving a real model turn happened must not be synthesisable from git
-# metadata. NO gateway allowlist: this half runs anywhere, which is why it is the half that gates.
+# (§6.4.1; it already caught a real bug in this script). `nonce` AND `container_image` stay MANUAL —
+# a real turn must not be synthesisable from git metadata, and the container digest is the RESOLVED
+# digest only an engine can produce (#198 flaw 3). NO gateway allowlist: this half runs anywhere.
+#
+# `needs` is OPTIONAL (#198 flaw 2). A commit that touches only the evidence gets a `changes:` match
+# here but no `build` job to need; a hard `needs: [build]` would make the pipeline UNRUNNABLE —
+# exactly the wall #196 removed, back again, and on the commit most likely to hand-edit the file.
+# With `optional: true` the job still runs, `--check` derives only the git-derived fields, and the
+# artifact lines are left exactly as committed — so a hand-edit is still caught, which is the whole
+# point of this MR.
+#
+# The artifact-bound fields are derived ONLY on the SHIPPING pipeline (the default branch or a tag,
+# `shipping_pipeline()`): a branch/MR rebuilds the tarball from its own commit, so comparing it to the
+# committed evidence would red every code MR — the same branch-independence wall #196 removed.
 m8-evidence-drift:
   image: rust:1-bookworm
   stage: build
-  needs: [build]
+  needs: [{job: build, optional: true}]
   rules:
     - if: '$CI_COMMIT_TAG'
     - changes: ["docs/gates/m8-clean-container-gate.evidence", "ops/m8-evidence-generate.py", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", "install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
