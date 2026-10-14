@@ -195,21 +195,14 @@ The **wire effect** is a request-body field: the resolved level is sent as
 `docs/spec/provider/wire-format.md`). Absent → the body carries `output_config.effort: "high"`
 (observed in the pinned `provider/request-wire.json`).
 
-**Observation:** the **fork** (`claude-local`, the oracle — see §1 note and
-`docs/spec/core/cli-surface.md:4-6`; a direct `claude-local --help` at vintage
-`1.0.0-local+gb9a9adacf.dirty.20261014` re-confirms the four-level string) plus
-`conformance/fixtures/core/cli-help.txt` (line 25);
-`docs/spec/core/observation-sweep-noninteractive.md` §3 #167 (the exit-1 rejection); and the
+**Observation:** the fork `claude-local` (the oracle; §1) — a direct `claude-local --help` at
+vintage `1.0.0-local+gfc2a543f4.20261014` prints the four-level string, and `--effort bogus` exits
+1 — plus `conformance/fixtures/core/cli-help.txt` (line 25),
+`docs/spec/core/observation-sweep-noninteractive.md` §3 #167 (the exit-1 rejection), and the
 request-body field in `provider/request-wire.json`. Provenance:
 `docs/provenance/core/167-effort-flag.md`. Jack reproduces the four-level set, the default `high`,
 the exit-1 rejection, and emits `output_config.effort`; its resolved value is observable via
 `jack --dump-effort`.
-
-> **Not the oracle: the official binary.** The operator's `~/.local/bin/claude` (the **official
-> Anthropic Claude Code `2.1.299` ELF**) lists a fifth level `xhigh` and **warns** on an unknown
-> value instead of erroring. That binary is **not** the reference — the oracle is the `claude-local`
-> **fork** (`~/.local/bin/claude-local` → `tools/claude-local/run.sh` → `node dist/cli.mjs`, per
-> §1). Its four-level / exit-1 behaviour, recorded here, is authoritative.
 
 ---
 
