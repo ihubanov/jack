@@ -876,7 +876,7 @@ claude-local-dev's own recommendation, and I agree: adopt the above as an algori
 
 ## 7. The claude-local port (handover 2026-10-14)
 
-The operator directed that this be a **port of his own code**, not a rebuild: *"try to replicate as much as possible code from that session, because much if not all of it is written by me"*. claude-local-dev staged the reference source at `/media/data/fun-noSync/tools/jack-port-staging/beast-sage-ts/` — verified on arrival: 6 dynmem modules, 2 judge files, 88 memory-orchestration files, 63 assets, 7 ab-harness files, and a `MANIFEST.md` that maps every vendor interface and both seams. Provenance: **operator-authored throughout, nothing vendor-forked**, so Jack's clean-room discipline is not engaged.
+The operator directed that this be a **port of his own code**, not a rebuild: *"try to replicate as much as possible code from that session, because much if not all of it is written by me"*. claude-local-dev staged the reference source at the port-staging directory (`<tools root>/jack-port-staging/beast-sage-ts/`) — verified on arrival: 6 dynmem modules, 2 judge files, 88 memory-orchestration files, 63 assets, 7 ab-harness files, and a `MANIFEST.md` that maps every vendor interface and both seams. Provenance: **operator-authored throughout, nothing vendor-forked**, so Jack's clean-room discipline is not engaged.
 
 ### 7.1 The two seams in Jack
 
@@ -916,7 +916,7 @@ Two different facts, and keeping them apart is the point: "dynamic memories work
 
 More operator-authored modules accepted and awaiting staging: `verifyEngine/`, `peering/` (with scrub + export ledger), `coordinator/`, `teamMemorySync/`, `hooks/housekeeping/`, `localOnlyGuard`, `upstreamproxy`, `server/beast/`. Each maps to a measured gap, and two of them — the verification engine (B9) and the export ledger (B20) — were rows I expected to design from the spec's prose.
 
-hunch is **read from its own repo** (`/media/data/fun-noSync/tools/hunch-public`), deliberately **not copied**: a copy rots against the live service and we would be porting against a stale contract while believing it current. The port pins a known revision instead, so a later server change surfaces as a deliberate bump rather than silent drift.
+hunch is **read from its own repo** (the operator's `hunch-public` repository, `<tools root>/hunch-public`), deliberately **not copied**: a copy rots against the live service and we would be porting against a stale contract while believing it current. The port pins a known revision instead, so a later server change surfaces as a deliberate bump rather than silent drift.
 
 ### 7.7 The hunch pin — and the drift that runs the *wrong* way
 
