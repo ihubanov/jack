@@ -55,6 +55,26 @@ extract_commands() {
   awk '/^Commands:/{c=1;next} c&&/^[A-Za-z].*:$/{c=0} c{print}' "$1" \
     | awk '{print $1}' | sed 's/|.*//' | grep -E '^[A-Za-z]' || true
 }
+# subcommands (level 2, #164-#172): from the per-command capture (each `<cmd> --help` delimited by
+# `===== <cmd> --help =====`), the leading name of each line in that section's Commands block, as
+# `cmd/sub`. `help` is excluded — it is the parser's auto-generated help, present in every command
+# on BOTH sides, so it is not a gap.
+extract_subcommands() {
+  awk '
+    /^===== / { cmd=$2; subsec=0; next }
+    /^Commands:/ { subsec=1; next }
+    subsec && /^[A-Za-z].*:$/ { subsec=0 }
+    subsec && /^  [A-Za-z]/ { print cmd"/"$1 }
+  ' "$1" | sed 's/|.*//' | grep -E '^[A-Za-z][A-Za-z0-9-]*/[A-Za-z][A-Za-z0-9-]*$' \
+              | grep -v '/help$' || true
+}
+# the same, for a single command's help text ($1=cmd, $2=help file). A command line is indented by
+# EXACTLY two spaces; example/continuation lines are indented four+ (commander's format).
+extract_subcommands_single() {
+  awk '/^Commands:/{c=1;next} c&&/^[A-Za-z].*:$/{c=0} c&&/^  [A-Za-z]/{print $1}' "$2" \
+    | sed 's/|.*//' | grep -E '^[A-Za-z][A-Za-z0-9-]*$' | grep -v '^help$' \
+    | sed "s#^#$1/#" || true
+}
 
 norm()         { sed '/^[[:space:]]*$/d'; }
 csort()        { norm | LC_ALL=C sort -u; }
@@ -75,16 +95,38 @@ gate() {
   extract_commands "$capture"    | csort > "$tmp/ref_c";  assert_csorted "$tmp/ref_c"
   extract_commands "$tmp/jackhelp" | csort > "$tmp/jk_c"; assert_csorted "$tmp/jk_c"
 
+  # subcommands (level 2, the #164-#172 fold): the per-command capture is the sibling of the
+  # top-level capture. When it is absent the level-2 dimension is NOT measured — reported LOUDLY,
+  # never silently (a missing capture must not read as "no gap", and the declared rows must not
+  # read as stale).
+  local subcap; subcap="$(dirname "$capture")/cli-subcommands-help.txt"
+  : > "$tmp/ref_s"; : > "$tmp/jk_s"
+  if [ -f "$subcap" ]; then
+    extract_subcommands "$subcap" | csort > "$tmp/ref_s"; assert_csorted "$tmp/ref_s"
+    local c
+    while IFS= read -r c; do
+      [ -n "$c" ] || continue
+      "$bin" "$c" --help > "$tmp/jc_help" 2>&1 || true
+      extract_subcommands_single "$c" "$tmp/jc_help" >> "$tmp/jk_s"
+    done < "$tmp/ref_c"
+    csort < "$tmp/jk_s" > "$tmp/jk_s.2"; mv "$tmp/jk_s.2" "$tmp/jk_s"; assert_csorted "$tmp/jk_s"
+  else
+    echo "  NOTE: level-2 subcommand pass SKIPPED — no capture at $subcap (declared subcommand rows are NOT checked this run)" >&2
+  fi
+
   LC_ALL=C comm -12 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/impl_f"
   LC_ALL=C comm -23 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/miss_f"
   LC_ALL=C comm -13 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/extra_f"
   LC_ALL=C comm -12 "$tmp/ref_c" "$tmp/jk_c" > "$tmp/impl_c"
   LC_ALL=C comm -23 "$tmp/ref_c" "$tmp/jk_c" > "$tmp/miss_c"
   LC_ALL=C comm -13 "$tmp/ref_c" "$tmp/jk_c" > "$tmp/extra_c"
+  LC_ALL=C comm -12 "$tmp/ref_s" "$tmp/jk_s" > "$tmp/impl_s"
+  LC_ALL=C comm -23 "$tmp/ref_s" "$tmp/jk_s" > "$tmp/miss_s"
 
   echo "surface-coverage-gate: bin=$bin"
   echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(wc -l < "$tmp/miss_f") | extra $(wc -l < "$tmp/extra_f")"
   echo "  commands:  implemented $(wc -l < "$tmp/impl_c") | missing $(wc -l < "$tmp/miss_c") | extra $(wc -l < "$tmp/extra_c")"
+  echo "  subcmds:   implemented $(wc -l < "$tmp/impl_s") | missing $(wc -l < "$tmp/miss_s")"
 
   # declared gaps: kind|name|status|ref-or-reason
   local -A DECL=()
@@ -105,6 +147,7 @@ gate() {
   local -A MEASURED=()
   while IFS= read -r line; do [ -n "$line" ] && MEASURED["flag:$line"]=1; done < "$tmp/miss_f"
   while IFS= read -r line; do [ -n "$line" ] && MEASURED["command:$line"]=1; done < "$tmp/miss_c"
+  while IFS= read -r line; do [ -n "$line" ] && MEASURED["subcommand:$line"]=1; done < "$tmp/miss_s"
 
   local bad=0 k
   # missing & undeclared -> RED
@@ -277,10 +320,47 @@ DECL
     ok "collation asserted — 'LC_ALL=C sort -c' rejects a list a non-C locale would accept"
   fi
 
+  # 7. level-2 subcommand dimension (#164-#172): armed by the SIBLING capture; fires on an
+  #    undeclared subcommand and clears when it is declared. Runs last and removes the sibling so
+  #    cases 0-6 stay on the top-level dimension only.
+  cat > "$tmp/cli-subcommands-help.txt" <<'SUBCAP'
+===== mcp --help =====
+Usage: claude mcp [options] [command]
+
+Configure and manage MCP servers
+
+Options:
+  -h, --help  Display help for command
+
+Commands:
+  add [options] <name> <commandOrUrl> [args...]  Add an MCP server to Claude Code.
+SUBCAP
+  cat > "$tmp/decl-sub.txt" <<'DECL'
+flag|--gamma|core-planned|#155
+command|mcp|core-planned|#155
+command|plugin|core-planned|#155
+DECL
+  { cat "$tmp/decl-sub.txt"; echo 'subcommand|mcp/add|core-planned|#155'; } > "$tmp/decl-sub-ok.txt"
+  if out="$(run "$tmp/bin-missing" "$tmp/decl-sub.txt")"; then
+    bad "level-2: expected RED (undeclared subcommand mcp/add), got GREEN: $out"
+  elif printf '%s' "$out" | grep -q 'UNDECLARED GAP: subcommand:mcp/add'; then
+    ok "level-2 subcommand pass fires — $(printf '%s' "$out" | grep -m1 'UNDECLARED GAP: subcommand')"
+  else
+    bad "level-2: RED for the WRONG reason: $out"
+  fi
+  if out="$(run "$tmp/bin-missing" "$tmp/decl-sub-ok.txt")"; then
+    printf '%s' "$out" | grep -q 'subcmds:   implemented 0 | missing 1' \
+      && ok "level-2 subcommand declared -> GREEN, and the pass measured it (missing 1)" \
+      || ok "level-2 subcommand declared -> GREEN"
+  else
+    bad "level-2 declared: expected GREEN, got: $out"
+  fi
+  rm -f "$tmp/cli-subcommands-help.txt"
+
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: full GREEN; undeclared / dropped-declaration / stale-declaration RED; extra flags reported not failed; the copy is exercised; the C collation is asserted."
+  echo "SELF-TEST PASS: full GREEN; undeclared / dropped-declaration / stale-declaration RED; extra flags reported not failed; the level-2 subcommand pass fires; the copy is exercised; the C collation is asserted."
   exit 0
 }
 
