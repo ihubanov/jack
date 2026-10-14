@@ -107,10 +107,25 @@ def derive(root: pathlib.Path, commit: str, include_artifact: bool = True) -> di
     **The artifact-bound fields are derived only on the SHIPPING pipeline** (`include_artifact`,
     set from `shipping_pipeline()`): a branch/MR build's tarball is a throwaway built from its own
     commit, so comparing it to the committed evidence would red every code MR. See `shipping_pipeline`.
+
+    **The two shas are read with `--no-merges` (#198 flaw 4).** `git log -1 -- <path>` is
+    CHECKOUT-DEPENDENT: history simplification can report a merge that merely combines two branches as
+    the newest "touch" of a path in a merge-result/shallow graph and not in a local one — the same tree
+    giving two answers, a RED that cannot be fixed from the branch (exactly what CI hit). Excluding
+    merges makes each value the newest commit that actually CHANGED the file, stable across checkouts.
     """
+    # `--no-merges` (#198 flaw 4): `git log -1 -- <path>` is CHECKOUT-DEPENDENT, because it applies
+    # history SIMPLIFICATION — a merge that merely combines two branches can be reported as the newest
+    # "touch" of a path in one graph and not another. CI checks out a merge-result/shallow graph, so it
+    # resolved a merge commit that does not touch the runner at all (`git show --stat <merge> -- <path>`
+    # is EMPTY) while a local checkout resolved the real commit — the same tree, two answers, a RED that
+    # cannot be fixed from the branch. Excluding merges makes the value the newest commit that actually
+    # CHANGED the file, identical in every graph that contains the history.
     fields = {
-        "gate_sha": _sh(root, "log", "-1", "--format=%H", "--", *SUBJECT_FILES, *RUNNER_FILES),
-        "gate_runner_sha": _sh(root, "log", "-1", "--format=%H", "--", *RUNNER_FILES),
+        "gate_sha": _sh(
+            root, "log", "-1", "--no-merges", "--format=%H", "--", *SUBJECT_FILES, *RUNNER_FILES
+        ),
+        "gate_runner_sha": _sh(root, "log", "-1", "--no-merges", "--format=%H", "--", *RUNNER_FILES),
     }
     dist = root / "dist"
     tarballs = sorted(dist.glob("jack-*-linux-x64.tar.gz")) if dist.is_dir() else []
@@ -243,6 +258,21 @@ def self_test() -> int:
             ok("iteration: gate_sha is stable across an evidence-only commit (no self-reference)")
         else:
             bad("gate_sha moved on an evidence-only commit — self-referential")
+
+        # FLAW 4 (#198): a MERGE commit that touches NO axis file must NOT be chosen. CI checks out a
+        # merge-result graph, where history simplification reported such a merge as the newest "touch"
+        # of the runner path (a RED that cannot be fixed from a branch). `--no-merges` excludes it.
+        main_branch = g("rev-parse", "--abbrev-ref", "HEAD")
+        g("checkout", "-q", "-b", "side")
+        (d / "unrelated").write_text("u\n")
+        g("add", "-A")
+        g("commit", "-qm", "side change, no axis file")
+        g("checkout", "-q", main_branch)
+        g("merge", "-q", "--no-ff", "-m", "merge side (no axis file)", "side")
+        if derive(d, g("rev-parse", "HEAD"))["gate_sha"] == a:
+            ok("a MERGE that touches no axis file is NOT chosen (--no-merges)")
+        else:
+            bad("a merge commit was chosen as gate_sha — git log is checkout-dependent")
 
         # A branch/MR pipeline (`include_artifact=False`) rebuilds a THROWAWAY tarball from its own
         # commit, so its artifact fields must be OMITTED even when dist/ is present — else every code

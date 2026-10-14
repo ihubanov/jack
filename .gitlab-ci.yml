@@ -900,7 +900,6 @@ install-smoke:
     - bash ops/install-smoke-bootstrap.sh --self-test
     - bash ops/install-smoke-bootstrap.sh "$ART"
 
-<<<<<<< HEAD
 # --- the #191 END-TO-END gate. Consumes the SHIPPED artifact, installs it with the installer, and
 # exercises the self-hosted SAGE path end to end: the shipped binary starts its OWN node (bundled by
 # !278) under a scratch JACK_CONFIG_DIR, a task is seeded through the node's own auto-import, and the
@@ -958,6 +957,11 @@ kanban-e2e:
 m8-evidence-drift:
   image: rust:1-bookworm
   stage: build
+  # The derivation reads shas from git history (`git log -1 --no-merges -- <paths>`). A shallow
+  # (depth-20) clone can cut the traversal off before the newest axis commit, so this job needs the
+  # FULL history — the same reason `m8-gate-staleness` sets it.
+  variables:
+    GIT_DEPTH: "0"
   needs: [{job: build, optional: true}]
   rules:
     - if: '$CI_COMMIT_TAG'

@@ -40,6 +40,14 @@ catch the mutable TAG resolving differently).
 runner moves, which is when the evidence *should* go stale, and committing the evidence does not
 perturb it.
 
+Both shas are read with **`--no-merges`** (#198 flaw 4). `git log -1 -- <path>` is checkout-dependent:
+history simplification can report a *merge* that merely combines two branches as the newest "touch" of
+a path in a merge-result graph (what CI checks out) and not in a local one — the same tree, two
+answers, a RED nobody can fix from the branch. CI hit exactly this (a merge that `git show --stat`
+proves touches the runner **not at all**). Excluding merges makes each value the newest commit that
+actually *changed* the file. The job also sets `GIT_DEPTH: "0"` so a shallow clone cannot cut the
+traversal off before the axis commit.
+
 `ops/m8_gate_staleness.sh` no longer checks the release surface or the gate runner: both are caught
 by `m8-evidence-drift` **from the branch**, naming the drifted field. What generation cannot answer —
 and the only thing left to check — is whether the **manual A5 verdict** was taken under the **current**
