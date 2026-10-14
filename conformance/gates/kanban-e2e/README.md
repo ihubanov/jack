@@ -37,6 +37,15 @@ run.sh --assert-ownership FILE                        # one captured result is t
 `--e2e` env: `JACK_BIN` (required, the installed binary), `JACK_SAGE_BIN` (installed `sage-gui`;
 optional — the bundle beside the binary is found via `find_bin`), `JACK_E2E_TIMEOUT` (default 90s).
 
+## Verified
+
+Run on the CI-built artifact in an **isolated container** (`--network none`), against the node the
+binary starts itself, with the **pinned** `sage-gui` (v11.23.23 / `96c2975`): **PASS** — step 5
+refused a foreign listener with no sentinel, and step 4 delivered `"SAGE board: 1 open task(s):\n-
+[planned] [TASK] jack-e2e-probe-… (…)"` with `data` the real task list. The same gate went **RED**
+with a named reason against an old `sage-gui` `dev` build — proof the assertion reads the REAL
+board, not a vacuous pass.
+
 ## Why the gate reads the MODEL's content
 
 A gate on the `Outcome` (or on `--sage-board`) sails through #191: `--sage-board` is green and the
