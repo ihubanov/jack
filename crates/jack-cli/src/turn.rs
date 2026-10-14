@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
     agent_tool_definition, send_message_tool_definition, Agent, AgentConfig, NotificationChannel,
-    RunResult, SendMessageRunner, TeammateBus, ToolOutput, ToolRunner, TurnOutcome, DEFAULT_SENDER,
-    DEFAULT_TEAM,
+    RunResult, SendMessageRunner, TeammateBus, ToolOutput, ToolRunner, TurnOutcome, TurnVerdict,
+    DEFAULT_SENDER, DEFAULT_TEAM,
 };
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
@@ -121,8 +121,15 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     return ExitCode::from(1);
                 }
             }
-            emit(&result, format, &prep.session_id);
-            ExitCode::SUCCESS
+            // #193: a turn that produced ZERO content blocks is NOT a success. `verdict` names
+            // WHICH empty case it is (no model vs no content); the envelope carries a non-success
+            // subtype and the process exits non-zero, so an empty turn can never read as an answer.
+            let verdict = result.verdict(&prep.model);
+            emit(&result, format, &prep.session_id, verdict);
+            if let Some(reason) = verdict.empty_reason() {
+                eprintln!("error: {reason}");
+            }
+            ExitCode::from(verdict.exit_code())
         }
         Err(err) => {
             eprintln!("error: provider: {err}");
@@ -432,6 +439,19 @@ async fn prepare(
     let runner = SendMessageRunner::new(bus).with_inner(Box::new(inner));
 
     let model = crate::resolve_model(model);
+    // #193: refuse BEFORE the request leaves the process. An unset model is the cheap, early
+    // failure — the same way an unset endpoint already reports itself (`base_url_from_env`:
+    // "no base URL set: export JACK_BASE_URL"). Sending a request with no model and reading the
+    // empty stream back as a normal end-of-turn is the silent-dead-path shape this closes; the
+    // turn-loop guard ([`RunResult::verdict`]) then handles the case where the model is present
+    // but the stream still carries no content.
+    if model.trim().is_empty() {
+        eprintln!(
+            "error: no model set: export JACK_MODEL (or pass --model) — refusing before the \
+             request leaves the process"
+        );
+        return Err(ExitCode::from(1));
+    }
     let mut agent_config = AgentConfig {
         model: model.clone(),
         max_turns: 8,
@@ -826,17 +846,23 @@ impl ToolRunner for McpRunner {
 ///
 /// `session_id` is included in the JSON result so the turn is resumable by id (spec
 /// session-store §5).
-fn emit(result: &RunResult, format: &str, session_id: &str) {
+///
+/// #193: `verdict` decides the `subtype`. It is `"success"` ONLY for a real answer — a turn with
+/// zero content blocks carries `"error"` (and a `reason`), so an empty assistant message can never
+/// be reported as a success in `--output-format json`.
+fn emit(result: &RunResult, format: &str, session_id: &str, verdict: TurnVerdict) {
     if format == "json" || format == "stream-json" {
-        let success = matches!(result.outcome, TurnOutcome::EndTurn);
-        let record = serde_json::json!({
+        let mut record = serde_json::json!({
             "type": "result",
-            "subtype": if success { "success" } else { "error" },
+            "subtype": verdict.subtype(),
             "session_id": session_id,
             "num_turns": result.turns,
             "outcome": format!("{:?}", result.outcome),
             "messages": result.messages,
         });
+        if let Some(reason) = verdict.empty_reason() {
+            record["reason"] = serde_json::Value::String(reason.to_string());
+        }
         println!("{record}");
         return;
     }

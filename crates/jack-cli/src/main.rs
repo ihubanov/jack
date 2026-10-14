@@ -47,9 +47,13 @@ mod turn;
 mod subagents;
 
 /// Resolve the model for a run: the explicit `--model` wins, else `JACK_MODEL`, else the empty
-/// string (the adapter/gateway decides). The legacy `CLAUDE_MODEL` / `ANTHROPIC_MODEL` fallbacks
-/// were removed (#153 class 2). Shared by the live `-p` turn and the interactive launch so the two
-/// paths cannot drift.
+/// string. The legacy `CLAUDE_MODEL` / `ANTHROPIC_MODEL` fallbacks were removed (#153 class 2).
+/// Shared by the live `-p` turn and the interactive launch so the two paths cannot drift.
+///
+/// An empty result is **not** sent to the gateway (#193): the `-p`/held turn refuses it before the
+/// request leaves the process (`turn.rs::prepare`), and the turn-loop guard ([`jack_core::RunResult`]'s
+/// `verdict`) refuses an empty turn if a configured model still produces no content. The empty
+/// string therefore means "nothing resolved here", never "let the gateway decide".
 ///
 /// Gated on the features that actually run a live turn — with neither enabled it has no caller,
 /// and `cargo clippy -- -D warnings` refuses dead code.
