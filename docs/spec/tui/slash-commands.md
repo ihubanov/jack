@@ -72,15 +72,36 @@ value next to it.
 
 **Observation:** every `20261014-0*-*.txt` frame; e.g. `20261014-01-composer-at-rest.txt`.
 
-## 5. Not established (recorded, not filled in)
+## 5. Escape, and an unknown command (observed — follow-up captures)
 
-- **Escape on the menu** — no frame reached it. (The related MCP picker in §3 does carry a
-  `… Esc to cancel` footer; the **command menu's** own footer is not visible in the captures.)
-- **An unknown command** — e.g. `/zzz` — no frame reached it; whether it is rejected, sent to the
-  model as text, or something else is **UNKNOWN**. (Jack's current behaviour — `/quit` reaching the
-  model as text — is what #134 flagged; the reference's is not observed here.)
-- **Arrow-key navigation of the menu** — the MCP picker (§3) shows `↑↓ to navigate`; the command
-  menu's own navigation keys are not visible in the captures.
+Originally recorded here as unestablished; two follow-up reference runs closed them.
+
+### 5.1 Escape dismisses the menu
+**Escape closes the menu and leaves the typed text in the composer** — after `/` then Esc, the
+composer still reads `❯ /` and the menu is gone (the status row drops the menu, keeping `● high ·
+/effort`). Esc is a **dismiss**, not a clear.
+
+**Observation:** fixture `tui/pty/20261014-07-slash-esc-closes-menu.txt`.
+
+### 5.2 An unknown command is REJECTED locally — `Unknown skill: <name>`
+`/zzz` then Enter prints, on the transcript line:
+
+```
+❯ Unknown skill: zzz
+```
+
+and returns to the composer (`? for shortcuts`) — it **does not exit** and is **not sent to the
+model**. So the reference does **not** treat an unmatched `/name` as text. (Contrast: a **`//zzz`**
+— a doubled slash — *is* sent to the model as a turn; the reference uses `//` as the escape for a
+literal leading slash. Both observed.)
+
+**Observation:** fixture `tui/pty/20261014-08-slash-unknown-skill.txt` (the `/zzz` frames; the
+`//zzz`-to-model behaviour is noted from the same run, not separately pinned).
+
+### 5.3 Still not established
+- **Arrow-key navigation of the command menu** — the MCP picker (§3) shows `↑↓ to navigate`; the
+  command menu's own navigation keys are not visible in the captures.
+- The exact **exit/timeout** semantics of the `/zzz` rejection message.
 
 ## 6. The commands Jack must have on day one
 
