@@ -208,6 +208,17 @@ impl<B: Backend> TuiUi<B> {
         t.extend(lines);
     }
 
+    /// Seal the current assistant message block (#189). Any line that is **not** part of the
+    /// message — a tool call/result, a notice, an error, the user's own turn — ends the block, so
+    /// the next assistant delta opens a NEW block instead of re-rendering over those lines. Without
+    /// this, [`TuiUi::rerender_assistant`]'s "truncate back to the message start" reclaims
+    /// interleaved output and erases it — the tool-call line between two text messages, the defect
+    /// gate12/gate15 catch and the `post_tool_answer_*` unit test caught.
+    fn seal_assistant_block(&self) {
+        self.assistant_buf.lock().unwrap().clear();
+        *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
+    }
+
     /// Append a tool result as a **multi-line** block (#189).
     ///
     /// The old renderer collapsed every result to `content.lines().next()` — a single bare line —
@@ -593,15 +604,13 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
         match event {
             UiEvent::TurnStarted { turn } => {
                 self.set_status(format!("turn {turn}"));
-                self.assistant_buf.lock().unwrap().clear();
-                *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
+                self.seal_assistant_block();
             }
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
                 self.push_line(format!("{USER_PREFIX}{text}"));
-                self.assistant_buf.lock().unwrap().clear();
-                *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
+                self.seal_assistant_block();
             }
             UiEvent::AssistantTextDelta { text, .. } => {
                 // Accumulate then RE-RENDER the message in place (#189): plain text appears on the
@@ -612,11 +621,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.rerender_assistant();
             }
             UiEvent::AssistantTextDone { .. } => {
-                // Separator only; the text is already drawn progressively, and the next message gets
-                // its own attributed `Jack:` line (#186).
-                self.assistant_buf.lock().unwrap().clear();
+                // Separator only; the text is already drawn progressively. Sealing ends this message
+                // block, so the next one (e.g. the answer after a tool call) starts fresh (#186).
                 self.push_line(String::new());
-                *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
+                self.seal_assistant_block();
             }
             UiEvent::ToolCallRequested { call_id, name, .. } => {
                 self.tool_names
@@ -624,6 +632,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .unwrap()
                     .insert(call_id, name.clone());
                 self.push_line(format!("[tool] {name}"));
+                self.seal_assistant_block();
             }
             UiEvent::ToolCallStarted { .. } => {}
             UiEvent::ToolCallFinished {
@@ -649,9 +658,16 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                         }
                     }
                 }
+                self.seal_assistant_block();
             }
-            UiEvent::Notice { message, .. } => self.push_line(format!("[note] {message}")),
-            UiEvent::Error { message } => self.push_line(format!("[error] {message}")),
+            UiEvent::Notice { message, .. } => {
+                self.push_line(format!("[note] {message}"));
+                self.seal_assistant_block();
+            }
+            UiEvent::Error { message } => {
+                self.push_line(format!("[error] {message}"));
+                self.seal_assistant_block();
+            }
             UiEvent::TurnFinished { stop_reason, .. } => {
                 // A human label, or nothing at all (#145). The wire spelling (`end_turn`, …) is
                 // never drawn — `footer()` returns `None` for a normal end of turn, which the
