@@ -74,6 +74,10 @@ pub struct TuiUi<B: Backend> {
     /// capture that fills this from a real keypress lands with the interactive runner; until then
     /// a renderer can be driven deterministically by queueing decisions here (as the tests do).
     scripted_decisions: Mutex<VecDeque<PermissionDecision>>,
+    /// Scripted answers for [`TuiUi::ask_workspace_trust`] (#202), drained in order — the chosen
+    /// option **index**. Empty (or shorter than asked) means **no answer ⇒ fail closed**: the
+    /// caller must treat `None` as "do not trust".
+    scripted_trust: Mutex<VecDeque<usize>>,
     /// Queued [`InputEvent`]s for [`Ui::next_input`] (#77). Empty in a non-interactive run.
     input_queue: Mutex<VecDeque<InputEvent>>,
     /// The `❯` cursor position on the open permission dialog (1-based); #77 moves it.
@@ -114,6 +118,7 @@ impl<B: Backend> TuiUi<B> {
             tool_names: Mutex::new(HashMap::new()),
             pending_dialog: Mutex::new(None),
             scripted_decisions: Mutex::new(VecDeque::new()),
+            scripted_trust: Mutex::new(VecDeque::new()),
             input_queue: Mutex::new(VecDeque::new()),
             dialog_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
@@ -178,6 +183,26 @@ impl<B: Backend> TuiUi<B> {
     /// Queue an answer for the next [`Ui::request_permission`] call (see the field docs).
     pub fn queue_permission_decision(&self, decision: PermissionDecision) {
         self.scripted_decisions.lock().unwrap().push_back(decision);
+    }
+
+    /// Queue an answer for the next [`TuiUi::ask_workspace_trust`] (#202) — the chosen option index.
+    pub fn queue_trust_answer(&self, index: usize) {
+        self.scripted_trust.lock().unwrap().push_back(index);
+    }
+
+    /// Ask the workspace-trust question (#202) as an overlay and return the chosen option index, or
+    /// `None` when **no answer** was obtained — fail **closed**, so a caller MUST treat `None` as
+    /// "do not trust" (a trust prompt must never silently become a grant). Mirrors
+    /// [`Ui::request_permission`]'s overlay + scripted-answer machinery; the live key capture that
+    /// fills the answer is the interactive runner's (#77), so a non-interactive renderer returns
+    /// `None`.
+    pub fn ask_workspace_trust(&self, cwd: &std::path::Path) -> Option<usize> {
+        *self.pending_dialog.lock().unwrap() = Some(PermissionDialog::workspace_trust(cwd));
+        self.draw();
+        let answer = self.scripted_trust.lock().unwrap().pop_front();
+        *self.pending_dialog.lock().unwrap() = None;
+        self.draw();
+        answer
     }
 
     /// Queue an [`InputEvent`] for the next [`Ui::next_input`] (#77). The live reader that fills
@@ -1203,5 +1228,17 @@ mod tests {
             !text.contains("\t") && !text.contains("     1"),
             "the Read line-number gutter was not stripped (#189):\n{text}"
         );
+    }
+
+    /// #202: `ask_workspace_trust` returns the chosen index, and **fail-closed** `None` when no
+    /// answer is obtained — `None` must never be read as trust.
+    #[test]
+    fn ask_workspace_trust_returns_the_answer_or_none_fail_closed() {
+        let ui = TuiUi::new(TestBackend::new(80, 20));
+        // No queued answer ⇒ None (fail closed).
+        assert_eq!(ui.ask_workspace_trust(std::path::Path::new("/tmp/x")), None);
+        // A queued index comes back verbatim (0 = the "Yes, I trust" option).
+        ui.queue_trust_answer(0);
+        assert_eq!(ui.ask_workspace_trust(std::path::Path::new("/tmp/x")), Some(0));
     }
 }
