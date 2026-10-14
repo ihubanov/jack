@@ -23,9 +23,13 @@ case "${1:-}" in
   --self-test)
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
     out="$tmp/export"; mkdir -p "$out"
-    if ! "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
-      echo "SELF-TEST FAIL: gate went RED on a clean (empty) tree."; exit 1
-    fi
+    # A synthetic HOME carrying a .git-credentials, so the BELT (the org-specific half) can RUN here
+    # the way it runs for the operator. Synthetic host — no real value.
+    fhome="$tmp/home"; mkdir -p "$fhome"
+    printf 'https://user:tok@synth-gitlab.example\n' > "$fhome/.git-credentials"
+    run() { HOME="${1:-$fhome}" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; }
+
+    run || { echo "SELF-TEST FAIL: gate went RED on a clean (empty) tree."; exit 1; }
     # Plant the FIRST entry of the canonical list — no second hardcoded path to drift from it.
     # (sed -n ...q, not grep|head: under `set -o pipefail` the pipe can SIGPIPE the grep.)
     pat="$(sed -n '/^[[:space:]]*[^#[:space:]]/ {p;q;}' "$LIST")"
@@ -34,23 +38,26 @@ case "${1:-}" in
       */) mkdir -p "$out/$pat"; : > "$out/${pat}PLANTED" ;;
       *)  mkdir -p "$out/$(dirname "$pat")"; : > "$out/$pat" ;;
     esac
-    if "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
-      echo "SELF-TEST FAIL: gate stayed GREEN with a planted excluded path ($pat)."; exit 1
-    fi
+    run && { echo "SELF-TEST FAIL: gate stayed GREEN with a planted excluded path ($pat)."; exit 1; }
     rm -rf "$out"; mkdir -p "$out"
-    if ! "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
-      echo "SELF-TEST FAIL: gate RED again after the plant was removed."; exit 1
-    fi
-    # CONTENT-scan control (#201): an internal-CLASS value must go RED, and it must do so with HOME
-    # pointed at an EMPTY dir (no credential file) — proving the scan RUNS without one instead of
-    # SKIPPING to green. Uses a synthetic RFC1918 (documentation space), not a real value.
-    empty_home="$(mktemp -d)"
-    printf 'gateway 10.11.12.13:1234\n' > "$out/leak.txt"
-    if HOME="$empty_home" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
-      echo "SELF-TEST FAIL: content scan stayed GREEN on an internal-class value with no credential."; rm -rf "$empty_home"; exit 1
-    fi
-    rm -f "$out/leak.txt"; rm -rf "$empty_home"
-    echo "SELF-TEST PASS: clean tree GREEN; planted '$pat' RED; removed -> GREEN; internal-class value RED (no credential)."
+    run || { echo "SELF-TEST FAIL: gate RED again after the plant was removed."; exit 1; }
+
+    # CONTENT class (#201): a synthetic RFC1918 — a CLASS member, not a real value — must go RED.
+    echo "gateway 10.11.12.13" > "$out/leak.txt"
+    run && { echo "SELF-TEST FAIL: an internal-class value stayed GREEN."; exit 1; }
+    rm -f "$out/leak.txt"
+    # Carry the scanner's `/home/u/` accepted-by-construction rule — BOTH directions:
+    echo "home /home/u/.jack/x" > "$out/synth.txt"
+    run || { echo "SELF-TEST FAIL: the /home/u synthetic placeholder was flagged (over-broad)."; exit 1; }
+    echo "home /home/alice/proj" > "$out/synth.txt"
+    run && { echo "SELF-TEST FAIL: a real-looking /home/alice was NOT flagged."; exit 1; }
+    rm -f "$out/synth.txt"
+
+    # FAIL CLOSED (#201): with HOME at an EMPTY dir the org-specific BELT cannot run, so the gate
+    # must NOT report clean. A check that cannot run is never green.
+    empty_home="$tmp/emptyhome"; mkdir -p "$empty_home"
+    run "$empty_home" && { echo "SELF-TEST FAIL: empty HOME reported CLEAN (fail-open)."; exit 1; }
+    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; empty HOME not clean (fail-closed)."
     exit 0
     ;;
 esac
@@ -97,37 +104,42 @@ echo "publish-gate GREEN: no excluded path in the publish tree."
 # the first was gated.
 #
 # #201: this scan used to READ the internal host from the operator's credential file and, when
-# that file was absent (a CI runner, a contributor clone — every machine but the operator's),
-# print "content scan SKIPPED (not passed)" and `return 0`, which the caller read as CLEAN. A
-# check that cannot run must never be green. It also grepped only the one host string it had been
-# taught. Both are fixed by scanning the CLASS with PATTERNS that need NO credential — the same
-# regex family conformance/gates/ip-fixtures/scan.py matches. It therefore has no "cannot run"
-# state: it always runs, and it catches values it was never told about.
+# that file was absent, print "content scan SKIPPED (not passed)" and `return 0`, which the caller
+# read as CLEAN. A check that cannot run must never be green. It also grepped only the one host it
+# had been taught. Two halves now, told apart:
+#   * the CLASS half is ORG-AGNOSTIC and needs NO credential — it always runs;
+#   * the BELT half is the ORG-SPECIFIC host, read at runtime and never baked in, and it FAILS
+#     CLOSED when the credential cannot be read (never a silent clean).
 content_scan() {
   local tree="$1" bad=0 hits
-  #: RFC1918 literals (with an optional :port), the internal-domain family, local absolute paths.
-  local CLASS='\b(10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b'
-  local DOMAIN='([A-Za-z0-9.-]*infosec-consult\.com|gl-dcnf|dreamteam%2Fjack)'
-  local PATHY='(/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*)'
-  hits="$(grep -rlE "$CLASS|$DOMAIN|$PATHY" "$tree" 2>/dev/null || true)"
+  #: The CLASS — org-agnostic, NO literal internal value here (so the file could ship without
+  #: leaking one). Same family as conformance/gates/ip-fixtures/scan.py: local absolute paths,
+  #: RFC1918 literals, a generic internal-host prefix shape, a URL-encoded path separator.
+  local CLASS='/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*|\b(10|172|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b|\bgl-[a-z0-9][a-z0-9-]*\b|[A-Za-z0-9._%-]+%2F[A-Za-z0-9._-]+'
+  # The `/home/u/` synthetic placeholder is accepted by construction (the same rule scan.py
+  # carries) — a test home, not a real one. Filtered per MATCH, so a real /home/alice/ is RED.
+  hits="$(grep -rnE "$CLASS" "$tree" 2>/dev/null | grep -vE '/home/u/' || true)"
   if [ -n "$hits" ]; then
     echo "publish-gate RED: an internal-class value appears in the publish tree:" >&2
-    printf '  %s\n' $hits >&2
+    printf '  %s\n' "$hits" >&2
     bad=1
   fi
-  # BELT (not the gate): if the credential file IS readable, also grep the host it names. This is
-  # redundant with DOMAIN above (the host's domain matches), which is the point — the gate does
-  # not DEPEND on this file, so its absence can never make the scan pass silently.
+  # BELT — the ORG-SPECIFIC host, read at runtime from the operator's credential file; never baked
+  # into this source. FAILS CLOSED: if the credential cannot be read the org-specific half did NOT
+  # run, and the gate must not report clean.
   local host=""
   host="$(grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null | sed 's/^@//' \
           | grep -E 'gitlab|^gl-' | head -1)"
-  if [ -n "$host" ]; then
-    hits="$(grep -rl -- "$host" "$tree" 2>/dev/null || true)"
-    if [ -n "$hits" ]; then
-      echo "publish-gate RED: the internal host appears in the publish tree:" >&2
-      printf '  %s\n' $hits >&2
-      bad=1
-    fi
+  if [ -z "$host" ]; then
+    echo "publish-gate INDETERMINATE: the internal host could not be read from \$HOME/.git-credentials —" >&2
+    echo "  the org-specific half did NOT run; refusing to report clean (a check that cannot run is never green)." >&2
+    return 3
+  fi
+  hits="$(grep -rl -- "$host" "$tree" 2>/dev/null || true)"
+  if [ -n "$hits" ]; then
+    echo "publish-gate RED: the internal host appears in the publish tree:" >&2
+    printf '  %s\n' $hits >&2
+    bad=1
   fi
   return $bad
 }
@@ -136,4 +148,4 @@ if ! content_scan "${TREE:-${1:-}}"; then
   echo "publish-gate: FAILED on content (see above). Redact, then re-run." >&2
   exit 1
 fi
-echo "publish-gate: content scan clean (internal-class values: RFC1918 / internal domain / local paths)."
+echo "publish-gate: content scan clean (internal-class: RFC1918 / internal-host shape / local paths; org host belt)."

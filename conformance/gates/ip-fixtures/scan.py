@@ -45,9 +45,16 @@ CATS = [
         r"ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("REDACTION", re.compile(
-        r"/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./-]+|"
+        # ORG-AGNOSTIC by design (#201): this file SHIPS (a conformance gate is correctly in scope),
+        # and a scanner holding a literal VALUE is a COPY, not self-reference — the pattern-vs-value
+        # test applied to the scanner itself. So no org-specific host/domain/group literal here; the
+        # org-specific string lives only in the runtime belt read from ~/.git-credentials, in the half
+        # that does NOT ship. Classes kept: local absolute paths, RFC1918 literals, a generic
+        # internal-host prefix shape, and a generic URL-encoded path separator.
+        r"/home/[A-Za-z0-9_.-]+/|/media/[A-Za-z0-9_./,-]*|"
         r"\b(?:10|172|192\.168)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|"
-        r"[A-Za-z0-9.-]*infosec-consult\.com|gl-dcnf|dreamteam%2Fjack")),
+        r"\bgl-[a-z0-9][a-z0-9-]*\b|"
+        r"[A-Za-z0-9._%-]+%2F[A-Za-z0-9._-]+")),
     ("THIRD-PARTY", re.compile(
         # a captured third-party HTML BODY. Prose that merely NAMES a page (e.g. a spec line
         # describing the observed "Example Domain" response) is not the material itself.
@@ -131,21 +138,20 @@ def scan(root):
             base_name = fn
             if base_name == ".git":                                    # worktree gitfile
                 continue
-            # Which exemptions are LOAD-BEARING? An exemption is load-bearing only if removing it
-            # would neuter the thing it protects. So the test is PATTERNS vs COPIES (#201):
-            #   * a SCANNER/redactor holds PATTERNS (its own regex; its find/replace pairs) — its
-            #     self-reference is by construction, nothing real escapes -> exempt (scan.py,
-            #     publish-scope.sh);
-            #   * a LEDGER that lists the LITERAL values is not self-reference, it is a COPY of the
-            #     leak -> NOT exempt; redact it and let the scanner guard it like any other file.
-            #     (The two ledgers were `<placeholders>`-only after #201's redaction, so un-exempting
-            #     them loses nothing — and the scanner now covers them.)
-            #   * sage-signing-observed.json carries the agent's PUBLIC identity BY DESIGN (it is
-            #     what makes the captured goldens verifiable) -> exempt, operator's deployment call.
+            # Which name-exemptions are LOAD-BEARING? An exemption is load-bearing only if removing
+            # it would neuter the thing it protects. So the test is PATTERNS vs COPIES (#201):
+            #   * scan.py holds its own REGEX (this file; also covered by the `conformance/gates/`
+            #     clause below) -> self-reference by construction, nothing real escapes -> exempt.
+            #   * the publishing TOOLCHAIN (publish-scope.sh, publish-gate.sh, …) also holds patterns
+            #     and, in the redactor's case, literal find/replace pairs — but it is NOT exempted by
+            #     NAME here. It is EXCLUDED from the export by ops/publish-exclude.txt (#201), which
+            #     this scanner already derives its skip from at runtime — ONE list, no second to drift.
+            #   * a LEDGER that lists LITERAL values is a COPY of the leak -> not exempt; redact it
+            #     and let the scanner guard it (both ledgers are `<placeholders>`-only after #201).
+            #   * sage-signing-observed.json carries the agent's PUBLIC identity BY DESIGN (it is what
+            #     makes the captured goldens verifiable) -> exempt, operator's deployment call.
             if ("conformance/gates/" in path            # any gate's scanner code holds patterns by construction
-                    or base_name in {"publish-scope.sh",        # a REDACTOR: its find/replace pairs ARE its job
-                                     "publish-gate.sh",         # the publication gate: its class PATTERNS ARE its job (#201)
-                                     "sage-signing-observed.json"}):  # public identity BY DESIGN
+                    or base_name in {"sage-signing-observed.json"}):  # public identity BY DESIGN
                 # NB: shift-log.md is NOT listed here — it is excluded by ops/publish-exclude.txt
                 # (the one canonical list) and skipped above, so listing it again would be the drift.
                 continue
