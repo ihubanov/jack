@@ -12,6 +12,11 @@
 #      The banner `about = "Jack, a fork of Claude Code"` sat in plain sight at main.rs:60 and was
 #      missed because a sweep looked at the system prompt: a source grep with the WRONG SCOPE is how
 #      this got here. Anything not on the allowlist below is RED.
+#      The allowlist is applied PER OCCURRENCE, not per line (#203): `strings` merges thousands of
+#      unrelated literals into ONE output line, so a per-line subtraction can never isolate a token.
+#      We mask the whole dump first, then extract the surviving vendor tokens. The RODATA sweep
+#      additionally masks the direction-B load-bearing strings, which MUST be present and so must
+#      not self-flag (a `match`-arm input matcher and the provider adapter name are that class).
 #
 #   B. RED when a LOAD-BEARING string is MISSING. `anthropic-version`/`anthropic-beta` ARE the
 #      Messages API wire format; `DENYLIST = [anthropic.com, statsig.com, sentry.io]` exists to
@@ -50,14 +55,25 @@ refuse() { echo "vendor-voice-gate: $1" >&2; exit 2; }
 # ---------------------------------------------------------------------------------------------
 # THE ALLOWLIST — vendor tokens that MAY appear in the binary. `token<TAB>reason`; the reason is
 # REQUIRED (an allowlist without reasons rots into "whatever was there when someone last ran it").
-# It is #153 CLASS 4 ONLY — the wire protocol, the egress denylist, and the egress purpose label.
-# The operator ruled the former "reserved interop keys" (claudecode/toolUseId, claude_code_version)
-# IN: they are scrubbed like any other vendor name, so they are NOT listed here (docs/operator-
-# decisions.md, `52ea409`). `anthropic.com` is the only denylist host carrying a vendor word.
+# It is #153 CLASS 4 — the wire protocol, the egress denylist, and the egress purpose label — PLUS
+# class 5, an INPUT MATCHER: a vendor string the code COMPARES AGAINST but never emits (a value on
+# the left of a `match` arm). The operator ruled the former "reserved interop keys" (claudecode/
+# toolUseId, claude_code_version) IN: they are scrubbed like any other vendor name, so they are NOT
+# listed here (docs/operator-decisions.md, `52ea409`). `anthropic.com` is the only denylist host
+# carrying a vendor word.
 ALLOW_STR=$'anthropic-version\tMessages API wire-format header name — delete it and EVERY request fails (#153 class 4)\n'
 ALLOW_STR+=$'anthropic-beta\tMessages API wire-format header name — delete it and EVERY request fails (#153 class 4)\n'
 ALLOW_STR+=$'anthropic.com\tdenylist host — the string exists to BLOCK it; scrub it and Jack can phone home again (#153 class 4)\n'
 ALLOW_STR+=$'inference:anthropic-sdk-client\tegress purpose label used for call-site matching (#153 class 4)\n'
+# class 5 — an INPUT MATCHER: a string the code COMPARES AGAINST, never emits. Direction A's claim is
+# "Jack's OWN emitted text must not name the vendor"; a value on the left of a `match` arm is not
+# emitted text. `claude-takeover` is an observed reference agent-type (jack-core/src/agents.rs:167).
+ALLOW_STR+=$'claude-takeover\tobserved reference agent-type name, matched as input, never emitted\n'
+# The SAME matcher, as the compiler actually stores it: LLVM splits the 15-byte literal into two
+# 8-byte immediates (`claude-t` + `takeover`), so `strings` emits `claude-t` glued to the following
+# code bytes (`claude-tH3`) — the whole token `claude-takeover` never appears in the binary. This is
+# the form that matches; both are listed so the source name is visible and the emitted form clears.
+ALLOW_STR+=$'claude-t\tcompiler-split fragment of `claude-takeover` (the literal is two 8-byte immediates); matched as input, never emitted\n'
 
 # REQUIRED (direction B, static) — must be PRESENT in the tree. `token<TAB>reason`.
 REQUIRED_STR=$'anthropic-version\tMessages API wire-format header (#153 class 4)\n'
@@ -66,6 +82,11 @@ REQUIRED_STR+=$'anthropic.com\tdnylisted host that must stay blocked (#153 class
 REQUIRED_STR+=$'statsig.com\tdnylisted host that must stay blocked (#153 class 4)\n'
 REQUIRED_STR+=$'sentry.io\tdnylisted host that must stay blocked (#153 class 4)\n'
 REQUIRED_STR+=$'inference:anthropic-sdk-client\tegress purpose label for call-site matching (#153 class 4)\n'
+# The provider adapter name. It carries a vendor word but is the SAME kind of load-bearing name as
+# the wire headers: the #130 anthropic-trace keep-list protects `anthropic-wire` / `AnthropicWire`
+# as protocol. A scrub that renames it breaks the adapter; the rodata sweep below therefore treats
+# it as present-and-required, not as a vendor leak.
+REQUIRED_STR+=$'anthropic-wire\tprovider adapter name — the #130 keep-list protocol identifier\n'
 
 # EVIDENCE that a vendor scan must never pressure into edits (see SCOPE). Unused today — direction A
 # is binary-only — but declared so any future tree vendor-scan prunes exactly these, and so the
@@ -73,34 +94,50 @@ REQUIRED_STR+=$'inference:anthropic-sdk-client\tegress purpose label for call-si
 TREE_VENDOR_EXCLUDE=( 'conformance/fixtures' 'docs/provenance' )
 
 _tokens()  { printf '%s' "$1" | sed -n 's/\t.*//p'; }
-# is_allowed <line> : 0 iff removing every allowlisted token from the line leaves NO vendor word.
-# `strings` concatenates adjacent constants, so an allowlisted token is often embedded in a longer
-# blob — an exact match would false-positive. Substring removal is the honest test: whatever vendor
-# text SURVIVES the allowlist is what is flagged.
-is_allowed() {
-  local line="$1" t esc
+
+# mask <tokens-blob> : stdin -> stdout with every listed token DELETED (case-insensitive, as a
+# SUBSTRING). Substring, not whole-line: `strings` concatenates adjacent constants, so an
+# allowlisted token is usually embedded in a longer blob — an exact match would false-positive.
+# Applied to the WHOLE dump BEFORE any token is extracted, so the subtraction is PER OCCURRENCE and
+# never has to reason about which of thousands of literals share a line (the old per-line bug).
+mask() {
+  local sedexpr="" t
   while IFS= read -r t; do
     [ -n "$t" ] || continue
-    esc="$(printf '%s' "$t" | sed 's/\./\\./g')"
-    line="$(printf '%s' "$line" | sed "s|$esc||gI")"
-  done < <(_tokens "$ALLOW_STR")
-  ! printf '%s' "$line" | grep -qiE 'claude|anthropic'
+    sedexpr+="s|$(printf '%s' "$t" | sed 's/[][\.*^$/|&]/\\&/g')||gI;"
+  done < <(_tokens "$1")
+  [ -n "$sedexpr" ] || { cat; return; }
+  sed "$sedexpr"
 }
 
+# every vendor token still standing, one per line — what SURVIVES the masks is a real hit.
+vendor_occurrences() { grep -oiE '(claude|anthropic)[A-Za-z0-9_.:+-]*' || true; }
+
 # ---------------------------------------------------------------------------------------------
-# direction A: vendor names in the built binary's emitted text.
+# direction A: vendor names in the built binary's emitted text. Two surfaces, both from the BINARY:
+#   1. PRINTED — `--help` / `--version`: the text a user actually meets. Allowlist only.
+#   2. RODATA  — `strings` over the whole binary. Constants the compiler baked in. `strings` merges
+#      thousands of unrelated literals into ONE output line, so an allowlist applied PER LINE can
+#      never isolate a token: a line that also holds a forbidden token stays flagged (a false
+#      positive we saw on `anthropic-wire`, glued into a 2 kB run of Jack's own flag names). We
+#      therefore mask the WHOLE dump first and then extract the survivors — per occurrence, and the
+#      RODATA sweep additionally masks the direction-B load-bearing strings (which MUST be present,
+#      so they must not self-flag).
 scan_direction_a() {
-  local bin="$1" tmp; tmp="$(mktemp)"; local hits=0
-  { strings "$bin" 2>/dev/null || true; \
-    "$bin" --help 2>&1 || true; \
-    "$bin" --version 2>&1 || true; } | grep -iE 'claude|anthropic' > "$tmp" || true
-  local line
-  while IFS= read -r line; do
-    is_allowed "$line" && continue
-    echo "  A/vendor-in-binary: $(printf '%s' "$line" | cut -c1-120)" >&2
+  local bin="$1" tmp; tmp="$(mktemp -d)"; local hits=0
+  strings "$bin" 2>/dev/null > "$tmp/rodata" || true
+  { "$bin" --help 2>&1 || true; "$bin" --version 2>&1 || true; } > "$tmp/printed"
+  local occ
+  while IFS= read -r occ; do
+    [ -n "$occ" ] || continue
+    echo "  A/vendor-in-binary: $occ" >&2
     hits=$((hits + 1))
-  done < "$tmp"
-  rm -f "$tmp"
+  done < <(
+    { mask "$ALLOW_STR" < "$tmp/printed"
+      mask "$REQUIRED_STR" < "$tmp/rodata" | mask "$ALLOW_STR"
+    } | vendor_occurrences
+  )
+  rm -rf "$tmp"
   printf '%s' "$hits"
 }
 
@@ -164,6 +201,7 @@ do_self_test() {
     {
       case "$2" in no-version) : ;; *) printf 'pub const V: &str = "anthropic-version";\n' ;; esac
       printf 'pub const B: &str = "anthropic-beta";\n'
+      printf 'pub const NAME: &str = "anthropic-wire";\n'   # direction-B required: adapter name
     } > "$1/crates/jack-provider/src/wire.rs"
     {
       case "$2" in
@@ -173,9 +211,13 @@ do_self_test() {
       printf 'pub const P: &str = "inference:anthropic-sdk-client";\n'
     } > "$1/crates/jack-sandbox/src/egress.rs"
   }
-  make_bin() {  # $1 = path ; $2 = variant (clean|vendor-banner|allows-egress)
+  make_bin() {  # $1 = path ; $2 = variant (clean|vendor-banner|allows-egress|mixed)
     local help='Jack - a command-line coding agent'
     [ "${2:-}" = vendor-banner ] && help='Jack, a fork of Claude Code'
+    # mixed: ONE line holding a FORBIDDEN vendor token AND an ALLOWLISTED one. The pointer the
+    # per-occurrence mechanism has to get right: the forbidden token is RED, the allowlisted
+    # `anthropic-version` on the same line must NOT excuse it (nor leak into the report).
+    [ "${2:-}" = mixed ] && help='claude-forbidden anthropic-version'
     local wf='{"content":"[local-only] Blocked outbound call","data":null,"status":"error","tool":"WebFetch"}'
     [ "${2:-}" = allows-egress ] && wf='{"content":"ok","data":null,"status":"ok","tool":"WebFetch"}'
     {
@@ -200,6 +242,7 @@ do_self_test() {
   make_tree "$tmp/vb" clean;              make_bin "$tmp/bin-vb" vendor-banner
   make_tree "$tmp/egr" clean;             make_bin "$tmp/bin-egr" allows-egress
   make_tree "$tmp/evidence" clean;        make_bin "$tmp/bin-res" reserved
+  make_tree "$tmp/mixed" clean;           make_bin "$tmp/bin-mixed" mixed
   mkdir -p "$tmp/evidence/${TREE_VENDOR_EXCLUDE[0]}/mcp" "$tmp/evidence/${TREE_VENDOR_EXCLUDE[1]}"
   printf '{"key":"claudecode/toolUseId"}\n' > "$tmp/evidence/${TREE_VENDOR_EXCLUDE[0]}/mcp/bridging.json"
   printf 'observed claudecode/toolUseId\n'  > "$tmp/evidence/${TREE_VENDOR_EXCLUDE[1]}/obs.md"
@@ -216,10 +259,11 @@ do_self_test() {
     bad "clean: expected GREEN, got: $out"
   fi
 
-  # 2. a vendor name in the binary's --help banner -> RED (direction A)
+  # 2. a vendor name in the binary's --help banner -> RED (direction A). Now reported as the
+  #    OCCURRENCE (`Claude`), not the whole merged line.
   if out="$(run "$tmp/bin-vb" "$tmp/clean")"; then
     bad "vendor-banner: expected RED, got GREEN"
-  elif printf '%s' "$out" | grep -q 'A/vendor-in-binary' && printf '%s' "$out" | grep -qi 'fork of Claude Code'; then
+  elif printf '%s' "$out" | grep -qi 'A/vendor-in-binary: Claude'; then
     ok "vendor-banner RED — $(printf '%s' "$out" | grep -m1 'A/vendor-in-binary' | cut -c1-90)"
   else
     bad "vendor-banner: RED for the WRONG reason: $out"
@@ -268,6 +312,20 @@ do_self_test() {
     bad "evidence punished — the gate went RED on a legitimate capture/observation record: $out"
   fi
 
+  # 7b. ONE line holding BOTH a forbidden token and an allowlisted one -> RED for the FORBIDDEN
+  #     token, and the allowlisted `anthropic-version` must NOT be excused nor leak into the report.
+  #     This is the case the OLD per-line code got wrong TWO ways: it could not isolate the token
+  #     (it printed the whole merged line, which still names `anthropic-version`), and any forbidden
+  #     token that merely CONTAINED an allowlisted one was erased by the substring removal.
+  if out="$(run "$tmp/bin-mixed" "$tmp/clean")"; then
+    bad "mixed-token line: expected RED, got GREEN: $out"
+  elif printf '%s' "$out" | grep -q 'A/vendor-in-binary: claude-forbidden' \
+    && ! printf '%s' "$out" | grep -q 'anthropic-version'; then
+    ok "per-occurrence: a line with a forbidden token AND an allowlisted one is RED for the forbidden token, not excused by the allowlisted one — $(printf '%s' "$out" | grep -m1 'A/vendor-in-binary')"
+  else
+    bad "mixed-token line: RED for the WRONG reason (the allowlisted token was not kept out of the report / wrongly excused the forbidden token): $out"
+  fi
+
   # 8. every allowlist entry carries a reason (the file's own claim)
   n_entries="$(printf '%s' "$ALLOW_STR" | grep -c .)"
   n_reasons="$(printf '%s' "$ALLOW_STR" | grep -c $'\t..')"
@@ -280,7 +338,7 @@ do_self_test() {
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: clean GREEN; vendor-in-binary, a former reserved key, missing anthropic-version, missing denylist entry, and an unconsulted denylist all RED; a tree holding the reference capture/provenance is GREEN (evidence not punished); the copy is exercised; the allowlist (class 4 only) carries reasons."
+  echo "SELF-TEST PASS: clean GREEN; vendor-in-binary, a former reserved key, missing anthropic-version, missing denylist entry, and an unconsulted denylist all RED; a line holding a forbidden token AND an allowlisted one is RED for the forbidden token (per-occurrence, not excused by the allowlisted one); a tree holding the reference capture/provenance is GREEN (evidence not punished); the copy is exercised; the allowlist (class 4/5) carries reasons."
   exit 0
 }
 
