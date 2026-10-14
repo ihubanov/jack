@@ -49,6 +49,14 @@ timeout/exit semantics of the `/zzz` rejection (`docs/spec/tui/slash-commands.md
 **Jack design is NOT a row here.** The day-one command list (`/help`, `/effort`) and its
 **AWAITING OPERATOR** flag are in the spec §6, separated from this observation axis.
 
+# Provenance — tui — #134 the `/status` panel
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-05 | **`/status` opens a tabbed panel** with a three-tab header (`Status` / `Config` / `Usage`) and `Label: value` rows on the **Status** tab: `Version:`, `Session name: /rename to add a name`, `Session ID:`, `cwd:`, `Auth token: ANTHROPIC_AUTH_TOKEN`, `Anthropic base URL:`, `Model:`, `MCP servers: 1 connected, 2 pending · /mcp`, `Setting sources: User settings`, footer `Esc to cancel`. Two rows are affordances naming a command (`/rename`, `/mcp`). | Drove the reference **interactively under a PTY** (pyte, 120×40) and typed `/status` + Enter; the panel region was captured verbatim in the phase-1 enumeration output. No reference source read. Bundle header: **`1.0.0-local+g77c04285d.dirty.20261005`**. **PARTIAL** — the retained output is a panel-region capture, not a full cell-exact frame. | `docs/spec/tui/status-panel.md` §1 | *(no cell-exact fixture — partial capture; see spec §4)* |
+| 2026-10-05 | **`/help` and `/config` rendered NO panel** in the same run — the screen stayed at the rest state (`❯`, `? for shortcuts`) and no panel content appeared in any retained frame. Recorded **INCONCLUSIVE** (panel state NOT reached), not "the command does nothing". | Same phase-1 PTY run; the frames show only the rest state. Corroborated by the later sweep's `20261014-06-slash-help` (also INCONCLUSIVE). | `docs/spec/tui/status-panel.md` §3 | — |
+| 2026-10-05 | The `Config` and `Usage` **tabs and the tab-switch key were not reached** — only the `Status` tab's fields were captured. | Same run; no frame shows those tabs. | `docs/spec/tui/status-panel.md` §2 | — |
+
 # Provenance — tui — #145 transcript chrome: stop reason, attribution, cursor
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
