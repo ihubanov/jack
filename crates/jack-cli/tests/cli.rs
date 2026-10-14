@@ -129,7 +129,10 @@ fn the_four_refused_commands_refuse_by_name() {
     ] {
         let (code, _out, err) = run(&[cmd]);
         assert_ne!(code, Some(0), "`{cmd}` must refuse, not act");
-        assert!(err.contains(needle), "`{cmd}` must name what Jack does instead: {err:?}");
+        assert!(
+            err.contains(needle),
+            "`{cmd}` must name what Jack does instead: {err:?}"
+        );
     }
 }
 
