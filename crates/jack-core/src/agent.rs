@@ -301,6 +301,125 @@ pub struct RunResult {
     pub turns: u32,
 }
 
+/// #193: a turn that ended (`EndTurn`) but whose final assistant message carried **zero content
+/// blocks** — the silent-dead-path shape. Such a turn is indistinguishable from a real answer
+/// unless it is refused, so it is never reported as a success.
+///
+/// The two causes are kept apart so the reason names the RIGHT one (a caller that cannot tell
+/// "no model was configured" from "the model answered nothing" is left re-deriving the bug, which
+/// is exactly how #193 cost a night of clean-container triage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyTurn {
+    /// (a) No model was resolvable — `JACK_MODEL` unset and no explicit `--model` — so the request
+    /// left without a usable model and the stream came back empty.
+    NoModel,
+    /// (b) A model WAS configured but the stream still ended with zero content blocks.
+    NoContent,
+}
+
+impl EmptyTurn {
+    /// The named reason, printed to stderr and carried in the JSON envelope. Distinguishes the
+    /// two cases so the operator is not left guessing.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            EmptyTurn::NoModel => {
+                "no model configured: set JACK_MODEL (or pass --model) — the turn carried no \
+                 usable model and produced no content"
+            }
+            EmptyTurn::NoContent => {
+                "model produced no content: the stream ended with zero content blocks"
+            }
+        }
+    }
+}
+
+/// #193: how a finished turn must be reported at the `-p` contract edge — its JSON `subtype` and
+/// its process exit code.
+///
+/// A turn that produced zero content blocks is **not** a success. This keeps the two decisions in
+/// one place (they cannot drift) and lets a test drive the *loop* and assert the *contract*
+/// (`subtype() != "success"` and `exit_code() != 0`) without a live transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnVerdict {
+    /// A real answer: the loop ended and the final assistant message carried content.
+    Success,
+    /// The loop stopped for a reason other than an answer (`MaxTurns`, `Aborted`,
+    /// `StopCondition(..)`). Jack already reports these as `subtype:"error"`; their exit behavior
+    /// is unchanged by #193.
+    NotEndTurn,
+    /// The loop ended but the assistant produced **zero content blocks** (#193): never a success.
+    Empty(EmptyTurn),
+}
+
+impl TurnVerdict {
+    /// Whether this turn is a real success — the only case that may carry `subtype:"success"`.
+    #[must_use]
+    pub fn is_success(self) -> bool {
+        matches!(self, TurnVerdict::Success)
+    }
+
+    /// The `--output-format json` `subtype` for this turn. `"success"` ONLY for a real answer;
+    /// every other verdict — including an empty turn — is `"error"` (#193).
+    #[must_use]
+    pub fn subtype(self) -> &'static str {
+        if self.is_success() {
+            "success"
+        } else {
+            "error"
+        }
+    }
+
+    /// The process exit code the `-p` path must return: **non-zero for a turn with zero content
+    /// blocks** (#193). `NotEndTurn` keeps the pre-existing exit 0 (only its `subtype` differs),
+    /// so this changes exactly the defect and nothing else.
+    #[must_use]
+    pub fn exit_code(self) -> u8 {
+        match self {
+            TurnVerdict::Empty(_) => 1,
+            TurnVerdict::Success | TurnVerdict::NotEndTurn => 0,
+        }
+    }
+
+    /// The named reason when the turn must fail for emptiness (`#193`), else `None`.
+    #[must_use]
+    pub fn empty_reason(self) -> Option<&'static str> {
+        match self {
+            TurnVerdict::Empty(kind) => Some(kind.reason()),
+            TurnVerdict::Success | TurnVerdict::NotEndTurn => None,
+        }
+    }
+}
+
+impl RunResult {
+    /// #193: judge this finished turn for the `-p` contract edge.
+    ///
+    /// Only an `EndTurn` whose **final assistant message has no content blocks** is a defect: a
+    /// tool-only turn never terminates here (the loop continues on tool calls), and a
+    /// `MaxTurns`/`Aborted` outcome is already non-success by `outcome`. `model` decides which of
+    /// the two empty causes is named (see [`EmptyTurn`]).
+    #[must_use]
+    pub fn verdict(&self, model: &str) -> TurnVerdict {
+        if !matches!(self.outcome, TurnOutcome::EndTurn) {
+            return TurnVerdict::NotEndTurn;
+        }
+        let empty = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .is_none_or(|message| message.content.is_empty());
+        if !empty {
+            return TurnVerdict::Success;
+        }
+        TurnVerdict::Empty(if model.trim().is_empty() {
+            EmptyTurn::NoModel
+        } else {
+            EmptyTurn::NoContent
+        })
+    }
+}
+
 /// The agent loop, over a provider (plan §5).
 pub struct Agent {
     provider: Box<dyn Provider>,
@@ -1129,6 +1248,68 @@ mod tests {
         // A short report is untouched (the fold does not degrade the common case).
         assert_eq!(fold.fold("the bug is on line 7"), "the bug is on line 7");
         assert_eq!(fold.fold(""), "");
+    }
+
+    /// #193 — THE GATE. A turn that yields ZERO content blocks is not a success: the `-p` contract
+    /// must exit non-zero with a non-`success` subtype. Driven over the REAL loop with a scripted
+    /// stream, so the classification is measured, not asserted against a hand-built `RunResult`.
+    ///
+    /// **Negative-controlled with a POSITIVE TWIN** (plan §6.4.1): the same loop over a stream that
+    /// carries one text block must be `Success`. Without the twin the zero-block assertion could
+    /// never go red — a check that failed EVERY turn would satisfy it.
+    #[tokio::test]
+    async fn zero_content_turn_is_not_a_success_and_the_text_twin_is() {
+        // (a) ZERO content blocks, a model IS configured -> NoContent: non-zero exit, non-success
+        // subtype. This is the exact measured defect (assistant `content: []`, subtype success).
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        }]);
+        let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
+        assert_eq!(
+            result.messages.last().unwrap().content,
+            Vec::new(),
+            "the final assistant message must carry zero blocks for this case to be the defect"
+        );
+        let verdict = result.verdict("some-model");
+        assert_eq!(verdict, TurnVerdict::Empty(EmptyTurn::NoContent));
+        assert_ne!(
+            verdict.subtype(),
+            "success",
+            "an empty turn must NOT report subtype success"
+        );
+        assert_ne!(verdict.exit_code(), 0, "an empty turn must exit non-zero");
+        assert_eq!(verdict.empty_reason(), Some(EmptyTurn::NoContent.reason()));
+
+        // (a') the SAME zero-block stream with NO model -> the OTHER named reason, so the two
+        // causes are distinguishable (the bug that cost a night of clean-container triage).
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        }]);
+        let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
+        let verdict = result.verdict("");
+        assert_eq!(verdict, TurnVerdict::Empty(EmptyTurn::NoModel));
+        assert_ne!(
+            EmptyTurn::NoModel.reason(),
+            EmptyTurn::NoContent.reason(),
+            "no-model and no-content must be told apart"
+        );
+
+        // (b) POSITIVE TWIN: one text block -> a real success (exit 0, subtype success). This is
+        // what makes the zero-block assertions above able to go red.
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "ZZ-ANSWER".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let result = agent(SharedStub::new(provider)).run(vec![]).await.unwrap();
+        let verdict = result.verdict("some-model");
+        assert_eq!(verdict, TurnVerdict::Success);
+        assert_eq!(verdict.subtype(), "success");
+        assert_eq!(verdict.exit_code(), 0);
+        assert_eq!(verdict.empty_reason(), None);
     }
 
     #[tokio::test]
