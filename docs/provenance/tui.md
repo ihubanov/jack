@@ -114,6 +114,12 @@ after the first. The operator's hypothesis that the two are one bug is **partial
 mechanism (a `\n` dropped before rendering) is shared, but they are two distinct code paths, so both
 had to be changed.
 
+# Provenance — tui — #199 tool result is capped; the Read gutter is Read-only
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-14 | A tool result renders as a **capped preview** plus a `+N lines` remainder, and the `Read` line-number gutter is stripped **only for the `Read` tool**. Before: `push_tool_result` rendered every output line with no cap, and stripped the gutter from every tool — so a `Bash` line shaped `  <n>\t…` lost its first column. **OBSERVED AXIS:** that the reference shows a **capped** preview with a remainder (raised in the #199 review from the operator's measurement). **JACK-DESIGN AXIS:** the cap size (12 lines) and the exact `… +N lines` wording are Jack's own. Graded by `crates/jack-tui/src/tui.rs::tests::a_tool_result_is_capped_with_a_remainder` and `::the_read_gutter_is_stripped_only_for_read`. **Non-coverage:** the cap size is not a reference pin — a terminal-width-dependent cap would be a different design | `docs/spec/tui/interactive.md` (#72) | — |
+
 # Provenance — tui — #199 tool-result truncation
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
