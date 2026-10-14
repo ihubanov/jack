@@ -52,6 +52,19 @@ fn held_session_runs_two_stdin_turns_and_emits_stream_json() {
     let home = std::env::temp_dir().join(format!("jack-held-test-{}", std::process::id()));
     std::fs::create_dir_all(&home).expect("scratch home");
 
+    // #188: a fresh temp directory is NOT trusted, and the trust gate REFUSES a live session there
+    // by design. OPT IN the way a user does — record it with the config home pointed at THIS test's
+    // scratch — so the real opt-in path is exercised and no real store is touched. There is no
+    // test-only bypass: the shipped binary is driven exactly as a user drives it.
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(status.success(), "recording trust must succeed");
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
             "--print",

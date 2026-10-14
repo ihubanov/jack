@@ -139,6 +139,17 @@ fn a_turn_calling_remember_fact_feeds_back_the_staging_result() {
     let home = std::env::temp_dir().join(format!("jack-sage-turn-{}", std::process::id()));
     std::fs::create_dir_all(&home).expect("scratch home");
 
+    // #188: opt in exactly as a user does — a fresh temp dir is NOT trusted and the trust gate
+    // refuses a `-p` session there by design. Record it with the config home at this test's scratch.
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(status.success(), "recording trust must succeed");
+
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
             "--print",

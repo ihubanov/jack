@@ -26,7 +26,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 probe() {
   local label="$1" want="$2" forbid="$3"; shift 3
   local out rc
-  out="$(env "$@" "$BIN" -p first-set-gate-probe 2>&1)" && rc=0 || rc=$?
+  out="$(env "$@" JACK_CONFIG_DIR="${SCRATCH:-}" "$BIN" -p first-set-gate-probe 2>&1)" && rc=0 || rc=$?
   if [ "$rc" -eq 0 ]; then
     echo "  FAIL: $label — expected a transport failure, got exit 0" >&2
     return 1
@@ -50,6 +50,12 @@ run_live() {
     return 2
   fi
   echo "first-set gate --live ($BIN): dead-port resolution probes (no gateway needed)"
+  # #188: a live `-p` turn in an untrusted directory is REFUSED before any provider is built, so
+  # these probes would see the trust refusal instead of the resolution error they measure. Opt in
+  # the way a user does — a scratch config home and record this cwd in it. No bypass: the probes
+  # still drive the shipped binary's real `-p` path.
+  SCRATCH="$(mktemp -d)"; trap 'rm -rf "${SCRATCH:-}"' EXIT
+  JACK_CONFIG_DIR="$SCRATCH" HOME="$SCRATCH" "$BIN" --trust-workspace >/dev/null 2>&1 || true
   local fails=0
   probe "only JACK_BASE_URL → targets it" \
     ":53991/v1/messages" "" \
