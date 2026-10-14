@@ -5,7 +5,8 @@
 //! The fork is **not** "refuse all egress". It **refuses a denylist** and **fetches other hosts
 //! normally** — observed directly: `https://example.com` returned `200 OK`. Jack reproduces that:
 //!
-//! 1. **Denylisted hosts** (`anthropic.com` / `statsig` / `sentry`, matched by label or
+//! 1. **Denylisted hosts** (`statsig` / `sentry` — the telemetry endpoints; a public doc host like
+//!    `anthropic.com` is ALLOWED for a user-initiated fetch, #162 — matched by label or
 //!    subdomain) are refused in Jack's own voice (§2), naming the denylist and
 //!    `JACK_EGRESS_OVERRIDE=1` as the override. The denylisted hostnames themselves stay (#153
 //!    class 4).
@@ -30,10 +31,17 @@ use crate::{Outcome, Tool, ToolContext};
 /// The reference description, verbatim from `conformance/fixtures/tools/tools.json`.
 const DESCRIPTION: &str = include_str!("descriptions/WebFetch.txt");
 
-/// The egress guard's denylist (plan §3). Entries match a host that **equals** the entry, is a
-/// **subdomain** of it, or has the entry as a **dot-label** — so `anthropic.com` also blocks
-/// `api.anthropic.com`, and `sentry` blocks `sentry.io` (the observed refusal).
-const BLOCKED_HOSTS: &[&str] = &["anthropic.com", "statsig", "sentry"];
+/// The denylist for a **user-initiated WebFetch** (#162 — scoped by PURPOSE, not by host).
+///
+/// The guard exists for **unattended, product-initiated egress** — telemetry, the inference
+/// client, the startup preconnect — and that stays, in `jack-sandbox`'s client-level guard. A
+/// `WebFetch` is a different act: **the user typed the URL and asked Jack to read it**, so refusing
+/// buys no safety (they can `curl` it) and costs Jack the ability to read the very spec of the
+/// Messages protocol it speaks. The telemetry endpoints stay blocked here (no legitimate user reason
+/// to fetch them); `anthropic.com` — a public doc host — is **allowed** for this purpose.
+/// Entries match a host that **equals** the entry, is a **subdomain** of it, or has the entry as a
+/// **dot-label** (`sentry` also blocks `sentry.io`).
+const BLOCKED_HOSTS: &[&str] = &["statsig", "sentry"];
 
 /// The `WebFetch` tool.
 #[derive(Debug, Default, Clone, Copy)]
@@ -207,17 +215,19 @@ mod tests {
 
     #[test]
     fn denylist_is_label_or_subdomain_and_does_not_over_block() {
-        // The decision boundary (spec §4): the three denylisted hosts refused…
-        assert!(is_blocked(&host_of("https://anthropic.com").unwrap()));
-        assert!(is_blocked(
-            &host_of("https://api.anthropic.com/v1/x").unwrap()
+        // #162: a user-initiated WebFetch blocks the TELEMETRY hosts only. A public doc host is
+        // ALLOWED — the user typed the URL, so refusing buys no safety. Negative control: this
+        // assertion fails if `anthropic.com` is put back in BLOCKED_HOSTS.
+        assert!(!is_blocked(&host_of("https://anthropic.com").unwrap()));
+        assert!(!is_blocked(
+            &host_of("https://docs.anthropic.com/en/api/messages").unwrap()
         ));
         assert!(is_blocked(&host_of("https://statsig.com").unwrap()));
         assert!(is_blocked(&host_of("https://sentry.io/x").unwrap()));
+        assert!(is_blocked("api.sentry.io"), "subdomain/label match");
         // …everything else allowed (the common case must NOT be refused).
         assert!(!is_blocked(&host_of("https://example.com").unwrap()));
-        assert!(!is_blocked("notanthropic.com"), "suffix needs a boundary");
-        assert!(!is_blocked("notsentry.com"));
+        assert!(!is_blocked("notsentry.com"), "suffix needs a boundary");
         assert_eq!(
             host_of("http://example.com:8080/a").as_deref(),
             Some("example.com")
@@ -235,16 +245,22 @@ mod tests {
 
     #[tokio::test]
     async fn denylisted_host_refused_in_jacks_own_voice() {
+        // #162: the refusal now fires on a TELEMETRY host (anthropic.com is allowed for WebFetch).
         let out = WebFetch::new()
             .call(
-                json!({ "url": "https://anthropic.com", "prompt": "p" }),
+                json!({ "url": "https://statsig.com", "prompt": "p" }),
                 &ctx(),
             )
             .await;
         match out {
             Outcome::Error { message } => assert_eq!(
                 message,
-                "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). \
+                // NOTE the trailing slash: `normalize` appends `/` to a bare `scheme://host`
+                // (the reference's message does too — see `long_form_matches_the_webfetch_shape`).
+                // This is the refusal firing with Jack's own wording; the test is unchanged in
+                // meaning from main's (`https://anthropic.com/`), only re-pointed to a host the
+                // WebFetch purpose still blocks.
+                "[local-only] Blocked outbound call to https://statsig.com/ (purpose: axios:GET). \
                  Jack refuses to connect to denylisted hosts. Set \
                  JACK_EGRESS_OVERRIDE=1 to override."
             ),

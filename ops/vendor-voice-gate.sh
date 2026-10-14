@@ -116,11 +116,16 @@ scan_direction_b_static() {
 }
 
 # direction B (behavioural): a request to a denylisted host is actually refused.
+#
+# #162 RE-POINTED this from `anthropic.com` to `statsig.com`: the denylist is now scoped BY PURPOSE,
+# so a user-initiated WebFetch to a public DOC host (`docs.anthropic.com`) is ALLOWED while the
+# telemetry endpoints stay blocked. This is a re-point, not a weakening — the check still asserts a
+# denylisted host is refused; it moved to a host that is still blocked.
 scan_direction_b_behaviour() {
   local bin="$1" out hits=0
-  out="$("$bin" --invoke-tool WebFetch --input '{"url":"https://anthropic.com","prompt":"x"}' 2>&1 || true)"
+  out="$("$bin" --invoke-tool WebFetch --input '{"url":"https://statsig.com","prompt":"x"}' 2>&1 || true)"
   if ! printf '%s' "$out" | grep -q '"status":"error"' || ! printf '%s' "$out" | grep -qiE 'block|refus|deny'; then
-    echo "  B/denylist-not-enforced: a WebFetch to https://anthropic.com was NOT refused (the denylist is not consulted): $(printf '%s' "$out" | cut -c1-120)" >&2
+    echo "  B/denylist-not-enforced: a WebFetch to https://statsig.com was NOT refused (the denylist is not consulted): $(printf '%s' "$out" | cut -c1-120)" >&2
     hits=$((hits + 1))
   fi
   printf '%s' "$hits"
