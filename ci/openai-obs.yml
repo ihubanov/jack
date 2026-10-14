@@ -1,0 +1,72 @@
+# Capture harness for issue #206 stage 1 (OpenAI-compatible wire observation).
+#
+# JOB-ONLY file, `include:`d by `.gitlab-ci.yml` (`include: - local: ci/openai-obs.yml`). It is
+# deliberately NOT a standalone config: it declares no `stages:`, no `default:`, and no
+# `before_script:`, so the job it defines SHARES the parent pipeline's `default:` — the
+# authenticated-egress-proxy `before_script` and the `tags: [rust]` runner selection — instead of
+# copying them (a standalone CI_CONFIG_PATH override had to re-establish that proxy by hand; the
+# `include:` shape inherits it, so there is one source of truth). Its one `changes:` list lives in
+# the `.openai-obs-inputs` anchor below, so the rule list is defined once and referenced, never
+# reproduced inline.
+#
+# It brings up a REAL OpenAI-compatible server ON THE RUNNER — llama.cpp `llama-server` with a
+# sub-500MB Qwen2.5-0.5B-Instruct Q4_K_M GGUF — and captures six turns byte-for-byte through a
+# logging forward-proxy: plain streamed, non-streamed, one tool, two tools in one message, a token
+# ceiling, and a `logprobs`/`top_logprobs` turn (#208's judge input). Server build and model are
+# cached so runs after the first do not re-download. The captures it emits (`obs-out/`) are the
+# fixtures committed under `conformance/fixtures/provider/openai/`.
+
+# The capture INPUTS: the instrument, and this harness. Committing the captured fixtures (the
+# OUTPUTS) does not re-trigger the job. One anchor, referenced by the job's `rules:` below.
+.openai-obs-inputs: &openai-obs-inputs
+  - changes:
+      - "conformance/tools/openai_observe.py"
+      - "ci/openai-obs.yml"
+
+openai-observe:
+  image: rust:1-bookworm
+  stage: conformance
+  interruptible: true
+  timeout: 30m
+  rules: *openai-obs-inputs
+  variables:
+    # Pinned vintage: server release + model repo/revision. Bump = a NEW capture, never silent drift.
+    LLAMA_TAG: "b11617"
+    LLAMA_ASSET: "llama-b11617-bin-ubuntu-x64.tar.gz"
+    MODEL_REPO: "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
+    MODEL_REV: "9217f5db79a29953eb74d5343926648285ec7e67"
+    MODEL_FILE: "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+  cache:
+    key: "openai-obs-tools-v1"
+    paths: [.obs-cache/]
+  script:
+    - set -euo pipefail
+    - mkdir -p .obs-cache
+    # --- llama-server (cached) ---
+    - |
+      if [ ! -x .obs-cache/llama/llama-server ]; then
+        mkdir -p .obs-cache/llama
+        curl -fL --retry 4 --retry-delay 3 -o .obs-cache/llama.tar.gz \
+          "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/${LLAMA_ASSET}"
+        tar -xzf .obs-cache/llama.tar.gz -C .obs-cache/llama --strip-components=1
+      fi
+    - ls -la .obs-cache/llama | head
+    # --- model GGUF (cached; sub-500MB) ---
+    - |
+      if [ ! -f .obs-cache/model.gguf ]; then
+        curl -fL --retry 4 --retry-delay 3 -o .obs-cache/model.gguf \
+          "https://huggingface.co/${MODEL_REPO}/resolve/${MODEL_REV}/${MODEL_FILE}"
+      fi
+    - ls -la .obs-cache/model.gguf
+    # --- capture the six turns ---
+    - python3 conformance/tools/openai_observe.py
+        --server .obs-cache/llama/llama-server
+        --model .obs-cache/model.gguf
+        --outdir obs-out
+    # --- a human-readable summary so the job log carries the result, not just the artifact ---
+    - echo "--- vintage ---"; cat obs-out/vintage.json
+    - echo "--- case sizes ---"; wc -c obs-out/*.request.json obs-out/*.response.http || true
+  artifacts:
+    when: always
+    paths: [obs-out/]
+    expire_in: 1 week
