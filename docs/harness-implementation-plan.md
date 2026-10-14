@@ -1,0 +1,161 @@
+# Agentic harness — implementation plan and task register
+
+**Scope.** Builds `docs/AGENTIC_HARNESS_SPEC.md` into Jack. Companion document: `docs/harness-gap-analysis.md`, which measures what exists today and names what has no spec yet. Gap IDs (`A1`, `B4`, `C2`, …) in this plan refer to that file.
+
+**Why this file exists.** The operator's instruction: *"The plan needs to have task tracking, so we don't lose track and have it completely implemented."* So this is a register, not an essay. Every work item has a stable ID that never changes or gets reused, an owner, an explicit exit test, and a status that only moves forward through the table below.
+
+---
+
+## 1. Task-tracking protocol
+
+**SAGE is the single task store. A task is never deleted; it moves by status** (operator ruling `143cabe`). This file is the *register* — the stable ID, the dependency, and the exit test. SAGE holds the live card. The two are reconciled, never substituted for one another.
+
+| Field | Rule |
+|---|---|
+| **ID** | `H-nn`, assigned once, never reused even if the item is dropped. A dropped item stays in the table with status `WONT` and a reason. |
+| **SAGE card** | One card per `H-nn`, created with an `idempotency_key` of the ID so a retry cannot double-open it. The card title begins with the ID. |
+| **Status** | `TODO` → `SPEC` (waiting on the operator's spec) → `READY` → `DOING` → `GATED` (code landed, gate not yet green on main) → `DONE` → or `WONT`/`BLOCKED`. |
+| **DONE requires** | the gate named in *Exit test* is green **on main**, and the behaviour was demonstrated by running the shipped binary. A green MR pipeline is not DONE — `GATED` is. |
+| **Accounting** | A status may only change with the evidence that justifies it cited in the SAGE card. "Looks done" is not a transition. |
+| **Lost-work guard** | The register is reconciled against the SAGE board at the start of every supervision shift; a card with no ID or an ID with no card is itself a defect to report, not to quietly fix. |
+
+**Progress is reported as four numbers only:** `DONE / GATED / in-flight / not-started`. Percentages are banned — they hide which half is the hard half.
+
+---
+
+## 2. Sequencing rationale (read before reordering)
+
+Three facts drive the order, and all three are measurements, not preferences:
+
+1. **The judge (A1) has fifteen dependents.** Build it first or build fifteen heuristics the spec already says are worse. Nothing in Phase 2+ that needs a meaning-decision may start before `H-01` is DONE.
+2. **Context management (A2) decides whether Jack survives a long session.** Every other feature can look perfect in a short demo and still leave the harness unusable on the first real task. It is Phase 1, not "later".
+3. **The task framework (A3) is the substrate for workers and all three safety guards.** Guards do per-worker bookkeeping on a registry that does not exist, so they cannot precede it.
+
+Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated behind any of this — it runs as a parallel track, because the usability bar is his and it is already partly built.
+
+---
+
+## 3. The register
+
+### Phase 0 — specs the operator owes (blocking, cheap to unblock)
+
+| ID | Item | Gap | Owner | Status | Exit test |
+|---|---|---|---|---|---|
+| H-00 | Track the spec in git | — | supervisor | **GATED** | `docs/AGENTIC_HARNESS_SPEC.md` on main (MR !317) |
+| H-01S | Spec: judge client contract against this gateway | A1 | operator | SPEC | a written §8 addendum naming the API that constrains output to one token |
+| H-02S | Spec: provider plurality (OpenAI + Anthropic) | C2 | operator | SPEC | #206 has a spec page, not just my ruling |
+| H-03S | Spec: brain-ownership rule | C3 | operator | SPEC | "provably Jack's own node" defined gate-ably |
+| H-04S | Spec: the TUI contract | C1 | operator | SPEC | resolves §20-out-of-scope vs the usability bar |
+| H-05S | Spec: CLI surface per-flag disposition | C4 | operator | SPEC | every one of 52 flags + 8 subcommands classified |
+| H-06S | Spec: config file, precedence, persistence | C5 | operator | SPEC | the wrapper becomes deletable |
+| H-07S | Spec: transcript/session on-disk format | C6 | operator | SPEC | resume + rewind defined |
+| H-08S | Spec: workspace trust | C7 | operator | SPEC | record format + what untrusted may do |
+| H-09S | Spec: conformance/evidence strategy | C8 | operator | SPEC | what counts as proof per behaviour |
+| H-10S | Spec: error taxonomy + voice | C9 | operator | SPEC | exit codes + vocabulary |
+| H-11S | Spec: release/install/update | C10 | operator | SPEC | install.sh may not clobber the wrapper |
+| H-12S | Spec: local observability | C11 | operator | SPEC | log destinations + redaction |
+| H-13S | Spec: constant ownership (§18) | C12 | operator | SPEC | which of ~200 are invariants |
+| H-14S | Decisions on the eleven §19 unknowns | C13 | operator | SPEC | one line each |
+
+*Nothing below is blocked on all of Phase 0 — only on the specific spec named in its row.*
+
+### Phase 1 — keystones
+
+| ID | Item | Gap | Dep | Owner | Status | Exit test |
+|---|---|---|---|---|---|---|
+| H-01 | Calibrated judge service | A1 | H-01S | core | TODO | self-test proving the single-token constraint binds; a null-on-timeout case; both answer orders |
+| H-02 | Token estimation fallback | B23 | — | core | TODO | gate asserting the per-block sums and the 2,000-flat image constant |
+| H-03 | Token accounting + thresholds (§5.1) | A2 | H-02 | core | TODO | gate on each threshold boundary, incl. the negative-clamp |
+| H-04 | Full compaction + nine-section summary | A2 | H-03 | core | TODO | a session driven past the threshold compacts and continues; transcript on disk byte-identical |
+| H-05 | Micro-compaction | A2 | H-03 | core | TODO | bulky-tool results cleared, reasoning never touched |
+| H-06 | Post-stream recovery paths (§4.4) | B2 | H-04 | core | TODO | each of prompt-too-long / oversized-media / degenerate / output-limit exercised |
+| H-07 | Loop reason vocabulary (§4.8) | B1 | — | core | TODO | every terminal and continue reason reachable and asserted |
+| H-08 | Task registry + eviction invariant | A3 | — | core | TODO | a task that is terminal-but-unnotified must NOT be evicted; proven by test |
+| H-09 | Task kinds 1–2 (anonymous worker, named teammate) | A3 | H-08 | core | TODO | unread-message naming on result; two abort handles |
+| H-10 | Task output files + notification shape | A3 | H-08 | core | TODO | terminal close distinguishable from a progress ping |
+
+### Phase 2 — discipline and safety (needs H-01, H-08)
+
+| ID | Item | Gap | Dep | Owner | Status | Exit test |
+|---|---|---|---|---|---|---|
+| H-11 | Hook events: the missing 17 | B4 | — | core | TODO | each event fires once, in order, with its documented payload |
+| H-12 | Hook kinds: agent + http + internal | B5 | H-01 | core | TODO | an agent-hook verdict gates a turn |
+| H-13 | Turn-end gate audited against §10.2 | B8 | H-01, H-12 | tui/core | TODO | the already-blocked-once invariant proven not to re-block |
+| H-14 | Edit-review gate | B7 | H-06S | core | TODO | ask-decision on file-modifying tools in interactive mode only |
+| H-15 | Runaway guard | B13 | H-08, H-01 | core | TODO | hard caps fire with the judge DOWN; the write-up turn happens |
+| H-16 | Remote nudge | B14 | H-15 | core | TODO | streak/cap/escalation ladder, judged verdicts only |
+| H-17 | Fanout detection | B15 | H-01 | core | TODO | silent when auto-dispatch is on |
+| H-18 | Auto-dispatch | B12 | H-01, H-09 | core | TODO | machine-delivered turns never dispatched (loop safety) |
+| H-19 | Concurrency-safety invariants | B27 | — | core | TODO | fail-closed default asserted; context mutations on both paths |
+| H-20 | Progressive tool disclosure | B3 | H-01 | tools | TODO | stubs not callable; idle eviction at 3 turns; per-**agent** loaded set |
+
+### Phase 3 — memory orchestration (needs H-01)
+
+| ID | Item | Gap | Dep | Owner | Status | Exit test |
+|---|---|---|---|---|---|---|
+| H-21 | Brain-ownership enforcement (#207) | C3 | H-03S | core | **DOING** | gate asserts on the SOCKET: a foreign `SAGE_API_URL` is never connected to |
+| H-22 | Fact staging + commit-at-verified-end | B16 | H-01, H-07 | core | TODO | an aborted turn drops everything staged |
+| H-23 | Grounding ladder | B16 | H-22 | core | TODO | corroboration only for file/observed; a contradicted specific is refused |
+| H-24 | Fitness ledger | B16 | H-22 | core | TODO | boost/demote thresholds; infra-flagged failures excluded |
+| H-25 | Ontology + read-path reasoner | B16 | H-01 | core | TODO | supersede only at P≥0.9; one-way challenge; demote-not-delete |
+| H-26 | Turn grading (§13.11) | B16 | H-01 | core | TODO | "not done" is NOT "failed" — asserted |
+| H-27 | Boot sequence / brain map | B17 | — | core | TODO | budget cap honoured; warm/cold signal derived |
+| H-28 | Recall pipeline + precision filter | B16 | H-01, H-20 | core | TODO | two sequential recalls, never parallel |
+
+### Phase 4 — context, continued, and peering
+
+| ID | Item | Gap | Dep | Owner | Status | Exit test |
+|---|---|---|---|---|---|---|
+| H-29 | Externalized-memory compaction | A2 | H-04 | core | TODO | reuses the maintained document; never splits a tool pair |
+| H-30 | Context collapse (gated) | A2 | H-04 | core | TODO | byte-identical when the flag is off |
+| H-31 | Request virtualization (gated) | A2 | H-28 | core | TODO | empty recall degrades to FULL history, never a crippled request |
+| H-32 | Working-memory snapshotting | A2 | H-08 | core | TODO | restored only when the turn starts with no live items |
+| H-33 | Peer transports: dual-backed + bus | B18 | — | peer | TODO | the file copy is the floor; backing reported honestly |
+| H-34 | Privilege floor on peer-started turns | B19 | — | perm | TODO | non-read-only requires approval even under bypass |
+| H-35 | Export ledger + scrub | B20 | H-01 | peer | TODO | the transport logs every export; judge fails CLOSED |
+| H-36 | Teams/coordinator/remote/takeover audit | B21 | H-08 | core | TODO | per-item: present, absent, or honest failure |
+
+### Phase 5 — surfaces the operator touches (parallel track, not blocked)
+
+| ID | Item | Gap | Dep | Owner | Status | Exit test |
+|---|---|---|---|---|---|---|
+| H-37 | Mouse selection acceptance | C1 | — | tui | **GATED** | operator drags three lines, pastes, gets clean text |
+| H-38 | Folder-trust modal (#202) | C1, C7 | H-08S | tui | **DOING** | a keyboard-driven modal naming the path and each consequence |
+| H-39 | Slash-command dispatch (#134/#171) | C1 | — | tui | TODO | `/help` and `/effort` dispatch; filters as you type |
+| H-40 | Dense/hacky look (#190) | C1 | H-04S | tui | TODO | one opinionated default, no theme switch |
+| H-41 | Bounded tool output + Read gutter (#199) | C1 | — | tui | **GATED** | !308 green |
+| H-42 | Restored-session rendering (#149) | C1, C6 | H-07S | tui | TODO | `--continue`/`--resume` renders the transcript |
+| H-43 | Provider plurality (#206) | C2 | H-02S | core | **DOING** | both adapters reachable from the shipped binary, adapter name and auth header asserted |
+| H-44 | CLI surface to zero declared gaps | C4 | H-05S | architect | **DOING** | three counts print; every non-goal demonstrates its absence |
+
+### Phase 6 — the rest
+
+| ID | Item | Gap | Dep | Owner | Status | Exit test |
+|---|---|---|---|---|---|---|
+| H-45 | Tool catalog: the missing ~15 families | B26 | H-20 | tools | TODO | one gate per family, naming it |
+| H-46 | Deep-exploration tool | B11 | H-08 | tools | TODO | the model never issues the individual calls |
+| H-47 | Delegation tool to spec | B10 | H-09 | core | TODO | refuses an undeclared model id; peer-privilege floor |
+| H-48 | Verification engine + hardened sandbox | B9 | — | core | TODO | cannot-sandbox ⇒ unverifiable; untrusted code NEVER run unsandboxed |
+| H-49 | Retry/fallback/error classification | B22 | H-07 | core | TODO | capacity retried for foreground only |
+| H-50 | Housekeeping audit (§16) | B24 | H-08 | core | TODO | reap only when owned AND session provably dead; no clocks |
+| H-51 | Long-running server mode | B25 | H-06S | core | TODO | bearer token mandatory off-localhost |
+| H-52 | Conversation-engine terminal subtypes | B28 | H-07 | core | TODO | max-budget and structured-output-retry caps reachable |
+| H-53 | Rename the two colliding crates or the spec | Part D | — | architect | TODO | no reader can confuse board-reader with task-registry, or egress-sandbox with checker-sandbox |
+
+---
+
+## 4. Count at creation (2026-10-14)
+
+`DONE 0 / GATED 4 / in-flight 5 / not-started 58` — of which **14 are specs the operator owes**, and 44 are implementation items. The four GATED are H-00, H-37, H-41 and the parts of H-44 already on branches.
+
+**What the honest reading of that is:** of 44 implementation items, 29 are blocked behind either the judge (H-01) or the task registry (H-08) or a spec that does not exist yet. The two keystones plus the fourteen specs are therefore the whole critical path; everything else is downstream of them.
+
+---
+
+## 5. Standing rules for whoever executes this
+
+- **No builds, test suites, compiles or model servers on the operator's laptop.** Push to a branch; the runner is not his machine. Local execution of a prebuilt binary goes through `/tmp/jack-fleet/probe-run` (one at a time, fleet-wide).
+- **RED first, always.** A gate that has never failed has never been tested. Show it failing, then fix.
+- **Assert the mechanism, not the output.** The recurring lesson from this repository: assert the socket a read came from, the DEC mode set emitted, the exact auth header per adapter. An output-shaped assertion cannot tell a correct answer from a correct-looking one.
+- **A declared capability that does not exist is a defect**, not a stub. Two doc comments advertising `openai-compat` cost a day; the spec's own §19 is the honest way to record an absence.
+- **Status moves on evidence.** `GATED` is not `DONE`. A green MR pipeline is not a green main.
