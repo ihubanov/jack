@@ -1,0 +1,40 @@
+Unhandled promise rejection (continuing): TypeError: (0 , D_o.resourceFromAttributes) is not a function
+    at Object.B_o (file://<repo>:1906:38173)
+    at file://<repo>:8561:114
+╭─── claude-local v1.0.0-local+gb9a9adacf.dirty.20261014 ─────────────────────────────────────────────────╮
+│                                                  │ Tips for getting started                             │
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │
+│                                                  │ ──────────────────────────────────────────────────── │
+│                      ▐▛███▜▌                     │ Recent activity                                      │
+│                     ▝▜█████▛▘                    │ No recent activity                                   │
+│                       ▘▘ ▝▝                      │                                                      │
+│                                                  │                                                      │
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │
+│                /tmp/tuiparity-cwd                │                                                      │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+❯ hello world
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts                                                                                     ● high · /effort
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

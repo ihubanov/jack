@@ -1,0 +1,40 @@
+Unhandled promise rejection (continuing): TypeError: (0 , D_o.resourceFromAttributes) is not a function
+    at Object.B_o (file://<repo>:1906:38173)
+    at file://<repo>:8561:114
+╭─── claude-local v1.0.0-local+gb9a9adacf.dirty.20261014 ─────────────────────────────────────────────────╮
+│                                                  │ Tips for getting started                             │
+│                   Welcome back!                  │ Ask Claude to create a new app or clone a repository │
+│                                                  │ ──────────────────────────────────────────────────── │
+│                      ▐▛███▜▌                     │ Recent activity                                      │
+│                     ▝▜█████▛▘                    │ No recent activity                                   │
+│                       ▘▘ ▝▝                      │                                                      │
+│                                                  │                                                      │
+│   nvidia/DeepSeek-V4.1-Flash-NV… · Local model   │                                                      │
+│                /tmp/tuiparity-cwd                │                                                      │
+╰─────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /peers               Talk to the user's other Claude Code sessions: list them, message one, leave a handover for wh…
+  /update-config       Use this skill to configure the Claude Code harness via settings.json. Automated behaviors ("f…
+  /init                Initialize a new CLAUDE.md file with codebase documentation
+  /takeover            Import official Claude Code project config (agents, sub-agents, skills, hooks, commands) into …
+  /ntfy-notify         Send a push notification to the user's Android via their self-hosted ntfy server. Use to notif…
+  /add-dir             Add a new working directory
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
