@@ -69,10 +69,16 @@ pub struct TuiUi<B: Backend> {
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
-    /// Buffered assistant text for the current message (#189). Rendered through the markdown pass
-    /// at [`UiEvent::AssistantTextDone`], not per streaming chunk: a GFM pipe table cannot be
-    /// aligned until all its rows have arrived, so markdown rendering is a message-end step.
+    /// Buffered assistant text for the current message (#189). Re-rendered into the transcript as
+    /// each delta arrives ([`TuiUi::rerender_assistant`]) so plain text shows immediately and
+    /// markdown structure (a pipe table) resolves as soon as it is recognisable — text is never
+    /// withheld until the message ends. Buffering the whole message and rendering only at
+    /// `AssistantTextDone` held back plain text and left a completed turn blank (gate7/gate8).
     assistant_buf: Mutex<String>,
+    /// The transcript length at which the current assistant message's rendering begins. A re-render
+    /// truncates back to here and re-emits, so the message is drawn exactly once and updated in
+    /// place as more text arrives.
+    assistant_start: Mutex<usize>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -95,6 +101,7 @@ impl<B: Backend> TuiUi<B> {
             dialog_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
             assistant_buf: Mutex::new(String::new()),
+            assistant_start: Mutex::new(0),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -176,21 +183,28 @@ impl<B: Backend> TuiUi<B> {
         self.transcript.lock().unwrap().push(Line::from(spans));
     }
 
-    /// Render one complete assistant message through the markdown pass (#189), attributed (#145).
-    ///
-    /// The `Jack:` prefix is drawn on the message's first line (so a post-tool answer gets its own
-    /// attributed line, #186); the markdown-rendered lines follow. Called with the *whole* buffered
-    /// message at [`UiEvent::AssistantTextDone`], so a table can be aligned before it is drawn.
-    fn push_markdown(&self, message: &str) {
-        let mut lines = render_markdown(message);
+    /// Re-render the current assistant message into the transcript **in place** (#189), attributed
+    /// (#145): truncate back to where the message began and re-emit the whole markdown-rendered
+    /// block. Called on every delta, so text is visible as it arrives and a table is aligned the
+    /// moment its rows are complete — progressive rendering, not a message-end flush.
+    fn rerender_assistant(&self) {
+        let message = self.assistant_buf.lock().unwrap().clone();
+        if message.is_empty() {
+            return;
+        }
+        let start = *self.assistant_start.lock().unwrap();
+        let mut lines = render_markdown(&message);
         if lines.is_empty() {
-            lines.push(Line::from(""));
+            return;
         }
         let first = lines.remove(0);
         let mut spans: Vec<Span<'static>> = vec![Span::raw(ASSISTANT_PREFIX)];
         spans.extend(first.spans);
+        lines.insert(0, Line::from(spans));
         let mut t = self.transcript.lock().unwrap();
-        t.push(Line::from(spans));
+        if start <= t.len() {
+            t.truncate(start);
+        }
         t.extend(lines);
     }
 
@@ -580,28 +594,29 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             UiEvent::TurnStarted { turn } => {
                 self.set_status(format!("turn {turn}"));
                 self.assistant_buf.lock().unwrap().clear();
+                *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
             }
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
                 self.push_line(format!("{USER_PREFIX}{text}"));
                 self.assistant_buf.lock().unwrap().clear();
+                *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
             }
             UiEvent::AssistantTextDelta { text, .. } => {
-                // Buffer the message (#189): markdown is rendered at `AssistantTextDone`, once the
-                // whole message — and any table rows in it — has arrived. Streaming a table row at a
-                // time cannot align its columns.
+                // Accumulate then RE-RENDER the message in place (#189): plain text appears on the
+                // first delta (never withheld until the message ends — that blanked a completed
+                // turn, gate7/gate8), and markdown structure — a pipe table — resolves as soon as it
+                // is recognisable, as more text arrives.
                 self.assistant_buf.lock().unwrap().push_str(&text);
+                self.rerender_assistant();
             }
             UiEvent::AssistantTextDone { .. } => {
-                // Render the buffered message through the markdown pass (#189), attributed (#145),
-                // then a blank separator. A message that follows a tool call gets its own `Jack:`
-                // line rather than being glued onto the `[tool result]` row (#186).
-                let message = std::mem::take(&mut *self.assistant_buf.lock().unwrap());
-                if !message.is_empty() {
-                    self.push_markdown(&message);
-                }
+                // Separator only; the text is already drawn progressively, and the next message gets
+                // its own attributed `Jack:` line (#186).
+                self.assistant_buf.lock().unwrap().clear();
                 self.push_line(String::new());
+                *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
             }
             UiEvent::ToolCallRequested { call_id, name, .. } => {
                 self.tool_names

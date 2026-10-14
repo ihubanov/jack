@@ -967,6 +967,49 @@ fn gate13_assistant_markdown_renders_a_table_as_aligned_columns() {
     );
 }
 
+/// GATE 14 (#189) — interleaved plain text and a table in ONE turn all render, in order.
+///
+/// The buffer-and-flush renderer made this risky: it held plain text back until a structure
+/// boundary. Assert the streamed sentences and the aligned table are all present and in that
+/// vertical order — the case a message-end flush gets wrong.
+#[test]
+fn gate14_interleaved_text_and_table_render_in_order() {
+    let _serial = pty_lock();
+    const TURN: &str = "INTRO_ZZZ before the table.\n\n\
+        | A | B |\n\
+        |---|---|\n\
+        | a1 | b1 |\n\n\
+        OUTRO_QQQ after the table.";
+    let sess = boot_reply(TURN);
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_for(25, |s| s.grid_text().contains("OUTRO_QQQ")),
+        "the closing text after the table never rendered (#189); grid:\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let intro = rows.iter().position(|l| l.contains("INTRO_ZZZ"));
+    let table = rows.iter().position(|l| l.contains('\u{250c}')); // ┌
+    let outro = rows.iter().position(|l| l.contains("OUTRO_QQQ"));
+    assert!(
+        intro.is_some() && table.is_some() && outro.is_some(),
+        "intro/table/outro not all present (#189):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        intro < table && table < outro,
+        "text and table did not render in order (intro {intro:?}, table {table:?}, outro {outro:?}):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        rows.iter().any(|l| l.contains("a1")),
+        "a table cell is missing (#189):\n{}",
+        sess.grid_text()
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
