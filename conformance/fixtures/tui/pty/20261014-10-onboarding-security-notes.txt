@@ -1,0 +1,40 @@
+Unhandled promise rejection (continuing): TypeError: (0 , lyo.resourceFromAttributes) is not a function
+    at Object.pyo (file://<bundle>/cli.mjs:1908:38161)
+    at file://<bundle>/cli.mjs:8563:114
+Welcome to Claude Code v1.0.0-local+gfc2a543f4.20261014
+…………………………………………………………………………………………………………………………………………………………
+
+     *                                       █████▓▓░
+                                 *         ███▓░     ░░
+            ░░░░░░                        ███▓░
+    ░░░   ░░░░░░░░░░                      ███▓░
+   ░░░░░░░░░░░░░░░░░░░    *                ██▓░░      ▓
+                                             ░▓▓███▓▓░
+ *                                 ░░░░
+                                 ░░░░░░░░
+                               ░░░░░░░░░░░░░░░░
+       █████████                                        *
+      ██▄█████▄██                        *
+       █████████      *
+…………………█ █   █ █………………………………………………………………………………………………………………
+
+ Security notes:
+
+ 1. Claude can make mistakes
+    You should always review Claude's responses, especially when
+    running code.
+
+ 2. Due to prompt injection risks, only use it with code you trust
+    For more details see:
+    https://code.claude.com/docs/en/security
+
+ Press Enter to continue…
+
+
+
+
+
+
+
+
+
