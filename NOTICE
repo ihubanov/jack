@@ -23,9 +23,11 @@ Jack bundles two third-party executables, both under the Apache License, Version
 attribution travels with them:
 
 - **SAGE** (`sage-gui`) — Jack's own memory node (#147). Source:
-  https://github.com/l33tdawg/sage. Copyright its authors. Redistributing a SAGE
-  bundle publicly is subject to confirming the arrangement with its author (see
-  #147) — this notice satisfies the licence obligation, not that confirmation.
+  https://github.com/l33tdawg/sage. Copyright its authors. **Pinned release:
+  `v11.23.23` (commit `96c297521ea5790029f1d0dffca0087db402d6e6`)** — the pin of
+  record is `sage-version.lock`. Redistributing a SAGE bundle publicly is subject
+  to confirming the arrangement with its author (see #147) — this notice satisfies
+  the licence obligation, not that confirmation.
 - **Squire** — a built-in MCP server (#157). Source:
   https://github.com/ihubanov/appium-mcp. Copyright its author.
 
