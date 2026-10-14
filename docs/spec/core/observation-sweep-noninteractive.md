@@ -233,6 +233,16 @@ reports `1.0.0-local+g77c04285d**.dirty.20261005**`. The **commit** (`g77c04285d
 only the date suffix differs (a dirty build one day later). Behavioral oracle commit is unchanged;
 **flagging the suffix** so a future `reference.lock` reader is not surprised.
 
+**Update 2026-10-14 — the running bundle has since ADVANCED past the pin.** Newer captures from the
+same entrypoint (`node dist/cli.mjs`) observed **`1.0.0-local+gfc2a543f4.dirty.20261014`** (and
+`gb9a9adacf.dirty.20261014` earlier the same day) — a **different commit**, not merely a later date
+suffix. So `reference.lock`'s `g77c04285d` is now **stale relative to the running reference**: the
+captures in this page were taken against `g77c04285d`, while the `--flag` captures in
+`docs/provenance/core/164-tool-flags.md` are against `gfc2a543f4`. Consequence for readers: the
+reference is a **moving local working tree**, so **every capture must name the vintage that produced
+it**, and any claim resting on the running reference must say which. (Raised to the architect — the
+pin/re-capture decision is theirs, not this note's.)
+
 ---
 
 ## 6. What needs `jack-spec` (fixtures/spec) and what needs the Architect
