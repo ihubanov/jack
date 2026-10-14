@@ -1,0 +1,16 @@
+# CONTENT-SCAN exemption list (#201) — what the CONTENT SCAN may SKIP.
+#
+# This is NOT the publish-exclude list. That one (`ops/publish-exclude.txt`) governs what must not
+# SHIP; this one governs what the content scan may skip. They must NOT be merged: a file can be
+# perfectly publishable and still hold a PATTERN the scanner hunts (a scanner carries its own regex).
+#
+# Format:  <path>  # <reason>   — one entry per line. An entry with NO reason FAILS the gate: an
+# unreasoned exemption is how a scan quietly stops looking. The reason must name what makes the file
+# self-referential — a PATTERN it holds, or its being the detector's own fixture.
+#
+# Out of scope by design: no DIRECTORY exemption, and nothing under crates/ or docs/ (a value that
+# reached a source file or a doc is a leak, not self-reference).
+
+conformance/gates/ip-fixtures/scan.py        # the detector itself: holds the REDACTION class pattern
+conformance/gates/ip-fixtures/scan.py        # the detector's self-test fixture MUST contain a flagged string, or it tests nothing
+conformance/gates/m7-crown-jewels/gate.py    # holds a redaction regex (a pattern, not a value)

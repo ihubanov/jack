@@ -28,3 +28,15 @@ ops/shift-log.md
 # The publish-sync local ledger (#151): records the internal source sha + the remote it published
 # to. LOCAL bookkeeping, never publish material.
 ops/publish-sync.log
+
+# The publishing TOOLCHAIN is not product (#201). These scripts carry internal values BY
+# CONSTRUCTION — a redactor holds its find/replace pairs (ops/publish-scope.sh holds the internal
+# host as a LITERAL), and the gate holds its class patterns. ops/ is inside the export tree, so the
+# published repo would carry them. Excluding the toolchain removes the leak class AND the scanner's
+# findings from ONE place: scan.py derives its skip from THIS file, so there is no second list to
+# drift. The gate stays runnable from the repo (it is only pruned from the EXPORT).
+ops/publish-scope.sh
+ops/publish-gate.sh
+ops/publish-export.sh
+ops/publish-push.sh
+ops/publish-sync.sh
