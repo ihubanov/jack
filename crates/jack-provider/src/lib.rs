@@ -92,8 +92,9 @@ pub fn encode_for(
             // Mirror `AnthropicWire::stream`'s refusal so the dump surface agrees with the send path.
             if request.logprobs || request.top_logprobs.is_some() {
                 return Err(ProviderError::Unsupported(
-                    "anthropic-wire: `logprobs`/`top_logprobs` have no Anthropic Messages \
-                     counterpart (use the openai-compat adapter)"
+                    "`logprobs`/`top_logprobs` are not supported by the native wire: it has no \
+                     counterpart field. Select the openai-compat adapter \
+                     (--provider openai-compat)."
                         .into(),
                 ));
             }

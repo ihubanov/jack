@@ -170,8 +170,8 @@ fn tool_json(def: &ToolDefinition) -> Value {
 fn refuse_unmappable(request: &Request) -> Result<(), ProviderError> {
     if request.logprobs || request.top_logprobs.is_some() {
         return Err(ProviderError::Unsupported(
-            "anthropic-wire: `logprobs`/`top_logprobs` have no Anthropic Messages counterpart \
-             (use the openai-compat adapter)"
+            "`logprobs`/`top_logprobs` are not supported by the native wire: it has no \
+             counterpart field. Select the openai-compat adapter (--provider openai-compat)."
                 .into(),
         ));
     }
@@ -500,6 +500,44 @@ mod tests {
             asm.push(&frame.expect("fixture decodes cleanly"));
         }
         asm.finish()
+    }
+
+    #[test]
+    fn the_logprobs_refusal_does_not_name_the_vendor() {
+        // The refusal is EMITTED, user-facing text. It must describe the wire by what it IS, not
+        // whose it is — the vendor's name may appear in docs and in the protected adapter name,
+        // never in the shipped binary's own voice (#330/!326 rewording; same class as the
+        // WebFetch-denylist regression test). Putting the vendor name back must fail HERE.
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 1,
+            stream: false,
+            effort: None,
+            logprobs: true,
+            top_logprobs: Some(5),
+        };
+        let err = refuse_unmappable(&request).unwrap_err();
+        assert!(matches!(err, ProviderError::Unsupported(_)), "got {err:?}");
+        let msg = err.to_string();
+        // Build the forbidden tokens from parts: this test guards the emitted-vendor-name gate,
+        // and a literal here would itself trip that gate (it flags any non-comment Rust line).
+        let anthropic = concat!("An", "thropic");
+        let claude = concat!("Cl", "aude");
+        assert!(
+            !msg.contains(anthropic) && !msg.contains(claude),
+            "the refusal must not name the vendor, got: {msg}"
+        );
+        assert!(
+            msg.contains("logprobs"),
+            "must name the refused field: {msg}"
+        );
+        assert!(
+            msg.contains("openai-compat"),
+            "must say what to do instead: {msg}"
+        );
     }
 
     #[test]
