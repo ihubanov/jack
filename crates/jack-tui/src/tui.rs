@@ -274,6 +274,14 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// The composer's current text (#213). The interactive key reader keeps its own editing buffer
+    /// and reads this back after the completion dropdown handles a key, so the two cannot desync —
+    /// e.g. an Enter that accepts `/quit` must leave the reader's buffer holding `/quit`, not `/q`.
+    #[must_use]
+    pub fn composer_text(&self) -> String {
+        self.composer.lock().unwrap().clone()
+    }
+
     /// Handle a mouse interaction (#200): the wheel scrolls the transcript, a left click places the
     /// composer caret. Jack does not consume the drag — text selection stays the terminal's own
     /// (enable mouse *reporting*, not selection) — so a drag still copies with the terminal's

@@ -12,7 +12,10 @@ pub const COMMANDS: &[&str] = &["/help", "/effort", "/quit"];
 
 /// Commands fuzzy-matching `input` — `input` starts with `/`, and its non-`/` part is a
 /// **subsequence** of the command's non-`/` part (so `/q` → `/quit`, `/ef` → `/effort`). A lone `/`
-/// matches every command. Shorter (better) matches first, then alphabetical, so the order is stable.
+/// matches every command. Ranking is a **prefix hit first**, then shorter, then alphabetical: a
+/// command the input is an actual prefix of outranks one it merely fuzzy-matches (`/e` ranks
+/// `/effort` above `/help`, because the `e` in "h-e-lp" is only a subsequence). Without the prefix
+/// term the shorter fuzzy match wins and Enter fires the wrong command.
 #[must_use]
 pub fn matches(input: &str) -> Vec<&'static str> {
     let Some(rest) = input.strip_prefix('/') else {
@@ -24,7 +27,7 @@ pub fn matches(input: &str) -> Vec<&'static str> {
         .copied()
         .filter(|cmd| is_subsequence(&needle, cmd))
         .collect();
-    out.sort_by_key(|c| (c.len(), *c));
+    out.sort_by_key(|c| (!c.starts_with(input), c.len(), *c));
     out
 }
 
@@ -82,17 +85,37 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_slash_offers_everything_and_tab_extends_the_common_prefix() {
+    fn a_lone_slash_offers_everything_and_tab_is_a_noop() {
+        // Every command matches a bare `/` (the empty needle is a subsequence of anything), and the
+        // dropdown shows them all.
         assert_eq!(matches("/").len(), COMMANDS.len());
-        assert_eq!(complete("/").as_deref(), Some("/"));
-        // `/` completes to `/` (no change) — a no-op, so `None` is also acceptable; pin the rule:
-        assert_eq!(complete("/"), longest_common_prefix(COMMANDS));
+        // Tab cannot extend `/`: it is already the longest common prefix of every command, so it
+        // must leave the composer alone. The menu disambiguates instead.
+        assert_eq!(complete("/"), None);
+        assert_eq!(longest_common_prefix(COMMANDS).as_deref(), Some("/"));
     }
 
     #[test]
-    fn ambiguous_input_completes_to_the_common_prefix() {
-        // `/` + 'e' matches /effort only among the three.
-        assert_eq!(complete("/e").as_deref(), Some("/effort"));
+    fn an_ambiguous_stem_noops_and_a_unique_stem_completes() {
+        // `/e` fuzzily matches BOTH `/effort` and `/help` — an `e` is a subsequence of either. Their
+        // common prefix is just `/`, which does not extend `/e`, so Tab is a no-op (the dropdown
+        // disambiguates). This is the subsequence matcher's behaviour, not prefix matching.
+        assert_eq!(matches("/e"), vec!["/effort", "/help"]);
+        assert_eq!(complete("/e"), None);
+        // A longer, unambiguous stem completes outright.
+        assert_eq!(complete("/ef").as_deref(), Some("/effort"));
+    }
+
+    #[test]
+    fn a_prefix_match_outranks_a_shorter_fuzzy_match() {
+        // The RULE, not the one case: when `input` is an actual prefix of a command, that command
+        // must rank above any command it merely fuzzy-matches — even a shorter one. Ranking by
+        // length alone put `/help` (5) over `/effort` (7), so `/e` + Enter ran the wrong command.
+        let ranked = matches("/e");
+        assert_eq!(ranked.first().copied(), Some("/effort"));
+        assert_eq!(ranked.last().copied(), Some("/help"));
+        // Two prefix hits still fall back to shorter-first.
+        assert_eq!(matches("/").first().copied(), Some("/help"));
     }
 
     #[test]

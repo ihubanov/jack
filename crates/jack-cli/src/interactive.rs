@@ -496,21 +496,31 @@ pub async fn run_interactive(
         move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
         move |cmd| scroll_ui.scroll(cmd),
-        move |key| {
-            // #213 (T-53): the dropdown owns Up/Down/Enter/Esc ONLY while it is open. Returning
-            // false lets the key fall back to its normal job — scrolling, or submitting the turn.
+        move |key| -> Option<String> {
+            // #213 (T-53): the dropdown owns Up/Down/Enter/Esc ONLY while it is open. `None` lets
+            // the key fall back to its normal job — scrolling, or submitting the turn. `Some(text)`
+            // is the composer text AFTER the key was handled, so the key reader's own buffer stays in
+            // step with what is on screen.
             if menu_ui.slash_menu_matches().is_empty() {
-                return false;
+                return None;
             }
             match key {
-                MenuKey::Up => menu_ui.slash_select(-1),
-                MenuKey::Down => menu_ui.slash_select(1),
-                MenuKey::Accept => {
-                    let _ = menu_ui.slash_accept();
+                MenuKey::Up => {
+                    menu_ui.slash_select(-1);
+                    Some(menu_ui.composer_text())
                 }
-                MenuKey::Dismiss => menu_ui.slash_dismiss(),
+                MenuKey::Down => {
+                    menu_ui.slash_select(1);
+                    Some(menu_ui.composer_text())
+                }
+                // Accept completes the composer to the highlighted command (or `None` if the menu
+                // somehow closed) — the caller needs that text to update its buffer.
+                MenuKey::Accept => menu_ui.slash_accept(),
+                MenuKey::Dismiss => {
+                    menu_ui.slash_dismiss();
+                    Some(menu_ui.composer_text())
+                }
             }
-            true
         },
     );
 
@@ -985,7 +995,7 @@ fn spawn_key_reader<F, M, S, K>(
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
     S: Fn(ScrollCmd) + Send + 'static,
-    K: Fn(MenuKey) -> bool + Send + 'static,
+    K: Fn(MenuKey) -> Option<String> + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
@@ -1008,9 +1018,20 @@ fn spawn_key_reader<F, M, S, K>(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     match to_keymap_key(key.code, key.modifiers) {
                         Some(Key::Enter) => {
-                            // #213: with the dropdown open, Enter ACCEPTS the completion; only
-                            // when it is closed does Enter submit the turn.
-                            if !on_menu(MenuKey::Accept) {
+                            // #213: with the dropdown open, Enter ACCEPTS the completion. If that
+                            // does not CHANGE the composer the command is already fully typed, so
+                            // Enter must RUN it — otherwise `/quit` typed in full could never
+                            // submit (the dropdown would swallow every Enter; gate20).
+                            let submit = match on_menu(MenuKey::Accept) {
+                                None => true, // no dropdown; plain submit
+                                Some(t) if t == composer.text() => true, // completion was a no-op
+                                Some(t) => {
+                                    composer.set(t);
+                                    echo(&composer);
+                                    false
+                                }
+                            };
+                            if submit {
                                 let text = composer.clear();
                                 echo(&composer); // clear the composer on submit
                                 if tx.send(InputEvent::Submit { text }).is_err() {
@@ -1120,6 +1141,10 @@ fn spawn_key_reader<F, M, S, K>(
                                 if !on_menu(MenuKey::Down) && composer.is_empty() {
                                     on_scroll(ScrollCmd::LineDown);
                                 }
+                            }
+                            // Esc closes the completion dropdown (#213).
+                            KeyCode::Esc => {
+                                let _ = on_menu(MenuKey::Dismiss);
                             }
                             KeyCode::PageUp => on_scroll(ScrollCmd::PageUp),
                             KeyCode::PageDown => on_scroll(ScrollCmd::PageDown),
