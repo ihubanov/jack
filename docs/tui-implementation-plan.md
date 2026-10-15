@@ -118,7 +118,7 @@ Two limits still stand:
 |---|---|---|---|
 | T-32 | Spinner with a verb chosen **once per turn**, plus elapsed / tokens / tokens-per-second | `PARTIAL` | spinner and some counters exist; verb stability and tok/s unverified |
 | T-33 | A terse idle status line when no turn is running | `PARTIAL` | `status.rs` is 32 lines and stopped drawing the slash hint because dispatch is absent |
-| T-34 | A structured **statusline payload** handed to a user-supplied formatter | `ABSENT` | spec §7.2. Cross-check the field list against the `statusline-setup` sub-agent row `P-26`, which documents the same schema — the two must agree |
+| T-34 | A structured **statusline payload** handed to a user-supplied formatter | `ABSENT` | spec §7.2. Cross-check the field list against the `statusline-setup` sub-agent row `P-28`, which documents the same schema — the two must agree (field list reconciled in `docs/spec/tui/statusline.md`, shared with `P-28`) |
 
 ## 8. Permission prompts (spec §8)
 
