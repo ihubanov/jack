@@ -832,10 +832,19 @@ mod tests {
     fn token_field_matches_the_captured_request() {
         // The capture is the source of truth for the token-ceiling field NAME; a capture that ever
         // changed it turns this RED instead of the adapter silently disagreeing with the observation.
-        let captured =
-            include_str!("../../../conformance/fixtures/provider/openai/plain-stream.request.json");
+        //
+        // Parse BOTH layers: the fixture's `body` is an ESCAPED JSON STRING, so a raw
+        // `contains("\"max_tokens\"")` looks for UNESCAPED quotes, never matches, and fails while
+        // the adapter is correct. Assert on the decoded body key instead.
+        let captured: Value =
+            serde_json::from_str(include_str!(
+                "../../../conformance/fixtures/provider/openai/plain-stream.request.json"
+            ))
+            .expect("the capture is JSON");
+        let body: Value = serde_json::from_str(captured["body"].as_str().expect("body is a string"))
+            .expect("the captured body is JSON");
         assert!(
-            captured.contains(&format!("\"{TOKEN_CEILING_FIELD}\"")),
+            body.get(TOKEN_CEILING_FIELD).is_some(),
             "the capture no longer uses `{TOKEN_CEILING_FIELD}`; update the adapter"
         );
     }
