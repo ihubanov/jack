@@ -101,11 +101,16 @@ run_case() {  # <mode> <expect>
   [ -n "$port" ] || { kill "$srv" 2>/dev/null || true; echo "RED: server never reported a port" >&2; return 1; }
 
   local out rc
-  # Run from a throwaway cwd with the workspace trusted, so a #188 trust refusal (or any other
-  # pre-turn gate) can never masquerade as the deadline failure this gate is measuring.
-  out="$(cd "$tmp" && JACK_BASE_URL="http://127.0.0.1:$port" JACK_MODEL="${JACK_MODEL:-probe}" \
-         JACK_MODEL_TIMEOUT_SECS="$DEADLINE" JACK_CONFIG_DIR="$tmp/cfg" HOME="$tmp" \
-         timeout "$WALL" "$BIN" -p "provider-deadline-gate probe" --trust-workspace 2>&1)" && rc=0 || rc=$?
+  # Run from a throwaway cwd. A #188 build refuses an untrusted workspace before any provider is
+  # built, which must not masquerade as the deadline failure this gate measures — so if the first
+  # run is refused on trust, retry with the explicit flag. A pre-#188 build has no such gate and
+  # the first run already reaches the provider.
+  local env_args=(JACK_BASE_URL="http://127.0.0.1:$port" JACK_MODEL="${JACK_MODEL:-probe}"
+                  JACK_MODEL_TIMEOUT_SECS="$DEADLINE" JACK_CONFIG_DIR="$tmp/cfg" HOME="$tmp")
+  out="$(cd "$tmp" && env "${env_args[@]}" timeout "$WALL" "$BIN" -p "provider-deadline-gate probe" 2>&1)" && rc=0 || rc=$?
+  if printf '%s' "$out" | grep -qiF 'trusted'; then
+    out="$(cd "$tmp" && env "${env_args[@]}" timeout "$WALL" "$BIN" -p "provider-deadline-gate probe" --trust-workspace 2>&1)" && rc=0 || rc=$?
+  fi
   kill "$srv" 2>/dev/null || true
   rm -rf "$tmp"
 
