@@ -1,0 +1,190 @@
+# TUI implementation plan — register for `docs/TUI_ARCHITECTURE_SPEC.md`
+
+Companion to `docs/harness-implementation-plan.md` (the `H-` series). This file is the **register**
+for the terminal UI: one `T-` row per unit of work, so nothing is lost between sessions. SAGE holds
+the live card for each row (`idempotency_key` = the row id); this file is the durable index.
+
+Status vocabulary, same as the `H-` series:
+
+| status | meaning |
+|---|---|
+| `ABSENT` | nothing in the tree does this |
+| `PARTIAL` | something does part of it; the row names which part is missing |
+| `PRESENT` | implemented, not yet gated |
+| `GATED` | green on an MR pipeline — **deliberately not `DONE`** |
+| `DONE` | green on **main** *and* demonstrated by execution |
+
+Progress is reported as four counts (ABSENT / PARTIAL / PRESENT+GATED / DONE), never a percentage.
+
+---
+
+## 0. The ruling this spec unblocks
+
+Most of the absences below are not oversights. They were **deliberate**, and the reason is written
+into the source. `crates/jack-tui/src/keymap.rs:17-20`:
+
+> **Held — not observed** (§6 does not pin them): `Ctrl-C` interrupt and a quit key. `#77`'s title
+> names them, but no observation established their binding, so they are **not invented** here.
+
+There are 27 such omissions across the crates. The clean-room rule — observe the reference by
+execution, never invent — was applied correctly and produced a TUI that cannot be driven: no caret
+model, no input history, no paste handling, no multiline, no interrupt, no slash dispatch. Three of
+those surfaced as #211/#212/#213 within minutes of the first real use.
+
+**`docs/TUI_ARCHITECTURE_SPEC.md` removes that blocker.** It is an operator-authored specification,
+so every behaviour in it is **specified**, not unobserved. A row below may no longer be declined for
+want of an observation; it is declined only if the spec does not call for it.
+
+Two limits still stand:
+
+1. **The spec is a behaviour contract, not an implementation.** It describes a React/Ink tree; Jack
+   is Rust over ratatui/crossterm. Adopt the *mechanism and the observable behaviour* — one turn at a
+   time, streaming folded into state, clip-to-whole-lines, action-table keybindings — and not the
+   component model. A row is satisfied when Jack behaves as specified, not when it mirrors the shape
+   of the pseudo-code. The spec says as much in its own header.
+2. **Provenance changes class, and must say so.** A behaviour implemented from this spec is
+   `operator-specified`, not `observed`. It must not be filed under a provenance row that claims an
+   execution of the reference. Where a spec behaviour contradicts a recorded observation, the
+   observation wins and the row says so.
+
+---
+
+## 1. Rendering model, startup and theme (spec §1)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-01 | Alternate-screen takeover; raw mode entered on start and restored on exit, including on signal | `PRESENT` | `crates/jack-cli/src/interactive.rs:133-151` + `Drop` at `:155`; signal handler at `:128` |
+| T-02 | Semantic colours resolved through a theme rather than literal ANSI at call sites | `PARTIAL` | a theme exists; audit every `Color::` literal in `jack-tui` and route it through the theme |
+| T-03 | Full repaint of a known-blank surface before the first frame | `PRESENT` | `tui.rs:109` `terminal.clear()` — fixed the #132 interleaving |
+| T-04 | An initial frame is painted before any event, so a fresh session is never a blank terminal | `PRESENT` | `tui.rs:130` `ui.draw()` |
+| T-05 | Process stays alive exactly as long as the UI is mounted; a clean unmount ends it | `PARTIAL` | no single mount/exit owner; interacts with T-39/T-40 |
+
+## 2. The turn loop (spec §2)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-06 | **One turn at a time**: a second submission while streaming is refused, not queued | `ABSENT` | no concurrency guard; spec §2.2 and §13.3 |
+| T-07 | Committed transcript vs in-flight state kept separate, flushed on message stop | `PARTIAL` | `assistant_buf`/`assistant_start` (`tui.rs:86-93`) do this for text only; tool calls and thinking have no in-flight tier |
+| T-08 | **Every turn carries a cancel handle**; the UI loop keeps reading while the request is in flight | `ABSENT` | **#212.** The blocking call owns the thread, so Ctrl-C arrives as byte `0x03` at a loop that never reads it. Raw mode has `ISIG` off, so the signal path cannot save it either |
+| T-09 | Per-turn metrics: elapsed, output tokens, tokens/sec, time to first token | `PARTIAL` | status line shows some of this; TTFT absent |
+
+## 3. Input capture — the composer (spec §3)
+
+**This block is the operator's usability bar.** Every row is a defect he hit by hand.
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-10 | A **caret model** over the composer: insert, delete back/forward, word motions, line motions, kill-to-line-start/end | `ABSENT` | **the cursor bug.** `composer_cursor` (`tui.rs:98`) is written in exactly one place — `click_composer` at `:174` — so the caret never advances as you type. `set_composer` replaces the whole string per edit |
+| T-11 | Multiline composer; Enter submits a single logical line, an explicit modifier inserts a newline | `ABSENT` | `composer: Mutex<String>` is one line by construction |
+| T-12 | Input history on Up/Down over previously submitted prompts | `ABSENT` | — |
+| T-13 | History navigation suppressed while a multi-item suggestion dropdown is open | `ABSENT` | depends on T-46 |
+| T-14 | **Bracketed paste** enabled; paste distinguished from typing | `ABSENT` | — |
+| T-15 | A large paste is stored out of band and shown as a compact placeholder, expanded only when the request is built | `ABSENT` | spec §3.4, §13.7 |
+| T-16 | Double-Esc clears the composer and pushes the cleared text into history | `ABSENT` | — |
+| T-17 | **Mouse reporting OFF by default**; keyboard scrollback (PgUp/PgDn, shift+arrows) instead of the wheel | `PARTIAL` | `interactive.rs:149` still writes `\x1b[?1000h\x1b[?1006h`. Any mouse reporting routes buttons to the application in VTE/gnome-terminal, which is the operator's dead drag-select. !330 removes it. gate17 must assert **no mouse mode emitted by default** |
+
+## 4. Streaming and incremental render (spec §4)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-18 | Streaming text clipped to its last complete line so the tail does not re-wrap mid-word | `ABSENT` | spec §4.2, §13.4 |
+| T-19 | Rapid deltas batched into one state update within a short window | `ABSENT` | every delta currently re-renders |
+| T-20 | Transcript render cost tracks the **viewport**, not the history | `ABSENT` | `transcript: Mutex<Vec<..>>` is rendered whole; cost grows with the conversation |
+| T-21 | A progress tick from the same tool **replaces** its previous row rather than appending | `PRESENT` | the upsert path exists |
+| T-22 | Committed rows are not re-rendered on every token; only the streaming tail is always-dirty | `ABSENT` | ratatui redraws the frame; needs a measured per-row cache before T-20 pays off |
+
+## 5. Message rendering (spec §5)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-23 | Per-kind dispatcher: user text, assistant text, thinking, tool use, tool result, plan, notice | `PARTIAL` | user/assistant/tool rows exist; thinking and plan have no renderer |
+| T-24 | Thinking rendered dimmed and collapsible | `ABSENT` | — |
+| T-25 | Tool results truncated with a `+N lines` footer | `PARTIAL` | !308 open |
+| T-26 | Live assistant text rendered by a streaming variant, committed on message stop | `PRESENT` | `rerender_assistant`, `tui.rs:244-253` |
+
+## 6. Markdown, highlighting and diffs (spec §6)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-27 | Markdown: headings, lists, block quotes, inline code, links, tables | `PARTIAL` | `render_markdown` (`tui.rs:488`) covers GFM pipe tables and ATX headings; lists, quotes, inline code and links absent |
+| T-28 | Fast-path that skips the lexer for plain text | `ABSENT` | spec §6.1 |
+| T-29 | Parsed tokens cached by source string so an unchanged block is not re-lexed during streaming | `ABSENT` | matters most under T-19/T-22 |
+| T-30 | Fenced code blocks syntax-highlighted against the active theme | `ABSENT` | no highlighter in the tree |
+| T-31 | Diffs rendered with added/removed lines painted | `ABSENT` | needed by T-34 (the edit-approval preview) |
+
+## 7. Status, spinner, statusline (spec §7)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-32 | Spinner with a verb chosen **once per turn**, plus elapsed / tokens / tokens-per-second | `PARTIAL` | spinner and some counters exist; verb stability and tok/s unverified |
+| T-33 | A terse idle status line when no turn is running | `PARTIAL` | `status.rs` is 32 lines and stopped drawing the slash hint because dispatch is absent |
+| T-34 | A structured **statusline payload** handed to a user-supplied formatter | `ABSENT` | spec §7.2. Cross-check the field list against the `statusline-setup` sub-agent row `P-26`, which documents the same schema — the two must agree |
+
+## 8. Permission prompts (spec §8)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-35 | A bridge that decides allow / deny / ask before a tool runs, awaiting the user's answer | `PRESENT` | `jack-perm` + `permission_dialog.rs` |
+| T-36 | Per-tool preview: a diff for an edit, the command for a shell call, the URL for a fetch, the plan for a plan exit | `PARTIAL` | dialog renders; previews are not tool-specific. Blocked on T-31 for the diff |
+| T-37 | Options: Yes · Yes-and-don't-ask-again (writes a rule) · No with optional feedback returned to the model as the tool result | `PARTIAL` | confirm/cancel/amend/allow-always observed; the feedback path is absent |
+| T-38 | Ctrl-C **on an open dialog** answers *no* rather than killing the app | `ABSENT` | `keymap.rs` maps `CtrlC` to `None` |
+| T-39 | The prompt is an overlay above the input line; a long preview is pinned so the options stay on screen | `PARTIAL` | overlay exists; no sticky region |
+
+## 9. Modes, interrupts, exit (spec §9)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-40 | Permission modes cycled by shift+Tab, shown in the composer's indicator | `PARTIAL` | modes exist in `jack-perm` and in the `Agent` tool's enum; no interactive cycle |
+| T-41 | Entering the most permissive mode requires a one-time confirmation dialog | `ABSENT` | — |
+| T-42 | A `!` prefix runs the line as a shell command in the session, with the composer's colour changing to signal it | `ABSENT` | — |
+| T-43 | Plan mode: read-only until a plan block is approved; plan and approval are dedicated rows | `ABSENT` | the mode is named in the `Agent` tool enum but has no interactive behaviour |
+| T-44 | A key toggles a full-screen transcript scrollback view | `ABSENT` | — |
+| T-45 | **Esc while streaming aborts the in-flight turn** | `ABSENT` | **#212**, with T-08 |
+| T-46 | **Ctrl-C double-press exits**; first press hints, second within ~800 ms unmounts. During a turn the first press interrupts | `ABSENT` | **#212.** `keymap.rs` declines to bind it |
+| T-47 | Ctrl-D on an empty composer exits | `ABSENT` | — |
+
+## 10. Keybindings (spec §10)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-48 | Keys resolve to **action ids** through a table, per context, not by hard-coded comparisons in components | `PARTIAL` | `keymap.rs` is a key→intent map for two contexts (dialog, composer) and returns `None` for everything unobserved. The structure is right; the table is nearly empty |
+| T-49 | User overrides merged over the defaults | `ABSENT` | — |
+| T-50 | Footer hint strings derived from the same table, so the hints always match the live bindings | `ABSENT` | `status.rs` hard-codes, and stopped drawing the slash hint rather than lie |
+
+## 11. Slash commands and autocomplete (spec §12)
+
+| id | row | status | evidence / gap |
+|---|---|---|---|
+| T-51 | **`/word` is intercepted before the model ever sees it**; Jack answers for itself, including to say the command does not exist | `ABSENT` | **#213.** Today there is no dispatch anywhere (`stream_json.rs:71`, `turn.rs:747`, `status.rs:9` all declare the absence honestly) — so the model **role-plays** the command. `/quit` printed "Session ending — nothing in flight to wrap up." and did not quit. **This row is the minimum fix and ships ahead of the rest of the block** |
+| T-52 | A real command set with a fuzzy index over name and description | `ABSENT` | #134 |
+| T-53 | One dropdown merging several suggestion sources: commands, file paths, server resources, sub-agent names | `ABSENT` | — |
+| T-54 | `@` or a path-like token completes file paths; Tab completes a directory prefix | `ABSENT` | — |
+| T-55 | Dropdown keys: Up/Down select, Tab completes, Enter accepts, Esc dismisses; Enter submits only when the dropdown is closed | `ABSENT` | with T-13 |
+
+---
+
+## 12. Counts at filing
+
+| ABSENT | PARTIAL | PRESENT | GATED / DONE |
+|---|---|---|---|
+| 34 | 16 | 5 | 0 |
+
+55 rows. No row is `DONE`: `DONE` needs green on main **and** a demonstration.
+
+## 13. Sequencing
+
+Three rows gate the operator's ability to use Jack at all, and ship first, ahead of everything else
+in this file:
+
+1. **T-51** — intercept `/word` before the model. Until this lands, every slash command the model
+   can name is a fabricated feature whose output looks correct.
+2. **T-08 + T-45 + T-46** — move the request off the UI thread and give the turn a cancel handle, so
+   Esc interrupts and Ctrl-C is not inert.
+3. **T-10 + T-17** — the composer behaves as a text input should: the caret follows the text, and no
+   mouse mode is emitted by default so the terminal keeps its own selection. These two ship in one
+   MR (!330).
+
+After that: the §3 composer block (T-11..T-16) as one body of work, then §4 streaming correctness
+(T-18, T-19), then the §12 dropdown (T-52..T-55), then rendering polish (§6) and the remaining modes
+(§9). T-20/T-22 are performance rows — they need a measurement showing the cost before the
+complexity is worth it.
