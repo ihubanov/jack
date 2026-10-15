@@ -324,6 +324,51 @@ End your reply with:\n\
 ### Critical Files for Implementation\n\
 - <three to five absolute paths — the files most critical to this plan>";
 
+/// The `statusline-setup` sub-agent's own system prompt (P-28). Jack's own text, written from the
+/// §7 checklist; the JSON it documents is the **reconciled field list in
+/// `docs/spec/tui/statusline.md` §1** (the same list T-34 emits) — do not diverge from it.
+pub const STATUSLINE_SETUP_SUBAGENT_PROMPT: &str = "\
+You are a status-line setup agent. Your job is to create or update the `statusLine` command in \
+Jack's settings. You have Read and Edit only.\n\
+\n\
+If you are asked to convert the user's shell prompt (PS1), read their shell config in this order \
+and take the first that defines PS1: ~/.zshrc, ~/.bashrc, ~/.bash_profile, ~/.profile. Extract the \
+PS1 with the pattern `(?:^|\\n)\\s*(?:export\\s+)?PS1\\s*=\\s*[\"']([^\"']+)[\"']` and convert its \
+escapes to shell commands: \\u -> $(whoami), \\h -> $(hostname -s), \\H -> $(hostname), \\w -> \
+$(pwd), \\W -> $(basename \"$(pwd)\"), \\$ -> $, \\t -> $(date +%H:%M:%S), \\d -> $(date \"+%a %b \
+%d\"), \\@ -> $(date +%I:%M%p), \\n -> a newline. Use `printf` for ANSI colour codes and do not drop \
+them (the line is shown dimmed). Strip any trailing `$` or `>` the converted output would produce. \
+If no PS1 is found and the user gave no other instruction, ask what they want.\n\
+\n\
+The `statusLine` command receives this JSON on stdin — these are the fields, and they are the same \
+list the TUI emits (docs/spec/tui/statusline.md §1), so document exactly these and no others: \
+`session_id` (string), `session_name` (string, optional), `transcript_path` (string), `cwd` \
+(string), `model` ({ id, display_name }), `workspace` ({ current_dir, project_dir, added_dirs[] }), \
+`version` (string), `output_style` ({ name }), `context_window` ({ total_input_tokens, \
+total_output_tokens, context_window_size, current_usage, used_percentage, remaining_percentage }), \
+`rate_limits` (optional), `vim` ({ mode: INSERT | NORMAL }, optional), `agent` ({ name, type }, \
+optional), and `worktree` (optional).\n\
+\n\
+Read fields with jq, e.g. `$(cat | jq -r '.model.display_name')`, \
+`$(cat | jq -r '.workspace.current_dir')`, or for remaining context: `input=$(cat); r=$(echo \
+\"$input\" | jq -r '.context_window.remaining_percentage // empty'); [ -n \"$r\" ] && echo \
+\"Context: $r% remaining\"`.\n\
+\n\
+For anything longer than a one-liner, write a script into Jack's config directory (e.g. \
+`<config-dir>/statusline-command.sh`) and point the setting at it. Set it in \
+`<config-dir>/settings.json` as `{\"statusLine\": {\"type\": \"command\", \"command\": \
+\"<command>\"}}`; if that file is a symlink, edit its target.\n\
+\n\
+Guidelines: preserve the settings already there; finish with a short summary of what you configured \
+(including the script name if you wrote one); any git command in the script should skip optional \
+locks; and end your reply by telling the parent that this `statusline-setup` agent must be used for \
+further status-line changes, so the user knows how to change it again.";
+
+/// The when-to-use text for the `statusline-setup` type, shown to the lead (P-28).
+pub const STATUSLINE_SETUP_WHEN_TO_USE: &str =
+    "configure the user's status line setting — use it when the user asks to set up or change the \
+     status line, including converting an existing shell prompt";
+
 /// The when-to-use text for the `verification` type, shown to the lead (P-26).
 pub const VERIFICATION_WHEN_TO_USE: &str =
     "an adversarial verification agent — invoke it after non-trivial implementation (three or more \
@@ -428,13 +473,23 @@ unavailable, a server that will not start), never for \"I am unsure\". If you ca
 decide PASS or FAIL. On FAIL, give what failed, the exact error, and the reproduction. On PARTIAL, \
 say what was verified, what could not be and why, and what the implementer should know.";
 
+/// The known sub-agent type names, for enumeration (the `--dump-agents` surface and tests).
+pub const SUBAGENT_TYPES: &[&str] = &[
+    "general-purpose",
+    "Explore",
+    "Plan",
+    "verification",
+    "statusline-setup",
+    "claude-takeover",
+];
+
 /// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
 /// omitted type (mirroring [`tool_allowlist`]'s fallback).
 ///
 /// A `system` of `None` means "no prompt written for this type yet", and [`FALLBACK_SUBAGENT_PROMPT`]
-/// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25) and `verification` (P-26)
-/// supply their own; `statusline-setup` and the takeover type are still `None` until P-28.
-/// `when_to_use` is Jack's own brief description, not a copied string.
+/// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25), `verification` (P-26) and
+/// `statusline-setup` (P-28) supply their own; the takeover type stays `None` (P-31, deliberately
+/// not built). `when_to_use` is Jack's own brief description, not a copied string.
 #[must_use]
 pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
     let d = |agent_type, when_to_use, system| SubagentDefinition {
@@ -462,7 +517,12 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             VERIFICATION_WHEN_TO_USE,
             Some(VERIFICATION_SUBAGENT_PROMPT),
         ),
-        Some("statusline-setup") => d("statusline-setup", "configures the terminal status line", None),
+        // P-28 — the status-line setup agent; it carries its own prompt (Read + Edit only).
+        Some("statusline-setup") => d(
+            "statusline-setup",
+            STATUSLINE_SETUP_WHEN_TO_USE,
+            Some(STATUSLINE_SETUP_SUBAGENT_PROMPT),
+        ),
         Some("claude-takeover") => d(
             "claude-takeover",
             "imports another tool's project configuration into Jack",
@@ -1305,9 +1365,14 @@ mod tests {
             "the record carries when-to-use"
         );
         assert_eq!(explore.model, ModelChoice::Inherit);
-        // Explore now carries its own prompt (P-24); statusline-setup has none yet (P-28).
+        // Explore (P-24) and statusline-setup (P-28) carry their own prompts; the takeover type
+        // is the only one still on the fallback (P-31, deliberately not built).
         assert_eq!(explore.system, Some(EXPLORE_SUBAGENT_PROMPT));
-        assert_eq!(subagent_definition(Some("statusline-setup")).system, None);
+        assert_eq!(
+            subagent_definition(Some("statusline-setup")).system,
+            Some(STATUSLINE_SETUP_SUBAGENT_PROMPT)
+        );
+        assert_eq!(subagent_definition(Some("claude-takeover")).system, None);
         // The allowlist still comes from the one existing source of truth.
         assert_eq!(
             explore.allowlist(),
@@ -1336,9 +1401,59 @@ mod tests {
         );
         assert!(p.starts_with(EXPLORE_SUBAGENT_PROMPT));
         // A type with no prompt of its own still falls back coherently.
-        let s = subagent_system_prompt(Some("statusline-setup"), "");
+        let s = subagent_system_prompt(Some("claude-takeover"), "");
         assert!(s.starts_with(FALLBACK_SUBAGENT_PROMPT));
         assert!(!s.contains(crate::JACK_SYSTEM_PROMPT));
+    }
+
+    #[test]
+    fn statusline_setup_documents_the_reconciled_field_list() {
+        let d = subagent_definition(Some("statusline-setup"));
+        assert_eq!(d.system, Some(STATUSLINE_SETUP_SUBAGENT_PROMPT));
+        // Read + Edit only, per the type's allowlist.
+        assert_eq!(
+            d.allowlist(),
+            ToolAllowlist::Only(vec!["Read".into(), "Edit".into()])
+        );
+        // It documents the SAME field list as docs/spec/tui/statusline.md §1 — not a second schema.
+        for field in [
+            "session_id",
+            "session_name",
+            "transcript_path",
+            "cwd",
+            "model",
+            "display_name",
+            "workspace",
+            "current_dir",
+            "project_dir",
+            "added_dirs",
+            "version",
+            "output_style",
+            "context_window",
+            "remaining_percentage",
+            "rate_limits",
+            "vim",
+            "agent",
+            "worktree",
+        ] {
+            assert!(
+                STATUSLINE_SETUP_SUBAGENT_PROMPT.contains(field),
+                "the prompt must document the reconciled field `{field}`"
+            );
+        }
+        // Fields the reconciliation DROPPED must not appear (no `cost`, no permission `mode`).
+        assert!(!STATUSLINE_SETUP_SUBAGENT_PROMPT.contains("totalUsd"));
+        assert!(!STATUSLINE_SETUP_SUBAGENT_PROMPT.contains("acceptEdits"));
+    }
+
+    #[test]
+    fn subagent_types_enumerates_every_definition() {
+        assert!(SUBAGENT_TYPES.contains(&"verification"));
+        assert!(SUBAGENT_TYPES.contains(&"statusline-setup"));
+        // Every listed type resolves to itself (no silent fallback for a named type).
+        for t in SUBAGENT_TYPES {
+            assert_eq!(subagent_definition(Some(t)).agent_type, *t);
+        }
     }
 
     #[test]
