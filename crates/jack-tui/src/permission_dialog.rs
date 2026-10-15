@@ -57,6 +57,35 @@ impl PermissionDialog {
         }
     }
 
+    /// Build the **workspace-trust** question (#202), shaped from the observed `!289` fixture
+    /// (`conformance/fixtures/tui/pty/workspace-trust.txt`): a framed, numbered selector with a
+    /// `❯` chevron, default on option 1, `Enter`/`↓`/`Esc` bound as observed.
+    ///
+    /// The **framing, options and footer are the observed shape**; the body and warning are
+    /// **Jack's own voice** — the reference's body names a vendor product, which Jack must not
+    /// (`#146`/`#154`). Options: `1` trusts (the session proceeds), `2` exits.
+    pub fn workspace_trust(cwd: &std::path::Path) -> Self {
+        Self {
+            header: "Accessing workspace:".to_string(),
+            title: String::new(),
+            body: vec![
+                cwd.display().to_string(),
+                String::new(),
+                "Quick safety check: is this a project you created, or one you trust? If not, take \
+                 a moment to review what is in this folder first."
+                    .to_string(),
+                String::new(),
+                "Jack will be able to read, edit and execute files here.".to_string(),
+            ],
+            question: String::new(),
+            options: vec![
+                "1. Yes, I trust this folder".to_string(),
+                "2. No, exit".to_string(),
+            ],
+            footer: "Enter to confirm \u{b7} Esc to cancel".to_string(),
+        }
+    }
+
     /// §5 — the `Write`/`Edit` "create file" dialog.
     fn write_like(req: &PermissionRequest) -> Self {
         let path = str_field(&req.input, "file_path").unwrap_or_default();
@@ -342,5 +371,34 @@ mod tests {
         assert_eq!(d.options, vec!["1. Yes", "2. No"]);
         // with no allow-always, choice 2 is deny, not allow-always.
         assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
+    }
+
+    /// #202: the workspace-trust dialog carries the OBSERVED shape (framed selector, two numbered
+    /// options, the Enter/Esc footer) and **Jack's own voice** — never the reference's vendor name.
+    #[test]
+    fn workspace_trust_dialog_matches_the_fixture_shape() {
+        let d = PermissionDialog::workspace_trust(std::path::Path::new("/tmp/x"));
+        assert_eq!(d.header, "Accessing workspace:");
+        assert_eq!(
+            d.options,
+            vec!["1. Yes, I trust this folder", "2. No, exit"]
+        );
+        assert_eq!(d.footer, "Enter to confirm \u{b7} Esc to cancel");
+        assert!(
+            d.body.iter().any(|l| l == "/tmp/x"),
+            "the workspace path is shown: {:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.contains("Quick safety check")),
+            "the safety paragraph is present: {:?}",
+            d.body
+        );
+        // Jack's own voice: no vendor product name anywhere (#146/#154).
+        let all = format!("{} {:?}", d.header, d.body);
+        assert!(
+            !all.contains("Claude"),
+            "no vendor name in Jack's dialog: {all}"
+        );
     }
 }

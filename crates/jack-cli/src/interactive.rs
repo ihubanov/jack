@@ -252,6 +252,58 @@ pub async fn run_interactive(
         }
     };
 
+    // 3b. The workspace-trust question (#202), asked THROUGH the TUI now that it owns the screen —
+    //     `main` used to ask it with a bare `read_line` before the TUI existed. The answer comes
+    //     from a real key capture (↑/↓ move, Enter confirms, Esc cancels — the minimal sliver of
+    //     #77's input loop). FAIL CLOSED: Esc, EOF, a read error, or the terminal going away all
+    //     REFUSE. The TUI-START-FAILURE case is already handled ABOVE — both `Screen::enter` and
+    //     `TuiUi::crossterm` return exit 1 before reaching here — so a trust prompt can never
+    //     silently become a grant.
+    let trust = if trust == WorkspaceTrust::Untrusted {
+        use crossterm::event::{Event, KeyCode, KeyEventKind};
+        ui.render_workspace_trust(&cwd);
+        let accepted = loop {
+            match crossterm::event::read() {
+                Ok(Event::Key(k)) => {
+                    if k.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    match k.code {
+                        KeyCode::Up | KeyCode::Char('k') => ui.dialog_move(-1),
+                        KeyCode::Down | KeyCode::Char('j') => ui.dialog_move(1),
+                        KeyCode::Enter => break matches!(ui.dialog_selected(), 1),
+                        KeyCode::Esc => break false,
+                        _ => {}
+                    }
+                }
+                // EOF, a read error, or an unhandled event: REFUSE (fail closed).
+                Ok(_) | Err(_) => break false,
+            }
+        };
+        ui.clear_dialog();
+        if accepted {
+            match crate::trust::TrustStore::open(&crate::config_home()).record(&cwd) {
+                Ok(path) => {
+                    eprintln!(
+                        "jack: trusted {} (recorded in {})",
+                        cwd.display(),
+                        path.display()
+                    );
+                    WorkspaceTrust::Trusted
+                }
+                Err(err) => {
+                    eprintln!("jack: could not record trust for {}: {err}", cwd.display());
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            eprintln!("{}", crate::trust::refusal(&cwd));
+            return ExitCode::from(1);
+        }
+    } else {
+        trust
+    };
+
     // The same built-in tools the `-p` turn advertises, gated by the permission engine. The
     // beast/SAGE `remember_fact` record tool (#103) is advertised here too.
     let mut set = jack_tools::default_set();
