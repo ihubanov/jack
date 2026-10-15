@@ -338,19 +338,38 @@ impl<B: Backend> TuiUi<B> {
         *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
     }
 
-    /// Append a tool result as a **multi-line** block (#189).
+    /// Append a tool result as a **bounded, multi-line** block (#189, #199).
     ///
     /// The old renderer collapsed every result to `content.lines().next()` — a single bare line —
-    /// so a `Read` of a forty-line file showed only its first line (with its line-number gutter)
-    /// and the operator read a truncated inventory. Render the whole output, one `Line` per line
-    /// so embedded newlines survive (#186: a `Line` drops `\n`), with any `Read` gutter stripped so
-    /// the visible text is the file's content, not its line numbers.
-    fn push_tool_result(&self, content: &str) {
-        let mut lines = content.split('\n');
-        let first = lines.next().unwrap_or("");
-        self.push_line(format!("[tool result] {}", strip_read_gutter(first)));
-        for line in lines {
-            self.push_line(format!("  {}", strip_read_gutter(line)));
+    /// so a `Read` of a forty-line file showed only its first line. Render the whole output, one
+    /// `Line` per line so embedded newlines survive (#186), but **capped** (#199): the reference
+    /// shows a preview plus a `+N lines` remainder, and unbounded output would swamp the pane.
+    ///
+    /// The `Read` line-number gutter is stripped **only for the `Read` tool** (#199): another tool's
+    /// output shaped `  <n>\t…` must keep its first column.
+    fn push_tool_result(&self, tool: Option<&str>, content: &str) {
+        const CAP: usize = 12;
+        let is_read = matches!(tool, Some("Read"));
+        let lines: Vec<&str> = content.lines().collect();
+        let shown = lines.len().min(CAP);
+        let first = lines.first().copied().unwrap_or("");
+        let first_text = if is_read {
+            strip_read_gutter(first)
+        } else {
+            first
+        };
+        self.push_line(format!("[tool result] {first_text}"));
+        for line in lines.iter().skip(1).take(shown.saturating_sub(1)).copied() {
+            let text = if is_read {
+                strip_read_gutter(line)
+            } else {
+                line
+            };
+            self.push_line(format!("  {text}"));
+        }
+        let remainder = lines.len().saturating_sub(shown);
+        if remainder > 0 {
+            self.push_line(format!("  \u{2026} +{remainder} lines"));
         }
     }
 
@@ -782,7 +801,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 };
                 if !rendered_patch {
                     match &outcome {
-                        crate::ToolOutcome::Ok { content, .. } => self.push_tool_result(content),
+                        crate::ToolOutcome::Ok { content, .. } => {
+                            self.push_tool_result(tool.as_deref(), content);
+                        }
                         crate::ToolOutcome::Error { message } => {
                             self.push_line(format!("[tool result] error: {message}"));
                         }
@@ -1279,6 +1300,63 @@ mod tests {
         assert_eq!(
             ui.ask_workspace_trust(std::path::Path::new("/tmp/x")),
             Some(0)
+        );
+    }
+
+    /// #199: the Read gutter is stripped **only for `Read`** — a `Bash` result shaped `  <n>\t…`
+    /// must keep its first column.
+    #[tokio::test]
+    async fn the_read_gutter_is_stripped_only_for_read() {
+        let ui = TuiUi::new(TestBackend::new(90, 10));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "b1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "b1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "     7\tKEEPGUTTER_ZZZ".into(),
+                data: None,
+            },
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("     7"),
+            "a Bash line shaped `  <n>\\t…` lost its first column — the Read gutter must be Read-only (#199):\n{text}"
+        );
+    }
+
+    /// #199: a tool result is **capped** — a preview plus a `+N lines` remainder, so unbounded
+    /// output cannot swamp the pane.
+    #[tokio::test]
+    async fn a_tool_result_is_capped_with_a_remainder() {
+        let ui = TuiUi::new(TestBackend::new(90, 20));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "r2".into(),
+            name: "Read".into(),
+            input: serde_json::json!({}),
+        })
+        .await;
+        let body: String = (0..30).map(|n| format!("LINE_{n:02}\n")).collect();
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "r2".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: body,
+                data: None,
+            },
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("+18 lines"),
+            "the 30-line result was not capped with a remainder (#199):\n{text}"
         );
     }
 }
