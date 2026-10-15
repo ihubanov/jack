@@ -184,6 +184,143 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sub-agent definitions and their OWN system prompts (harness spec §1, §9) — P-21 / P-22.
+// ---------------------------------------------------------------------------------------------
+//
+// A sub-agent does **not** inherit the lead's system prompt: it runs on its own prompt plus an
+// appended environment trailer (spec §1, §9). Before this, the child was built from the lead's
+// config, so every sub-agent discipline the harness relies on (Explore's read-only habit, Plan's
+// refusal to write, the verifier's `VERDICT:` contract) was unenforced by construction: the tool
+// allowlist stopped the call, nothing shaped the behaviour.
+//
+// Provenance class: **operator-specified** (the structure), never `observed` — the text is Jack's
+// own, written from the spec as a behavioural checklist, not copied from any reference.
+
+/// How a sub-agent picks its model (spec §1): inherit the lead's, or a named (typically
+/// smaller/faster) one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelChoice {
+    /// Use the lead's own model.
+    Inherit,
+    /// Use a named model.
+    Named(&'static str),
+}
+
+/// A registered sub-agent definition (spec §1): its type name, the when-to-use text shown to the
+/// lead, the model choice, and the sub-agent's **own** system prompt.
+///
+/// The tool allow/deny list is **not** duplicated here — it stays in [`tool_allowlist`], one
+/// source of truth, reachable through [`SubagentDefinition::allowlist`].
+///
+/// `system: None` means "no prompt written for this type yet"; [`FALLBACK_SUBAGENT_PROMPT`] then
+/// applies, so a definition supplying none still gets something coherent. The per-type prompts
+/// (Explore, Plan, verification, …) land with P-23..P-29.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentDefinition {
+    /// The type name (`agentType`), e.g. `Explore`.
+    pub agent_type: &'static str,
+    /// The when-to-use text, shown to the lead so it knows when to pick this type.
+    pub when_to_use: &'static str,
+    /// The model choice.
+    pub model: ModelChoice,
+    /// The sub-agent's own system prompt, or `None` → the fallback.
+    pub system: Option<&'static str>,
+}
+
+impl SubagentDefinition {
+    /// The tools this type may use, from the existing [`tool_allowlist`] record.
+    #[must_use]
+    pub fn allowlist(&self) -> ToolAllowlist {
+        tool_allowlist(Some(self.agent_type))
+    }
+}
+
+/// The default sub-agent prompt (P-29), used when a definition supplies none of its own.
+///
+/// Jack's own text, written from spec §9 as a behavioural checklist: complete the task, do not
+/// gold-plate, and end with the essentials the caller can relay.
+pub const FALLBACK_SUBAGENT_PROMPT: &str =
+    "You are a sub-agent Jack spawned to carry out one task. \
+     Use the tools available to complete it. Complete it fully — do not gold-plate, but do not \
+     leave it half-done. When you are done, reply with a concise report of what you did and what \
+     you found; the caller relays it onward, so give the essentials and only the essentials.";
+
+/// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
+/// omitted type (mirroring [`tool_allowlist`]'s fallback).
+///
+/// Every `system` is `None` for now: the per-type prompts land with P-23..P-29, so the fallback
+/// applies in the meantime. `when_to_use` is Jack's own brief description, not a copied string.
+#[must_use]
+pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
+    let d = |agent_type, when_to_use| SubagentDefinition {
+        agent_type,
+        when_to_use,
+        model: ModelChoice::Inherit,
+        system: None,
+    };
+    match agent_type {
+        Some("Explore") => d(
+            "Explore",
+            "a read-only search agent for locating code — use it for \"where is X\" / \"find Y\" \
+             questions that need many searches, not a single lookup",
+        ),
+        Some("Plan") => d(
+            "Plan",
+            "a read-only architect agent that designs an implementation plan — use it for \"how \
+             should we build X\" questions, not for making the change",
+        ),
+        Some("statusline-setup") => d("statusline-setup", "configures the terminal status line"),
+        Some("claude-takeover") => d(
+            "claude-takeover",
+            "imports another tool's project configuration into Jack",
+        ),
+        _ => d(
+            "general-purpose",
+            "a general-purpose agent for multi-step research and execution where you are searching \
+             for a keyword or file and are not confident you will find the right match first",
+        ),
+    }
+}
+
+/// The environment trailer appended to **every** sub-agent, after its own prompt (spec §9).
+///
+/// The cwd-reset note is a **correctness** matter, not style: an agent thread's working directory
+/// resets between bash calls, so a relative path used across two calls is silently wrong.
+///
+/// `environment_block` is the lead's `# Environment` section, **rendered by the assembler**
+/// (`docs/prompt-assembly-plan.md` P-01/P-02/P-13, owned by jack-architect) — this trailer reuses
+/// it rather than growing a second copy that drifts. It may be empty until that renderer lands.
+#[must_use]
+pub fn subagent_trailer(environment_block: &str) -> String {
+    let mut out = String::from(
+        "Notes:\n\
+         - An agent thread's working directory resets between bash calls, so use absolute file \
+         paths only. A relative path used across two calls is silently wrong, not merely untidy.\n\
+         - In your final report, give absolute file paths. Include a code snippet only when the \
+         exact text is load-bearing (a bug you found, a signature the caller asked for) — do not \
+         recap code you merely read.\n\
+         - Do not use emoji.\n\
+         - Do not put a colon before a tool call. Write \"Let me read the file.\" with a period, \
+         not \"Let me read the file:\".",
+    );
+    if !environment_block.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(environment_block);
+    }
+    out
+}
+
+/// The full system prompt for a sub-agent of `agent_type`: its **own** prompt (or the
+/// [`FALLBACK_SUBAGENT_PROMPT`]) followed by the [`subagent_trailer`]. This is what a spawned
+/// child is sent — never the lead's prompt.
+#[must_use]
+pub fn subagent_system_prompt(agent_type: Option<&str>, environment_block: &str) -> String {
+    let definition = subagent_definition(agent_type);
+    let own = definition.system.unwrap_or(FALLBACK_SUBAGENT_PROMPT);
+    format!("{own}\n\n{}", subagent_trailer(environment_block))
+}
+
 /// A parsed `Agent` tool invocation: how to spawn a subagent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentSpec {
@@ -962,5 +1099,71 @@ mod tests {
             )
             .await;
         assert_eq!(out.content, "the bug is on line 7");
+    }
+
+    #[test]
+    fn definition_record_carries_type_when_to_use_model_and_system() {
+        let explore = subagent_definition(Some("Explore"));
+        assert_eq!(explore.agent_type, "Explore");
+        assert!(
+            !explore.when_to_use.is_empty(),
+            "the record carries when-to-use"
+        );
+        assert_eq!(explore.model, ModelChoice::Inherit);
+        assert_eq!(
+            explore.system, None,
+            "per-type prompts land later (P-23..P-29)"
+        );
+        // The allowlist still comes from the one existing source of truth.
+        assert_eq!(
+            explore.allowlist(),
+            ToolAllowlist::AllExcept(vec![
+                "Agent".into(),
+                "ExitPlanMode".into(),
+                "Edit".into(),
+                "Write".into(),
+                "NotebookEdit".into(),
+            ])
+        );
+        // An unknown / omitted type falls back to general-purpose (Tools: *).
+        assert_eq!(subagent_definition(None).agent_type, "general-purpose");
+        assert_eq!(
+            subagent_definition(Some("nope")).allowlist(),
+            ToolAllowlist::All
+        );
+    }
+
+    #[test]
+    fn subagent_runs_on_its_own_prompt_not_the_leads() {
+        let p = subagent_system_prompt(Some("Explore"), "");
+        assert!(
+            !p.contains(crate::JACK_SYSTEM_PROMPT),
+            "a sub-agent must not be sent the lead's prompt"
+        );
+        assert!(p.starts_with(FALLBACK_SUBAGENT_PROMPT));
+    }
+
+    #[test]
+    fn trailer_states_the_cwd_reset_as_a_correctness_note() {
+        let t = subagent_trailer("");
+        assert!(t.contains("working directory resets between bash calls"));
+        assert!(t.contains("absolute"));
+        assert!(t.contains("Do not use emoji"));
+        assert!(t.contains("colon before a tool call"));
+        // No environment block passed -> none appended (no trailing separator).
+        assert!(!t.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn trailer_reuses_the_assembler_environment_block() {
+        // The block is fabricate-injected here; in the product it is the assembler's own render.
+        let block = "# Environment\nYou have been invoked in the following environment:\n - Platform: linux";
+        let p = subagent_system_prompt(Some("Plan"), block);
+        assert!(
+            p.ends_with(block),
+            "the sub-agent trailer must end with the assembler's environment block (reused, not re-rendered)"
+        );
+        // And there is exactly one environment heading (no second copy grown here).
+        assert_eq!(p.matches("# Environment").count(), 1);
     }
 }

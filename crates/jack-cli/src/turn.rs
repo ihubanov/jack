@@ -558,6 +558,10 @@ async fn prepare(
         engine.clone(),
         add_dir.to_vec(),
         trust,
+        // The lead's `# Environment` block for the sub-agent trailer (P-22) — the assembler's
+        // render (jack-architect, P-01/P-02/P-13), reused not re-rendered here. Empty until that
+        // renderer lands; the trailer then carries it verbatim.
+        String::new(),
         channel.clone(),
         Box::new(runner),
     );
