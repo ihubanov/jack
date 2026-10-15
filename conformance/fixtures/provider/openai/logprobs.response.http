@@ -1,0 +1,8 @@
+HTTP/1.1 200 OK
+Server: llama.cpp
+Access-Control-Allow-Origin: 
+Content-Type: application/json; charset=utf-8
+Content-Length: 1111
+Keep-Alive: timeout=5, max=100
+
+{"choices":[{"finish_reason":"length","index":0,"message":{"role":"assistant","content":"Yes"},"logprobs":{"content":[{"id":9454,"token":"Yes","bytes":[89,101,115],"logprob":-0.04162625968456268,"top_logprobs":[{"id":9454,"token":"Yes","bytes":[89,101,115],"logprob":-0.04162625968456268},{"id":9693,"token":"yes","bytes":[121,101,115],"logprob":-3.2929728031158447},{"id":2753,"token":"No","bytes":[78,111],"logprob":-6.347055912017822},{"id":39814,"token":"Sure","bytes":[83,117,114,101],"logprob":-7.887814044952393},{"id":2152,"token":"no","bytes":[110,111],"logprob":-8.195011138916016}]}]}}],"created":1792037184,"model":".obs-cache/model.gguf","system_fingerprint":"b11617-14310190c","object":"chat.completion","usage":{"completion_tokens":1,"prompt_tokens":37,"total_tokens":38,"prompt_tokens_details":{"cached_tokens":24}},"id":"chatcmpl-3QhxCvX6EPlLytoqbH8DSRL3ek2XzoEw","timings":{"cache_n":24,"prompt_n":13,"prompt_ms":18.095,"prompt_per_token_ms":1.3919230769230768,"prompt_per_second":718.4305056645483,"predicted_n":1,"predicted_ms":0.001,"predicted_per_token_ms":0.0,"predicted_per_second":0.0}}

@@ -1,0 +1,13 @@
+{
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "headers": {
+    "Host": "127.0.0.1:8789",
+    "Accept-Encoding": "identity",
+    "Content-Length": "175",
+    "Content-Type": "application/json",
+    "Authorization": "<redacted>",
+    "Accept": "application/json"
+  },
+  "body": "{\"model\":\"local-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Answer with one word: yes or no\"}],\"stream\":false,\"max_tokens\":1,\"temperature\":0,\"logprobs\":true,\"top_logprobs\":5}"
+}
