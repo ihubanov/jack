@@ -1076,7 +1076,7 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     // 2. The tool call and its result are visible (they were "everything after the tool call").
     let grid = sess.grid_text();
     assert!(
-        grid.contains("[tool] Bash"),
+        grid.contains("jack \u{25b8} Bash"),
         "the tool call line never rendered (#186):\n{grid}"
     );
     assert!(
@@ -1213,7 +1213,7 @@ fn gate15_text_tool_text_render_in_order() {
     );
     let rows = sess.grid_rows();
     let first = rows.iter().position(|l| l.contains("jack \u{25b8}FIRSTMARK_AAA"));
-    let tool = rows.iter().position(|l| l.contains("[tool] Bash"));
+    let tool = rows.iter().position(|l| l.contains("jack \u{25b8} Bash"));
     let last = rows.iter().position(|l| l.contains("jack \u{25b8}FINALMARK_BBB"));
     assert!(
         first.is_some() && tool.is_some() && last.is_some(),

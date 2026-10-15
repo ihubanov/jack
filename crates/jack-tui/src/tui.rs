@@ -372,6 +372,8 @@ impl<B: Backend> TuiUi<B> {
     /// `Line` per line so embedded newlines survive (#186), but **capped** (#199): the reference
     /// shows a preview plus a `+N lines` remainder, and unbounded output would swamp the pane.
     ///
+    /// #190: the result is the **indented detail** under the ` jack ▸ <tool>` call line — an 8-cell
+    /// gutter of spaces (never a `│`/`▎`, so a drag copies the text), not a `[tool result]` banner.
     /// The `Read` line-number gutter is stripped **only for the `Read` tool** (#199): another tool's
     /// output shaped `  <n>\t…` must keep its first column.
     fn push_tool_result(&self, tool: Option<&str>, content: &str) {
@@ -385,18 +387,18 @@ impl<B: Backend> TuiUi<B> {
         } else {
             first
         };
-        self.push_line(format!("[tool result] {first_text}"));
+        self.push_line(format!("        {first_text}"));
         for line in lines.iter().skip(1).take(shown.saturating_sub(1)).copied() {
             let text = if is_read {
                 strip_read_gutter(line)
             } else {
                 line
             };
-            self.push_line(format!("  {text}"));
+            self.push_line(format!("        {text}"));
         }
         let remainder = lines.len().saturating_sub(shown);
         if remainder > 0 {
-            self.push_line(format!("  \u{2026} +{remainder} lines"));
+            self.push_line(format!("        \u{2026} +{remainder} lines"));
         }
     }
 
@@ -837,7 +839,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .lock()
                     .unwrap()
                     .insert(call_id, name.clone());
-                self.push_line(format!("[tool] {name}"));
+                // #190: tool calls wear the same `jack ▸` label as replies — a labelled line, its
+                // result drawn as an INDENTED detail beneath (not a wall of raw output).
+                self.push_line(format!(" jack \u{25b8} {name}"));
                 self.seal_assistant_block();
             }
             UiEvent::ToolCallStarted { .. } => {}
@@ -859,10 +863,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                             self.push_tool_result(tool.as_deref(), content);
                         }
                         crate::ToolOutcome::Error { message } => {
-                            self.push_line(format!("[tool result] error: {message}"));
+                            self.push_line(format!("        error: {message}"));
                         }
                         crate::ToolOutcome::Denied { reason } => {
-                            self.push_line(format!("[tool result] denied: {reason}"));
+                            self.push_line(format!("        denied: {reason}"));
                         }
                     }
                 }
@@ -1052,8 +1056,8 @@ mod tests {
         })
         .await;
         let text = frame(&ui);
-        assert!(text.contains("[tool] Bash"), "frame=\n{text}");
-        assert!(text.contains("[tool result] hi"), "frame=\n{text}");
+        assert!(text.contains("jack \u{25b8} Bash"), "frame=\n{text}");
+        assert!(text.contains("        hi"), "frame=\n{text}");
         assert!(text.contains("[note] a note"), "frame=\n{text}");
     }
 
@@ -1088,7 +1092,7 @@ mod tests {
             "diff missing addition: \n{text}"
         );
         assert!(
-            !text.contains("[tool result] The file"),
+            !text.contains("        The file"),
             "the plain summary should be replaced by the diff: \n{text}"
         );
     }
@@ -1262,11 +1266,11 @@ mod tests {
         ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
         let text = frame(&ui);
         assert!(
-            text.contains("[tool] Bash"),
+            text.contains("jack \u{25b8} Bash"),
             "tool call line missing:\n{text}"
         );
         assert!(
-            text.contains("[tool result] RES_CCC"),
+            text.contains("RES_CCC"),
             "tool result line missing:\n{text}"
         );
         assert!(
