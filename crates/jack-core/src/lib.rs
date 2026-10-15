@@ -39,9 +39,10 @@ pub use agent::{
     RunResult, SpawnHandle, ToolOutput, ToolRunner, TurnVerdict, FOLD_MARKER, JACK_SYSTEM_PROMPT,
 };
 pub use agents::{
-    agent_tool_definition, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,
-    Isolation, PermissionMode, SubagentRunner, SubagentSpawner, SubagentSpec, SubagentSpecError,
-    ToolAllowlist,
+    agent_tool_definition, subagent_definition, subagent_system_prompt, subagent_trailer,
+    AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory, Isolation,
+    ModelChoice, PermissionMode, SubagentDefinition, SubagentRunner, SubagentSpawner, SubagentSpec,
+    SubagentSpecError, ToolAllowlist, FALLBACK_SUBAGENT_PROMPT,
 };
 pub use stop::{StopCondition, TurnOutcome};
 pub use team::{

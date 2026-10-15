@@ -98,6 +98,10 @@ struct ChildFactory {
     allowed_roots: Vec<PathBuf>,
     /// The parent's **resolved** trust (#188): a child INHERITS it and has no path to `Trusted`.
     trust: WorkspaceTrust,
+    /// The lead's `# Environment` block, appended by the sub-agent trailer (P-22). It is the
+    /// assembler's own render (jack-architect, P-01/P-02/P-13) — **reused, never re-rendered
+    /// here** — so this is empty until that renderer lands.
+    environment_block: String,
 }
 
 impl ChildAgentFactory for ChildFactory {
@@ -126,6 +130,13 @@ impl ChildAgentFactory for ChildFactory {
         if let Some(model) = &spec.model {
             config.model = model.clone();
         }
+        // P-21: a sub-agent runs on its OWN prompt, not the lead's. `self.config.clone()` above
+        // carries the lead's `system`, so replace it with the definition's prompt + the P-22
+        // trailer. This is the wiring that makes every sub-agent discipline reachable.
+        config.system = Some(jack_core::subagent_system_prompt(
+            spec.subagent_type.as_deref(),
+            &self.environment_block,
+        ));
         Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
             .with_tools(definitions, Box::new(runner))
     }
@@ -154,6 +165,7 @@ pub fn agent_tool_runner(
     engine: Arc<dyn PermissionEngine>,
     allowed_roots: Vec<PathBuf>,
     trust: WorkspaceTrust,
+    environment_block: String,
     channel: NotificationChannel,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
@@ -164,6 +176,7 @@ pub fn agent_tool_runner(
         engine,
         allowed_roots,
         trust,
+        environment_block,
     };
     let spawner =
         SubagentRunner::new(factory).with_background(Arc::new(RuntimeDispatcher), channel);
