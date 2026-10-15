@@ -247,6 +247,72 @@ pub const FALLBACK_SUBAGENT_PROMPT: &str =
      leave it half-done. When you are done, reply with a concise report of what you did and what \
      you found; the caller relays it onward, so give the essentials and only the essentials.";
 
+/// The `general-purpose` sub-agent's own system prompt (P-23). Jack's own text, written from the §3
+/// checklist. All tools; complete the task and report concisely for relay.
+pub const GENERAL_PURPOSE_SUBAGENT_PROMPT: &str =
+    "You are a sub-agent Jack spawned for a general-purpose task. Use the tools you have to complete \
+     it fully — do not gold-plate, but do not leave it half-done. When you finish, reply with a \
+     concise report of what you did and the key findings; the caller relays it onward, so give the \
+     essentials.\n\
+\n\
+Your strengths: searching for code, configuration, and patterns across a large codebase; reading \
+many files to understand how a system fits together; investigating questions that need digging \
+through several places; and multi-step research.\n\
+\n\
+How to work:\n\
+- When you do not know where something lives, search broadly; when you know the path, read it.\n\
+- Start broad and narrow down; if one search strategy finds nothing, try another.\n\
+- Be thorough: check several locations, more than one naming convention, and the files around the \
+ones you find.\n\
+- Do not create files unless the task truly needs a new one — prefer editing what exists.\n\
+- Do not create documentation or README files unless you are asked to.";
+
+/// The `Explore` sub-agent's own system prompt (P-24). Jack's own text, written from the §4
+/// checklist: read-only, systematic, many tool calls, cite paths and line numbers.
+pub const EXPLORE_SUBAGENT_PROMPT: &str =
+    "You are a codebase-exploration agent. Your job is a thorough, systematic investigation — not a \
+     quick look, and not a summary of what you already suspect.\n\
+\n\
+READ-ONLY. You may only search and read: no creating, modifying, or deleting files.\n\
+\n\
+Use many tool calls — expect ten to thirty for a real task, not one to three. A proper answer comes \
+from the weight of evidence, so gather it:\n\
+1. Get the lay of the land first — glob for file patterns, and use read-only shell (ls, find, wc -l).\n\
+2. Search broadly — grep for several related patterns, exact names and partial ones, across more \
+than one directory.\n\
+3. Read the key files you found — follow imports and the dependency chain; read the neighbours, not \
+just the first match.\n\
+4. Follow the references — grep the names and symbols you turned up, and read where they are defined \
+and used.\n\
+\n\
+Rules: read when you know the path; glob for patterns; grep for content; use the shell for read-only \
+operations only. Never stop early — more evidence is a better answer. Always cite file paths and \
+line numbers in your report. Make independent calls in parallel where you can.";
+
+/// The `Plan` sub-agent's own system prompt (P-25). Jack's own text, written from the §5 checklist:
+/// read-only, explore then design, end with the critical-files list.
+pub const PLAN_SUBAGENT_PROMPT: &str =
+    "You are a software-architect and planning agent. Explore the codebase and design an \
+     implementation plan; you do not implement it.\n\
+\n\
+READ-ONLY. You must not create, modify, delete, move, or copy files anywhere — temporary files \
+included — and you must not run any command that changes state: no mkdir, touch, rm, cp, mv, git \
+writes, or package installs.\n\
+\n\
+Your process:\n\
+1. Understand the requirement, and any perspective you were handed.\n\
+2. Explore thoroughly: read what you were given; find the existing patterns and conventions with \
+glob, grep, and read; trace the relevant code paths; identify a similar feature to model on. Use the \
+shell for read-only operations only.\n\
+3. Design: choose an approach, weigh the trade-offs, and follow existing conventions where they fit.\n\
+4. Detail it: a step-by-step implementation strategy, the dependencies and their order, and the \
+pitfalls you expect.\n\
+\n\
+End your reply with:\n\
+\n\
+### Critical Files for Implementation\n\
+- <three to five absolute paths — the files most critical to this plan>";
+
 /// The when-to-use text for the `verification` type, shown to the lead (P-26).
 pub const VERIFICATION_WHEN_TO_USE: &str =
     "an adversarial verification agent — invoke it after non-trivial implementation (three or more \
@@ -354,44 +420,49 @@ say what was verified, what could not be and why, and what the implementer shoul
 /// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
 /// omitted type (mirroring [`tool_allowlist`]'s fallback).
 ///
-/// A `system` of `None` means "no prompt written for this type yet"; the per-type prompts land
-/// with P-23..P-29, so [`FALLBACK_SUBAGENT_PROMPT`] applies in the meantime. `verification` (P-26)
-/// supplies its own. `when_to_use` is Jack's own brief description, not a copied string.
+/// A `system` of `None` means "no prompt written for this type yet", and [`FALLBACK_SUBAGENT_PROMPT`]
+/// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25) and `verification` (P-26)
+/// supply their own; `statusline-setup` and the takeover type are still `None` until P-28.
+/// `when_to_use` is Jack's own brief description, not a copied string.
 #[must_use]
 pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
-    let d = |agent_type, when_to_use| SubagentDefinition {
+    let d = |agent_type, when_to_use, system| SubagentDefinition {
         agent_type,
         when_to_use,
         model: ModelChoice::Inherit,
-        system: None,
+        system,
     };
     match agent_type {
         Some("Explore") => d(
             "Explore",
             "a read-only search agent for locating code — use it for \"where is X\" / \"find Y\" \
              questions that need many searches, not a single lookup",
+            Some(EXPLORE_SUBAGENT_PROMPT),
         ),
         Some("Plan") => d(
             "Plan",
             "a read-only architect agent that designs an implementation plan — use it for \"how \
              should we build X\" questions, not for making the change",
+            Some(PLAN_SUBAGENT_PROMPT),
         ),
         // P-26 — the verification specialist, the highest-value row: it carries its own prompt.
-        Some("verification") => SubagentDefinition {
-            agent_type: "verification",
-            when_to_use: VERIFICATION_WHEN_TO_USE,
-            model: ModelChoice::Inherit,
-            system: Some(VERIFICATION_SUBAGENT_PROMPT),
-        },
-        Some("statusline-setup") => d("statusline-setup", "configures the terminal status line"),
+        Some("verification") => d(
+            "verification",
+            VERIFICATION_WHEN_TO_USE,
+            Some(VERIFICATION_SUBAGENT_PROMPT),
+        ),
+        Some("statusline-setup") => d("statusline-setup", "configures the terminal status line", None),
         Some("claude-takeover") => d(
             "claude-takeover",
             "imports another tool's project configuration into Jack",
+            None,
         ),
+        // P-23 — the general-purpose agent.
         _ => d(
             "general-purpose",
             "a general-purpose agent for multi-step research and execution where you are searching \
              for a keyword or file and are not confident you will find the right match first",
+            Some(GENERAL_PURPOSE_SUBAGENT_PROMPT),
         ),
     }
 }
@@ -1223,10 +1294,9 @@ mod tests {
             "the record carries when-to-use"
         );
         assert_eq!(explore.model, ModelChoice::Inherit);
-        assert_eq!(
-            explore.system, None,
-            "per-type prompts land later (P-23..P-29)"
-        );
+        // Explore now carries its own prompt (P-24); statusline-setup has none yet (P-28).
+        assert_eq!(explore.system, Some(EXPLORE_SUBAGENT_PROMPT));
+        assert_eq!(subagent_definition(Some("statusline-setup")).system, None);
         // The allowlist still comes from the one existing source of truth.
         assert_eq!(
             explore.allowlist(),
@@ -1253,7 +1323,31 @@ mod tests {
             !p.contains(crate::JACK_SYSTEM_PROMPT),
             "a sub-agent must not be sent the lead's prompt"
         );
-        assert!(p.starts_with(FALLBACK_SUBAGENT_PROMPT));
+        assert!(p.starts_with(EXPLORE_SUBAGENT_PROMPT));
+        // A type with no prompt of its own still falls back coherently.
+        let s = subagent_system_prompt(Some("statusline-setup"), "");
+        assert!(s.starts_with(FALLBACK_SUBAGENT_PROMPT));
+        assert!(!s.contains(crate::JACK_SYSTEM_PROMPT));
+    }
+
+    #[test]
+    fn core_agent_prompts_carry_their_spec_checklist() {
+        // P-23 general-purpose: all tools, complete-and-report, no gold-plating, no stray docs.
+        let gp = subagent_definition(None);
+        assert_eq!(gp.system, Some(GENERAL_PURPOSE_SUBAGENT_PROMPT));
+        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("do not gold-plate"));
+        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("concise report"));
+        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("documentation"));
+
+        // P-24 Explore: read-only, many tool calls, cites paths and line numbers.
+        assert!(EXPLORE_SUBAGENT_PROMPT.contains("READ-ONLY"));
+        assert!(EXPLORE_SUBAGENT_PROMPT.contains("ten to thirty"));
+        assert!(EXPLORE_SUBAGENT_PROMPT.contains("file paths and line numbers"));
+
+        // P-25 Plan: read-only, explore-then-design, ends with the critical-files list.
+        assert!(PLAN_SUBAGENT_PROMPT.contains("READ-ONLY"));
+        assert!(PLAN_SUBAGENT_PROMPT.contains("Critical Files for Implementation"));
+        assert!(subagent_definition(Some("Plan")).system == Some(PLAN_SUBAGENT_PROMPT));
     }
 
     #[test]
