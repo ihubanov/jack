@@ -15,7 +15,9 @@
 //!
 //! This module names **no colour** (T-02): it produces a [`Row`] of [`Segment`]s, each tagged
 //! with the [`Token`] it should be drawn in. The drawing edge resolves the token via the theme.
-//! `tests` asserts the file carries no literal `Color::`, so the rule is a property, not a habit.
+//! `tests` asserts the file names no literal colour type (it must ask the theme instead), so the
+//! rule is a property, not a habit — a substring check over the whole file, prose included, which
+//! is why this sentence describes the rule without spelling the forbidden token out.
 //!
 //! ## Hints are derived, never hardcoded
 //!
