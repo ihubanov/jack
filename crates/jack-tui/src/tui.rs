@@ -138,8 +138,22 @@ impl<B: Backend> TuiUi<B> {
     /// Replace the composer line and redraw (#132) — the key reader calls this on every edit so
     /// the user sees what they type. Passing an empty string clears the composer (on submit).
     pub fn set_composer(&self, text: impl Into<String>) {
-        *self.composer.lock().unwrap() = text.into();
+        let text = text.into();
+        // #202 regression from !305: the caret must follow the TEXT. It was written ONLY by the
+        // click handler, so it sat at 0 and the rendered cursor never left the prompt while the text
+        // grew past it. Every composer edit funnels through here (typing, backspace, the clear on
+        // submit), so tracking the text's end here makes the cursor travel with what is typed; a
+        // click is one input among several, not the only one.
+        *self.composer_cursor.lock().unwrap() = text.chars().count() as u16;
+        *self.composer.lock().unwrap() = text;
         self.draw();
+    }
+
+    /// The composer caret's column within the composer text (#202). The rendered cursor sits this
+    /// many cells past `❯ `, so a gate can assert it tracks what is typed (the defect: it stayed 0
+    /// while the text grew, because only the click handler ever wrote it).
+    pub fn composer_cursor_col(&self) -> u16 {
+        *self.composer_cursor.lock().unwrap()
     }
 
     /// Handle a mouse interaction (#200): the wheel scrolls the transcript, a left click places the
@@ -1358,5 +1372,23 @@ mod tests {
             text.contains("+18 lines"),
             "the 30-line result was not capped with a remainder (#199):\n{text}"
         );
+    }
+
+    /// #202 regression: the composer caret must follow the typed text. Before the fix it was
+    /// written ONLY by the click handler, so it stayed 0 and the rendered cursor never left the
+    /// prompt while the text grew past it.
+    #[test]
+    fn typing_advances_the_composer_cursor() {
+        let ui = TuiUi::new(TestBackend::new(40, 8));
+        ui.set_composer("abc");
+        assert_eq!(
+            ui.composer_cursor_col(),
+            3,
+            "the caret must follow the typed text (#202)"
+        );
+        ui.set_composer("ab");
+        assert_eq!(ui.composer_cursor_col(), 2, "backspace moves the caret back");
+        ui.set_composer("");
+        assert_eq!(ui.composer_cursor_col(), 0);
     }
 }

@@ -82,11 +82,9 @@ fn restore_line_settings() {
             tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
         }
-        // Disable mouse reporting, leave the alternate screen, show the cursor (#200) — exactly the
-        // inverse of what `Screen::enter` sets (1000 + 1006, NO motion tracking), so the restore
-        // undoes everything. A Jack that dies leaving the terminal in alt-screen with mouse
-        // reporting on is worse than no TUI.
-        let seq = b"\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25h";
+        // Leave the alternate screen and show the cursor (#200). `enter` sets no mouse reporting by
+        // default (#202), so nothing needs disabling — the restore undoes exactly the enter.
+        let seq = b"\x1b[?1049l\x1b[?25h";
         libc::write(
             libc::STDOUT_FILENO,
             seq.as_ptr() as *const libc::c_void,
@@ -131,22 +129,20 @@ impl Screen {
             );
         }
         crossterm::terminal::enable_raw_mode()?;
-        // Take the alternate screen, hide the cursor, and enable mouse REPORTING — 1000 (button
-        // press/release, incl. the wheel as buttons 64/65) + 1006 (SGR encoding) ONLY.
+        // Take the alternate screen and hide the cursor. **NO mouse reporting by default.**
         //
-        // Deliberately NOT crossterm's `EnableMouseCapture`, which also sets 1002/1003 (motion and
-        // drag tracking) — verified: crossterm 0.29 `event.rs:325-333` emits 1000h + 1002h + 1003h
-        // + 1006h. Motion tracking makes the APPLICATION the consumer of a drag and so suppresses
-        // the terminal's own selection; Jack has no drag feature to gain from it, and the operator's
-        // #200 complaint is precisely a lost drag-select.
+        // #200 shipped mouse reporting (1000 + 1006). The operator's ruling is OFF: in
+        // VTE/gnome-terminal, ANY mouse reporting — even 1000, which reports no motion — makes the
+        // terminal route button presses to the APPLICATION and never begin a local selection, so
+        // drag-select and copy stop working (his repeated ask). 1002/1003 only change WHAT is
+        // reported, not WHETHER the terminal keeps selection for itself. With reporting off,
+        // selection and copy work exactly as in any other terminal program. Scrolling is by
+        // KEYBOARD (PgUp/PgDn, shift+arrows). The wheel would be an explicit opt-in if ever wanted.
         //
-        // This mode/tracking choice is **Jack's own, UNPINNED**: the reference's alternate-screen
-        // and mouse behaviour were NOT observed (`docs/provenance/tui.md`, the #132 row; the #200
-        // DEC capture returned zero and was ruled an INDETERMINATE). Nothing here claims to match it.
+        // Jack's own choice, UNPINNED — the reference's alt-screen/mouse were not observed (#132).
         use std::io::Write as _;
         let mut out = std::io::stdout();
         crossterm::execute!(out, EnterAlternateScreen, Hide)?;
-        out.write_all(b"\x1b[?1000h\x1b[?1006h")?;
         out.flush()?;
         Ok(Self { is_tty: true })
     }
@@ -159,11 +155,9 @@ impl Drop for Screen {
         }
         use crossterm::cursor::Show;
         use crossterm::terminal::LeaveAlternateScreen;
-        use std::io::Write as _;
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
-        // Undo exactly what `enter` set: mouse reporting off (1000 + 1006), then leave alt-screen.
-        let _ = out.write_all(b"\x1b[?1000l\x1b[?1006l");
+        // Nothing to undo for mouse reporting — `enter` sets none (#202).
         let _ = crossterm::execute!(out, LeaveAlternateScreen, Show);
     }
 }
@@ -666,14 +660,24 @@ fn spawn_key_reader<F, M>(
                             line.pop();
                             on_edit(line.clone());
                         }
+                        // Keyboard scrollback (#202): mouse reporting is OFF by default (the
+                        // operator's ruling — any reporting steals drag-select), so the wheel is
+                        // replaced by keys that work everywhere. PgUp/PgDn and shift+↑/↓ scroll the
+                        // transcript; they reuse the same scroll hint the wheel used to send.
+                        KeyCode::PageUp => on_mouse(MouseHint::ScrollUp),
+                        KeyCode::PageDown => on_mouse(MouseHint::ScrollDown),
+                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            on_mouse(MouseHint::ScrollUp);
+                        }
+                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            on_mouse(MouseHint::ScrollDown);
+                        }
                         _ => {}
                     }
                 }
-                // Mouse (#200): the wheel scrolls the transcript, a left click moves the composer
-                // caret. Jack enables mouse *reporting* without motion tracking (1000 + 1006), so
-                // these arrive while the terminal still owns drag-selection — the operator keeps
-                // his drag-select, which is the whole of #200. Reporting is on only when stdout is
-                // a tty (see [`Screen`]).
+                // Mouse: with reporting OFF by default (#202) no mouse event arrives, so this arm
+                // is inert in the shipped default — kept for an explicit opt-in that would re-enable
+                // the wheel, at the cost its help text must state.
                 Ok(Event::Mouse(m)) => {
                     use crossterm::event::{MouseButton, MouseEventKind};
                     match m.kind {

@@ -1091,14 +1091,13 @@ fn gate15_text_tool_text_render_in_order() {
 
 /// GATE 16 (#200) — the mouse WHEEL scrolls the transcript.
 ///
-/// Jack had no mouse support at all. Feed SGR wheel events (`CSI < 64;col;row M` = wheel up,
-/// `65` = wheel down) through the pty and assert the view moves: a tall turn shows only its tail,
-/// wheel-up reveals the head, wheel-down returns to the tail.
+/// Keyboard scrollback (#202 — the wheel was removed with mouse reporting OFF, because any
+/// reporting steals drag-select in VTE). Feed PgUp/PgDn through the pty and assert the view moves:
+/// a tall turn shows only its tail, PgUp reveals the head, PgDn returns to the tail.
 ///
-/// **Non-coverage:** emulators differ in SGR reporting and in scroll speed; this pins the wheel
-/// wiring, not a universal feel.
+/// **Non-coverage:** the scroll step per key is Jack's own; this pins the scrollback wiring.
 #[test]
-fn gate16_mouse_wheel_scrolls_the_transcript() {
+fn gate16_keyboard_scrollback_scrolls_the_transcript() {
     let _serial = pty_lock();
     // 60 numbered lines so the pane (~35 rows) can only show the tail.
     let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
@@ -1118,7 +1117,7 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
     );
     // Wheel up hard (SGR button 64) — the view must scroll back toward the head.
     for _ in 0..12 {
-        sess.send(b"\x1b[<64;10;10M");
+        sess.send(b"\x1b[5~"); // PgUp (keyboard scrollback; #202 removed the wheel)
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -1128,7 +1127,7 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
     );
     // Wheel down (SGR button 65) returns to the tail.
     for _ in 0..12 {
-        sess.send(b"\x1b[<65;10;10M");
+        sess.send(b"\x1b[6~"); // PgDn
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -1148,42 +1147,30 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
 /// everything the enter set. This is pty-observable; selection behaviour itself is the terminal's,
 /// which is precisely why the mode SET is the thing we pin.
 #[test]
-fn gate17_emits_exactly_1000_and_1006_no_motion_tracking() {
+fn gate17_emits_no_mouse_mode_by_default() {
     let _serial = pty_lock();
     let sess = boot();
     let raw = sess.raw_bytes();
+    // #202: NO mouse mode, on enter. #200 shipped 1000 + 1006; the ruling flipped reporting OFF,
+    // because in VTE/gnome-terminal ANY reporting — even 1000, no motion — routes button presses to
+    // the app and stops the terminal starting its own selection (drag-select/copy break).
     assert!(
-        contains(&raw, b"\x1b[?1000h"),
-        "mouse button reporting (1000) not enabled on enter (#200)"
+        !contains(&raw, b"\x1b[?1000h"),
+        "1000 (button reporting) IS enabled — any reporting steals drag-select in VTE (#202)"
     );
+    assert!(!contains(&raw, b"\x1b[?1002h"), "1002 IS enabled (#202)");
+    assert!(!contains(&raw, b"\x1b[?1003h"), "1003 IS enabled (#202)");
     assert!(
-        contains(&raw, b"\x1b[?1006h"),
-        "SGR encoding (1006) not enabled on enter (#200)"
+        !contains(&raw, b"\x1b[?1006h"),
+        "1006 (SGR encoding) IS enabled (#202)"
     );
-    assert!(
-        !contains(&raw, b"\x1b[?1002h"),
-        "1002 (button-event / drag tracking) IS enabled — it suppresses the terminal's own \
-         selection (#200)"
-    );
-    assert!(
-        !contains(&raw, b"\x1b[?1003h"),
-        "1003 (any-event tracking) IS enabled — it suppresses the terminal's own selection (#200)"
-    );
-    // On exit the leave must disable exactly what the enter enabled.
+    // On exit there is nothing to disable; assert the terminal is still left cleanly.
     sess.expect_raw_mode();
     sess.send(&[0x03]); // Ctrl-C → Quit → the Screen guard restores the terminal
     assert!(
-        sess.wait_until(|s| {
-            let r = s.raw_bytes();
-            contains(&r, b"\x1b[?1000l") && contains(&r, b"\x1b[?1006l")
-        }),
-        "the exit did not disable mouse reporting (1000l + 1006l) (#200):\n{:?}",
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the alternate screen was not left on exit:\n{:?}",
         String::from_utf8_lossy(&sess.raw_bytes())
-    );
-    let after = sess.raw_bytes();
-    assert!(
-        !contains(&after, b"\x1b[?1002h") && !contains(&after, b"\x1b[?1003h"),
-        "motion tracking was enabled at some point — it must never be (#200)"
     );
 }
 
