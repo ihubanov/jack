@@ -16,6 +16,19 @@ include:
 # the branch pipeline for such a commit is pure waste. Run the MR pipeline when there is one; run a
 # branch pipeline only when there is not.
 workflow:
+  # #197 (harder half), recommendation 1 — operator-approved 2026-10-14. Superseded MR pipelines DIE
+  # while the default ref keeps ONE pipeline per commit: the asymmetry in ONE place, instead of the
+  # project-wide `auto_cancel_pending_pipelines` switch, which can only be all-or-nothing and must stay
+  # DISABLED so a main commit is never left unverified (the 3930/3931/3933/3941 window).
+  #
+  # `interruptible` (default `true`) must be set on the jobs for this to bite. `publish` and `arm-mrs`
+  # already carry `interruptible: false` — EXACTLY the set that must survive a cancel: a half-cancelled
+  # publish half-ships a tag; a cancelled arm-mrs half-merges other MRs. That is a happy accident, not
+  # an oversight — do NOT "tidy" those two to `true`. Lint-verified on this instance (CE 18.9.2) and
+  # ci-needs-coherence-checked before push; `workflow:` runs before any job, so a mistake here creates
+  # ZERO pipelines everywhere (#204) — a strictly worse failure than a red one.
+  auto_cancel:
+    on_new_commit: interruptible
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     # TAG pipelines must survive: `CI_COMMIT_BRANCH` is UNSET on tags, so without this rule a tag
