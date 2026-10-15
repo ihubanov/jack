@@ -28,7 +28,9 @@
 #![deny(missing_docs)]
 
 mod agent;
+// The prompt ASSEMBLER (P-01/P-02/P-13): ordered named sections + the static/dynamic cache boundary.
 pub mod agents;
+pub mod prompt;
 pub mod session;
 mod stop;
 pub mod team;
