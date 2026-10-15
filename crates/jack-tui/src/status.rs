@@ -387,7 +387,9 @@ mod tests {
                 added_dirs: vec![],
             },
             version: "0".into(),
-            output_style: OutputStyle { name: "default".into() },
+            output_style: OutputStyle {
+                name: "default".into(),
+            },
             context_window: ContextWindow {
                 total_input_tokens: 1,
                 total_output_tokens: 2,
@@ -407,17 +409,30 @@ mod tests {
     /// invented (`cost`, `mode`) are **absent** — the spec page's ruling, asserted.
     #[test]
     fn payload_matches_the_reconciled_field_list() {
-        let json: serde_json::Value = serde_json::from_str(&sample_payload().to_json().unwrap()).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&sample_payload().to_json().unwrap()).unwrap();
         let obj = json.as_object().unwrap();
         for k in [
-            "session_id", "transcript_path", "cwd", "model", "workspace", "version",
-            "output_style", "context_window",
+            "session_id",
+            "transcript_path",
+            "cwd",
+            "model",
+            "workspace",
+            "version",
+            "output_style",
+            "context_window",
         ] {
             assert!(obj.contains_key(k), "missing required field {k}");
         }
         // §7.2-only fields must NOT appear.
-        assert!(!obj.contains_key("cost"), "cost is §7.2-only; §7 wins — it must be absent");
-        assert!(!obj.contains_key("mode"), "mode is §7.2-only; §7 wins — it must be absent");
+        assert!(
+            !obj.contains_key("cost"),
+            "cost is §7.2-only; §7 wins — it must be absent"
+        );
+        assert!(
+            !obj.contains_key("mode"),
+            "mode is §7.2-only; §7 wins — it must be absent"
+        );
         // model is an OBJECT, not the §7.2 bare string.
         assert!(json["model"].is_object());
         assert_eq!(json["model"]["id"], "m");
@@ -486,7 +501,15 @@ mod tests {
     /// T-32: the working row carries the verb and the numbers the acceptance grid must show.
     #[test]
     fn working_row_shows_verb_elapsed_tokens_and_rate() {
-        let segs = Row::working(1, TurnMetrics { elapsed_ms: 2100, output_tokens: 40, time_to_first_token_ms: Some(300) }).segments();
+        let segs = Row::working(
+            1,
+            TurnMetrics {
+                elapsed_ms: 2100,
+                output_tokens: 40,
+                time_to_first_token_ms: Some(300),
+            },
+        )
+        .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert!(joined.contains("…"), "verb line: {joined}");
         assert!(joined.contains("2.1s"), "elapsed: {joined}");

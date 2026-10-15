@@ -48,11 +48,7 @@ impl Rgb {
     }
 
     /// "The terminal's default foreground" — the theme declines to override.
-    pub const DEFAULT_FG: Rgb = Rgb {
-        r: 0,
-        g: 0,
-        b: 0,
-    };
+    pub const DEFAULT_FG: Rgb = Rgb { r: 0, g: 0, b: 0 };
 }
 
 /// A **semantic** colour token — a *meaning*, never a hue.
