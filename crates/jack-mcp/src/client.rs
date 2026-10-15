@@ -156,6 +156,11 @@ mod tests {
 
         assert_eq!(session.status, ServerStatus::Connected);
         assert_eq!(session.name, "probe");
+        // P-16: the `initialize` result's `instructions` are captured for the prompt section.
+        assert_eq!(
+            session.instructions,
+            "Use probe_echo to echo text back verbatim."
+        );
         // §3/§5: the advertised tool is bridged under `mcp__<server>__<tool>`.
         let tool = session
             .tool("mcp__probe__probe_echo")

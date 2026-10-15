@@ -36,6 +36,10 @@ TOOLS = [{
 }]
 RESOURCES = [{"uri": "probe://hello", "name": "hello-resource", "mimeType": "text/plain"}]
 PROMPTS = [{"name": "probe_prompt", "description": "A probe prompt"}]
+# P-16: a server's `instructions` (a sibling of `serverInfo` in the initialize result) are what the
+# harness surfaces to the model under `# MCP Server Instructions`. Supplied here so a CONNECTED probe
+# server exercises that path end-to-end at `--dump-system-prompt --mcp-config`.
+INSTRUCTIONS = "Use probe_echo to echo text back verbatim."
 
 
 def main():
@@ -55,6 +59,7 @@ def main():
             send({"jsonrpc": "2.0", "id": rid, "result": {
                 "protocolVersion": req.get("params", {}).get("protocolVersion", "2024-11-05"),
                 "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                "instructions": INSTRUCTIONS,
                 "serverInfo": {"name": "probe", "version": "0.1.0"}}})
         elif method == "tools/list":
             send({"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}})
