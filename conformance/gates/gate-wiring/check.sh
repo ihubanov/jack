@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gate-wiring meta-gate (#194) — is every gate in conformance/gates/ actually EXECUTED?
+# Gate-wiring meta-gate (#194, widened by #203) — is every gate in the repo actually EXECUTED?
 #
 # WHY THIS EXISTS. On 2026-10-14 a count of the seven gate directories against `.gitlab-ci.yml`
 # found TWO that no job runs: `kanban-node` (the #185/#191 gate) and `task-board` (the #175 gate).
@@ -13,8 +13,16 @@
 # verification layer itself: a gate nobody runs is indistinguishable from a gate nobody wrote, and
 # it is worse than nothing, because the directory listing reads as coverage.
 #
-# So the invariant, mechanically: every directory under conformance/gates/ must be named in
-# `.gitlab-ci.yml`. A new gate that nothing runs FAILS this check at the moment it is added.
+# WIDENED (#203). The first version of this check enumerated `conformance/gates/` only — and gates
+# also live in `ops/` as `*gate*.{sh,py}`. It reported 9 of 9 wired while SIX ops gates ran never,
+# including `ops/workspace-trust-gate.sh`, the #188 gate nobody had executed. A meta-gate scoped to
+# one of the two places gates live is the exact defect it was written to prevent, and it is HARDER
+# to spot than the original, because the check is green and specific. Enumerate the CLASS, not the
+# instance that prompted you.
+#
+# So the invariant, mechanically: every directory under conformance/gates/ AND every ops/*gate*
+# script must be named in `.gitlab-ci.yml`, or declared in `manual-only.txt` WITH A REASON. A new
+# gate that nothing runs FAILS this check at the moment it is added.
 #
 #   check.sh              # PASS(0) / FAIL(1)
 #   check.sh --self-test  # prove RED is reachable (synthetic trees), then run the real check
@@ -33,10 +41,30 @@ _scan() {
     local root="$1"
     local ci="$root/$CI_REL"
     local gates="$root/conformance/gates"
-    local name dir
+    local manual="$root/conformance/gates/gate-wiring/manual-only.txt"
+    local name dir f rel
     local unref=0 found=0
     [ -r "$ci" ] || { echo "FAIL: $CI_REL is missing or unreadable at $root — cannot judge wiring" >&2; return 1; }
     [ -d "$gates" ] || { echo "FAIL: conformance/gates/ is missing at $root" >&2; return 1; }
+    # A declared-manual entry must carry a REASON after `#`, or the list becomes a silencer.
+    _declared() {  # _declared <rel-path>  -> 0 when declared WITH a reason
+        local want="$1" line path reason
+        [ -r "$manual" ] || return 1
+        while IFS= read -r line; do
+            case "$line" in \#*|"") continue ;; esac
+            path="${line%%#*}"; path="$(printf '%s' "$path" | tr -d '[:space:]')"
+            [ "$path" = "$want" ] || continue
+            # NB `${line#*#}` returns the WHOLE line when there is no `#`, which would make the
+            # path itself count as its own reason — the no-reason case would pass. Test for the
+            # separator first. (Caught by self-test case (i), which is why it exists.)
+            case "$line" in *"#"*) reason="${line#*#}" ;; *) reason="" ;; esac
+            reason="$(printf '%s' "$reason" | tr -d '[:space:]')"
+            [ -n "$reason" ] && return 0
+            echo "  NO-REASON $want is declared manual-only with NO reason — add one" >&2
+            return 2
+        done < "$manual"
+        return 1
+    }
     for dir in "$gates"/*/; do
         [ -d "$dir" ] || continue
         name="$(basename "$dir")"
@@ -48,10 +76,39 @@ _scan() {
             unref=$((unref + 1))
         fi
     done
+    # A thin alias's target, from its `exec` line only (a mention in a comment is not wiring).
+    _alias_target() {
+        grep -E '^[[:space:]]*exec[[:space:]]' "$1" 2>/dev/null \
+            | grep -oE 'conformance/gates/[A-Za-z0-9_.-]+' | head -1 | sed 's|^conformance/||'
+    }
+    # #203: ops/*gate* scripts are gates too.
+    for f in "$root"/ops/*gate*.sh "$root"/ops/*gate*.py; do
+        [ -e "$f" ] || continue
+        rel="ops/$(basename "$f")"
+        found=$((found + 1))
+        if grep -q "$(basename "$f")" "$ci"; then
+            echo "  ok        $rel is run by $CI_REL"
+        elif tgt="$(_alias_target "$f")" && [ -n "$tgt" ] && grep -q "$tgt" "$ci"; then
+            # A THIN ALIAS is wired through its target. `ops/ip-provenance-gate.sh` is one line —
+            # `exec bash <root>/conformance/gates/ip-provenance/run.sh "$@"` — and CI runs that
+            # target under its canonical path. Calling it UNWIRED would be false, and declaring it
+            # manual-only would be worse: it would record a hand-run gate that CI runs every push.
+            # Only an `exec` line counts, and the TARGET must itself be wired — an alias of an
+            # unwired gate stays RED (self-test case (k)), so this cannot launder one.
+            echo "  alias     $rel execs $tgt, which $CI_REL runs"
+        else
+            _declared "$rel"; case $? in
+                0) echo "  manual    $rel is declared manual-only (with a reason)" ;;
+                2) unref=$((unref + 1)) ;;
+                *) echo "  UNWIRED   $rel is run by NOTHING — wire it, or declare it in manual-only.txt with a reason" >&2
+                   unref=$((unref + 1)) ;;
+            esac
+        fi
+    done
     # Zero gates found would make this check trivially green: that is the vacuous pass, so it FAILS.
     [ "$found" -gt 0 ] || { echo "FAIL: no gate directories found — this check would be vacuous" >&2; return 1; }
     [ "$unref" -eq 0 ] || { echo "FAIL: $unref of $found gate(s) are never executed" >&2; return 1; }
-    echo "gate-wiring: PASS — all $found gate(s) under conformance/gates/ are named in $CI_REL"
+    echo "gate-wiring: PASS — all $found gate(s) (conformance/gates/ + ops/*gate*) are wired or declared"
 }
 
 # ---- self-test: the RED branches must be reachable, or a green means nothing -----------------
@@ -87,7 +144,47 @@ _self_test() {
     mkdir -p "$tmp/e/conformance/gates/alpha"
     printf 'script:\n  - bash conformance/gates/alpha-extra/run.sh\n' > "$tmp/e/.gitlab-ci.yml"
     _expect PASS "substring note: gates/alpha matches gates/alpha-extra" "$tmp/e"
-    echo "[self-test] PASS — RED is reachable for an unwired gate, a missing CI file, and an empty gate set"
+    # ---- #203: the ops/ half. These three are the branches the widening added. ----
+    # (f) an ops gate wired in CI -> GREEN
+    mkdir -p "$tmp/f/conformance/gates/alpha" "$tmp/f/ops" "$tmp/f/conformance/gates/gate-wiring"
+    : > "$tmp/f/ops/thing-gate.sh"
+    printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n  - bash ops/thing-gate.sh\n' > "$tmp/f/.gitlab-ci.yml"
+    _expect PASS "an ops gate named in CI" "$tmp/f"
+    # (g) an ops gate run by nothing and not declared -> RED. The live defect's exact shape.
+    mkdir -p "$tmp/g/conformance/gates/alpha" "$tmp/g/ops" "$tmp/g/conformance/gates/gate-wiring"
+    : > "$tmp/g/ops/orphan-gate.sh"
+    printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/g/.gitlab-ci.yml"
+    _expect FAIL "an ops gate run by NOTHING" "$tmp/g"
+    # (h) the same gate, declared manual-only WITH a reason -> GREEN
+    mkdir -p "$tmp/h/conformance/gates/alpha" "$tmp/h/ops" "$tmp/h/conformance/gates/gate-wiring"
+    : > "$tmp/h/ops/orphan-gate.sh"
+    printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/h/.gitlab-ci.yml"
+    printf 'ops/orphan-gate.sh  # needs a live endpoint CI cannot reach\n' > "$tmp/h/conformance/gates/gate-wiring/manual-only.txt"
+    _expect PASS "declared manual-only WITH a reason" "$tmp/h"
+    # (i) declared with NO reason -> RED. The declaration must not become a silencer.
+    mkdir -p "$tmp/i/conformance/gates/alpha" "$tmp/i/ops" "$tmp/i/conformance/gates/gate-wiring"
+    : > "$tmp/i/ops/orphan-gate.sh"
+    printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/i/.gitlab-ci.yml"
+    printf 'ops/orphan-gate.sh\n' > "$tmp/i/conformance/gates/gate-wiring/manual-only.txt"
+    _expect FAIL "declared manual-only with NO reason" "$tmp/i"
+    # (j) a thin `exec` ALIAS of a gate CI runs -> GREEN. The alias is wired THROUGH its target.
+    mkdir -p "$tmp/j/conformance/gates/alpha" "$tmp/j/ops" "$tmp/j/conformance/gates/gate-wiring"
+    printf '#!/usr/bin/env bash\nexec bash "$(dirname "$0")/../conformance/gates/alpha/run.sh" "$@"\n' > "$tmp/j/ops/alpha-gate.sh"
+    printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/j/.gitlab-ci.yml"
+    _expect PASS "thin exec-alias of a WIRED gate" "$tmp/j"
+    # (k) the same alias, but its TARGET is unwired -> RED. An alias must not launder an unrun gate.
+    mkdir -p "$tmp/k/conformance/gates/alpha" "$tmp/k/ops" "$tmp/k/conformance/gates/gate-wiring"
+    printf '#!/usr/bin/env bash\nexec bash "$(dirname "$0")/../conformance/gates/alpha/run.sh" "$@"\n' > "$tmp/k/ops/alpha-gate.sh"
+    printf 'script:\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/k/.gitlab-ci.yml"
+    _expect FAIL "thin exec-alias of an UNWIRED gate" "$tmp/k"
+    # (l) the path appears only in a COMMENT, not on an `exec` line -> RED (a mention is not wiring).
+    mkdir -p "$tmp/l/conformance/gates/alpha" "$tmp/l/ops" "$tmp/l/conformance/gates/gate-wiring"
+    printf '#!/usr/bin/env bash\n# see conformance/gates/alpha/run.sh for the real thing\necho hi\n' > "$tmp/l/ops/alpha-gate.sh"
+    printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/l/.gitlab-ci.yml"
+    _expect FAIL "gate that only MENTIONS a wired gate in a comment" "$tmp/l"
+    echo "[self-test] PASS — RED is reachable for an unwired conformance gate, an unwired OPS gate,"
+    echo "[self-test] a manual-only declaration with no reason, a missing CI file, an empty gate set,"
+    echo "[self-test] an alias whose TARGET is unwired, and a gate that only MENTIONS a wired one"
     echo "[self-test] KNOWN LIMIT (case e): the match is a substring, so a job naming gates/alpha-extra"
     echo "[self-test] also satisfies gates/alpha. Tightening it needs per-gate entrypoint names, which"
     echo "[self-test] the seven current gates do not share (run.sh vs check.py vs check.sh). Recorded,"

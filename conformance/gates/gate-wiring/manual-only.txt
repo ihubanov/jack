@@ -1,0 +1,13 @@
+# Gates that are DELIBERATELY not run by CI, one per line as `<path>  # <reason>`.
+#
+# A gate that is hand-run on purpose is legitimate — a milestone gate needing a live model
+# endpoint cannot pass on a runner that gets 403 from it (#198). A gate that is ACCIDENTALLY
+# never run is not legitimate, and the only difference between the two is whether somebody
+# wrote the reason down. That is what this file is for.
+#
+# An entry with no reason FAILS the check: this list must not become a place to silence things.
+# It is visible debt and the count can only go down. #203 opened with SIX entries, all of them
+# "unclassified"; five are gone because they were WIRED (four CI jobs over the shipped artifact,
+# and ops/ip-provenance-gate.sh resolved as a thin alias of a target CI already runs), not
+# because the reason got easier to write. One is left, and it names a measured obstacle.
+ops/m3-mcp-gate.sh                # needs the LIVE gateway (JACK_BASE_URL + JACK_MODEL) and npx; the shared runner gets 403 from the endpoint (#198). Hand-run for M3 evidence.
