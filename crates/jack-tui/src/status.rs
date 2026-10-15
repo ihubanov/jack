@@ -32,7 +32,6 @@
 //! still matches its pinned string. The reference's `? for shortcuts` hint stays dropped — there is
 //! still no shortcuts overlay to open.
 
-use crate::keymap;
 use crate::theme::Token;
 use serde::Serialize;
 
@@ -290,19 +289,21 @@ impl Row {
     ///
     /// This module deliberately does **not** read the keymap itself and does **not** own a hint
     /// string (T-50 is `jack-tui-pane`'s row in `keymap.rs`; the operator's rule: *you consume the
-    /// table, it owns the table*). The drawing edge builds `(Key, label)` pairs from whatever the
-    /// keymap publishes and passes them here; an empty slice means the keymap exposes none yet, and
-    /// the idle row then draws nothing rather than a hint that might advertise a dead key (#145).
+    /// table, it owns the table*). The caller passes the **joined** hint string the keymap derives
+    /// (`keymap::idle_hints()` folded to `"<keys> <label>"` joined by ` · `, which jack-tui exposes
+    /// as `composer_hints()`); an empty string means the keymap exposes none yet, and this row then
+    /// draws **nothing** rather than a hint that might advertise a dead key (#145) — exactly the
+    /// choice the old `/effort` token made.
     #[must_use]
-    pub fn idle(hints: &[(keymap::Key, &'static str)]) -> Self {
+    pub fn idle(hints: &str) -> Self {
+        if hints.is_empty() {
+            return Row::Idle { hints: Vec::new() };
+        }
         Row::Idle {
-            hints: hints
-                .iter()
-                .map(|(_key, label)| Segment {
-                    text: (*label).to_string(),
-                    token: Token::Hint,
-                })
-                .collect(),
+            hints: vec![Segment {
+                text: hints.to_string(),
+                token: Token::Hint,
+            }],
         }
     }
 
@@ -470,17 +471,16 @@ mod tests {
     #[test]
     fn idle_row_never_invents_a_hint() {
         // No hints published by the keymap ⇒ the row carries none. The module owns no hint string.
-        assert!(Row::idle(&[]).segments().is_empty());
+        assert!(Row::idle("").segments().is_empty());
     }
 
-    /// T-33/T-50: when the keymap DOES publish hints, the idle row renders exactly those, each in
+    /// T-33/T-50: when the keymap DOES publish hints, the idle row renders exactly that string, in
     /// the hint token — the row never adds one of its own.
     #[test]
     fn idle_row_renders_exactly_the_hints_it_is_given() {
-        let hints = [(keymap::Key::Enter, "enter submits")];
-        let segs = Row::idle(&hints).segments();
+        let segs = Row::idle("enter submits · ^C interrupt").segments();
         assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].text, "enter submits");
+        assert_eq!(segs[0].text, "enter submits · ^C interrupt");
         assert_eq!(segs[0].token, Token::Hint);
     }
 
