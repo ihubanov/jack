@@ -142,7 +142,7 @@ run_gate() {
     JACK_SAGE_BIN="$sage_bin" "$bin" --dump-tasks >/dev/null 2>&1 || true
   local verdict
   verdict="$(python3 - "$scratch/sage/jack-node.json" <<'PY'
-import json, os, socket, sys
+import json, os, socket, sys, time
 p = sys.argv[1]
 try:
     d = json.load(open(p))
@@ -153,11 +153,19 @@ host, _, port = addr.rpartition(":")
 LIVE = {"8099", "26656", "26657", "8443", "8444"}
 def alive(pid):
     return pid is not None and os.path.exists(f"/proc/{pid}")
-def answers(host, port):
-    try:
-        socket.create_connection((host, int(port)), timeout=0.5).close(); return True
-    except Exception:
-        return False
+def answers(host, port, budget=15.0):
+    # POLL, do not probe once. The node writes its sentinel BEFORE it finishes binding, so a
+    # single 0.5s attempt races node startup and reports NOANSWER on a node that is merely slow.
+    # Observed on MR !354 (a TUI-only diff that touches no SAGE code): alive(pid) passed and this
+    # returned False, failing a blocking gate for a reason unrelated to the change under test.
+    deadline = time.monotonic() + budget
+    while True:
+        try:
+            socket.create_connection((host, int(port)), timeout=0.5).close(); return True
+        except Exception:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
 if host != "127.0.0.1":
     print(f"FOREIGN addr={addr}"); sys.exit(0)
 if port in LIVE:
