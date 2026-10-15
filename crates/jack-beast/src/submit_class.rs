@@ -41,13 +41,19 @@ pub enum SubmitAction {
     /// Stop. The write is done (committed) — or, for `Indeterminate`, reconciled by the node.
     Done,
     /// Retry the **identical** submit: `attempts` times, `delay_ms` apart.
-    Retry { attempts: u8, delay_ms: u64 },
+    Retry {
+        /// How many attempts in total (the fence gets 3).
+        attempts: u8,
+        /// Milliseconds between attempts (~150).
+        delay_ms: u64,
+    },
     /// Fall back to the shared write path — the content is never dropped.
     FallbackToSharedWrite,
 }
 
-/// The bounded retry the fence gets: 3 attempts, ~150 ms apart (spec §13.2).
+/// The bounded retry the fence gets: how many attempts (spec §13.2).
 pub const HELD_ATTEMPTS: u8 = 3;
+/// The bounded retry the fence gets: the gap between attempts, in milliseconds (spec §13.2).
 pub const HELD_DELAY_MS: u64 = 150;
 
 /// Classify a `/v1/memory/submit` response. Port of `classifySubmitResult(status, json)` — the order
