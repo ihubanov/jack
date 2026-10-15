@@ -1262,14 +1262,20 @@ fn gate18_a_continued_session_renders_its_history() {
         "the restored USER turn did not render (#149):\n{}",
         sess.grid_text()
     );
-    let grid = sess.grid_text();
+    // POLL for the attribution, not a one-shot capture (#149 flake): the earlier `wait_until` only
+    // proved the marker text appeared; the attributed ROW can paint a frame later — or the
+    // `--continue` launch be slow — and a single `grid.contains` on a captured frame then misses it.
+    // The shared deadline still fires if the turn truly never renders, so this cannot hide a real
+    // absence — it only stops a *present* turn from being read as absent.
     assert!(
-        grid.contains("You: PRIORMARK_123"),
-        "the restored user turn is not attributed (#149):\n{grid}"
+        sess.wait_until(|s| s.grid_text().contains("You: PRIORMARK_123")),
+        "the restored user turn is not attributed (#149):\n{}",
+        sess.grid_text()
     );
     assert!(
-        grid.contains("Jack: PRIORREPLY_ZZZ"),
-        "the restored reply did not render (#149):\n{grid}"
+        sess.wait_until(|s| s.grid_text().contains("Jack: PRIORREPLY_ZZZ")),
+        "the restored reply did not render (#149):\n{}",
+        sess.grid_text()
     );
 }
 
