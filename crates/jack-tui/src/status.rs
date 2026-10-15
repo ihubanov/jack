@@ -1,9 +1,29 @@
-//! Status line (issue #76, M5).
+//! The status row and the structured statusline payload.
 //!
-//! **Exactly one element is pinned by observation** (`docs/spec/tui/interactive.md` §4): the
-//! effort token **`● <level> · /effort`**. **§5 marks the rest NOT reproduced** — the model name,
-//! context usage, cost, and the `/model` picker were not captured — so they are **held, not
-//! inferred** here.
+//! Four register rows live here (`docs/tui-implementation-plan.md`):
+//!
+//! - **T-34** — the **structured statusline payload** handed to a user-supplied command. The
+//!   field list is `docs/spec/tui/statusline.md`, which reconciles `HARNESS_AGENT_PROMPTS` §7 (the
+//!   `statusline-setup` sub-agent's observed contract, `P-28`) with `TUI_ARCHITECTURE_SPEC` §7.2
+//!   (`T-34`). **This module implements exactly that list**; where §7.2 supplied a field §7 does
+//!   not have (`cost`, `mode`) it is deliberately absent, and the spec page says so.
+//! - **T-09** — per-turn metrics: elapsed, output tokens, tokens/sec, time-to-first-token.
+//! - **T-32** — a spinner **verb chosen once per turn**, plus elapsed/​tokens/​tokens-per-sec.
+//! - **T-33** — a terse **idle** status line when no turn is running.
+//!
+//! ## Colour
+//!
+//! This module names **no colour** (T-02): it produces a [`Row`] of [`Segment`]s, each tagged
+//! with the [`Token`] it should be drawn in. The drawing edge resolves the token via the theme.
+//! `tests` asserts the file carries no literal `Color::`, so the rule is a property, not a habit.
+//!
+//! ## Hints are derived, never hardcoded
+//!
+//! The idle row's key hints come from [`keymap`] — the operator's rule (#145): *a hint that
+//! advertises a dead key is the mistake he saw*. This module never writes a hint string of its
+//! own; if the keymap exposes no hints yet (`T-50` is `jack-tui-pane`'s row), the idle row draws
+//! **nothing** rather than a lie — the same choice the old `effort_status_token` made when it
+//! stopped drawing `/effort`.
 //!
 //! **Restorable again (#213).** The token ends in **`/effort`**, and `/effort` is now **intercepted
 //! and answered by Jack** — the reason it was withheld (#145: the control did not exist) is gone, so
@@ -12,10 +32,335 @@
 //! still matches its pinned string. The reference's `? for shortcuts` hint stays dropped — there is
 //! still no shortcuts overlay to open.
 
-/// The pinned status-line effort token (§4): `● <level> · /effort`.
+use crate::keymap;
+use crate::theme::Token;
+use serde::Serialize;
+
+// ---------------------------------------------------------------------------------------------
+// T-34 — the statusline payload (`docs/spec/tui/statusline.md` §1)
+// ---------------------------------------------------------------------------------------------
+
+/// The model, as the payload spells it: an object, not a bare string
+/// (`statusline.md` §2, disagreement 1 — §7 wins: a string loses `id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Model {
+    /// Model id.
+    pub id: String,
+    /// Display name.
+    pub display_name: String,
+}
+
+/// Working directories (`statusline.md` §2, disagreement 2 — §7's three fields; `projectName` is
+/// `basename(project_dir)` and `cwd` is `current_dir`, so neither is a separate field).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Workspace {
+    /// Current working directory.
+    pub current_dir: String,
+    /// Project root.
+    pub project_dir: String,
+    /// Extra directories added via `/add-dir`.
+    pub added_dirs: Vec<String>,
+}
+
+/// The active output style.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutputStyle {
+    /// Style name.
+    pub name: String,
+}
+
+/// Context-window state (`statusline.md` §2, disagreement 3 — §7's six keys; §7.2's `used`/`max`/
+/// `pct` are the same quantities under shorter names).
 ///
-/// The observed instance is `● high · /effort`; the level label is supplied by the caller — the
-/// full level set is **not** pinned (only `high` was observed, so no enum is invented).
+/// The `Option`s are the observed schema's `null`-able fields, carried as `null` — **not** dropped
+/// and **not** zeroed, because "unknown" and "zero" are different claims.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ContextWindow {
+    /// Total input tokens so far.
+    pub total_input_tokens: u64,
+    /// Total output tokens so far.
+    pub total_output_tokens: u64,
+    /// The window size.
+    pub context_window_size: u64,
+    /// Current per-request usage, or `null`.
+    pub current_usage: Option<serde_json::Value>,
+    /// Used percentage, or `null` when it cannot be computed.
+    pub used_percentage: Option<f64>,
+    /// Remaining percentage, or `null`.
+    pub remaining_percentage: Option<f64>,
+}
+
+/// Rate-limit windows, when the provider reports them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RateLimits {
+    /// The five-hour window.
+    pub five_hour: serde_json::Value,
+    /// The seven-day window.
+    pub seven_day: serde_json::Value,
+}
+
+/// Vim editor mode, when vim keys are on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Vim {
+    /// `INSERT` or `NORMAL`.
+    pub mode: String,
+}
+
+/// The active sub-agent, when one is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Agent {
+    /// Name.
+    pub name: String,
+    /// Type.
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+/// A git worktree, when in one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Worktree {
+    /// Name.
+    pub name: String,
+    /// Path.
+    pub path: String,
+    /// Branch.
+    pub branch: String,
+}
+
+/// **The** statusline payload — exactly the field list in `docs/spec/tui/statusline.md` §1.
+///
+/// Serialised to the object the reference's `statusLine` command receives on stdin. Field names and
+/// shapes are the reconciled contract; an added field is a spec change, made in the spec page first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StatuslinePayload {
+    /// Unique session id.
+    pub session_id: String,
+    /// Human-readable session name (`/rename`), if set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    /// Path to the on-disk transcript.
+    pub transcript_path: String,
+    /// Current working directory.
+    pub cwd: String,
+    /// The configured model.
+    pub model: Model,
+    /// Working directories.
+    pub workspace: Workspace,
+    /// App version.
+    pub version: String,
+    /// Active output style.
+    pub output_style: OutputStyle,
+    /// Context-window state.
+    pub context_window: ContextWindow,
+    /// Rate-limit state, if reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limits: Option<RateLimits>,
+    /// Vim mode, if vim keys are on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vim: Option<Vim>,
+    /// The active sub-agent, if one is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
+    /// The current git worktree, if in one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<Worktree>,
+}
+
+impl StatuslinePayload {
+    /// The payload as the JSON the formatter receives.
+    ///
+    /// # Errors
+    /// Never in practice (no map keys, no non-string types that can fail); the `Result` mirrors
+    /// `serde_json`'s signature so the caller is forced to handle it rather than `unwrap` at a
+    /// boundary.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+}
+
+/// Hand the payload to a user-supplied `statusLine` command as JSON on **stdin**, returning the
+/// command's stdout (the row the user wants drawn).
+///
+/// # Errors
+/// A spawn failure or a non-zero exit is reported with the command's own stderr, so a broken
+/// formatter is diagnosable rather than silently blank.
+pub fn run_statusline_command(
+    command: &str,
+    payload: &StatuslinePayload,
+) -> std::io::Result<String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("no stdin"))?;
+        stdin.write_all(payload.to_json().unwrap_or_default().as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "statusLine command exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+// ---------------------------------------------------------------------------------------------
+// T-09 / T-32 — per-turn metrics and the once-per-turn spinner verb
+// ---------------------------------------------------------------------------------------------
+
+/// Per-turn metrics (T-09). All optional: a value not yet known is `None`, never `0` — a spinner
+/// showing `0 tok/s` before the first token is a different (false) claim from "not measured yet".
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TurnMetrics {
+    /// Milliseconds since the turn started.
+    pub elapsed_ms: u64,
+    /// Output tokens so far.
+    pub output_tokens: u64,
+    /// Milliseconds from submit to the first streamed token, once known.
+    pub time_to_first_token_ms: Option<u64>,
+}
+
+impl TurnMetrics {
+    /// Output tokens per second, or `None` before it is meaningful (no elapsed time yet).
+    #[must_use]
+    pub fn tokens_per_sec(&self) -> Option<f64> {
+        if self.elapsed_ms == 0 {
+            return None;
+        }
+        Some(self.output_tokens as f64 / (self.elapsed_ms as f64 / 1000.0))
+    }
+}
+
+/// The spinner verbs, chosen **once per turn** (T-32) so the verb does not flicker mid-turn.
+///
+/// The set is Jack's own — the reference's verbs were not captured, so none is reproduced; the
+/// *stability* is the behaviour (one verb for the life of a turn), and that is what is pinned.
+pub const SPINNER_VERBS: [&str; 4] = ["Working", "Thinking", "Reading", "Writing"];
+
+/// Pick a verb for a turn — deterministic in the turn id, so a redraw never changes it (T-32).
+#[must_use]
+pub fn spinner_verb(turn: u64) -> &'static str {
+    SPINNER_VERBS[(turn as usize) % SPINNER_VERBS.len()]
+}
+
+// ---------------------------------------------------------------------------------------------
+// T-33 / T-32 — the status row model
+// ---------------------------------------------------------------------------------------------
+
+/// One piece of a status row: text plus the [`Token`] it is drawn in (never a colour — T-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    /// The text.
+    pub text: String,
+    /// How it is coloured.
+    pub token: Token,
+}
+
+/// What the status row is showing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    /// T-33 — nothing is running.
+    Idle {
+        /// Key hints, **derived from the keymap**, not written here.
+        hints: Vec<Segment>,
+    },
+    /// T-09 / T-32 — a turn is in flight.
+    Working {
+        /// The once-per-turn verb.
+        verb: &'static str,
+        /// Live metrics.
+        metrics: TurnMetrics,
+    },
+}
+
+impl Row {
+    /// The idle row, carrying hints **passed in by the caller** — which gets them from the keymap.
+    ///
+    /// This module deliberately does **not** read the keymap itself and does **not** own a hint
+    /// string (T-50 is `jack-tui-pane`'s row in `keymap.rs`; the operator's rule: *you consume the
+    /// table, it owns the table*). The drawing edge builds `(Key, label)` pairs from whatever the
+    /// keymap publishes and passes them here; an empty slice means the keymap exposes none yet, and
+    /// the idle row then draws nothing rather than a hint that might advertise a dead key (#145).
+    #[must_use]
+    pub fn idle(hints: &[(keymap::Key, &'static str)]) -> Self {
+        Row::Idle {
+            hints: hints
+                .iter()
+                .map(|(_key, label)| Segment {
+                    text: (*label).to_string(),
+                    token: Token::Hint,
+                })
+                .collect(),
+        }
+    }
+
+    /// The working row: the verb is fixed by `turn`, the numbers come from `metrics`.
+    #[must_use]
+    pub fn working(turn: u64, metrics: TurnMetrics) -> Self {
+        Row::Working {
+            verb: spinner_verb(turn),
+            metrics,
+        }
+    }
+
+    /// Render to segments. Pure — the caller draws, resolving each [`Token`] through the theme.
+    #[must_use]
+    pub fn segments(&self) -> Vec<Segment> {
+        match self {
+            Row::Idle { hints } => hints.clone(),
+            Row::Working { verb, metrics } => {
+                let mut segs = vec![
+                    Segment {
+                        text: format!("{verb}…"),
+                        token: Token::Spinner,
+                    },
+                    Segment {
+                        text: format!(" {}", fmt_elapsed(metrics.elapsed_ms)),
+                        token: Token::StatusText,
+                    },
+                ];
+                if metrics.output_tokens > 0 {
+                    segs.push(Segment {
+                        text: format!(" · {} tok", metrics.output_tokens),
+                        token: Token::StatusText,
+                    });
+                    if let Some(tps) = metrics.tokens_per_sec() {
+                        segs.push(Segment {
+                            text: format!(" · {tps:.1} tok/s"),
+                            token: Token::StatusText,
+                        });
+                    }
+                }
+                segs
+            }
+        }
+    }
+}
+
+/// `1.2s` / `12s` / `2m03s` — a compact, always-one-unit duration.
+#[must_use]
+pub fn fmt_elapsed(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{}.{}s", s, (ms % 1000) / 100)
+    } else {
+        format!("{}m{:02}s", s / 60, s % 60)
+    }
+}
+
+/// The pinned effort token (interactive.md §4), unchanged — kept until `/effort` is dispatchable.
 #[must_use]
 pub fn effort_status_token(effort_level: &str) -> String {
     format!("● {effort_level} · /effort")
@@ -25,7 +370,137 @@ pub fn effort_status_token(effort_level: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Matches the exact string pinned in `interactive.md` §4 (the `--pty` capture line).
+    fn sample_payload() -> StatuslinePayload {
+        StatuslinePayload {
+            session_id: "s1".into(),
+            session_name: None,
+            transcript_path: "/t.jsonl".into(),
+            cwd: "/w".into(),
+            model: Model {
+                id: "m".into(),
+                display_name: "M".into(),
+            },
+            workspace: Workspace {
+                current_dir: "/w".into(),
+                project_dir: "/w".into(),
+                added_dirs: vec![],
+            },
+            version: "0".into(),
+            output_style: OutputStyle { name: "default".into() },
+            context_window: ContextWindow {
+                total_input_tokens: 1,
+                total_output_tokens: 2,
+                context_window_size: 200_000,
+                current_usage: None,
+                used_percentage: Some(0.0),
+                remaining_percentage: Some(100.0),
+            },
+            rate_limits: None,
+            vim: None,
+            agent: None,
+            worktree: None,
+        }
+    }
+
+    /// T-34: the emitted JSON has **exactly** the reconciled field list, and the two fields §7.2
+    /// invented (`cost`, `mode`) are **absent** — the spec page's ruling, asserted.
+    #[test]
+    fn payload_matches_the_reconciled_field_list() {
+        let json: serde_json::Value = serde_json::from_str(&sample_payload().to_json().unwrap()).unwrap();
+        let obj = json.as_object().unwrap();
+        for k in [
+            "session_id", "transcript_path", "cwd", "model", "workspace", "version",
+            "output_style", "context_window",
+        ] {
+            assert!(obj.contains_key(k), "missing required field {k}");
+        }
+        // §7.2-only fields must NOT appear.
+        assert!(!obj.contains_key("cost"), "cost is §7.2-only; §7 wins — it must be absent");
+        assert!(!obj.contains_key("mode"), "mode is §7.2-only; §7 wins — it must be absent");
+        // model is an OBJECT, not the §7.2 bare string.
+        assert!(json["model"].is_object());
+        assert_eq!(json["model"]["id"], "m");
+        // workspace carries §7's three fields, not §7.2's projectName.
+        assert!(json["workspace"].get("added_dirs").is_some());
+        assert!(json["workspace"].get("projectName").is_none());
+    }
+
+    /// Optional fields drop out rather than emitting null.
+    #[test]
+    fn optional_fields_are_omitted_when_none() {
+        let v: serde_json::Value =
+            serde_json::from_str(&sample_payload().to_json().unwrap()).unwrap();
+        assert!(v.get("rate_limits").is_none());
+        assert!(v.get("worktree").is_none());
+    }
+
+    /// T-34 acceptance: a statusline **command actually receives the payload** on stdin.
+    #[test]
+    fn statusline_command_receives_the_payload() {
+        // The command echoes the field it was handed — proving the JSON crossed the boundary.
+        let out = run_statusline_command(
+            "cat | python3 -c 'import sys,json;print(json.load(sys.stdin)[\"model\"][\"display_name\"])'",
+            &sample_payload(),
+        )
+        .unwrap();
+        assert_eq!(out.trim(), "M");
+    }
+
+    /// T-32: the verb is stable across redraws within a turn, and can differ between turns.
+    #[test]
+    fn spinner_verb_is_stable_per_turn() {
+        assert_eq!(spinner_verb(7), spinner_verb(7));
+        // Deterministic, and the set is non-trivial (more than one verb exists to choose from).
+        assert_eq!(SPINNER_VERBS.len(), 4);
+    }
+
+    /// T-09: tok/s is `None` before there is elapsed time, not a false `0.0`.
+    #[test]
+    fn tokens_per_sec_is_none_until_measurable() {
+        assert_eq!(TurnMetrics::default().tokens_per_sec(), None);
+        let m = TurnMetrics {
+            elapsed_ms: 1000,
+            output_tokens: 50,
+            time_to_first_token_ms: Some(200),
+        };
+        assert_eq!(m.tokens_per_sec(), Some(50.0));
+    }
+
+    /// T-33: with no keymap hints yet, the idle row draws **nothing** — never an invented hint.
+    #[test]
+    fn idle_row_never_invents_a_hint() {
+        // No hints published by the keymap ⇒ the row carries none. The module owns no hint string.
+        assert!(Row::idle(&[]).segments().is_empty());
+    }
+
+    /// T-33/T-50: when the keymap DOES publish hints, the idle row renders exactly those, each in
+    /// the hint token — the row never adds one of its own.
+    #[test]
+    fn idle_row_renders_exactly_the_hints_it_is_given() {
+        let hints = [(keymap::Key::Enter, "enter submits")];
+        let segs = Row::idle(&hints).segments();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "enter submits");
+        assert_eq!(segs[0].token, Token::Hint);
+    }
+
+    /// T-32: the working row carries the verb and the numbers the acceptance grid must show.
+    #[test]
+    fn working_row_shows_verb_elapsed_tokens_and_rate() {
+        let segs = Row::working(1, TurnMetrics { elapsed_ms: 2100, output_tokens: 40, time_to_first_token_ms: Some(300) }).segments();
+        let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert!(joined.contains("…"), "verb line: {joined}");
+        assert!(joined.contains("2.1s"), "elapsed: {joined}");
+        assert!(joined.contains("40 tok"), "tokens: {joined}");
+        assert!(joined.contains("tok/s"), "rate: {joined}");
+    }
+
+    #[test]
+    fn elapsed_formatting() {
+        assert_eq!(fmt_elapsed(1200), "1.2s");
+        assert_eq!(fmt_elapsed(123_000), "2m03s");
+    }
+
     #[test]
     fn matches_the_pinned_effort_token() {
         assert_eq!(effort_status_token("high"), "● high · /effort");

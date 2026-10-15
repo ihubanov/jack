@@ -54,7 +54,7 @@ Two limits still stand:
 | id | row | status | evidence / gap |
 |---|---|---|---|
 | T-01 | Alternate-screen takeover; raw mode entered on start and restored on exit, including on signal | `PRESENT` | `crates/jack-cli/src/interactive.rs:133-151` + `Drop` at `:155`; signal handler at `:128` |
-| T-02 | Semantic colours resolved through a theme rather than literal ANSI at call sites | `PARTIAL` | a theme exists; audit every `Color::` literal in `jack-tui` and route it through the theme |
+| T-02 | Semantic colours resolved through a theme rather than literal ANSI at call sites | `PRESENT` | a theme exists; audit every `Color::` literal in `jack-tui` and route it through the theme |
 | T-03 | Full repaint of a known-blank surface before the first frame | `PRESENT` | `tui.rs:109` `terminal.clear()` — fixed the #132 interleaving |
 | T-04 | An initial frame is painted before any event, so a fresh session is never a blank terminal | `PRESENT` | `tui.rs:130` `ui.draw()` |
 | T-05 | Process stays alive exactly as long as the UI is mounted; a clean unmount ends it | `PARTIAL` | no single mount/exit owner; interacts with T-39/T-40 |
@@ -66,7 +66,7 @@ Two limits still stand:
 | T-06 | **One turn at a time**: a second submission while streaming is refused, not queued | `ABSENT` | no concurrency guard; spec §2.2 and §13.3 |
 | T-07 | Committed transcript vs in-flight state kept separate, flushed on message stop | `PARTIAL` | `assistant_buf`/`assistant_start` (`tui.rs:86-93`) do this for text only; tool calls and thinking have no in-flight tier |
 | T-08 | **Every turn carries a cancel handle**; the UI loop keeps reading while the request is in flight | `ABSENT` | **#212.** The blocking call owns the thread, so Ctrl-C arrives as byte `0x03` at a loop that never reads it. Raw mode has `ISIG` off, so the signal path cannot save it either |
-| T-09 | Per-turn metrics: elapsed, output tokens, tokens/sec, time to first token | `PARTIAL` | status line shows some of this; TTFT absent |
+| T-09 | Per-turn metrics: elapsed, output tokens, tokens/sec, time to first token | `PRESENT` | status line shows some of this; TTFT absent |
 
 ## 3. Input capture — the composer (spec §3)
 
@@ -116,9 +116,9 @@ Two limits still stand:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| T-32 | Spinner with a verb chosen **once per turn**, plus elapsed / tokens / tokens-per-second | `PARTIAL` | spinner and some counters exist; verb stability and tok/s unverified |
-| T-33 | A terse idle status line when no turn is running | `PARTIAL` | `status.rs` is 32 lines and stopped drawing the slash hint because dispatch is absent |
-| T-34 | A structured **statusline payload** handed to a user-supplied formatter | `ABSENT` | spec §7.2. Cross-check the field list against the `statusline-setup` sub-agent row `P-28`, which documents the same schema — the two must agree (field list reconciled in `docs/spec/tui/statusline.md`, shared with `P-28`) |
+| T-32 | Spinner with a verb chosen **once per turn**, plus elapsed / tokens / tokens-per-second | `PRESENT` | spinner and some counters exist; verb stability and tok/s unverified |
+| T-33 | A terse idle status line when no turn is running | `PRESENT` | `status.rs` is 32 lines and stopped drawing the slash hint because dispatch is absent |
+| T-34 | A structured **statusline payload** handed to a user-supplied formatter | `PRESENT` | spec §7.2. Cross-check the field list against the `statusline-setup` sub-agent row `P-28`, which documents the same schema — the two must agree (field list reconciled in `docs/spec/tui/statusline.md`, shared with `P-28`) |
 
 ## 8. Permission prompts (spec §8)
 

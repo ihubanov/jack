@@ -45,6 +45,7 @@ pub mod keymap;
 pub mod permission_dialog;
 pub mod status;
 pub mod stream_json;
+pub mod theme;
 #[cfg(feature = "tui")]
 pub mod tui;
 
@@ -54,6 +55,7 @@ pub use herdr::HerdrPublisher;
 pub use keymap::{composer_key, dialog_key, ComposerKey, DialogKey, Key};
 pub use permission_dialog::PermissionDialog;
 pub use status::effort_status_token;
+pub use theme::{Rgb, Theme, Token};
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 #[cfg(feature = "tui")]
 pub use tui::{MouseHint, TuiUi};
