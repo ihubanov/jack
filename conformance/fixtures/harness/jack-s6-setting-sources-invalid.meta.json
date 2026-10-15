@@ -1,0 +1,18 @@
+{
+  "name": "jack-s6-setting-sources-invalid",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/core/observation-sweep-noninteractive.md §#168",
+  "runner": { "args": ["--setting-sources", "bogus", "-p", "hi"] },
+  "expect": {
+    "exit_code": 1,
+    "stdout": { "compare": "exact", "value": "" },
+    "stderr": {
+      "compare": "exact",
+      "value": "Error processing --setting-sources: Invalid setting source: bogus. Valid options are: user, project, local\n"
+    }
+  },
+  "notes": "#168 S6: `--setting-sources` VALIDATES its value — an unknown source is refused with this byte-exact line (exit 1, empty stdout). Reproduces the observed asymmetry: the sibling `--messaging-socket-path` is NOT validated."
+}

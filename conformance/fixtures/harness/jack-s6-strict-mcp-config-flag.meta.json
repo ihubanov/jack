@@ -1,0 +1,14 @@
+{
+  "name": "jack-s6-strict-mcp-config-flag",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal smoke)",
+  "spec": "docs/spec/core/observation-sweep-noninteractive.md §#168",
+  "runner": { "args": ["--help"] },
+  "expect": {
+    "exit_code": 0,
+    "stdout": { "compare": "contains", "value": "--strict-mcp-config" }
+  },
+  "notes": "#168 S6: `--strict-mcp-config` must stay on the surface. It is a BOOLEAN (takes no value) and gates MCP discovery to `--mcp-config` alone."
+}
