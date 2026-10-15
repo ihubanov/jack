@@ -506,7 +506,22 @@ impl<B: Backend> TuiUi<B> {
             // neither worked — there is no slash-command dispatch anywhere — so drawing them
             // advertised features that do not exist (#145). The status is the turn label during a
             // turn and a plain-English stop label (or nothing, for a normal end) after it.
-            f.render_widget(Paragraph::new(status), chunks[4]);
+            // #190: the status row stops being empty. Idle → the KEY HINTS, derived from the keymap
+            // table (`composer_hints`), so a hint can never advertise a key that does nothing (T-50;
+            // the #145 defect class). Working → the turn's own status (the footer label). Dimmed:
+            // it is chrome, not content.
+            let status_line = if status.is_empty() {
+                crate::keymap::composer_hints()
+            } else {
+                status.clone()
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    status_line,
+                    Style::default().fg(Color::DarkGray),
+                )),
+                chunks[4],
+            );
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
