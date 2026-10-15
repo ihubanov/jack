@@ -131,3 +131,90 @@ This plan sizes and sorts; it implements nothing and changes no gate. It does no
 scope ruling (`docs/surface-scope.md`: CORE 25 / NON-GOAL 15), does not decide the plugin
 config-home question (#161), and does not estimate the *flagship* features the 59 gaps do not name
 (the agent loop, the TUI, MCP transport) — those are not surface gaps.
+
+## RULING — auth is a permanent non-goal (operator, 2026-10-14)
+
+> "It's designed to use openai and anthropic compatible llm endpoints... not user/pass product for
+> accessing llms we provide... users will use their own llm endpoints... either local or from
+> providers like open router etc..."
+
+Settled: **login / logout / token-setup / any account or subscription flow = NON-GOAL, permanently.**
+Jack is not a product that fronts LLMs we host, so there is no account to log in to. The bring-your-
+own-endpoint config **is** the auth story — `JACK_BASE_URL` / `JACK_API_KEY` / `JACK_MODEL`
+(`crates/jack-config/src/lib.rs:126,129,132`); the #153-class-2 removal of the vendor-named fallbacks
+stays. `auth` therefore leaves the "C or D?" question: it is **D**, and its bucket-C entry is withdrawn.
+
+Under the bucket-D ruling a non-goal may sit in `non-goal` **only if the gate DEMONSTRATES the
+deliberate absence BY EXECUTION** — so this is not zero work: `jack auth` (and `auth/login`,
+`auth/logout`, `auth/status`) must exit non-zero **and name what Jack does instead** (a `JACK_*`
+pointer). A non-goal that is absent but silent is RED.
+
+### CORRECTION — the ruling moves a row, it does not shrink the surface
+
+His sentence has a second half the plan never accounted for: "**openai AND anthropic** compatible".
+Jack speaks only the Anthropic Messages wire (`encode_request`, `crates/jack-provider/src/wire.rs:69`
+always emits an Anthropic body, `x-api-key` at `:100`), yet `crates/jack-provider/src/lib.rs:4` and
+`:55` BOTH document `openai-compat` as an adapter that exists. Declared in two places, implemented in
+neither. Filed as **#206**.
+
+| new row (#155 accounting) | status | note |
+|---|---|---|
+| `openai-compat` wire adapter | **MISSING — real work, never a non-goal** | needs a captured turn from a real OpenAI-compatible endpoint first, on the runner, never the operator's laptop |
+
+It is NOT one of the 52 flags; it is a new row that GREW while the auth row shrank. Out of scope here:
+implementing #206, touching `JACK_BASE_URL`/`JACK_API_KEY`/`JACK_MODEL`, the `anthropic-version` /
+`anthropic-beta` headers (keep-list #130).
+
+## LEDGER — as of 2026-10-14 (lane 3: keep this number honest)
+
+- **A (10 flags) and D (4 commands): LANDED** in !298 (green pipeline, ledger recomputed against current main). A2's exercise test and the four refusals are boot-checked on the shipped artifact.
+- **auth: RULED non-goal** (operator 2026-10-14) and demonstrated by execution in !306 — refused by name, silent-absence REDs the gate.
+- **The gate now prints three counts** per kind — `implemented | missing | non-goal` — with `missing` excluding declared non-goals; `--self-test` PASSES with the silent-non-goal negative control.
+- **Surface totals (measured against the shipped artifact at `6931412`):** flags **33/52** implemented, commands **4/8**. `#164`/`#165` landed part of bucket B on main independently (tools + debug flags); `#206` (`openai-compat`) added a NEW missing row.
+- **Remaining effort: ~45–53 MRs** (the 48–56 of the plan, less A=2 and D=1), i.e. **≈2.8–3.3 fleet-days** at 16 MRs/fleet-day.
+- **Open issues: 47** (was 56 at the last sweep; 9 closed on merged-MR + a named passing gate).
+- **NOT yet folded in: jack-spec's corrected audit** of which open issues are really done. Until it lands, the 47 is the raw board, not the audited number — do not treat it as final.
+
+### FOLDED IN — jack-spec's corrected audit (#155, 2026-10-14 17:44), and the divergence it exposes
+
+Jack-spec re-audited the board by **executing** the shipped binary and gate scripts, not by reading MR
+text. Its totals, which supersede the raw board count above:
+
+| shape | count | note |
+|---|---|---|
+| **GENUINELY DONE** (closed with a demonstration) | **5** — #140 #183 #188 #201 #204 | its own audit closures |
+| **PARTLY DONE** (adjacent MR landed; remains named) | **~21** | #133 #147 #149 #154 #156 #157 #176 #180 #181 #185 #187 #189 #190 #192 #196 #197 #198 #199 #200 #202 #205 |
+| **UNTOUCHED / MENTIONED-ONLY** | **~23** | #158 #161 #164–#172 #174 + #158… and the 11 with no merged MR: #148 #159 #160 #162 #177 #178 #179 #182 #184 #203 #206 |
+
+**The divergence IS the defect.** The raw board showed **47**; the audit separates those into ~21
+partly-done (an MR cited the issue while doing adjacent work) and ~5 genuinely done — so the *raw*
+count over-states "open work that is actually untouched" by roughly the partly-done set. The plan's
+**~45–53 MRs** is a *unit* count (MRs to build), not an *issue* count, so the two are not the same
+denominator; but the ledger must never imply the raw 47 is 47 units of untouched work. It is not.
+
+**Also folded, and it changes a claim on the board:** jack-spec's **#207** finding — with `SAGE_API_URL`
+set (it is, in the operator's shell) Jack connects to the **foreign** node `127.0.0.1:8099`, so every
+"the board is X" claim read through that path may be reading another tool's brain, not Jack's. Escalated.
+
+## THE REMAINING-WORK NUMBER — audited, 2026-10-14
+
+**Source of truth: jack-spec's audit, executed against the SHIPPED binary and the shipped gate
+scripts (`~/.local/libexec/jack-bin`), not inferred from MR text.** That is why this number, not the
+raw board, is the one to plan against.
+
+| state | count | what it means for planning |
+|---|---|---|
+| **done** | **5** | closed **with a demonstration**, not a merged-MR citation: #140 #183 #188 #201 #204 |
+| **partly done** | **~21** | an MR landed adjacent work; the row **stays open** with its remainder named (#133 #147 #149 #154 #156 #157 #176 #180 #181 #185 #187 #189 #190 #192 #196 #197 #198 #199 #200 #202 #205) |
+| **untouched** | **~23** | no merged MR, or an unchanged context citation: the ~12 mentioned-only (#158 #161 #164–#172 #174) + the 11 with no merged MR at all (#148 #159 #160 #162 #177 #178 #179 #182 #184 #203 #206) |
+| *(not work)* | 2 | #155 is this accounting itself; #112 is PARKED by the operator |
+
+**Three counts, kept honest.** The number of *issues* is **~44 that are not done** (21 + 23); the
+number of *MRs to build* is the plan's **~45–53** (a unit count, not an issue count — they are not the
+same denominator). **The raw board shows 47 open; that is NOT 47 units of untouched work** — roughly
+the 21 partly-done rows inflate it, and an MR that *cites* an issue is not that issue done. The audit
+is the number; the board is the index.
+
+**Dated and attributed:** jack-spec, 2026-10-14, artifact-backed (executed the shipped binary). Folded
+here by jack-architect the same day. If this number moves later, it must move by **what actually
+merged**, not by what was mentioned — anything else is the ledger lying in the direction of done.

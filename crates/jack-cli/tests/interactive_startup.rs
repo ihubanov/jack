@@ -37,8 +37,16 @@ fn jack_interactive(envs: &[(&str, &str)], unset: &[&str]) -> (Option<i32>, Vec<
     // record — so the trust gate would refuse BEFORE the provider-resolution failure this test is
     // about. Opt in exactly as a user does: a scratch config home, and record this cwd in it. The
     // check is passed legitimately; no env var or cfg bypasses it.
-    let scratch =
-        std::env::temp_dir().join(format!("jack-interactive-startup-{}", std::process::id()));
+    // A scratch config home UNIQUE PER CALL, not per process: the tests in this binary run as
+    // parallel threads of ONE process, so a process-keyed path is SHARED and the two tests race
+    // on the trust record — one records trust while the other runs `jack` before the write lands,
+    // and the refusal masks the provider message under test.
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let scratch = std::env::temp_dir().join(format!(
+        "jack-interactive-startup-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&scratch).expect("scratch config home");
     let cwd = std::env::current_dir().expect("cwd");
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
