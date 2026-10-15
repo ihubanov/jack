@@ -73,8 +73,14 @@ pub fn classify_submit(status: u16, body: &Value) -> SubmitClass {
     // The signing-key fence. ONLY a 503 whose body actually names it is retryable; a generic 503
     // falls through to `Fail` rather than being retried blindly.
     if status == 503 {
-        let text =
-            format!("{} {} {}", get("title"), get("detail"), get("reason_code")).to_lowercase();
+        // Normalise `_` -> space before matching: a node may send `reason_code: "awaiting_proof"`
+        // while the authority's needle is the SPACE form. Without this a fence would classify as
+        // `Fail`, whose action is a FALLBACK -> a second write -> the double-write the fence exists
+        // to prevent. Normalising can only turn `Fail` into `Held` (a retry of the IDENTICAL submit,
+        // which is safe), never the reverse.
+        let text = format!("{} {} {}", get("title"), get("detail"), get("reason_code"))
+            .to_lowercase()
+            .replace('_', " ");
         if ["held", "temporarily", "fenced", "awaiting proof"]
             .iter()
             .any(|needle| text.contains(needle))
@@ -131,6 +137,9 @@ mod tests {
         for body in [
             json!({"title": "Signing key temporarily held"}),
             json!({"detail": "signer fenced"}),
+            json!({"reason_code": "awaiting proof"}),
+            // The underscore spelling: the authority's needle is the space form, so this MUST be
+            // normalised (else it is `Fail` -> a fallback -> a second write).
             json!({"reason_code": "awaiting_proof"}),
         ] {
             let c = classify_submit(503, &body);
