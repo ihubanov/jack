@@ -339,6 +339,40 @@ pub async fn run_interactive(
     tools.extend(mcp_defs);
 
     let model = crate::resolve_model(model);
+    // #190: the information header — `jack · <model> · ~/cwd · branch ✱`. The runner is the only
+    // code that knows these; the renderer just draws the string. `~`-abbreviate the cwd, and a
+    // `✱` marks a dirty tree. git absent / not a repo → no branch segment (the builder omits it).
+    {
+        let cwd_str = cwd.display().to_string();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let cwd_disp = if !home.is_empty() && cwd_str.starts_with(&home) {
+            format!("~{}", &cwd_str[home.len()..])
+        } else {
+            cwd_str
+        };
+        let branch = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&cwd)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty() && s != "HEAD")
+            .map(|name| {
+                let dirty = std::process::Command::new("git")
+                    .args(["status", "--porcelain"])
+                    .current_dir(&cwd)
+                    .output()
+                    .map(|o| !o.stdout.is_empty())
+                    .unwrap_or(false);
+                (name, dirty)
+            });
+        ui.set_header(jack_tui::header_line(
+            &model,
+            &cwd_disp,
+            branch.as_ref().map(|(b, d)| (b.as_str(), *d)),
+        ));
+    }
     let mut agent_config = AgentConfig {
         model,
         max_turns: 8,

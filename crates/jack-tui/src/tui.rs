@@ -85,6 +85,9 @@ pub struct TuiUi<B: Backend> {
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
+    /// The information header (#190): `jack · <model> · ~/cwd · branch ✱`. Set once at session
+    /// start by the runner ([`TuiUi::set_header`]) — the only code that knows the model and cwd.
+    header: Mutex<String>,
     /// Buffered assistant text for the current message (#189). Re-rendered into the transcript as
     /// each delta arrives ([`TuiUi::rerender_assistant`]) so plain text shows immediately and
     /// markdown structure (a pipe table) resolves as soon as it is recognisable — text is never
@@ -122,6 +125,7 @@ impl<B: Backend> TuiUi<B> {
             input_queue: Mutex::new(VecDeque::new()),
             dialog_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
+            header: Mutex::new(String::new()),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
             scroll_back: Mutex::new(0),
@@ -154,6 +158,13 @@ impl<B: Backend> TuiUi<B> {
     /// while the text grew, because only the click handler ever wrote it).
     pub fn composer_cursor_col(&self) -> u16 {
         *self.composer_cursor.lock().unwrap()
+    }
+
+    /// The information header text (#190). The runner sets it once, since the renderer cannot know
+    /// the model, the cwd or the git branch. Empty → no header row is drawn.
+    pub fn set_header(&self, header: impl Into<String>) {
+        *self.header.lock().unwrap() = header.into();
+        self.draw();
     }
 
     /// Handle a mouse interaction (#200): the wheel scrolls the transcript, a left click places the
@@ -439,15 +450,27 @@ impl<B: Backend> TuiUi<B> {
         let selected = *self.dialog_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         let _ = term.draw(|f| {
-            // Panes: transcript (fills), the composer `❯` line, and a status row (§4).
+            // Panes (#190): an information header, the transcript (fills), the composer between two
+            // rules, and a status row. The header carries model/cwd/branch so the top row is not a
+            // bare word.
             let chunks = Layout::vertical([
-                Constraint::Min(1),
+                Constraint::Length(1), // header (#190)
+                Constraint::Min(1),    // transcript
                 Constraint::Length(1), // rule above the composer (#200)
                 Constraint::Length(1), // composer
                 Constraint::Length(1), // rule below the composer (#200)
                 Constraint::Length(1), // status
             ])
             .split(f.area());
+            // The header (#190), dimmed chrome. Empty → a blank row (harmless).
+            let header = self.header.lock().unwrap().clone();
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    header,
+                    Style::default().fg(Color::DarkGray),
+                )),
+                chunks[0],
+            );
             // The transcript is a **top rule only** (#173), never a box. `Block::bordered()` drew
             // all four sides, so every transcript row was flanked by `│` cells and a terminal-native
             // drag to select a line copied the frame too — the operator's complaint. Selectable
@@ -456,7 +479,7 @@ impl<B: Backend> TuiUi<B> {
             // reserving the side columns for `│` costs two cells of text on every row. Bordered
             // boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
             let body_block = Block::default().borders(Borders::TOP).title("jack");
-            let inner = body_block.inner(chunks[0]);
+            let inner = body_block.inner(chunks[1]);
             let body = Paragraph::new(transcript).wrap(Wrap { trim: false });
             // Auto-scroll to the newest content (#186). The pane is a fixed height with no manual
             // scrollback, so a top-anchored paragraph silently *clips* everything past the bottom:
@@ -470,7 +493,7 @@ impl<B: Backend> TuiUi<B> {
             let tail = lines.saturating_sub(inner.height as usize);
             let back = *self.scroll_back.lock().unwrap() as usize;
             let offset = tail.saturating_sub(back) as u16;
-            f.render_widget(body.scroll((offset, 0)).block(body_block), chunks[0]);
+            f.render_widget(body.scroll((offset, 0)).block(body_block), chunks[1]);
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
             // and skips blank cells, so a plain ASCII space after `❯` is never emitted (the row
@@ -483,15 +506,15 @@ impl<B: Backend> TuiUi<B> {
             // `conformance/fixtures/tui/pty/main-ui.txt`): a visibly bounded input with no side
             // borders, so a drag never grabs a frame glyph and the input no longer looks adrift.
             let rule = "\u{2500}".repeat(f.area().width as usize);
-            f.render_widget(Paragraph::new(rule.clone()), chunks[1]);
+            f.render_widget(Paragraph::new(rule.clone()), chunks[2]);
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled("\u{276f} ", Style::default().fg(Color::Green)),
                     Span::raw(composer),
                 ])),
-                chunks[2],
+                chunks[3],
             );
-            f.render_widget(Paragraph::new(rule), chunks[3]);
+            f.render_widget(Paragraph::new(rule), chunks[4]);
             // Park the real terminal cursor at the end of the composer (#145). ratatui emits
             // `ESC[?25h` + a CUP for any frame that sets a cursor position, and `ESC[?25l`
             // otherwise — before this nothing ever set one, so the cursor was hidden 27× and
@@ -500,8 +523,8 @@ impl<B: Backend> TuiUi<B> {
             // The caret sits at `composer_cursor` (a click moves it, #200), clamped to the text.
             let caret = (*self.composer_cursor.lock().unwrap()).min(composer_width);
             let cursor_x =
-                (chunks[2].x + 2 + caret).min(chunks[2].x + chunks[2].width.saturating_sub(1));
-            f.set_cursor_position((cursor_x, chunks[2].y));
+                (chunks[3].x + 2 + caret).min(chunks[3].x + chunks[3].width.saturating_sub(1));
+            f.set_cursor_position((cursor_x, chunks[3].y));
             // Status row: only real state. `? for shortcuts` and `/effort` were drawn here but
             // neither worked — there is no slash-command dispatch anywhere — so drawing them
             // advertised features that do not exist (#145). The status is the turn label during a
@@ -520,7 +543,7 @@ impl<B: Backend> TuiUi<B> {
                     status_line,
                     Style::default().fg(Color::DarkGray),
                 )),
-                chunks[4],
+                chunks[5],
             );
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
