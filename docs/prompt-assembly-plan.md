@@ -58,19 +58,19 @@ Two consequences recorded so the distinction survives:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| P-01 | A prompt **assembler**: ordered named sections concatenated per session, replacing the single constant | `ABSENT` | `agent.rs:35` is the whole of it today |
-| P-02 | A **static/dynamic boundary**: everything above it is identical across sessions and cacheable, everything below is per-session | `ABSENT` | the point of the boundary is prompt-cache hit rate; a row that puts dynamic text above it silently costs money |
+| P-01 | A prompt **assembler**: ordered named sections concatenated per session, replacing the single constant | **PARTIAL** | MERGE-ABLE BUT DEAD: assembler merged (!336, `pub mod prompt`) but `prompt::assemble()` is called by NOTHING — `git grep 'prompt::' crates/jack-cli/` = 0; `agent.rs:67` still sends the flat constant. Wiring is the row. |
+| P-02 | A **static/dynamic boundary**: everything above it is identical across sessions and cacheable, everything below is per-session | **PARTIAL** | the boundary check exists and is unit-tested (!336), but it guards a path no turn calls — same dead-path caveat as P-01. |
 | P-03 | Identity preamble, with the interactive and non-interactive variants distinguished | `PARTIAL` | one constant serves both |
 | P-04 | Intro section, including the security-testing posture and the no-guessed-URLs rule | `ABSENT` | |
-| P-05 | `# System` — output is user-visible, permission modes and denial handling, `<system-reminder>` tags are system-sourced, suspected injection in tool results is flagged to the user, hook feedback counts as the user's, context is compacted automatically | `ABSENT` | several of these describe machinery Jack has (hooks, permission modes) but never tells the model about |
+| P-05 | `# System` — output is user-visible, permission modes and denial handling, `<system-reminder>` tags are system-sourced, suspected injection in tool results is flagged to the user, hook feedback counts as the user's, context is compacted automatically | **IN-FLIGHT** | text landed as a STATIC section in !343 (with P-07/P-08) — pending its golden-bytes measurement. |
 | P-06 | `# Doing tasks` | `ABSENT` | |
-| P-07 | `# Executing actions with care` — reversibility and blast radius, confirm before hard-to-reverse or outward-facing actions, authorization does not generalise, no destructive shortcuts around obstacles | `ABSENT` | Jack has a permission system and tells the model nothing about how to think about risk |
-| P-08 | `# Using your tools` — prefer the dedicated tool over shell, track work, parallelise independent calls | `ABSENT` | |
+| P-07 | `# Executing actions with care` — reversibility and blast radius, confirm before hard-to-reverse or outward-facing actions, authorization does not generalise, no destructive shortcuts around obstacles | **IN-FLIGHT** | text landed as a STATIC section in !343. |
+| P-08 | `# Using your tools` — prefer the dedicated tool over shell, track work, parallelise independent calls | **IN-FLIGHT** | text landed as a STATIC section in !343. |
 | P-09 | `# Tone and style` — including `file_path:line_number` references | `PARTIAL` | the identity constant gestures at tone |
 | P-10 | `# Output efficiency` | `ABSENT` | |
 | P-11 | `# Session-specific guidance` — assembled from whichever bullets apply to the session | `ABSENT` | needs the conditional machinery of P-01 first |
 | P-12 | Memory / persistent-instruction files injected verbatim | `ABSENT` | Jack has no equivalent surface yet; see the `H-` rows on the memory layer |
-| P-13 | `# Environment` — cwd, git-or-not, platform, shell, OS version, model identity and cutoff; the extra worktree warning; any additional working directories | `ABSENT` | the model currently cannot see what directory it is in |
+| P-13 | `# Environment` — cwd, git-or-not, platform, shell, OS version, model identity and cutoff; the extra worktree warning; any additional working directories | **PARTIAL** | `# Environment` renders (cwd/git/worktree/platform/shell/model) but NO model receives it: the block reaches sub-agents (`subagents.rs:138`) and not the lead. OBSERVED COST: the installed build guessed a macOS home dir and burned a turn. Wiring is the row. |
 | P-14 | `# Language` — only when a non-default language is configured | `ABSENT` | |
 | P-15 | `# Output Style: <name>` — only when a style is active, and it also rewrites the intro's first sentence | `ABSENT` | note the coupling to P-04 |
 | P-16 | `# MCP Server Instructions` — one sub-heading per connected server that supplied instructions | `ABSENT` | Jack has `jack-mcp`; server instructions are not surfaced to the model |
@@ -134,3 +134,13 @@ Listed so the inventory is honest; each is tracked under the `H-` series, not he
 A note on testing, learned from the dynmem port: **"identical when the feature is off" is a property
 to prove, not to assert.** P-01 must land with a golden test over the assembled prompt bytes, so a
 later section cannot silently change what every turn sends.
+
+## 7. Register movement — 2026-10-15 (measured on main, not inferred)
+
+The register must MOVE or it cannot do the job it was filed for. `P-01`, `P-02`, `P-13` move from
+`ABSENT` to **`PARTIAL` — merged but NOT WIRED**: !336 built the assembler and `!324`/CI are green,
+yet `git grep 'prompt::' crates/jack-cli/` returns **zero** and `agent.rs:67` still sends the flat
+`JACK_SYSTEM_PROMPT`. A unit test over `assemble()` is exactly what let this ship dead, so the test
+that matters asserts at the WIRE (the provider was handed `# Environment` + the real cwd). `P-05`,
+`P-07`, `P-08` move `ABSENT` -> **IN-FLIGHT** (!343). Rows do not go to `DONE` on a merged MR alone —
+only on the exit test that would have caught the dead path.
