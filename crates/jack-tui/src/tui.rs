@@ -76,6 +76,21 @@ pub enum ScrollCmd {
     End,
 }
 
+/// A key routed to the **slash-command completion dropdown** (#213, T-53). Handled only while the
+/// menu is open; the caller reports whether it consumed the key, so Up/Down fall back to scrolling
+/// and Enter falls back to submitting when the menu is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    /// Move the selection up one row.
+    Up,
+    /// Move the selection down one row.
+    Down,
+    /// Accept the selected completion.
+    Accept,
+    /// Dismiss the dropdown without changing the composer.
+    Dismiss,
+}
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -109,6 +124,12 @@ pub struct TuiUi<B: Backend> {
     /// The information header (#190): `jack · <model> · ~/cwd · branch ✱`. Set once at session
     /// start by the runner ([`TuiUi::set_header`]) — the only code that knows the model and cwd.
     header: Mutex<String>,
+    /// The slash-command completion menu (#213, T-52/53): the fuzzy matches for the composer's
+    /// current `/word`, and the selected row. Empty when the dropdown is closed — composer is not a
+    /// slash word, or the user dismissed it.
+    slash_matches: Mutex<Vec<String>>,
+    /// Selected row in the completion dropdown.
+    slash_sel: Mutex<usize>,
     /// Buffered assistant text for the current message (#189). Re-rendered into the transcript as
     /// each delta arrives ([`TuiUi::rerender_assistant`]) so plain text shows immediately and
     /// markdown structure (a pipe table) resolves as soon as it is recognisable — text is never
@@ -147,6 +168,8 @@ impl<B: Backend> TuiUi<B> {
             dialog_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
             header: Mutex::new(String::new()),
+            slash_matches: Mutex::new(Vec::new()),
+            slash_sel: Mutex::new(0),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
             scroll_back: Mutex::new(0),
@@ -180,7 +203,61 @@ impl<B: Backend> TuiUi<B> {
     pub fn set_composer_caret(&self, text: impl Into<String>, caret: usize) {
         *self.composer_cursor.lock().unwrap() = caret as u16;
         *self.composer.lock().unwrap() = text.into();
+        // #213: every composer edit funnels here (typing, backspace, the clear on submit), so the
+        // completion dropdown is recomputed from the new text in one place for all of them.
+        self.refresh_slash_menu();
         self.draw();
+    }
+
+    /// Recompute the completion dropdown from the composer (#213): open while the composer is a
+    /// `/word`, closed otherwise. Selection resets to the first row.
+    fn refresh_slash_menu(&self) {
+        let text = self.composer.lock().unwrap().clone();
+        let ms: Vec<String> = crate::slash_menu::matches(&text)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        *self.slash_matches.lock().unwrap() = ms;
+        *self.slash_sel.lock().unwrap() = 0;
+    }
+
+    /// Move the completion selection by `delta`, clamped (#213, T-53). No-op when closed.
+    pub fn slash_select(&self, delta: i32) {
+        let n = self.slash_matches.lock().unwrap().len();
+        if n == 0 {
+            return;
+        }
+        let mut sel = self.slash_sel.lock().unwrap();
+        *sel = (*sel as i32 + delta).clamp(0, n as i32 - 1) as usize;
+        drop(sel);
+        self.draw();
+    }
+
+    /// Accept the selected completion (#213, T-53): sets the composer to it and closes the menu.
+    /// `None` when the menu is closed — nothing to accept — so a caller can fall through to submit.
+    pub fn slash_accept(&self) -> Option<String> {
+        let ms = self.slash_matches.lock().unwrap().clone();
+        if ms.is_empty() {
+            return None;
+        }
+        let sel = (*self.slash_sel.lock().unwrap()).min(ms.len() - 1);
+        let chosen = ms[sel].clone();
+        *self.composer.lock().unwrap() = chosen.clone();
+        *self.composer_cursor.lock().unwrap() = chosen.chars().count() as u16;
+        self.refresh_slash_menu();
+        self.draw();
+        Some(chosen)
+    }
+
+    /// Close the completion dropdown without changing the composer (#213, Esc).
+    pub fn slash_dismiss(&self) {
+        self.slash_matches.lock().unwrap().clear();
+        self.draw();
+    }
+
+    /// The open completion matches (#213) — so a gate can assert the dropdown contents.
+    pub fn slash_menu_matches(&self) -> Vec<String> {
+        self.slash_matches.lock().unwrap().clone()
     }
 
     /// The composer caret's column within the composer text (#202). The rendered cursor sits this
@@ -559,6 +636,36 @@ impl<B: Backend> TuiUi<B> {
                 chunks[3],
             );
             f.render_widget(Paragraph::new(rule), chunks[4]);
+            // #213 (T-53): the completion dropdown, drawn as a small overlay at the bottom of the
+            // transcript pane — directly above the composer. A list, not a box: no side borders.
+            let matches = self.slash_matches.lock().unwrap().clone();
+            if !matches.is_empty() {
+                let sel = *self.slash_sel.lock().unwrap();
+                let h = (matches.len() as u16)
+                    .min(chunks[0].height.saturating_sub(1))
+                    .max(1);
+                let area = Rect {
+                    x: chunks[0].x,
+                    y: chunks[0].y + chunks[0].height.saturating_sub(h),
+                    width: chunks[0].width,
+                    height: h,
+                };
+                let lines: Vec<Line> = matches
+                    .iter()
+                    .take(h as usize)
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let style = if i == sel {
+                            Style::default().fg(Color::Black).bg(Color::Cyan)
+                        } else {
+                            Style::default().fg(Color::Cyan)
+                        };
+                        Line::from(Span::styled(format!("  {m}"), style))
+                    })
+                    .collect();
+                f.render_widget(Clear, area);
+                f.render_widget(Paragraph::new(lines), area);
+            }
             // Park the real terminal cursor at the end of the composer (#145). ratatui emits
             // `ESC[?25h` + a CUP for any frame that sets a cursor position, and `ESC[?25l`
             // otherwise — before this nothing ever set one, so the cursor was hidden 27× and
@@ -1493,5 +1600,21 @@ mod tests {
         // The tail-parking path (accept / click / clear) still parks at the end.
         ui.set_composer("hi");
         assert_eq!(ui.composer_cursor_col(), 2);
+    }
+
+    /// #213 (T-53): the completion dropdown tracks the composer and accepts a selection; a
+    /// non-slash composer closes it, so `slash_accept` is a no-op there (Enter must submit).
+    #[test]
+    fn slash_dropdown_tracks_the_composer_and_accepts() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.set_composer("/q");
+        assert_eq!(ui.slash_menu_matches(), vec!["/quit"]);
+        assert_eq!(ui.slash_accept().as_deref(), Some("/quit"));
+        ui.set_composer("hello");
+        assert!(
+            ui.slash_menu_matches().is_empty(),
+            "a non-slash closes the dropdown"
+        );
+        assert_eq!(ui.slash_accept(), None);
     }
 }

@@ -43,7 +43,7 @@ use jack_core::{Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner,
 use jack_perm::{PermissionEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
-use jack_tui::{InputEvent, Key, MouseHint, ScrollCmd, StopReason, TuiUi, Ui, UiEvent};
+use jack_tui::{InputEvent, Key, MenuKey, MouseHint, ScrollCmd, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
 
 /// How long two `Ctrl-C` presses may be apart and still count as the exit double-press (§9.5:
@@ -489,12 +489,29 @@ pub async fn run_interactive(
     let composer_ui = Arc::clone(&ui);
     let mouse_ui = Arc::clone(&ui);
     let scroll_ui = Arc::clone(&ui);
+    let menu_ui = Arc::clone(&ui);
     spawn_key_reader(
         tx,
         Arc::clone(&turn_active),
         move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
         move |cmd| scroll_ui.scroll(cmd),
+        move |key| {
+            // #213 (T-53): the dropdown owns Up/Down/Enter/Esc ONLY while it is open. Returning
+            // false lets the key fall back to its normal job — scrolling, or submitting the turn.
+            if menu_ui.slash_menu_matches().is_empty() {
+                return false;
+            }
+            match key {
+                MenuKey::Up => menu_ui.slash_select(-1),
+                MenuKey::Down => menu_ui.slash_select(1),
+                MenuKey::Accept => {
+                    let _ = menu_ui.slash_accept();
+                }
+                MenuKey::Dismiss => menu_ui.slash_dismiss(),
+            }
+            true
+        },
     );
 
     // 5. One agent turn per submitted prompt.
@@ -957,16 +974,18 @@ fn to_keymap_key(
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S>(
+fn spawn_key_reader<F, M, S, K>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     on_edit: F,
     on_mouse: M,
     on_scroll: S,
+    on_menu: K,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
     S: Fn(ScrollCmd) + Send + 'static,
+    K: Fn(MenuKey) -> bool + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
@@ -989,10 +1008,14 @@ fn spawn_key_reader<F, M, S>(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     match to_keymap_key(key.code, key.modifiers) {
                         Some(Key::Enter) => {
-                            let text = composer.clear();
-                            echo(&composer); // clear the composer on submit
-                            if tx.send(InputEvent::Submit { text }).is_err() {
-                                break;
+                            // #213: with the dropdown open, Enter ACCEPTS the completion; only
+                            // when it is closed does Enter submit the turn.
+                            if !on_menu(MenuKey::Accept) {
+                                let text = composer.clear();
+                                echo(&composer); // clear the composer on submit
+                                if tx.send(InputEvent::Submit { text }).is_err() {
+                                    break;
+                                }
                             }
                         }
                         Some(Key::CtrlC) => {
@@ -1009,8 +1032,11 @@ fn spawn_key_reader<F, M, S>(
                             let _ = tx.send(InputEvent::Interrupt);
                         }
                         Some(Key::Esc) => {
-                            // §9.5: Esc aborts only a STREAMING turn; idle it is a no-op.
-                            if turn_active.load(std::sync::atomic::Ordering::Relaxed) {
+                            // #213: Esc dismisses the dropdown if it is open; otherwise §9.5 — Esc
+                            // aborts only a STREAMING turn; idle it is a no-op.
+                            if !on_menu(MenuKey::Dismiss)
+                                && turn_active.load(std::sync::atomic::Ordering::Relaxed)
+                            {
                                 let _ = tx.send(InputEvent::Interrupt);
                             }
                         }
@@ -1083,8 +1109,18 @@ fn spawn_key_reader<F, M, S>(
                             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                                 on_scroll(ScrollCmd::LineDown);
                             }
-                            KeyCode::Up if composer.is_empty() => on_scroll(ScrollCmd::LineUp),
-                            KeyCode::Down if composer.is_empty() => on_scroll(ScrollCmd::LineDown),
+                            // #213: with the dropdown open, Up/Down move its SELECTION; otherwise a
+                            // plain Up/Down scrolls one line (composer empty = reading, not editing).
+                            KeyCode::Up => {
+                                if !on_menu(MenuKey::Up) && composer.is_empty() {
+                                    on_scroll(ScrollCmd::LineUp);
+                                }
+                            }
+                            KeyCode::Down => {
+                                if !on_menu(MenuKey::Down) && composer.is_empty() {
+                                    on_scroll(ScrollCmd::LineDown);
+                                }
+                            }
                             KeyCode::PageUp => on_scroll(ScrollCmd::PageUp),
                             KeyCode::PageDown => on_scroll(ScrollCmd::PageDown),
                             KeyCode::Home if composer.is_empty() => on_scroll(ScrollCmd::Home),
