@@ -16,7 +16,7 @@
 //!      the literal `EndTurn`, and the "fix" renamed the displayed value to `end_turn`, so the gate
 //!      went green while the raw wire value stayed on screen. A string-specific assertion is one
 //!      rename from vacuous; this scans the grid for the whole vocabulary;
-//!   5. the session exits on `Ctrl-C` without an external signal;
+//!   5. the session exits on the `Ctrl-C` double-press without an external signal;
 //!   6. the tty's `ECHO`/`ICANON` are restored on exit;
 //!   7. the assistant's reply is rendered into the transcript after a completed turn;
 //!   8. **the user's own turn is rendered with its own attribution, before the reply** (#145), in a
@@ -31,6 +31,15 @@
 //!      after the tool call, the call and its result all on screen, anchored to the tail; before the
 //!      fix the newline-stripped, merged turn overflowed a top-anchored pane and silently dropped
 //!      everything after the first paragraph.
+//!  21. **a HUNG model call is interruptible and the composer keeps accepting input** (#212,
+//!      T-08/T-45) — a gateway that accepts and never answers; `Esc`/`Ctrl-C` while streaming aborts
+//!      the turn, the loop returns to the composer AND accepts the next submission, the cancelled
+//!      turn is committed (prompt kept), and the session survives;
+//!  22. **`Ctrl-C` is a double-press and `Ctrl-D` exits an empty composer only** (#212, T-46/T-47) —
+//!      one `Ctrl-C` hints, two within ~800 ms exit; `Ctrl-D` exits an empty composer but not a
+//!      non-empty one;
+//!  23. **`/help` tells the truth** (#212) — it names the refusal the user will see and no longer
+//!      claims "no other slash command is built yet".
 //!
 //! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
 
@@ -129,10 +138,18 @@ fn serve_turn_shape(
 /// Bind a loopback gateway; the first connection is answered with `first`, every subsequent one
 /// with `rest` (or `first` if `rest` is `None`). Returns the base URL.
 fn serve_bodies(first: Option<String>, rest: Option<String>) -> String {
+    serve_bodies_counted(first, rest).0
+}
+
+/// As [`serve_bodies`], but also returns the CONNECTION counter — so a gate can assert a submission
+/// produced **no provider request at all** (#213: a slash command must never reach the model, or the
+/// model role-plays it).
+fn serve_bodies_counted(first: Option<String>, rest: Option<String>) -> (String, Arc<Mutex<u32>>) {
     let first = first.expect("a first body");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let count = Arc::new(Mutex::new(0u32));
+    let hits = Arc::clone(&count);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
@@ -154,6 +171,26 @@ fn serve_bodies(first: Option<String>, rest: Option<String>) -> String {
             let _ = sock.write_all(response.as_bytes());
             let _ = sock.flush();
         }
+    });
+    (format!("http://{addr}"), hits)
+}
+
+/// Serve a gateway that ACCEPTS each connection then NEVER answers — the hung model call the
+/// operator was stuck behind (#212). The socket is held open without a response, so the turn
+/// future stays pending until the #206 deadline; the only way back to the composer is an interrupt.
+fn serve_hang() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind hang gateway");
+    let addr = listener.local_addr().expect("hang gateway addr");
+    std::thread::spawn(move || {
+        // Hold every accepted socket open for the life of the test process.
+        let mut held: Vec<std::net::TcpStream> = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let mut request = [0u8; 65536];
+            let _ = sock.read(&mut request);
+            held.push(sock); // no response, ever
+        }
+        drop(held);
     });
     format!("http://{addr}")
 }
@@ -519,6 +556,14 @@ impl Session {
             self.composer_row()
         );
     }
+
+    /// Send the `Ctrl-C` **double-press** (§9.5, T-46) that resolves to the exit intent: two
+    /// presses within the ~800 ms window — the first hints/interrupts, the second quits. Used by
+    /// every gate that needs a clean exit, so a single press no longer suffices.
+    fn quit(&self) {
+        self.send(&[0x03]);
+        self.send(&[0x03]);
+    }
 }
 
 impl Drop for Session {
@@ -594,7 +639,7 @@ fn gate2_enters_and_leaves_the_alternate_screen() {
         "no alternate-screen enter (ESC[?1049h) in the emitted bytes"
     );
     sess.expect_raw_mode();
-    sess.send(&[0x03]); // Ctrl-C → Quit → the Screen guard restores the terminal
+    sess.quit(); // Ctrl-C ×2 → Quit → the Screen guard restores the terminal
     assert!(
         sess.wait_until(|_s| contains(&sess.raw_bytes(), b"\x1b[?1049l")),
         "no alternate-screen leave (ESC[?1049l) on exit"
@@ -692,10 +737,10 @@ fn gate5_exits_on_ctrl_c() {
     // Let the key reader settle (so raw mode is engaged and Ctrl-C is a *key*, not SIGINT) — this
     // gate measures the exit property itself, not the echo.
     std::thread::sleep(Duration::from_millis(1200));
-    sess.send(&[0x03]); // Ctrl-C
+    sess.quit(); // Ctrl-C ×2 (the double-press, §9.5) — a single press only hints
     assert!(
         sess.wait_exit(6),
-        "the session did not exit on Ctrl-C without an external signal"
+        "the session did not exit on the Ctrl-C double-press without an external signal"
     );
 }
 
@@ -1091,14 +1136,13 @@ fn gate15_text_tool_text_render_in_order() {
 
 /// GATE 16 (#200) — the mouse WHEEL scrolls the transcript.
 ///
-/// Jack had no mouse support at all. Feed SGR wheel events (`CSI < 64;col;row M` = wheel up,
-/// `65` = wheel down) through the pty and assert the view moves: a tall turn shows only its tail,
-/// wheel-up reveals the head, wheel-down returns to the tail.
+/// Keyboard scrollback (#202 — the wheel was removed with mouse reporting OFF, because any
+/// reporting steals drag-select in VTE). Feed PgUp/PgDn through the pty and assert the view moves:
+/// a tall turn shows only its tail, PgUp reveals the head, PgDn returns to the tail.
 ///
-/// **Non-coverage:** emulators differ in SGR reporting and in scroll speed; this pins the wheel
-/// wiring, not a universal feel.
+/// **Non-coverage:** the scroll step per key is Jack's own; this pins the scrollback wiring.
 #[test]
-fn gate16_mouse_wheel_scrolls_the_transcript() {
+fn gate16_keyboard_scrollback_scrolls_the_transcript() {
     let _serial = pty_lock();
     // 60 numbered lines so the pane (~35 rows) can only show the tail.
     let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
@@ -1118,7 +1162,7 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
     );
     // Wheel up hard (SGR button 64) — the view must scroll back toward the head.
     for _ in 0..12 {
-        sess.send(b"\x1b[<64;10;10M");
+        sess.send(b"\x1b[5~"); // PgUp (keyboard scrollback; #202 removed the wheel)
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -1128,7 +1172,7 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
     );
     // Wheel down (SGR button 65) returns to the tail.
     for _ in 0..12 {
-        sess.send(b"\x1b[<65;10;10M");
+        sess.send(b"\x1b[6~"); // PgDn
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
@@ -1148,42 +1192,30 @@ fn gate16_mouse_wheel_scrolls_the_transcript() {
 /// everything the enter set. This is pty-observable; selection behaviour itself is the terminal's,
 /// which is precisely why the mode SET is the thing we pin.
 #[test]
-fn gate17_emits_exactly_1000_and_1006_no_motion_tracking() {
+fn gate17_emits_no_mouse_mode_by_default() {
     let _serial = pty_lock();
     let sess = boot();
     let raw = sess.raw_bytes();
+    // #202: NO mouse mode, on enter. #200 shipped 1000 + 1006; the ruling flipped reporting OFF,
+    // because in VTE/gnome-terminal ANY reporting — even 1000, no motion — routes button presses to
+    // the app and stops the terminal starting its own selection (drag-select/copy break).
     assert!(
-        contains(&raw, b"\x1b[?1000h"),
-        "mouse button reporting (1000) not enabled on enter (#200)"
+        !contains(&raw, b"\x1b[?1000h"),
+        "1000 (button reporting) IS enabled — any reporting steals drag-select in VTE (#202)"
     );
+    assert!(!contains(&raw, b"\x1b[?1002h"), "1002 IS enabled (#202)");
+    assert!(!contains(&raw, b"\x1b[?1003h"), "1003 IS enabled (#202)");
     assert!(
-        contains(&raw, b"\x1b[?1006h"),
-        "SGR encoding (1006) not enabled on enter (#200)"
+        !contains(&raw, b"\x1b[?1006h"),
+        "1006 (SGR encoding) IS enabled (#202)"
     );
-    assert!(
-        !contains(&raw, b"\x1b[?1002h"),
-        "1002 (button-event / drag tracking) IS enabled — it suppresses the terminal's own \
-         selection (#200)"
-    );
-    assert!(
-        !contains(&raw, b"\x1b[?1003h"),
-        "1003 (any-event tracking) IS enabled — it suppresses the terminal's own selection (#200)"
-    );
-    // On exit the leave must disable exactly what the enter enabled.
+    // On exit there is nothing to disable; assert the terminal is still left cleanly.
     sess.expect_raw_mode();
-    sess.send(&[0x03]); // Ctrl-C → Quit → the Screen guard restores the terminal
+    sess.quit(); // Ctrl-C ×2 → Quit → the Screen guard restores the terminal
     assert!(
-        sess.wait_until(|s| {
-            let r = s.raw_bytes();
-            contains(&r, b"\x1b[?1000l") && contains(&r, b"\x1b[?1006l")
-        }),
-        "the exit did not disable mouse reporting (1000l + 1006l) (#200):\n{:?}",
+        sess.wait_until(|s| contains(&s.raw_bytes(), b"\x1b[?1049l")),
+        "the alternate screen was not left on exit:\n{:?}",
         String::from_utf8_lossy(&sess.raw_bytes())
-    );
-    let after = sess.raw_bytes();
-    assert!(
-        !contains(&after, b"\x1b[?1002h") && !contains(&after, b"\x1b[?1003h"),
-        "motion tracking was enabled at some point — it must never be (#200)"
     );
 }
 
@@ -1216,7 +1248,7 @@ fn gate18_a_continued_session_renders_its_history() {
             "turn 1's reply never rendered:\n{}",
             sess.grid_text()
         );
-        sess.send(&[0x03]); // Ctrl-C → Quit (the session is already persisted); Drop kills the child
+        sess.quit(); // Ctrl-C ×2 → Quit (the session is already persisted); Drop kills the child
     }
     // Turn 2: --continue in the SAME home — the prior turn must render.
     let sess = Session::start_with(&base, &home, &["--continue"]);
@@ -1265,6 +1297,244 @@ fn wait_until_meets_or_expires() {
     assert!(
         t.elapsed() < std::time::Duration::from_secs(15),
         "the deadline is wall-clock, not a hang"
+    );
+}
+
+/// GATE 19 (#213) — an unknown slash command is answered by JACK and **never reaches the provider**.
+///
+/// The defect: with no dispatch, `/notacommand` was sent to the MODEL, which role-played a command.
+/// A test that checked only the printed text would pass against the role-playing model too, so this
+/// asserts BOTH: Jack's own refusal renders, AND the mock provider received **no request at all**.
+#[test]
+fn gate19_an_unknown_slash_command_is_refused_by_jack_never_reaching_the_provider() {
+    let _serial = pty_lock();
+    let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"/notacommand" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("is not implemented")),
+        "Jack's own refusal did not render (#213):\n{}",
+        sess.grid_text()
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        *hits.lock().unwrap(),
+        0,
+        "a slash command reached the PROVIDER — the model would role-play it (#213)"
+    );
+    assert!(
+        !sess.grid_text().contains("SHOULD_NOT_RUN"),
+        "the model ran for a slash command (#213):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 20 (#213) — `/quit` actually ENDS the session, rather than printing that it is ending.
+///
+/// The operator's report: `/quit` printed "Session ending — nothing in flight to wrap up…" and the
+/// session continued, because the MODEL role-played the command. Jack must terminate the process.
+#[test]
+fn gate20_quit_ends_the_session() {
+    let _serial = pty_lock();
+    let (base, _hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"/quit" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_exit(8),
+        "`/quit` printed a farewell but did NOT end the session — role-played by the model (#213):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 21 (#212, T-08/T-45) — a HUNG model call is interruptible and the loop returns to the
+/// composer that ACCEPTS the next submission; a cancelled turn is COMMITTED as cancelled.
+///
+/// THE row: a gateway that accepts and never answers. Before the fix the turn future was polled
+/// inside the UI loop, so a synchronous transport read wedged the executor in a single poll, the
+/// loop never re-read the key channel, and Ctrl-C/Esc arrived at a process that had stopped
+/// listening (measured: "accepts input after the interrupt: NO — still wedged"). This asserts the
+/// property that matters — **a subsequent submission is accepted and echoed** (not "something
+/// printed") — for BOTH `Esc` and `Ctrl-C`, and that the cancelled turn is recorded (T-45) while
+/// the session SURVIVES.
+#[test]
+fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let base = serve_hang();
+
+    // (Esc) while a turn streams aborts it (T-45); the composer returns and takes a new prompt.
+    let sess = Session::start(&base, &home);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"HANGLINE_7" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit → the model call now hangs forever
+                      // Let the turn actually be in-flight, so the interrupt exercises the STREAMING path (§9.5),
+                      // not an idle keypress.
+    std::thread::sleep(Duration::from_millis(800));
+    sess.send(&[0x1b]); // Esc
+                        // T-45: the cancelled turn is COMMITTED (prompt kept, a cancelled marker appended).
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("turn cancelled by the user")),
+        "the cancelled turn was not committed to the transcript (T-45):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("HANGLINE_7"),
+        "the cancelled turn's prompt was dropped from the transcript:\n{}",
+        sess.grid_text()
+    );
+    // THE T-08 ASSERTION: the loop returned to the composer and ACCEPTS the next submission.
+    std::thread::sleep(Duration::from_millis(150));
+    for b in b"STILLALIVE" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("STILLALIVE")),
+        "the session STOPPED ACCEPTING INPUT after the interrupt (still wedged); composer row = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        !sess.wait_exit(0),
+        "the session EXITED on Esc — cancelling a turn must not exit"
+    );
+    drop(sess);
+
+    // (Ctrl-C) during a hung turn also INTERRUPTS (it does not exit, §9.5); input keeps flowing.
+    let sess = Session::start(&base, &home);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared (ctrl-c session):\n{}",
+        sess.grid_text()
+    );
+    for b in b"HANG2" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(800));
+    sess.send(&[0x03]); // a single Ctrl-C while streaming interrupts
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("turn cancelled by the user")),
+        "Ctrl-C did not interrupt the hung turn:\n{}",
+        sess.grid_text()
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    for b in b"ALIVE2" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("ALIVE2")),
+        "the composer stopped accepting input after Ctrl-C; composer row = {:?}",
+        sess.composer_row()
+    );
+    assert!(
+        !sess.wait_exit(0),
+        "a single Ctrl-C during a turn EXITED; it must interrupt"
+    );
+}
+
+/// GATE 22 (#212, T-46/T-47) — `Ctrl-C` is a double-press, and `Ctrl-D` exits an EMPTY composer only.
+#[test]
+fn gate22_ctrl_c_double_press_and_ctrl_d_empty_only() {
+    let _serial = pty_lock();
+
+    // (a) A single Ctrl-C on an idle composer HINTS; it does not exit (§9.5).
+    let sess = boot();
+    std::thread::sleep(Duration::from_millis(1000));
+    sess.send(&[0x03]);
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("Press Ctrl-C again to exit")),
+        "no double-press hint after one Ctrl-C:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.wait_exit(0),
+        "a single Ctrl-C exited; on an idle composer the first press must only hint"
+    );
+    drop(sess);
+
+    // (b) Two Ctrl-C presses within the window exit (§9.5).
+    let sess = boot();
+    std::thread::sleep(Duration::from_millis(1000));
+    sess.quit();
+    assert!(sess.wait_exit(6), "the Ctrl-C double-press did not exit");
+    drop(sess);
+
+    // (c) Ctrl-D on an EMPTY composer exits (§9.5).
+    let sess = boot();
+    std::thread::sleep(Duration::from_millis(1000));
+    sess.send(&[0x04]);
+    assert!(
+        sess.wait_exit(6),
+        "Ctrl-D on an empty composer did not exit"
+    );
+    drop(sess);
+
+    // (d) Ctrl-D on a NON-empty composer is NOT a quit (§9.5).
+    let sess = boot();
+    std::thread::sleep(Duration::from_millis(1000));
+    for b in b"nonempty" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(&[0x04]);
+    assert!(
+        !sess.wait_exit(0),
+        "Ctrl-D on a NON-empty composer exited; it must not"
+    );
+}
+
+/// GATE 23 (#212) — `/help` tells the TRUTH about the slash surface.
+///
+/// The old help said "no other slash command is built yet", but `/notacommand` IS intercepted and
+/// refused (gate19). A help line the user disproves in one keystroke is worse than none. Assert the
+/// rendered help names the refusal AND no longer carries the false sentence.
+#[test]
+fn gate23_help_tells_the_truth_about_slash_commands() {
+    let _serial = pty_lock();
+    let sess = boot();
+    for b in b"/help" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("refused by Jack")),
+        "the help did not name the refusal the user will actually see (#212):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess
+            .grid_text()
+            .contains("no other slash command is built yet"),
+        "the help still carries the sentence the user can disprove (#212):\n{}",
+        sess.grid_text()
     );
 }
 

@@ -41,10 +41,19 @@ use jack_core::{
     TurnOutcome,
 };
 use jack_perm::{PermissionEngine, WorkspaceTrust};
-use jack_provider::{AnthropicWire, ContentBlock, Message, Role, ToolDefinition};
+use jack_provider::{AnthropicWire, ContentBlock, Message, ProviderError, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
-use jack_tui::{InputEvent, MouseHint, StopReason, TuiUi, Ui, UiEvent};
+use jack_tui::{InputEvent, Key, MouseHint, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
+
+/// How long two `Ctrl-C` presses may be apart and still count as the exit double-press (§9.5:
+/// "within a short window (~800 ms)"). Shared with the key reader.
+const CTRL_C_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// The assistant-row text that COMMITS a cancelled turn to the transcript (#212, T-45 coherence):
+/// a cancelled turn is recorded as cancelled, not dropped. Bracket-marked so it is unambiguously
+/// Jack's own annotation, never model output.
+const CANCELLED_TURN: &str = "[turn cancelled by the user]";
 
 /// Takes over the terminal for the interactive session: enables raw mode, switches to the
 /// alternate screen, and hides the cursor (#128, #132). Dropping it restores the terminal, so
@@ -82,11 +91,9 @@ fn restore_line_settings() {
             tio.c_lflag = SAVED_LFLAG.load(Ordering::SeqCst) as libc::tcflag_t;
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &tio);
         }
-        // Disable mouse reporting, leave the alternate screen, show the cursor (#200) — exactly the
-        // inverse of what `Screen::enter` sets (1000 + 1006, NO motion tracking), so the restore
-        // undoes everything. A Jack that dies leaving the terminal in alt-screen with mouse
-        // reporting on is worse than no TUI.
-        let seq = b"\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25h";
+        // Leave the alternate screen and show the cursor (#200). `enter` sets no mouse reporting by
+        // default (#202), so nothing needs disabling — the restore undoes exactly the enter.
+        let seq = b"\x1b[?1049l\x1b[?25h";
         libc::write(
             libc::STDOUT_FILENO,
             seq.as_ptr() as *const libc::c_void,
@@ -131,22 +138,20 @@ impl Screen {
             );
         }
         crossterm::terminal::enable_raw_mode()?;
-        // Take the alternate screen, hide the cursor, and enable mouse REPORTING — 1000 (button
-        // press/release, incl. the wheel as buttons 64/65) + 1006 (SGR encoding) ONLY.
+        // Take the alternate screen and hide the cursor. **NO mouse reporting by default.**
         //
-        // Deliberately NOT crossterm's `EnableMouseCapture`, which also sets 1002/1003 (motion and
-        // drag tracking) — verified: crossterm 0.29 `event.rs:325-333` emits 1000h + 1002h + 1003h
-        // + 1006h. Motion tracking makes the APPLICATION the consumer of a drag and so suppresses
-        // the terminal's own selection; Jack has no drag feature to gain from it, and the operator's
-        // #200 complaint is precisely a lost drag-select.
+        // #200 shipped mouse reporting (1000 + 1006). The operator's ruling is OFF: in
+        // VTE/gnome-terminal, ANY mouse reporting — even 1000, which reports no motion — makes the
+        // terminal route button presses to the APPLICATION and never begin a local selection, so
+        // drag-select and copy stop working (his repeated ask). 1002/1003 only change WHAT is
+        // reported, not WHETHER the terminal keeps selection for itself. With reporting off,
+        // selection and copy work exactly as in any other terminal program. Scrolling is by
+        // KEYBOARD (PgUp/PgDn, shift+arrows). The wheel would be an explicit opt-in if ever wanted.
         //
-        // This mode/tracking choice is **Jack's own, UNPINNED**: the reference's alternate-screen
-        // and mouse behaviour were NOT observed (`docs/provenance/tui.md`, the #132 row; the #200
-        // DEC capture returned zero and was ruled an INDETERMINATE). Nothing here claims to match it.
+        // Jack's own choice, UNPINNED — the reference's alt-screen/mouse were not observed (#132).
         use std::io::Write as _;
         let mut out = std::io::stdout();
         crossterm::execute!(out, EnterAlternateScreen, Hide)?;
-        out.write_all(b"\x1b[?1000h\x1b[?1006h")?;
         out.flush()?;
         Ok(Self { is_tty: true })
     }
@@ -159,11 +164,9 @@ impl Drop for Screen {
         }
         use crossterm::cursor::Show;
         use crossterm::terminal::LeaveAlternateScreen;
-        use std::io::Write as _;
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
-        // Undo exactly what `enter` set: mouse reporting off (1000 + 1006), then leave alt-screen.
-        let _ = out.write_all(b"\x1b[?1000l\x1b[?1006l");
+        // Nothing to undo for mouse reporting — `enter` sets none (#202).
         let _ = crossterm::execute!(out, LeaveAlternateScreen, Show);
     }
 }
@@ -395,12 +398,16 @@ pub async fn run_interactive(
             allowed_roots: add_dir.to_vec(),
         }),
     );
-    let agent = Agent::new(
-        crate::subagents::shared_provider(provider.clone()),
-        agent_config,
-    )
-    .with_tools(tools, runner)
-    .with_background_reports(channel);
+    // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
+    // thread, so the agent must outlive (and be borrowed by) a thread the loop does not join.
+    let agent = Arc::new(
+        Agent::new(
+            crate::subagents::shared_provider(provider.clone()),
+            agent_config,
+        )
+        .with_tools(tools, runner)
+        .with_background_reports(channel),
+    );
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
     let store = SessionStore::from_env(cwd.clone())
@@ -446,11 +453,17 @@ pub async fn run_interactive(
 
     // 4. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below. Each
     //    edit echoes the composer through the shared renderer so the user sees what they type.
+    //
+    // The key reader also needs to know whether a turn is streaming, so that `Esc` interrupts only
+    // a running turn (§9.5: "Esc while streaming aborts") and is a no-op on an idle composer. The
+    // flag is set by the driver around the turn (the cancel point) and read here.
+    let turn_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let composer_ui = Arc::clone(&ui);
     let mouse_ui = Arc::clone(&ui);
     spawn_key_reader(
         tx,
+        Arc::clone(&turn_active),
         move |text| composer_ui.set_composer(text),
         move |hint| mouse_ui.on_mouse(hint),
     );
@@ -461,6 +474,53 @@ pub async fn run_interactive(
         match event {
             InputEvent::Submit { text } => {
                 if text.trim().is_empty() {
+                    continue;
+                }
+                // #171 / #202 defect 3: INTERCEPT a leading `/word` BEFORE the model sees it. An
+                // unimplemented slash command is not inert — sent to the model it is SIMULATED,
+                // convincingly (`/quit` made the model role-play ending the session while the
+                // session continued). Jack answers here, so the model is never in a position to
+                // impersonate a command; `/help` and `/effort` are the operator's asks.
+                if let Some(cmd) = text.trim_start().strip_prefix('/') {
+                    let word = cmd.split_whitespace().next().unwrap_or("");
+                    let reply = match word {
+                        "quit" | "exit" => {
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Info,
+                                message: "exiting".into(),
+                            })
+                            .await;
+                            break;
+                        }
+                        // #212: the help must tell the TRUTH. `/notacommand` is now INTERCEPTED
+                        // and refused (see the `_` arm below), so the old sentence — "no other
+                        // slash command is built yet" — was a lie the user could disprove in one
+                        // keystroke. Name the implemented set AND the refusal the user will see.
+                        "help" => Some(
+                            "/help — implemented: /help, /effort, /quit, /exit. Any other \
+                             /word is refused by Jack (named unimplemented); it is never sent to \
+                             the model."
+                                .to_string(),
+                        ),
+                        "effort" => Some(format!("effort: {effort}")),
+                        _ => {
+                            ui.emit(UiEvent::Error {
+                                message: format!(
+                                    "/{word} is not implemented — press Ctrl-C to exit (Ctrl-C also \
+                                     cancels a running turn)"
+                                ),
+                            })
+                            .await;
+                            None
+                        }
+                    };
+                    if let Some(message) = reply {
+                        ui.emit(UiEvent::Notice {
+                            level: jack_tui::NoticeLevel::Info,
+                            message,
+                        })
+                        .await;
+                    }
                     continue;
                 }
                 turn += 1;
@@ -485,8 +545,91 @@ pub async fn run_interactive(
                     }
                 }
 
-                match agent.run(history.clone()).await {
-                    Ok(result) => {
+                // #202 defect 2 / #212 T-08: run the model request as a BACKGROUND TASK so the loop
+                // is never inside it. The live transport is SYNCHRONOUS — `Transport::send` blocks
+                // on a std mpsc `recv` (`jack-provider/src/live.rs:262`) and the SSE reader blocks
+                // the same way in `ChannelReader::fill_buf` (`:332`), reached from
+                // `SseStream::poll_next` (`wire.rs:370`). Polling that future inside `tokio::select!`
+                // wedges the executor thread IN A SINGLE POLL, so `rx.recv()` is never re-polled and
+                // a Ctrl-C sent in raw mode is queued but never read — the operator's frozen session
+                // (measured: "accepts input after the interrupt: NO — still wedged"). A dedicated OS
+                // thread with its OWN current-thread runtime keeps `agent.run` — and its blocking
+                // transport — entirely off the UI loop: the loop keeps reading keys while the request
+                // is in flight, and the thread reports the finished turn over a channel.
+                //
+                // In raw mode the terminal generates no SIGINT (ISIG is off), so Ctrl-C/Esc arrive as
+                // key events; the loop selects them against the turn's completion and CANCELS the
+                // in-flight turn, returning to the composer without waiting for the request. The
+                // abandoned thread is left to unwind (bounded by the #206 deadline) and its discarded
+                // result never touches the transcript.
+                let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<
+                    Result<jack_core::RunResult, ProviderError>,
+                >();
+                let turn_agent = Arc::clone(&agent);
+                let turn_history = history.clone();
+                std::thread::spawn(move || {
+                    let result = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt.block_on(turn_agent.run(turn_history)),
+                        Err(err) => Err(ProviderError::Transport(format!("turn runtime: {err}"))),
+                    };
+                    // The receiver is dropped on cancel; a failed send is the expected, silent path.
+                    let _ = done_tx.send(result);
+                });
+
+                turn_active.store(true, std::sync::atomic::Ordering::Relaxed);
+                let outcome = loop {
+                    tokio::select! {
+                        finished = done_rx.recv() => break finished,
+                        ev = rx.recv() => match ev {
+                            Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => break None,
+                            // Other input while a turn runs is ignored (no queueing yet).
+                            Some(_) => {}
+                        },
+                    }
+                };
+                turn_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                match outcome {
+                    None => {
+                        // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
+                        // dropped. The user's prompt stays in the transcript — it was rendered above
+                        // and recorded via `record_prompt` — and a clearly-marked cancelled turn is
+                        // appended, so the transcript is neither silently discarded (the old
+                        // `history.truncate(start)`) nor left half-rendered. Committing the marker to
+                        // BOTH `history` and the session keeps the live view and a `--continue`
+                        // replay identical, and keeps the wire history role-alternating (the prompt
+                        // is answered — by a cancellation — rather than left as a dangling user turn
+                        // the next prompt would silently merge into).
+                        let cancelled = Message {
+                            role: Role::Assistant,
+                            content: vec![ContentBlock::Text {
+                                text: CANCELLED_TURN.to_string(),
+                            }],
+                        };
+                        ui.emit(UiEvent::AssistantTextDelta {
+                            turn,
+                            text: CANCELLED_TURN.to_string(),
+                        })
+                        .await;
+                        ui.emit(UiEvent::AssistantTextDone { turn }).await;
+                        ui.emit(UiEvent::TurnFinished {
+                            turn,
+                            stop_reason: StopReason::Interrupted,
+                        })
+                        .await;
+                        history.push(cancelled.clone());
+                        if let Some(session) = session.as_mut() {
+                            if let Err(err) = session.record_message(&cancelled) {
+                                eprintln!("error: session: {err}");
+                            }
+                            if let Err(err) = session.record_last_prompt(&text) {
+                                eprintln!("error: session: {err}");
+                            }
+                        }
+                    }
+                    Some(Ok(result)) => {
                         if let Some(session) = session.as_mut() {
                             for message in &result.messages[start + 1..] {
                                 if let Err(err) = session.record_message(message) {
@@ -505,7 +648,7 @@ pub async fn run_interactive(
                         .await;
                         history = result.messages;
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
                         eprintln!("error: provider: {err}");
                         ui.emit(UiEvent::Error {
                             message: format!("provider: {err}"),
@@ -519,9 +662,17 @@ pub async fn run_interactive(
                     }
                 }
             }
-            // The reader only emits `Quit` (EOF/error). `Interrupt` has no observed binding
-            // (#77 holds it) and is not produced; treat it as a no-op.
-            InputEvent::Interrupt => {}
+            // An `Interrupt` while the composer is IDLE is the first press of the Ctrl-C
+            // double-press (§9.5). `Esc` is suppressed by the reader on an idle composer (it only
+            // interrupts a streaming turn), and the reader emits `Quit` on the second Ctrl-C press
+            // within the window — so this arm is Ctrl-C's first press: HINT, do not exit.
+            InputEvent::Interrupt => {
+                ui.emit(UiEvent::Notice {
+                    level: jack_tui::NoticeLevel::Info,
+                    message: "Press Ctrl-C again to exit".into(),
+                })
+                .await;
+            }
             InputEvent::Quit => break,
         }
     }
@@ -621,18 +772,55 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
     }
 }
 
+/// Translate a crossterm key event to the pure keymap's [`Key`] (#77), so the key reader consults
+/// the same map this crate documents. Keys the map does not bind — ordinary text, scroll keys,
+/// `Backspace` — return `None` and are handled raw by the caller.
+fn to_keymap_key(
+    code: crossterm::event::KeyCode,
+    mods: crossterm::event::KeyModifiers,
+) -> Option<Key> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let shift = mods.contains(KeyModifiers::SHIFT);
+    match code {
+        KeyCode::Enter => Some(Key::Enter),
+        KeyCode::Esc => Some(Key::Esc),
+        KeyCode::BackTab => Some(Key::ShiftTab),
+        KeyCode::Tab if shift => Some(Key::ShiftTab),
+        KeyCode::Tab => Some(Key::Tab),
+        KeyCode::Char('c') if ctrl => Some(Key::CtrlC),
+        KeyCode::Char('d') if ctrl => Some(Key::CtrlD),
+        KeyCode::Char('q') if ctrl => Some(Key::CtrlQ),
+        KeyCode::Char('t') if ctrl => Some(Key::CtrlT),
+        KeyCode::Char('e') if ctrl => Some(Key::CtrlE),
+        _ => None,
+    }
+}
+
 /// Read terminal keys on a blocking thread, translating them into [`InputEvent`]s.
 ///
 /// The composer is line-edited here — printable keys append, `Backspace` deletes, `Enter`
-/// submits (the one composer binding pinned, spec §6). Every edit is echoed through `on_edit`
-/// so the renderer redraws the composer line (#132): without this the user types blind.
-/// `Ctrl-C` is Jack's own process escape, not a reproduced reference binding (its binding was
-/// not observed; `#77` holds it). A read error (terminal gone) ends the session.
+/// submits (the one composer binding pinned by observation, spec §6). Every edit is echoed through
+/// `on_edit` so the renderer redraws the composer line (#132): without this the user types blind.
 ///
-/// Raw mode is owned by [`Screen`] (enabled before this thread starts, restored on exit incl.
-/// signals); this thread must not toggle it, or the restore races process exit.
+/// Interrupt and exit follow the operator-specified map in [`jack_tui::composer_key`]
+/// (`docs/TUI_ARCHITECTURE_SPEC.md` §9.5/§10): the pure keymap is the authority on what each key
+/// *means*, while the policy this loop owns is the timing and the empty-composer condition —
+/// - `Esc` and `Ctrl-C` are the **interrupt** intent. `Esc` fires only while a turn streams
+///   (`turn_active`), matching §9.5 "Esc while streaming aborts"; on an idle composer it is a
+///   no-op. `Ctrl-C` is a **double-press**: the first press interrupts a running turn, or — on an
+///   idle composer — is forwarded as `Interrupt` so the driver can show the hint; a second press
+///   within [`CTRL_C_EXIT_WINDOW`] exits.
+/// - `Ctrl-D` is the **exit** intent but **only on an empty composer** (§9.5); on a non-empty
+///   composer it is not a quit. `Ctrl-Q` is an unconditional exit. The exit keys, `/quit`, and the
+///   `Ctrl-C` double-press all resolve to the one `InputEvent::Quit`.
+///
+/// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
+/// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
+/// restore races process exit.
 fn spawn_key_reader<F, M>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
+    turn_active: Arc<std::sync::atomic::AtomicBool>,
     on_edit: F,
     on_mouse: M,
 ) where
@@ -643,6 +831,8 @@ fn spawn_key_reader<F, M>(
 
     std::thread::spawn(move || {
         let mut line = String::new();
+        // The Ctrl-C double-press window (§9.5): a second press within `CTRL_C_EXIT_WINDOW` exits.
+        let mut last_ctrl_c: Option<std::time::Instant> = None;
         loop {
             match crossterm::event::read() {
                 Ok(Event::Key(key)) => {
@@ -650,34 +840,78 @@ fn spawn_key_reader<F, M>(
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
-                    match key.code {
-                        KeyCode::Enter => {
+                    // The pure keymap (#77) is the authority on the interrupt/exit keys; the
+                    // timing/policy for each intent lives in the arms below.
+                    match to_keymap_key(key.code, key.modifiers) {
+                        Some(Key::Enter) => {
                             let text = std::mem::take(&mut line);
                             on_edit(String::new()); // clear the composer on submit
                             if tx.send(InputEvent::Submit { text }).is_err() {
                                 break;
                             }
                         }
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        Some(Key::CtrlC) => {
+                            let now = std::time::Instant::now();
+                            let is_double = last_ctrl_c
+                                .is_some_and(|t| now.duration_since(t) < CTRL_C_EXIT_WINDOW);
+                            last_ctrl_c = Some(now);
+                            if is_double {
+                                let _ = tx.send(InputEvent::Quit);
+                                break;
+                            }
+                            // First press: interrupt a running turn, or hand the idle driver an
+                            // `Interrupt` to turn into the "Press Ctrl-C again to exit" hint.
+                            let _ = tx.send(InputEvent::Interrupt);
+                        }
+                        Some(Key::Esc) => {
+                            // §9.5: Esc aborts only a STREAMING turn; idle it is a no-op.
+                            if turn_active.load(std::sync::atomic::Ordering::Relaxed) {
+                                let _ = tx.send(InputEvent::Interrupt);
+                            }
+                        }
+                        Some(Key::CtrlD) => {
+                            // §9.5: Ctrl-D exits only an EMPTY composer.
+                            if line.is_empty() {
+                                let _ = tx.send(InputEvent::Quit);
+                                break;
+                            }
+                        }
+                        Some(Key::CtrlQ) => {
                             let _ = tx.send(InputEvent::Quit);
                             break;
                         }
-                        KeyCode::Char(c) => {
-                            line.push(c);
-                            on_edit(line.clone());
-                        }
-                        KeyCode::Backspace => {
-                            line.pop();
-                            on_edit(line.clone());
-                        }
-                        _ => {}
+                        // Mapped keys that are not composer bindings (Tab/ShiftTab, the dialog's
+                        // Ctrl-E, the onboarding Ctrl-T) do nothing in the composer.
+                        Some(Key::Tab | Key::ShiftTab | Key::CtrlT | Key::CtrlE) => {}
+                        // Not a mapped key: ordinary text, editing, and keyboard scrollback.
+                        None => match key.code {
+                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                line.push(c);
+                                on_edit(line.clone());
+                            }
+                            KeyCode::Backspace => {
+                                line.pop();
+                                on_edit(line.clone());
+                            }
+                            // Keyboard scrollback (#202): mouse reporting is OFF by default (the
+                            // operator's ruling — any reporting steals drag-select), so the wheel is
+                            // replaced by keys that work everywhere. PgUp/PgDn and shift+↑/↓ scroll
+                            // the transcript; they reuse the same scroll hint the wheel used to send.
+                            KeyCode::PageUp => on_mouse(MouseHint::ScrollUp),
+                            KeyCode::PageDown => on_mouse(MouseHint::ScrollDown),
+                            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                                on_mouse(MouseHint::ScrollUp);
+                            }
+                            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                                on_mouse(MouseHint::ScrollDown);
+                            }
+                            _ => {}
+                        },
                     }
                 }
-                // Mouse (#200): the wheel scrolls the transcript, a left click moves the composer
-                // caret. Jack enables mouse *reporting* without motion tracking (1000 + 1006), so
-                // these arrive while the terminal still owns drag-selection — the operator keeps
-                // his drag-select, which is the whole of #200. Reporting is on only when stdout is
-                // a tty (see [`Screen`]).
+                // Mouse: with reporting OFF by default (#202) no mouse event arrives, so this arm
+                // is inert in the shipped default — kept for an explicit opt-in that would re-enable
+                // the wheel, at the cost its help text must state.
                 Ok(Event::Mouse(m)) => {
                     use crossterm::event::{MouseButton, MouseEventKind};
                     match m.kind {

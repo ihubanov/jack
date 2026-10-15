@@ -68,7 +68,8 @@ pub struct SessionInit {
     /// Permission mode (reference shows `"bypassPermissions"`).
     #[serde(rename = "permissionMode")]
     pub permission_mode: String,
-    /// Slash-command names, or `None` if slash-command dispatch is absent (#134).
+    /// Slash-command names — `Some(..)` since #213, when `run_interactive` began intercepting them.
+    /// `None` would mean dispatch is absent; the former honest `None` is now untrue.
     pub slash_commands: Option<Vec<String>>,
     /// API-key source (reference shows `"none"`).
     #[serde(rename = "apiKeySource")]

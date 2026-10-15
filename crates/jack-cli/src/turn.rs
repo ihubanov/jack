@@ -758,7 +758,16 @@ fn emit_turn(
     init.tools = Some(prep.tool_names.clone());
     init.mcp_servers = Some(Vec::new());
     init.skills = Some(Vec::new());
-    // init.slash_commands / init.agents / init.plugins remain None — genuinely ABSENT.
+    // #213: slash dispatch now EXISTS, so the former `None` ("genuinely ABSENT") is no longer true —
+    // report the REAL table (the commands `run_interactive` intercepts). Growing it means
+    // implementing the command first.
+    init.slash_commands = Some(
+        ["/help", "/effort", "/quit", "/exit"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    );
+    // init.agents / init.plugins remain None — genuinely ABSENT.
     init.permission_mode = permission_mode.to_string();
     init.uuid = next_event_id(seq);
     if let Ok(line) = stream_json::system_init(&init) {

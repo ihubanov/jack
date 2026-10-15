@@ -1,10 +1,11 @@
-//! Keybindings (issue #77) — the **observed** key → intent map.
+//! Keybindings (issue #77) — the key → intent map.
 //!
-//! ## What is observed, and what is held
+//! ## What is observed, and what is operator-specified
 //!
-//! `docs/spec/tui/interactive.md` §6 is explicit that the keybindings are only **partially**
-//! observed. This module reproduces exactly the keys that were seen, and returns `None` for
-//! the rest rather than guessing:
+//! `docs/spec/tui/interactive.md` §6 pins the bindings that were **observed**; those are reproduced
+//! verbatim. The interrupt/exit keys are **not** in that observed set — they are pinned instead by
+//! `docs/TUI_ARCHITECTURE_SPEC.md` **§9.5** (interrupt `Esc`, exit `Ctrl-C`×2 / `Ctrl-D`) and **§10**
+//! (the action-table defaults), which is an **operator-specified** source, not a guess.
 //!
 //! **Observed** (§6, plus the PTY capture that established the composer):
 //! - On the **permission dialog** (§5/§5.1 footer): `Esc` = cancel, `Tab` = amend,
@@ -14,9 +15,17 @@
 //! - The **composer**: `Enter` submits the typed prompt (established by the capture — a single
 //!   `\r` submitted it; see the provenance row for #77).
 //!
-//! **Held — not observed** (§6 does not pin them): `Ctrl-C` interrupt and a quit key. `#77`'s
-//! title names them, but no observation established their binding, so they are **not invented**
-//! here — [`Key::CtrlC`] and [`Key::CtrlQ`] map to `None` with a note.
+//! **Operator-specified** (`docs/TUI_ARCHITECTURE_SPEC.md` §9.5, §10):
+//! - `Esc` (`app:cancelOrBack`/`app:interrupt`) — while a turn streams it aborts the in-flight
+//!   turn (§9.5); the same intent as `Ctrl-C`'s interrupt.
+//! - `Ctrl-C` (`app:interrupt`, §10 table) — interrupts a running turn; on an idle composer it is
+//!   the **double-press to exit** (§9.5): first press hints, a second within ~800 ms exits.
+//! - `Ctrl-D` (`app:exit`, §10 table) — exits on an **empty** composer only (§9.5).
+//! - `Ctrl-Q` — a quit key; it resolves to the **same** exit intent as `/quit`, `Ctrl-D` and the
+//!   `Ctrl-C` double-press (§10: one action table, one exit).
+//!
+//! There is **no** longer a "held / not invented" arm: the binding exists and is pinned. Do not
+//! re-add a comment claiming these keys were unobserved next to a binding that now exists.
 //!
 //! The module is pure: it depends on nothing but `std`, so it is compiled and tested in the
 //! default build (no `tui` feature needed).
@@ -36,9 +45,11 @@ pub enum Key {
     CtrlT,
     /// Ctrl+E — "explain" on the plain-Bash dialog footer.
     CtrlE,
-    /// Ctrl+C — **binding not observed** (see module docs); maps to `None`.
+    /// Ctrl+C — interrupt a running turn (§9.5/§10); double-press to exit on an idle composer.
     CtrlC,
-    /// Ctrl+Q — **binding not observed**; maps to `None`.
+    /// Ctrl+D — exit on an empty composer (§9.5/§10).
+    CtrlD,
+    /// Ctrl+Q — a quit key; the same exit intent as `/quit` (§10 action table).
     CtrlQ,
 }
 
@@ -62,6 +73,11 @@ pub enum DialogKey {
 pub enum ComposerKey {
     /// `Enter` — submit the typed prompt.
     Submit,
+    /// `Esc` / `Ctrl-C` — interrupt the running turn (§9.5); on an idle composer `Ctrl-C` is the
+    /// double-press-to-exit hint, and `Esc` is `app:cancelOrBack` (§10).
+    Interrupt,
+    /// `Ctrl-D` / `Ctrl-Q` — the exit intent (§9.5/§10); `Ctrl-D` only on an empty composer.
+    Exit,
 }
 
 /// Map a key to its **permission-dialog** intent (spec §6), or `None` if the key is not a
@@ -74,20 +90,23 @@ pub fn dialog_key(key: Key) -> Option<DialogKey> {
         Key::Tab => Some(DialogKey::Amend),
         Key::ShiftTab => Some(DialogKey::AllowAlways),
         Key::CtrlE => Some(DialogKey::Explain),
-        // Not dialog bindings — and Ctrl-C/Ctrl-Q are held (unobserved), not invented.
-        Key::CtrlT | Key::CtrlC | Key::CtrlQ => None,
+        // Not dialog bindings — the interrupt/exit keys (§9.5/§10) are composer/global, not dialog.
+        Key::CtrlT | Key::CtrlC | Key::CtrlD | Key::CtrlQ => None,
     }
 }
 
 /// Map a key to its **composer** intent, or `None` if it is not a composer binding.
 ///
-/// Only `Enter`-to-submit was observed; every other key (`Ctrl-C` interrupt, a quit key) is
-/// **held** — it returns `None` rather than an invented binding.
+/// `Enter` submits; `Esc`/`Ctrl-C` interrupt (§9.5); `Ctrl-D`/`Ctrl-Q` are the exit intent
+/// (§9.5/§10). The **double-press** timing around `Ctrl-C` and the "empty composer" condition on
+/// `Ctrl-D` are policy applied by the UI loop — this map is pure.
 #[must_use]
 pub fn composer_key(key: Key) -> Option<ComposerKey> {
     match key {
         Key::Enter => Some(ComposerKey::Submit),
-        _ => None,
+        Key::Esc | Key::CtrlC => Some(ComposerKey::Interrupt),
+        Key::CtrlD | Key::CtrlQ => Some(ComposerKey::Exit),
+        Key::Tab | Key::ShiftTab | Key::CtrlT | Key::CtrlE => None,
     }
 }
 
@@ -121,13 +140,19 @@ mod tests {
         assert!(!toggles_theme(Key::Enter));
     }
 
-    /// Held bindings: Ctrl-C interrupt and Ctrl-Q quit were **not** observed, so they map to
-    /// nothing (no invented binding).
+    /// The interrupt/exit bindings are **operator-specified** (`TUI_ARCHITECTURE_SPEC` §9.5/§10),
+    /// not unobserved: `Esc`/`Ctrl-C` interrupt, `Ctrl-D`/`Ctrl-Q` exit. This replaces the old
+    /// `unobserved_bindings_are_held_not_invented` test, which asserted those keys mapped to
+    /// `None` — true only while the binding was believed unobserved.
     #[test]
-    fn unobserved_bindings_are_held_not_invented() {
+    fn operator_specified_interrupt_and_exit_bindings_are_mapped() {
+        assert_eq!(composer_key(Key::Esc), Some(ComposerKey::Interrupt));
+        assert_eq!(composer_key(Key::CtrlC), Some(ComposerKey::Interrupt));
+        assert_eq!(composer_key(Key::CtrlD), Some(ComposerKey::Exit));
+        assert_eq!(composer_key(Key::CtrlQ), Some(ComposerKey::Exit));
+        // They are composer/global bindings, never dialog ones.
         assert_eq!(dialog_key(Key::CtrlC), None);
+        assert_eq!(dialog_key(Key::CtrlD), None);
         assert_eq!(dialog_key(Key::CtrlQ), None);
-        assert_eq!(composer_key(Key::CtrlC), None);
-        assert_eq!(composer_key(Key::CtrlQ), None);
     }
 }
