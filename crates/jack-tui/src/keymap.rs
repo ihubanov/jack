@@ -110,6 +110,29 @@ pub fn composer_key(key: Key) -> Option<ComposerKey> {
     }
 }
 
+/// The composer's live key bindings as `(hint, what it does)` — the **single table** the idle
+/// status row derives its hints from, so a hint can never advertise a key that does nothing (T-50;
+/// the #145 defect class, where the footer named a control that was never wired).
+///
+/// Keep in step with the composer match in `spawn_key_reader` — that is the point of one table.
+pub const COMPOSER_HINTS: &[(&str, &str)] = &[
+    ("\u{2191}\u{2193}", "scroll"),
+    ("/", "cmds"),
+    ("\u{21e5}", "complete"),
+    ("^C", "cancel"),
+    ("^D", "exit"),
+];
+
+/// The idle status-row hint line, derived from [`COMPOSER_HINTS`].
+#[must_use]
+pub fn composer_hints() -> String {
+    COMPOSER_HINTS
+        .iter()
+        .map(|(key, what)| format!("{key} {what}"))
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
 /// The onboarding syntax-theme toggle (§2): `ctrl+t`. Returns `true` for that key.
 #[must_use]
 pub fn toggles_theme(key: Key) -> bool {
