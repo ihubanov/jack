@@ -143,20 +143,23 @@ CASES = {
             "temperature": 0,
         },
     },
-    # 6. streamed turn requesting per-token logprobs (#208 judge input). Records the exact
-    #    request fields (logprobs / top_logprobs) and how the logprobs arrive on the SSE wire.
-    "logprobs-stream": {
-        "stream": True,
+    # 6. NON-streaming logprobs turn — the #208 judge input. `max_tokens:1` forces exactly one
+    #    sampled token (the constraint BINDS if `finish_reason` is "length"), and `logprobs` +
+    #    `top_logprobs` make the server return the per-token logprob array a calibrated judge reads
+    #    a probability from (`choices[0].logprobs.content`). Non-streaming so the array arrives as
+    #    one intact JSON body, not SSE deltas.
+    "logprobs": {
+        "stream": False,
         "body": {
             "model": "local-model",
             "messages": [
-                {"role": "user", "content": "Say hello in one short sentence."},
+                {"role": "user", "content": "Answer with one word: yes or no"},
             ],
-            "stream": True,
-            "max_tokens": 16,
+            "stream": False,
+            "max_tokens": 1,
             "temperature": 0,
             "logprobs": True,
-            "top_logprobs": 3,
+            "top_logprobs": 5,
         },
     },
 }
@@ -285,7 +288,7 @@ def main():
     ap.add_argument("--proxy-port", type=int, default=8789)
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 2)
-    ap.add_argument("--cases", default="plain-stream,plain-nonstream,tool-one,tool-two,token-ceiling,logprobs-stream")
+    ap.add_argument("--cases", default="plain-stream,plain-nonstream,tool-one,tool-two,token-ceiling,logprobs")
     ap.add_argument("--tool-choice-override", default="")
     args = ap.parse_args()
 
