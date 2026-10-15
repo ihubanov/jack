@@ -53,6 +53,10 @@ mod hooks;
 mod http;
 mod request;
 mod response;
+// The SAGE memory-WRITE result classifier (#210, H-57) — ported from the operator's
+// `memory-orchestration/sageSubmitClassify.ts`. The write ROUTE is not wired yet; this is the half
+// the spec says a naive port gets wrong, and it is asserted independently of the wire.
+mod submit_class;
 mod wire;
 
 pub use client::{SageClient, SageError, SageTransport};
@@ -63,6 +67,9 @@ pub use request::{
 };
 pub use response::{
     MemoryRecord, RecallEnvelope, RecallOutcome, RecallStatus, StagedRecord, MEMORY_SENTINEL,
+};
+pub use submit_class::{
+    action_for, classify_submit, SubmitAction, SubmitClass, HELD_ATTEMPTS, HELD_DELAY_MS,
 };
 pub use wire::{
     signed_message, EmbedRequest, EmbedResponse, HttpSageConfig, HttpSageTransport,
