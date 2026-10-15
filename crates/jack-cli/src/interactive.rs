@@ -453,6 +453,48 @@ pub async fn run_interactive(
                 if text.trim().is_empty() {
                     continue;
                 }
+                // #171 / #202 defect 3: INTERCEPT a leading `/word` BEFORE the model sees it. An
+                // unimplemented slash command is not inert — sent to the model it is SIMULATED,
+                // convincingly (`/quit` made the model role-play ending the session while the
+                // session continued). Jack answers here, so the model is never in a position to
+                // impersonate a command; `/help` and `/effort` are the operator's asks.
+                if let Some(cmd) = text.trim_start().strip_prefix('/') {
+                    let word = cmd.split_whitespace().next().unwrap_or("");
+                    let reply = match word {
+                        "quit" | "exit" => {
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Info,
+                                message: "exiting".into(),
+                            })
+                            .await;
+                            break;
+                        }
+                        "help" => Some(
+                            "/help — implemented: /help, /effort, /quit. Anything else is sent to \
+                             the model as text; no other slash command is built yet."
+                                .to_string(),
+                        ),
+                        "effort" => Some(format!("effort: {effort}")),
+                        _ => {
+                            ui.emit(UiEvent::Error {
+                                message: format!(
+                                    "/{word} is not implemented — press Ctrl-C to exit (Ctrl-C also \
+                                     cancels a running turn)"
+                                ),
+                            })
+                            .await;
+                            None
+                        }
+                    };
+                    if let Some(message) = reply {
+                        ui.emit(UiEvent::Notice {
+                            level: jack_tui::NoticeLevel::Info,
+                            message,
+                        })
+                        .await;
+                    }
+                    continue;
+                }
                 turn += 1;
                 ui.emit(UiEvent::TurnStarted { turn }).await;
                 // Render the user's own turn before the reply (#145): without this the transcript
@@ -475,8 +517,40 @@ pub async fn run_interactive(
                     }
                 }
 
-                match agent.run(history.clone()).await {
-                    Ok(result) => {
+                // #202 defect 2: run the turn so input KEEPS BEING READ — select the turn future
+                // against the input channel. In raw mode the terminal generates no SIGINT (ISIG is
+                // off), so Ctrl-C arrives as a key event; if the loop blocks inside `agent.run`,
+                // nothing reads it and a slow or hung model call freezes the session unkillably.
+                // Selecting here lets Ctrl-C/Quit CANCEL the in-flight turn and return to the
+                // composer (dropping the future is the cancel).
+                let run = agent.run(history.clone());
+                tokio::pin!(run);
+                let outcome = loop {
+                    tokio::select! {
+                        r = &mut run => break Some(r),
+                        ev = rx.recv() => match ev {
+                            Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => break None,
+                            // Other input while a turn runs is ignored (no queueing yet).
+                            Some(_) => {}
+                        },
+                    }
+                };
+                match outcome {
+                    None => {
+                        ui.emit(UiEvent::Notice {
+                            level: jack_tui::NoticeLevel::Warn,
+                            message: "turn cancelled".into(),
+                        })
+                        .await;
+                        ui.emit(UiEvent::TurnFinished {
+                            turn,
+                            stop_reason: StopReason::Interrupted,
+                        })
+                        .await;
+                        // Drop the cancelled prompt from history so it is not replayed.
+                        history.truncate(start);
+                    }
+                    Some(Ok(result)) => {
                         if let Some(session) = session.as_mut() {
                             for message in &result.messages[start + 1..] {
                                 if let Err(err) = session.record_message(message) {
@@ -495,7 +569,7 @@ pub async fn run_interactive(
                         .await;
                         history = result.messages;
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
                         eprintln!("error: provider: {err}");
                         ui.emit(UiEvent::Error {
                             message: format!("provider: {err}"),
