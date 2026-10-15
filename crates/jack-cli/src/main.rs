@@ -374,7 +374,7 @@ struct Cli {
     // --- #155 bucket A: ACCEPT-AND-IGNORE flags. Each parses and does NOTHING; ignoring is the
     // correct behaviour for a local-gateway build, and the reason is on each line. They are read
     // once in `acknowledge_noop_flags` (their entire behaviour) so no dead-code lint hides them. ---
-    /// Accepted and ignored: no Claude-in-Chrome bridge ships in this build (#155 A).
+    /// Accepted and ignored: this build ships no browser bridge (#155 A).
     #[arg(long = "chrome", action = ArgAction::SetTrue)]
     chrome: bool,
     /// Accepted and ignored: the negation of `--chrome`, which Jack never implements (#155 A).
@@ -383,7 +383,7 @@ struct Cli {
     /// Accepted and ignored: Jack ships no vendor IDE extension to auto-connect to (#155 A).
     #[arg(long = "ide", action = ArgAction::SetTrue)]
     ide: bool,
-    /// Accepted and ignored: Jack does not drive iTerm2/tmux panes (#155 A).
+    /// Accepted and ignored: Jack drives no terminal-emulator panes (#155 A).
     #[arg(long = "tmux", action = ArgAction::SetTrue)]
     tmux: bool,
     /// Accepted and ignored: PR-linked sessions are a hosted-service feature Jack does not have
@@ -937,7 +937,7 @@ fn system_override(cli: &Cli) -> Option<String> {
 
 /// The four effort levels the pinned reference's `--effort` accepts (#167), read from its captured
 /// `--help` (`conformance/fixtures/core/cli-help.txt`): `(low, medium, high, max)`. `xhigh` is
-/// accepted by newer Claude Code builds but **not** by the pinned reference, so it is rejected.
+/// accepted by newer reference builds but **not** by the pinned reference, so it is rejected.
 const EFFORT_LEVELS: [&str; 4] = ["low", "medium", "high", "max"];
 
 /// The reference's default effort level when `--effort` is absent (`high`; observed on the wire as
