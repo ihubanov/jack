@@ -1212,9 +1212,13 @@ fn gate15_text_tool_text_render_in_order() {
         sess.grid_text()
     );
     let rows = sess.grid_rows();
-    let first = rows.iter().position(|l| l.contains("jack \u{25b8}FIRSTMARK_AAA"));
+    let first = rows
+        .iter()
+        .position(|l| l.contains("jack \u{25b8}FIRSTMARK_AAA"));
     let tool = rows.iter().position(|l| l.contains("jack \u{25b8} Bash"));
-    let last = rows.iter().position(|l| l.contains("jack \u{25b8}FINALMARK_BBB"));
+    let last = rows
+        .iter()
+        .position(|l| l.contains("jack \u{25b8}FINALMARK_BBB"));
     assert!(
         first.is_some() && tool.is_some() && last.is_some(),
         "the three blocks are not all present (first {first:?}, tool {tool:?}, final {last:?}):\n{}",

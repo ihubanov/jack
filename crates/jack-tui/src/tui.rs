@@ -469,10 +469,7 @@ impl<B: Backend> TuiUi<B> {
             // The header (#190), dimmed chrome. Empty → a blank row (harmless).
             let header = self.header.lock().unwrap().clone();
             f.render_widget(
-                Paragraph::new(Span::styled(
-                    header,
-                    Style::default().fg(Color::DarkGray),
-                )),
+                Paragraph::new(Span::styled(header, Style::default().fg(Color::DarkGray))),
                 chunks[0],
             );
             // The transcript is a **top rule only** (#173), never a box. `Block::bordered()` drew
@@ -985,7 +982,9 @@ mod tests {
         let text = frame(&ui);
         let lines: Vec<&str> = text.lines().collect();
         let user = lines.iter().position(|l| l.contains("you \u{25b8} MARKER"));
-        let reply = lines.iter().position(|l| l.contains("jack \u{25b8} MARKER"));
+        let reply = lines
+            .iter()
+            .position(|l| l.contains("jack \u{25b8} MARKER"));
         assert!(
             user.is_some(),
             "the user's turn needs its own attribution: \n{text}"
