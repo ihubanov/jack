@@ -182,3 +182,32 @@ fn dump_session_resolves_slug_and_newest_transcript() {
         .ends_with("11111111-1111-1111-1111-111111111111.jsonl"));
     assert_eq!(parsed["cwd"], cwd.to_string_lossy().as_ref());
 }
+
+#[test]
+fn dump_tools_reports_the_launchers_the_turn_advertises() {
+    // #216: `--dump-tools` built its own list from `jack_tools::default_set()` and so omitted the
+    // two cli-level launchers the live turn appends afterwards — `SendMessage` (#104) and `Agent`
+    // (#181). The command that exists to report the model's surface misreported it (13 vs 15).
+    // The dump path and the turn now share one builder, and this test fails if they ever diverge
+    // again: it asserts the SHIPPED binary's surface, not the builder in isolation.
+    let s = Scratch::new("tools");
+    let (code, stdout, stderr) = s.jack(&["--dump-tools", "--json"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let names: Vec<&str> = parsed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    // Non-vacuous: an empty surface must not pass the presence checks below by default.
+    assert!(!names.is_empty(), "surface was empty");
+    assert!(
+        names.contains(&"Agent"),
+        "`Agent` (#181) missing from --dump-tools: {names:?}"
+    );
+    assert!(
+        names.contains(&"SendMessage"),
+        "`SendMessage` (#104) missing from --dump-tools: {names:?}"
+    );
+}

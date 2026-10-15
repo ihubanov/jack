@@ -655,14 +655,16 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
     set.disallow(&crate::toolsel::denied_names(disallowed));
-    let defs: Vec<Value> = set
-        .names()
-        .filter_map(|name| set.get(name))
-        .map(|tool| {
+    // #216: build the list through the SAME function the live turn advertises, so `--dump-tools`
+    // reports the exact surface the model is given — including the cli-level `SendMessage` (#104)
+    // and `Agent` (#181) launchers, which live outside `jack_tools` and were silently omitted here.
+    let defs: Vec<Value> = crate::turn::advertised_tool_definitions(&set)
+        .into_iter()
+        .map(|def| {
             json!({
-                "name": tool.name(),
-                "description": tool.description(),
-                "input_schema": tool.schema(),
+                "name": def.name,
+                "description": def.description,
+                "input_schema": def.input_schema,
             })
         })
         .collect();
