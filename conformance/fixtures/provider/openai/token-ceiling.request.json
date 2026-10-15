@@ -1,0 +1,13 @@
+{
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "headers": {
+    "Host": "127.0.0.1:8789",
+    "Accept-Encoding": "identity",
+    "Content-Length": "194",
+    "Content-Type": "application/json",
+    "Authorization": "<redacted>",
+    "Accept": "text/event-stream"
+  },
+  "body": "{\"model\":\"local-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a very long, detailed story about a dragon, with many paragraphs. Do not stop.\"}],\"stream\":true,\"max_tokens\":6,\"temperature\":0}"
+}

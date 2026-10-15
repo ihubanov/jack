@@ -14,9 +14,9 @@ See `vintage.json` for the full record. Summary:
 | server | `llama.cpp` **`llama-server`** — `version: 0.6.0-dev (build 11617, commit 14310190c)` |
 | model | **Qwen2.5-0.5B-Instruct Q4_K_M**, 491,400,032 B, sha256 `74a4da8c…a9db` |
 | endpoint | `POST /v1/chat/completions` (the OpenAI shape, not `/v1/messages`) |
-| observed at | `2026-10-14T17:59:31Z` |
+| observed at | `2026-10-15T04:06:24Z` |
 
-## Captured in this MR (4 of 6)
+## Captured (6 of 6)
 
 | case | what it exercises |
 |---|---|
@@ -24,18 +24,21 @@ See `vintage.json` for the full record. Summary:
 | `plain-nonstream` | the same turn with `stream:false` |
 | `tool-one` | one function call (`tool_choice:"auto"`), streamed `tool_calls` fragments |
 | `tool-two` | **two** tool calls in one assistant message (index 0+1, distinct ids) |
+| `token-ceiling` | `max_tokens:6` **binds** — the final SSE chunk carries `finish_reason:"length"` |
+| `logprobs` | non-streaming `max_tokens:1` + `logprobs`/`top_logprobs` — the **#208 judge input** |
 
-## NOT captured here — named, not glossed (2 of 6)
+### The two that were owed (now captured, with the evidence)
 
-- **`token-ceiling`** — the instrument has the case, but the run **did not reach the ceiling**
-  (`vintage.json` records `finish_length: false`; the model emitted EOS → `finish_reason:"stop"`).
-  A "ceiling" fixture that does not demonstrate a ceiling is not evidence, so it is **excluded** and
-  owed on a re-run (`max_tokens:6` + a long prompt is already wired in the instrument).
-- **`logprobs` / `top_logprobs`** — the instrument has the case (it is **#208's judge input** and
-  therefore the priority one) but the run has not produced it yet. Owed on a re-run.
-
-Both are blocked on the capture job's queue — not on the instrument. When the re-run lands, the two
-cases are added to this directory in a follow-up commit on the same MR.
+- **`token-ceiling`** — an earlier attempt did not reach the ceiling (the model EOS'd → `"stop"`).
+  This capture reaches it: `token-ceiling.response.http` has exactly one `finish_reason`, and it is
+  `"length"` (the final chunk, `predicted_n:6`). A ceiling that EOS'd normally would not be evidence;
+  this one names the ceiling.
+- **`logprobs`** — the OpenAI-shaped judge contract: `stream:false`, `max_tokens:1`, `logprobs:true`,
+  `top_logprobs:5`, `temperature:0`. The response is a single JSON body with
+  `finish_reason:"length"` and the logprob array **intact** at `choices[0].logprobs.content[0]`:
+  the sampled token `Yes` at `logprob:-0.0416`, plus a 5-entry `top_logprobs` (`Yes`, `yes`, `No`,
+  `Sure`, `no` with their logprobs). That is what a calibrated judge reads a probability from
+  (`P(token)=exp(logprob)`), and it confirms `max_tokens:1` bound (`usage.completion_tokens:1`).
 
 ## The job
 
