@@ -44,7 +44,8 @@ pub use agents::{
     agent_tool_definition, subagent_definition, subagent_system_prompt, subagent_trailer,
     AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory, Isolation,
     ModelChoice, PermissionMode, SubagentDefinition, SubagentRunner, SubagentSpawner, SubagentSpec,
-    SubagentSpecError, ToolAllowlist, FALLBACK_SUBAGENT_PROMPT,
+    SubagentSpecError, ToolAllowlist, FALLBACK_SUBAGENT_PROMPT, VERIFICATION_SUBAGENT_PROMPT,
+    VERIFICATION_WHEN_TO_USE,
 };
 pub use stop::{StopCondition, TurnOutcome};
 pub use team::{

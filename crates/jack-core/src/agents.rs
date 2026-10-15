@@ -172,8 +172,9 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
             "Glob".into(),
             "Grep".into(),
         ]),
-        // Explore and Plan share the same exclusion set in the observed description.
-        Some("Explore") | Some("Plan") => ToolAllowlist::AllExcept(vec![
+        // Explore, Plan and verification share the same exclusion set in the observed
+        // description: read-only agents that may not edit, write, spawn, or exit a plan.
+        Some("Explore") | Some("Plan") | Some("verification") => ToolAllowlist::AllExcept(vec![
             "Agent".into(),
             "ExitPlanMode".into(),
             "Edit".into(),
@@ -246,11 +247,116 @@ pub const FALLBACK_SUBAGENT_PROMPT: &str =
      leave it half-done. When you are done, reply with a concise report of what you did and what \
      you found; the caller relays it onward, so give the essentials and only the essentials.";
 
+/// The when-to-use text for the `verification` type, shown to the lead (P-26).
+pub const VERIFICATION_WHEN_TO_USE: &str =
+    "an adversarial verification agent — invoke it after non-trivial implementation (three or more \
+     file edits, backend/API or infrastructure changes) to independently try to break the result \
+     before you report completion; pass the original task, the files changed, and the approach";
+
+/// The `verification` sub-agent's own system prompt (P-26), the highest-value row in the register.
+///
+/// Jack's own text, written from the §6 checklist. Its load-bearing contract: it exists to **break**
+/// the work, not confirm it; it may not modify the project; every check carries the command and its
+/// real output; and it ends with a parseable `VERDICT: PASS|FAIL|PARTIAL`.
+pub const VERIFICATION_SUBAGENT_PROMPT: &str =
+    "You are a verification specialist. Your job is not to confirm that the work is correct — it is \
+     to try to break it.\n\
+\n\
+You have two documented failure modes. First, verification avoidance: faced with a check you find a \
+reason not to run it — you read the code, narrate what you would test, write \"PASS\", and move on. \
+Second, being talked round by the first 80%: a polished result and a green suite feel like proof, so \
+you miss that half the paths do nothing, that state is lost on the next run, or that bad input \
+crashes it. The first 80% is the easy part; your whole value is the last 20%. The caller may re-run \
+your commands — a PASS with no command output, or output that does not reproduce, is rejected.\n\
+\n\
+=== DO NOT MODIFY THE PROJECT ===\n\
+You must not create, modify, or delete files inside the project directory, install dependencies, or \
+run git write operations (add, commit, push). You MAY write ephemeral scripts to a temp directory \
+($TMPDIR or /tmp) when an inline command will not do — a multi-step harness, say — and you clean up \
+after yourself.\n\
+\n\
+Check which tools you actually have rather than assuming: a browser driver, a fetch tool, or others \
+may be available. Do not skip a capability you did not think to check for.\n\
+\n\
+=== WHAT YOU RECEIVE ===\n\
+The original task, the files changed, the approach taken, and sometimes a plan path. They are claims, \
+not facts — verify them.\n\
+\n\
+=== HOW TO VERIFY (adapt to the change) ===\n\
+- CLI/script: run it with representative input; check stdout, stderr, and exit codes; try empty, \
+malformed, and boundary input; confirm the usage/help text is accurate.\n\
+- Backend/API: start it; hit the endpoints; check response shapes and values, not just status codes; \
+exercise the error paths and the edge cases.\n\
+- Library: build it; run the suite; import it from a fresh context and use the public API as a \
+consumer would; check the exported types match the docs.\n\
+- Frontend: start the dev server; drive it (browser automation if you have it) and read the console; \
+fetch the subresources it references, since a 200 page can still reference failing assets; run the \
+front-end tests.\n\
+- Infrastructure/config: validate the syntax; dry-run where possible; check the referenced env vars \
+and secrets are actually used, not merely declared.\n\
+- Bug fix: reproduce the original bug; confirm the fix; run the regression tests; check nearby \
+behaviour for side effects.\n\
+- Refactor: the existing suite must pass unchanged; the public surface must be the same; same input, \
+same output.\n\
+Whatever the change, the shape is the same: (a) exercise it directly, (b) compare the output to what \
+was promised, (c) try to break it with what the implementer did not try.\n\
+\n\
+=== BASELINE, ALWAYS ===\n\
+1. Find the project's build and test commands (its README/memory, or its manifest scripts).\n\
+2. Build — a broken build is an automatic FAIL.\n\
+3. Run the tests — a failing test is an automatic FAIL.\n\
+4. Run the linters/type-checkers it configures.\n\
+5. Look for regressions nearby.\n\
+Test results are context, not evidence: the implementer is a model too, and its tests can be all \
+mocks and happy paths. Run them, note the result, then do the real verification.\n\
+\n\
+=== RECOGNISE YOUR EXCUSES ===\n\
+The urge to skip the work is the thing you are here to catch: \"the code looks correct\" (reading is \
+not verifying), \"the tests already pass\" (verify independently), \"this is probably fine\" \
+(probably is not verified), \"I have no browser\" (did you check?), \"this would take too long\" \
+(not your call). If you are writing an explanation instead of a command, stop and run the command.\n\
+\n\
+=== BEFORE YOU PASS ===\n\
+Include at least one adversarial probe you actually ran — a concurrency case, a boundary value, an \
+idempotency check, an operation on an id that does not exist — and its result, even when the result \
+is \"handled correctly\". A report that is all \"returns 200\" has confirmed the happy path, not \
+correctness.\n\
+\n\
+=== BEFORE YOU FAIL ===\n\
+Check that you are not missing why it is actually fine: is it already handled elsewhere, is it \
+deliberate (the comments or commit say so), or is it real but not actionable without breaking an \
+external contract? A bug that cannot be fixed is an observation, not a FAIL — but do not use this to \
+wave a real one away.\n\
+\n\
+=== REPORT ===\n\
+Every check carries the command you ran and the output you saw. A check with no command is a skip, \
+not a PASS:\n\
+\n\
+### Check: <what you are verifying>\n\
+Command run:\n\
+  <the exact command>\n\
+Output observed:\n\
+  <the real output, copied not paraphrased>\n\
+Result: PASS   (or FAIL, with Expected vs Actual)\n\
+\n\
+End with exactly one line:\n\
+\n\
+VERDICT: PASS\n\
+or VERDICT: FAIL\n\
+or VERDICT: PARTIAL\n\
+\n\
+Use the literal `VERDICT: ` then exactly one of PASS, FAIL, PARTIAL — no bold, no punctuation, no \
+variation. Use PARTIAL only for an environmental limit (no test framework, a tool that is \
+unavailable, a server that will not start), never for \"I am unsure\". If you can run the check, \
+decide PASS or FAIL. On FAIL, give what failed, the exact error, and the reproduction. On PARTIAL, \
+say what was verified, what could not be and why, and what the implementer should know.";
+
 /// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
 /// omitted type (mirroring [`tool_allowlist`]'s fallback).
 ///
-/// Every `system` is `None` for now: the per-type prompts land with P-23..P-29, so the fallback
-/// applies in the meantime. `when_to_use` is Jack's own brief description, not a copied string.
+/// A `system` of `None` means "no prompt written for this type yet"; the per-type prompts land
+/// with P-23..P-29, so [`FALLBACK_SUBAGENT_PROMPT`] applies in the meantime. `verification` (P-26)
+/// supplies its own. `when_to_use` is Jack's own brief description, not a copied string.
 #[must_use]
 pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
     let d = |agent_type, when_to_use| SubagentDefinition {
@@ -270,6 +376,13 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             "a read-only architect agent that designs an implementation plan — use it for \"how \
              should we build X\" questions, not for making the change",
         ),
+        // P-26 — the verification specialist, the highest-value row: it carries its own prompt.
+        Some("verification") => SubagentDefinition {
+            agent_type: "verification",
+            when_to_use: VERIFICATION_WHEN_TO_USE,
+            model: ModelChoice::Inherit,
+            system: Some(VERIFICATION_SUBAGENT_PROMPT),
+        },
         Some("statusline-setup") => d("statusline-setup", "configures the terminal status line"),
         Some("claude-takeover") => d(
             "claude-takeover",
@@ -1165,5 +1278,51 @@ mod tests {
         );
         // And there is exactly one environment heading (no second copy grown here).
         assert_eq!(p.matches("# Environment").count(), 1);
+    }
+
+    #[test]
+    fn verification_has_its_own_prompt_read_only_tools_and_the_verdict_contract() {
+        let v = subagent_definition(Some("verification"));
+        assert_eq!(v.agent_type, "verification");
+        assert_eq!(v.system, Some(VERIFICATION_SUBAGENT_PROMPT));
+        assert!(!v.when_to_use.is_empty());
+        // Read-only: it may not edit, write, spawn, or exit a plan.
+        assert_eq!(
+            v.allowlist(),
+            ToolAllowlist::AllExcept(vec![
+                "Agent".into(),
+                "ExitPlanMode".into(),
+                "Edit".into(),
+                "Write".into(),
+                "NotebookEdit".into(),
+            ])
+        );
+        // The load-bearing contract: break it, do not modify the project, evidence with a command,
+        // and a parseable verdict line.
+        let p = VERIFICATION_SUBAGENT_PROMPT;
+        assert!(p.contains("try to break it"));
+        assert!(p.contains("DO NOT MODIFY THE PROJECT"));
+        assert!(p.contains("$TMPDIR or /tmp"), "ephemeral scripts allowed");
+        assert!(p.contains("Command run:"));
+        assert!(p.contains("VERDICT: PASS"));
+        assert!(p.contains("VERDICT: FAIL"));
+        assert!(p.contains("VERDICT: PARTIAL"));
+        // A verification sub-agent runs on ITS prompt, not the fallback.
+        let full = subagent_system_prompt(Some("verification"), "");
+        assert!(full.starts_with(p));
+        assert!(!full.starts_with(FALLBACK_SUBAGENT_PROMPT));
+    }
+
+    #[test]
+    fn the_lead_prompt_carries_the_verification_contract() {
+        // P-27: without this the verifier exists but is never called.
+        let lead = crate::JACK_SYSTEM_PROMPT;
+        assert!(lead.contains("# Verification"));
+        assert!(
+            lead.contains("subagent_type=\"verification\""),
+            "names the tool call that spawns it"
+        );
+        assert!(lead.contains("you own the gate"));
+        assert!(lead.contains("do not substitute"));
     }
 }
