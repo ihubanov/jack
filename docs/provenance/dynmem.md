@@ -1,7 +1,7 @@
 # Provenance — dynmem — the embedding client + transcript vector store
 
 **Ported from the operator's own code, not from the running reference.** The source is the staged
-operator-authored `dynMem/` ( `/media/data/fun-noSync/tools/jack-port-staging/beast-sage-ts/`,
+operator-authored `dynMem/` ( `<tools root>/jack-port-staging/beast-sage-ts/`,
 `MANIFEST.md` first). It is operator-authored throughout and **not vendor-forked**, so Jack's
 clean-room discipline is not engaged; there is no reference observation to pin. The knobs and the
 degradation behaviour follow the operator's **2026-10-14 ruling** (see below), which supersedes the

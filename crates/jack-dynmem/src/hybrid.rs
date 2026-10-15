@@ -100,14 +100,14 @@ pub fn bm25_scores(query: &str, ix: &Bm25Index, k1: f64, b: f64) -> Vec<f64> {
             continue;
         }
         let idf = (1.0 + (ix.n as f64 - nt + 0.5) / (nt + 0.5)).ln();
-        for i in 0..ix.n {
-            let f = ix.tf[i].get(&term).copied().unwrap_or(0) as f64;
+        for ((score, tf_i), &len_i) in scores.iter_mut().zip(ix.tf.iter()).zip(ix.len.iter()) {
+            let f = tf_i.get(&term).copied().unwrap_or(0) as f64;
             if f == 0.0 {
                 continue;
             }
-            let li = ix.len[i] as f64;
+            let li = len_i as f64;
             let denom = f + k1 * (1.0 - b + (b * li) / ix.avgdl);
-            scores[i] += (idf * (f * (k1 + 1.0))) / denom;
+            *score += (idf * (f * (k1 + 1.0))) / denom;
         }
     }
     scores

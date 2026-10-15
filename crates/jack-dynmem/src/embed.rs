@@ -33,7 +33,7 @@ pub struct EmbedConfig {
 /// (the fail-open "no embedding tier" state).
 #[must_use]
 pub fn embed_config() -> Option<EmbedConfig> {
-    embed_config_with(|keys| env_first_set(keys))
+    embed_config_with(env_first_set)
 }
 
 /// Resolve the config through a caller-supplied key getter — the pure, testable core of
