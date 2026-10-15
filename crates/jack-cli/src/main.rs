@@ -286,6 +286,13 @@ struct Cli {
     #[arg(long = "dump-system-prompt", hide = true)]
     dump_system_prompt: bool,
 
+    /// Jack's own test surface (P-21..P-29): print the **sub-agent definitions** — each type's
+    /// when-to-use text and its OWN system prompt (or the fallback). This is the surface that
+    /// proves a sub-agent is sent its own prompt, not the lead's. Hidden — not part of the
+    /// reference CLI surface.
+    #[arg(long = "dump-agents", hide = true)]
+    dump_agents: bool,
+
     /// Jack's own test surface (#167): print the **resolved session effort level** (default
     /// `high`) — the exact value the provider sends as `output_config.effort`. This is the
     /// state surface the TUI reads back for its effort token. Hidden — not part of the reference
@@ -662,6 +669,9 @@ async fn run(cli: Cli) -> ExitCode {
             &cli.add_dir,
         )
         .await;
+    }
+    if cli.dump_agents {
+        return dump::dump_agents(cli.json);
     }
     // #188: the trust record surfaces. `--trust-workspace` is the one-line command the refusal
     // names; `--dump-trust` is what the gate asks the BINARY (never the library).

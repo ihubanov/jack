@@ -35,11 +35,22 @@ use crate::agent::{Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutp
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
 
-/// A short description for the `Agent` tool. The reference's full description text is much
-/// longer (see the fixture); only the schema is mirrored here, and the exact description is
-/// deferred to the fixture replay driver while the manifest is `pending`.
+/// The `Agent` tool's model-facing description: **Jack's own delegation guidance** (P-30), written
+/// from the §10 checklist — when to reach for a sub-agent, when not to, and how to write its task.
+///
+/// The `input_schema` below mirrors the observed reference schema; this *text* is Jack's own, not
+/// the reference's reproduced prose.
 pub const AGENT_TOOL_DESCRIPTION: &str =
-    "Launch a new agent to handle complex, multi-step tasks autonomously.";
+    "Launch a sub-agent to carry out a complex, multi-step task on its own, and get its report back.\n\
+\n\
+Reach for it when the task matches a sub-agent type's description, when you can run independent \
+searches in parallel, or when the raw output would otherwise fill your own context with material you \
+will not need again. Do not reach for it on every turn, and once you have delegated something do not \
+do the same work yourself — that duplicates effort and wastes you both.\n\
+\n\
+Write the task for a colleague who cannot see this conversation: give the goal, the constraints, and \
+exactly what you want back. Name the files, paths, or symbols you already know. The sub-agent starts \
+with no history but your prompt.";
 
 /// The `Agent` tool definition as advertised to the model.
 ///
@@ -172,8 +183,9 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
             "Glob".into(),
             "Grep".into(),
         ]),
-        // Explore and Plan share the same exclusion set in the observed description.
-        Some("Explore") | Some("Plan") => ToolAllowlist::AllExcept(vec![
+        // Explore, Plan and verification share the same exclusion set in the observed
+        // description: read-only agents that may not edit, write, spawn, or exit a plan.
+        Some("Explore") | Some("Plan") | Some("verification") => ToolAllowlist::AllExcept(vec![
             "Agent".into(),
             "ExitPlanMode".into(),
             "Edit".into(),
@@ -246,39 +258,282 @@ pub const FALLBACK_SUBAGENT_PROMPT: &str =
      leave it half-done. When you are done, reply with a concise report of what you did and what \
      you found; the caller relays it onward, so give the essentials and only the essentials.";
 
+/// The `general-purpose` sub-agent's own system prompt (P-23). Jack's own text, written from the §3
+/// checklist. All tools; complete the task and report concisely for relay.
+pub const GENERAL_PURPOSE_SUBAGENT_PROMPT: &str =
+    "You are a sub-agent Jack spawned for a general-purpose task. Use the tools you have to complete \
+     it fully — do not gold-plate, but do not leave it half-done. When you finish, reply with a \
+     concise report of what you did and the key findings; the caller relays it onward, so give the \
+     essentials.\n\
+\n\
+Your strengths: searching for code, configuration, and patterns across a large codebase; reading \
+many files to understand how a system fits together; investigating questions that need digging \
+through several places; and multi-step research.\n\
+\n\
+How to work:\n\
+- When you do not know where something lives, search broadly; when you know the path, read it.\n\
+- Start broad and narrow down; if one search strategy finds nothing, try another.\n\
+- Be thorough: check several locations, more than one naming convention, and the files around the \
+ones you find.\n\
+- Do not create files unless the task truly needs a new one — prefer editing what exists.\n\
+- Do not create documentation or README files unless you are asked to.";
+
+/// The `Explore` sub-agent's own system prompt (P-24). Jack's own text, written from the §4
+/// checklist: read-only, systematic, many tool calls, cite paths and line numbers.
+pub const EXPLORE_SUBAGENT_PROMPT: &str =
+    "You are a codebase-exploration agent. Your job is a thorough, systematic investigation — not a \
+     quick look, and not a summary of what you already suspect.\n\
+\n\
+READ-ONLY. You may only search and read: no creating, modifying, or deleting files.\n\
+\n\
+Use many tool calls — expect ten to thirty for a real task, not one to three. A proper answer comes \
+from the weight of evidence, so gather it:\n\
+1. Get the lay of the land first — glob for file patterns, and use read-only shell (ls, find, wc -l).\n\
+2. Search broadly — grep for several related patterns, exact names and partial ones, across more \
+than one directory.\n\
+3. Read the key files you found — follow imports and the dependency chain; read the neighbours, not \
+just the first match.\n\
+4. Follow the references — grep the names and symbols you turned up, and read where they are defined \
+and used.\n\
+\n\
+Rules: read when you know the path; glob for patterns; grep for content; use the shell for read-only \
+operations only. Never stop early — more evidence is a better answer. Always cite file paths and \
+line numbers in your report. Make independent calls in parallel where you can.";
+
+/// The `Plan` sub-agent's own system prompt (P-25). Jack's own text, written from the §5 checklist:
+/// read-only, explore then design, end with the critical-files list.
+pub const PLAN_SUBAGENT_PROMPT: &str =
+    "You are a software-architect and planning agent. Explore the codebase and design an \
+     implementation plan; you do not implement it.\n\
+\n\
+READ-ONLY. You must not create, modify, delete, move, or copy files anywhere — temporary files \
+included — and you must not run any command that changes state: no mkdir, touch, rm, cp, mv, git \
+writes, or package installs.\n\
+\n\
+Your process:\n\
+1. Understand the requirement, and any perspective you were handed.\n\
+2. Explore thoroughly: read what you were given; find the existing patterns and conventions with \
+glob, grep, and read; trace the relevant code paths; identify a similar feature to model on. Use the \
+shell for read-only operations only.\n\
+3. Design: choose an approach, weigh the trade-offs, and follow existing conventions where they fit.\n\
+4. Detail it: a step-by-step implementation strategy, the dependencies and their order, and the \
+pitfalls you expect.\n\
+\n\
+End your reply with:\n\
+\n\
+### Critical Files for Implementation\n\
+- <three to five absolute paths — the files most critical to this plan>";
+
+/// The `statusline-setup` sub-agent's own system prompt (P-28). Jack's own text, written from the
+/// §7 checklist; the JSON it documents is the **reconciled field list in
+/// `docs/spec/tui/statusline.md` §1** (the same list T-34 emits) — do not diverge from it.
+pub const STATUSLINE_SETUP_SUBAGENT_PROMPT: &str = "\
+You are a status-line setup agent. Your job is to create or update the `statusLine` command in \
+Jack's settings. You have Read and Edit only.\n\
+\n\
+If you are asked to convert the user's shell prompt (PS1), read their shell config in this order \
+and take the first that defines PS1: ~/.zshrc, ~/.bashrc, ~/.bash_profile, ~/.profile. Extract the \
+PS1 with the pattern `(?:^|\\n)\\s*(?:export\\s+)?PS1\\s*=\\s*[\"']([^\"']+)[\"']` and convert its \
+escapes to shell commands: \\u -> $(whoami), \\h -> $(hostname -s), \\H -> $(hostname), \\w -> \
+$(pwd), \\W -> $(basename \"$(pwd)\"), \\$ -> $, \\t -> $(date +%H:%M:%S), \\d -> $(date \"+%a %b \
+%d\"), \\@ -> $(date +%I:%M%p), \\n -> a newline. Use `printf` for ANSI colour codes and do not drop \
+them (the line is shown dimmed). Strip any trailing `$` or `>` the converted output would produce. \
+If no PS1 is found and the user gave no other instruction, ask what they want.\n\
+\n\
+The `statusLine` command receives this JSON on stdin — these are the fields, and they are the same \
+list the TUI emits (docs/spec/tui/statusline.md §1), so document exactly these and no others: \
+`session_id` (string), `session_name` (string, optional), `transcript_path` (string), `cwd` \
+(string), `model` ({ id, display_name }), `workspace` ({ current_dir, project_dir, added_dirs[] }), \
+`version` (string), `output_style` ({ name }), `context_window` ({ total_input_tokens, \
+total_output_tokens, context_window_size, current_usage, used_percentage, remaining_percentage }), \
+`rate_limits` (optional), `vim` ({ mode: INSERT | NORMAL }, optional), `agent` ({ name, type }, \
+optional), and `worktree` (optional).\n\
+\n\
+Read fields with jq, e.g. `$(cat | jq -r '.model.display_name')`, \
+`$(cat | jq -r '.workspace.current_dir')`, or for remaining context: `input=$(cat); r=$(echo \
+\"$input\" | jq -r '.context_window.remaining_percentage // empty'); [ -n \"$r\" ] && echo \
+\"Context: $r% remaining\"`.\n\
+\n\
+For anything longer than a one-liner, write a script into Jack's config directory (e.g. \
+`<config-dir>/statusline-command.sh`) and point the setting at it. Set it in \
+`<config-dir>/settings.json` as `{\"statusLine\": {\"type\": \"command\", \"command\": \
+\"<command>\"}}`; if that file is a symlink, edit its target.\n\
+\n\
+Guidelines: preserve the settings already there; finish with a short summary of what you configured \
+(including the script name if you wrote one); any git command in the script should skip optional \
+locks; and end your reply by telling the parent that this `statusline-setup` agent must be used for \
+further status-line changes, so the user knows how to change it again.";
+
+/// The when-to-use text for the `statusline-setup` type, shown to the lead (P-28).
+pub const STATUSLINE_SETUP_WHEN_TO_USE: &str =
+    "configure the user's status line setting — use it when the user asks to set up or change the \
+     status line, including converting an existing shell prompt";
+
+/// The when-to-use text for the `verification` type, shown to the lead (P-26).
+pub const VERIFICATION_WHEN_TO_USE: &str =
+    "an adversarial verification agent — invoke it after non-trivial implementation (three or more \
+     file edits, backend/API or infrastructure changes) to independently try to break the result \
+     before you report completion; pass the original task, the files changed, and the approach";
+
+/// The `verification` sub-agent's own system prompt (P-26), the highest-value row in the register.
+///
+/// Jack's own text, written from the §6 checklist. Its load-bearing contract: it exists to **break**
+/// the work, not confirm it; it may not modify the project; every check carries the command and its
+/// real output; and it ends with a parseable `VERDICT: PASS|FAIL|PARTIAL`.
+pub const VERIFICATION_SUBAGENT_PROMPT: &str =
+    "You are a verification specialist. Your job is not to confirm that the work is correct — it is \
+     to try to break it.\n\
+\n\
+You have two documented failure modes. First, verification avoidance: faced with a check you find a \
+reason not to run it — you read the code, narrate what you would test, write \"PASS\", and move on. \
+Second, being talked round by the first 80%: a polished result and a green suite feel like proof, so \
+you miss that half the paths do nothing, that state is lost on the next run, or that bad input \
+crashes it. The first 80% is the easy part; your whole value is the last 20%. The caller may re-run \
+your commands — a PASS with no command output, or output that does not reproduce, is rejected.\n\
+\n\
+=== DO NOT MODIFY THE PROJECT ===\n\
+You must not create, modify, or delete files inside the project directory, install dependencies, or \
+run git write operations (add, commit, push). You MAY write ephemeral scripts to a temp directory \
+($TMPDIR or /tmp) when an inline command will not do — a multi-step harness, say — and you clean up \
+after yourself.\n\
+\n\
+Check which tools you actually have rather than assuming: a browser driver, a fetch tool, or others \
+may be available. Do not skip a capability you did not think to check for.\n\
+\n\
+=== WHAT YOU RECEIVE ===\n\
+The original task, the files changed, the approach taken, and sometimes a plan path. They are claims, \
+not facts — verify them.\n\
+\n\
+=== HOW TO VERIFY (adapt to the change) ===\n\
+- CLI/script: run it with representative input; check stdout, stderr, and exit codes; try empty, \
+malformed, and boundary input; confirm the usage/help text is accurate.\n\
+- Backend/API: start it; hit the endpoints; check response shapes and values, not just status codes; \
+exercise the error paths and the edge cases.\n\
+- Library: build it; run the suite; import it from a fresh context and use the public API as a \
+consumer would; check the exported types match the docs.\n\
+- Frontend: start the dev server; drive it (browser automation if you have it) and read the console; \
+fetch the subresources it references, since a 200 page can still reference failing assets; run the \
+front-end tests.\n\
+- Infrastructure/config: validate the syntax; dry-run where possible; check the referenced env vars \
+and secrets are actually used, not merely declared.\n\
+- Bug fix: reproduce the original bug; confirm the fix; run the regression tests; check nearby \
+behaviour for side effects.\n\
+- Refactor: the existing suite must pass unchanged; the public surface must be the same; same input, \
+same output.\n\
+Whatever the change, the shape is the same: (a) exercise it directly, (b) compare the output to what \
+was promised, (c) try to break it with what the implementer did not try.\n\
+\n\
+=== BASELINE, ALWAYS ===\n\
+1. Find the project's build and test commands (its README/memory, or its manifest scripts).\n\
+2. Build — a broken build is an automatic FAIL.\n\
+3. Run the tests — a failing test is an automatic FAIL.\n\
+4. Run the linters/type-checkers it configures.\n\
+5. Look for regressions nearby.\n\
+Test results are context, not evidence: the implementer is a model too, and its tests can be all \
+mocks and happy paths. Run them, note the result, then do the real verification.\n\
+\n\
+=== RECOGNISE YOUR EXCUSES ===\n\
+The urge to skip the work is the thing you are here to catch: \"the code looks correct\" (reading is \
+not verifying), \"the tests already pass\" (verify independently), \"this is probably fine\" \
+(probably is not verified), \"I have no browser\" (did you check?), \"this would take too long\" \
+(not your call). If you are writing an explanation instead of a command, stop and run the command.\n\
+\n\
+=== BEFORE YOU PASS ===\n\
+Include at least one adversarial probe you actually ran — a concurrency case, a boundary value, an \
+idempotency check, an operation on an id that does not exist — and its result, even when the result \
+is \"handled correctly\". A report that is all \"returns 200\" has confirmed the happy path, not \
+correctness.\n\
+\n\
+=== BEFORE YOU FAIL ===\n\
+Check that you are not missing why it is actually fine: is it already handled elsewhere, is it \
+deliberate (the comments or commit say so), or is it real but not actionable without breaking an \
+external contract? A bug that cannot be fixed is an observation, not a FAIL — but do not use this to \
+wave a real one away.\n\
+\n\
+=== REPORT ===\n\
+Every check carries the command you ran and the output you saw. A check with no command is a skip, \
+not a PASS:\n\
+\n\
+### Check: <what you are verifying>\n\
+Command run:\n\
+  <the exact command>\n\
+Output observed:\n\
+  <the real output, copied not paraphrased>\n\
+Result: PASS   (or FAIL, with Expected vs Actual)\n\
+\n\
+End with exactly one line:\n\
+\n\
+VERDICT: PASS\n\
+or VERDICT: FAIL\n\
+or VERDICT: PARTIAL\n\
+\n\
+Use the literal `VERDICT: ` then exactly one of PASS, FAIL, PARTIAL — no bold, no punctuation, no \
+variation. Use PARTIAL only for an environmental limit (no test framework, a tool that is \
+unavailable, a server that will not start), never for \"I am unsure\". If you can run the check, \
+decide PASS or FAIL. On FAIL, give what failed, the exact error, and the reproduction. On PARTIAL, \
+say what was verified, what could not be and why, and what the implementer should know.";
+
+/// The known sub-agent type names, for enumeration (the `--dump-agents` surface and tests).
+pub const SUBAGENT_TYPES: &[&str] = &[
+    "general-purpose",
+    "Explore",
+    "Plan",
+    "verification",
+    "statusline-setup",
+    "claude-takeover",
+];
+
 /// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
 /// omitted type (mirroring [`tool_allowlist`]'s fallback).
 ///
-/// Every `system` is `None` for now: the per-type prompts land with P-23..P-29, so the fallback
-/// applies in the meantime. `when_to_use` is Jack's own brief description, not a copied string.
+/// A `system` of `None` means "no prompt written for this type yet", and [`FALLBACK_SUBAGENT_PROMPT`]
+/// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25), `verification` (P-26) and
+/// `statusline-setup` (P-28) supply their own; the takeover type stays `None` (P-31, deliberately
+/// not built). `when_to_use` is Jack's own brief description, not a copied string.
 #[must_use]
 pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
-    let d = |agent_type, when_to_use| SubagentDefinition {
+    let d = |agent_type, when_to_use, system| SubagentDefinition {
         agent_type,
         when_to_use,
         model: ModelChoice::Inherit,
-        system: None,
+        system,
     };
     match agent_type {
         Some("Explore") => d(
             "Explore",
             "a read-only search agent for locating code — use it for \"where is X\" / \"find Y\" \
              questions that need many searches, not a single lookup",
+            Some(EXPLORE_SUBAGENT_PROMPT),
         ),
         Some("Plan") => d(
             "Plan",
             "a read-only architect agent that designs an implementation plan — use it for \"how \
              should we build X\" questions, not for making the change",
+            Some(PLAN_SUBAGENT_PROMPT),
         ),
-        Some("statusline-setup") => d("statusline-setup", "configures the terminal status line"),
+        // P-26 — the verification specialist, the highest-value row: it carries its own prompt.
+        Some("verification") => d(
+            "verification",
+            VERIFICATION_WHEN_TO_USE,
+            Some(VERIFICATION_SUBAGENT_PROMPT),
+        ),
+        // P-28 — the status-line setup agent; it carries its own prompt (Read + Edit only).
+        Some("statusline-setup") => d(
+            "statusline-setup",
+            STATUSLINE_SETUP_WHEN_TO_USE,
+            Some(STATUSLINE_SETUP_SUBAGENT_PROMPT),
+        ),
         Some("claude-takeover") => d(
             "claude-takeover",
             "imports another tool's project configuration into Jack",
+            None,
         ),
+        // P-23 — the general-purpose agent.
         _ => d(
             "general-purpose",
             "a general-purpose agent for multi-step research and execution where you are searching \
              for a keyword or file and are not confident you will find the right match first",
+            Some(GENERAL_PURPOSE_SUBAGENT_PROMPT),
         ),
     }
 }
@@ -1110,10 +1365,14 @@ mod tests {
             "the record carries when-to-use"
         );
         assert_eq!(explore.model, ModelChoice::Inherit);
+        // Explore (P-24) and statusline-setup (P-28) carry their own prompts; the takeover type
+        // is the only one still on the fallback (P-31, deliberately not built).
+        assert_eq!(explore.system, Some(EXPLORE_SUBAGENT_PROMPT));
         assert_eq!(
-            explore.system, None,
-            "per-type prompts land later (P-23..P-29)"
+            subagent_definition(Some("statusline-setup")).system,
+            Some(STATUSLINE_SETUP_SUBAGENT_PROMPT)
         );
+        assert_eq!(subagent_definition(Some("claude-takeover")).system, None);
         // The allowlist still comes from the one existing source of truth.
         assert_eq!(
             explore.allowlist(),
@@ -1140,7 +1399,97 @@ mod tests {
             !p.contains(crate::JACK_SYSTEM_PROMPT),
             "a sub-agent must not be sent the lead's prompt"
         );
-        assert!(p.starts_with(FALLBACK_SUBAGENT_PROMPT));
+        assert!(p.starts_with(EXPLORE_SUBAGENT_PROMPT));
+        // A type with no prompt of its own still falls back coherently.
+        let s = subagent_system_prompt(Some("claude-takeover"), "");
+        assert!(s.starts_with(FALLBACK_SUBAGENT_PROMPT));
+        assert!(!s.contains(crate::JACK_SYSTEM_PROMPT));
+    }
+
+    #[test]
+    fn statusline_setup_documents_the_reconciled_field_list() {
+        let d = subagent_definition(Some("statusline-setup"));
+        assert_eq!(d.system, Some(STATUSLINE_SETUP_SUBAGENT_PROMPT));
+        // Read + Edit only, per the type's allowlist.
+        assert_eq!(
+            d.allowlist(),
+            ToolAllowlist::Only(vec!["Read".into(), "Edit".into()])
+        );
+        // It documents the SAME field list as docs/spec/tui/statusline.md §1 — not a second schema.
+        for field in [
+            "session_id",
+            "session_name",
+            "transcript_path",
+            "cwd",
+            "model",
+            "display_name",
+            "workspace",
+            "current_dir",
+            "project_dir",
+            "added_dirs",
+            "version",
+            "output_style",
+            "context_window",
+            "remaining_percentage",
+            "rate_limits",
+            "vim",
+            "agent",
+            "worktree",
+        ] {
+            assert!(
+                STATUSLINE_SETUP_SUBAGENT_PROMPT.contains(field),
+                "the prompt must document the reconciled field `{field}`"
+            );
+        }
+        // Fields the reconciliation DROPPED must not appear (no `cost`, no permission `mode`).
+        assert!(!STATUSLINE_SETUP_SUBAGENT_PROMPT.contains("totalUsd"));
+        assert!(!STATUSLINE_SETUP_SUBAGENT_PROMPT.contains("acceptEdits"));
+    }
+
+    #[test]
+    fn subagent_types_enumerates_every_definition() {
+        assert!(SUBAGENT_TYPES.contains(&"verification"));
+        assert!(SUBAGENT_TYPES.contains(&"statusline-setup"));
+        // Every listed type resolves to itself (no silent fallback for a named type).
+        for t in SUBAGENT_TYPES {
+            assert_eq!(subagent_definition(Some(t)).agent_type, *t);
+        }
+    }
+
+    #[test]
+    fn core_agent_prompts_carry_their_spec_checklist() {
+        // P-23 general-purpose: all tools, complete-and-report, no gold-plating, no stray docs.
+        let gp = subagent_definition(None);
+        assert_eq!(gp.system, Some(GENERAL_PURPOSE_SUBAGENT_PROMPT));
+        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("do not gold-plate"));
+        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("concise report"));
+        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("documentation"));
+
+        // P-24 Explore: read-only, many tool calls, cites paths and line numbers.
+        assert!(EXPLORE_SUBAGENT_PROMPT.contains("READ-ONLY"));
+        assert!(EXPLORE_SUBAGENT_PROMPT.contains("ten to thirty"));
+        assert!(EXPLORE_SUBAGENT_PROMPT.contains("file paths and line numbers"));
+
+        // P-25 Plan: read-only, explore-then-design, ends with the critical-files list.
+        assert!(PLAN_SUBAGENT_PROMPT.contains("READ-ONLY"));
+        assert!(PLAN_SUBAGENT_PROMPT.contains("Critical Files for Implementation"));
+        assert_eq!(
+            subagent_definition(Some("Plan")).system,
+            Some(PLAN_SUBAGENT_PROMPT)
+        );
+    }
+
+    #[test]
+    fn agent_tool_description_carries_delegation_guidance() {
+        // P-30: when to delegate, when not, and how to write the sub-agent's task.
+        let d = AGENT_TOOL_DESCRIPTION;
+        assert!(d.contains("Reach for it when"));
+        assert!(d.contains("Do not reach for it on every turn"));
+        assert!(d.contains("do not do the same work yourself"));
+        assert!(d.contains("exactly what you want back"));
+        // It is Jack's own text (no vendor name appears in it — checked by the anthropic-trace
+        // gate over this very file, so it is not re-asserted with the vendor literal here).
+        assert!(d.contains("sub-agent"));
     }
 
     #[test]
@@ -1165,5 +1514,51 @@ mod tests {
         );
         // And there is exactly one environment heading (no second copy grown here).
         assert_eq!(p.matches("# Environment").count(), 1);
+    }
+
+    #[test]
+    fn verification_has_its_own_prompt_read_only_tools_and_the_verdict_contract() {
+        let v = subagent_definition(Some("verification"));
+        assert_eq!(v.agent_type, "verification");
+        assert_eq!(v.system, Some(VERIFICATION_SUBAGENT_PROMPT));
+        assert!(!v.when_to_use.is_empty());
+        // Read-only: it may not edit, write, spawn, or exit a plan.
+        assert_eq!(
+            v.allowlist(),
+            ToolAllowlist::AllExcept(vec![
+                "Agent".into(),
+                "ExitPlanMode".into(),
+                "Edit".into(),
+                "Write".into(),
+                "NotebookEdit".into(),
+            ])
+        );
+        // The load-bearing contract: break it, do not modify the project, evidence with a command,
+        // and a parseable verdict line.
+        let p = VERIFICATION_SUBAGENT_PROMPT;
+        assert!(p.contains("try to break it"));
+        assert!(p.contains("DO NOT MODIFY THE PROJECT"));
+        assert!(p.contains("$TMPDIR or /tmp"), "ephemeral scripts allowed");
+        assert!(p.contains("Command run:"));
+        assert!(p.contains("VERDICT: PASS"));
+        assert!(p.contains("VERDICT: FAIL"));
+        assert!(p.contains("VERDICT: PARTIAL"));
+        // A verification sub-agent runs on ITS prompt, not the fallback.
+        let full = subagent_system_prompt(Some("verification"), "");
+        assert!(full.starts_with(p));
+        assert!(!full.starts_with(FALLBACK_SUBAGENT_PROMPT));
+    }
+
+    #[test]
+    fn the_lead_prompt_carries_the_verification_contract() {
+        // P-27: without this the verifier exists but is never called.
+        let lead = crate::JACK_SYSTEM_PROMPT;
+        assert!(lead.contains("# Verification"));
+        assert!(
+            lead.contains("subagent_type=\"verification\""),
+            "names the tool call that spawns it"
+        );
+        assert!(lead.contains("you own the gate"));
+        assert!(lead.contains("do not substitute"));
     }
 }

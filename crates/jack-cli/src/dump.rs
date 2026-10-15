@@ -638,6 +638,43 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `jack --dump-agents [--json]` (P-21..P-29).
+///
+/// Print the **sub-agent definitions**: each type's when-to-use text and its **own** system
+/// prompt — or the fallback when a type supplies none. This is the surface that shows a sub-agent
+/// is sent its own prompt and not the lead's; it is what the acceptance runs against the binary,
+/// rather than a test asserting the string merely exists.
+pub fn dump_agents(json_out: bool) -> ExitCode {
+    let defs: Vec<Value> = jack_core::SUBAGENT_TYPES
+        .iter()
+        .map(|t| {
+            let d = jack_core::subagent_definition(Some(t));
+            json!({
+                "agent_type": d.agent_type,
+                "when_to_use": d.when_to_use,
+                "model": match d.model {
+                    jack_core::ModelChoice::Inherit => "inherit".to_string(),
+                    jack_core::ModelChoice::Named(m) => m.to_string(),
+                },
+                "own_prompt": d.system.is_some(),
+                "system": d.system.unwrap_or(jack_core::FALLBACK_SUBAGENT_PROMPT),
+            })
+        })
+        .collect();
+    if json_out {
+        println!("{}", Value::Array(defs));
+    } else {
+        for def in &defs {
+            println!(
+                "{} (own prompt: {})",
+                def["agent_type"].as_str().unwrap_or_default(),
+                def["own_prompt"]
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `jack --dump-tasks [--json]` (#175).
 ///
 /// Render the **SAGE-backed task board** (`docs/spec/core/task-board.md`): it asks SAGE

@@ -89,3 +89,84 @@ nothing; the reference's derivative text is not committed.
 `anthropic-trace` gates run over all of this text — no prompt section names a vendor in the binary's
 voice.
 
+# Provenance — agents — P-23 / P-24 / P-25 the core sub-agent prompts
+
+**Provenance class: `operator-specified` — NOT `observed`.** No row cites an execution of the
+reference. The structure follows `docs/HARNESS_AGENT_PROMPTS.md` §3 (general-purpose), §4 (Explore)
+and §5 (Plan) as a behavioural checklist; the text is **Jack's own**, never the reference's
+reproduced prompt strings. Per `docs/prompt-assembly-plan.md` §1, implementing the structure copies
+nothing.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-15 | **`general-purpose` has its own prompt (P-23).** All tools; complete the task fully without gold-plating; end with a concise report for the caller to relay; its named strengths are broad search, multi-file analysis, and multi-step research; prefer editing an existing file to creating one, and do not create docs/READMEs unprompted. | Implemented to `docs/HARNESS_AGENT_PROMPTS.md` §3; graded by `agents::tests::core_agent_prompts_carry_their_spec_checklist`. `subagent_definition(None)` (and any unknown type) returns it. | `docs/HARNESS_AGENT_PROMPTS.md` §3 | — (unit fixture) |
+| 2026-10-15 | **`Explore` has its own prompt (P-24).** Read-only (enforced by the allowlist); a **systematic** investigation — get the lay of the land, search broadly, read the key files, follow the references; **many tool calls** (ten to thirty, not one to three); **always cite file paths and line numbers**; parallel calls where possible. | Implemented to `docs/HARNESS_AGENT_PROMPTS.md` §4; graded by the same test. | `docs/HARNESS_AGENT_PROMPTS.md` §4 | — (unit fixture) |
+| 2026-10-15 | **`Plan` has its own prompt (P-25).** Read-only, no temp files or state-changing commands; explore then design (understand → explore thoroughly → design with trade-offs → detail the steps, dependencies, and pitfalls); **ends with the Critical Files for Implementation list**. | Implemented to `docs/HARNESS_AGENT_PROMPTS.md` §5; graded by the same test. | `docs/HARNESS_AGENT_PROMPTS.md` §5 | — (unit fixture) |
+
+**Non-coverage:** does not implement the *memory-omission* behaviour the spec also attributes to
+Explore (§4: "project memory files are intentionally omitted from its context") — that is a context
+rule, not prompt text, and Jack has no memory-file injection to omit yet. `statusline-setup` (P-28,
+which must cross-check the `T-34` schema both ways) and the `Agent`-tool delegation guidance (P-30)
+are not written here. `vendor-voice` / `anthropic-trace` run over all of it — no section names a
+vendor in the binary's voice.
+
+# Provenance — agents — P-26 / P-27 the verification sub-agent and the lead's contract
+
+**Provenance class: `operator-specified` — NOT `observed`.** No row cites an execution of the
+reference. The structure follows `docs/HARNESS_AGENT_PROMPTS.md` §6 (the verifier) and §10 / the
+verification contract as a behavioural checklist; the text is **Jack's own**, never the reference's
+reproduced prompt strings. Per `docs/prompt-assembly-plan.md` §1, implementing the structure copies
+nothing.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-15 | **The `verification` sub-agent has its own prompt (P-26), and it is adversarial.** Its contract: try to **break** the work rather than confirm it; two named failure modes (verification avoidance, and being talked round by the first 80%); it **must not modify the project** (no create/modify/delete in the project dir, no dependency installs, no git writes) but **may write ephemeral scripts to a temp dir** and cleans up; every check must carry the **command run** and the **real output** (a check with no command is a skip, not a PASS); at least one **adversarial probe** before PASS; and it ends with a parseable **`VERDICT: PASS\|FAIL\|PARTIAL`** line. Read-only tools: `Agent`/`ExitPlanMode`/`Edit`/`Write`/`NotebookEdit` are denied. | Implemented to `docs/HARNESS_AGENT_PROMPTS.md` §6; graded by `agents::tests::verification_has_its_own_prompt_read_only_tools_and_the_verdict_contract` (asserts the prompt text, the read-only allowlist, and that it runs on its own prompt, not the fallback). Registered via `subagent_definition(Some("verification"))` and the `tool_allowlist` arm. | `docs/HARNESS_AGENT_PROMPTS.md` §6 | — (unit fixture in the test module) |
+| 2026-10-15 | **The lead's own prompt carries the verification contract (P-27), so the verifier is actually called.** When a turn produces non-trivial implementation (3+ file edits, backend/API or infra change), an independent adversarial check must run **before** the lead reports completion, **regardless of who implemented**; the lead **owns the gate** and spawns `subagent_type="verification"`; its own checks **do not substitute**; on FAIL the lead fixes and resumes the verifier, on PASS it spot-checks a command, on PARTIAL it reports what could not be verified. | Implemented to `docs/HARNESS_AGENT_PROMPTS.md` §6/§10; graded by `agents::tests::the_lead_prompt_carries_the_verification_contract` (the lead's `JACK_SYSTEM_PROMPT` names the `subagent_type="verification"` call and "you own the gate"). | `docs/HARNESS_AGENT_PROMPTS.md` §6, §10 | — (unit fixture) |
+
+**Why this pair is the highest-value row (per the register):** Jack's own fleet discipline is exactly
+this contract, and the project already has the failure modes it names on record — a gate "fixed" from a
+first red reading that was a flake, and completion claimed from a self-report rather than an artifact.
+Without P-27 the verifier would exist and never be invoked.
+
+**Non-coverage:** does not spawn or drive the verifier; does not implement the individual prompts for
+the other types (Explore `P-24`, Plan `P-25`, …). The `vendor-voice` and `anthropic-trace` gates run
+over this text — no section names a vendor in the binary's voice.
+
+# Provenance — agents — P-28 (+ the `--dump-agents` surface, register move)
+
+**Provenance class: `operator-specified` — NOT `observed`.** The structure follows
+`docs/HARNESS_AGENT_PROMPTS.md` §7 as a behavioural checklist; the text is **Jack's own**. The JSON
+it documents is the **reconciled** field list (`docs/spec/tui/statusline.md` §1), shared with T-34 —
+**not** a second schema, and not §7.2's illustrative sketch.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-15 | **The `statusline-setup` sub-agent has its own prompt (P-28).** Read + Edit only (its `tool_allowlist` is `Only([Read, Edit])`); it converts a shell PS1 to a `statusLine` command and documents the JSON the command receives on stdin — **the reconciled field list in `docs/spec/tui/statusline.md` §1**, the same object `T-34` emits (`session_id`, `session_name`, `transcript_path`, `cwd`, `model{id,display_name}`, `workspace{current_dir,project_dir,added_dirs}`, `version`, `output_style{name}`, `context_window{…}` incl. `remaining_percentage`, `rate_limits`, `vim{mode}`, `agent{name,type}`, `worktree`). The fields the reconciliation **dropped** (`cost`/`totalUsd`, the permission `mode`) are absent — asserted. | Implemented to `docs/HARNESS_AGENT_PROMPTS.md` §7 + the reconciliation in `docs/spec/tui/statusline.md` §1; graded by `agents::tests::statusline_setup_documents_the_reconciled_field_list` (the field list, the dropped fields, Read+Edit only). | `docs/spec/tui/statusline.md` §1, `docs/HARNESS_AGENT_PROMPTS.md` §7 | — (unit fixture) |
+| 2026-10-15 | **A hidden `jack --dump-agents [--json]` surface.** It prints each sub-agent type's when-to-use text and its **own** system prompt (`own_prompt: true`), or the fallback where a type supplies none. Same contract as its siblings (`--dump-tools`, `--dump-system-prompt`): hidden, present in the default build, exit 0 on success. It is the surface the acceptance runs against the binary — the evidence that a sub-agent is sent its own prompt, not the lead's — rather than a test asserting a string merely exists. | Implemented in `crates/jack-cli/src/dump.rs` over `jack_core::SUBAGENT_TYPES` + `subagent_definition`; graded by `agents::tests::subagent_types_enumerates_every_definition`. | — (Jack's own surface, siblings of `--invoke-tool` #46) | — |
+
+**Register moved in this MR:** the P-20..P-30 rows in `docs/prompt-assembly-plan.md` §3 move from
+`ABSENT`/`PARTIAL` to `PRESENT`, each citing the MR that shipped it (!338, !342, !344, !345, this
+one); the two **non-coverage** limits are recorded in their own rows (P-24's memory-omission is a
+context rule, not prompt text; P-30's fork regime is not implemented). P-31 stays `N/A`.
+
+**Non-coverage:** the TUI side of the statusline (T-34) is jack-tui's; this row documents the
+schema it must agree with, both ways, per the register.
+
+# Provenance — agents — P-30 the `Agent` tool's delegation guidance
+
+**Provenance class: `operator-specified` — NOT `observed`.** No row cites an execution of the
+reference. The structure follows `docs/HARNESS_AGENT_PROMPTS.md` §10 as a behavioural checklist; the
+text is **Jack's own**, never the reference's reproduced prose. The `input_schema` still mirrors the
+observed reference schema (unchanged); only the description *text* is Jack's.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-15 | **The `Agent` tool's description carries Jack's delegation guidance (P-30).** When to reach for a sub-agent (the task matches a type's description; independent searches can run in parallel; the raw output would otherwise fill the lead's context); when **not** to (not on every turn, and once delegated, do not repeat the work yourself — it duplicates effort); and how to write the task (the goal, the constraints, and exactly what is wanted back, naming the files/paths/symbols already known — the sub-agent starts with **no history but the prompt**). | Implemented to `docs/HARNESS_AGENT_PROMPTS.md` §10; graded by `agents::tests::agent_tool_description_carries_delegation_guidance`. | `docs/HARNESS_AGENT_PROMPTS.md` §10 | — (unit fixture) |
+
+**Non-coverage:** the spec's **fork regime** ("calling the Agent tool without a `subagent_type`
+creates a fork …") is **not** implemented and is not described here. Jack has no fork mode: an omitted
+`subagent_type` resolves to the `general-purpose` type, not a background fork that keeps output out of
+context. A description that announced a fork Jack does not have would be a lie in the prompt
+(`docs/prompt-assembly-plan.md` §6: a conditional section lands with the feature it is conditional
+on). The `vendor-voice` / `anthropic-trace` gates run over this text.
+
