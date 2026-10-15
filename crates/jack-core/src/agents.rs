@@ -35,11 +35,22 @@ use crate::agent::{Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutp
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
 
-/// A short description for the `Agent` tool. The reference's full description text is much
-/// longer (see the fixture); only the schema is mirrored here, and the exact description is
-/// deferred to the fixture replay driver while the manifest is `pending`.
+/// The `Agent` tool's model-facing description: **Jack's own delegation guidance** (P-30), written
+/// from the §10 checklist — when to reach for a sub-agent, when not to, and how to write its task.
+///
+/// The `input_schema` below mirrors the observed reference schema; this *text* is Jack's own, not
+/// the reference's reproduced prose.
 pub const AGENT_TOOL_DESCRIPTION: &str =
-    "Launch a new agent to handle complex, multi-step tasks autonomously.";
+    "Launch a sub-agent to carry out a complex, multi-step task on its own, and get its report back.\n\
+\n\
+Reach for it when the task matches a sub-agent type's description, when you can run independent \
+searches in parallel, or when the raw output would otherwise fill your own context with material you \
+will not need again. Do not reach for it on every turn, and once you have delegated something do not \
+do the same work yourself — that duplicates effort and wastes you both.\n\
+\n\
+Write the task for a colleague who cannot see this conversation: give the goal, the constraints, and \
+exactly what you want back. Name the files, paths, or symbols you already know. The sub-agent starts \
+with no history but your prompt.";
 
 /// The `Agent` tool definition as advertised to the model.
 ///
@@ -1347,7 +1358,22 @@ mod tests {
         // P-25 Plan: read-only, explore-then-design, ends with the critical-files list.
         assert!(PLAN_SUBAGENT_PROMPT.contains("READ-ONLY"));
         assert!(PLAN_SUBAGENT_PROMPT.contains("Critical Files for Implementation"));
-        assert!(subagent_definition(Some("Plan")).system == Some(PLAN_SUBAGENT_PROMPT));
+        assert_eq!(
+            subagent_definition(Some("Plan")).system,
+            Some(PLAN_SUBAGENT_PROMPT)
+        );
+    }
+
+    #[test]
+    fn agent_tool_description_carries_delegation_guidance() {
+        // P-30: when to delegate, when not, and how to write the sub-agent's task.
+        let d = AGENT_TOOL_DESCRIPTION;
+        assert!(d.contains("Reach for it when"));
+        assert!(d.contains("Do not reach for it on every turn"));
+        assert!(d.contains("do not do the same work yourself"));
+        assert!(d.contains("exactly what you want back"));
+        // It is Jack's own text — the reference's prose is not carried here.
+        assert!(!d.contains("Claude"));
     }
 
     #[test]
