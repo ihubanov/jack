@@ -64,8 +64,8 @@ const RESIDUE: &str = "PREEXISTINGZZ0123456789";
 const REPLY: &str = "ASSISTANT_REPLY_ZZZ";
 /// The transcript attribution labels the renderer draws (#145). Asserted as literals: the user's
 /// turn must carry its OWN label, which the model cannot produce by quoting the prompt back.
-const USER_LABEL: &str = "You: ";
-const ASSISTANT_LABEL: &str = "Jack: ";
+const USER_LABEL: &str = "  you \u{25b8} ";
+const ASSISTANT_LABEL: &str = " jack \u{25b8} ";
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
@@ -1069,7 +1069,7 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     // 1. The answer that follows the tool call renders, WITH its own `Jack:` attribution (before the
     //    fix it was appended to the `[tool result]` row and then scrolled off the top-anchored pane).
     assert!(
-        sess.wait_until(|s| s.has_row("Jack: FINAL_ANSWER_WWW")),
+        sess.wait_until(|s| s.has_row("jack \u{25b8}FINAL_ANSWER_WWW")),
         "the turn's final answer never rendered with its own attribution (#186); grid:\n{}",
         sess.grid_text()
     );
@@ -1212,9 +1212,9 @@ fn gate15_text_tool_text_render_in_order() {
         sess.grid_text()
     );
     let rows = sess.grid_rows();
-    let first = rows.iter().position(|l| l.contains("Jack: FIRSTMARK_AAA"));
+    let first = rows.iter().position(|l| l.contains("jack \u{25b8}FIRSTMARK_AAA"));
     let tool = rows.iter().position(|l| l.contains("[tool] Bash"));
-    let last = rows.iter().position(|l| l.contains("Jack: FINALMARK_BBB"));
+    let last = rows.iter().position(|l| l.contains("jack \u{25b8}FINALMARK_BBB"));
     assert!(
         first.is_some() && tool.is_some() && last.is_some(),
         "the three blocks are not all present (first {first:?}, tool {tool:?}, final {last:?}):\n{}",
@@ -1337,7 +1337,7 @@ fn gate18_a_continued_session_renders_its_history() {
         }
         sess.send(b"\r");
         assert!(
-            sess.wait_until(|s| s.grid_text().contains("Jack: PRIORREPLY_ZZZ")),
+            sess.wait_until(|s| s.grid_text().contains("jack \u{25b8}PRIORREPLY_ZZZ")),
             "turn 1's reply never rendered:\n{}",
             sess.grid_text()
         );
@@ -1361,12 +1361,12 @@ fn gate18_a_continued_session_renders_its_history() {
     // The shared deadline still fires if the turn truly never renders, so this cannot hide a real
     // absence — it only stops a *present* turn from being read as absent.
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("You: PRIORMARK_123")),
+        sess.wait_until(|s| s.grid_text().contains("you \u{25b8}PRIORMARK_123")),
         "the restored user turn is not attributed (#149):\n{}",
         sess.grid_text()
     );
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("Jack: PRIORREPLY_ZZZ")),
+        sess.wait_until(|s| s.grid_text().contains("jack \u{25b8}PRIORREPLY_ZZZ")),
         "the restored reply did not render (#149):\n{}",
         sess.grid_text()
     );

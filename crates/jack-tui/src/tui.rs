@@ -39,9 +39,11 @@ use std::sync::Mutex;
 /// Transcript attribution (#145): the label drawn before the user's own turn. Kept apart from the
 /// assistant's so a gate can assert the user's turn *with its own attribution* — a form the model
 /// cannot produce by quoting the prompt back in its reply.
-const USER_PREFIX: &str = "You: ";
-/// Transcript attribution (#145): the label drawn before the assistant's reply.
-const ASSISTANT_PREFIX: &str = "Jack: ";
+const USER_PREFIX: &str = "  you \u{25b8} ";
+/// Transcript attribution (#145): the label drawn before the assistant's reply. **#190:** right-
+/// aligned in a fixed 8-cell gutter with the user's, then a `▸` and the text. The gutter is
+/// SPACES — no `│`/`▎` — so a drag-select copies the text, never a frame glyph.
+const ASSISTANT_PREFIX: &str = " jack \u{25b8} ";
 
 /// A mouse interaction routed from the terminal to the renderer (#200). The renderer never sees
 /// crossterm types — the CLI translates [`crossterm::event::MouseEvent`] into this.
@@ -978,8 +980,8 @@ mod tests {
         ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
         let text = frame(&ui);
         let lines: Vec<&str> = text.lines().collect();
-        let user = lines.iter().position(|l| l.contains("You: MARKER"));
-        let reply = lines.iter().position(|l| l.contains("Jack: MARKER"));
+        let user = lines.iter().position(|l| l.contains("you \u{25b8} MARKER"));
+        let reply = lines.iter().position(|l| l.contains("jack \u{25b8} MARKER"));
         assert!(
             user.is_some(),
             "the user's turn needs its own attribution: \n{text}"
@@ -1268,7 +1270,7 @@ mod tests {
             "tool result line missing:\n{text}"
         );
         assert!(
-            text.lines().any(|l| l.contains("Jack: AFTER_BBB")),
+            text.lines().any(|l| l.contains("jack \u{25b8} AFTER_BBB")),
             "the post-tool answer was not rendered with its own attribution (#186):\n{text}"
         );
     }
