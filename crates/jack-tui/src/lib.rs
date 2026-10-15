@@ -44,6 +44,7 @@ pub mod headless;
 pub mod herdr;
 pub mod keymap;
 pub mod permission_dialog;
+pub mod slash_menu;
 pub mod status;
 pub mod stream_json;
 pub mod theme;

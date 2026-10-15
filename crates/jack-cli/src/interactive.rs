@@ -1025,9 +1025,19 @@ fn spawn_key_reader<F, M, S>(
                             let _ = tx.send(InputEvent::Quit);
                             break;
                         }
-                        // Mapped keys that are not composer bindings (Tab/ShiftTab, the dialog's
+                        Some(Key::Tab) => {
+                            // #213 (T-52/T-53): Tab completes the slash command — commands ONLY
+                            // for now (paths and `@` are later). `/q` + Tab → `/quit`; with several
+                            // matches it extends to their longest unambiguous prefix, and is a
+                            // no-op if that would not lengthen the input.
+                            if let Some(done) = jack_tui::slash_menu::complete(composer.text()) {
+                                composer.set(done);
+                                echo(&composer);
+                            }
+                        }
+                        // Mapped keys that are not composer bindings (ShiftTab, the dialog's
                         // Ctrl-E, the onboarding Ctrl-T) do nothing in the composer.
-                        Some(Key::Tab | Key::ShiftTab | Key::CtrlT | Key::CtrlE) => {}
+                        Some(Key::ShiftTab | Key::CtrlT | Key::CtrlE) => {}
                         // Not a mapped key: ordinary text, editing, and keyboard scrollback.
                         None => match key.code {
                             // Caret motions (T-10). `Home`/`End` move the caret while editing, but

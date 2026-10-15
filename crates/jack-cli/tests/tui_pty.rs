@@ -1739,6 +1739,27 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     );
 }
 
+/// GATE 25 (#213, T-52/53) — `/q` + Tab completes to `/quit`.
+///
+/// Scope is slash commands only. The completion is driven through a real pty: type `/q`, send the
+/// Tab byte, and assert the composer shows `/quit` — the same check the operator's own harness
+/// makes against the installed binary.
+#[test]
+fn gate25_q_tab_completes_to_quit() {
+    let _serial = pty_lock();
+    let sess = boot();
+    for b in b"/q" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\t"); // Tab
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("/quit")),
+        "`/q`+Tab did not complete to `/quit` (#213); composer row = {:?}",
+        sess.composer_row()
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
