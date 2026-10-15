@@ -43,7 +43,7 @@ pub struct Rgb {
 impl Rgb {
     /// A hex-free constructor, const so a theme can be a `const`.
     #[must_use]
-    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Rgb { r, g, b }
     }
 
@@ -183,13 +183,13 @@ impl std::ops::Index<Token> for ThemeLookup {
 /// nothing else. Values are chosen for a dark terminal: labels bright, tool lines and detail
 /// receding, errors warm, hints quiet.
 const DARK_TABLE: [Rgb; 7] = [
-    Rgb::rgb(0xC0, 0xC0, 0xC0), // RoleLabel   — present but not loud
-    Rgb::rgb(0x8A, 0xB0, 0xD8), // ToolLine    — cool, distinct from prose
-    Rgb::rgb(0x80, 0x80, 0x80), // DimDetail   — recedes
-    Rgb::rgb(0xD9, 0x6B, 0x6B), // Error       — warm
-    Rgb::rgb(0xE0, 0xC0, 0x70), // Spinner     — the one thing that moves
-    Rgb::rgb(0x70, 0x70, 0x70), // Hint        — quietest text on screen
-    Rgb::rgb(0xB0, 0xB0, 0xB0), // StatusText  — ordinary
+    Rgb::new(0xC0, 0xC0, 0xC0), // RoleLabel   — present but not loud
+    Rgb::new(0x8A, 0xB0, 0xD8), // ToolLine    — cool, distinct from prose
+    Rgb::new(0x80, 0x80, 0x80), // DimDetail   — recedes
+    Rgb::new(0xD9, 0x6B, 0x6B), // Error       — warm
+    Rgb::new(0xE0, 0xC0, 0x70), // Spinner     — the one thing that moves
+    Rgb::new(0x70, 0x70, 0x70), // Hint        — quietest text on screen
+    Rgb::new(0xB0, 0xB0, 0xB0), // StatusText  — ordinary
 ];
 
 #[cfg(test)]
@@ -209,8 +209,8 @@ mod tests {
 
     #[test]
     fn an_override_replaces_exactly_one_token() {
-        let custom = Theme::new("test", &[(Token::Hint, Rgb::rgb(1, 2, 3))]);
-        assert_eq!(custom.get(Token::Hint), Rgb::rgb(1, 2, 3));
+        let custom = Theme::new("test", &[(Token::Hint, Rgb::new(1, 2, 3))]);
+        assert_eq!(custom.get(Token::Hint), Rgb::new(1, 2, 3));
         // Everything else is still the dark default — a partial theme is impossible.
         assert_eq!(custom.get(Token::Error), Theme::dark().get(Token::Error));
         assert_eq!(custom.name(), "test");
@@ -221,7 +221,7 @@ mod tests {
         // The indirection T-02 promises: swapping the theme changes the resolved colour without
         // touching a call site.
         let a = Theme::dark();
-        let b = Theme::new("inverse", &[(Token::Hint, Rgb::rgb(0xFF, 0, 0))]);
+        let b = Theme::new("inverse", &[(Token::Hint, Rgb::new(0xFF, 0, 0))]);
         assert_ne!(a.get(Token::Hint), b.get(Token::Hint));
         assert_eq!(a.get(Token::RoleLabel), b.get(Token::RoleLabel));
     }
