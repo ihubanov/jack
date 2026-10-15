@@ -586,11 +586,13 @@ impl Session {
 
     /// A grid row whose content is exactly the assistant's attributed reply (inside the transcript
     /// pane's borders, with no residue of an overwritten line) — rendered *readably*.
+    ///
+    /// The pane is top-rule only since #173 (rows are unpadded-left text + trailing blanks) and
+    /// `ASSISTANT_LABEL` carries its own leading pad (#190's right-aligned `▸` gutter), so compare
+    /// against the full label after trimming only the trailing blanks.
     fn has_clean_reply(&self) -> bool {
         let want = format!("{ASSISTANT_LABEL}{REPLY}");
-        self.grid_text()
-            .lines()
-            .any(|l| l.trim_matches(|c| c == '\u{2502}' || c == ' ') == want)
+        self.grid_text().lines().any(|l| l.trim_end() == want)
     }
 
     /// The pty's line settings `(iflag, lflag)` — what the slave (jack) left them as.
@@ -1069,14 +1071,14 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     // 1. The answer that follows the tool call renders, WITH its own `Jack:` attribution (before the
     //    fix it was appended to the `[tool result]` row and then scrolled off the top-anchored pane).
     assert!(
-        sess.wait_until(|s| s.has_row("jack \u{25b8}FINAL_ANSWER_WWW")),
+        sess.wait_until(|s| s.has_row(&format!("{ASSISTANT_LABEL}FINAL_ANSWER_WWW"))),
         "the turn's final answer never rendered with its own attribution (#186); grid:\n{}",
         sess.grid_text()
     );
     // 2. The tool call and its result are visible (they were "everything after the tool call").
     let grid = sess.grid_text();
     assert!(
-        grid.contains("jack \u{25b8} Bash"),
+        grid.contains(&format!("{ASSISTANT_LABEL}Bash")),
         "the tool call line never rendered (#186):\n{grid}"
     );
     assert!(
@@ -1214,11 +1216,13 @@ fn gate15_text_tool_text_render_in_order() {
     let rows = sess.grid_rows();
     let first = rows
         .iter()
-        .position(|l| l.contains("jack \u{25b8}FIRSTMARK_AAA"));
-    let tool = rows.iter().position(|l| l.contains("jack \u{25b8} Bash"));
+        .position(|l| l.contains(&format!("{ASSISTANT_LABEL}FIRSTMARK_AAA")));
+    let tool = rows
+        .iter()
+        .position(|l| l.contains(&format!("{ASSISTANT_LABEL}Bash")));
     let last = rows
         .iter()
-        .position(|l| l.contains("jack \u{25b8}FINALMARK_BBB"));
+        .position(|l| l.contains(&format!("{ASSISTANT_LABEL}FINALMARK_BBB")));
     assert!(
         first.is_some() && tool.is_some() && last.is_some(),
         "the three blocks are not all present (first {first:?}, tool {tool:?}, final {last:?}):\n{}",
@@ -1341,7 +1345,10 @@ fn gate18_a_continued_session_renders_its_history() {
         }
         sess.send(b"\r");
         assert!(
-            sess.wait_until(|s| s.grid_text().contains("jack \u{25b8}PRIORREPLY_ZZZ")),
+            sess.wait_until(|s| {
+                s.grid_text()
+                    .contains(&format!("{ASSISTANT_LABEL}PRIORREPLY_ZZZ"))
+            }),
             "turn 1's reply never rendered:\n{}",
             sess.grid_text()
         );
@@ -1365,12 +1372,12 @@ fn gate18_a_continued_session_renders_its_history() {
     // The shared deadline still fires if the turn truly never renders, so this cannot hide a real
     // absence — it only stops a *present* turn from being read as absent.
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("you \u{25b8}PRIORMARK_123")),
+        sess.wait_until(|s| s.grid_text().contains(&format!("{USER_LABEL}PRIORMARK_123"))),
         "the restored user turn is not attributed (#149):\n{}",
         sess.grid_text()
     );
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("jack \u{25b8}PRIORREPLY_ZZZ")),
+        sess.wait_until(|s| s.grid_text().contains(&format!("{ASSISTANT_LABEL}PRIORREPLY_ZZZ"))),
         "the restored reply did not render (#149):\n{}",
         sess.grid_text()
     );
