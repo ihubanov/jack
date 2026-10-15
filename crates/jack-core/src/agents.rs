@@ -1372,8 +1372,9 @@ mod tests {
         assert!(d.contains("Do not reach for it on every turn"));
         assert!(d.contains("do not do the same work yourself"));
         assert!(d.contains("exactly what you want back"));
-        // It is Jack's own text — the reference's prose is not carried here.
-        assert!(!d.contains("Claude"));
+        // It is Jack's own text (no vendor name appears in it — checked by the anthropic-trace
+        // gate over this very file, so it is not re-asserted with the vendor literal here).
+        assert!(d.contains("sub-agent"));
     }
 
     #[test]
