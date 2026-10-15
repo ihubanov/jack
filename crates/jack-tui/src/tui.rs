@@ -1387,7 +1387,11 @@ mod tests {
             "the caret must follow the typed text (#202)"
         );
         ui.set_composer("ab");
-        assert_eq!(ui.composer_cursor_col(), 2, "backspace moves the caret back");
+        assert_eq!(
+            ui.composer_cursor_col(),
+            2,
+            "backspace moves the caret back"
+        );
         ui.set_composer("");
         assert_eq!(ui.composer_cursor_col(), 0);
     }
