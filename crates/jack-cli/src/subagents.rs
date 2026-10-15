@@ -62,11 +62,27 @@ pub fn shared_provider(wire: Arc<AnthropicWire>) -> Box<dyn Provider> {
 /// completion is never silent).
 ///
 /// `dispatch` returns as soon as the task is spawned, so the lead's turn does not block.
-pub struct RuntimeDispatcher;
+///
+/// It holds the **session runtime's** [`Handle`], not a bare `tokio::spawn`. The interactive turn
+/// (#212 T-08) runs on a dedicated per-turn thread with its own runtime so a blocking model call
+/// can never wedge the input loop; a plain `tokio::spawn` there would put the child on THAT thread's
+/// runtime, which is dropped when the turn ends — killing a `run_in_background` child and losing its
+/// report. Spawning through the captured session handle pins every child to the long-lived runtime
+/// the session was started on, so a background report still folds in on the lead's next turn (#181).
+pub struct RuntimeDispatcher(tokio::runtime::Handle);
+
+impl RuntimeDispatcher {
+    /// A dispatcher that spawns background children on `handle` — the session runtime
+    /// ([`tokio::runtime::Handle::current`] at the point the session is wired).
+    #[must_use]
+    pub fn new(handle: tokio::runtime::Handle) -> Self {
+        Self(handle)
+    }
+}
 
 impl BackgroundDispatcher for RuntimeDispatcher {
     fn dispatch(&self, job: BackgroundJob) {
-        tokio::spawn(async move {
+        self.0.spawn(async move {
             // The child's own context: a single user message carrying the task prompt, no parent
             // history (mirrors the foreground path in `SubagentRunner::spawn`).
             let messages = vec![Message {
@@ -178,7 +194,7 @@ pub fn agent_tool_runner(
         trust,
         environment_block,
     };
-    let spawner =
-        SubagentRunner::new(factory).with_background(Arc::new(RuntimeDispatcher), channel);
+    let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
+    let spawner = SubagentRunner::new(factory).with_background(Arc::new(dispatcher), channel);
     Box::new(AgentToolRunner::new(spawner, inner))
 }
