@@ -60,7 +60,7 @@ impl Rgb {
 /// The set is the operator's own list (#190/T-02): role labels, tool lines, dim detail, error,
 /// spinner, hint. New meaning ⇒ new variant here; a new *shade* of an existing meaning ⇒ a value
 /// change in a [`Theme`], never a new token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Token {
     /// The `user` / `assistant` role label at the left of a transcript line.
     RoleLabel,

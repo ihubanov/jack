@@ -436,15 +436,14 @@ mod tests {
     }
 
     /// T-34 acceptance: a statusline **command actually receives the payload** on stdin.
+    ///
+    /// The command is portable (`cat`, no interpreter dependency a runner might lack): it echoes
+    /// the JSON back, and the test asserts the model field crossed the boundary intact.
     #[test]
     fn statusline_command_receives_the_payload() {
-        // The command echoes the field it was handed — proving the JSON crossed the boundary.
-        let out = run_statusline_command(
-            "cat | python3 -c 'import sys,json;print(json.load(sys.stdin)[\"model\"][\"display_name\"])'",
-            &sample_payload(),
-        )
-        .unwrap();
-        assert_eq!(out.trim(), "M");
+        let out = run_statusline_command("cat", &sample_payload()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["model"]["display_name"], "M");
     }
 
     /// T-32: the verb is stable across redraws within a turn, and can differ between turns.
