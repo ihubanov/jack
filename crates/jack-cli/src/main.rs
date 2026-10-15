@@ -547,8 +547,9 @@ struct Cli {
     /// `setup-token` manage the reference's native auto-updater and subscription login. Jack ships a
     /// signed tarball and installs the new one, so these exist only to say so — they are here, and
     /// counted present by the surface gate, but they refuse with a named reason and never act.
+    /// Jack's OWN hidden `sage` command (#218) shares this slot; see [`TopSubcommand`].
     #[command(subcommand)]
-    command: Option<RefusedCommand>,
+    command: Option<TopSubcommand>,
 
     // --- #155 bucket A: ACCEPT-AND-IGNORE flags. Each parses and does NOTHING; ignoring is the
     // correct behaviour for a local-gateway build, and the reason is on each line. They are read
@@ -591,12 +592,12 @@ struct Cli {
     mcp_debug: bool,
 }
 
-/// The four reference commands Jack refuses by name (#155 bucket D). Argument-less: each prints a
-/// named reason — what Jack does INSTEAD — and exits non-zero. They are real subcommands so they
-/// appear in `--help` and the surface gate counts them present, and so a reference invocation gets
-/// a refusal rather than silence.
+/// The top-level subcommand slot. Mostly reference commands Jack refuses by name (#155 bucket D) —
+/// argument-less, each prints a named reason (what Jack does INSTEAD) and exits non-zero; they are
+/// real subcommands so they appear in `--help` and the surface gate counts them present. The one
+/// exception is Jack's OWN hidden `sage` command (#218), which acts rather than refuses.
 #[derive(Debug, Subcommand)]
-enum RefusedCommand {
+enum TopSubcommand {
     /// Not supported: Jack ships a signed tarball; install it with `install.sh`, not an auto-updater.
     Install,
     /// Not supported: Jack's update is to install the new tarball (`install.sh`), not a native updater.
@@ -615,6 +616,25 @@ enum RefusedCommand {
         #[command(subcommand)]
         cmd: Option<AuthRefused>,
     },
+    /// Jack's OWN hidden command (#218): control Jack's SAGE node — the daemon Jack starts on first
+    /// attach and stops when the LAST attacher detaches. This is the one variant that ACTS rather
+    /// than refuses — the enum carries both kinds. `sage stop` is the explicit escape hatch. Hidden
+    /// because it is an internal control surface, not part of Jack's user-facing CLI.
+    #[command(hide = true)]
+    Sage {
+        #[command(subcommand)]
+        cmd: SageCommand,
+    },
+}
+
+/// Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
+#[derive(Debug, Subcommand)]
+enum SageCommand {
+    /// Stop Jack's SAGE node for this config home: signal the pid its sentinel records and remove
+    /// the sentinel. The EXPLICIT escape hatch (#218 item 2), and the thing docs can point at — safe
+    /// after a SIGKILLed Jack, whose stale claim ages out rather than pinning the node forever.
+    /// Argument-less: Jack runs ONE node per config home, so there is no session to select.
+    Stop,
 }
 
 /// The reference's `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
@@ -634,21 +654,27 @@ enum AuthRefused {
 }
 
 /// The reason each refused command prints, naming what Jack does INSTEAD (#155 D).
-fn refused_reason(cmd: &RefusedCommand) -> &'static str {
+fn refused_reason(cmd: &TopSubcommand) -> &'static str {
     match cmd {
-        RefusedCommand::Install => {
+        TopSubcommand::Sage { .. } => {
+            // #218: `sage` is Jack's OWN command and it ACTS — `run()` handles it before this is
+            // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
+            // rather than print a refusal for a command that is supposed to work.
+            unreachable!("`sage` acts; refused_reason is never called with TopSubcommand::Sage")
+        }
+        TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
         }
-        RefusedCommand::Update => {
+        TopSubcommand::Update => {
             "jack: `update` is not supported: Jack's update is to install the new tarball (`install.sh`)"
         }
-        RefusedCommand::Doctor => {
+        TopSubcommand::Doctor => {
             "jack: `doctor` is not supported: it health-checks an auto-updater Jack does not have"
         }
-        RefusedCommand::SetupToken => {
+        TopSubcommand::SetupToken => {
             "jack: `setup-token` is not supported: Jack has no subscription; it talks to a local endpoint"
         }
-        RefusedCommand::Auth { .. } => {
+        TopSubcommand::Auth { .. } => {
             "jack: `auth` is not supported: Jack has no account — it uses openai-compatible \
              endpoints YOU supply. Set JACK_BASE_URL / JACK_API_KEY / JACK_MODEL for your own endpoint"
         }
@@ -675,10 +701,18 @@ fn acknowledge_noop_flags(cli: &Cli) {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match Cli::try_parse() {
+    let code = match Cli::try_parse() {
         Ok(cli) => run(cli).await,
         Err(err) => report(err),
-    }
+    };
+    // #218: if this process attached to (or started) Jack's SAGE node, the LAST attacher out stops
+    // it and removes the sentinel. A no-op when nothing attached (the common dump/parse-only run),
+    // and best-effort by design: a SIGKILLed Jack runs no hook at all, so its claim ages out via the
+    // sentinel's pid+starttime liveness rather than pinning the node forever. Placed here, after
+    // `run`, so it fires on EVERY exit path (a `-p` turn, the interactive session, a refused
+    // subcommand, a `--dump-*` surface that attached a node to read the board).
+    sage_node::detach_on_exit();
+    code
 }
 
 /// Carry out a parsed invocation.
@@ -687,6 +721,22 @@ async fn run(cli: Cli) -> ExitCode {
         // Jack stamps its own version; byte-exact build-stamp parity is M8 (fixture pending).
         println!("jack {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+    // #218: Jack's OWN `sage` command ACTS — dispatch it BEFORE the refusal block. It is the one
+    // TopSubcommand that is not a #155 bucket-D refusal, so it must never reach `refused_reason`.
+    if let Some(TopSubcommand::Sage { cmd }) = &cli.command {
+        return match cmd {
+            SageCommand::Stop => match sage_node::stop() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    ExitCode::from(1)
+                }
+            },
+        };
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.
