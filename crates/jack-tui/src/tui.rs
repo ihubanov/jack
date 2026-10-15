@@ -205,6 +205,43 @@ impl<B: Backend> TuiUi<B> {
         answer
     }
 
+    /// Show the workspace-trust dialog (#202) as the pending overlay, its selection reset to option
+    /// 1. The CALLER drives it with real keys ([`TuiUi::dialog_move`] / [`TuiUi::dialog_selected`])
+    /// and closes it with [`TuiUi::clear_dialog`] — the minimal live capture that #77's input loop
+    /// generalizes. Nothing here answers by itself, so nothing can grant trust by default.
+    pub fn render_workspace_trust(&self, cwd: &std::path::Path) {
+        *self.pending_dialog.lock().unwrap() = Some(PermissionDialog::workspace_trust(cwd));
+        *self.dialog_selected.lock().unwrap() = 1;
+        self.draw();
+    }
+
+    /// Move the open dialog's selection by `delta` rows, clamped to its option count (#202/#77).
+    pub fn dialog_move(&self, delta: i32) {
+        let n = self
+            .pending_dialog
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.options.len())
+            .unwrap_or(1)
+            .max(1);
+        let mut sel = self.dialog_selected.lock().unwrap();
+        *sel = (*sel as i32 + delta).clamp(1, n as i32) as usize;
+        drop(sel);
+        self.draw();
+    }
+
+    /// The open dialog's selected option, **1-based** (#202/#77).
+    pub fn dialog_selected(&self) -> usize {
+        *self.dialog_selected.lock().unwrap()
+    }
+
+    /// Close the open dialog and redraw (#202/#77).
+    pub fn clear_dialog(&self) {
+        *self.pending_dialog.lock().unwrap() = None;
+        self.draw();
+    }
+
     /// Queue an [`InputEvent`] for the next [`Ui::next_input`] (#77). The live reader that fills
     /// this from a real keypress lands with the interactive runner; this makes the seam drivable.
     pub fn queue_input(&self, event: InputEvent) {

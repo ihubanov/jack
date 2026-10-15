@@ -791,35 +791,18 @@ fn config_home() -> PathBuf {
 #[cfg(any(feature = "live-transport", feature = "tui"))]
 fn workspace_trust(cli: &Cli) -> Result<WorkspaceTrust, ExitCode> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut store = trust::TrustStore::open(&config_home());
+    let store = trust::TrustStore::open(&config_home());
     if store.trust_for(&cwd) == WorkspaceTrust::Trusted {
         return Ok(WorkspaceTrust::Trusted);
     }
+    // #202: an INTERACTIVE run DEFERS the question to the TUI — `run_interactive` asks it through the
+    // trust dialog once the screen is up. This used to be a bare `read_line` here, because trust
+    // resolved before the TUI existed; the dialog now lives where the screen does. A NON-interactive
+    // run (no TTY, or `-p`) still FAILS here with the named refusal and never hangs on stdin (#188):
+    // the refusal is unchanged, only the interactive surface moved.
     let interactive = cli.prompt.is_none() && cli.input_format.as_deref() != Some("stream-json");
     if interactive && std::io::stdin().is_terminal() {
-        eprintln!(
-            "jack: this directory is not recorded as trusted: {}",
-            cwd.display()
-        );
-        eprint!("jack: trust it and continue? [y/N] ");
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        if matches!(line.trim(), "y" | "Y" | "yes" | "YES") {
-            return match store.record(&cwd) {
-                Ok(path) => {
-                    eprintln!(
-                        "jack: trusted {} (recorded in {})",
-                        cwd.display(),
-                        path.display()
-                    );
-                    Ok(WorkspaceTrust::Trusted)
-                }
-                Err(err) => {
-                    eprintln!("jack: could not record trust for {}: {err}", cwd.display());
-                    Err(ExitCode::from(1))
-                }
-            };
-        }
+        return Ok(WorkspaceTrust::Untrusted);
     }
     eprintln!("{}", trust::refusal(&cwd));
     Err(ExitCode::from(1))
