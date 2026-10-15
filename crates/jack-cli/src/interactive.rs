@@ -492,7 +492,7 @@ pub async fn run_interactive(
     spawn_key_reader(
         tx,
         Arc::clone(&turn_active),
-        move |text| composer_ui.set_composer(text),
+        move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
         move |cmd| scroll_ui.scroll(cmd),
     );
@@ -927,9 +927,20 @@ fn to_keymap_key(
 
 /// Read terminal keys on a blocking thread, translating them into [`InputEvent`]s.
 ///
-/// The composer is line-edited here — printable keys append, `Backspace` deletes, `Enter`
-/// submits (the one composer binding pinned by observation, spec §6). Every edit is echoed through
-/// `on_edit` so the renderer redraws the composer line (#132): without this the user types blind.
+/// The composer is edited through [`jack_tui::Composer`] — a real **caret model** (T-10), not a
+/// bare `String` that only append/truncate at the tail. Printable keys insert *at* the caret,
+/// `Backspace`/`Delete` remove before/at it, and `Left`/`Right`, `Ctrl-Left`/`Ctrl-Right`,
+/// `Home`/`End` move it. `Enter` submits (the one composer binding pinned, spec §6). Every edit is
+/// echoed through `on_edit` (text **and** caret) so the renderer redraws the composer line and parks
+/// the terminal cursor where it belongs (#132, T-10): without this the user types blind and the
+/// caret never advances.
+///
+/// The edit keys are Jack's own, **operator-specified** via `docs/TUI_ARCHITECTURE_SPEC.md` §3.2
+/// (that section names the cursor operations, not the keys) — the word-motion keys in particular
+/// are conventional readline bindings, not an observation.
+///
+/// `Ctrl-C` is Jack's own process escape, not a reproduced reference binding (its binding was
+/// not observed; `#77` holds it). A read error (terminal gone) ends the session.
 ///
 /// Interrupt and exit follow the operator-specified map in [`jack_tui::composer_key`]
 /// (`docs/TUI_ARCHITECTURE_SPEC.md` §9.5/§10): the pure keymap is the authority on what each key
@@ -953,14 +964,16 @@ fn spawn_key_reader<F, M, S>(
     on_mouse: M,
     on_scroll: S,
 ) where
-    F: Fn(String) + Send + 'static,
+    F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
     S: Fn(ScrollCmd) + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
     std::thread::spawn(move || {
-        let mut line = String::new();
+        let mut composer = jack_tui::Composer::new();
+        // Echo the current composer (text + caret) to the renderer after each edit.
+        let echo = |c: &jack_tui::Composer| on_edit(c.text(), c.caret());
         // The Ctrl-C double-press window (§9.5): a second press within `CTRL_C_EXIT_WINDOW` exits.
         let mut last_ctrl_c: Option<std::time::Instant> = None;
         loop {
@@ -971,11 +984,13 @@ fn spawn_key_reader<F, M, S>(
                         continue;
                     }
                     // The pure keymap (#77) is the authority on the interrupt/exit keys; the
-                    // timing/policy for each intent lives in the arms below.
+                    // timing/policy for each intent lives in the arms below. Everything the map
+                    // does not bind falls through to the composer caret/scroll story (T-10, #202).
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     match to_keymap_key(key.code, key.modifiers) {
                         Some(Key::Enter) => {
-                            let text = std::mem::take(&mut line);
-                            on_edit(String::new()); // clear the composer on submit
+                            let text = composer.clear();
+                            echo(&composer); // clear the composer on submit
                             if tx.send(InputEvent::Submit { text }).is_err() {
                                 break;
                             }
@@ -1001,7 +1016,7 @@ fn spawn_key_reader<F, M, S>(
                         }
                         Some(Key::CtrlD) => {
                             // §9.5: Ctrl-D exits only an EMPTY composer.
-                            if line.is_empty() {
+                            if composer.is_empty() {
                                 let _ = tx.send(InputEvent::Quit);
                                 break;
                             }
@@ -1015,32 +1030,63 @@ fn spawn_key_reader<F, M, S>(
                         Some(Key::Tab | Key::ShiftTab | Key::CtrlT | Key::CtrlE) => {}
                         // Not a mapped key: ordinary text, editing, and keyboard scrollback.
                         None => match key.code {
-                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                line.push(c);
-                                on_edit(line.clone());
+                            // Caret motions (T-10). `Home`/`End` move the caret while editing, but
+                            // still scroll to top/tail when the composer is empty (below) — same
+                            // split as Up/Down.
+                            KeyCode::Left if ctrl => {
+                                composer.word_left();
+                                echo(&composer);
+                            }
+                            KeyCode::Right if ctrl => {
+                                composer.word_right();
+                                echo(&composer);
+                            }
+                            KeyCode::Left => {
+                                composer.move_left();
+                                echo(&composer);
+                            }
+                            KeyCode::Right => {
+                                composer.move_right();
+                                echo(&composer);
+                            }
+                            KeyCode::Char(c) if !ctrl => {
+                                composer.insert(c);
+                                echo(&composer);
                             }
                             KeyCode::Backspace => {
-                                line.pop();
-                                on_edit(line.clone());
+                                composer.delete_back();
+                                echo(&composer);
+                            }
+                            KeyCode::Delete => {
+                                composer.delete_forward();
+                                echo(&composer);
                             }
                             // Keyboard scrollback (#202): mouse reporting is OFF by default (any
-                            // reporting steals drag-select in VTE), so the wheel arrives as plain arrow
-                            // keys (xterm alternate-scroll) and the engine is KEYS. shift+arrows always
-                            // scroll one line; Up/Down scroll one line ONLY while the composer is empty
-                            // — editing keeps them for the caret / input history (T-12). PgUp/PgDn a
-                            // page; Home/End jump to the top / back to the live tail (#215).
+                            // reporting steals drag-select in VTE), so the wheel arrives as plain
+                            // arrow keys (xterm alternate-scroll) and the engine is KEYS.
+                            // shift+arrows always scroll one line; Up/Down/Home/End scroll ONLY
+                            // while the composer is empty — editing keeps them for the caret /
+                            // input history (T-12). PgUp/PgDn a page (#215).
                             KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                                 on_scroll(ScrollCmd::LineUp);
                             }
                             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                                 on_scroll(ScrollCmd::LineDown);
                             }
-                            KeyCode::Up if line.is_empty() => on_scroll(ScrollCmd::LineUp),
-                            KeyCode::Down if line.is_empty() => on_scroll(ScrollCmd::LineDown),
+                            KeyCode::Up if composer.is_empty() => on_scroll(ScrollCmd::LineUp),
+                            KeyCode::Down if composer.is_empty() => on_scroll(ScrollCmd::LineDown),
                             KeyCode::PageUp => on_scroll(ScrollCmd::PageUp),
                             KeyCode::PageDown => on_scroll(ScrollCmd::PageDown),
-                            KeyCode::Home => on_scroll(ScrollCmd::Home),
-                            KeyCode::End => on_scroll(ScrollCmd::End),
+                            KeyCode::Home if composer.is_empty() => on_scroll(ScrollCmd::Home),
+                            KeyCode::End if composer.is_empty() => on_scroll(ScrollCmd::End),
+                            KeyCode::Home => {
+                                composer.home();
+                                echo(&composer);
+                            }
+                            KeyCode::End => {
+                                composer.end();
+                                echo(&composer);
+                            }
                             _ => {}
                         },
                     }

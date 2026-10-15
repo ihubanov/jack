@@ -164,13 +164,22 @@ impl<B: Backend> TuiUi<B> {
     /// the user sees what they type. Passing an empty string clears the composer (on submit).
     pub fn set_composer(&self, text: impl Into<String>) {
         let text = text.into();
-        // #202 regression from !305: the caret must follow the TEXT. It was written ONLY by the
-        // click handler, so it sat at 0 and the rendered cursor never left the prompt while the text
-        // grew past it. Every composer edit funnels through here (typing, backspace, the clear on
-        // submit), so tracking the text's end here makes the cursor travel with what is typed; a
-        // click is one input among several, not the only one.
-        *self.composer_cursor.lock().unwrap() = text.chars().count() as u16;
-        *self.composer.lock().unwrap() = text;
+        // Caret at the END of the text. #202 regression from !305: the caret must follow the TEXT —
+        // it was written ONLY by the click handler, so it sat at 0 while the text grew past it.
+        // Every edit that has no mid-text position (accept, click, the clear on submit) funnels
+        // through here; the interactive key reader uses `set_composer_caret` to place it precisely.
+        let caret = text.chars().count();
+        self.set_composer_caret(text, caret);
+    }
+
+    /// Replace the composer line **and its caret column** and redraw (T-10). The interactive key
+    /// reader drives this on every edit so the caret lands where the model says — mid-text after a
+    /// `Left`/`Home`/word move, so `Backspace` then deletes *at* the caret rather than the tail.
+    /// Before the caret model, `set_composer` only ever parked the caret at the text's end.
+    /// `caret` is a char index into `text`; the terminal cursor is parked there at draw time.
+    pub fn set_composer_caret(&self, text: impl Into<String>, caret: usize) {
+        *self.composer_cursor.lock().unwrap() = caret as u16;
+        *self.composer.lock().unwrap() = text.into();
         self.draw();
     }
 
@@ -1471,5 +1480,18 @@ mod tests {
         );
         ui.set_composer("");
         assert_eq!(ui.composer_cursor_col(), 0);
+    }
+
+    /// T-10: the caret model places the caret **mid-text**. `set_composer_caret` is what the key
+    /// reader uses after a `Left`/`Home`/word move, so the rendered cursor reflects the model —
+    /// not merely the text's end, which is all `set_composer` ever did.
+    #[test]
+    fn set_composer_caret_places_the_caret_mid_text() {
+        let ui = TuiUi::new(TestBackend::new(40, 8));
+        ui.set_composer_caret("hello", 2);
+        assert_eq!(ui.composer_cursor_col(), 2, "mid-text caret (T-10)");
+        // The tail-parking path (accept / click / clear) still parks at the end.
+        ui.set_composer("hi");
+        assert_eq!(ui.composer_cursor_col(), 2);
     }
 }

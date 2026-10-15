@@ -38,6 +38,7 @@
 
 #![deny(missing_docs)]
 
+pub mod composer;
 pub mod headless;
 #[cfg(feature = "herdr")]
 pub mod herdr;
@@ -49,6 +50,7 @@ pub mod theme;
 #[cfg(feature = "tui")]
 pub mod tui;
 
+pub use composer::Composer;
 pub use headless::{HeadlessUi, OutputFormat};
 #[cfg(feature = "herdr")]
 pub use herdr::HerdrPublisher;
