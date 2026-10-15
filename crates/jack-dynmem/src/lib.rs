@@ -1,0 +1,30 @@
+//! # jack-dynmem — the dynamic-memory **transcript tier**
+//!
+//! A port of the operator's own `dynMem/` modules (operator-authored; not vendor-forked, so the
+//! clean-room discipline is not engaged). This crate is the storage-and-ranking half the
+//! virtualization port sits on:
+//!
+//! - [`embed`] — the **embedding client** ([`embed`]): an OpenAI-compatible `POST /v1/embeddings`
+//!   read through Jack's own knobs `JACK_EMBED_URL` / `JACK_EMBED_MODEL`
+//!   ([`jack_config::env_first_set`]), plus [`embed::cosine`]. **Fail-open**: absent config,
+//!   unreachable endpoint, a non-2xx, a timeout, or a shape mismatch all return `None` — never an
+//!   error and never a failed turn.
+//! - [`hybrid`] — pure BM25 + Reciprocal Rank Fusion, the sparse signal that lets a lexically
+//!   strong chunk surface past the dense ceiling.
+//! - [`vector`] — the on-disk [`vector::VectorStore`] (JSONL chunks), whose search fuses the dense
+//!   ranking with the sparse one — or, when the embedding is unavailable, falls back to the sparse
+//!   (**token-overlap**) ranking alone. That fallback is the embedding tier's degradation path: an
+//!   embed miss degrades recall quality, it does not break the session.
+//!
+//! The store is **embedding-agnostic**: callers pass vectors in, so the whole tier is unit-testable
+//! against fixture vectors with no network.
+
+#![deny(missing_docs)]
+
+pub mod embed;
+pub mod hybrid;
+pub mod vector;
+
+pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
+pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
+pub use vector::{add_chunk, open_vector_store, search, size, Chunk, VectorStore};
