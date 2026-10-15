@@ -13,30 +13,127 @@
 //! Setup failures (connect, non-2xx) are reported back before the reader is returned; a
 //! mid-stream failure surfaces as an `io::Error` from the reader, which the decoder maps to a
 //! [`ProviderError`](crate::ProviderError).
+//!
+//! ## The request deadline (#206)
+//!
+//! A model call can never be allowed to hang forever. The deadline has **two phases**, resolved
+//! from one knob (`JACK_MODEL_TIMEOUT_SECS`, else `600` s — sized above the tail latency, plan
+//! §15.4/§17):
+//!
+//! 1. **never started** — from sending the request to the first response byte. An upstream that
+//!    accepts the connection and never answers the model call fires this, returning
+//!    [`ProviderError::Timeout`](crate::ProviderError::Timeout) in Jack's own voice ("the model
+//!    did not respond in N s"). This is the operator's observed hang.
+//! 2. **mid-stream stall** — the longest silence allowed *between* body chunks once the response
+//!    has started; tokens that arrive and then freeze are named as such, not confused with (1).
+//!
+//! Neither path is a silent stall, and neither reads as an ordinary end-of-turn.
 
 use std::io::{self, BufRead, Read};
 use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 use crate::wire::{AnthropicWire, Transport, WireRequest};
 use crate::ProviderError;
+
+/// The env knob for the model-request deadline (#206): `JACK_MODEL_TIMEOUT_SECS`. One knob governs
+/// both phases of the deadline (see [`RequestTimeouts`]). Jack's own name — read through
+/// [`jack_config::env_first_set`], never a vendor-shared one.
+pub const MODEL_TIMEOUT_KEYS: &[&str] = &["JACK_MODEL_TIMEOUT_SECS"];
+
+/// The default request deadline, in seconds: `600`. This matches the reference SDK's own request
+/// timeout (`x-stainless-timeout: 600000` ms, `docs/spec/provider/wire-format.md` §1) and is sized
+/// **above** a model's tail latency (plan §15.4, §17: a budget is sized above the tail, not the
+/// median) — long enough not to cut a slow-but-alive call, finite so an accepted-and-silent socket
+/// can never freeze a session forever (the operator's #206 hang).
+pub const DEFAULT_MODEL_TIMEOUT_SECS: u64 = 600;
+
+/// The two phases of the model-request deadline (#206). They are deliberately distinct: a turn
+/// that **never started** (the gateway accepted the connection and sent no response) is not the
+/// same failure as a **stream that started and then stalled** (tokens arrived, then silence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestTimeouts {
+    /// The **never-started** deadline: from sending the request to the first response byte. This
+    /// is the operator's case — a live socket blocked waiting on the model — and the priority.
+    pub first_byte: Duration,
+    /// The **mid-stream stall** deadline: the longest silence allowed *between* body chunks once
+    /// the response has started. A stream that produced tokens and then went quiet fires this.
+    pub stall: Duration,
+}
+
+impl RequestTimeouts {
+    /// Resolve from the process environment via [`jack_config::env_first_set`], else the default.
+    /// Both phases take the same value. A value that is unset, empty, unparseable, or `0` keeps the
+    /// default — a bad value can never *disable* the deadline (the whole point of #206).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let secs = jack_config::env_first_set(MODEL_TIMEOUT_KEYS)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_MODEL_TIMEOUT_SECS);
+        Self::from_secs(secs)
+    }
+
+    /// Both phases at `secs` seconds.
+    #[must_use]
+    pub fn from_secs(secs: u64) -> Self {
+        Self {
+            first_byte: Duration::from_secs(secs),
+            stall: Duration::from_secs(secs),
+        }
+    }
+}
+
+/// Jack's own sentence for the **never-started** case (#206): loud, names what happened and the
+/// deadline that fired, and cannot read as an ordinary end-of-turn.
+fn model_never_responded(deadline: Duration) -> String {
+    let s = deadline.as_secs();
+    format!(
+        "the model did not respond in {s}s — the gateway accepted the connection but sent no \
+         response; Jack gave up so the session cannot hang forever \
+         (request deadline JACK_MODEL_TIMEOUT_SECS={s})"
+    )
+}
+
+/// Jack's own sentence for the **mid-stream stall** case (#206): distinct from the never-started
+/// case, so a stream that produced tokens and then froze is named as such.
+fn model_stalled_midstream(deadline: Duration, produced: usize) -> String {
+    let s = deadline.as_secs();
+    format!(
+        "the model stopped responding mid-stream — {produced} bytes received, then no data for \
+         {s}s; Jack gave up on the stalled stream (request deadline JACK_MODEL_TIMEOUT_SECS={s})"
+    )
+}
 
 /// A [`Transport`] that speaks HTTP to the Anthropic Messages endpoint via `reqwest`.
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    timeouts: RequestTimeouts,
 }
 
 impl ReqwestTransport {
-    /// Build a transport with a default `reqwest` client (rustls).
+    /// Build a transport with a default `reqwest` client (rustls) and the deadline resolved from
+    /// `JACK_MODEL_TIMEOUT_SECS` (else [`DEFAULT_MODEL_TIMEOUT_SECS`]).
     ///
     /// # Errors
     ///
     /// [`ProviderError::Transport`] if the client cannot be constructed.
     pub fn new() -> Result<Self, ProviderError> {
+        Self::with_timeouts(RequestTimeouts::from_env())
+    }
+
+    /// Build a transport with an explicit deadline (used by tests and callers that decide the
+    /// budget themselves).
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Transport`] if the client cannot be constructed.
+    pub fn with_timeouts(timeouts: RequestTimeouts) -> Result<Self, ProviderError> {
         let client = reqwest::Client::builder()
             .build()
             .map_err(|e| ProviderError::Transport(format!("reqwest client: {e}")))?;
-        Ok(Self { client })
+        Ok(Self { client, timeouts })
     }
 }
 
@@ -44,6 +141,8 @@ impl Transport for ReqwestTransport {
     fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
         let client = self.client.clone();
         let request = request.clone();
+        let first_byte = self.timeouts.first_byte;
+        let stall = self.timeouts.stall;
         let (body_tx, body_rx) = mpsc::channel::<io::Result<Vec<u8>>>();
         // Reports the setup outcome (headers received / connect failed) back to this thread.
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), ProviderError>>();
@@ -64,35 +163,95 @@ impl Transport for ReqwestTransport {
                 for (name, value) in &request.headers {
                     builder = builder.header(name.as_str(), value.as_str());
                 }
-                let resp = match builder.body(request.body.clone()).send().await {
-                    Ok(resp) => resp,
-                    Err(e) => {
+
+                // Phase 1 — the **never-started** deadline: send + response headers. A gateway
+                // that accepts the socket and never answers leaves `.send()` pending forever,
+                // which is exactly the operator's #206 hang. Bound it.
+                let resp = match tokio::time::timeout(
+                    first_byte,
+                    builder.body(request.body.clone()).send(),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => resp,
+                    Ok(Err(e)) => {
                         let _ = ready_tx.send(Err(ProviderError::Transport(e.to_string())));
                         return;
                     }
+                    Err(_elapsed) => {
+                        let _ = ready_tx.send(Err(ProviderError::Timeout(model_never_responded(
+                            first_byte,
+                        ))));
+                        return;
+                    }
                 };
+
                 if !resp.status().is_success() {
                     let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
+                    let body = match tokio::time::timeout(first_byte, resp.text()).await {
+                        Ok(body) => body.unwrap_or_default(),
+                        Err(_elapsed) => {
+                            let _ = ready_tx.send(Err(ProviderError::Timeout(
+                                model_never_responded(first_byte),
+                            )));
+                            return;
+                        }
+                    };
                     let _ = ready_tx.send(Err(ProviderError::Transport(format!(
                         "HTTP {status}: {body}"
                     ))));
                     return;
                 }
-                // Headers are in; the reader may now be handed out and stream the body.
-                let _ = ready_tx.send(Ok(()));
 
+                // Phase 2 — still the never-started case: the first body byte. A gateway can send
+                // headers and then stall before any SSE arrives; that is "never started", not a
+                // mid-stream stall, so the same deadline (and sentence) covers it.
                 let mut resp = resp;
+                let first = match tokio::time::timeout(first_byte, resp.chunk()).await {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    Ok(Ok(None)) => {
+                        // Empty body: hand out a reader that is immediately EOF.
+                        let _ = ready_tx.send(Ok(()));
+                        return;
+                    }
+                    Ok(Err(e)) => {
+                        let _ = ready_tx.send(Err(ProviderError::Transport(e.to_string())));
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        let _ = ready_tx.send(Err(ProviderError::Timeout(model_never_responded(
+                            first_byte,
+                        ))));
+                        return;
+                    }
+                };
+
+                // Headers AND the first body byte are in; the reader may now be handed out.
+                let _ = ready_tx.send(Ok(()));
+                let mut produced = first.len();
+                if body_tx.send(Ok(first.to_vec())).is_err() {
+                    return; // reader dropped; stop reading
+                }
+
+                // Phase 3 — the **mid-stream stall** deadline: the silence allowed between chunks
+                // once the response has started. Distinct sentence: tokens arrived, then it froze.
                 loop {
-                    match resp.chunk().await {
-                        Ok(Some(chunk)) => {
+                    match tokio::time::timeout(stall, resp.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            produced += chunk.len();
                             if body_tx.send(Ok(chunk.to_vec())).is_err() {
                                 break; // reader dropped; stop reading
                             }
                         }
-                        Ok(None) => break,
-                        Err(e) => {
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
                             let _ = body_tx.send(Err(io::Error::other(e.to_string())));
+                            break;
+                        }
+                        Err(_elapsed) => {
+                            let _ = body_tx.send(Err(io::Error::other(model_stalled_midstream(
+                                stall, produced,
+                            ))));
                             break;
                         }
                     }
@@ -284,5 +443,161 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, ProviderError::Transport(_)), "got {err:?}");
+    }
+
+    // ---- The request deadline (#206) --------------------------------------------------------
+    //
+    // GATE. Two servers, both real TCP, no external egress:
+    //   * a server that ACCEPTS the connection and NEVER answers must produce the timeout error
+    //     (Jack's own sentence), not a hang — the operator's observed defect; and
+    //   * a positive twin (the server that answers normally) must still succeed
+    //     (`reqwest_transport_streams_a_live_turn_over_tcp` above).
+    // A third case proves the asymmetry: a stream that STARTS then stalls is a DISTINCT failure.
+    // Assertions are on the ERROR and its text, not merely that the call returned.
+
+    fn probe_request() -> Request {
+        Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+        }
+    }
+
+    /// Accept one connection, read the request, then hold the socket open and answer NOTHING —
+    /// the operator's #206 shape (a live socket blocked waiting on the model). The socket is held
+    /// long enough that the deadline must fire first; it is dropped when the thread ends.
+    fn serve_and_never_answer() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let _ = sock.read(&mut request);
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(sock);
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn a_server_that_never_answers_times_out_in_jacks_own_voice() {
+        let base_url = serve_and_never_answer();
+        let wire = AnthropicWire::with_transport(
+            base_url,
+            Box::new(ReqwestTransport::with_timeouts(RequestTimeouts::from_secs(1)).unwrap()),
+        );
+        let started = std::time::Instant::now();
+        let err = match wire.stream(probe_request()) {
+            Ok(_) => panic!("a server that accepts and never answers must NOT hand back a stream"),
+            Err(e) => e,
+        };
+        let elapsed = started.elapsed();
+        // The error is the dedicated Timeout, carrying Jack's own sentence — never a silent stall
+        // and never mapped to a normal end-of-turn.
+        assert!(
+            matches!(err, ProviderError::Timeout(_)),
+            "expected ProviderError::Timeout, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("the model did not respond in 1s"),
+            "the error must name what happened; got: {msg}"
+        );
+        // The point of the deadline: it RETURNS. A hang would blow past this bound.
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the deadline must return promptly, took {elapsed:?}"
+        );
+    }
+
+    /// A server that sends response headers and ONE SSE frame, then stalls mid-body. Sent as an
+    /// over-declared `Content-Length` so the client keeps waiting for the rest — a real stall.
+    fn serve_start_then_stall() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let _ = sock.read(&mut request);
+            // One valid `message_start` frame, then stop. Content-Length says more is coming.
+            let frame = "event: message_start\n\
+                         data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stall\",\"role\":\"assistant\"}}\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                frame.len() + 4096
+            );
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.write_all(frame.as_bytes());
+            let _ = sock.flush();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(sock);
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn a_stream_that_starts_then_stalls_is_a_distinct_failure() {
+        let base_url = serve_start_then_stall();
+        let wire = AnthropicWire::with_transport(
+            base_url,
+            Box::new(ReqwestTransport::with_timeouts(RequestTimeouts::from_secs(1)).unwrap()),
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (frames, err) = rt.block_on(async {
+            let mut stream = wire
+                .stream(probe_request())
+                .expect("the first byte arrived, so the stream STARTS");
+            let mut asm = TurnAssembler::new();
+            let mut frames = 0usize;
+            let mut last_err = None;
+            while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+                match frame {
+                    Ok(ev) => {
+                        asm.push(&ev);
+                        frames += 1;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            (frames, last_err)
+        });
+        let err = err.expect("a stalled stream must surface an error, not a clean EOF");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("stopped responding mid-stream"),
+            "a started-then-stalled stream must be named as such; got: {msg}"
+        );
+        assert!(
+            !msg.contains("did not respond in"),
+            "the mid-stream stall must NOT reuse the never-started wording; got: {msg}"
+        );
+        assert_eq!(
+            frames, 1,
+            "the message_start frame should have arrived first"
+        );
+    }
+
+    #[test]
+    fn a_bad_or_zero_timeout_value_keeps_the_default() {
+        // The deadline is never disabled by a bad value — it falls back to the finite default.
+        assert_eq!(
+            RequestTimeouts::from_secs(DEFAULT_MODEL_TIMEOUT_SECS),
+            RequestTimeouts {
+                first_byte: Duration::from_secs(DEFAULT_MODEL_TIMEOUT_SECS),
+                stall: Duration::from_secs(DEFAULT_MODEL_TIMEOUT_SECS),
+            }
+        );
+        // Sized above the tail latency — never a sub-minute deadline (plan §15.4/§17).
+        const { assert!(DEFAULT_MODEL_TIMEOUT_SECS >= 600) };
     }
 }

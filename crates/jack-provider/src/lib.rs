@@ -30,7 +30,7 @@ mod wire;
 pub use egress::{check_inference, preconnect_notice};
 pub use event::{ContentBlock, Event, Message, Request, Role, StopReason, ToolDefinition};
 #[cfg(feature = "live-transport")]
-pub use live::ReqwestTransport;
+pub use live::{RequestTimeouts, ReqwestTransport, DEFAULT_MODEL_TIMEOUT_SECS, MODEL_TIMEOUT_KEYS};
 pub use quirks::{Quirks, StreamPlan};
 pub use turn::{assemble, AssistantTurn, TurnAssembler, Usage};
 pub use wire::{
@@ -87,6 +87,15 @@ pub enum ProviderError {
     /// The requested capability is not supported by this adapter or model.
     #[error("unsupported by provider: {0}")]
     Unsupported(String),
+
+    /// The model call exceeded Jack's **request deadline** and was abandoned (#206). Carries
+    /// Jack's own sentence naming exactly what happened — the never-started case (the gateway
+    /// accepted the connection and never answered) or the mid-stream stall (bytes arrived, then
+    /// the stream went silent). It is a *loud terminal failure*, deliberately distinct from
+    /// [`ProviderError::Transport`]: an upstream that accepts and never answers must never freeze
+    /// a session (the #193 family — a silent path that reads as an ordinary end-of-turn).
+    #[error("{0}")]
+    Timeout(String),
 
     /// The client-level egress guard refused the request (issue #102). Carries the **byte-exact**
     /// observed refusal sentence, so it is surfaced verbatim rather than wrapped.
