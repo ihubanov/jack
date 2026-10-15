@@ -1,0 +1,305 @@
+//! **Session facts** — the plumbing behind the conditional prompt sections (P-12/14/15/16/17/18).
+//!
+//! The six conditional sections in [`jack_core::prompt`] render from per-session facts that must be
+//! **the values the session actually runs on**, never a re-read or a default. This module resolves
+//! those facts from the *same* resolved config the run uses — the settings layers for this cwd, the
+//! resolved model, the cwd itself — and hands them to the assembler, plus the discovered-skills
+//! section (#187) so the composed prompt is exactly what a turn sends.
+//!
+//! ## Where each fact comes from
+//!
+//! | fact | source (resolution order) |
+//! |---|---|
+//! | P-12 memory files | `<config-home>/JACK.md` (user), then `<cwd>/JACK.md` (project) — read verbatim |
+//! | P-14 language | `JACK_LANGUAGE`, else setting `language` |
+//! | P-15 output style | setting `output_style`, else `JACK_OUTPUT_STYLE`, else `default` |
+//! | P-16 MCP instructions | the **connection result** passed in by the caller (a failed server is never passed) |
+//! | P-17 scratchpad | `JACK_SCRATCHPAD_DIR`, else setting `scratchpad` = true → `<config-home>/scratchpad` |
+//! | P-18 result clearing | `JACK_FUNCTION_RESULT_CLEARING` (kept count), else setting `functionResultClearing` |
+//!
+//! Every knob is Jack's **own** name (the `JACK_*` convention, #153 class 2); these features have no
+//! reference-observed config surface, so the names are Jack's design, chosen to match the env chains
+//! in [`jack_config`]. The register ruling applies: Jack's own text and Jack's own config names,
+//! never the reference's.
+
+use std::path::{Path, PathBuf};
+
+use jack_config::{read_layer, SettingsLayers};
+use jack_core::prompt::{Facts, McpInstructions, MemoryFile};
+use serde_json::Value;
+
+/// `JACK_LANGUAGE` — a configured non-default response language (P-14).
+const LANGUAGE_KEYS: &[&str] = &["JACK_LANGUAGE"];
+/// `JACK_OUTPUT_STYLE` — the active output style name (P-15).
+const OUTPUT_STYLE_KEYS: &[&str] = &["JACK_OUTPUT_STYLE"];
+/// `JACK_SCRATCHPAD_DIR` — the per-session scratchpad directory (P-17).
+const SCRATCHPAD_KEYS: &[&str] = &["JACK_SCRATCHPAD_DIR"];
+/// `JACK_FUNCTION_RESULT_CLEARING` — the number of most-recent tool results always kept (P-18).
+const CLEARING_KEYS: &[&str] = &["JACK_FUNCTION_RESULT_CLEARING"];
+
+/// The resolved inputs a session's [`Facts`] are built from. Owned by the caller so the *same*
+/// values the run uses are the ones the prompt renders from.
+pub(crate) struct SessionConfig {
+    /// The working directory the session runs in.
+    pub cwd: PathBuf,
+    /// Jack's config home (`~/.jack`, or `JACK_CONFIG_DIR`).
+    pub config_home: PathBuf,
+    /// The four settings-layer paths for this cwd (precedence source for the config knobs).
+    pub layers: SettingsLayers,
+    /// The resolved model id.
+    pub model: String,
+    /// Additional tool-reach directories (`--add-dir`).
+    pub extra_dirs: Vec<String>,
+    /// The **connected** MCP servers that supplied instructions at handshake (P-16). A server that
+    /// failed to connect is deliberately **absent** — see [`jack_core::prompt`]'s P-16 module note.
+    pub connected_mcp: Vec<McpInstructions>,
+}
+
+/// Resolve a top-level settings key through the established precedence (`docs/spec/config/config-resolution.md`
+/// §2.1), highest first: **local** (`<cwd>/.jack/settings.local.json`), then **project**
+/// (`<cwd>/.jack/settings.json`), then **user** (`<config-home>/settings.json`). The managed layer's
+/// position is not established and is deliberately not consulted (same rule the `--dump-config`
+/// surface applies).
+fn resolved_setting(layers: &SettingsLayers, key: &str) -> Option<Value> {
+    for path in [&layers.local, &layers.project, &layers.user] {
+        if let Ok(Some(value)) = read_layer(path) {
+            if let Some(found) = value.get(key) {
+                return Some(found.clone());
+            }
+        }
+    }
+    None
+}
+
+/// A non-empty trimmed string from a JSON value, or `None`.
+fn value_str(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The configured non-default language (P-14), or empty.
+fn language(layers: &SettingsLayers) -> String {
+    jack_config::env_first_set(LANGUAGE_KEYS)
+        .or_else(|| {
+            resolved_setting(layers, "language")
+                .as_ref()
+                .and_then(value_str)
+        })
+        .unwrap_or_default()
+}
+
+/// The active output style name and its own prompt body (P-15). `"default"` → not active.
+fn output_style(layers: &SettingsLayers, config_home: &Path) -> (String, String) {
+    let name = jack_config::env_first_set(OUTPUT_STYLE_KEYS)
+        .or_else(|| {
+            resolved_setting(layers, "output_style")
+                .as_ref()
+                .and_then(value_str)
+        })
+        .unwrap_or_else(|| "default".to_string());
+    if name.is_empty() || name.eq_ignore_ascii_case("default") {
+        return (String::new(), String::new());
+    }
+    // The style's own prompt body, from Jack's own `output-styles/` directory. Absent → heading only.
+    let body =
+        std::fs::read_to_string(config_home.join("output-styles").join(format!("{name}.md")))
+            .unwrap_or_default();
+    (name, body)
+}
+
+/// The per-session scratchpad directory (P-17), or empty when disabled.
+fn scratchpad(layers: &SettingsLayers, config_home: &Path) -> String {
+    if let Some(dir) = jack_config::env_first_set(SCRATCHPAD_KEYS) {
+        dir
+    } else {
+        let enabled = resolved_setting(layers, "scratchpad")
+            .as_ref()
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if enabled {
+            config_home.join("scratchpad").display().to_string()
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// How many most-recent tool results are always kept (P-18), or `None` when clearing is off.
+fn clearing_kept(layers: &SettingsLayers) -> Option<u32> {
+    match jack_config::env_first_set(CLEARING_KEYS) {
+        Some(raw) => raw.trim().parse::<u32>().ok(),
+        None => resolved_setting(layers, "functionResultClearing").and_then(|value| match value {
+            Value::Number(n) => n.as_u64().map(|n| n as u32),
+            Value::String(s) => s.trim().parse::<u32>().ok(),
+            _ => None,
+        }),
+    }
+}
+
+/// The memory / persistent-instruction files in scope (P-12), in precedence order (user, then
+/// project), read **verbatim**. A file that is absent contributes nothing.
+fn memory_files(config_home: &Path, cwd: &Path) -> Vec<MemoryFile> {
+    let candidates = [config_home.join("JACK.md"), cwd.join("JACK.md")];
+    let mut out = Vec::new();
+    for path in candidates {
+        if let Ok(contents) = std::fs::read_to_string(&path) {
+            if !contents.trim().is_empty() {
+                out.push(MemoryFile {
+                    path: path.display().to_string(),
+                    contents,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Whether `dir` is inside a git repository — a `.git` entry exists at the cwd (Jack's session
+/// always runs from the workspace root; ancestor walking is non-coverage).
+fn is_git(cwd: &Path) -> bool {
+    cwd.join(".git").exists()
+}
+
+/// Whether the cwd is a git **worktree** — `.git` is a file (a gitdir pointer), not a directory.
+fn is_worktree(cwd: &Path) -> bool {
+    cwd.join(".git").is_file()
+}
+
+/// Build the [`Facts`] a session renders from — resolved once, from the values the run uses.
+pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
+    let (output_style, output_style_prompt) = output_style(&cfg.layers, &cfg.config_home);
+    Facts {
+        cwd: cfg.cwd.display().to_string(),
+        is_git: is_git(&cfg.cwd),
+        is_worktree: is_worktree(&cfg.cwd),
+        extra_dirs: cfg.extra_dirs.clone(),
+        os: std::env::consts::OS.to_string(),
+        platform: std::env::consts::ARCH.to_string(),
+        shell: std::env::var("SHELL").unwrap_or_default(),
+        model: cfg.model.clone(),
+        knowledge_cutoff: String::new(),
+        memory_files: memory_files(&cfg.config_home, &cfg.cwd),
+        language: language(&cfg.layers),
+        output_style,
+        output_style_prompt,
+        mcp_servers: cfg.connected_mcp.clone(),
+        scratchpad: scratchpad(&cfg.layers, &cfg.config_home),
+        clearing_kept: clearing_kept(&cfg.layers),
+    }
+}
+
+/// Compose the full system prompt a turn sends: the **assembled** prompt (or an explicit
+/// `--system-prompt` override, #155 S1), with the discovered-skills section (#187) appended.
+///
+/// Both the live turn and the `--dump-system-prompt` surface call this, so the dumped bytes are the
+/// bytes a turn sends — the property that keeps the conditional sections from being dead code.
+pub(crate) fn compose(
+    system_override: Option<&str>,
+    facts: &Facts,
+    config_home: &Path,
+    cwd: &Path,
+) -> String {
+    let base = match system_override {
+        Some(prompt) => prompt.to_string(),
+        None => jack_core::prompt::assemble(facts),
+    };
+    let skills = crate::skills::skills_section(config_home, cwd);
+    if skills.is_empty() {
+        base
+    } else {
+        format!("{base}{skills}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layers() -> SettingsLayers {
+        SettingsLayers {
+            managed: PathBuf::from("/nonexistent/managed.json"),
+            user: PathBuf::from("/nonexistent/user.json"),
+            project: PathBuf::from("/nonexistent/project.json"),
+            local: PathBuf::from("/nonexistent/local.json"),
+        }
+    }
+
+    /// With nothing configured, every conditional fact is empty/off — the "identical when off"
+    /// property, at the plumbing layer.
+    #[test]
+    fn nothing_configured_leaves_every_conditional_fact_off() {
+        let cfg = SessionConfig {
+            cwd: PathBuf::from("/nonexistent/cwd"),
+            config_home: PathBuf::from("/nonexistent/home"),
+            layers: layers(),
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+        };
+        let facts = build_facts(&cfg);
+        assert!(facts.language.is_empty());
+        assert!(facts.output_style.is_empty());
+        assert!(facts.scratchpad.is_empty());
+        assert_eq!(facts.clearing_kept, None);
+        assert!(facts.memory_files.is_empty());
+        assert!(facts.mcp_servers.is_empty());
+    }
+
+    /// A settings file turns the config knobs on, resolved through the same precedence the run
+    /// uses — and the section facts reflect it.
+    #[test]
+    fn settings_turn_the_conditional_facts_on() {
+        let dir = std::env::temp_dir().join(format!("jack-facts-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let user = dir.join("settings.json");
+        std::fs::write(
+            &user,
+            r#"{"language":"French","output_style":"Explanatory","scratchpad":true,"functionResultClearing":7}"#,
+        )
+        .unwrap();
+        let layers = SettingsLayers {
+            managed: PathBuf::from("/nonexistent/managed.json"),
+            user: user.clone(),
+            project: PathBuf::from("/nonexistent/project.json"),
+            local: PathBuf::from("/nonexistent/local.json"),
+        };
+        let cfg = SessionConfig {
+            cwd: dir.join("cwd"),
+            config_home: dir.clone(),
+            layers,
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+        };
+        let facts = build_facts(&cfg);
+        assert_eq!(facts.language, "French");
+        assert_eq!(facts.output_style, "Explanatory");
+        assert!(facts.scratchpad.ends_with("scratchpad"));
+        assert_eq!(facts.clearing_kept, Some(7));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `JACK.md` in scope is read verbatim into the memory fact (P-12).
+    #[test]
+    fn a_jack_md_file_becomes_a_memory_fact() {
+        let dir = std::env::temp_dir().join(format!("jack-facts-md-{}", std::process::id()));
+        let cwd = dir.join("cwd");
+        let _ = std::fs::create_dir_all(&cwd);
+        std::fs::write(cwd.join("JACK.md"), "project rule").unwrap();
+        let cfg = SessionConfig {
+            cwd: cwd.clone(),
+            config_home: dir.clone(),
+            layers: layers(),
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+        };
+        let facts = build_facts(&cfg);
+        assert_eq!(facts.memory_files.len(), 1);
+        assert!(facts.memory_files[0].contents.contains("project rule"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

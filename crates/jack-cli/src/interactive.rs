@@ -330,10 +330,10 @@ pub async fn run_interactive(
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
-    let (mcp_tools, mcp_defs) = match mcp_config {
-        None => (Vec::new(), Vec::new()),
+    let (mcp_tools, mcp_defs, mcp_instructions) = match mcp_config {
+        None => (Vec::new(), Vec::new(), Vec::new()),
         Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(msg) => {
                 eprintln!("error: --mcp-config: {msg}");
                 return ExitCode::from(1);
@@ -351,23 +351,27 @@ pub async fn run_interactive(
     // #167: the resolved `--effort` level (default `high`) rides to the provider as
     // `output_config.effort` on the interactive path too — same value the TUI could read back.
     agent_config.effort = Some(effort.to_string());
-    // #155 S1: an explicit `--system-prompt` / `--append-system-prompt` REPLACES the default
-    // identity prompt. Set the field ONLY when a flag was given — `AgentConfig::system == None`
-    // means "send NO system block", which is not the same as keeping the default.
-    if let Some(prompt) = system {
-        agent_config.system = Some(prompt.to_string());
-    }
-    // #187: append the discovered-skills section to the chosen base (see `turn.rs`), so the skills
-    // Jack ships reach the model on the interactive path too.
+    // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
+    // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
+    // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
     let config_home = SessionStore::from_env(cwd.clone())
         .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()))
         .home()
         .to_path_buf();
-    let skills = crate::skills::skills_section(&config_home, &cwd);
-    if !skills.is_empty() {
-        let base = agent_config.system.take().unwrap_or_default();
-        agent_config.system = Some(format!("{base}{skills}"));
-    }
+    let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
+        cwd: cwd.clone(),
+        config_home: config_home.clone(),
+        layers: jack_config::SettingsLayers::resolve(&cwd, &config_home),
+        model: agent_config.model.clone(),
+        extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
+        connected_mcp: mcp_instructions,
+    });
+    agent_config.system = Some(crate::session_facts::compose(
+        system,
+        &facts,
+        &config_home,
+        &cwd,
+    ));
     // The free-lead wiring (#181): one channel shared by the `Agent`-tool runner (where a child's
     // report lands) and the lead (drained at the top of each turn). The interactive loop reuses one
     // `Agent` across turns, so a background report folds in on the next prompt.

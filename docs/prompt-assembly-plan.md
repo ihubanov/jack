@@ -58,8 +58,8 @@ Two consequences recorded so the distinction survives:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| P-01 | A prompt **assembler**: ordered named sections concatenated per session, replacing the single constant | **PARTIAL** | MERGE-ABLE BUT DEAD: assembler merged (!336, `pub mod prompt`) but `prompt::assemble()` is called by NOTHING — `git grep 'prompt::' crates/jack-cli/` = 0; `agent.rs:67` still sends the flat constant. Wiring is the row. |
-| P-02 | A **static/dynamic boundary**: everything above it is identical across sessions and cacheable, everything below is per-session | **PARTIAL** | the boundary check exists and is unit-tested (!336), but it guards a path no turn calls — same dead-path caveat as P-01. |
+| P-01 | A prompt **assembler**: ordered named sections concatenated per session, replacing the single constant | `IN-FLIGHT` | `prompt.rs` registry; **wired** by `jack-core/p-conditional-sections` — the live `-p` turn, the interactive launch and `--dump-system-prompt` now all compose through `session_facts::compose`, so the assembler is no longer dead (`git grep 'prompt::assemble' crates/jack-cli` hits) |
+| P-02 | A **static/dynamic boundary**: everything above it is identical across sessions and cacheable, everything below is per-session | `IN-FLIGHT` | enforced in `assemble_with`; the boundary property test + a conditional-section-above-the-line refusal test pin it — wired by the same MR as P-01 |
 | P-03 | Identity preamble, with the interactive and non-interactive variants distinguished | `PARTIAL` | one constant serves both |
 | P-04 | Intro section, including the security-testing posture and the no-guessed-URLs rule | `ABSENT` | |
 | P-05 | `# System` — output is user-visible, permission modes and denial handling, `<system-reminder>` tags are system-sourced, suspected injection in tool results is flagged to the user, hook feedback counts as the user's, context is compacted automatically | **IN-FLIGHT** | text landed as a STATIC section in !343 (with P-07/P-08) — pending its golden-bytes measurement. |
@@ -69,13 +69,13 @@ Two consequences recorded so the distinction survives:
 | P-09 | `# Tone and style` — including `file_path:line_number` references | `PARTIAL` | the identity constant gestures at tone |
 | P-10 | `# Output efficiency` | `ABSENT` | |
 | P-11 | `# Session-specific guidance` — assembled from whichever bullets apply to the session | `ABSENT` | needs the conditional machinery of P-01 first |
-| P-12 | Memory / persistent-instruction files injected verbatim | `ABSENT` | Jack has no equivalent surface yet; see the `H-` rows on the memory layer |
+| P-12 | Memory / persistent-instruction files injected verbatim | `IN-FLIGHT` | `prompt/memory.rs` + `Facts::memory_files`; resolved from `<config-home>/JACK.md` + `<cwd>/JACK.md` by `jack-cli/src/session_facts.rs`, shown at `--dump-system-prompt` (MR `jack-core/p-conditional-sections`) |
 | P-13 | `# Environment` — cwd, git-or-not, platform, shell, OS version, model identity and cutoff; the extra worktree warning; any additional working directories | **PARTIAL** | `# Environment` renders (cwd/git/worktree/platform/shell/model) but NO model receives it: the block reaches sub-agents (`subagents.rs:138`) and not the lead. OBSERVED COST: the installed build guessed a macOS home dir and burned a turn. Wiring is the row. |
-| P-14 | `# Language` — only when a non-default language is configured | `ABSENT` | |
-| P-15 | `# Output Style: <name>` — only when a style is active, and it also rewrites the intro's first sentence | `ABSENT` | note the coupling to P-04 |
-| P-16 | `# MCP Server Instructions` — one sub-heading per connected server that supplied instructions | `ABSENT` | Jack has `jack-mcp`; server instructions are not surfaced to the model |
-| P-17 | `# Scratchpad Directory` — only when a per-session scratchpad is enabled | `ABSENT` | |
-| P-18 | `# Function Result Clearing` — only when tool-result clearing is on, naming how many are kept | `ABSENT` | couples to the `H-` compaction rows |
+| P-14 | `# Language` — only when a non-default language is configured | `IN-FLIGHT` | `prompt/language.rs` + `Facts::language` (setting `language` / `JACK_LANGUAGE`); same MR |
+| P-15 | `# Output Style: <name>` — only when a style is active, and it also rewrites the intro's first sentence | `IN-FLIGHT` | `prompt/output_style.rs` + `Facts::output_style` (setting `output_style` / `JACK_OUTPUT_STYLE`); the intro coupling (P-04) is **not** implemented — P-04 is `ABSENT` |
+| P-16 | `# MCP Server Instructions` — one sub-heading per connected server that supplied instructions | `IN-FLIGHT` | `prompt/mcp_instructions.rs`; `jack-mcp` `connect` now captures the initialize `instructions`, and only **connected** servers reach `Facts::mcp_servers` (a failed server is never advertised) — same MR |
+| P-17 | `# Scratchpad Directory` — only when a per-session scratchpad is enabled | `IN-FLIGHT` | `prompt/scratchpad.rs` + `Facts::scratchpad` (setting `scratchpad` / `JACK_SCRATCHPAD_DIR`); same MR |
+| P-18 | `# Function Result Clearing` — only when tool-result clearing is on, naming how many are kept | `IN-FLIGHT` | `prompt/function_result_clearing.rs` + `Facts::clearing_kept` (setting `functionResultClearing` / `JACK_FUNCTION_RESULT_CLEARING`); same MR |
 | P-19 | The closing summarize-tool-results reminder | `ABSENT` | load-bearing whenever P-18 is on: it is what makes clearing safe |
 
 ## 3. Sub-agents (spec §3–§9)
