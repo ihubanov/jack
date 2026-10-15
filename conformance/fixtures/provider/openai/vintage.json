@@ -1,0 +1,66 @@
+{
+  "observed_at_utc": "2026-10-14T17:59:31Z",
+  "server": {
+    "kind": "llama.cpp llama-server (OpenAI-compatible: /v1/chat/completions)",
+    "binary_sha256": "9e67814939a986bab80934e06a21579cbb2b4c2b47e574b24382827daa75759c",
+    "version_output": "version: 0.6.0-dev (build 11617, commit 14310190c)\nbuilt with GNU 11.4.0 for Linux x86_64",
+    "launch_cmd": [
+      ".obs-cache/llama/llama-server",
+      "-m",
+      ".obs-cache/model.gguf",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "8080",
+      "-c",
+      "4096",
+      "-t",
+      "48",
+      "--jinja"
+    ]
+  },
+  "model": {
+    "path_basename": "model.gguf",
+    "sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+    "size_bytes": 491400032
+  },
+  "runtime": {
+    "ctx": 4096,
+    "threads": 48,
+    "cpu_only": true
+  },
+  "cases": [
+    "plain-stream",
+    "plain-nonstream",
+    "tool-one",
+    "tool-two",
+    "token-ceiling"
+  ],
+  "case_meta": {
+    "plain-stream": {
+      "tool_choice_sent": null,
+      "has_tool_calls": false,
+      "finish_length": false
+    },
+    "plain-nonstream": {
+      "tool_choice_sent": null,
+      "has_tool_calls": false,
+      "finish_length": false
+    },
+    "tool-one": {
+      "tool_choice_sent": "auto",
+      "has_tool_calls": true,
+      "finish_length": false
+    },
+    "tool-two": {
+      "tool_choice_sent": "auto",
+      "has_tool_calls": true,
+      "finish_length": false
+    },
+    "token-ceiling": {
+      "tool_choice_sent": null,
+      "has_tool_calls": false,
+      "finish_length": false
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "headers": {
+    "Host": "127.0.0.1:8789",
+    "Accept-Encoding": "identity",
+    "Content-Length": "142",
+    "Content-Type": "application/json",
+    "Authorization": "<redacted>",
+    "Accept": "text/event-stream"
+  },
+  "body": "{\"model\":\"local-model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly one word: ok\"}],\"stream\":true,\"max_tokens\":16,\"temperature\":0}"
+}
