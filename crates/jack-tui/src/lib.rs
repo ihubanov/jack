@@ -58,7 +58,7 @@ pub use status::{effort_status_token, header_line};
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 pub use theme::{Rgb, Theme, Token};
 #[cfg(feature = "tui")]
-pub use tui::{MouseHint, TuiUi};
+pub use tui::{MouseHint, ScrollCmd, TuiUi};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

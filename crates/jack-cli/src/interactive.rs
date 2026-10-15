@@ -43,7 +43,7 @@ use jack_core::{Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner,
 use jack_perm::{PermissionEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
-use jack_tui::{InputEvent, Key, MouseHint, StopReason, TuiUi, Ui, UiEvent};
+use jack_tui::{InputEvent, Key, MouseHint, ScrollCmd, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
 
 /// How long two `Ctrl-C` presses may be apart and still count as the exit double-press (§9.5:
@@ -488,11 +488,13 @@ pub async fn run_interactive(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let composer_ui = Arc::clone(&ui);
     let mouse_ui = Arc::clone(&ui);
+    let scroll_ui = Arc::clone(&ui);
     spawn_key_reader(
         tx,
         Arc::clone(&turn_active),
         move |text| composer_ui.set_composer(text),
         move |hint| mouse_ui.on_mouse(hint),
+        move |cmd| scroll_ui.scroll(cmd),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -944,14 +946,16 @@ fn to_keymap_key(
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M>(
+fn spawn_key_reader<F, M, S>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     on_edit: F,
     on_mouse: M,
+    on_scroll: S,
 ) where
     F: Fn(String) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
+    S: Fn(ScrollCmd) + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
@@ -1019,18 +1023,24 @@ fn spawn_key_reader<F, M>(
                                 line.pop();
                                 on_edit(line.clone());
                             }
-                            // Keyboard scrollback (#202): mouse reporting is OFF by default (the
-                            // operator's ruling — any reporting steals drag-select), so the wheel is
-                            // replaced by keys that work everywhere. PgUp/PgDn and shift+↑/↓ scroll
-                            // the transcript; they reuse the same scroll hint the wheel used to send.
-                            KeyCode::PageUp => on_mouse(MouseHint::ScrollUp),
-                            KeyCode::PageDown => on_mouse(MouseHint::ScrollDown),
+                            // Keyboard scrollback (#202): mouse reporting is OFF by default (any
+                            // reporting steals drag-select in VTE), so the wheel arrives as plain arrow
+                            // keys (xterm alternate-scroll) and the engine is KEYS. shift+arrows always
+                            // scroll one line; Up/Down scroll one line ONLY while the composer is empty
+                            // — editing keeps them for the caret / input history (T-12). PgUp/PgDn a
+                            // page; Home/End jump to the top / back to the live tail (#215).
                             KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                                on_mouse(MouseHint::ScrollUp);
+                                on_scroll(ScrollCmd::LineUp);
                             }
                             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                                on_mouse(MouseHint::ScrollDown);
+                                on_scroll(ScrollCmd::LineDown);
                             }
+                            KeyCode::Up if line.is_empty() => on_scroll(ScrollCmd::LineUp),
+                            KeyCode::Down if line.is_empty() => on_scroll(ScrollCmd::LineDown),
+                            KeyCode::PageUp => on_scroll(ScrollCmd::PageUp),
+                            KeyCode::PageDown => on_scroll(ScrollCmd::PageDown),
+                            KeyCode::Home => on_scroll(ScrollCmd::Home),
+                            KeyCode::End => on_scroll(ScrollCmd::End),
                             _ => {}
                         },
                     }

@@ -57,6 +57,25 @@ pub enum MouseHint {
     Click(u16, u16),
 }
 
+/// A **keyboard** scroll request (#202/operator). Mouse reporting is OFF (any reporting steals
+/// drag-select in VTE), so the wheel arrives as plain arrow keys (xterm alternate-scroll) and the
+/// engine is keys, not a mouse mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollCmd {
+    /// One line toward older content.
+    LineUp,
+    /// One line toward the newest content.
+    LineDown,
+    /// A page toward older content.
+    PageUp,
+    /// A page toward the newest content.
+    PageDown,
+    /// Jump to the very top of the transcript.
+    Home,
+    /// Return to the live tail (follow the newest content).
+    End,
+}
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -196,6 +215,21 @@ impl<B: Backend> TuiUi<B> {
         *s = s.saturating_sub(n);
         drop(s);
         self.draw();
+    }
+
+    /// Apply a key-driven scroll request (#202). `Home` jumps to the top; `End` returns to the live
+    /// tail. The only difference between the arrows and PgUp/PgDn is one line vs a page.
+    pub fn scroll(&self, cmd: ScrollCmd) {
+        match cmd {
+            ScrollCmd::LineUp => self.scroll_up(1),
+            ScrollCmd::LineDown => self.scroll_down(1),
+            ScrollCmd::PageUp => self.scroll_up(10),
+            ScrollCmd::PageDown => self.scroll_down(10),
+            // `Home` = the whole transcript back; the offset clamps against the live line count in
+            // `draw`, so a very large value is exactly "the top".
+            ScrollCmd::Home => self.scroll_up(u16::MAX),
+            ScrollCmd::End => self.scroll_down(u16::MAX),
+        }
     }
 
     /// Place the composer caret at terminal column `col` (#200). The composer text starts at column

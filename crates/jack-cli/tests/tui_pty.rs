@@ -1261,21 +1261,21 @@ fn gate16_keyboard_scrollback_scrolls_the_transcript() {
         "the head is already visible — the pane is too tall for this test to mean anything:\n{}",
         sess.grid_text()
     );
-    // Wheel up hard (SGR button 64) — the view must scroll back toward the head.
-    for _ in 0..12 {
-        sess.send(b"\x1b[5~"); // PgUp (keyboard scrollback; #202 removed the wheel)
+    // Wheel up hard — as the ARROW BYTES xterm emits in the alternate screen (the wheel is not
+    // reported; VTE translates it to Up/Down). One line each, composer empty. The view must scroll
+    // toward the head.
+    for _ in 0..40 {
+        sess.send(b"\x1b[A"); // Up
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_00")),
-        "the mouse wheel did not scroll the transcript (#200):\n{}",
+        "the wheel's arrow bytes did not scroll the transcript (#202):\n{}",
         sess.grid_text()
     );
-    // Wheel down (SGR button 65) returns to the tail.
-    for _ in 0..12 {
-        sess.send(b"\x1b[6~"); // PgDn
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // And back to the tail: End jumps to the live tail outright.
+    sess.send(b"\x1b[F"); // End
+    std::thread::sleep(Duration::from_millis(20));
     assert!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the mouse wheel did not return to the tail (#200):\n{}",
