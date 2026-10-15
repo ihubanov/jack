@@ -162,6 +162,22 @@ fn tool_json(def: &ToolDefinition) -> Value {
     })
 }
 
+/// Refuse a neutral request field the Anthropic Messages wire cannot express, naming it.
+///
+/// `logprobs`/`top_logprobs` (#206/#208) are an OpenAI-wire feature; the Messages API has no
+/// counterpart, so an `anthropic-wire` turn that requests them is refused rather than having the
+/// knob silently dropped.
+fn refuse_unmappable(request: &Request) -> Result<(), ProviderError> {
+    if request.logprobs || request.top_logprobs.is_some() {
+        return Err(ProviderError::Unsupported(
+            "anthropic-wire: `logprobs`/`top_logprobs` have no Anthropic Messages counterpart \
+             (use the openai-compat adapter)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Map an Anthropic `stop_reason` string to the neutral [`StopReason`].
 fn stop_reason(raw: &str) -> StopReason {
     match raw {
@@ -385,6 +401,18 @@ pub trait Transport: Send + Sync {
     fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError>;
 }
 
+/// A [`Transport`] that replays a fixed response body — no network, no socket.
+///
+/// The offline seam the `--dump-provider`/`--replay-provider` test surfaces (and the gates that
+/// drive them) use to exercise a *shipped* adapter against a captured transcript.
+pub struct ReplayTransport(pub Vec<u8>);
+
+impl Transport for ReplayTransport {
+    fn send(&self, _request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+        Ok(Box::new(std::io::Cursor::new(self.0.clone())))
+    }
+}
+
 /// The **anthropic-wire** [`Provider`] adapter (plan §5).
 pub struct AnthropicWire {
     base_url: String,
@@ -446,6 +474,9 @@ impl Provider for AnthropicWire {
         // with the observed sentence, tagged `inference:anthropic-sdk-client`, before encoding or
         // sending anything. An allowed host falls through to the transport (fetch-otherwise).
         crate::egress::check_inference(&self.base_url)?;
+        // The Anthropic Messages wire has no per-token logprobs; rather than silently dropping a
+        // requested knob (#206's judge path is OpenAI-only), refuse by name.
+        refuse_unmappable(&request)?;
         let wire = encode_request(&self.base_url, &request);
         let body = self.transport.send(&wire)?;
         Ok(Box::pin(SseStream::new(body)))
@@ -520,6 +551,8 @@ mod tests {
             max_tokens: 32000,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let wire = encode_request("http://127.0.0.1:8789", &request);
         assert_eq!(wire.method, "POST");
@@ -601,6 +634,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -641,6 +676,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -680,6 +717,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let mut stream = wire.stream(request).unwrap();
         let mut asm = TurnAssembler::new();
@@ -716,6 +755,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         }
     }
 

@@ -23,19 +23,134 @@ mod egress;
 mod event;
 #[cfg(feature = "live-transport")]
 mod live;
+mod openai;
 mod quirks;
 mod turn;
 mod wire;
 
 pub use egress::{check_inference, preconnect_notice};
-pub use event::{ContentBlock, Event, Message, Request, Role, StopReason, ToolDefinition};
+pub use event::{
+    ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason, ToolDefinition,
+    TopLogprob,
+};
 #[cfg(feature = "live-transport")]
 pub use live::{RequestTimeouts, ReqwestTransport, DEFAULT_MODEL_TIMEOUT_SECS, MODEL_TIMEOUT_KEYS};
+#[cfg(feature = "live-transport")]
+pub use openai::{finish_reason, OpenAiCompat, CHAT_COMPLETIONS_PATH, TOKEN_CEILING_FIELD};
 pub use quirks::{Quirks, StreamPlan};
 pub use turn::{assemble, AssistantTurn, TurnAssembler, Usage};
 pub use wire::{
-    base_url_from_env, encode_request, AnthropicWire, SseDecoder, SseStream, Transport, WireRequest,
+    base_url_from_env, encode_request, AnthropicWire, ReplayTransport, SseDecoder, SseStream,
+    Transport, WireRequest,
 };
+
+/// The stable adapter name for the Anthropic Messages wire (the default).
+pub const ADAPTER_ANTHROPIC: &str = "anthropic-wire";
+/// The stable adapter name for the OpenAI Chat Completions wire (#206 MR2).
+pub const ADAPTER_OPENAI: &str = "openai-compat";
+/// Every adapter name a caller may select, in the order they are tried/reported.
+pub const ADAPTER_NAMES: &[&str] = &[ADAPTER_ANTHROPIC, ADAPTER_OPENAI];
+
+/// Build the adapter named `name` for `base_url`, sending through `transport`.
+///
+/// Selection is **explicit** — a name, never sniffed from the URL. An unknown name is refused
+/// loudly, listing the valid ones.
+///
+/// # Errors
+///
+/// [`ProviderError::Unsupported`] for an unknown adapter name.
+pub fn build_provider(
+    name: &str,
+    base_url: impl Into<String>,
+    transport: Box<dyn Transport>,
+) -> Result<Box<dyn Provider>, ProviderError> {
+    let base_url = base_url.into();
+    match name {
+        ADAPTER_ANTHROPIC => Ok(Box::new(AnthropicWire::with_transport(base_url, transport))),
+        ADAPTER_OPENAI => Ok(Box::new(OpenAiCompat::with_transport(base_url, transport))),
+        other => Err(ProviderError::Unsupported(format!(
+            "unknown provider `{other}`; expected one of {ADAPTER_NAMES:?}"
+        ))),
+    }
+}
+
+/// Encode the neutral `request` in `name`'s wire shape — the encode-side twin of
+/// [`build_provider`], used by `--dump-provider` to show the exact path/auth/body a shipped
+/// adapter produces without opening a socket.
+///
+/// # Errors
+///
+/// [`ProviderError::Unsupported`] for an unknown name, or for a neutral field that adapter cannot
+/// map (e.g. `logprobs` on `anthropic-wire`).
+pub fn encode_for(
+    name: &str,
+    base_url: &str,
+    request: &Request,
+) -> Result<WireRequest, ProviderError> {
+    match name {
+        ADAPTER_ANTHROPIC => {
+            // Mirror `AnthropicWire::stream`'s refusal so the dump surface agrees with the send path.
+            if request.logprobs || request.top_logprobs.is_some() {
+                return Err(ProviderError::Unsupported(
+                    "anthropic-wire: `logprobs`/`top_logprobs` have no Anthropic Messages \
+                     counterpart (use the openai-compat adapter)"
+                        .into(),
+                ));
+            }
+            Ok(encode_request(base_url, request))
+        }
+        ADAPTER_OPENAI => openai::encode_request(base_url, request),
+        other => Err(ProviderError::Unsupported(format!(
+            "unknown provider `{other}`; expected one of {ADAPTER_NAMES:?}"
+        ))),
+    }
+}
+
+/// Drive a captured response `body` through `name`'s adapter and assemble the neutral turn.
+///
+/// The body is replayed through the adapter's real transport seam ([`ReplayTransport`]) — no
+/// socket is opened — so this exercises the shipped `stream()` → decoder → [`Event`] path for the
+/// named adapter. Used by the `--replay-provider` test surface and the #206 gate.
+///
+/// # Errors
+///
+/// [`ProviderError`] for an unknown adapter name, an egress refusal, or any mid-stream error.
+pub fn replay_turn(
+    name: &str,
+    base_url: &str,
+    body: Vec<u8>,
+) -> Result<AssistantTurn, ProviderError> {
+    let provider = build_provider(name, base_url, Box::new(ReplayTransport(body)))?;
+    // The replay request is a throwaway: the decoder chooses SSE vs single-JSON from the BODY, so
+    // its fields do not affect the decode. It is here only to satisfy `Provider::stream`.
+    let request = Request {
+        model: "local-model".into(),
+        system: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        max_tokens: 16,
+        stream: true,
+        effort: None,
+        logprobs: false,
+        top_logprobs: None,
+    };
+    let mut stream = provider.stream(request)?;
+    let mut assembler = TurnAssembler::new();
+    // Both decoders are synchronous (they return `Poll::Ready` from an open reader), so the stream
+    // is driven to completion with a no-op waker and no async runtime.
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    loop {
+        match stream.as_mut().poll_next(&mut cx) {
+            std::task::Poll::Ready(Some(Ok(event))) => assembler.push(&event),
+            std::task::Poll::Ready(Some(Err(err))) => return Err(err),
+            std::task::Poll::Ready(None) => break,
+            // Never happens for the synchronous decoders; stop rather than spin.
+            std::task::Poll::Pending => break,
+        }
+    }
+    Ok(assembler.finish())
+}
 
 use futures_core::Stream;
 use std::pin::Pin;

@@ -25,7 +25,7 @@ use jack_mcp::{
     TransportConfig,
 };
 use jack_perm::{Decision, PermissionEngine, PermissionRule, RulesEngine, Ruleset, WorkspaceTrust};
-use jack_provider::{AnthropicWire, ContentBlock, Message, Role, ToolDefinition};
+use jack_provider::{ContentBlock, Message, Provider, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::stream_json::{AssistantEvent, ResultEvent, SessionInit};
 use jack_tui::{stream_json, RunUsage, StopReason};
@@ -74,6 +74,33 @@ pub struct Launch<'a> {
     /// Already validated in `main` (an invalid `--effort` was rejected there with exit 1), so this
     /// is always one of the four accepted levels the provider sends as `output_config.effort`.
     pub effort: &'a str,
+    /// The **resolved** provider adapter name (#206 MR2): `anthropic-wire` (default) or
+    /// `openai-compat`. Resolved in `main` from `--provider`/`JACK_PROVIDER`; the whole session —
+    /// lead, background children, held turns — speaks this one adapter.
+    pub provider: &'a str,
+}
+
+/// Build the live provider for `name` (the resolved adapter), reading the base URL from the
+/// `JACK_BASE_URL` chain and using a real `reqwest`+`rustls` transport.
+///
+/// Emits the startup preconnect line for a denylisted host (matching the reference's ordering:
+/// preconnect, then the inference refusal from `stream`). Shared by the `-p` turn, the held
+/// session and the interactive launch, so all three select the SAME adapter (#206 MR2) — the
+/// selector is explicit (`--provider`/`JACK_PROVIDER`), never sniffed from the URL.
+///
+/// # Errors
+///
+/// [`ProviderError::Unsupported`] if no base URL is set or the adapter name is unknown;
+/// [`ProviderError::Transport`] if the HTTP client cannot be constructed.
+pub fn live_provider(name: &str) -> Result<Arc<dyn Provider>, jack_provider::ProviderError> {
+    let base_url = jack_provider::base_url_from_env()?;
+    let transport = Box::new(jack_provider::ReqwestTransport::new()?);
+    let provider: Arc<dyn Provider> =
+        jack_provider::build_provider(name, base_url.clone(), transport)?.into();
+    if let Some(line) = jack_provider::preconnect_notice(&base_url) {
+        eprintln!("{line}");
+    }
+    Ok(provider)
 }
 
 /// Run one turn against the live gateway, printing its transcript.
@@ -98,6 +125,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         json_schema,
         trust,
         effort,
+        provider,
         ..
     } = launch;
     let mut prep = match prepare(
@@ -111,6 +139,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         disallowed_tools,
         trust,
         effort,
+        provider,
     )
     .await
     {
@@ -210,6 +239,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         disallowed_tools,
         trust,
         effort,
+        provider,
         ..
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
@@ -225,6 +255,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         disallowed_tools,
         trust,
         effort,
+        provider,
     )
     .await
     {
@@ -439,13 +470,15 @@ async fn prepare(
     disallowed_tools: &[String],
     trust: WorkspaceTrust,
     effort: &str,
+    provider_name: &str,
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
-    // `Arc` (`AnthropicWire` is not `Clone`; see `subagents::shared_provider`). #181.
-    let provider = Arc::new(AnthropicWire::live_from_env().map_err(|err| {
+    // `Arc` (a provider is not `Clone`; see `subagents::shared_provider`). #181. The adapter is the
+    // resolved `--provider`/`JACK_PROVIDER` name (#206 MR2).
+    let provider = live_provider(provider_name).map_err(|err| {
         eprintln!("error: {err}");
         ExitCode::from(1)
-    })?);
+    })?;
 
     // #185/#147: announce an absent/unstartable SAGE node at session start (there is no terminal
     // takeover on the `-p` path, so stderr is safe here).

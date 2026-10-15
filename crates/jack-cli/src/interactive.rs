@@ -38,7 +38,7 @@ use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome};
 use jack_perm::{PermissionEngine, WorkspaceTrust};
-use jack_provider::{AnthropicWire, ContentBlock, Message, ProviderError, Role};
+use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{InputEvent, Key, MouseHint, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
@@ -206,6 +206,7 @@ pub async fn run_interactive(
     disallowed_tools: &[String],
     trust: WorkspaceTrust,
     effort: &str,
+    provider_name: &str,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -216,8 +217,8 @@ pub async fn run_interactive(
     //    config issue's; this only reorders the failure to precede the screen grab. #127)
     // Shared so the lead and every background child talk through one live wire (#181): the
     // `Agent` tool's `run_in_background` path is wired below against this same transport.
-    let provider = match AnthropicWire::live_from_env() {
-        Ok(provider) => Arc::new(provider),
+    let provider = match crate::turn::live_provider(provider_name) {
+        Ok(provider) => provider,
         Err(err) => {
             eprintln!("{}", provider_unavailable(&err));
             return ExitCode::from(1);

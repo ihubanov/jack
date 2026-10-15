@@ -9,7 +9,7 @@
 //! This is Jack's own, wire-neutral model (plan §5): it only understands [`Event`], never a
 //! provider's JSON. The adapter that *produces* the frames is a separate concern.
 
-use crate::event::{ContentBlock, Event, StopReason};
+use crate::event::{ContentBlock, Event, LogprobEntry, StopReason};
 use serde_json::Value;
 
 /// Token accounting for a turn, when the provider reports it.
@@ -32,6 +32,9 @@ pub struct AssistantTurn {
     pub stop_reason: Option<StopReason>,
     /// Token usage, if the provider reported it.
     pub usage: Option<Usage>,
+    /// Per-token log probabilities, if the provider reported them (#206/#208). `None` when no
+    /// [`Event::Logprobs`] frame arrived.
+    pub logprobs: Option<Vec<LogprobEntry>>,
 }
 
 /// In-progress accumulation for one content block.
@@ -56,6 +59,7 @@ pub struct TurnAssembler {
     text: String,
     stop_reason: Option<StopReason>,
     usage: Option<Usage>,
+    logprobs: Option<Vec<LogprobEntry>>,
 }
 
 impl TurnAssembler {
@@ -110,6 +114,11 @@ impl TurnAssembler {
                     output_tokens: *output_tokens,
                 });
             }
+            Event::Logprobs { entries } => {
+                self.logprobs
+                    .get_or_insert_with(Vec::new)
+                    .extend(entries.iter().cloned());
+            }
             Event::MessageStop { stop_reason } => {
                 self.stop_reason = Some(stop_reason.clone());
             }
@@ -140,6 +149,7 @@ impl TurnAssembler {
             blocks,
             stop_reason: self.stop_reason,
             usage: self.usage,
+            logprobs: self.logprobs,
         }
     }
 

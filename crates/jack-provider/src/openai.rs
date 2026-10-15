@@ -1,0 +1,973 @@
+//! The **openai-compat** adapter (#206 MR2): encode a [`Request`] to the OpenAI Chat Completions
+//! request, and decode the response — streamed `choices[].delta` SSE **or** a single non-streaming
+//! JSON body — into wire-neutral [`Event`] frames.
+//!
+//! This is a SECOND adapter behind the same [`Provider`] trait, deliberately **not** extra branches
+//! in the Anthropic encoder ([`crate::wire`]). The wire format is pinned by the observed captures
+//! in `conformance/fixtures/provider/openai/` (execution captures of a real OpenAI-compatible
+//! `llama-server`, `vintage.json`), never the OpenAI specification or any reference source.
+//!
+//! ## What differs from the Anthropic wire
+//!
+//! | | anthropic-wire | openai-compat |
+//! |---|---|---|
+//! | path | [`crate::wire::MESSAGES_PATH`] | [`CHAT_COMPLETIONS_PATH`] |
+//! | auth | `x-api-key: <key>` | `authorization: Bearer <key>` |
+//! | system prompt | top-level `system` (list of text blocks) | a `{"role":"system"}` **message** |
+//! | tools | `{name, description, input_schema}` | `{"type":"function","function":{…,"parameters"}}` |
+//! | token cap | `max_tokens` | [`TOKEN_CEILING_FIELD`] |
+//! | stream frames | `content_block_delta` / `message_stop` | `choices[].delta` / `finish_reason` |
+//! | tool results | a `tool_result` block in a user message | a separate `{"role":"tool"}` message |
+//!
+//! ## Refuse loudly, never silently drop
+//!
+//! A neutral field with no OpenAI counterpart is **refused by name** ([`ProviderError::Unsupported`]),
+//! never dropped: a non-text `tool_result` block (an image/document; vision is out of scope for this
+//! adapter) refuses naming the block type; a `tool_use` block in a user message refuses. A silently
+//! dropped tool call is the worst outcome, so the encoder would rather fail the turn than lose it.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::BufRead;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use futures_core::Stream;
+use serde_json::{json, Value};
+
+use crate::event::{
+    ContentBlock, Event, LogprobEntry, Message, Request, Role, StopReason, ToolDefinition,
+    TopLogprob,
+};
+use crate::wire::{Transport, WireRequest};
+use crate::{EventStream, Provider, ProviderError, Quirks};
+
+/// The Chat Completions endpoint path, as observed (README; every `.request.json`).
+pub const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
+
+/// The request field carrying the output token cap. Observed: every capture sends `max_tokens`
+/// (`plain-stream.request.json` and siblings), so this adapter reproduces that field name rather
+/// than the newer `max_completion_tokens`. `conformance/fixtures/provider/openai/*.request.json`
+/// is the source of truth; the `#206` gate reads that key back out of the captured request and
+/// asserts this adapter emits the SAME one, so a capture that ever changes its field name turns
+/// the gate RED instead of the adapter silently disagreeing with the observation.
+pub const TOKEN_CEILING_FIELD: &str = "max_tokens";
+
+/// Refuse a neutral field this adapter cannot map to the OpenAI wire, naming the field.
+fn refuse(field: &str, why: &str) -> ProviderError {
+    ProviderError::Unsupported(format!("openai-compat: cannot map `{field}`: {why}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Encoding: Request -> POST /v1/chat/completions
+// ---------------------------------------------------------------------------------------------
+
+/// Encode a wire-neutral [`Request`] as an OpenAI Chat Completions HTTP request.
+///
+/// # Errors
+///
+/// [`ProviderError::Unsupported`] naming the field when a neutral value has no OpenAI counterpart
+/// (a non-text `tool_result` block, or a `tool_use` block in a user message).
+pub fn encode_request(base_url: &str, request: &Request) -> Result<WireRequest, ProviderError> {
+    let mut body = serde_json::Map::new();
+    body.insert("model".into(), json!(request.model));
+    body.insert("messages".into(), Value::Array(encode_messages(request)?));
+    if !request.tools.is_empty() {
+        body.insert(
+            "tools".into(),
+            Value::Array(request.tools.iter().map(tool_json).collect()),
+        );
+        // The observed tool captures carry `tool_choice:"auto"`; a tool-free turn carries neither
+        // `tools` nor `tool_choice` (plain-stream/plain-nonstream).
+        body.insert("tool_choice".into(), json!("auto"));
+    }
+    body.insert(TOKEN_CEILING_FIELD.into(), json!(request.max_tokens));
+    body.insert("stream".into(), json!(request.stream));
+    // #206/#208: logprobs are first-class — the judge's single-token call sets both.
+    if request.logprobs {
+        body.insert("logprobs".into(), json!(true));
+        if let Some(n) = request.top_logprobs {
+            body.insert("top_logprobs".into(), json!(n));
+        }
+    }
+
+    let mut headers = vec![
+        ("content-type".into(), "application/json".into()),
+        (
+            "accept".into(),
+            if request.stream {
+                "text/event-stream".into()
+            } else {
+                "application/json".into()
+            },
+        ),
+        (
+            "user-agent".into(),
+            concat!("jack/", env!("CARGO_PKG_VERSION")).into(),
+        ),
+    ];
+    if let Some(key) = jack_config::env_first_set(jack_config::API_KEY_KEYS) {
+        if !key.trim().is_empty() {
+            headers.push(("authorization".into(), format!("Bearer {key}")));
+        }
+    }
+
+    Ok(WireRequest {
+        method: "POST",
+        url: format!("{base_url}{CHAT_COMPLETIONS_PATH}"),
+        headers,
+        body: Value::Object(body).to_string(),
+    })
+}
+
+/// Build the OpenAI `messages` array: an optional leading `system` message, then each neutral
+/// message projected to the OpenAI shape (assistant `tool_calls`; `role:tool` results).
+fn encode_messages(request: &Request) -> Result<Vec<Value>, ProviderError> {
+    let mut out = Vec::new();
+    if let Some(system) = &request.system {
+        // The observed tool captures send the system prompt as a `{"role":"system"}` MESSAGE, not
+        // a top-level `system` field (the Anthropic shape).
+        out.push(json!({ "role": "system", "content": system }));
+    }
+    for message in &request.messages {
+        match message.role {
+            Role::Assistant => out.push(assistant_message(message)),
+            Role::User => encode_user_message(message, &mut out)?,
+        }
+    }
+    Ok(out)
+}
+
+/// The concatenation of a message's [`ContentBlock::Text`] blocks in order.
+fn text_of(message: &Message) -> String {
+    let mut text = String::new();
+    for block in &message.content {
+        if let ContentBlock::Text { text: t } = block {
+            text.push_str(t);
+        }
+    }
+    text
+}
+
+fn assistant_message(message: &Message) -> Value {
+    let text = text_of(message);
+    let calls: Vec<Value> = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { id, name, input } => Some(json!({
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": input.to_string() },
+            })),
+            _ => None,
+        })
+        .collect();
+    let mut obj = serde_json::Map::new();
+    obj.insert("role".into(), json!("assistant"));
+    // `content` is `null` when the assistant only called tools (the OpenAI convention a server
+    // reproducing a prior tool call echoes back).
+    obj.insert(
+        "content".into(),
+        if text.is_empty() {
+            Value::Null
+        } else {
+            json!(text)
+        },
+    );
+    if !calls.is_empty() {
+        obj.insert("tool_calls".into(), Value::Array(calls));
+    }
+    Value::Object(obj)
+}
+
+/// Project a user message: its text becomes a `role:user` message, and each tool result becomes
+/// its OWN `role:tool` message (the OpenAI shape), not a `tool_result` content block.
+fn encode_user_message(message: &Message, out: &mut Vec<Value>) -> Result<(), ProviderError> {
+    let text = text_of(message);
+    let mut tool_messages = Vec::new();
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { .. } => {}
+            ContentBlock::ToolResult { .. } => tool_messages.push(tool_result_message(block)?),
+            ContentBlock::ToolUse { name, .. } => {
+                return Err(refuse(
+                    &format!("messages[].content[].tool_use (`{name}`)"),
+                    "a tool_use block is only valid in an assistant message",
+                ))
+            }
+        }
+    }
+    // Emit the user text message only when there IS text, or when the message carries nothing else
+    // (so an otherwise-empty turn is not dropped); pure tool-result messages emit no empty user turn.
+    if !text.is_empty() || tool_messages.is_empty() {
+        out.push(json!({ "role": "user", "content": text }));
+    }
+    out.extend(tool_messages);
+    Ok(())
+}
+
+/// One OpenAI `role:tool` message from a [`ContentBlock::ToolResult`].
+fn tool_result_message(block: &ContentBlock) -> Result<Value, ProviderError> {
+    let ContentBlock::ToolResult {
+        tool_use_id,
+        content,
+        tool_use_result: _,
+        // No OpenAI `role:tool` field carries this; the error text lives in `content` itself, so
+        // nothing is dropped here (the model still reads the failure). Documented, not silent.
+        is_error: _,
+    } = block
+    else {
+        unreachable!("tool_result_message called with a non-tool-result block")
+    };
+
+    let content =
+        match content {
+            Value::String(s) => json!(s),
+            Value::Array(items) => {
+                // An array of content blocks (#94): text blocks join into a string; a non-text block
+                // (an image/document from a Read) has no OpenAI `role:tool` counterpart and REFUSES by
+                // name — vision is out of scope for this adapter, and silently dropping it would lose
+                // the tool result the model needs.
+                let mut joined = String::new();
+                for item in items {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") => joined.push_str(item["text"].as_str().unwrap_or_default()),
+                        Some(other) => {
+                            return Err(refuse(
+                                &format!("messages[].content[].tool_result.content[].{other}"),
+                                "a non-text tool_result block has no OpenAI `role:tool` \
+                             counterpart (vision/embeddings are out of scope for openai-compat)",
+                            ))
+                        }
+                        None => return Err(refuse(
+                            "messages[].content[].tool_result.content[]",
+                            "a tool_result block with no `type` cannot be mapped to a tool message",
+                        )),
+                    }
+                }
+                json!(joined)
+            }
+            // A bare non-string, non-array scalar: stringify it (never drop).
+            other => json!(other.to_string()),
+        };
+
+    Ok(json!({
+        "role": "tool",
+        "tool_call_id": tool_use_id,
+        "content": content,
+    }))
+}
+
+/// One tool in the OpenAI **function shape**: `{"type":"function","function":{…,"parameters":…}}`.
+fn tool_json(def: &ToolDefinition) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": def.name,
+            "description": def.description,
+            // The neutral `input_schema` is the OpenAI `parameters` object.
+            "parameters": def.input_schema,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stop-reason mapping, both ways
+// ---------------------------------------------------------------------------------------------
+
+/// Map an OpenAI `finish_reason` string to the neutral [`StopReason`].
+fn stop_reason_openai(raw: &str) -> StopReason {
+    match raw {
+        "stop" => StopReason::EndTurn,
+        "length" => StopReason::MaxTokens,
+        // The legacy single-function spelling and the modern parallel-call spelling both mean
+        // "the model is waiting for a tool result".
+        "tool_calls" | "function_call" => StopReason::ToolUse,
+        // `content_filter` has no neutral variant — carried loudly as `Other`.
+        other => StopReason::Other(other.to_string()),
+    }
+}
+
+/// The inverse mapping, neutral [`StopReason`] -> OpenAI `finish_reason` string.
+///
+/// Provided so the mapping is exercised in both directions; it is not currently emitted on the
+/// request wire (the neutral request carries no stop-reason field). `StopSequence` and any
+/// [`StopReason::Other`] collapse to `"stop"`, which is what an OpenAI server reports for both.
+#[must_use]
+pub fn finish_reason(stop: &StopReason) -> &'static str {
+    match stop {
+        StopReason::EndTurn | StopReason::StopSequence | StopReason::Other(_) => "stop",
+        StopReason::MaxTokens => "length",
+        StopReason::ToolUse => "tool_calls",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decoding: SSE (`choices[].delta`) OR a single JSON body -> Event frames
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Nothing read yet — the first content line decides SSE vs single JSON.
+    Unstarted,
+    /// `data:`-framed SSE.
+    Sse,
+    /// One JSON object for the whole body (a `stream:false` completion).
+    Single,
+}
+
+/// Parse an OpenAI Chat Completions response body — an SSE stream or a single JSON object — into
+/// wire-neutral [`Event`] frames. Implements `Iterator`.
+///
+/// The mode is chosen from the CONTENT, not the request: a first line beginning `data:` selects
+/// SSE; anything else is read to EOF as one JSON body. This lets the same decoder serve both the
+/// streamed and non-streamed captures (`plain-stream` vs `plain-nonstream`).
+pub struct OpenAiDecoder<R> {
+    reader: R,
+    mode: Mode,
+    started: bool,
+    /// `tool_calls[].index` -> provider-assigned id, so later fragments (which omit `id`) rejoin.
+    tool_ids: HashMap<u64, String>,
+    pending: VecDeque<Result<Event, ProviderError>>,
+    single: String,
+    done: bool,
+}
+
+impl<R: BufRead> OpenAiDecoder<R> {
+    /// Wrap a byte reader positioned at the start of the response body.
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            mode: Mode::Unstarted,
+            started: false,
+            tool_ids: HashMap::new(),
+            pending: VecDeque::new(),
+            single: String::new(),
+            done: false,
+        }
+    }
+
+    /// Read until one frame (or the whole single body) is consumed into `pending`.
+    fn read_frame(&mut self) {
+        match self.mode {
+            Mode::Unstarted => self.begin(),
+            Mode::Sse => self.accumulate_sse(None),
+            Mode::Single => self.done = true, // already consumed in `begin`
+        }
+    }
+
+    /// Decide the mode from the first non-empty line and consume accordingly.
+    fn begin(&mut self) {
+        let first = loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => {
+                    self.done = true;
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.pending
+                        .push_back(Err(ProviderError::Transport(err.to_string())));
+                    self.done = true;
+                    return;
+                }
+            }
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("data:") {
+                self.mode = Mode::Sse;
+                self.accumulate_sse(Some(line.to_string()));
+                return;
+            }
+            self.mode = Mode::Single;
+            break line.to_string();
+        };
+        // Single-body mode: read the rest, then parse one JSON object.
+        self.single.push_str(&first);
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    self.single.push('\n');
+                    self.single.push_str(line.trim_end_matches(['\n', '\r']));
+                }
+                Err(err) => {
+                    self.pending
+                        .push_back(Err(ProviderError::Transport(err.to_string())));
+                    break;
+                }
+            }
+        }
+        self.done = true;
+        let body = std::mem::take(&mut self.single);
+        let parsed: Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                self.pending.push_back(Err(ProviderError::Protocol(format!(
+                    "invalid OpenAI JSON body: {err}"
+                ))));
+                return;
+            }
+        };
+        self.dispatch_chunk(&parsed, false);
+    }
+
+    /// Accumulate `data:` lines until a blank line (or EOF), then dispatch one SSE frame.
+    fn accumulate_sse(&mut self, first: Option<String>) {
+        let mut data = String::new();
+        let push = |data: &mut String, raw: &str| {
+            let raw = raw.strip_prefix(' ').unwrap_or(raw);
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(raw);
+        };
+        if let Some(line) = first {
+            if let Some(rest) = line.strip_prefix("data:") {
+                push(&mut data, rest);
+            }
+        }
+        loop {
+            let mut line = String::new();
+            match self.reader.read_line(&mut line) {
+                Ok(0) => {
+                    self.done = true;
+                    if !data.is_empty() {
+                        self.dispatch_sse(&data);
+                    }
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.pending
+                        .push_back(Err(ProviderError::Transport(err.to_string())));
+                    self.done = true;
+                    return;
+                }
+            }
+            let line = line.trim_end_matches(['\n', '\r']);
+            if line.is_empty() {
+                if !data.is_empty() {
+                    self.dispatch_sse(&data);
+                }
+                return;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                push(&mut data, rest);
+            }
+            // Other SSE fields (`:`, `event:`, `id:`) are ignored.
+        }
+    }
+
+    /// Dispatch one SSE `data:` payload. `[DONE]` terminates the stream.
+    fn dispatch_sse(&mut self, data: &str) {
+        if data.trim() == "[DONE]" {
+            self.done = true;
+            return;
+        }
+        let parsed: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(err) => {
+                self.pending.push_back(Err(ProviderError::Protocol(format!(
+                    "invalid OpenAI SSE data JSON: {err}"
+                ))));
+                return;
+            }
+        };
+        self.dispatch_chunk(&parsed, true);
+    }
+
+    /// Map one chunk (SSE `choices[].delta`, or a non-stream `choices[].message`) onto events.
+    fn dispatch_chunk(&mut self, value: &Value, streaming: bool) {
+        if let Some(id) = value["id"].as_str() {
+            if !self.started {
+                self.started = true;
+                self.pending.push_back(Ok(Event::MessageStart {
+                    id: id.to_string(),
+                    role: Role::Assistant,
+                }));
+            }
+        }
+        if let Some(choice) = value["choices"].as_array().and_then(|a| a.first()) {
+            let payload = if streaming {
+                &choice["delta"]
+            } else {
+                &choice["message"]
+            };
+
+            if let Some(text) = payload["content"].as_str() {
+                if !text.is_empty() {
+                    self.pending.push_back(Ok(Event::TextDelta {
+                        text: text.to_string(),
+                    }));
+                }
+            }
+
+            if let Some(calls) = payload["tool_calls"].as_array() {
+                for call in calls {
+                    let index = call["index"].as_u64().unwrap_or(0);
+                    if let Some(id) = call["id"].as_str() {
+                        self.tool_ids.insert(index, id.to_string());
+                    }
+                    let id = self
+                        .tool_ids
+                        .get(&index)
+                        .cloned()
+                        .unwrap_or_else(|| format!("call_{index}"));
+                    let name = call["function"]["name"].as_str().map(str::to_string);
+                    let arguments_json = call["function"]["arguments"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    self.pending.push_back(Ok(Event::ToolCallDelta {
+                        id,
+                        name,
+                        arguments_json,
+                    }));
+                }
+            }
+
+            if let Some(entries) = parse_logprobs(&choice["logprobs"]) {
+                if !entries.is_empty() {
+                    self.pending.push_back(Ok(Event::Logprobs { entries }));
+                }
+            }
+
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                self.pending.push_back(Ok(Event::MessageStop {
+                    stop_reason: stop_reason_openai(reason),
+                }));
+            }
+        }
+
+        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+            self.pending.push_back(Ok(Event::Usage {
+                input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0) as u32,
+                output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0) as u32,
+            }));
+        }
+    }
+}
+
+/// Read a `logprobs` object's `content[]` array (`choices[].logprobs.content[]`) into neutral
+/// entries. A bare array is also accepted (the legacy `logprobs: [...]` spelling).
+fn parse_logprobs(value: &Value) -> Option<Vec<LogprobEntry>> {
+    let array = value
+        .get("content")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())?;
+    let mut out = Vec::with_capacity(array.len());
+    for entry in array {
+        let top = entry
+            .get("top_logprobs")
+            .and_then(Value::as_array)
+            .map(|tops| {
+                tops.iter()
+                    .map(|t| TopLogprob {
+                        token: t["token"].as_str().unwrap_or_default().to_string(),
+                        logprob: t["logprob"].as_f64().unwrap_or(0.0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(LogprobEntry {
+            token: entry["token"].as_str().unwrap_or_default().to_string(),
+            logprob: entry["logprob"].as_f64().unwrap_or(0.0),
+            top,
+        });
+    }
+    Some(out)
+}
+
+impl<R: BufRead> Iterator for OpenAiDecoder<R> {
+    type Item = Result<Event, ProviderError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(event);
+            }
+            if self.done {
+                return None;
+            }
+            self.read_frame();
+        }
+    }
+}
+
+/// A [`Stream`] over an [`OpenAiDecoder`].
+pub struct OpenAiStream<R> {
+    decoder: OpenAiDecoder<R>,
+}
+
+impl<R: BufRead> OpenAiStream<R> {
+    /// Wrap a byte reader positioned at the start of the response body.
+    pub fn new(reader: R) -> Self {
+        Self {
+            decoder: OpenAiDecoder::new(reader),
+        }
+    }
+}
+
+impl<R: BufRead + Unpin> Stream for OpenAiStream<R> {
+    type Item = Result<Event, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(self.decoder.next())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The adapter
+// ---------------------------------------------------------------------------------------------
+
+/// The **openai-compat** [`Provider`] adapter (#206 MR2).
+pub struct OpenAiCompat {
+    base_url: String,
+    quirks: Quirks,
+    transport: Box<dyn Transport>,
+}
+
+impl OpenAiCompat {
+    /// An adapter for `base_url`, sending through `transport`.
+    pub fn with_transport(base_url: impl Into<String>, transport: Box<dyn Transport>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            // The observed llama.cpp stream carries tool calls correctly on BOTH paths
+            // (tool-one/tool-two are streamed), so the vanilla descriptors apply.
+            quirks: Quirks::VANILLA,
+            transport,
+        }
+    }
+
+    /// An adapter whose base URL comes from the `JACK_BASE_URL` chain (plan §4.4).
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError::Unsupported`] if no name in the chain is set or empty.
+    pub fn from_env(transport: Box<dyn Transport>) -> Result<Self, ProviderError> {
+        Ok(Self::with_transport(
+            crate::wire::base_url_from_env()?,
+            transport,
+        ))
+    }
+
+    /// Override the adapter's declared [`Quirks`].
+    pub fn with_quirks(mut self, quirks: Quirks) -> Self {
+        self.quirks = quirks;
+        self
+    }
+}
+
+impl Provider for OpenAiCompat {
+    fn name(&self) -> &str {
+        "openai-compat"
+    }
+
+    fn quirks(&self) -> Quirks {
+        self.quirks
+    }
+
+    fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        // Same client-level egress guard as the Anthropic path (#102): refuse a denylisted host
+        // before encoding or sending, tagged for the inference call site.
+        crate::egress::check_inference(&self.base_url)?;
+        let wire = encode_request(&self.base_url, &request)?;
+        let body = self.transport.send(&wire)?;
+        Ok(Box::pin(OpenAiStream::new(body)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TurnAssembler;
+    use std::io::Cursor;
+
+    const PLAIN_STREAM: &str =
+        include_str!("../../../conformance/fixtures/provider/openai/plain-stream.response.http");
+    const PLAIN_NONSTREAM: &str =
+        include_str!("../../../conformance/fixtures/provider/openai/plain-nonstream.response.http");
+    const TOOL_ONE: &str =
+        include_str!("../../../conformance/fixtures/provider/openai/tool-one.response.http");
+    const TOOL_TWO: &str =
+        include_str!("../../../conformance/fixtures/provider/openai/tool-two.response.http");
+
+    /// Strip an HTTP status/header block, leaving the raw body (what the transport hands the
+    /// decoder). The captures are stored as full HTTP responses.
+    fn body_of(fixture: &str) -> String {
+        match fixture.find("\r\n\r\n").or_else(|| fixture.find("\n\n")) {
+            Some(idx) => {
+                let sep = if fixture[idx..].starts_with("\r\n\r\n") {
+                    4
+                } else {
+                    2
+                };
+                fixture[idx + sep..].to_string()
+            }
+            None => fixture.to_string(),
+        }
+    }
+
+    fn assemble(fixture: &str) -> crate::AssistantTurn {
+        let mut asm = TurnAssembler::new();
+        for frame in OpenAiDecoder::new(Cursor::new(body_of(fixture).into_bytes())) {
+            asm.push(&frame.expect("fixture decodes cleanly"));
+        }
+        asm.finish()
+    }
+
+    #[test]
+    fn plain_stream_replays_to_a_text_block() {
+        let turn = assemble(PLAIN_STREAM);
+        assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(
+            turn.blocks,
+            vec![ContentBlock::Text {
+                text: "Alright".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn plain_nonstream_replays_to_a_text_block_with_usage() {
+        // The non-streaming capture is a single JSON body: the decoder reads it without an SSE
+        // frame, and surfaces the reported token counts.
+        let turn = assemble(PLAIN_NONSTREAM);
+        assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(
+            turn.blocks,
+            vec![ContentBlock::Text {
+                text: "Okay.".into()
+            }]
+        );
+        assert_eq!(
+            turn.usage.map(|u| (u.input_tokens, u.output_tokens)),
+            Some((36, 3))
+        );
+    }
+
+    #[test]
+    fn tool_one_replays_to_a_rejoined_tool_call() {
+        let turn = assemble(TOOL_ONE);
+        assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(turn.blocks.len(), 1);
+        match &turn.blocks[0] {
+            ContentBlock::ToolUse { name, input, .. } => {
+                assert_eq!(name, "get_weather");
+                assert_eq!(input, &json!({ "city": "Paris" }));
+            }
+            other => panic!("expected tool_use, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_two_replays_to_two_parallel_calls() {
+        // Two `tool_calls[]` in one assistant message, distinguished by `index`; each id is
+        // announced once and reused for its later argument fragments.
+        let turn = assemble(TOOL_TWO);
+        assert_eq!(turn.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(turn.blocks.len(), 2, "two parallel calls");
+        let calls: Vec<(&str, &Value)> = turn
+            .blocks
+            .iter()
+            .map(|b| match b {
+                ContentBlock::ToolUse { name, input, .. } => (name.as_str(), input),
+                other => panic!("expected tool_use, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(calls[0], ("get_weather", &json!({ "city": "Paris" })));
+        assert_eq!(calls[1], ("get_weather", &json!({ "city": "London" })));
+    }
+
+    #[test]
+    fn encode_uses_the_openai_path_auth_and_body_shape() {
+        let request = Request {
+            model: "local-model".into(),
+            system: Some("be brief".into()),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+            }],
+            tools: vec![ToolDefinition {
+                name: "get_weather".into(),
+                description: "Get the current weather for a city.".into(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let wire = encode_request("http://127.0.0.1:8789", &request).unwrap();
+        assert_eq!(wire.method, "POST");
+        assert_eq!(wire.url, "http://127.0.0.1:8789/v1/chat/completions");
+
+        let body: Value = serde_json::from_str(&wire.body).unwrap();
+        // The system prompt is a `role:system` MESSAGE, not a top-level `system` field.
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], "be brief");
+        assert!(body.get("system").is_none());
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert_eq!(body["messages"][1]["content"], "hi");
+        // Tools are in the OpenAI function shape.
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"],
+            json!({ "type": "object" })
+        );
+        assert_eq!(body["tool_choice"], "auto");
+        // The token ceiling uses the OBSERVED field name.
+        assert_eq!(body[TOKEN_CEILING_FIELD], 16);
+        assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn token_field_matches_the_captured_request() {
+        // The capture is the source of truth for the token-ceiling field NAME; a capture that ever
+        // changed it turns this RED instead of the adapter silently disagreeing with the observation.
+        let captured =
+            include_str!("../../../conformance/fixtures/provider/openai/plain-stream.request.json");
+        assert!(
+            captured.contains(&format!("\"{TOKEN_CEILING_FIELD}\"")),
+            "the capture no longer uses `{TOKEN_CEILING_FIELD}`; update the adapter"
+        );
+    }
+
+    #[test]
+    fn tool_results_encode_as_role_tool_messages() {
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    content: json!("sunny"),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
+                .unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        // A pure tool-result message emits ONE `role:tool` message and no empty user turn.
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["role"], "tool");
+        assert_eq!(msgs[0]["tool_call_id"], "call_1");
+        assert_eq!(msgs[0]["content"], "sunny");
+    }
+
+    #[test]
+    fn a_non_text_tool_result_refuses_by_name() {
+        // An image tool_result (#94) has no OpenAI `role:tool` counterpart: refuse, naming the field,
+        // rather than silently dropping the tool result the model needs.
+        let image = json!({ "type": "image", "source": { "type": "base64", "data": "AAAA" } });
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: json!([image]),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+            }],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let err = encode_request("http://localhost", &request).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::Unsupported(_)), "got {err:?}");
+        assert!(msg.contains("image"), "must name the field, got: {msg}");
+    }
+
+    #[test]
+    fn logprobs_encode_and_decode_as_first_class() {
+        // #208's judge: a non-streaming single-token call carrying logprobs/top_logprobs, whose
+        // logprob ARRAY is surfaced (not dropped).
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 1,
+            stream: false,
+            effort: None,
+            logprobs: true,
+            top_logprobs: Some(3),
+        };
+        let body: Value =
+            serde_json::from_str(&encode_request("http://localhost", &request).unwrap().body)
+                .unwrap();
+        assert_eq!(body["logprobs"], true);
+        assert_eq!(body["top_logprobs"], 3);
+
+        let response = json!({
+            "id": "chatcmpl-x",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "ok" },
+                "logprobs": { "content": [{
+                    "token": "ok",
+                    "logprob": -0.01,
+                    "top_logprobs": [
+                        { "token": "ok", "logprob": -0.01 },
+                        { "token": "Ok", "logprob": -4.0 }
+                    ]
+                }]}
+            }],
+            "usage": { "prompt_tokens": 5, "completion_tokens": 1 }
+        })
+        .to_string();
+        let mut asm = TurnAssembler::new();
+        for frame in OpenAiDecoder::new(Cursor::new(response.into_bytes())) {
+            asm.push(&frame.unwrap());
+        }
+        let turn = asm.finish();
+        let entries = turn.logprobs.expect("logprobs surfaced");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].token, "ok");
+        assert_eq!(entries[0].top.len(), 2);
+        assert_eq!(entries[0].top[1].token, "Ok");
+    }
+
+    #[test]
+    fn finish_reason_maps_both_ways() {
+        assert_eq!(stop_reason_openai("stop"), StopReason::EndTurn);
+        assert_eq!(stop_reason_openai("length"), StopReason::MaxTokens);
+        assert_eq!(stop_reason_openai("tool_calls"), StopReason::ToolUse);
+        assert_eq!(
+            stop_reason_openai("content_filter"),
+            StopReason::Other("content_filter".into())
+        );
+        for stop in [
+            StopReason::EndTurn,
+            StopReason::MaxTokens,
+            StopReason::ToolUse,
+        ] {
+            assert_eq!(stop_reason_openai(finish_reason(&stop)), stop);
+        }
+    }
+}

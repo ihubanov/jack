@@ -38,6 +38,8 @@ fn request_with(system: Option<String>) -> Request {
         max_tokens: 16,
         stream: true,
         effort: None,
+        logprobs: false,
+        top_logprobs: None,
     }
 }
 

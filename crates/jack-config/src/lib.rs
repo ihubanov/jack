@@ -133,6 +133,10 @@ pub const MODEL_KEYS: &[&str] = &["JACK_MODEL"];
 /// The env name for the **config dir**: `JACK_CONFIG_DIR` (the legacy `CLAUDE_CONFIG_DIR`
 /// fallback was removed, #153 class 2).
 pub const CONFIG_DIR_KEYS: &[&str] = &["JACK_CONFIG_DIR"];
+/// The env name for the provider **adapter** (#206 MR2): `JACK_PROVIDER`, one of the adapter
+/// names (`anthropic-wire`, `openai-compat`). The default when unset is `anthropic-wire`. Jack's
+/// own name, like every other knob.
+pub const PROVIDER_KEYS: &[&str] = &["JACK_PROVIDER"];
 /// The env name for the **SAGE node URL opt-in** (plan §4.4; #207): `JACK_SAGE_URL`. Pointing
 /// Jack at an external SAGE node is a deliberate act by someone configuring *Jack*, so it is
 /// Jack's own name like every other knob.
@@ -300,6 +304,7 @@ mod tests {
             MODEL_KEYS,
             CONFIG_DIR_KEYS,
             SAGE_URL_KEYS,
+            PROVIDER_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(
