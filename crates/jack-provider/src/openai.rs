@@ -836,13 +836,13 @@ mod tests {
         // Parse BOTH layers: the fixture's `body` is an ESCAPED JSON STRING, so a raw
         // `contains("\"max_tokens\"")` looks for UNESCAPED quotes, never matches, and fails while
         // the adapter is correct. Assert on the decoded body key instead.
-        let captured: Value =
-            serde_json::from_str(include_str!(
-                "../../../conformance/fixtures/provider/openai/plain-stream.request.json"
-            ))
-            .expect("the capture is JSON");
-        let body: Value = serde_json::from_str(captured["body"].as_str().expect("body is a string"))
-            .expect("the captured body is JSON");
+        let captured: Value = serde_json::from_str(include_str!(
+            "../../../conformance/fixtures/provider/openai/plain-stream.request.json"
+        ))
+        .expect("the capture is JSON");
+        let body: Value =
+            serde_json::from_str(captured["body"].as_str().expect("body is a string"))
+                .expect("the captured body is JSON");
         assert!(
             body.get(TOKEN_CEILING_FIELD).is_some(),
             "the capture no longer uses `{TOKEN_CEILING_FIELD}`; update the adapter"
