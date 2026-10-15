@@ -29,7 +29,6 @@ flag|--agents|core-planned|#155
 flag|--fallback-model|core-planned|#155
 flag|--disable-slash-commands|core-planned|#155
 flag|--worktree|core-planned|#155
-flag|--effort|core-planned|#155
 flag|--messaging-socket-path|core-planned|#155
 flag|--plugin-dir|core-planned|#155
 flag|--agent|core-planned|#155

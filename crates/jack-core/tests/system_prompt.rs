@@ -37,6 +37,7 @@ fn request_with(system: Option<String>) -> Request {
         tools: vec![],
         max_tokens: 16,
         stream: true,
+        effort: None,
     }
 }
 

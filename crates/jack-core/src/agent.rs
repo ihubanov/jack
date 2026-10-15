@@ -54,6 +54,10 @@ pub struct AgentConfig {
     /// Whether the caller wants the streaming path. The loop may still fall back to
     /// non-streaming per the provider's [`jack_provider::Quirks::stream_plan`].
     pub stream: bool,
+    /// Resolved session **effort level** (#167) — one of `low`, `medium`, `high`, `max`; `None`
+    /// sends no `output_config` (Jack's neutral default). The CLI resolves `--effort` (default
+    /// `high`) and sets this so the provider layer carries it on the wire.
+    pub effort: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -64,6 +68,7 @@ impl Default for AgentConfig {
             max_turns: 16,
             max_tokens: 4096,
             stream: true,
+            effort: None,
         }
     }
 }
@@ -582,6 +587,7 @@ impl Agent {
             tools: self.tools.clone(),
             max_tokens: self.config.max_tokens,
             stream: streamed,
+            effort: self.config.effort.clone(),
         };
         drive(self.provider.stream(request)?).await
     }

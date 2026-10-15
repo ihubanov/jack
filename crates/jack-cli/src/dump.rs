@@ -542,6 +542,22 @@ pub fn dump_system_prompt(json_out: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `jack --dump-effort [--json]` (#167).
+///
+/// Print the **resolved session effort level** — the exact value the provider sends as
+/// `output_config.effort` (default `high`). This is the state surface the TUI reads back for its
+/// effort token (#190). With `--json` it is emitted as `{"effort": "<level>"}`; otherwise the bare
+/// level. The value is resolved once in `main` (an invalid `--effort` has already been rejected
+/// there with exit 1, so by here the level is always one of the four accepted values).
+pub fn dump_effort(effort: &str, json_out: bool) -> ExitCode {
+    if json_out {
+        println!("{}", json!({ "effort": effort }));
+    } else {
+        println!("{effort}");
+    }
+    ExitCode::SUCCESS
+}
+
 /// `jack --dump-tools [--json]` (#140).
 ///
 /// Print the **advertised model tool array**: the exact `{name, description, input_schema}`

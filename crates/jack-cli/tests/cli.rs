@@ -58,6 +58,51 @@ fn missing_option_argument_is_the_documented_diagnostic() {
 }
 
 #[test]
+fn effort_missing_argument_is_the_documented_diagnostic() {
+    // #167: `--effort` with no value is the same commander missing-arg diagnostic as `--model`.
+    let (code, stdout, stderr) = run(&["--effort"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "error: option '--effort <level>' argument missing\n"
+    );
+}
+
+#[test]
+fn dump_effort_resolves_and_defaults_to_high() {
+    // #167: the state surface the provider value is read back from. Absent -> `high`; a valid
+    // level passes through unchanged.
+    let (code, stdout, stderr) = run(&["--dump-effort"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, "high\n");
+    assert_eq!(stderr, "");
+
+    for level in ["low", "medium", "high", "max"] {
+        let (code, stdout, _) = run(&["--dump-effort", "--effort", level]);
+        assert_eq!(code, Some(0), "{level}");
+        assert_eq!(stdout, format!("{level}\n"), "{level}");
+    }
+}
+
+#[test]
+fn invalid_effort_is_the_reference_parser_error() {
+    // #167: an invalid `--effort` value exits 1 with the reference's `It must be one of:` wording
+    // (the #164–#172 sweep observation), NOT a warning and NOT commander's `Allowed choices are`.
+    let (code, stdout, stderr) = run(&["--effort", "bogus", "-p", "hi"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "error: option '--effort <level>' argument 'bogus' is invalid. \
+         It must be one of: low, medium, high, max\n"
+    );
+    // `xhigh` is a newer-build level, absent from the pinned reference: it must be rejected too.
+    let (code, _, _) = run(&["--effort", "xhigh", "-p", "hi"]);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
 fn invalid_choice_is_the_documented_diagnostic() {
     let (code, stdout, stderr) = run(&["--output-format", "xml", "-p", "hi"]);
     assert_eq!(code, Some(1));

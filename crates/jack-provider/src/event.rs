@@ -91,6 +91,11 @@ pub struct Request {
     /// escape hatch for adapters whose stream drops tool calls
     /// (see [`crate::Quirks::no_stream_toolcalls`]).
     pub stream: bool,
+    /// Resolved session **effort level** (#167): one of `low`, `medium`, `high`, `max` (default
+    /// `high`). `None` means "not set" — an adapter emits no effort field; the reference always
+    /// resolves a level (its default is `high`), so the CLI sets `Some(..)` on every run.
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// Why the model's turn ended.

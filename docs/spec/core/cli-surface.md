@@ -175,6 +175,35 @@ stream-json --verbose --bare`, two user frames written to stdin, then stdin clos
 line-by-line. The stream-json payload shapes are `docs/spec/tui/stream-json.md`; reproduced by
 `crates/jack-cli/tests/held_session.rs`.
 
+### 3.3 `--effort <level>` — the session effort level (#167)
+
+`--effort` takes one of **four** levels — `low`, `medium`, `high`, `max` (the pinned `--help` reads
+`Effort level for the current session (low, medium, high, max)`). The **default** (flag absent) is
+**`high`**.
+
+| Invocation | observed result |
+|---|---|
+| `--effort low` / `medium` / `high` / `max` | accepted; the level is used as given |
+| `--effort bogus` | stderr `error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max`, **exit 1** |
+| `--effort` (no value) | `error: option '--effort <level>' argument missing`, exit 1 (§6) |
+
+The rejection phrasing is **`It must be one of:`** — *not* commander's `Allowed choices are` (the
+one place this flag diverges from the other choice flags, per the #164–#172 sweep).
+
+The **wire effect** is a request-body field: the resolved level is sent as
+`output_config: {"effort": "<level>"}` in the Messages request (§2 of
+`docs/spec/provider/wire-format.md`). Absent → the body carries `output_config.effort: "high"`
+(observed in the pinned `provider/request-wire.json`).
+
+**Observation:** the fork `claude-local` (the oracle; §1) — a direct `claude-local --help` at
+vintage `1.0.0-local+gfc2a543f4.20261014` prints the four-level string, and `--effort bogus` exits
+1 — plus `conformance/fixtures/core/cli-help.txt` (line 25),
+`docs/spec/core/observation-sweep-noninteractive.md` §3 #167 (the exit-1 rejection), and the
+request-body field in `provider/request-wire.json`. Provenance:
+`docs/provenance/core/167-effort-flag.md`. Jack reproduces the four-level set, the default `high`,
+the exit-1 rejection, and emits `output_config.effort`; its resolved value is observable via
+`jack --dump-effort`.
+
 ---
 
 ## 4. Commands (subcommands)
@@ -232,7 +261,9 @@ strings observed:
 |---|---|
 | `--badflag` | `error: unknown option '--badflag'` |
 | `--output-format xml -p hi` | `error: option '--output-format <format>' argument 'xml' is invalid. Allowed choices are text, json, stream-json.` |
+| `--effort bogus -p hi` | `error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max` |
 | `--model` | `error: option '--model <model>' argument missing` |
+| `--effort` (no value) | `error: option '--effort <level>' argument missing` |
 
 **Observation:** fixture `cli-exit-codes.json` cases `unknown-flag`, `invalid-choice`,
 `missing-arg`. The `error: …` form and the "Allowed choices are …" phrasing are the tell-tale
