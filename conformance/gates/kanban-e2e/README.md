@@ -33,6 +33,12 @@ both the "the read came from Jack's OWN node" assertion (a LIVE sentinel pid + a
 step 4) and the foreign-listener control (step 5). A gate asserting a constant passes today and
 breaks the moment the host changes — which is exactly what #195 was.
 
+**The sentinel is read DURING the run (#218).** #218 stops the node — and removes the sentinel —
+when the last attacher exits, so a post-exit read would find nothing and could no longer prove step
+4. `jack` is run in the background and the sentinel polled while it is alive; the ownership predicate
+is evaluated on that **live** snapshot. A missing sentinel is still a RED (the poll never captures
+one), never a vacuous pass.
+
 ## Usage
 
 ```

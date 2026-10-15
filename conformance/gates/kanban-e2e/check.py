@@ -38,6 +38,12 @@ both the "the read came from Jack's OWN node" assertion (step 4) and the foreign
 (step 5). A gate asserting a constant passes today and breaks the moment the host changes — which is
 exactly what #195 was.
 
+**The sentinel is read DURING the run (#218).** #218 stops the node — and removes the sentinel — when
+the last attacher exits, so a post-exit read finds nothing and could no longer prove step 4. `jack` is
+therefore run in the background and the sentinel polled while it is alive; the ownership predicate
+(`jacks_node_violations`) is evaluated on that LIVE snapshot. A missing sentinel is still a RED, never
+a vacuous pass — the poll simply never captures one.
+
 MODES
 
   check.py --self-test                       # pure; prove RED is reachable (no node, no network)
@@ -159,11 +165,15 @@ def jacks_node_violations(sentinel):
     """Step 4: the read must have come from **Jack's OWN** node — a sentinel whose pid is ALIVE and
     whose recorded address ANSWERS (`sage_node::node_is_jacks`). A bare "something answered" is the
     foreign-brain case; an e2e that would also pass against another project's node measures nothing.
+
+    #218: this is evaluated on the sentinel observed **DURING** the run (see [`_run_jack_observing`]),
+    not after exit — the node (and its sentinel) is torn down when jack exits, so a post-exit read
+    would see nothing. Called with the live snapshot, the same predicate is the ownership proof.
     """
     if not sentinel:
         return [
-            "no ownership sentinel (sage/jack-node.json) after the board read — the read did not "
-            "come from a node Jack started (a foreign brain, or no node at all)"
+            "no live ownership sentinel (sage/jack-node.json) was observed during the board read — "
+            "the read did not come from a node Jack started (a foreign brain, or no node at all)"
         ]
     violations = []
     pid = sentinel.get("pid")
@@ -275,18 +285,53 @@ def ownership_violations(result, listener_desc):
 
 def _run_jack(jack_bin, tool, env, timeout=60):
     """Run `jack --invoke-tool <tool> --input {}` and parse the printed result JSON."""
-    proc = subprocess.run(  # noqa: S603 - argv is fixed; the binary is the caller's own artifact
-        [jack_bin, "--invoke-tool", tool, "--input", "{}"],
-        env=env, capture_output=True, text=True, timeout=timeout,
-    )
-    out = proc.stdout.strip()
+    result, _snap = _run_jack_observing(jack_bin, tool, env, None, timeout=timeout)
+    return result
+
+
+def _run_jack_observing(jack_bin, tool, env, cfg_dir, timeout=60):
+    """Run `jack --invoke-tool <tool>` and — WHILE it runs — snapshot Jack's ownership sentinel.
+
+    #218 tears the node down (and removes the sentinel) when the last attacher exits, so a
+    post-exit read of `sage/jack-node.json` sees NOTHING and can no longer prove the board came
+    from Jack's own node. The sentinel is therefore observed **during** the run: jack is started in
+    the background and the sentinel polled until it names a LIVE pid on an ANSWERING address
+    (`jacks_node_violations` is evaluated at that instant, not later). Returns `(result_json,
+    snapshot)` where `snapshot` is that live, answering sentinel — or `None` if none was ever seen
+    while jack ran (a missing sentinel is a RED, never a vacuous pass).
+    """
+    argv = [jack_bin, "--invoke-tool", tool, "--input", "{}"]  # noqa: S603 - fixed argv
+    snap = None
+    with tempfile.TemporaryFile("w+") as out_fh, tempfile.TemporaryFile("w+") as err_fh:
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv; the binary is the caller's own artifact
+            argv, env=env, stdout=out_fh, stderr=err_fh,
+        )
+        try:
+            deadline = time.time() + timeout
+            while proc.poll() is None and time.time() < deadline:
+                if cfg_dir is not None and snap is None:
+                    candidate = read_sentinel(cfg_dir)
+                    # Live AT THIS INSTANT: the check must run here, while the pid is up, because
+                    # #218 stops it on exit. A sentinel that only appears after exit is not proof.
+                    if candidate and not jacks_node_violations(candidate):
+                        snap = candidate
+                time.sleep(0.05)
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        out_fh.seek(0)
+        out = out_fh.read()
+        err_fh.seek(0)
+        errtext = err_fh.read()
+    out = (out or "").strip()
     if not out:
         raise RuntimeError(
             f"`jack --invoke-tool {tool}` produced no stdout (rc={proc.returncode}): "
-            f"{proc.stderr.strip()[:400]}"
+            f"{(errtext or '').strip()[:400]}"
         )
     try:
-        return json.loads(out.splitlines()[-1])
+        return json.loads(out.splitlines()[-1]), snap
     except json.JSONDecodeError as err:
         raise RuntimeError(f"`jack --invoke-tool {tool}` stdout was not JSON: {err}: {out[:400]}")
 
@@ -372,10 +417,15 @@ def e2e(jack_bin, sage_bin, timeout_s):
         # ---- STEP 1 — Jack starts its OWN node and reads the board ------------------------------
         env = env_for(cfg)
         result = None
+        # The sentinel is captured WHILE jack runs (#218 tears the node down at exit), so the
+        # ownership proof below is the live snapshot, not a post-exit read.
+        sentinel = None
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             try:
-                result = _run_jack(jack_bin, "sage_backlog", env, timeout=timeout_s)
+                result, sentinel = _run_jack_observing(
+                    jack_bin, "sage_backlog", env, cfg, timeout=timeout_s
+                )
             except (RuntimeError, subprocess.TimeoutExpired) as err:
                 report.append(f"[step1] board read error: {err}")
                 result = None
@@ -396,10 +446,11 @@ def e2e(jack_bin, sage_bin, timeout_s):
         )
 
         # ---- STEP 4 — the delivered board AND that it came from Jack's OWN node -----------------
-        sentinel = read_sentinel(cfg)
+        # `sentinel` is the snapshot taken DURING the run above (#218): the node is torn down at
+        # exit, so a post-exit read would find none and could not prove the read came from Jack.
         v = board_violations(result, marker) + jacks_node_violations(sentinel)
         report.append(
-            f"[step4] ownership: sentinel={json.dumps(sentinel)} -> "
+            f"[step4] ownership: sentinel(during run)={json.dumps(sentinel)} -> "
             f"{'Jack`s own node (ok)' if not jacks_node_violations(sentinel) else 'NOT Jacks (RED)'}"
         )
         if v:

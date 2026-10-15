@@ -20,7 +20,8 @@
 #      a foreign board looks like a perfectly valid board.)
 #   2. The ownership check runs on EVERY path, including the explicit opt-in. -> CASE B: with
 #      `JACK_SAGE_URL` set to a node Jack does NOT own, the binary must exit NON-ZERO and NAME the
-#      address it declined. -> CASE C: unset keeps working and starts Jack's OWN node.
+#      address it declined. -> CASE C: unset keeps working and starts Jack's OWN node (observed
+#      DURING the run, #218: the node is torn down — sentinel and all — when the last attacher exits).
 #
 # ADDRESSES. Every foreign address is a DOCUMENTATION range (RFC 5737): 192.0.2.0/24,
 # 198.51.100.0/24, 203.0.113.0/24. NEVER the operator's real node. The port is only a port.
@@ -91,6 +92,47 @@ trace_contains_addr() {
   grep -qF -- "$1" "${2:-}" 2>/dev/null
 }
 
+# The CASE C verdict for a sentinel path ($1): OK / NONE / DEAD / NOANSWER / FOREIGN / LIVEPORT.
+# Read as a standalone helper so CASE C can poll it WHILE jack runs (#218): the sentinel is gone
+# once the last attacher exits, so the ownership proof must be evaluated on the live node.
+case_c_verdict() {
+  python3 - "$1" <<'PY'
+import json, os, socket, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p))
+except Exception as e:
+    print(f"NONE no sentinel at {p}: {e}"); sys.exit(0)
+addr = d.get("addr", ""); pid = d.get("pid")
+host, _, port = addr.rpartition(":")
+LIVE = {"8099", "26656", "26657", "8443", "8444"}
+def alive(pid):
+    return pid is not None and os.path.exists(f"/proc/{pid}")
+def answers(host, port, budget=15.0):
+    # POLL, do not probe once. The node writes its sentinel BEFORE it finishes binding, so a
+    # single 0.5s attempt races node startup and reports NOANSWER on a node that is merely slow.
+    # Observed on MR !354 (a TUI-only diff that touches no SAGE code): alive(pid) passed and this
+    # returned False, failing a blocking gate for a reason unrelated to the change under test.
+    deadline = time.monotonic() + budget
+    while True:
+        try:
+            socket.create_connection((host, int(port)), timeout=0.5).close(); return True
+        except Exception:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
+if host != "127.0.0.1":
+    print(f"FOREIGN addr={addr}"); sys.exit(0)
+if port in LIVE:
+    print(f"LIVEPORT addr={addr}"); sys.exit(0)
+if not alive(pid):
+    print(f"DEAD pid={pid} addr={addr}"); sys.exit(0)
+if not answers(host, port):
+    print(f"NOANSWER addr={addr}"); sys.exit(0)
+print(f"OK pid={pid} addr={addr}")
+PY
+}
+
 # ------------------------------------------------------------------------------------------------
 # run_gate <bin> <sage_bin|"">
 run_gate() {
@@ -132,69 +174,50 @@ run_gate() {
 
   # ---- CASE C: unset -> Jack starts its OWN node (never the foreign address). ------------------
   # NOT under strace: strace -f lingers on the detached node child and `timeout` then kills the
-  # whole group, which would both hide the persistent node and make "did it start?" untestable. So
-  # run the binary plainly, then assert on Jack's OWN sentinel (its socket record): the recorded
-  # address must be loopback on a port that is NOT one the operator's live node holds, it must
-  # ANSWER, and the recorded pid must be alive — a bare sentinel file is written BEFORE readiness
-  # and would be a vacuous pass (the #185/#193 shape). Finally, kill OUR node.
+  # whole group, which would both hide the persistent node and make "did it start?" untestable.
+  #
+  # #218: Jack now TEARS ITS NODE DOWN when it exits, so its sentinel is only observable WHILE jack
+  # runs. Run the binary in the BACKGROUND and poll the sentinel, keeping the verdict seen while
+  # jack was still alive; the recorded address must be loopback on a port that is NOT one the
+  # operator's live node holds, it must ANSWER, and the recorded pid must be alive AT THAT INSTANT —
+  # a bare sentinel file written BEFORE readiness would be a vacuous pass (the #185/#193 shape).
+  # (A pre-#218 binary leaves the sentinel behind, so a final post-exit read still reads OK there.)
   scratch="$(make_scratch)"
+  local verdict="" jpid
   timeout "$TIMEOUT" env -i PATH=/usr/bin:/bin HOME="$scratch" JACK_CONFIG_DIR="$scratch" \
-    JACK_SAGE_BIN="$sage_bin" "$bin" --dump-tasks >/dev/null 2>&1 || true
-  local verdict
-  verdict="$(python3 - "$scratch/sage/jack-node.json" <<'PY'
-import json, os, socket, sys, time
-p = sys.argv[1]
-try:
-    d = json.load(open(p))
-except Exception as e:
-    print(f"NONE no sentinel at {p}: {e}"); sys.exit(0)
-addr = d.get("addr", ""); pid = d.get("pid")
-host, _, port = addr.rpartition(":")
-LIVE = {"8099", "26656", "26657", "8443", "8444"}
-def alive(pid):
-    return pid is not None and os.path.exists(f"/proc/{pid}")
-def answers(host, port, budget=15.0):
-    # POLL, do not probe once. The node writes its sentinel BEFORE it finishes binding, so a
-    # single 0.5s attempt races node startup and reports NOANSWER on a node that is merely slow.
-    # Observed on MR !354 (a TUI-only diff that touches no SAGE code): alive(pid) passed and this
-    # returned False, failing a blocking gate for a reason unrelated to the change under test.
-    deadline = time.monotonic() + budget
-    while True:
-        try:
-            socket.create_connection((host, int(port)), timeout=0.5).close(); return True
-        except Exception:
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.25)
-if host != "127.0.0.1":
-    print(f"FOREIGN addr={addr}"); sys.exit(0)
-if port in LIVE:
-    print(f"LIVEPORT addr={addr}"); sys.exit(0)
-if not alive(pid):
-    print(f"DEAD pid={pid} addr={addr}"); sys.exit(0)
-if not answers(host, port):
-    print(f"NOANSWER addr={addr}"); sys.exit(0)
-print(f"OK pid={pid} addr={addr}")
-PY
-)"
+    JACK_SAGE_BIN="$sage_bin" "$bin" --dump-tasks >/dev/null 2>&1 &
+  jpid=$!
+  while kill -0 "$jpid" 2>/dev/null; do
+    verdict="$(case_c_verdict "$scratch/sage/jack-node.json")"
+    case "$verdict" in OK\ *) break ;; esac
+    sleep 0.2
+  done
+  # Jack has exited. If we never caught the node up, take one final reading: a pre-#218 binary
+  # leaves its sentinel behind (still OK); a #218 binary leaves none — the expected NONE.
+  if ! printf '%s' "$verdict" | grep -q '^OK '; then
+    verdict="$(case_c_verdict "$scratch/sage/jack-node.json")"
+  fi
+  wait "$jpid" 2>/dev/null || true
+
   case "$verdict" in
     OK\ *)
       echo "  ok:   CASE C — unset starts Jack's OWN node (${verdict#OK })"
-      # Clean up the node WE started (its pid is in the sentinel); never the live node.
+      # Best-effort cleanup of the node WE started (its pid is in the sentinel); never the live
+      # node. Post-#218 jack has already torn its node down by the time it exits, so this is a no-op
+      # there — kept for a pre-#218 binary, which leaves an orphan behind. Terminate, then FORCE: a
+      # detached `sage-gui serve` can ignore SIGTERM, and a Jack node that outlives its probe once
+      # wedged the fleet's probe lock when it inherited the probe's fd (2026-10-14). Never leave one.
       local npid; npid="$(printf '%s' "${verdict#OK }" | sed -n 's/^pid=\([0-9]*\).*/\1/p')"
-      # Terminate, then FORCE: a detached `sage-gui serve` can ignore SIGTERM. A stray node left
-      # behind is not cosmetic — a Jack node that outlives its probe is what wedged the fleet's
-      # probe lock when it inherited the probe's fd (2026-10-14). Never leave one.
       if [ -n "$npid" ]; then
         kill "$npid" 2>/dev/null
         for _ in 1 2 3 4 5; do kill -0 "$npid" 2>/dev/null || break; sleep 0.3; done
         kill -0 "$npid" 2>/dev/null && kill -9 "$npid" 2>/dev/null
-        echo "        (stopped our node pid $npid)"
+        echo "        (stopped our node pid $npid, if still up)"
       fi
       ;;
     NONE*)
       if [ -n "$sage_bin" ] && [ -x "$sage_bin" ]; then
-        echo "  FAIL: CASE C — no node sentinel written under $scratch/sage (own node did not start)" >&2
+        echo "  FAIL: CASE C — no live node sentinel was observed WHILE jack ran (own node did not start)" >&2
         fails=$((fails + 1))
       else
         echo "  NOTE: CASE C own-node-start NOT COVERED here — no sage-gui supplied: ${verdict#NONE }" >&2
