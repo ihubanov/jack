@@ -45,6 +45,9 @@ mod sage_node;
 mod trust;
 // Discovered skills → the system prompt the model is sent (#187).
 mod skills;
+// Session facts — the resolved per-session values the conditional prompt sections render from
+// (P-12/14/15/16/17/18), and the ONE composer shared by the live turn and `--dump-system-prompt`.
+mod session_facts;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
@@ -652,7 +655,13 @@ async fn run(cli: Cli) -> ExitCode {
         return dump::dump_tools(cli.json, &cli.disallowed_tools);
     }
     if cli.dump_system_prompt {
-        return dump::dump_system_prompt(cli.json);
+        return dump::dump_system_prompt(
+            cli.json,
+            cli.mcp_config.as_deref(),
+            cli.model.as_deref(),
+            &cli.add_dir,
+        )
+        .await;
     }
     // #188: the trust record surfaces. `--trust-workspace` is the one-line command the refusal
     // names; `--dump-trust` is what the gate asks the BINARY (never the library).

@@ -486,8 +486,8 @@ async fn prepare(
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
-    let (mcp_tools, mcp_defs) = match mcp_config {
-        None => (Vec::new(), Vec::new()),
+    let (mcp_tools, mcp_defs, mcp_instructions) = match mcp_config {
+        None => (Vec::new(), Vec::new(), Vec::new()),
         Some(cfg) => connect_mcp_servers(cfg).await.map_err(|msg| {
             eprintln!("error: --mcp-config: {msg}");
             ExitCode::from(1)
@@ -531,20 +531,26 @@ async fn prepare(
     // #167: the resolved `--effort` level (default `high`) rides to the provider as
     // `output_config.effort`. Already validated in `main`, so it is a real level.
     agent_config.effort = Some(effort.to_string());
-    // #155 S1: an explicit `--system-prompt` / `--append-system-prompt` REPLACES the default
-    // identity prompt. We set the field ONLY when a flag was given — `AgentConfig::system == None`
-    // means "send NO system block", which is not the same as keeping the default.
-    if let Some(prompt) = system {
-        agent_config.system = Some(prompt.to_string());
-    }
-    // #187: APPEND the discovered-skills section to whatever base was chosen — the default identity
-    // or the #155 S1 `--system-prompt` override — so the skills Jack ships reach the model on the
-    // live turn instead of only `--dump-skills`. An empty section leaves the base byte-identical.
-    let skills = crate::skills::skills_section(&config_home, &cwd);
-    if !skills.is_empty() {
-        let base = agent_config.system.take().unwrap_or_default();
-        agent_config.system = Some(format!("{base}{skills}"));
-    }
+    // The system prompt a turn sends (#335): the **assembled** prompt (P-01/P-02/P-13 plus the
+    // conditional sections P-12/14/15/16/17/18) built from THIS session's resolved facts — or the
+    // #155 S1 `--system-prompt` override — with the discovered-skills section (#187) appended.
+    // `crate::session_facts` is the single composer, so the `--dump-system-prompt` bytes and the
+    // sent bytes are the same by construction (the property that keeps a section from being dead
+    // code, the way the unwired assembler was).
+    let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
+        cwd: cwd.clone(),
+        config_home: config_home.clone(),
+        layers: jack_config::SettingsLayers::resolve(&cwd, &config_home),
+        model: model.clone(),
+        extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
+        connected_mcp: mcp_instructions,
+    });
+    agent_config.system = Some(crate::session_facts::compose(
+        system,
+        &facts,
+        &config_home,
+        &cwd,
+    ));
 
     // The free-lead wiring (#181): one notification channel shared by the `Agent`-tool runner (the
     // child's terminal report lands here) and the lead (which drains it at the top of every turn).
@@ -794,17 +800,27 @@ fn emit_turn(
 /// MCP tools bridged into the loop, held for dispatch by name.
 pub(crate) type McpTools = Vec<Arc<jack_mcp::McpTool>>;
 
-/// Connect every server in the `--mcp-config` value and collect their bridged tools + defs.
+/// Connect every server in the `--mcp-config` value and collect their bridged tools + defs, **plus**
+/// the instructions supplied by the servers that **actually connected** (P-16).
 ///
 /// The value is a JSON object (or a path to one) with an `mcpServers` map. A server that fails
 /// to connect is warned about and skipped (it does not abort the run), matching §4's per-server
-/// `failed` status.
+/// `failed` status — and, crucially, it is **absent** from the returned instruction list, so a dead
+/// server is never advertised to the model as available.
 pub(crate) async fn connect_mcp_servers(
     cfg: &str,
-) -> Result<(McpTools, Vec<ToolDefinition>), String> {
+) -> Result<
+    (
+        McpTools,
+        Vec<ToolDefinition>,
+        Vec<jack_core::prompt::McpInstructions>,
+    ),
+    String,
+> {
     let servers = load_mcp_servers(cfg)?;
     let mut tools: McpTools = Vec::new();
     let mut defs: Vec<ToolDefinition> = Vec::new();
+    let mut instructions: Vec<jack_core::prompt::McpInstructions> = Vec::new();
     for server in servers {
         match spawn_and_connect(&server).await {
             Ok(session) => {
@@ -816,11 +832,16 @@ pub(crate) async fn connect_mcp_servers(
                     });
                     tools.push(Arc::new(tool));
                 }
+                // P-16: only a CONNECTED server reaches here, so only its instructions are kept.
+                instructions.push(jack_core::prompt::McpInstructions {
+                    name: session.name,
+                    instructions: session.instructions,
+                });
             }
             Err(err) => eprintln!("warning: MCP server `{}` unavailable: {err}", server.name),
         }
     }
-    Ok((tools, defs))
+    Ok((tools, defs, instructions))
 }
 
 /// Parse the `mcpServers` map and map each `name → entry` to a [`McpServerConfig`] (#55 —

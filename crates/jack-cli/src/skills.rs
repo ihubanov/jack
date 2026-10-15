@@ -6,8 +6,8 @@
 //! binary and invisible to the model (the third capability-present / surface-absent defect in two
 //! days, after #140 and #181).
 //!
-//! This module builds the **`## Skills` section** appended to whatever base system prompt a turn
-//! sends — Jack's default identity ([`jack_core::JACK_SYSTEM_PROMPT`]) or a `--system-prompt` /
+//! This module builds the **`## Skills` section** appended by [`crate::session_facts::compose`] to
+//! whatever base system prompt a turn sends — the assembled prompt, or a `--system-prompt` /
 //! `--append-system-prompt` override (#155 S1). The section names every discovered skill and carries
 //! its body; it is **empty** when nothing is discovered, so the base prompt is unchanged.
 //!
@@ -39,7 +39,9 @@ pub(crate) fn discovered(config_home: &Path, cwd: &Path) -> jack_skills::SkillSe
 }
 
 /// The `## Skills` section to **append** to the base system prompt — empty when no skill is
-/// discovered, so an unskilled session sends exactly the base prompt it sent before #187.
+/// discovered, so an unskilled session sends exactly the base prompt it sent before #187. It is
+/// appended by [`crate::session_facts::compose`] (the one composer the live turn and
+/// `--dump-system-prompt` share).
 #[must_use]
 pub(crate) fn skills_section(config_home: &Path, cwd: &Path) -> String {
     let set = discovered(config_home, cwd);
@@ -66,14 +68,7 @@ pub(crate) fn skills_section(config_home: &Path, cwd: &Path) -> String {
     out
 }
 
-/// The full default system prompt a turn sends: Jack's identity plus the skills section. Used by
-/// the `--dump-system-prompt` surface; the live turn appends [`skills_section`] to its chosen base
-/// instead (so a `--system-prompt` override is preserved).
-#[must_use]
-pub(crate) fn system_prompt(config_home: &Path, cwd: &Path) -> String {
-    format!(
-        "{}{}",
-        jack_core::JACK_SYSTEM_PROMPT,
-        skills_section(config_home, cwd)
-    )
-}
+// The full system prompt a turn sends is no longer assembled here: `--dump-system-prompt` and the
+// live turn both go through [`crate::session_facts::compose`], which assembles the registry
+// sections and appends [`skills_section`]. Keeping a second composer here is what let the dump and
+// the live prompt drift apart, so it was removed rather than left as a parallel copy.

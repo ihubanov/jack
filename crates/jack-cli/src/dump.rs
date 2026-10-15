@@ -524,16 +524,60 @@ fn newest_jsonl(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-/// `jack --dump-system-prompt [--json]` (#187).
+/// `jack --dump-system-prompt [--json] [--mcp-config …] [--model …] (#187, #335).
 ///
-/// The **system prompt a turn sends to the model**: Jack's identity plus the discovered-skills
-/// section. `--dump-skills` shows what *loaded*; this shows what the model is **TOLD** — the
-/// surface-side view the #187 gate asks about. Emits `{"system_prompt": …}` with `--json`.
-pub fn dump_system_prompt(json_out: bool) -> ExitCode {
+/// The **system prompt a turn sends to the model** — composed by the SAME [`crate::session_facts`]
+/// path the live turn uses, so the dumped bytes are the sent bytes by construction. That is what
+/// makes this surface an honest acceptance probe for the conditional sections (P-12/14/15/16/17/18):
+/// a section that renders here is a section the model receives, and one that does not is absent.
+///
+/// `--dump-skills` shows what *loaded*; this shows what the model is **TOLD**. When `--mcp-config`
+/// is given (and the `live-transport` feature is on), the servers are **connected** and only those
+/// that succeeded supply `# MCP Server Instructions` — a failed server is never advertised.
+/// Emits `{"system_prompt": …}` with `--json`.
+pub async fn dump_system_prompt(
+    json_out: bool,
+    mcp_config: Option<&str>,
+    model: Option<&str>,
+    add_dir: &[PathBuf],
+) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
-    let prompt = crate::skills::system_prompt(&ctx.config_home, &ctx.cwd);
+
+    let model = model
+        .map(str::to_string)
+        .or_else(|| jack_config::env_first_set(jack_config::MODEL_KEYS))
+        .unwrap_or_default();
+
+    // P-16: only servers that actually CONNECT contribute. In a build without the transport the
+    // feature is inert, so the list is empty rather than a config re-read (never a lie).
+    #[cfg(feature = "live-transport")]
+    let connected_mcp = match mcp_config {
+        None => Vec::new(),
+        Some(cfg) => match crate::turn::connect_mcp_servers(cfg).await {
+            Ok((_, _, instructions)) => instructions,
+            Err(msg) => {
+                eprintln!("error: --mcp-config: {msg}");
+                return ExitCode::from(2);
+            }
+        },
+    };
+    #[cfg(not(feature = "live-transport"))]
+    let connected_mcp = {
+        let _ = mcp_config;
+        Vec::new()
+    };
+
+    let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
+        cwd: ctx.cwd.clone(),
+        config_home: ctx.config_home.clone(),
+        layers: ctx.layers.clone(),
+        model,
+        extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
+        connected_mcp,
+    });
+    let prompt = crate::session_facts::compose(None, &facts, &ctx.config_home, &ctx.cwd);
     if json_out {
         println!("{}", json!({ "system_prompt": prompt }));
     } else {

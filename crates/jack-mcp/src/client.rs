@@ -29,6 +29,10 @@ pub struct ServerSession {
     pub prompts: Vec<McpPrompt>,
     /// Advertised resources (§3).
     pub resources: Vec<McpResource>,
+    /// The `instructions` string the server returned from `initialize`, else empty (P-16). This is
+    /// how a connected server tells the model how to use it; only a server that actually completed
+    /// the handshake has one, so it is the **connected**-server signal the prompt section renders.
+    pub instructions: String,
 }
 
 impl ServerSession {
@@ -52,10 +56,19 @@ pub async fn connect(
     let name = name.into();
 
     // §2: initialize, then the initialized notification (no id).
-    transport.request("initialize", initialize_params()).await?;
+    let init = transport.request("initialize", initialize_params()).await?;
     transport
         .notify("notifications/initialized", json!({}))
         .await?;
+
+    // P-16: the server's own `instructions` (a sibling of `serverInfo`/`capabilities` in the
+    // initialize result) travel to the model under `# MCP Server Instructions`. Only a server that
+    // completed this handshake has any, so a failed server never contributes.
+    let instructions = init
+        .get("instructions")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
 
     // §3: tools/list → prompts/list → resources/list, in that order.
     let tools: Vec<McpToolDef> =
@@ -80,6 +93,7 @@ pub async fn connect(
         tools,
         prompts,
         resources,
+        instructions,
     })
 }
 
@@ -142,6 +156,11 @@ mod tests {
 
         assert_eq!(session.status, ServerStatus::Connected);
         assert_eq!(session.name, "probe");
+        // P-16: the `initialize` result's `instructions` are captured for the prompt section.
+        assert_eq!(
+            session.instructions,
+            "Use probe_echo to echo text back verbatim."
+        );
         // §3/§5: the advertised tool is bridged under `mcp__<server>__<tool>`.
         let tool = session
             .tool("mcp__probe__probe_echo")
