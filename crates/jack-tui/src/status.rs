@@ -5,11 +5,12 @@
 //! context usage, cost, and the `/model` picker were not captured — so they are **held, not
 //! inferred** here.
 //!
-//! **Not drawn live (#145).** The token ends in **`/effort`**, a control that does not exist —
-//! there is no slash-command dispatch anywhere — so the interactive chrome stopped drawing it
-//! rather than advertise a feature the user cannot use. The widget is kept (and still matches its
-//! pinned string) for the moment `/effort` is implemented; the reference's `? for shortcuts` hint
-//! is dropped for the same reason.
+//! **Restorable again (#213).** The token ends in **`/effort`**, and `/effort` is now **intercepted
+//! and answered by Jack** — the reason it was withheld (#145: the control did not exist) is gone, so
+//! drawing it advertises a command that is real. Wiring it into the status row needs the resolved
+//! effort level to reach the renderer (a `TuiUi` setter), which is the remaining step; the widget
+//! still matches its pinned string. The reference's `? for shortcuts` hint stays dropped — there is
+//! still no shortcuts overlay to open.
 
 /// The pinned status-line effort token (§4): `● <level> · /effort`.
 ///

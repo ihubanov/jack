@@ -129,10 +129,18 @@ fn serve_turn_shape(
 /// Bind a loopback gateway; the first connection is answered with `first`, every subsequent one
 /// with `rest` (or `first` if `rest` is `None`). Returns the base URL.
 fn serve_bodies(first: Option<String>, rest: Option<String>) -> String {
+    serve_bodies_counted(first, rest).0
+}
+
+/// As [`serve_bodies`], but also returns the CONNECTION counter — so a gate can assert a submission
+/// produced **no provider request at all** (#213: a slash command must never reach the model, or the
+/// model role-plays it).
+fn serve_bodies_counted(first: Option<String>, rest: Option<String>) -> (String, Arc<Mutex<u32>>) {
     let first = first.expect("a first body");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let count = Arc::new(Mutex::new(0u32));
+    let hits = Arc::clone(&count);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
@@ -155,7 +163,7 @@ fn serve_bodies(first: Option<String>, rest: Option<String>) -> String {
             let _ = sock.flush();
         }
     });
-    format!("http://{addr}")
+    (format!("http://{addr}"), hits)
 }
 
 /// A minimal ANSI grid: enough to render ratatui's output — absolute cursor positioning (CUP),
@@ -1252,6 +1260,70 @@ fn wait_until_meets_or_expires() {
     assert!(
         t.elapsed() < std::time::Duration::from_secs(15),
         "the deadline is wall-clock, not a hang"
+    );
+}
+
+/// GATE 19 (#213) — an unknown slash command is answered by JACK and **never reaches the provider**.
+///
+/// The defect: with no dispatch, `/notacommand` was sent to the MODEL, which role-played a command.
+/// A test that checked only the printed text would pass against the role-playing model too, so this
+/// asserts BOTH: Jack's own refusal renders, AND the mock provider received **no request at all**.
+#[test]
+fn gate19_an_unknown_slash_command_is_refused_by_jack_never_reaching_the_provider() {
+    let _serial = pty_lock();
+    let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"/notacommand" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("is not implemented")),
+        "Jack's own refusal did not render (#213):\n{}",
+        sess.grid_text()
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        *hits.lock().unwrap(),
+        0,
+        "a slash command reached the PROVIDER — the model would role-play it (#213)"
+    );
+    assert!(
+        !sess.grid_text().contains("SHOULD_NOT_RUN"),
+        "the model ran for a slash command (#213):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 20 (#213) — `/quit` actually ENDS the session, rather than printing that it is ending.
+///
+/// The operator's report: `/quit` printed "Session ending — nothing in flight to wrap up…" and the
+/// session continued, because the MODEL role-played the command. Jack must terminate the process.
+#[test]
+fn gate20_quit_ends_the_session() {
+    let _serial = pty_lock();
+    let (base, _hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"/quit" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_exit(8),
+        "`/quit` printed a farewell but did NOT end the session — role-played by the model (#213):\n{}",
+        sess.grid_text()
     );
 }
 
