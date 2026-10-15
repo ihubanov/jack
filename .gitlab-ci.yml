@@ -92,6 +92,9 @@ runner-smoke:
 # and manifests disagree, making the operator's §9.2 pick load-bearing. Runs on licence/manifest
 # changes; the runner gate — script + `--self-test` — lands with !189.
 licence-coherence:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "licence-coherence", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -113,6 +116,9 @@ licence-coherence:
 # later until the job stops running — which is the very failure being fixed. It is a sub-second
 # bash+grep check, so it runs on every pipeline.
 gate-wiring:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "gate-wiring", paths: [] }
   image: rust:1-bookworm
   stage: lint
   script:
@@ -145,6 +151,9 @@ ci-needs-coherence:
 # Unconditional: the drift it guards is in turn.rs, and a `changes:` rule that forgot that path
 # would make the mirror silently optional.
 kanban-node-gate:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "kanban-node-gate", paths: [] }
   image: rust:1-bookworm
   stage: lint
   script:
@@ -156,6 +165,9 @@ kanban-node-gate:
 # RED when they should; `--no-delete` then runs against the real crate, where a finished task must
 # move by STATUS — a task is never deleted, the trail is the point.
 task-board-gate:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "task-board-gate", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -176,6 +188,9 @@ task-board-gate:
 # act on. Fail the MR if either carries the trigger. Runs on MR pipelines (the predefined vars exist
 # only there).
 mr-closing-guard:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "mr-closing-guard", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -197,6 +212,9 @@ mr-closing-guard:
 # fragment added without regenerating its rollup (or a hand-edit to a rollup) is caught in CI.
 # No Cargo.toml guard: provenance is independent of the workspace landing, so it runs now.
 provenance:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "provenance", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -221,6 +239,9 @@ provenance:
 # On main before #137/#144 all of these were red (README silent; §9 offered "beast/SAGE in v2"; no
 # free-lead property; no fleet runtime; no divergence clause). Stdlib-only; no Cargo.toml guard.
 docs-gate:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "docs-gate", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -239,6 +260,9 @@ docs-gate:
 # gate that is green the day it lands proves only that nobody tested it (§6.4.1). Stdlib-only; no
 # Cargo.toml guard — it must run even to report that a manifest is wrong.
 version-gate:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "version-gate", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -256,6 +280,9 @@ version-gate:
 # excluded path — a check only ever seen to pass is a claim, not a gate (§6.4.1).
 # Mirrors ip-provenance. Stdlib-only python3; no Cargo.toml guard.
 ip-publication:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "ip-publication", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -281,6 +308,9 @@ ip-publication:
 # a gate (§6.4.1). The doc docs/anthropic-trace-triage.md records the per-file keep/change
 # judgement this grep cannot make. Stdlib-only; no Cargo.toml guard.
 anthropic-trace:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "anthropic-trace", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -302,6 +332,9 @@ anthropic-trace:
 # ever seen to pass is a claim, not a gate). The live push is operator-reserved (#112) and never
 # runs in CI. Mirrors the ip-publication job. Stdlib-only; no Cargo.toml guard.
 publish-push-selftest:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "publish-push-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -315,6 +348,9 @@ publish-push-selftest:
 # is distinguishable from a scan that matches nothing) and then the LIVE scan of the corpus.
 # Stdlib-only python3; no Cargo.toml guard.
 ip-provenance:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "ip-provenance", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -328,6 +364,9 @@ ip-provenance:
 # turned a hand-written 24-PARITY report into an honest 27 INVALID over identical captures. A
 # verdict that cannot be written by hand can only be what the scan produced. Stdlib-only python3.
 ip-provenance-report:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "ip-provenance-report", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -345,6 +384,9 @@ ip-provenance-report:
 # report hand-edited to look green (a non-live capture once scored 24 PARITY, bypassing the
 # liveness precondition) fails CI instead of standing. Stdlib-only python3; no Cargo.toml guard.
 m5-report:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "m5-report", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -397,6 +439,9 @@ arm-mrs:
 # `conformance/out/` is gitignored — a local run leaks whatever it captured, and committing
 # generated gate output is the same drift hazard these jobs exist to prevent.
 m7-crown-jewels-report:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "m7-crown-jewels-report", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -424,6 +469,9 @@ m7-crown-jewels-report:
 # transcript/registry assertion engine with positive AND negative samples, and reference-version
 # pinning — proving the gate cannot pass vacuously. Stdlib-only python3; no Cargo.toml guard.
 m6-peer-gate-selftest:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "m6-peer-gate-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -444,6 +492,9 @@ m6-peer-gate-selftest:
 # Runs on every default-branch commit as well as on changes, because a guard that only re-proves
 # itself when its own file moves is one indirect break away from silent again.
 clean-room-guard-selftest:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "clean-room-guard-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -478,6 +529,9 @@ clean-room-guard-selftest:
 # and the run/version/nonce assertions with positive AND negative samples -- proving the gate
 # cannot pass vacuously. Stdlib-only python3; no Cargo.toml guard.
 m8-clean-container-gate-selftest:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "m8-clean-container-gate-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -505,6 +559,9 @@ m8-clean-container-gate-selftest:
 # narrowed to a `changes:` list — the job must always FIRE, so it can never quietly stop running;
 # `--self-test` runs unconditionally and is negative-controlled.
 m8-gate-staleness:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "m8-gate-staleness", paths: [] }
   image: rust:1-bookworm
   stage: lint
   # The check does an ANCESTRY test against an older evidence sha. A shallow (depth-20) clone cannot
@@ -533,6 +590,9 @@ m8-gate-staleness:
 # POSITIVE AND NEGATIVE samples (a drifted refusal string is rejected; an empty store + empty
 # recall is NOT parity) — proving the gate cannot pass vacuously. Stdlib-only python3; no guard.
 m7-crown-jewels-selftest:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "m7-crown-jewels-selftest", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -547,6 +607,9 @@ m7-crown-jewels-selftest:
 # capture (no `system` key at all) is the negative control that must FAIL. A gate only ever seen to
 # pass is a claim, not a gate (§6.4.1). Stdlib-only python3; no Cargo.toml guard.
 system-prompt:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "system-prompt", paths: [] }
   image: rust:1-bookworm
   stage: lint
   rules:
@@ -842,6 +905,9 @@ conformance:
 # CGO_ENABLED=0), so a plain golang image builds it. SAGE has no vendor/, so `go build` fetches
 # modules (network). ops/sage-vendor.sh embeds the pinned tag + FULL sha and verifies against the lock.
 sage-node:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "sage-node", paths: [] }
   image: golang:1.26-bookworm
   stage: build
   rules: *release-inputs
@@ -886,6 +952,9 @@ build:
 # FIRST (negative-controlled on all four branches), then the live check over the built tarball, then
 # the plain-manifest listing as the human-readable evidence line.
 sage-bundle:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "sage-bundle", paths: [] }
   image: rust:1-bookworm
   stage: build
   needs: [build]
