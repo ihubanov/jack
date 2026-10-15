@@ -143,6 +143,13 @@ pub const CONFIG_DIR_KEYS: &[&str] = &["JACK_CONFIG_DIR"];
 /// (#207). Reading it is what let Jack answer from another tool's store while every output looked
 /// right.
 pub const SAGE_URL_KEYS: &[&str] = &["JACK_SAGE_URL"];
+/// The env name for the **embedding endpoint** used by the dynamic-memory transcript tier
+/// (`POST /v1/embeddings`): `JACK_EMBED_URL`. Jack's own name (#153 class 2) — never a
+/// vendor-shared or tool-shared one (#207 is what happens when we break that rule). **Absent is a
+/// valid state**: the embedding tier fails **open** to token-overlap scoring, never a failed turn.
+pub const EMBED_URL_KEYS: &[&str] = &["JACK_EMBED_URL"];
+/// The env name for the **embedding model**: `JACK_EMBED_MODEL` (Jack's own name, #153 class 2).
+pub const EMBED_MODEL_KEYS: &[&str] = &["JACK_EMBED_MODEL"];
 
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
