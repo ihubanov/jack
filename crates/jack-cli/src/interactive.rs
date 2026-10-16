@@ -314,7 +314,7 @@ pub async fn run_interactive(
     // #216: the interactive surface is the shared `set + Agent` list (no `SendMessage` — this path
     // wires no runner for it), built in `surface` so the builtin loop lives in exactly one place.
     // The `Agent` runner is wired to the real dispatcher below.
-    let tools = crate::surface::advertised_tool_definitions_interactive(&set);
+    let mut tools = crate::surface::advertised_tool_definitions_interactive(&set);
     let engine: Arc<dyn PermissionEngine> = Arc::new(crate::turn::engine_from_env(
         skip_permissions,
         allowed_tools,
