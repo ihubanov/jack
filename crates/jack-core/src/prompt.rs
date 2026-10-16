@@ -120,14 +120,6 @@ pub fn registry() -> Vec<Section> {
             side: Side::Static,
             render: conduct,
         },
-        // --- dynamic: per-session, below the cache boundary (P-02) -----------------------------
-        // Order follows the spec's assembly (§1): MEMORY, then # Environment, then the conditional
-        // tail sections P-14..P-18.
-        Section {
-            name: "memory",
-            side: Side::Dynamic,
-            render: memory::render,
-        },
         Section {
             name: "system",
             side: Side::Static,
@@ -142,6 +134,14 @@ pub fn registry() -> Vec<Section> {
             name: "using_tools",
             side: Side::Static,
             render: using_tools,
+        },
+        // --- dynamic: per-session, below the cache boundary (P-02) -----------------------------
+        // Order follows the spec's assembly (§1): MEMORY, then # Environment, then the conditional
+        // tail sections P-14..P-18.
+        Section {
+            name: "memory",
+            side: Side::Dynamic,
+            render: memory::render,
         },
         Section {
             name: "environment",
