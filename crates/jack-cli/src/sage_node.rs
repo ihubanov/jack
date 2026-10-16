@@ -836,7 +836,10 @@ mod tests {
     fn a_mismatched_start_time_is_not_the_same_process() {
         let me = u64::from(std::process::id());
         let real = proc_starttime(me).expect("our own start time is readable");
-        assert!(process_matches(me, Some(real)), "the real start time matches");
+        assert!(
+            process_matches(me, Some(real)),
+            "the real start time matches"
+        );
         assert!(
             !process_matches(me, Some(real.wrapping_add(1))),
             "a different start time is a DIFFERENT process — the recycled-pid case"
