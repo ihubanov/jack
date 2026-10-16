@@ -36,12 +36,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
-use jack_core::{
-    agent_tool_definition, Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner,
-    TurnOutcome,
-};
+use jack_core::{Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome};
 use jack_perm::{PermissionEngine, WorkspaceTrust};
-use jack_provider::{AnthropicWire, ContentBlock, Message, ProviderError, Role, ToolDefinition};
+use jack_provider::{AnthropicWire, ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{InputEvent, Key, MouseHint, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
@@ -314,18 +311,10 @@ pub async fn run_interactive(
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
     // the `-p` path applies), so the two launch paths cannot drift.
     set.disallow(&crate::toolsel::denied_names(disallowed_tools));
-    let mut tools: Vec<ToolDefinition> = set
-        .names()
-        .filter_map(|name| set.get(name))
-        .map(|tool| ToolDefinition {
-            name: tool.name().to_string(),
-            description: tool.description().to_string(),
-            input_schema: tool.schema(),
-        })
-        .collect();
-    // The `Agent` tool (#181): advertised so the model can call `run_in_background`, with its
-    // runner wired to the real dispatcher below.
-    tools.push(agent_tool_definition());
+    // #216: the interactive surface is the shared `set + Agent` list (no `SendMessage` — this path
+    // wires no runner for it), built in `surface` so the builtin loop lives in exactly one place.
+    // The `Agent` runner is wired to the real dispatcher below.
+    let mut tools = crate::surface::advertised_tool_definitions_interactive(&set);
     let engine: Arc<dyn PermissionEngine> = Arc::new(crate::turn::engine_from_env(
         skip_permissions,
         allowed_tools,

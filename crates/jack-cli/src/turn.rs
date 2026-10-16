@@ -17,9 +17,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
-    agent_tool_definition, send_message_tool_definition, Agent, AgentConfig, NotificationChannel,
-    RunResult, SendMessageRunner, TeammateBus, ToolOutput, ToolRunner, TurnOutcome, TurnVerdict,
-    DEFAULT_SENDER, DEFAULT_TEAM,
+    Agent, AgentConfig, NotificationChannel, RunResult, SendMessageRunner, TeammateBus, ToolOutput,
+    ToolRunner, TurnOutcome, TurnVerdict, DEFAULT_SENDER, DEFAULT_TEAM,
 };
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
@@ -470,22 +469,9 @@ async fn prepare(
     // #164: `--disallowed-tools` REMOVES the named bare tools (unknown names ignored; a scoped
     // `Bash(git:*)` entry does not remove). Applied before the set is advertised or dispatched.
     set.disallow(&crate::toolsel::denied_names(disallowed_tools));
-    let mut tools: Vec<ToolDefinition> = set
-        .names()
-        .filter_map(|name| set.get(name))
-        .map(|tool| ToolDefinition {
-            name: tool.name().to_string(),
-            description: tool.description().to_string(),
-            input_schema: tool.schema(),
-        })
-        .collect();
-    // `SendMessage` is not a jack-tools built-in; it is the teammate/peer tool (#104) and is
-    // advertised here so the model can address a peer with `to: "uds:<path>"`.
-    tools.push(send_message_tool_definition());
-    // The `Agent` tool (#181): the subagent launcher. Advertised so the model can actually call
-    // `run_in_background`; without it the free-lead jewel was unreachable from the binary (the
-    // #140 shape). Its runner is wired to a real dispatcher below.
-    tools.push(agent_tool_definition());
+    // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
+    // sub-agent/peer launchers can never be present in one and missing from the other.
+    let mut tools: Vec<ToolDefinition> = crate::surface::advertised_tool_definitions(&set);
     let engine: Arc<dyn PermissionEngine> =
         Arc::new(engine_from_env(skip_permissions, allowed_tools));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
