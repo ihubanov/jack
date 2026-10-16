@@ -59,6 +59,11 @@ pub fn advertised_tool_definitions(set: &jack_tools::ToolSet) -> Vec<ToolDefinit
 /// Interactive shares one `Agent` across turns but wires no `SendMessage` runner, so it must not
 /// advertise that tool (the #140 shape). Sharing the builtin loop keeps the two surfaces from
 /// drifting in everything *except* the one launcher delayed by the wired runners.
+///
+/// `#[cfg(feature = "tui")]`: its only caller is the `tui`-gated `interactive` module, so in the
+/// default build the fn would be dead code (and clippy runs `-D warnings`). Gating it to its
+/// consumer keeps the default build clean without `allow(dead_code)`.
+#[cfg(feature = "tui")]
 #[must_use]
 pub fn advertised_tool_definitions_interactive(set: &jack_tools::ToolSet) -> Vec<ToolDefinition> {
     let mut tools = builtin_definitions(set);
