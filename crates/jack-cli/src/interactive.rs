@@ -36,9 +36,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
-use jack_core::{
-    Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome,
-};
+use jack_core::{Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome};
 use jack_perm::{PermissionEngine, WorkspaceTrust};
 use jack_provider::{AnthropicWire, ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
