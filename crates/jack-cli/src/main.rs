@@ -30,6 +30,7 @@ use jack_tools::{Outcome, ToolContext};
 use serde_json::{json, Value};
 
 mod dump;
+mod surface;
 // Debug mode + the debug-log sink (#165): `--debug [filter]` / `--debug-file <path>`.
 mod debug;
 // The tool-selection surface (#164): `--allowed-tools`/`--allowedTools` and

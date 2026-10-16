@@ -658,7 +658,7 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     // #216: build the list through the SAME function the live turn advertises, so `--dump-tools`
     // reports the exact surface the model is given — including the cli-level `SendMessage` (#104)
     // and `Agent` (#181) launchers, which live outside `jack_tools` and were silently omitted here.
-    let defs: Vec<Value> = crate::turn::advertised_tool_definitions(&set)
+    let defs: Vec<Value> = crate::surface::advertised_tool_definitions(&set)
         .into_iter()
         .map(|def| {
             json!({

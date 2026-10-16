@@ -17,9 +17,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
-    agent_tool_definition, send_message_tool_definition, Agent, AgentConfig, NotificationChannel,
-    RunResult, SendMessageRunner, TeammateBus, ToolOutput, ToolRunner, TurnOutcome, TurnVerdict,
-    DEFAULT_SENDER, DEFAULT_TEAM,
+    Agent, AgentConfig, NotificationChannel, RunResult, SendMessageRunner, TeammateBus, ToolOutput,
+    ToolRunner, TurnOutcome, TurnVerdict, DEFAULT_SENDER, DEFAULT_TEAM,
 };
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
@@ -426,38 +425,6 @@ struct Prepared {
     peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>>,
 }
 
-/// The tool definitions **advertised to the model**, built in ONE place (#216).
-///
-/// `jack_tools::default_set()` (as registered/disallowed by the caller) plus the two cli-level
-/// launcher tools that are **not** jack-tools built-ins: `SendMessage` (#104, the peer/teammate
-/// tool) and `Agent` (#181, the sub-agent launcher). `--dump-tools` reports this list and the `-p`
-/// turn advertises this list, so the surface the report describes and the surface the model is
-/// given cannot drift apart — before, `dump_tools` derived its list from the set alone and
-/// silently omitted both launchers (the model saw 15 where `--dump-tools` printed 13).
-///
-/// The `interactive` path deliberately calls only the set + `Agent`: it wires no `SendMessage`
-/// runner, and advertising a tool with no runner is the #140 shape.
-#[must_use]
-pub fn advertised_tool_definitions(set: &jack_tools::ToolSet) -> Vec<ToolDefinition> {
-    let mut tools: Vec<ToolDefinition> = set
-        .names()
-        .filter_map(|name| set.get(name))
-        .map(|tool| ToolDefinition {
-            name: tool.name().to_string(),
-            description: tool.description().to_string(),
-            input_schema: tool.schema(),
-        })
-        .collect();
-    // `SendMessage` is not a jack-tools built-in; it is the teammate/peer tool (#104) and is
-    // advertised so the model can address a peer with `to: "uds:<path>"`.
-    tools.push(send_message_tool_definition());
-    // The `Agent` tool (#181): the subagent launcher. Advertised so the model can actually call
-    // `run_in_background`; without it the free-lead jewel was unreachable from the binary (the
-    // #140 shape). Its runner is wired to a real dispatcher in `prepare`.
-    tools.push(agent_tool_definition());
-    tools
-}
-
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
 /// held session so both wire identically.
 #[allow(clippy::too_many_arguments)]
@@ -504,7 +471,7 @@ async fn prepare(
     set.disallow(&crate::toolsel::denied_names(disallowed_tools));
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
-    let mut tools: Vec<ToolDefinition> = advertised_tool_definitions(&set);
+    let mut tools: Vec<ToolDefinition> = crate::surface::advertised_tool_definitions(&set);
     let engine: Arc<dyn PermissionEngine> =
         Arc::new(engine_from_env(skip_permissions, allowed_tools));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
