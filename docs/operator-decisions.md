@@ -988,3 +988,18 @@ follow and both are already pinned elsewhere:
 
 **Sequencing unchanged:** #190 stays behind #200. Theming a layout that is about to change produces
 a prettier version of the wrong screen.
+
+---
+
+## The three operator specs are followed closely — 2026-10-17
+
+> *"Man I provided you 3 files... AGENTIC_HARNESS_SPEC.md, HARNESS_AGENT_PROMPTS.md, TUI_ARCHITECTURE_SPEC.md — I want them closely followed please! Use as much as possible out of them!"*
+>
+> *"I already provided you prompts to use for the fleet..."*
+
+**Status: RULED.** `docs/AGENTIC_HARNESS_SPEC.md`, `docs/HARNESS_AGENT_PROMPTS.md` and `docs/TUI_ARCHITECTURE_SPEC.md` are the operator's own specifications and the primary source for what Jack builds.
+
+- **Prompts:** the text in `HARNESS_AGENT_PROMPTS.md` is used **verbatim**. Only the spec's own `{{PLACEHOLDERS}}` are substituted. A golden test pins every fenced block in the assembled prompt. Paraphrases already on main are replaced (#230).
+- **TUI:** the layout, components, affordances and behaviours in `TUI_ARCHITECTURE_SPEC.md` are built as written. The "hacky" look is a style applied to that structure, not a replacement for it.
+- **Harness:** the behaviours in `AGENTIC_HARNESS_SPEC.md` are built as written, with one earlier ruling kept: dynamic memories replaces conversation compaction (M13).
+- **Deviations:** any departure needs a written reason in the matching register row (`docs/harness-implementation-plan.md`, `docs/tui-implementation-plan.md`, `docs/prompt-assembly-plan.md`). An unexplained deviation is a defect. Where a spec and an earlier convention in this repo disagree, the spec wins and the conflict is noted in the register. *(This last sentence is the supervisor's reading of "closely followed", not the operator's words.)*
