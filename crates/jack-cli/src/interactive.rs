@@ -12,12 +12,15 @@
 //!    what they type (#132) — the `❯` line (§4; `Enter` submits, the one composer binding
 //!    observation pinned, `docs/spec/tui/interactive.md` §6), and
 //! 4. for each submitted prompt runs one agent turn over the live provider, pushing the turn's
-//!    text and tool lifecycle to the renderer as [`UiEvent`]s, until the process is ended.
+//!    text and tool lifecycle to the renderer as [`UiEvent`]s **as they stream** (#229) — the reply
+//!    renders live, not as a wall of text at the turn's end — until the process is ended.
 //!
 //! ## Scope, honestly
 //!
-//! This is launch wiring, not TUI parity. Streaming *animation*, the model picker, the full
-//! status line, the permission dialogs and the observed keybindings beyond `Enter` are the
+//! This is launch wiring, not TUI parity. **Live streaming is wired** (#229): each text delta, and
+//! the tool-call lifecycle, is pushed as it arrives via [`LiveObserver`]; a turn that streams
+//! nothing (the `NonStream` quirk) still renders whole through [`emit_messages`]. The model picker,
+//! the full status line, the permission dialogs and the observed keybindings beyond `Enter` are the
 //! TUI widgets' (#75–#77) and are **not** invented here. The permission seam
 //! ([`jack_tui::Ui::request_permission`]) is deliberately left to #75: every observed mode runs
 //! a safe command, and interactive ask/block semantics were not pinned.
@@ -554,6 +557,17 @@ pub async fn run_interactive(
                 let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<
                     Result<jack_core::RunResult, ProviderError>,
                 >();
+                // #229: live output. A PER-TURN channel carries the streamed `UiEvent`s; the
+                // observer the turn thread calls pushes onto it, and the loop drains it below so
+                // the reply renders as it arrives instead of all at once at the turn's end. The
+                // channel is per-turn by design: on a cancel the receiver is dropped with the turn,
+                // so an abandoned turn's late deltas are discarded rather than leaking into the
+                // next turn.
+                let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+                let observer = LiveObserver {
+                    turn,
+                    tx: ui_tx.clone(),
+                };
                 let turn_agent = Arc::clone(&agent);
                 let turn_history = history.clone();
                 std::thread::spawn(move || {
@@ -561,17 +575,28 @@ pub async fn run_interactive(
                         .enable_all()
                         .build()
                     {
-                        Ok(rt) => rt.block_on(turn_agent.run(turn_history)),
+                        Ok(rt) => rt.block_on(turn_agent.run_with(turn_history, Some(&observer))),
                         Err(err) => Err(ProviderError::Transport(format!("turn runtime: {err}"))),
                     };
                     // The receiver is dropped on cancel; a failed send is the expected, silent path.
                     let _ = done_tx.send(result);
                 });
 
+                // Whether this turn streamed anything live. If it did, the live path already
+                // rendered its text, tool calls and results, so `emit_messages` must NOT replay
+                // them (no double print). A turn that streamed nothing (the `NonStream` quirk)
+                // renders whole below.
+                let mut streamed_live = false;
                 turn_active.store(true, std::sync::atomic::Ordering::Relaxed);
                 let outcome = loop {
                     tokio::select! {
                         finished = done_rx.recv() => break finished,
+                        ev = ui_rx.recv() => {
+                            if let Some(event) = ev {
+                                ui.emit(event).await;
+                                streamed_live = true;
+                            }
+                        }
                         ev = rx.recv() => match ev {
                             Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => break None,
                             // Other input while a turn runs is ignored (no queueing yet).
@@ -580,6 +605,14 @@ pub async fn run_interactive(
                     }
                 };
                 turn_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                // Forward anything the turn streamed just before it finished: `done_rx` can win the
+                // select race against the last deltas, which are still queued on the channel. We
+                // hold the only remaining sender, so `recv` cannot spuriously close here.
+                while let Ok(event) = ui_rx.try_recv() {
+                    ui.emit(event).await;
+                    streamed_live = true;
+                }
+                drop(ui_tx);
                 match outcome {
                     None => {
                         // #212 T-45 coherence: a cancelled turn is COMMITTED as cancelled, never
@@ -597,6 +630,12 @@ pub async fn run_interactive(
                                 text: CANCELLED_TURN.to_string(),
                             }],
                         };
+                        // #229 req 3: a partial answer that already streamed is KEPT. Seal it first
+                        // so the cancellation marker is committed as its own line, not appended to
+                        // the half-streamed text.
+                        if streamed_live {
+                            ui.emit(UiEvent::AssistantTextDone { turn }).await;
+                        }
                         ui.emit(UiEvent::AssistantTextDelta {
                             turn,
                             text: CANCELLED_TURN.to_string(),
@@ -629,7 +668,12 @@ pub async fn run_interactive(
                                 eprintln!("error: session: {err}");
                             }
                         }
-                        emit_messages(ui.as_ref(), &result.messages[start + 1..], turn).await;
+                        // #229 req 1/4: a turn that streamed live already rendered its text and
+                        // tool lifecycle as it arrived — replaying it here would double-print. Only
+                        // a turn that streamed nothing (the `NonStream` quirk) is replayed whole.
+                        if !streamed_live {
+                            emit_messages(ui.as_ref(), &result.messages[start + 1..], turn).await;
+                        }
                         ui.emit(UiEvent::TurnFinished {
                             turn,
                             stop_reason: stop_reason(&result.outcome),
@@ -681,10 +725,81 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
     }
 }
 
+/// Map a wire `tool_result` content onto the renderer's [`ToolOutcome`](jack_tui::ToolOutcome).
+///
+/// Shared by [`emit_messages`] (the replayed, whole-turn path) and [`LiveObserver::tool_result`]
+/// (the live path), so the two render a tool result identically (#229). The wire content may be a
+/// bare string or a block array (e.g. an image, #94); the TUI shows the text and keeps the array
+/// as `data`.
+fn tool_outcome(content: &Value, is_error: bool) -> jack_tui::ToolOutcome {
+    if is_error {
+        jack_tui::ToolOutcome::Error {
+            message: display_content(content),
+        }
+    } else {
+        jack_tui::ToolOutcome::Ok {
+            content: display_content(content),
+            data: matches!(content, Value::Array(_)).then(|| content.clone()),
+        }
+    }
+}
+
+/// The live-stream observer (#229): maps jack-core's semantic turn callbacks onto the TUI's
+/// [`UiEvent`]s, tagged with the current turn id, and pushes them onto a channel the UI loop
+/// drains on its own task. One observer per turn; the channel's receiver is dropped when the turn
+/// ends, so an abandoned (cancelled) turn's late callbacks are discarded rather than leaking into
+/// the next turn.
+struct LiveObserver {
+    turn: u64,
+    tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
+}
+
+impl LiveObserver {
+    fn send(&self, event: UiEvent) {
+        // A dropped receiver (the turn was cancelled) is the expected, silent case.
+        let _ = self.tx.send(event);
+    }
+}
+
+impl jack_core::TurnObserver for LiveObserver {
+    fn text_delta(&self, text: &str) {
+        self.send(UiEvent::AssistantTextDelta {
+            turn: self.turn,
+            text: text.to_string(),
+        });
+    }
+
+    fn text_done(&self) {
+        self.send(UiEvent::AssistantTextDone { turn: self.turn });
+    }
+
+    fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        self.send(UiEvent::ToolCallRequested {
+            turn: self.turn,
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            input: input.clone(),
+        });
+        self.send(UiEvent::ToolCallStarted {
+            call_id: call_id.to_string(),
+        });
+    }
+
+    fn tool_result(&self, call_id: &str, content: &Value, is_error: bool) {
+        self.send(UiEvent::ToolCallFinished {
+            call_id: call_id.to_string(),
+            outcome: tool_outcome(content, is_error),
+        });
+    }
+}
+
 /// Replay the turn's newly-produced messages to the renderer as [`UiEvent`]s.
 ///
-/// Granularity is per message, not per streamed delta: the streaming *animation* is explicitly
-/// not covered (`docs/spec/tui/interactive.md` §7), so the assembled text is emitted whole.
+/// This is the **whole-turn**, non-streamed path (#229 req 4): it renders a completed turn's text,
+/// tool calls and results. It is used when the turn did NOT stream live — the `NonStream` quirk
+/// (`no_stream_toolcalls`), a restored history replay, or any turn that produced no streamed
+/// deltas — so those turns render whole. A turn that streamed live renders through
+/// [`LiveObserver`] instead and this is skipped (no double print, #229 req 1).
 async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
     for message in messages {
         match message.role {
@@ -734,22 +849,9 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
                             is_error,
                             ..
                         } => {
-                            let outcome = if *is_error {
-                                jack_tui::ToolOutcome::Error {
-                                    message: display_content(content),
-                                }
-                            } else {
-                                // The wire content may be a bare string or a block array (e.g. an
-                                // image, #94); the TUI shows text and keeps the array as `data`.
-                                jack_tui::ToolOutcome::Ok {
-                                    content: display_content(content),
-                                    data: matches!(content, Value::Array(_))
-                                        .then(|| content.clone()),
-                                }
-                            };
                             ui.emit(UiEvent::ToolCallFinished {
                                 call_id: tool_use_id.clone(),
-                                outcome,
+                                outcome: tool_outcome(content, *is_error),
                             })
                             .await;
                         }

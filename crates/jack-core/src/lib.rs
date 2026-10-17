@@ -38,7 +38,8 @@ pub mod testing;
 
 pub use agent::{
     Agent, AgentConfig, CompletionNotification, EmptyTurn, NotificationChannel, ReportFold,
-    RunResult, SpawnHandle, ToolOutput, ToolRunner, TurnVerdict, FOLD_MARKER, JACK_SYSTEM_PROMPT,
+    RunResult, SpawnHandle, ToolOutput, ToolRunner, TurnObserver, TurnVerdict, FOLD_MARKER,
+    JACK_SYSTEM_PROMPT,
 };
 pub use agents::{
     agent_tool_definition, subagent_definition, subagent_system_prompt, subagent_trailer,

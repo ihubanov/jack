@@ -92,6 +92,7 @@ Two limits still stand:
 | T-20 | Transcript render cost tracks the **viewport**, not the history | `ABSENT` | `transcript: Mutex<Vec<..>>` is rendered whole; cost grows with the conversation |
 | T-21 | A progress tick from the same tool **replaces** its previous row rather than appending | `PRESENT` | the upsert path exists |
 | T-22 | Committed rows are not re-rendered on every token; only the streaming tail is always-dirty | `ABSENT` | ratatui redraws the frame; needs a measured per-row cache before T-20 pays off |
+| T-56 | The interactive launch **forwards** each streamed text delta and the tool-call lifecycle to the renderer **as it arrives** — the reply streams, rather than being replayed whole at the turn's end | `GATED` | **#229.** `interactive.rs` `emit_messages` replayed the finished turn (its own comment said streaming was "not covered"); now `Agent::run_with` drives a `TurnObserver` and the launch drains it live, skipping the replay. Gate: `tui_pty.rs` gate24 — a scripted SSE provider, deltas 300 ms apart |
 
 ## 5. Message rendering (spec §5)
 
@@ -167,9 +168,9 @@ Two limits still stand:
 
 | ABSENT | PARTIAL | PRESENT | GATED / DONE |
 |---|---|---|---|
-| 34 | 16 | 5 | 0 |
+| 34 | 16 | 5 | 1 |
 
-55 rows. No row is `DONE`: `DONE` needs green on main **and** a demonstration.
+56 rows. No row is `DONE`: `DONE` needs green on main **and** a demonstration.
 
 ## 13. Sequencing
 

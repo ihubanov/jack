@@ -231,6 +231,12 @@ grammar. Treat a generalized split rule as **best-effort** until captured.
 ## 7. Not reproduced (this harness) — **do not infer**
 
 - **Streaming render** — how assistant text/`thinking`/tool output animate into the transcript.
+  The **capture harness** could not reproduce the animation (it strips control sequences and loses
+  the live redraw), so the *reference's* exact animation is **not** an inferred pin. Streaming is
+  nonetheless **in scope for Jack** (#229): the interactive launch renders each text delta and the
+  tool-call lifecycle as it arrives, rather than replaying the finished turn. Jack's pacing/layout
+  is its own choice; only the property that output appears **as it streams** (not all at once at
+  the end) is required, and it is verified by execution against a scripted SSE provider.
 - **Model picker** (`/model`) and the effort `/effort` picker.
 - **Status line** beyond the effort token (model name, context usage, cost).
 - **Diffs** — colors, word-level, multi-hunk headers (only §3's sample + §5's preview were seen).

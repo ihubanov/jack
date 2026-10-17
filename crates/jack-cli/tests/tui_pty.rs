@@ -40,6 +40,9 @@
 //!      non-empty one;
 //!  23. **`/help` tells the truth** (#212) — it names the refusal the user will see and no longer
 //!      claims "no other slash command is built yet".
+//!  24. **the reply STREAMS** (#229) — against a gateway that streams the answer as deltas ~300 ms
+//!      apart: the call renders before its result, a mid-stream capture shows a prefix only, and the
+//!      finished transcript carries the answer exactly once (no whole-turn replay).
 //!
 //! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
 
@@ -173,6 +176,96 @@ fn serve_bodies_counted(first: Option<String>, rest: Option<String>) -> (String,
         }
     });
     (format!("http://{addr}"), hits)
+}
+
+/// The SSE bytes of an assistant turn carrying a short text block **followed by a `tool_use`**
+/// (`name`, args `input`), ending `stop_reason: tool_use` — the first half of a tool-calling turn.
+fn text_tool_body(first_text: &str, tool_id: &str, tool_name: &str, input: &str) -> String {
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{first_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{tool_name}\",\"input\":{{}}}},\"index\":1}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":1}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n",
+        first_json = serde_json::to_string(first_text).expect("first_text is JSON-encodable"),
+        input_json = serde_json::to_string(input).expect("input is JSON-encodable"),
+    )
+}
+
+/// The #229 acceptance gateway: a two-call turn on a real TCP round-trip.
+///
+/// Connection 1 (the user's prompt) answers at once with a short text block plus a `Bash` tool_use
+/// whose command **sleeps** — so the call is on screen while it runs, BEFORE its result arrives.
+/// Connection 2 (carrying the tool result) streams the final answer as **three text deltas ~300 ms
+/// apart**, flushed between each — so a screen capture taken mid-stream shows only the leading part
+/// of the answer, and the finished transcript carries the answer exactly once.
+fn serve_streaming_tool_turn(command: &str, parts: [&str; 3]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming gateway");
+    let addr = listener.local_addr().expect("streaming gateway addr");
+    let command = command.to_string();
+    std::thread::spawn(move || {
+        let mut n = 0u32;
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let mut buf = [0u8; 65536];
+            let _ = sock.read(&mut buf);
+            if n == 0 {
+                let args = format!(
+                    "{{\"command\":{}}}",
+                    serde_json::to_string(&command).expect("command is JSON-encodable")
+                );
+                let body = text_tool_body("CHECKING_MARK ", "call_229", "Bash", &args);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            } else {
+                // No Content-Length: the body ends at EOF (socket close), so the client reads the
+                // deltas AS THEY FLUSH rather than waiting for the whole body.
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                );
+                let _ = sock.flush();
+                let head = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"t2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n\
+                            event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"},\"index\":0}\n\n";
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.flush();
+                for part in parts {
+                    let ev = format!(
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{}}},\"index\":0}}\n\n",
+                        serde_json::to_string(part).expect("part is JSON-encodable")
+                    );
+                    let _ = sock.write_all(ev.as_bytes());
+                    let _ = sock.flush();
+                    // 300 ms between deltas: wide enough that a mid-stream capture sees a prefix.
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                let tail = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                            event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n\
+                            event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+                let _ = sock.write_all(tail.as_bytes());
+                let _ = sock.flush();
+            }
+            n += 1;
+        }
+    });
+    format!("http://{addr}")
 }
 
 /// Serve a gateway that ACCEPTS each connection then NEVER answers — the hung model call the
@@ -1541,6 +1634,94 @@ fn gate23_help_tells_the_truth_about_slash_commands() {
             .contains("no other slash command is built yet"),
         "the help still carries the sentence the user can disprove (#212):\n{}",
         sess.grid_text()
+    );
+}
+
+/// GATE 24 (#229) — the reply **streams**: deltas render as they arrive, a tool call is visible
+/// before its result, and the finished transcript carries no duplicated text.
+///
+/// The defect (operator, 2026-10-17: "it is not streaming its responses"): the provider streamed,
+/// but the interactive loop threw the stream away and replayed the whole turn at the end, so the
+/// reply appeared all at once and a tool call only after the turn finished. This drives the
+/// shipped binary against a gateway that streams the final answer as three deltas ~300 ms apart,
+/// after a `Bash` call whose command sleeps — and asserts on the rendered grid at each moment:
+/// (1) the call is on screen while the tool runs, before its result; (2) mid-stream only the
+/// leading delta is present; (3) the completed answer appears exactly once (no replay/double print).
+#[test]
+fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
+    let _serial = pty_lock();
+    const ALPHA: &str = "STREAM_ALPHA_111";
+    const GAMMA: &str = "STREAM_GAMMA_333";
+    const RESULT: &str = "TOOLPROBE_RESULT";
+    // The Bash command sleeps, so the tool CALL is on screen for ~2 s before its RESULT arrives.
+    let cmd = format!("sleep 2 && echo {RESULT}");
+    let lead = format!("{ALPHA} ");
+    let base = serve_streaming_tool_turn(&cmd, [lead.as_str(), "STREAM_BETA_222 ", GAMMA]);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // (1) The tool CALL renders first — while the tool is still running, before its result arrives.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("[tool] Bash")),
+        "the tool call never rendered (#229):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains(RESULT),
+        "the tool result was on screen WITH the call — the call must render when it is made, \
+         before the result arrives (#229):\n{}",
+        sess.grid_text()
+    );
+
+    // (2) Mid-stream: the leading delta is on screen while the rest has not yet arrived — the reply
+    //     is streaming, not replayed whole at the end.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(ALPHA)),
+        "the streamed leading delta never rendered — the reply did not stream (#229):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains(GAMMA),
+        "the whole answer was on screen at once — it did not stream (#229):\n{}",
+        sess.grid_text()
+    );
+
+    // (3) The completed turn: the full answer, rendered EXACTLY once (live render + a replay would
+    //     double-print), and the tool result below the call.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(GAMMA)),
+        "the final answer never completed (#229):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert_eq!(
+        grid.matches(GAMMA).count(),
+        1,
+        "the answer was printed more than once — a streamed turn replayed at the end (#229):\n{grid}"
+    );
+    assert!(
+        grid.contains(RESULT),
+        "the tool result never rendered (#229):\n{grid}"
+    );
+    let rows = sess.grid_rows();
+    let call = rows
+        .iter()
+        .position(|l| l.contains("[tool] Bash"))
+        .expect("tool call row");
+    let res = rows
+        .iter()
+        .position(|l| l.contains(RESULT))
+        .expect("tool result row");
+    assert!(
+        call < res,
+        "the tool result rendered above its call (#229):\n{grid}"
     );
 }
 
