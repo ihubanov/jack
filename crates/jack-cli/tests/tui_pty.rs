@@ -1769,16 +1769,17 @@ fn gate25_q_tab_completes_to_quit() {
     );
 }
 
-/// GATE 26 (#189) — a fenced code block and a numbered list render as structure, not raw source.
+/// GATE 26 (#189) — a fenced code block, a numbered list and a block quote render as structure,
+/// not raw source.
 ///
-/// The remaining #189 constructs. The reference draws a fenced block as an indented body with no
-/// ``` markers, and an ordered list with its numbers. Assert the code body and its indentation are
-/// on the grid, that the fence markers are NOT, and that the numbered items keep their numbers.
-/// Shown failing first: before the fence/numbered support both were emitted as plain prose (markers
-/// included, no indentation).
+/// The remaining #189 constructs plus the spec §6.1 block quote. The reference draws a fenced block
+/// as an indented body with no ``` markers, and an ordered list with its numbers; a `>` quote gets a
+/// per-row lead-in. Assert the code body and its indentation are on the grid, that the fence markers
+/// are NOT, that the numbered items keep their numbers, and that the quote carries its marker.
+/// Shown failing first: before this support each was emitted as plain prose (markers drawn verbatim).
 ///
-/// **Non-coverage:** one turn shape at one terminal size (120×40); not block quotes, not syntax
-/// highlighting, not nested or loose lists.
+/// **Non-coverage:** one turn shape at one terminal size (120×40); not syntax highlighting, not
+/// nested/loose lists, and the block quote is not nested or multi-paragraph.
 #[test]
 fn gate26_assistant_markdown_renders_a_fenced_block_and_a_numbered_list() {
     let _serial = pty_lock();
@@ -1788,15 +1789,16 @@ fn gate26_assistant_markdown_renders_a_fenced_block_and_a_numbered_list() {
         ```\n\n\
         Then:\n\n\
         1. NUM_ONE_ZZZ\n\
-        2. NUM_TWO_QQQ\n";
+        2. NUM_TWO_QQQ\n\n\
+        > QUOTE_ZZZ\n";
     let sess = boot_reply(TURN);
     sess.send(b"go");
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("NUM_TWO_QQQ")),
-        "the numbered list never rendered (#189); grid:\n{}",
+        sess.wait_until(|s| s.grid_text().contains("QUOTE_ZZZ")),
+        "the numbered list / block quote never rendered (#189); grid:\n{}",
         sess.grid_text()
     );
     let grid = sess.grid_text();
@@ -1811,6 +1813,10 @@ fn gate26_assistant_markdown_renders_a_fenced_block_and_a_numbered_list() {
     assert!(
         grid.contains("1. NUM_ONE_ZZZ") && grid.contains("2. NUM_TWO_QQQ"),
         "the numbered list lost its numbers (#189):\n{grid}"
+    );
+    assert!(
+        grid.lines().any(|l| l.contains("\u{2502} QUOTE_ZZZ")),
+        "the block quote lost its marker (#189):\n{grid}"
     );
 }
 
