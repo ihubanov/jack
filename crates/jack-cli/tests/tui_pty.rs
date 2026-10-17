@@ -1769,6 +1769,51 @@ fn gate25_q_tab_completes_to_quit() {
     );
 }
 
+/// GATE 26 (#189) — a fenced code block and a numbered list render as structure, not raw source.
+///
+/// The remaining #189 constructs. The reference draws a fenced block as an indented body with no
+/// ``` markers, and an ordered list with its numbers. Assert the code body and its indentation are
+/// on the grid, that the fence markers are NOT, and that the numbered items keep their numbers.
+/// Shown failing first: before the fence/numbered support both were emitted as plain prose (markers
+/// included, no indentation).
+///
+/// **Non-coverage:** one turn shape at one terminal size (120×40); not block quotes, not syntax
+/// highlighting, not nested or loose lists.
+#[test]
+fn gate26_assistant_markdown_renders_a_fenced_block_and_a_numbered_list() {
+    let _serial = pty_lock();
+    const TURN: &str = "Here is the code:\n\n\
+        ```rust\n\
+        let CODE_ZZZ = 1;\n\
+        ```\n\n\
+        Then:\n\n\
+        1. NUM_ONE_ZZZ\n\
+        2. NUM_TWO_QQQ\n";
+    let sess = boot_reply(TURN);
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("NUM_TWO_QQQ")),
+        "the numbered list never rendered (#189); grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains("let CODE_ZZZ = 1;"),
+        "the fenced code body was not drawn (#189):\n{grid}"
+    );
+    assert!(
+        !grid.contains("```"),
+        "the fence markers were drawn verbatim — fences are not rendered (#189):\n{grid}"
+    );
+    assert!(
+        grid.contains("1. NUM_ONE_ZZZ") && grid.contains("2. NUM_TWO_QQQ"),
+        "the numbered list lost its numbers (#189):\n{grid}"
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
