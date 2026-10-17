@@ -1046,7 +1046,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.seal_assistant_block();
             }
             UiEvent::ToolCallRequested {
-                call_id, name, input, ..
+                call_id,
+                name,
+                input,
+                ..
             } => {
                 self.tool_names
                     .lock()
@@ -1054,7 +1057,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .insert(call_id, name.clone());
                 // #190: tool calls wear claude-local's one-line header — `● Name(args)` at column
                 // 0 — with the result drawn as a `⎿` detail beneath (not a wall of raw output).
-                self.push_line(format!("{TOOL_BULLET}{name}({})", tool_args_summary(&name, &input)));
+                self.push_line(format!(
+                    "{TOOL_BULLET}{name}({})",
+                    tool_args_summary(&name, &input)
+                ));
                 self.seal_assistant_block();
             }
             UiEvent::ToolCallStarted { .. } => {}
