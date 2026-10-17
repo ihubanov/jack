@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# PreToolUse (Bash): block authoring GitLab's AUTO-CLOSE trigger.
+# PreToolUse (Bash): block authoring GitLab's AUTO-CLOSE trigger — EXCEPT the one narrow,
+# deliberate form that the team's MR convention depends on.
 #
 # GitLab's INSTANCE `issue_closing_pattern` is case-insensitive and matches ANYWHERE in an MR
 # description, a commit message, or a merge-commit message. So prose like "...the architect's
@@ -9,6 +10,15 @@
 # instance pattern is. Until it is neutralised instance-side, this guard refuses a commit/MR
 # command whose text carries a closing keyword + an issue ref, so the trigger can't be authored
 # inline. (Text passed via `-F file` or `--data @file` isn't visible here — scrub those too.)
+#
+# AMENDMENT (supervisor ruling — narrowing the §10 guard, NOT an operator decision):
+#   Every new MR must carry `Closes #N` on its own line in the MR DESCRIPTION so the board
+#   actually moves. This guard therefore ALLOWS a closing keyword ONLY when it sits on its own
+#   line, in the exact form ^Closes #N( #N)*$, inside an MR *description* payload
+#   (glab mr create/update --description|-d, or the "description" field of a merge_requests API
+#   body). It keeps DENYING a closing keyword EVERYWHERE ELSE — prose inside the description, an
+#   MR title, a `git commit`/`git merge` message, or any other text — preserving the #138/#78
+#   guard. The allow is case-sensitive and exact: `closes #78` in prose still denies.
 set -euo pipefail
 input="$(cat)"
 python3 - "$input" <<'PY'
@@ -20,16 +30,56 @@ except Exception:
 if data.get('tool_name') != 'Bash':
     sys.exit(0)
 cmd = str((data.get('tool_input') or {}).get('command', ''))
-closing = re.search(r'(?i)\b(close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving)\b\s*:?\s*#\d+', cmd)
-authored = re.search(r'\bgit\s+(commit|merge)\b|merge_requests|glab\s+mr\s+create|gh\s+pr\s+create', cmd)
-if closing and authored:
+
+# closing keyword + issue ref, anywhere (case-insensitive) — the auto-close trigger.
+closing = re.compile(r'(?i)\b(close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving)\b\s*:?\s*#\d+')
+
+# the ONE exact standalone form the amendment permits, and ONLY inside an MR description.
+allow_line = re.compile(r'^Closes #\d+(?: #\d+)*$')
+
+# Only these author the auto-close trigger. `glab mr update` sets a description too, so include it.
+authored = re.search(
+    r'\bgit\s+(commit|merge)\b|merge_requests|glab\s+mr\s+(create|update)\b|gh\s+pr\s+create',
+    cmd)
+if not authored:
+    sys.exit(0)
+
+# --- extract MR-description payloads: only THESE may carry an allowed closing line ---
+desc_vals = []
+q = r'(\'[^\']*\'|"(?:[^"\\]|\\.)*"|\S+)'
+flag_patterns = [rf'--description={q}', rf'--description\s+{q}']
+# `-d` is the glab/gh short form — match it only in an MR-CLI context, never a bare `curl -d`.
+if re.search(r'\bglab\s+mr\b|\bgh\s+pr\b', cmd):
+    flag_patterns.append(rf'(?:^|\s)-d\s+{q}')
+for pat in flag_patterns:
+    for m in re.finditer(pat, cmd):
+        v = m.group(1)
+        if len(v) >= 2 and v[0] in ("'", '"') and v[-1] == v[0]:
+            v = v[1:-1]
+        desc_vals.append(v)
+# JSON "description":"..." — the merge_requests API body form.
+for m in re.finditer(r'"description"\s*:\s*"((?:[^"\\]|\\.)*)"', cmd):
+    desc_vals.append(re.sub(r'\\(.)', r'\1', m.group(1)))
+
+# a description is allowed to carry closing lines ONLY as exact standalone `Closes #N` lines.
+desc_residual = "\n".join(
+    l for v in desc_vals for l in v.splitlines() if not allow_line.match(l.strip()))
+# everything OUTSIDE a description payload (MR title, prose, git message) must carry no closing ref.
+rest = cmd
+for v in desc_vals:
+    if v:
+        rest = rest.replace(v, "")
+
+if closing.search(desc_residual) or closing.search(rest):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
         "permissionDecisionReason": (
             "no-closing-keywords: GitLab's instance closing pattern is case-insensitive and matches "
             "ANYWHERE, so a closing keyword + issue ref (even in prose) AUTO-CLOSES the issue and "
-            "bypasses architect-only closure (#138 closed #78 exactly this way). Use 'Relates to #N' "
+            "bypasses architect-only closure (#138 closed #78 exactly this way). The ONLY permitted "
+            "form is a standalone line `Closes #N` (exact, case-sensitive) in an MR DESCRIPTION. "
+            "Anywhere else — an MR title, a git commit/merge message, or prose — use 'Relates to #N' "
             "and never write close/fix/resolve + #N. If the text lives in a -F/@ file, scrub it there.")}}))
 sys.exit(0)
 PY
