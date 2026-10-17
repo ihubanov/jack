@@ -86,7 +86,8 @@ pub fn combine_recall(
     transcript: &[RecalledItem],
     cap: usize,
 ) -> Vec<RecalledItem> {
-    let mut out: Vec<RecalledItem> = Vec::with_capacity(cap.min(decisions.len() + transcript.len()));
+    let mut out: Vec<RecalledItem> =
+        Vec::with_capacity(cap.min(decisions.len() + transcript.len()));
     let mut seen: Vec<&str> = Vec::new();
     for it in decisions.iter().chain(transcript.iter()) {
         if seen.contains(&it.id.as_str()) {
@@ -133,7 +134,12 @@ pub trait RecallDeps {
     fn embed_one(&self, text: &str) -> Option<Vec<f32>>;
     /// Tier A: hybrid search the on-disk transcript store. `query_vec = None` degrades to
     /// token-overlap; an empty store yields an empty vector.
-    fn search_transcript(&self, query_vec: Option<&[f32]>, query_text: &str, k: usize) -> Vec<RecalledItem>;
+    fn search_transcript(
+        &self,
+        query_vec: Option<&[f32]>,
+        query_text: &str,
+        k: usize,
+    ) -> Vec<RecalledItem>;
     /// Tier B: recall the first-class decisions tier (`sage://decisions`).
     fn recall_decisions(&self, cues: &str, k: usize) -> Vec<RecalledItem>;
 }
@@ -144,7 +150,11 @@ pub trait RecallDeps {
 /// empty — in which case the caller MUST keep the full history (invariant 3), never send a crippled
 /// request. This function itself never panics and never errors.
 #[must_use]
-pub fn recall_for_request(cues: &str, deps: &dyn RecallDeps, opts: RecallOptions) -> Vec<RecalledItem> {
+pub fn recall_for_request(
+    cues: &str,
+    deps: &dyn RecallDeps,
+    opts: RecallOptions,
+) -> Vec<RecalledItem> {
     let q = cues.trim();
     if q.is_empty() {
         return Vec::new();
@@ -206,8 +216,14 @@ mod tests {
 
     #[test]
     fn combine_puts_decisions_first_and_dedupes_by_id() {
-        let d = [item("a", RecallSource::Decision), item("b", RecallSource::Decision)];
-        let t = [item("b", RecallSource::Transcript), item("c", RecallSource::Transcript)];
+        let d = [
+            item("a", RecallSource::Decision),
+            item("b", RecallSource::Decision),
+        ];
+        let t = [
+            item("b", RecallSource::Transcript),
+            item("c", RecallSource::Transcript),
+        ];
         let out = combine_recall(&d, &t, 8);
         assert_eq!(
             out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
@@ -282,7 +298,10 @@ mod tests {
             embed_ok: false,
         };
         let out = recall_for_request("cue", &deps, RecallOptions::default());
-        assert_eq!(out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["d1", "t1"]);
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t1"]
+        );
     }
 
     #[test]
