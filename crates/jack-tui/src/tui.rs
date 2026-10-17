@@ -45,6 +45,16 @@ const USER_PREFIX: &str = "  you \u{25b8} ";
 /// SPACES — no `│`/`▎` — so a drag-select copies the text, never a frame glyph.
 const ASSISTANT_PREFIX: &str = " jack \u{25b8} ";
 
+/// The tool-call header bullet (`●`) — claude-local's shape for a tool-use line: a one-line
+/// `● Name(args)` header at column 0, distinct from the ` you ▸ `/` jack ▸ ` prose gutter.
+const TOOL_BULLET: &str = "\u{25cf} ";
+/// The tool-result detail lead-in (`⎿`) — the first line of a result is drawn as `  ⎿  ` with the
+/// remaining lines aligned beneath it, never as a raw wall of output.
+const TOOL_RESULT: &str = "  \u{23bf}  ";
+/// Continuation indent for a multi-line tool result — sits under the `⎿` detail, not under the
+/// header bullet.
+const TOOL_RESULT_CONT: &str = "     ";
+
 /// A mouse interaction routed from the terminal to the renderer (#200). The renderer never sees
 /// crossterm types — the CLI translates [`crossterm::event::MouseEvent`] into this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,18 +525,18 @@ impl<B: Backend> TuiUi<B> {
         } else {
             first
         };
-        self.push_line(format!("        {first_text}"));
+        self.push_line(format!("{TOOL_RESULT}{first_text}"));
         for line in lines.iter().skip(1).take(shown.saturating_sub(1)).copied() {
             let text = if is_read {
                 strip_read_gutter(line)
             } else {
                 line
             };
-            self.push_line(format!("        {text}"));
+            self.push_line(format!("{TOOL_RESULT_CONT}{text}"));
         }
         let remainder = lines.len().saturating_sub(shown);
         if remainder > 0 {
-            self.push_line(format!("        \u{2026} +{remainder} lines"));
+            self.push_line(format!("{TOOL_RESULT}\u{2026} +{remainder} lines"));
         }
     }
 
@@ -770,6 +780,52 @@ fn strip_read_gutter(line: &str) -> &str {
     }
 }
 
+/// Render a tool-call's input as the parenthesised argument in the `● Name(args)` header (#190).
+/// The reference shows the tool's *salient* argument, not the raw JSON envelope, so a known tool
+/// maps to its primary key (Bash→command, Read/Edit/Write→file_path, …). A tool without a mapping
+/// falls back to its single string argument, then to compact JSON, then to empty — never a
+/// multi-line blob, since the header is one line.
+fn tool_args_summary(name: &str, input: &Value) -> String {
+    const PRIMARY: &[(&str, &str)] = &[
+        ("Bash", "command"),
+        ("Read", "file_path"),
+        ("Edit", "file_path"),
+        ("Write", "file_path"),
+        ("Glob", "pattern"),
+        ("Grep", "pattern"),
+        ("Task", "description"),
+        ("WebFetch", "url"),
+        ("WebSearch", "query"),
+    ];
+    let compact = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
+    };
+    if let Value::Object(map) = input {
+        // A known tool shows its salient argument, whatever else the envelope carries.
+        if let Some((_, key)) = PRIMARY.iter().find(|(n, _)| *n == name) {
+            if let Some(v) = map.get(*key) {
+                return compact(v);
+            }
+        }
+        // Otherwise: a single string-valued key is the argument, whatever its name.
+        if map.len() == 1 {
+            return compact(map.values().next().unwrap());
+        }
+        let string_vals: Vec<&Value> = map.values().filter(|v| v.is_string()).collect();
+        if string_vals.len() == 1 {
+            return compact(string_vals[0]);
+        }
+        return compact(input);
+    }
+    match input {
+        Value::Null => String::new(),
+        other => compact(other),
+    }
+}
+
 /// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
 /// headings, `-`/`*` list items, and inline `**emphasis**` / `` `code` ``. Anything it does not
 /// recognise falls through as plain text, so no content is ever dropped.
@@ -989,14 +1045,16 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.push_line(String::new());
                 self.seal_assistant_block();
             }
-            UiEvent::ToolCallRequested { call_id, name, .. } => {
+            UiEvent::ToolCallRequested {
+                call_id, name, input, ..
+            } => {
                 self.tool_names
                     .lock()
                     .unwrap()
                     .insert(call_id, name.clone());
-                // #190: tool calls wear the same `jack ▸` label as replies — a labelled line, its
-                // result drawn as an INDENTED detail beneath (not a wall of raw output).
-                self.push_line(format!(" jack \u{25b8} {name}"));
+                // #190: tool calls wear claude-local's one-line header — `● Name(args)` at column
+                // 0 — with the result drawn as a `⎿` detail beneath (not a wall of raw output).
+                self.push_line(format!("{TOOL_BULLET}{name}({})", tool_args_summary(&name, &input)));
                 self.seal_assistant_block();
             }
             UiEvent::ToolCallStarted { .. } => {}
@@ -1018,10 +1076,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                             self.push_tool_result(tool.as_deref(), content);
                         }
                         crate::ToolOutcome::Error { message } => {
-                            self.push_line(format!("        error: {message}"));
+                            self.push_line(format!("{TOOL_RESULT}error: {message}"));
                         }
                         crate::ToolOutcome::Denied { reason } => {
-                            self.push_line(format!("        denied: {reason}"));
+                            self.push_line(format!("{TOOL_RESULT}denied: {reason}"));
                         }
                     }
                 }
