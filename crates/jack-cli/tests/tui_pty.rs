@@ -1671,7 +1671,10 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     const GAMMA: &str = "STREAM_GAMMA_333";
     const RESULT: &str = "TOOLPROBE_RESULT";
     // The Bash command sleeps, so the tool CALL is on screen for ~2 s before its RESULT arrives.
-    let cmd = format!("sleep 2 && echo {RESULT}");
+    // The command is single-quoted around the literal so the invoked string does NOT itself contain
+    // RESULT: the call header now renders args (`● Bash(<cmd>)`), and a raw literal here would make
+    // the result look "on screen with the call" and place the result row at the call row's index.
+    let cmd = "sleep 2 && echo TOOLPROBE_'RESULT'".to_string();
     let lead = format!("{ALPHA} ");
     let base = serve_streaming_tool_turn(
         &cmd,
