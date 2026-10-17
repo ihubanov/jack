@@ -1023,7 +1023,7 @@ fn spawn_key_reader<F, M, S, K>(
                             // Enter must RUN it — otherwise `/quit` typed in full could never
                             // submit (the dropdown would swallow every Enter; gate20).
                             let submit = match on_menu(MenuKey::Accept) {
-                                None => true, // no dropdown; plain submit
+                                None => true,                            // no dropdown; plain submit
                                 Some(t) if t == composer.text() => true, // completion was a no-op
                                 Some(t) => {
                                     composer.set(t);
