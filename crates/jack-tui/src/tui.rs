@@ -852,10 +852,7 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
             i += 1; // the opening fence
             while i < lines.len() && !is_fence(lines[i]) {
                 let body = format!("{CODE_INDENT}{}", lines[i]);
-                out.push(Line::from(Span::styled(
-                    body,
-                    Style::default().fg(Color::Yellow),
-                )));
+                out.push(Line::from(Span::styled(body, Style::default().fg(Color::Yellow))));
                 i += 1;
             }
             i += 1; // the closing fence, or one past EOF when unterminated
@@ -1722,10 +1719,7 @@ mod tests {
         let text = frame(&ui);
         assert!(text.contains("CODE_ONE_ZZZ"), "code body missing:\n{text}");
         assert!(text.contains("CODE_TWO_QQQ"), "code body missing:\n{text}");
-        assert!(
-            !text.contains("```"),
-            "the fence markers must not be drawn (#189):\n{text}"
-        );
+        assert!(!text.contains("```"), "the fence markers must not be drawn (#189):\n{text}");
         assert!(
             text.lines().any(|l| l.contains("  CODE_ONE_ZZZ")),
             "the code body must be indented (#189):\n{text}"
