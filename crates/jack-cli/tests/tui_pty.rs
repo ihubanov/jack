@@ -212,7 +212,7 @@ fn text_tool_body(first_text: &str, tool_id: &str, tool_name: &str, input: &str)
 /// Connection 2 (carrying the tool result) streams the final answer as **three text deltas ~300 ms
 /// apart**, flushed between each — so a screen capture taken mid-stream shows only the leading part
 /// of the answer, and the finished transcript carries the answer exactly once.
-fn serve_streaming_tool_turn(command: &str, parts: [&str; 3]) -> String {
+fn serve_streaming_tool_turn(command: &str, parts: [String; 3]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming gateway");
     let addr = listener.local_addr().expect("streaming gateway addr");
     let command = command.to_string();
@@ -246,7 +246,7 @@ fn serve_streaming_tool_turn(command: &str, parts: [&str; 3]) -> String {
                             event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"},\"index\":0}\n\n";
                 let _ = sock.write_all(head.as_bytes());
                 let _ = sock.flush();
-                for part in parts {
+                for part in &parts {
                     let ev = format!(
                         "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{}}},\"index\":0}}\n\n",
                         serde_json::to_string(part).expect("part is JSON-encodable")
@@ -1656,7 +1656,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     // The Bash command sleeps, so the tool CALL is on screen for ~2 s before its RESULT arrives.
     let cmd = format!("sleep 2 && echo {RESULT}");
     let lead = format!("{ALPHA} ");
-    let base = serve_streaming_tool_turn(&cmd, [lead.as_str(), "STREAM_BETA_222 ", GAMMA]);
+    let base = serve_streaming_tool_turn(&cmd, [lead, "STREAM_BETA_222 ".to_string(), GAMMA.to_string()]);
     let sess = Session::start(&base, &temp_home());
     assert!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
