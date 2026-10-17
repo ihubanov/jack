@@ -1656,7 +1656,10 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     // The Bash command sleeps, so the tool CALL is on screen for ~2 s before its RESULT arrives.
     let cmd = format!("sleep 2 && echo {RESULT}");
     let lead = format!("{ALPHA} ");
-    let base = serve_streaming_tool_turn(&cmd, [lead, "STREAM_BETA_222 ".to_string(), GAMMA.to_string()]);
+    let base = serve_streaming_tool_turn(
+        &cmd,
+        [lead, "STREAM_BETA_222 ".to_string(), GAMMA.to_string()],
+    );
     let sess = Session::start(&base, &temp_home());
     assert!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
