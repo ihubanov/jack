@@ -320,8 +320,9 @@ struct Cli {
     #[arg(long = "effort", value_name = "level")]
     effort: Option<String>,
 
-    /// Provider wire adapter (#206 MR2): `anthropic-wire` (default) or `openai-compat`. Selection
-    /// is **explicit** — never sniffed from the base URL. `--provider` wins over `JACK_PROVIDER`.
+    /// Provider wire adapter (#206 MR2): `openai-compat`, or Jack's default Messages-API wire.
+    /// Selection is **explicit** — never sniffed from the base URL. `--provider` wins over
+    /// `JACK_PROVIDER`; an unknown name is refused, listing the accepted values.
     #[arg(long = "provider", value_name = "name")]
     provider: Option<String>,
 
