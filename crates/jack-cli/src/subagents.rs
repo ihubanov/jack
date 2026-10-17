@@ -16,6 +16,7 @@
 //!
 //! Compiled only under `live-transport` (it needs the live provider + this process's tokio runtime).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -125,9 +126,21 @@ impl ChildAgentFactory for ChildFactory {
         let mut set = jack_tools::default_set();
         crate::sage::register(&mut set);
         let allowlist = spec.allowlist();
+        // #219: the allowlist must gate the RUNTIME, not only the advert. Remove every tool this
+        // type may not use **from the set itself**, so the SAME set builds both the advertised
+        // definitions and the `ToolRuntime`. Filtering only the advert left the runtime holding
+        // every tool, so a "read-only" Explore could still invoke a write it was never offered —
+        // hallucinated, replayed, or injected — because the allowlist never reached dispatch.
+        // Removal is the documented use of `ToolSet::disallow`: a disallowed tool becomes
+        // *unavailable*, not merely denied, so the child sees the observed "No such tool available".
+        let disallowed: BTreeSet<String> = set
+            .names()
+            .filter(|name| !allows(&allowlist, name))
+            .map(str::to_string)
+            .collect();
+        set.disallow(&disallowed);
         let definitions: Vec<ToolDefinition> = set
             .names()
-            .filter(|name| allows(&allowlist, name))
             .filter_map(|name| set.get(name))
             .map(|tool| ToolDefinition {
                 name: tool.name().to_string(),
