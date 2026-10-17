@@ -66,6 +66,8 @@ const REPLY: &str = "ASSISTANT_REPLY_ZZZ";
 /// turn must carry its OWN label, which the model cannot produce by quoting the prompt back.
 const USER_LABEL: &str = "  you \u{25b8} ";
 const ASSISTANT_LABEL: &str = " jack \u{25b8} ";
+/// The `● Name(args)` tool header, distinct from the ` jack ▸ ` prose gutter and drawn at column 0.
+const TOOL_BULLET: &str = "\u{25cf} ";
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
@@ -1078,7 +1080,7 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     // 2. The tool call and its result are visible (they were "everything after the tool call").
     let grid = sess.grid_text();
     assert!(
-        grid.contains(&format!("{ASSISTANT_LABEL}Bash")),
+        grid.contains(&format!("{TOOL_BULLET}Bash")),
         "the tool call line never rendered (#186):\n{grid}"
     );
     assert!(
@@ -1219,7 +1221,7 @@ fn gate15_text_tool_text_render_in_order() {
         .position(|l| l.contains(&format!("{ASSISTANT_LABEL}FIRSTMARK_AAA")));
     let tool = rows
         .iter()
-        .position(|l| l.contains(&format!("{ASSISTANT_LABEL}Bash")));
+        .position(|l| l.contains(&format!("{TOOL_BULLET}Bash")));
     let last = rows
         .iter()
         .position(|l| l.contains(&format!("{ASSISTANT_LABEL}FINALMARK_BBB")));
@@ -1687,7 +1689,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
 
     // (1) The tool CALL renders first — while the tool is still running, before its result arrives.
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("[tool] Bash")),
+        sess.wait_until(|s| s.grid_text().contains(&format!("{TOOL_BULLET}Bash"))),
         "the tool call never rendered (#229):\n{}",
         sess.grid_text()
     );
@@ -1731,7 +1733,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     let rows = sess.grid_rows();
     let call = rows
         .iter()
-        .position(|l| l.contains("[tool] Bash"))
+        .position(|l| l.contains(&format!("{TOOL_BULLET}Bash")))
         .expect("tool call row");
     let res = rows
         .iter()

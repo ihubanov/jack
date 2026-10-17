@@ -1277,7 +1277,7 @@ mod tests {
         })
         .await;
         let text = frame(&ui);
-        assert!(text.contains("jack \u{25b8} Bash"), "frame=\n{text}");
+        assert!(text.contains(&format!("{TOOL_BULLET}Bash")), "frame=\n{text}");
         assert!(text.contains("        hi"), "frame=\n{text}");
         assert!(text.contains("[note] a note"), "frame=\n{text}");
     }
@@ -1487,7 +1487,7 @@ mod tests {
         ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
         let text = frame(&ui);
         assert!(
-            text.contains("jack \u{25b8} Bash"),
+            text.contains(&format!("{TOOL_BULLET}Bash")),
             "tool call line missing:\n{text}"
         );
         assert!(
