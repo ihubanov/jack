@@ -43,7 +43,7 @@ use jack_core::{Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner,
 use jack_perm::{PermissionEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
-use jack_tui::{InputEvent, Key, MouseHint, StopReason, TuiUi, Ui, UiEvent};
+use jack_tui::{InputEvent, Key, MenuKey, MouseHint, ScrollCmd, StopReason, TuiUi, Ui, UiEvent};
 use serde_json::Value;
 
 /// How long two `Ctrl-C` presses may be apart and still count as the exit double-press (§9.5:
@@ -339,6 +339,40 @@ pub async fn run_interactive(
     tools.extend(mcp_defs);
 
     let model = crate::resolve_model(model);
+    // #190: the information header — `jack · <model> · ~/cwd · branch ✱`. The runner is the only
+    // code that knows these; the renderer just draws the string. `~`-abbreviate the cwd, and a
+    // `✱` marks a dirty tree. git absent / not a repo → no branch segment (the builder omits it).
+    {
+        let cwd_str = cwd.display().to_string();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let cwd_disp = if !home.is_empty() && cwd_str.starts_with(&home) {
+            format!("~{}", &cwd_str[home.len()..])
+        } else {
+            cwd_str
+        };
+        let branch = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&cwd)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty() && s != "HEAD")
+            .map(|name| {
+                let dirty = std::process::Command::new("git")
+                    .args(["status", "--porcelain"])
+                    .current_dir(&cwd)
+                    .output()
+                    .map(|o| !o.stdout.is_empty())
+                    .unwrap_or(false);
+                (name, dirty)
+            });
+        ui.set_header(jack_tui::header_line(
+            &model,
+            &cwd_disp,
+            branch.as_ref().map(|(b, d)| (b.as_str(), *d)),
+        ));
+    }
     let mut agent_config = AgentConfig {
         model,
         max_turns: 8,
@@ -454,11 +488,40 @@ pub async fn run_interactive(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<InputEvent>();
     let composer_ui = Arc::clone(&ui);
     let mouse_ui = Arc::clone(&ui);
+    let scroll_ui = Arc::clone(&ui);
+    let menu_ui = Arc::clone(&ui);
     spawn_key_reader(
         tx,
         Arc::clone(&turn_active),
-        move |text| composer_ui.set_composer(text),
+        move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
+        move |cmd| scroll_ui.scroll(cmd),
+        move |key| -> Option<String> {
+            // #213 (T-53): the dropdown owns Up/Down/Enter/Esc ONLY while it is open. `None` lets
+            // the key fall back to its normal job — scrolling, or submitting the turn. `Some(text)`
+            // is the composer text AFTER the key was handled, so the key reader's own buffer stays in
+            // step with what is on screen.
+            if menu_ui.slash_menu_matches().is_empty() {
+                return None;
+            }
+            match key {
+                MenuKey::Up => {
+                    menu_ui.slash_select(-1);
+                    Some(menu_ui.composer_text())
+                }
+                MenuKey::Down => {
+                    menu_ui.slash_select(1);
+                    Some(menu_ui.composer_text())
+                }
+                // Accept completes the composer to the highlighted command (or `None` if the menu
+                // somehow closed) — the caller needs that text to update its buffer.
+                MenuKey::Accept => menu_ui.slash_accept(),
+                MenuKey::Dismiss => {
+                    menu_ui.slash_dismiss();
+                    Some(menu_ui.composer_text())
+                }
+            }
+        },
     );
 
     // 5. One agent turn per submitted prompt.
@@ -891,9 +954,20 @@ fn to_keymap_key(
 
 /// Read terminal keys on a blocking thread, translating them into [`InputEvent`]s.
 ///
-/// The composer is line-edited here — printable keys append, `Backspace` deletes, `Enter`
-/// submits (the one composer binding pinned by observation, spec §6). Every edit is echoed through
-/// `on_edit` so the renderer redraws the composer line (#132): without this the user types blind.
+/// The composer is edited through [`jack_tui::Composer`] — a real **caret model** (T-10), not a
+/// bare `String` that only append/truncate at the tail. Printable keys insert *at* the caret,
+/// `Backspace`/`Delete` remove before/at it, and `Left`/`Right`, `Ctrl-Left`/`Ctrl-Right`,
+/// `Home`/`End` move it. `Enter` submits (the one composer binding pinned, spec §6). Every edit is
+/// echoed through `on_edit` (text **and** caret) so the renderer redraws the composer line and parks
+/// the terminal cursor where it belongs (#132, T-10): without this the user types blind and the
+/// caret never advances.
+///
+/// The edit keys are Jack's own, **operator-specified** via `docs/TUI_ARCHITECTURE_SPEC.md` §3.2
+/// (that section names the cursor operations, not the keys) — the word-motion keys in particular
+/// are conventional readline bindings, not an observation.
+///
+/// `Ctrl-C` is Jack's own process escape, not a reproduced reference binding (its binding was
+/// not observed; `#77` holds it). A read error (terminal gone) ends the session.
 ///
 /// Interrupt and exit follow the operator-specified map in [`jack_tui::composer_key`]
 /// (`docs/TUI_ARCHITECTURE_SPEC.md` §9.5/§10): the pure keymap is the authority on what each key
@@ -910,19 +984,25 @@ fn to_keymap_key(
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M>(
+fn spawn_key_reader<F, M, S, K>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     on_edit: F,
     on_mouse: M,
+    on_scroll: S,
+    on_menu: K,
 ) where
-    F: Fn(String) + Send + 'static,
+    F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
+    S: Fn(ScrollCmd) + Send + 'static,
+    K: Fn(MenuKey) -> Option<String> + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
     std::thread::spawn(move || {
-        let mut line = String::new();
+        let mut composer = jack_tui::Composer::new();
+        // Echo the current composer (text + caret) to the renderer after each edit.
+        let echo = |c: &jack_tui::Composer| on_edit(c.text(), c.caret());
         // The Ctrl-C double-press window (§9.5): a second press within `CTRL_C_EXIT_WINDOW` exits.
         let mut last_ctrl_c: Option<std::time::Instant> = None;
         loop {
@@ -933,13 +1013,30 @@ fn spawn_key_reader<F, M>(
                         continue;
                     }
                     // The pure keymap (#77) is the authority on the interrupt/exit keys; the
-                    // timing/policy for each intent lives in the arms below.
+                    // timing/policy for each intent lives in the arms below. Everything the map
+                    // does not bind falls through to the composer caret/scroll story (T-10, #202).
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     match to_keymap_key(key.code, key.modifiers) {
                         Some(Key::Enter) => {
-                            let text = std::mem::take(&mut line);
-                            on_edit(String::new()); // clear the composer on submit
-                            if tx.send(InputEvent::Submit { text }).is_err() {
-                                break;
+                            // #213: with the dropdown open, Enter ACCEPTS the completion. If that
+                            // does not CHANGE the composer the command is already fully typed, so
+                            // Enter must RUN it — otherwise `/quit` typed in full could never
+                            // submit (the dropdown would swallow every Enter; gate20).
+                            let submit = match on_menu(MenuKey::Accept) {
+                                None => true,                            // no dropdown; plain submit
+                                Some(t) if t == composer.text() => true, // completion was a no-op
+                                Some(t) => {
+                                    composer.set(t);
+                                    echo(&composer);
+                                    false
+                                }
+                            };
+                            if submit {
+                                let text = composer.clear();
+                                echo(&composer); // clear the composer on submit
+                                if tx.send(InputEvent::Submit { text }).is_err() {
+                                    break;
+                                }
                             }
                         }
                         Some(Key::CtrlC) => {
@@ -956,14 +1053,17 @@ fn spawn_key_reader<F, M>(
                             let _ = tx.send(InputEvent::Interrupt);
                         }
                         Some(Key::Esc) => {
-                            // §9.5: Esc aborts only a STREAMING turn; idle it is a no-op.
-                            if turn_active.load(std::sync::atomic::Ordering::Relaxed) {
+                            // #213: Esc dismisses the dropdown if it is open; otherwise §9.5 — Esc
+                            // aborts only a STREAMING turn; idle it is a no-op.
+                            if on_menu(MenuKey::Dismiss).is_none()
+                                && turn_active.load(std::sync::atomic::Ordering::Relaxed)
+                            {
                                 let _ = tx.send(InputEvent::Interrupt);
                             }
                         }
                         Some(Key::CtrlD) => {
                             // §9.5: Ctrl-D exits only an EMPTY composer.
-                            if line.is_empty() {
+                            if composer.is_empty() {
                                 let _ = tx.send(InputEvent::Quit);
                                 break;
                             }
@@ -972,30 +1072,91 @@ fn spawn_key_reader<F, M>(
                             let _ = tx.send(InputEvent::Quit);
                             break;
                         }
-                        // Mapped keys that are not composer bindings (Tab/ShiftTab, the dialog's
+                        Some(Key::Tab) => {
+                            // #213 (T-52/T-53): Tab completes the slash command — commands ONLY
+                            // for now (paths and `@` are later). `/q` + Tab → `/quit`; with several
+                            // matches it extends to their longest unambiguous prefix, and is a
+                            // no-op if that would not lengthen the input.
+                            if let Some(done) = jack_tui::slash_menu::complete(composer.text()) {
+                                composer.set(done);
+                                echo(&composer);
+                            }
+                        }
+                        // Mapped keys that are not composer bindings (ShiftTab, the dialog's
                         // Ctrl-E, the onboarding Ctrl-T) do nothing in the composer.
-                        Some(Key::Tab | Key::ShiftTab | Key::CtrlT | Key::CtrlE) => {}
+                        Some(Key::ShiftTab | Key::CtrlT | Key::CtrlE) => {}
                         // Not a mapped key: ordinary text, editing, and keyboard scrollback.
                         None => match key.code {
-                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                line.push(c);
-                                on_edit(line.clone());
+                            // Caret motions (T-10). `Home`/`End` move the caret while editing, but
+                            // still scroll to top/tail when the composer is empty (below) — same
+                            // split as Up/Down.
+                            KeyCode::Left if ctrl => {
+                                composer.word_left();
+                                echo(&composer);
+                            }
+                            KeyCode::Right if ctrl => {
+                                composer.word_right();
+                                echo(&composer);
+                            }
+                            KeyCode::Left => {
+                                composer.move_left();
+                                echo(&composer);
+                            }
+                            KeyCode::Right => {
+                                composer.move_right();
+                                echo(&composer);
+                            }
+                            KeyCode::Char(c) if !ctrl => {
+                                composer.insert(c);
+                                echo(&composer);
                             }
                             KeyCode::Backspace => {
-                                line.pop();
-                                on_edit(line.clone());
+                                composer.delete_back();
+                                echo(&composer);
                             }
-                            // Keyboard scrollback (#202): mouse reporting is OFF by default (the
-                            // operator's ruling — any reporting steals drag-select), so the wheel is
-                            // replaced by keys that work everywhere. PgUp/PgDn and shift+↑/↓ scroll
-                            // the transcript; they reuse the same scroll hint the wheel used to send.
-                            KeyCode::PageUp => on_mouse(MouseHint::ScrollUp),
-                            KeyCode::PageDown => on_mouse(MouseHint::ScrollDown),
+                            KeyCode::Delete => {
+                                composer.delete_forward();
+                                echo(&composer);
+                            }
+                            // Keyboard scrollback (#202): mouse reporting is OFF by default (any
+                            // reporting steals drag-select in VTE), so the wheel arrives as plain
+                            // arrow keys (xterm alternate-scroll) and the engine is KEYS.
+                            // shift+arrows always scroll one line; Up/Down/Home/End scroll ONLY
+                            // while the composer is empty — editing keeps them for the caret /
+                            // input history (T-12). PgUp/PgDn a page (#215).
                             KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                                on_mouse(MouseHint::ScrollUp);
+                                on_scroll(ScrollCmd::LineUp);
                             }
                             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                                on_mouse(MouseHint::ScrollDown);
+                                on_scroll(ScrollCmd::LineDown);
+                            }
+                            // #213: with the dropdown open, Up/Down move its SELECTION; otherwise a
+                            // plain Up/Down scrolls one line (composer empty = reading, not editing).
+                            KeyCode::Up => {
+                                if on_menu(MenuKey::Up).is_none() && composer.is_empty() {
+                                    on_scroll(ScrollCmd::LineUp);
+                                }
+                            }
+                            KeyCode::Down => {
+                                if on_menu(MenuKey::Down).is_none() && composer.is_empty() {
+                                    on_scroll(ScrollCmd::LineDown);
+                                }
+                            }
+                            // Esc closes the completion dropdown (#213).
+                            KeyCode::Esc => {
+                                let _ = on_menu(MenuKey::Dismiss);
+                            }
+                            KeyCode::PageUp => on_scroll(ScrollCmd::PageUp),
+                            KeyCode::PageDown => on_scroll(ScrollCmd::PageDown),
+                            KeyCode::Home if composer.is_empty() => on_scroll(ScrollCmd::Home),
+                            KeyCode::End if composer.is_empty() => on_scroll(ScrollCmd::End),
+                            KeyCode::Home => {
+                                composer.home();
+                                echo(&composer);
+                            }
+                            KeyCode::End => {
+                                composer.end();
+                                echo(&composer);
                             }
                             _ => {}
                         },

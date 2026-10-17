@@ -74,14 +74,14 @@ Two limits still stand:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| T-10 | A **caret model** over the composer: insert, delete back/forward, word motions, line motions, kill-to-line-start/end | `ABSENT` | **the cursor bug.** `composer_cursor` (`tui.rs:98`) is written in exactly one place — `click_composer` at `:174` — so the caret never advances as you type. `set_composer` replaces the whole string per edit |
+| T-10 | A **caret model** over the composer: insert, delete back/forward, word motions, line motions, kill-to-line-start/end | `PRESENT` | implemented in `crates/jack-tui/src/composer.rs` (pure; insert-at-caret, delete back/forward, word/line motions) and **wired** in `spawn_key_reader`: `Char` inserts *at* the caret, `Backspace`/`Delete` remove before/at it, `Left`/`Right`/`Ctrl-Left`/`Ctrl-Right` move it. The caret reaches the renderer via `TuiUi::set_composer_caret` (`tui.rs`), which the draw parks the terminal cursor at. Was **the cursor bug**: `composer_cursor` was written only by `click_composer`, so the caret never advanced as you typed. `Home`/`End` move the caret while editing but scroll only while the composer is empty (as `Up`/`Down` do). Covered by unit tests (`tui::tests::set_composer_caret_places_the_caret_mid_text`, `composer::tests::*`); kill-to-line-start/end (`Ctrl-K`/`Ctrl-U`) not yet wired |
 | T-11 | Multiline composer; Enter submits a single logical line, an explicit modifier inserts a newline | `ABSENT` | `composer: Mutex<String>` is one line by construction |
 | T-12 | Input history on Up/Down over previously submitted prompts | `ABSENT` | — |
 | T-13 | History navigation suppressed while a multi-item suggestion dropdown is open | `ABSENT` | depends on T-46 |
 | T-14 | **Bracketed paste** enabled; paste distinguished from typing | `ABSENT` | — |
 | T-15 | A large paste is stored out of band and shown as a compact placeholder, expanded only when the request is built | `ABSENT` | spec §3.4, §13.7 |
 | T-16 | Double-Esc clears the composer and pushes the cleared text into history | `ABSENT` | — |
-| T-17 | **Mouse reporting OFF by default**; keyboard scrollback (PgUp/PgDn, shift+arrows) instead of the wheel | `PARTIAL` | `interactive.rs:149` still writes `\x1b[?1000h\x1b[?1006h`. Any mouse reporting routes buttons to the application in VTE/gnome-terminal, which is the operator's dead drag-select. !330 removes it. gate17 must assert **no mouse mode emitted by default** |
+| T-17 | **Mouse reporting OFF by default**; keyboard scrollback (PgUp/PgDn, shift+arrows) instead of the wheel | `GATED` | `Screen::enter` no longer writes `\x1b[?1000h\x1b[?1006h` (the restore is just `\x1b[?1049l\x1b[?25h`). Graded by `crates/jack-cli/tests/tui_pty.rs::gate17_emits_no_mouse_mode_by_default` (asserts neither `?1000h` nor `?1006h` is emitted) and `::gate16_keyboard_scrollback_scrolls_the_transcript`; both were green on this MR's pipeline. Scrollback is KEYS: shift+arrows / PgUp/PgDn, and Up/Down/Home/End while the composer is empty |
 
 ## 4. Streaming and incremental render (spec §4)
 
@@ -168,7 +168,7 @@ Two limits still stand:
 
 | ABSENT | PARTIAL | PRESENT | GATED / DONE |
 |---|---|---|---|
-| 34 | 16 | 5 | 1 |
+| 33 | 15 | 6 | 2 |
 
 56 rows. No row is `DONE`: `DONE` needs green on main **and** a demonstration.
 

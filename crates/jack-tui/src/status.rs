@@ -369,6 +369,22 @@ pub fn effort_status_token(effort_level: &str) -> String {
     format!("● {effort_level} · /effort")
 }
 
+/// Build the information header (#190): `jack · <model> · <cwd> · <branch> ✱` — the `✱` marks a
+/// dirty tree. Pure, so a test can pin the shape; the runner supplies `cwd` already `~`-abbreviated
+/// and may omit the branch (not a repo, or git absent) — then no branch segment is drawn.
+#[must_use]
+pub fn header_line(model: &str, cwd: &str, branch: Option<(&str, bool)>) -> String {
+    let mut parts = vec!["jack".to_string(), model.to_string(), cwd.to_string()];
+    if let Some((b, dirty)) = branch {
+        parts.push(if dirty {
+            format!("{b} \u{2731}")
+        } else {
+            b.to_string()
+        });
+    }
+    parts.join(" \u{b7} ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

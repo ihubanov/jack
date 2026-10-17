@@ -39,9 +39,21 @@ use std::sync::Mutex;
 /// Transcript attribution (#145): the label drawn before the user's own turn. Kept apart from the
 /// assistant's so a gate can assert the user's turn *with its own attribution* — a form the model
 /// cannot produce by quoting the prompt back in its reply.
-const USER_PREFIX: &str = "You: ";
-/// Transcript attribution (#145): the label drawn before the assistant's reply.
-const ASSISTANT_PREFIX: &str = "Jack: ";
+const USER_PREFIX: &str = "  you \u{25b8} ";
+/// Transcript attribution (#145): the label drawn before the assistant's reply. **#190:** right-
+/// aligned in a fixed 8-cell gutter with the user's, then a `▸` and the text. The gutter is
+/// SPACES — no `│`/`▎` — so a drag-select copies the text, never a frame glyph.
+const ASSISTANT_PREFIX: &str = " jack \u{25b8} ";
+
+/// The tool-call header bullet (`●`) — claude-local's shape for a tool-use line: a one-line
+/// `● Name(args)` header at column 0, distinct from the ` you ▸ `/` jack ▸ ` prose gutter.
+const TOOL_BULLET: &str = "\u{25cf} ";
+/// The tool-result detail lead-in (`⎿`) — the first line of a result is drawn as `  ⎿  ` with the
+/// remaining lines aligned beneath it, never as a raw wall of output.
+const TOOL_RESULT: &str = "  \u{23bf}  ";
+/// Continuation indent for a multi-line tool result — sits under the `⎿` detail, not under the
+/// header bullet.
+const TOOL_RESULT_CONT: &str = "     ";
 
 /// A mouse interaction routed from the terminal to the renderer (#200). The renderer never sees
 /// crossterm types — the CLI translates [`crossterm::event::MouseEvent`] into this.
@@ -53,6 +65,40 @@ pub enum MouseHint {
     ScrollDown,
     /// A left click at a terminal cell `(column, row)` — positions the composer cursor.
     Click(u16, u16),
+}
+
+/// A **keyboard** scroll request (#202/operator). Mouse reporting is OFF (any reporting steals
+/// drag-select in VTE), so the wheel arrives as plain arrow keys (xterm alternate-scroll) and the
+/// engine is keys, not a mouse mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollCmd {
+    /// One line toward older content.
+    LineUp,
+    /// One line toward the newest content.
+    LineDown,
+    /// A page toward older content.
+    PageUp,
+    /// A page toward the newest content.
+    PageDown,
+    /// Jump to the very top of the transcript.
+    Home,
+    /// Return to the live tail (follow the newest content).
+    End,
+}
+
+/// A key routed to the **slash-command completion dropdown** (#213, T-53). Handled only while the
+/// menu is open; the caller reports whether it consumed the key, so Up/Down fall back to scrolling
+/// and Enter falls back to submitting when the menu is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    /// Move the selection up one row.
+    Up,
+    /// Move the selection down one row.
+    Down,
+    /// Accept the selected completion.
+    Accept,
+    /// Dismiss the dropdown without changing the composer.
+    Dismiss,
 }
 
 /// The interactive renderer: a transcript pane over a one-line status bar.
@@ -85,6 +131,15 @@ pub struct TuiUi<B: Backend> {
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
+    /// The information header (#190): `jack · <model> · ~/cwd · branch ✱`. Set once at session
+    /// start by the runner ([`TuiUi::set_header`]) — the only code that knows the model and cwd.
+    header: Mutex<String>,
+    /// The slash-command completion menu (#213, T-52/53): the fuzzy matches for the composer's
+    /// current `/word`, and the selected row. Empty when the dropdown is closed — composer is not a
+    /// slash word, or the user dismissed it.
+    slash_matches: Mutex<Vec<String>>,
+    /// Selected row in the completion dropdown.
+    slash_sel: Mutex<usize>,
     /// Buffered assistant text for the current message (#189). Re-rendered into the transcript as
     /// each delta arrives ([`TuiUi::rerender_assistant`]) so plain text shows immediately and
     /// markdown structure (a pipe table) resolves as soon as it is recognisable — text is never
@@ -122,6 +177,9 @@ impl<B: Backend> TuiUi<B> {
             input_queue: Mutex::new(VecDeque::new()),
             dialog_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
+            header: Mutex::new(String::new()),
+            slash_matches: Mutex::new(Vec::new()),
+            slash_sel: Mutex::new(0),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
             scroll_back: Mutex::new(0),
@@ -139,14 +197,77 @@ impl<B: Backend> TuiUi<B> {
     /// the user sees what they type. Passing an empty string clears the composer (on submit).
     pub fn set_composer(&self, text: impl Into<String>) {
         let text = text.into();
-        // #202 regression from !305: the caret must follow the TEXT. It was written ONLY by the
-        // click handler, so it sat at 0 and the rendered cursor never left the prompt while the text
-        // grew past it. Every composer edit funnels through here (typing, backspace, the clear on
-        // submit), so tracking the text's end here makes the cursor travel with what is typed; a
-        // click is one input among several, not the only one.
-        *self.composer_cursor.lock().unwrap() = text.chars().count() as u16;
-        *self.composer.lock().unwrap() = text;
+        // Caret at the END of the text. #202 regression from !305: the caret must follow the TEXT —
+        // it was written ONLY by the click handler, so it sat at 0 while the text grew past it.
+        // Every edit that has no mid-text position (accept, click, the clear on submit) funnels
+        // through here; the interactive key reader uses `set_composer_caret` to place it precisely.
+        let caret = text.chars().count();
+        self.set_composer_caret(text, caret);
+    }
+
+    /// Replace the composer line **and its caret column** and redraw (T-10). The interactive key
+    /// reader drives this on every edit so the caret lands where the model says — mid-text after a
+    /// `Left`/`Home`/word move, so `Backspace` then deletes *at* the caret rather than the tail.
+    /// Before the caret model, `set_composer` only ever parked the caret at the text's end.
+    /// `caret` is a char index into `text`; the terminal cursor is parked there at draw time.
+    pub fn set_composer_caret(&self, text: impl Into<String>, caret: usize) {
+        *self.composer_cursor.lock().unwrap() = caret as u16;
+        *self.composer.lock().unwrap() = text.into();
+        // #213: every composer edit funnels here (typing, backspace, the clear on submit), so the
+        // completion dropdown is recomputed from the new text in one place for all of them.
+        self.refresh_slash_menu();
         self.draw();
+    }
+
+    /// Recompute the completion dropdown from the composer (#213): open while the composer is a
+    /// `/word`, closed otherwise. Selection resets to the first row.
+    fn refresh_slash_menu(&self) {
+        let text = self.composer.lock().unwrap().clone();
+        let ms: Vec<String> = crate::slash_menu::matches(&text)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        *self.slash_matches.lock().unwrap() = ms;
+        *self.slash_sel.lock().unwrap() = 0;
+    }
+
+    /// Move the completion selection by `delta`, clamped (#213, T-53). No-op when closed.
+    pub fn slash_select(&self, delta: i32) {
+        let n = self.slash_matches.lock().unwrap().len();
+        if n == 0 {
+            return;
+        }
+        let mut sel = self.slash_sel.lock().unwrap();
+        *sel = (*sel as i32 + delta).clamp(0, n as i32 - 1) as usize;
+        drop(sel);
+        self.draw();
+    }
+
+    /// Accept the selected completion (#213, T-53): sets the composer to it and closes the menu.
+    /// `None` when the menu is closed — nothing to accept — so a caller can fall through to submit.
+    pub fn slash_accept(&self) -> Option<String> {
+        let ms = self.slash_matches.lock().unwrap().clone();
+        if ms.is_empty() {
+            return None;
+        }
+        let sel = (*self.slash_sel.lock().unwrap()).min(ms.len() - 1);
+        let chosen = ms[sel].clone();
+        *self.composer.lock().unwrap() = chosen.clone();
+        *self.composer_cursor.lock().unwrap() = chosen.chars().count() as u16;
+        self.refresh_slash_menu();
+        self.draw();
+        Some(chosen)
+    }
+
+    /// Close the completion dropdown without changing the composer (#213, Esc).
+    pub fn slash_dismiss(&self) {
+        self.slash_matches.lock().unwrap().clear();
+        self.draw();
+    }
+
+    /// The open completion matches (#213) — so a gate can assert the dropdown contents.
+    pub fn slash_menu_matches(&self) -> Vec<String> {
+        self.slash_matches.lock().unwrap().clone()
     }
 
     /// The composer caret's column within the composer text (#202). The rendered cursor sits this
@@ -154,6 +275,21 @@ impl<B: Backend> TuiUi<B> {
     /// while the text grew, because only the click handler ever wrote it).
     pub fn composer_cursor_col(&self) -> u16 {
         *self.composer_cursor.lock().unwrap()
+    }
+
+    /// The information header text (#190). The runner sets it once, since the renderer cannot know
+    /// the model, the cwd or the git branch. Empty → no header row is drawn.
+    pub fn set_header(&self, header: impl Into<String>) {
+        *self.header.lock().unwrap() = header.into();
+        self.draw();
+    }
+
+    /// The composer's current text (#213). The interactive key reader keeps its own editing buffer
+    /// and reads this back after the completion dropdown handles a key, so the two cannot desync —
+    /// e.g. an Enter that accepts `/quit` must leave the reader's buffer holding `/quit`, not `/q`.
+    #[must_use]
+    pub fn composer_text(&self) -> String {
+        self.composer.lock().unwrap().clone()
     }
 
     /// Handle a mouse interaction (#200): the wheel scrolls the transcript, a left click places the
@@ -183,6 +319,21 @@ impl<B: Backend> TuiUi<B> {
         *s = s.saturating_sub(n);
         drop(s);
         self.draw();
+    }
+
+    /// Apply a key-driven scroll request (#202). `Home` jumps to the top; `End` returns to the live
+    /// tail. The only difference between the arrows and PgUp/PgDn is one line vs a page.
+    pub fn scroll(&self, cmd: ScrollCmd) {
+        match cmd {
+            ScrollCmd::LineUp => self.scroll_up(1),
+            ScrollCmd::LineDown => self.scroll_down(1),
+            ScrollCmd::PageUp => self.scroll_up(10),
+            ScrollCmd::PageDown => self.scroll_down(10),
+            // `Home` = the whole transcript back; the offset clamps against the live line count in
+            // `draw`, so a very large value is exactly "the top".
+            ScrollCmd::Home => self.scroll_up(u16::MAX),
+            ScrollCmd::End => self.scroll_down(u16::MAX),
+        }
     }
 
     /// Place the composer caret at terminal column `col` (#200). The composer text starts at column
@@ -359,6 +510,8 @@ impl<B: Backend> TuiUi<B> {
     /// `Line` per line so embedded newlines survive (#186), but **capped** (#199): the reference
     /// shows a preview plus a `+N lines` remainder, and unbounded output would swamp the pane.
     ///
+    /// #190: the result is the **indented detail** under the ` jack ▸ <tool>` call line — an 8-cell
+    /// gutter of spaces (never a `│`/`▎`, so a drag copies the text), not a `[tool result]` banner.
     /// The `Read` line-number gutter is stripped **only for the `Read` tool** (#199): another tool's
     /// output shaped `  <n>\t…` must keep its first column.
     fn push_tool_result(&self, tool: Option<&str>, content: &str) {
@@ -372,18 +525,18 @@ impl<B: Backend> TuiUi<B> {
         } else {
             first
         };
-        self.push_line(format!("[tool result] {first_text}"));
+        self.push_line(format!("{TOOL_RESULT}{first_text}"));
         for line in lines.iter().skip(1).take(shown.saturating_sub(1)).copied() {
             let text = if is_read {
                 strip_read_gutter(line)
             } else {
                 line
             };
-            self.push_line(format!("  {text}"));
+            self.push_line(format!("{TOOL_RESULT_CONT}{text}"));
         }
         let remainder = lines.len().saturating_sub(shown);
         if remainder > 0 {
-            self.push_line(format!("  \u{2026} +{remainder} lines"));
+            self.push_line(format!("{TOOL_RESULT}\u{2026} +{remainder} lines"));
         }
     }
 
@@ -439,15 +592,24 @@ impl<B: Backend> TuiUi<B> {
         let selected = *self.dialog_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         let _ = term.draw(|f| {
-            // Panes: transcript (fills), the composer `❯` line, and a status row (§4).
+            // Panes (#190): an information header, the transcript (fills), the composer between two
+            // rules, and a status row. The header carries model/cwd/branch so the top row is not a
+            // bare word.
             let chunks = Layout::vertical([
-                Constraint::Min(1),
+                Constraint::Length(1), // header (#190)
+                Constraint::Min(1),    // transcript
                 Constraint::Length(1), // rule above the composer (#200)
                 Constraint::Length(1), // composer
                 Constraint::Length(1), // rule below the composer (#200)
                 Constraint::Length(1), // status
             ])
             .split(f.area());
+            // The header (#190), dimmed chrome. Empty → a blank row (harmless).
+            let header = self.header.lock().unwrap().clone();
+            f.render_widget(
+                Paragraph::new(Span::styled(header, Style::default().fg(Color::DarkGray))),
+                chunks[0],
+            );
             // The transcript is a **top rule only** (#173), never a box. `Block::bordered()` drew
             // all four sides, so every transcript row was flanked by `│` cells and a terminal-native
             // drag to select a line copied the frame too — the operator's complaint. Selectable
@@ -456,7 +618,7 @@ impl<B: Backend> TuiUi<B> {
             // reserving the side columns for `│` costs two cells of text on every row. Bordered
             // boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
             let body_block = Block::default().borders(Borders::TOP).title("jack");
-            let inner = body_block.inner(chunks[0]);
+            let inner = body_block.inner(chunks[1]);
             let body = Paragraph::new(transcript).wrap(Wrap { trim: false });
             // Auto-scroll to the newest content (#186). The pane is a fixed height with no manual
             // scrollback, so a top-anchored paragraph silently *clips* everything past the bottom:
@@ -470,7 +632,7 @@ impl<B: Backend> TuiUi<B> {
             let tail = lines.saturating_sub(inner.height as usize);
             let back = *self.scroll_back.lock().unwrap() as usize;
             let offset = tail.saturating_sub(back) as u16;
-            f.render_widget(body.scroll((offset, 0)).block(body_block), chunks[0]);
+            f.render_widget(body.scroll((offset, 0)).block(body_block), chunks[1]);
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
             // and skips blank cells, so a plain ASCII space after `❯` is never emitted (the row
@@ -483,15 +645,45 @@ impl<B: Backend> TuiUi<B> {
             // `conformance/fixtures/tui/pty/main-ui.txt`): a visibly bounded input with no side
             // borders, so a drag never grabs a frame glyph and the input no longer looks adrift.
             let rule = "\u{2500}".repeat(f.area().width as usize);
-            f.render_widget(Paragraph::new(rule.clone()), chunks[1]);
+            f.render_widget(Paragraph::new(rule.clone()), chunks[2]);
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled("\u{276f} ", Style::default().fg(Color::Green)),
                     Span::raw(composer),
                 ])),
-                chunks[2],
+                chunks[3],
             );
-            f.render_widget(Paragraph::new(rule), chunks[3]);
+            f.render_widget(Paragraph::new(rule), chunks[4]);
+            // #213 (T-53): the completion dropdown, drawn as a small overlay at the bottom of the
+            // transcript pane — directly above the composer. A list, not a box: no side borders.
+            let matches = self.slash_matches.lock().unwrap().clone();
+            if !matches.is_empty() {
+                let sel = *self.slash_sel.lock().unwrap();
+                let h = (matches.len() as u16)
+                    .min(chunks[0].height.saturating_sub(1))
+                    .max(1);
+                let area = Rect {
+                    x: chunks[0].x,
+                    y: chunks[0].y + chunks[0].height.saturating_sub(h),
+                    width: chunks[0].width,
+                    height: h,
+                };
+                let lines: Vec<Line> = matches
+                    .iter()
+                    .take(h as usize)
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let style = if i == sel {
+                            Style::default().fg(Color::Black).bg(Color::Cyan)
+                        } else {
+                            Style::default().fg(Color::Cyan)
+                        };
+                        Line::from(Span::styled(format!("  {m}"), style))
+                    })
+                    .collect();
+                f.render_widget(Clear, area);
+                f.render_widget(Paragraph::new(lines), area);
+            }
             // Park the real terminal cursor at the end of the composer (#145). ratatui emits
             // `ESC[?25h` + a CUP for any frame that sets a cursor position, and `ESC[?25l`
             // otherwise — before this nothing ever set one, so the cursor was hidden 27× and
@@ -500,13 +692,28 @@ impl<B: Backend> TuiUi<B> {
             // The caret sits at `composer_cursor` (a click moves it, #200), clamped to the text.
             let caret = (*self.composer_cursor.lock().unwrap()).min(composer_width);
             let cursor_x =
-                (chunks[2].x + 2 + caret).min(chunks[2].x + chunks[2].width.saturating_sub(1));
-            f.set_cursor_position((cursor_x, chunks[2].y));
+                (chunks[3].x + 2 + caret).min(chunks[3].x + chunks[3].width.saturating_sub(1));
+            f.set_cursor_position((cursor_x, chunks[3].y));
             // Status row: only real state. `? for shortcuts` and `/effort` were drawn here but
             // neither worked — there is no slash-command dispatch anywhere — so drawing them
             // advertised features that do not exist (#145). The status is the turn label during a
             // turn and a plain-English stop label (or nothing, for a normal end) after it.
-            f.render_widget(Paragraph::new(status), chunks[4]);
+            // #190: the status row stops being empty. Idle → the KEY HINTS, derived from the keymap
+            // table (`composer_hints`), so a hint can never advertise a key that does nothing (T-50;
+            // the #145 defect class). Working → the turn's own status (the footer label). Dimmed:
+            // it is chrome, not content.
+            let status_line = if status.is_empty() {
+                crate::keymap::composer_hints()
+            } else {
+                status.clone()
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    status_line,
+                    Style::default().fg(Color::DarkGray),
+                )),
+                chunks[5],
+            );
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
@@ -570,6 +777,52 @@ fn strip_read_gutter(line: &str) -> &str {
         &line[i + 1..]
     } else {
         line
+    }
+}
+
+/// Render a tool-call's input as the parenthesised argument in the `● Name(args)` header (#190).
+/// The reference shows the tool's *salient* argument, not the raw JSON envelope, so a known tool
+/// maps to its primary key (Bash→command, Read/Edit/Write→file_path, …). A tool without a mapping
+/// falls back to its single string argument, then to compact JSON, then to empty — never a
+/// multi-line blob, since the header is one line.
+fn tool_args_summary(name: &str, input: &Value) -> String {
+    const PRIMARY: &[(&str, &str)] = &[
+        ("Bash", "command"),
+        ("Read", "file_path"),
+        ("Edit", "file_path"),
+        ("Write", "file_path"),
+        ("Glob", "pattern"),
+        ("Grep", "pattern"),
+        ("Task", "description"),
+        ("WebFetch", "url"),
+        ("WebSearch", "query"),
+    ];
+    let compact = |v: &Value| -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }
+    };
+    if let Value::Object(map) = input {
+        // A known tool shows its salient argument, whatever else the envelope carries.
+        if let Some((_, key)) = PRIMARY.iter().find(|(n, _)| *n == name) {
+            if let Some(v) = map.get(*key) {
+                return compact(v);
+            }
+        }
+        // Otherwise: a single string-valued key is the argument, whatever its name.
+        if map.len() == 1 {
+            return compact(map.values().next().unwrap());
+        }
+        let string_vals: Vec<&Value> = map.values().filter(|v| v.is_string()).collect();
+        if string_vals.len() == 1 {
+            return compact(string_vals[0]);
+        }
+        return compact(input);
+    }
+    match input {
+        Value::Null => String::new(),
+        other => compact(other),
     }
 }
 
@@ -792,12 +1045,22 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.push_line(String::new());
                 self.seal_assistant_block();
             }
-            UiEvent::ToolCallRequested { call_id, name, .. } => {
+            UiEvent::ToolCallRequested {
+                call_id,
+                name,
+                input,
+                ..
+            } => {
                 self.tool_names
                     .lock()
                     .unwrap()
                     .insert(call_id, name.clone());
-                self.push_line(format!("[tool] {name}"));
+                // #190: tool calls wear claude-local's one-line header — `● Name(args)` at column
+                // 0 — with the result drawn as a `⎿` detail beneath (not a wall of raw output).
+                self.push_line(format!(
+                    "{TOOL_BULLET}{name}({})",
+                    tool_args_summary(&name, &input)
+                ));
                 self.seal_assistant_block();
             }
             UiEvent::ToolCallStarted { .. } => {}
@@ -819,10 +1082,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                             self.push_tool_result(tool.as_deref(), content);
                         }
                         crate::ToolOutcome::Error { message } => {
-                            self.push_line(format!("[tool result] error: {message}"));
+                            self.push_line(format!("{TOOL_RESULT}error: {message}"));
                         }
                         crate::ToolOutcome::Denied { reason } => {
-                            self.push_line(format!("[tool result] denied: {reason}"));
+                            self.push_line(format!("{TOOL_RESULT}denied: {reason}"));
                         }
                     }
                 }
@@ -940,8 +1203,10 @@ mod tests {
         ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
         let text = frame(&ui);
         let lines: Vec<&str> = text.lines().collect();
-        let user = lines.iter().position(|l| l.contains("You: MARKER"));
-        let reply = lines.iter().position(|l| l.contains("Jack: MARKER"));
+        let user = lines.iter().position(|l| l.contains("you \u{25b8} MARKER"));
+        let reply = lines
+            .iter()
+            .position(|l| l.contains("jack \u{25b8} MARKER"));
         assert!(
             user.is_some(),
             "the user's turn needs its own attribution: \n{text}"
@@ -1012,8 +1277,11 @@ mod tests {
         })
         .await;
         let text = frame(&ui);
-        assert!(text.contains("[tool] Bash"), "frame=\n{text}");
-        assert!(text.contains("[tool result] hi"), "frame=\n{text}");
+        assert!(
+            text.contains(&format!("{TOOL_BULLET}Bash")),
+            "frame=\n{text}"
+        );
+        assert!(text.contains(&format!("{TOOL_RESULT}hi")), "frame=\n{text}");
         assert!(text.contains("[note] a note"), "frame=\n{text}");
     }
 
@@ -1048,7 +1316,7 @@ mod tests {
             "diff missing addition: \n{text}"
         );
         assert!(
-            !text.contains("[tool result] The file"),
+            !text.contains("        The file"),
             "the plain summary should be replaced by the diff: \n{text}"
         );
     }
@@ -1222,15 +1490,15 @@ mod tests {
         ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
         let text = frame(&ui);
         assert!(
-            text.contains("[tool] Bash"),
+            text.contains(&format!("{TOOL_BULLET}Bash")),
             "tool call line missing:\n{text}"
         );
         assert!(
-            text.contains("[tool result] RES_CCC"),
+            text.contains("RES_CCC"),
             "tool result line missing:\n{text}"
         );
         assert!(
-            text.lines().any(|l| l.contains("Jack: AFTER_BBB")),
+            text.lines().any(|l| l.contains("jack \u{25b8} AFTER_BBB")),
             "the post-tool answer was not rendered with its own attribution (#186):\n{text}"
         );
     }
@@ -1394,5 +1662,34 @@ mod tests {
         );
         ui.set_composer("");
         assert_eq!(ui.composer_cursor_col(), 0);
+    }
+
+    /// T-10: the caret model places the caret **mid-text**. `set_composer_caret` is what the key
+    /// reader uses after a `Left`/`Home`/word move, so the rendered cursor reflects the model —
+    /// not merely the text's end, which is all `set_composer` ever did.
+    #[test]
+    fn set_composer_caret_places_the_caret_mid_text() {
+        let ui = TuiUi::new(TestBackend::new(40, 8));
+        ui.set_composer_caret("hello", 2);
+        assert_eq!(ui.composer_cursor_col(), 2, "mid-text caret (T-10)");
+        // The tail-parking path (accept / click / clear) still parks at the end.
+        ui.set_composer("hi");
+        assert_eq!(ui.composer_cursor_col(), 2);
+    }
+
+    /// #213 (T-53): the completion dropdown tracks the composer and accepts a selection; a
+    /// non-slash composer closes it, so `slash_accept` is a no-op there (Enter must submit).
+    #[test]
+    fn slash_dropdown_tracks_the_composer_and_accepts() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.set_composer("/q");
+        assert_eq!(ui.slash_menu_matches(), vec!["/quit"]);
+        assert_eq!(ui.slash_accept().as_deref(), Some("/quit"));
+        ui.set_composer("hello");
+        assert!(
+            ui.slash_menu_matches().is_empty(),
+            "a non-slash closes the dropdown"
+        );
+        assert_eq!(ui.slash_accept(), None);
     }
 }

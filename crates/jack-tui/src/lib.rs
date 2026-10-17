@@ -38,27 +38,30 @@
 
 #![deny(missing_docs)]
 
+pub mod composer;
 pub mod headless;
 #[cfg(feature = "herdr")]
 pub mod herdr;
 pub mod keymap;
 pub mod permission_dialog;
+pub mod slash_menu;
 pub mod status;
 pub mod stream_json;
 pub mod theme;
 #[cfg(feature = "tui")]
 pub mod tui;
 
+pub use composer::Composer;
 pub use headless::{HeadlessUi, OutputFormat};
 #[cfg(feature = "herdr")]
 pub use herdr::HerdrPublisher;
 pub use keymap::{composer_key, dialog_key, ComposerKey, DialogKey, Key};
 pub use permission_dialog::PermissionDialog;
-pub use status::effort_status_token;
+pub use status::{effort_status_token, header_line};
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 pub use theme::{Rgb, Theme, Token};
 #[cfg(feature = "tui")]
-pub use tui::{MouseHint, TuiUi};
+pub use tui::{MenuKey, MouseHint, ScrollCmd, TuiUi};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

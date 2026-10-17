@@ -64,8 +64,10 @@ const RESIDUE: &str = "PREEXISTINGZZ0123456789";
 const REPLY: &str = "ASSISTANT_REPLY_ZZZ";
 /// The transcript attribution labels the renderer draws (#145). Asserted as literals: the user's
 /// turn must carry its OWN label, which the model cannot produce by quoting the prompt back.
-const USER_LABEL: &str = "You: ";
-const ASSISTANT_LABEL: &str = "Jack: ";
+const USER_LABEL: &str = "  you \u{25b8} ";
+const ASSISTANT_LABEL: &str = " jack \u{25b8} ";
+/// The `● Name(args)` tool header, distinct from the ` jack ▸ ` prose gutter and drawn at column 0.
+const TOOL_BULLET: &str = "\u{25cf} ";
 
 const COLS: u16 = 120;
 const ROWS: u16 = 40;
@@ -586,11 +588,13 @@ impl Session {
 
     /// A grid row whose content is exactly the assistant's attributed reply (inside the transcript
     /// pane's borders, with no residue of an overwritten line) — rendered *readably*.
+    ///
+    /// The pane is top-rule only since #173 (rows are unpadded-left text + trailing blanks) and
+    /// `ASSISTANT_LABEL` carries its own leading pad (#190's right-aligned `▸` gutter), so compare
+    /// against the full label after trimming only the trailing blanks.
     fn has_clean_reply(&self) -> bool {
         let want = format!("{ASSISTANT_LABEL}{REPLY}");
-        self.grid_text()
-            .lines()
-            .any(|l| l.trim_matches(|c| c == '\u{2502}' || c == ' ') == want)
+        self.grid_text().lines().any(|l| l.trim_end() == want)
     }
 
     /// The pty's line settings `(iflag, lflag)` — what the slave (jack) left them as.
@@ -1069,14 +1073,14 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     // 1. The answer that follows the tool call renders, WITH its own `Jack:` attribution (before the
     //    fix it was appended to the `[tool result]` row and then scrolled off the top-anchored pane).
     assert!(
-        sess.wait_until(|s| s.has_row("Jack: FINAL_ANSWER_WWW")),
+        sess.wait_until(|s| s.has_row(&format!("{ASSISTANT_LABEL}FINAL_ANSWER_WWW"))),
         "the turn's final answer never rendered with its own attribution (#186); grid:\n{}",
         sess.grid_text()
     );
     // 2. The tool call and its result are visible (they were "everything after the tool call").
     let grid = sess.grid_text();
     assert!(
-        grid.contains("[tool] Bash"),
+        grid.contains(&format!("{TOOL_BULLET}Bash")),
         "the tool call line never rendered (#186):\n{grid}"
     );
     assert!(
@@ -1212,9 +1216,15 @@ fn gate15_text_tool_text_render_in_order() {
         sess.grid_text()
     );
     let rows = sess.grid_rows();
-    let first = rows.iter().position(|l| l.contains("Jack: FIRSTMARK_AAA"));
-    let tool = rows.iter().position(|l| l.contains("[tool] Bash"));
-    let last = rows.iter().position(|l| l.contains("Jack: FINALMARK_BBB"));
+    let first = rows
+        .iter()
+        .position(|l| l.contains(&format!("{ASSISTANT_LABEL}FIRSTMARK_AAA")));
+    let tool = rows
+        .iter()
+        .position(|l| l.contains(&format!("{TOOL_BULLET}Bash")));
+    let last = rows
+        .iter()
+        .position(|l| l.contains(&format!("{ASSISTANT_LABEL}FINALMARK_BBB")));
     assert!(
         first.is_some() && tool.is_some() && last.is_some(),
         "the three blocks are not all present (first {first:?}, tool {tool:?}, final {last:?}):\n{}",
@@ -1253,21 +1263,21 @@ fn gate16_keyboard_scrollback_scrolls_the_transcript() {
         "the head is already visible — the pane is too tall for this test to mean anything:\n{}",
         sess.grid_text()
     );
-    // Wheel up hard (SGR button 64) — the view must scroll back toward the head.
-    for _ in 0..12 {
-        sess.send(b"\x1b[5~"); // PgUp (keyboard scrollback; #202 removed the wheel)
+    // Wheel up hard — as the ARROW BYTES xterm emits in the alternate screen (the wheel is not
+    // reported; VTE translates it to Up/Down). One line each, composer empty. The view must scroll
+    // toward the head.
+    for _ in 0..40 {
+        sess.send(b"\x1b[A"); // Up
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_00")),
-        "the mouse wheel did not scroll the transcript (#200):\n{}",
+        "the wheel's arrow bytes did not scroll the transcript (#202):\n{}",
         sess.grid_text()
     );
-    // Wheel down (SGR button 65) returns to the tail.
-    for _ in 0..12 {
-        sess.send(b"\x1b[6~"); // PgDn
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // And back to the tail: End jumps to the live tail outright.
+    sess.send(b"\x1b[F"); // End
+    std::thread::sleep(Duration::from_millis(20));
     assert!(
         sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
         "the mouse wheel did not return to the tail (#200):\n{}",
@@ -1337,7 +1347,10 @@ fn gate18_a_continued_session_renders_its_history() {
         }
         sess.send(b"\r");
         assert!(
-            sess.wait_until(|s| s.grid_text().contains("Jack: PRIORREPLY_ZZZ")),
+            sess.wait_until(|s| {
+                s.grid_text()
+                    .contains(&format!("{ASSISTANT_LABEL}PRIORREPLY_ZZZ"))
+            }),
             "turn 1's reply never rendered:\n{}",
             sess.grid_text()
         );
@@ -1361,12 +1374,16 @@ fn gate18_a_continued_session_renders_its_history() {
     // The shared deadline still fires if the turn truly never renders, so this cannot hide a real
     // absence — it only stops a *present* turn from being read as absent.
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("You: PRIORMARK_123")),
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{USER_LABEL}PRIORMARK_123"))),
         "the restored user turn is not attributed (#149):\n{}",
         sess.grid_text()
     );
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("Jack: PRIORREPLY_ZZZ")),
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}PRIORREPLY_ZZZ"))),
         "the restored reply did not render (#149):\n{}",
         sess.grid_text()
     );
@@ -1654,7 +1671,10 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     const GAMMA: &str = "STREAM_GAMMA_333";
     const RESULT: &str = "TOOLPROBE_RESULT";
     // The Bash command sleeps, so the tool CALL is on screen for ~2 s before its RESULT arrives.
-    let cmd = format!("sleep 2 && echo {RESULT}");
+    // The command is single-quoted around the literal so the invoked string does NOT itself contain
+    // RESULT: the call header now renders args (`● Bash(<cmd>)`), and a raw literal here would make
+    // the result look "on screen with the call" and place the result row at the call row's index.
+    let cmd = "sleep 2 && echo TOOLPROBE_'RESULT'".to_string();
     let lead = format!("{ALPHA} ");
     let base = serve_streaming_tool_turn(
         &cmd,
@@ -1672,7 +1692,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
 
     // (1) The tool CALL renders first — while the tool is still running, before its result arrives.
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("[tool] Bash")),
+        sess.wait_until(|s| s.grid_text().contains(&format!("{TOOL_BULLET}Bash"))),
         "the tool call never rendered (#229):\n{}",
         sess.grid_text()
     );
@@ -1716,7 +1736,7 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     let rows = sess.grid_rows();
     let call = rows
         .iter()
-        .position(|l| l.contains("[tool] Bash"))
+        .position(|l| l.contains(&format!("{TOOL_BULLET}Bash")))
         .expect("tool call row");
     let res = rows
         .iter()
@@ -1725,6 +1745,27 @@ fn gate24_reply_streams_live_and_a_tool_call_precedes_its_result() {
     assert!(
         call < res,
         "the tool result rendered above its call (#229):\n{grid}"
+    );
+}
+
+/// GATE 25 (#213, T-52/53) — `/q` + Tab completes to `/quit`.
+///
+/// Scope is slash commands only. The completion is driven through a real pty: type `/q`, send the
+/// Tab byte, and assert the composer shows `/quit` — the same check the operator's own harness
+/// makes against the installed binary.
+#[test]
+fn gate25_q_tab_completes_to_quit() {
+    let _serial = pty_lock();
+    let sess = boot();
+    for b in b"/q" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\t"); // Tab
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("/quit")),
+        "`/q`+Tab did not complete to `/quit` (#213); composer row = {:?}",
+        sess.composer_row()
     );
 }
 
