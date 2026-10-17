@@ -940,6 +940,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "jack-context"
+version = "0.2.0"
+dependencies = [
+ "jack-provider",
+ "serde_json",
+]
+
+[[package]]
 name = "jack-core"
 version = "0.2.0"
 dependencies = [

@@ -598,6 +598,8 @@ impl Agent {
             max_tokens: self.config.max_tokens,
             stream: streamed,
             effort: self.config.effort.clone(),
+            logprobs: false,
+            top_logprobs: None,
         };
         drive(self.provider.stream(request)?).await
     }

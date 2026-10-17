@@ -396,6 +396,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
 
         // The returned stream polls the channel reader synchronously, so a runtime drives it.
@@ -437,6 +439,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let err = match wire.stream(request) {
             Ok(_) => panic!("expected a setup error, got a stream"),
@@ -464,6 +468,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         }
     }
 

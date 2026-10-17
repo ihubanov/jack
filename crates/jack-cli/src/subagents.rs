@@ -27,8 +27,8 @@ use jack_core::{
 };
 use jack_perm::{PermissionEngine, WorkspaceTrust};
 use jack_provider::{
-    AnthropicWire, ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request,
-    Role, ToolDefinition,
+    ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
+    ToolDefinition,
 };
 
 /// A child [`Provider`] that shares the lead's one live wire.
@@ -36,7 +36,7 @@ use jack_provider::{
 /// `AnthropicWire` is not `Clone` (it owns its transport), so the whole session — the lead and
 /// every background child — talks through one `Arc`. `Provider::stream` takes `&self` and returns
 /// an owned stream, so concurrent streams over the shared wire are sound.
-struct SharedProvider(Arc<AnthropicWire>);
+struct SharedProvider(Arc<dyn Provider>);
 
 impl Provider for SharedProvider {
     fn name(&self) -> &str {
@@ -53,7 +53,7 @@ impl Provider for SharedProvider {
 }
 
 /// Wrap a shared wire as the lead's provider, so the lead and its child factory use one transport.
-pub fn shared_provider(wire: Arc<AnthropicWire>) -> Box<dyn Provider> {
+pub fn shared_provider(wire: Arc<dyn Provider>) -> Box<dyn Provider> {
     Box::new(SharedProvider(wire))
 }
 
@@ -108,7 +108,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
 /// Builds a fresh child [`Agent`] for a spawn: the lead's shared provider, the child's own config,
 /// and the tool set narrowed by the spec's [`ToolAllowlist`] (`SubagentSpec::allowlist`).
 struct ChildFactory {
-    provider: Arc<AnthropicWire>,
+    provider: Arc<dyn Provider>,
     config: AgentConfig,
     cwd: PathBuf,
     engine: Arc<dyn PermissionEngine>,
@@ -188,7 +188,7 @@ fn allows(allowlist: &ToolAllowlist, name: &str) -> bool {
 /// `Agent::with_background_reports` so a completed child's report is folded in on the lead's next
 /// turn.
 pub fn agent_tool_runner(
-    provider: Arc<AnthropicWire>,
+    provider: Arc<dyn Provider>,
     config: AgentConfig,
     cwd: PathBuf,
     engine: Arc<dyn PermissionEngine>,

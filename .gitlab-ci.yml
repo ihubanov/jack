@@ -1052,6 +1052,20 @@ skills-advertised-gate:
     - bash ops/skills-advertised-gate.sh --self-test
     - bash ops/skills-advertised-gate.sh "$D/jack"
 
+# The openai-compat adapter gate (#206 MR2). The SHIPPED binary must expose BOTH provider adapters
+# behind the one trait — `anthropic-wire` (x-api-key) and `openai-compat` (Authorization: Bearer).
+# A gate that exercised only one adapter would pass on a binary that never gained the second, so
+# this asserts the NAME and the per-adapter AUTH for both, the `--provider`-wins-over-`JACK_PROVIDER`
+# selection, the captured token field, and each adapter replaying its captured transcript.
+openai-adapter-gate:
+  extends: .artifact-gate
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "openai-adapter-gate artifact $ART"'
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    - bash ops/openai-adapter-gate.sh --self-test
+    - bash ops/openai-adapter-gate.sh "$D/jack"
+
 surface-coverage-gate:
   extends: .artifact-gate
   script:

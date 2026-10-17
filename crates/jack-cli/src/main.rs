@@ -80,6 +80,128 @@ fn resolve_model(explicit: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+/// Resolve the provider adapter name (#206 MR2): the explicit `--provider` wins, else
+/// `JACK_PROVIDER`, else the default `anthropic-wire`. Selection is **explicit** — never sniffed
+/// from the base URL. An unknown name is refused loudly, listing the valid ones.
+///
+/// # Errors
+///
+/// The refusal sentence when `name` is not one of [`jack_provider::ADAPTER_NAMES`].
+fn resolve_provider(explicit: Option<&str>) -> Result<String, String> {
+    let name = explicit
+        .map(str::to_string)
+        .or_else(|| jack_config::env_first_set(jack_config::PROVIDER_KEYS))
+        .unwrap_or_else(|| jack_provider::ADAPTER_ANTHROPIC.to_string());
+    if jack_provider::ADAPTER_NAMES.contains(&name.as_str()) {
+        Ok(name)
+    } else {
+        Err(format!(
+            "unknown --provider `{name}`; expected one of {:?}",
+            jack_provider::ADAPTER_NAMES
+        ))
+    }
+}
+
+/// `--dump-provider` (#206 MR2): the SELECTED adapter's name, endpoint URL, auth header, and the
+/// request body it would send. Encodes only — no socket. This is the surface the openai-adapter
+/// gate asks the shipped binary to prove both adapters exist and differ in auth.
+fn provider_dump(name: &str) -> ExitCode {
+    use jack_provider::{ContentBlock, Message, Request, Role};
+    let request = Request {
+        model: std::env::var("JACK_MODEL").unwrap_or_else(|_| "local-model".into()),
+        system: Some("You are Jack.".into()),
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: "hi".into() }],
+        }],
+        tools: vec![],
+        max_tokens: 16,
+        stream: true,
+        effort: None,
+        logprobs: false,
+        top_logprobs: None,
+    };
+    let base_url = jack_config::env_first_set(jack_config::BASE_URL_KEYS)
+        .unwrap_or_else(|| "http://localhost".into());
+    match jack_provider::encode_for(name, &base_url, &request) {
+        Ok(wire) => {
+            println!("provider: {name}");
+            println!("url: {}", wire.url);
+            for (key, value) in &wire.headers {
+                if key == "authorization" || key == "x-api-key" {
+                    println!("auth: {key}: {value}");
+                }
+            }
+            println!("body: {}", wire.body);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `--replay-provider <file>` (#206 MR2): decode a captured response body through the SELECTED
+/// adapter and print the assembled neutral turn as JSON. A leading HTTP status/header block is
+/// stripped. No socket is opened.
+fn provider_replay(name: &str, file: &std::path::Path) -> ExitCode {
+    let raw = match std::fs::read(file) {
+        Ok(raw) => raw,
+        Err(err) => {
+            eprintln!("error: --replay-provider {}: {err}", file.display());
+            return ExitCode::from(1);
+        }
+    };
+    let body = strip_http_headers(raw);
+    // A base URL that is never dialed (`ReplayTransport` replays the body); a non-denylisted host
+    // so the egress guard's "fetch-otherwise" branch is exercised.
+    let turn = match jack_provider::replay_turn(name, "http://127.0.0.1:1", body) {
+        Ok(turn) => turn,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let blocks: Vec<Value> = turn
+        .blocks
+        .iter()
+        .map(|block| match block {
+            jack_provider::ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+            jack_provider::ContentBlock::ToolUse { id, name, input } => {
+                json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+            }
+            jack_provider::ContentBlock::ToolResult { tool_use_id, content, is_error, .. } => {
+                json!({ "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error })
+            }
+        })
+        .collect();
+    let out = json!({
+        "provider": name,
+        "message_id": turn.message_id,
+        "stop_reason": turn.stop_reason,
+        "input_tokens": turn.usage.map(|u| u.input_tokens),
+        "output_tokens": turn.usage.map(|u| u.output_tokens),
+        "logprobs": turn.logprobs.as_ref().map(Vec::len).unwrap_or(0),
+        "blocks": blocks,
+    });
+    println!("{out}");
+    ExitCode::SUCCESS
+}
+
+/// Strip a leading `HTTP/…` status + header block from a captured response, leaving the raw body.
+fn strip_http_headers(raw: Vec<u8>) -> Vec<u8> {
+    if !raw.starts_with(b"HTTP/") {
+        return raw;
+    }
+    for sep in [b"\r\n\r\n".as_slice(), b"\n\n".as_slice()] {
+        if let Some(pos) = raw.windows(sep.len()).position(|w| w == sep) {
+            return raw[pos + sep.len()..].to_vec();
+        }
+    }
+    raw
+}
+
 /// Jack — a clean-room, provider-agnostic agentic CLI.
 #[derive(Debug, Parser)]
 #[command(
@@ -197,6 +319,24 @@ struct Cli {
     /// wording). The resolved level is sent to the provider as `output_config.effort`.
     #[arg(long = "effort", value_name = "level")]
     effort: Option<String>,
+
+    /// Provider wire adapter (#206 MR2): `openai-compat`, or Jack's default Messages-API wire.
+    /// Selection is **explicit** — never sniffed from the base URL. `--provider` wins over
+    /// `JACK_PROVIDER`; an unknown name is refused, listing the accepted values.
+    #[arg(long = "provider", value_name = "name")]
+    provider: Option<String>,
+
+    /// Jack's own test surface (#206 MR2): print the SELECTED provider adapter's name, its
+    /// endpoint path, its auth header, and the request body it would send — without opening a
+    /// socket. This is the surface the openai-adapter gate asks the SHIPPED binary. Hidden.
+    #[arg(long = "dump-provider", hide = true)]
+    dump_provider: bool,
+
+    /// Jack's own test surface (#206 MR2): decode a captured response body through the SELECTED
+    /// adapter and print the assembled neutral turn as JSON. A leading HTTP status/header block is
+    /// stripped. No socket is opened. Hidden.
+    #[arg(long = "replay-provider", value_name = "file", hide = true)]
+    replay_provider: Option<PathBuf>,
 
     /// Set a display name for this session (#142). It is the identity a workspace manager and
     /// the peer/task board address the session by: the discovery entry's `name`, and the sender
@@ -605,6 +745,20 @@ async fn run(cli: Cli) -> ExitCode {
     // #167: resolved ONCE so the dump surface and every turn path agree; default `high`.
     let effort = resolved_effort(&cli);
 
+    // #206 MR2: resolve the provider adapter name ONCE, so the `-p` turn, the held session and the
+    // interactive launch all select the SAME adapter (`--provider` wins over `JACK_PROVIDER`).
+    let provider_name = match resolve_provider(cli.provider.as_deref()) {
+        Ok(name) => name,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    // With no live transport there is no turn to select an adapter for — the name is still
+    // validated above (an unknown `--provider` exits 1) but has no further consumer.
+    #[cfg(not(feature = "live-transport"))]
+    let _ = &provider_name;
+
     // #166 S4: `--include-partial-messages` guards on `--print` + `--output-format=stream-json`.
     // The sibling `--include-hook-events` enforces **no** prerequisite — the observed asymmetry
     // (`docs/spec/core/observation-sweep-noninteractive.md` §#166); do NOT add a guard for it.
@@ -719,6 +873,21 @@ async fn run(cli: Cli) -> ExitCode {
     }
     if cli.dump_agents {
         return dump::dump_agents(cli.json);
+    }
+    // #206 MR2: the provider adapter surfaces. Placed before the session plan so they need no
+    // model, no transport, and no socket — they exercise the adapter's encode/decode directly.
+    if cli.dump_provider || cli.replay_provider.is_some() {
+        let name = match resolve_provider(cli.provider.as_deref()) {
+            Ok(name) => name,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Some(path) = cli.replay_provider.clone() {
+            return provider_replay(&name, &path);
+        }
+        return provider_dump(&name);
     }
     // #188: the trust record surfaces. `--trust-workspace` is the one-line command the refusal
     // names; `--dump-trust` is what the gate asks the BINARY (never the library).
@@ -844,6 +1013,7 @@ async fn run(cli: Cli) -> ExitCode {
                     json_schema: json_schema.clone(),
                     trust,
                     effort: effort.as_str(),
+                    provider: &provider_name,
                 },
             )
             .await;
@@ -888,6 +1058,7 @@ async fn run(cli: Cli) -> ExitCode {
                 &cli.disallowed_tools,
                 trust,
                 effort.as_str(),
+                &provider_name,
             )
             .await;
         }
@@ -930,6 +1101,7 @@ async fn run(cli: Cli) -> ExitCode {
                 json_schema,
                 trust,
                 effort: effort.as_str(),
+                provider: &provider_name,
             },
         )
         .await

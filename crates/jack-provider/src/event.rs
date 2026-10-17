@@ -96,6 +96,42 @@ pub struct Request {
     /// resolves a level (its default is `high`), so the CLI sets `Some(..)` on every run.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Request **per-token log probabilities** (#206/#208). This is a first-class neutral knob,
+    /// not an adapter extension: the `openai-compat` adapter emits it as `logprobs` and surfaces
+    /// the returned array as [`Event::Logprobs`]. An adapter whose wire has no counterpart
+    /// (e.g. `anthropic-wire`) **refuses loudly** rather than silently dropping it.
+    #[serde(default)]
+    pub logprobs: bool,
+    /// The number of most-likely alternative tokens to return per position (`top_logprobs` on the
+    /// OpenAI wire). `None` means "not requested"; only meaningful when [`Self::logprobs`] is set.
+    #[serde(default)]
+    pub top_logprobs: Option<u32>,
+}
+
+/// One token's log-probability plus its most-likely alternatives (#206/#208).
+///
+/// The wire-neutral projection of a provider's per-token logprob entry (OpenAI
+/// `choices[].logprobs.content[]`): the returned token, its log-probability, and the `top` list of
+/// competing tokens the provider chose to report. Surfaced as [`Event::Logprobs`] so the judge
+/// path (#208) can read the array without an adapter-specific struct.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogprobEntry {
+    /// The token this position produced.
+    pub token: String,
+    /// The natural-log probability assigned to [`Self::token`].
+    pub logprob: f64,
+    /// The provider's reported alternatives for this position, most-likely first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top: Vec<TopLogprob>,
+}
+
+/// One alternative token among a position's `top_logprobs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopLogprob {
+    /// The alternative token.
+    pub token: String,
+    /// Its natural-log probability.
+    pub logprob: f64,
 }
 
 /// Why the model's turn ended.
@@ -144,6 +180,13 @@ pub enum Event {
         input_tokens: u32,
         /// Completion tokens.
         output_tokens: u32,
+    },
+    /// Per-token log probabilities, when requested and reported (#206/#208). Carries the entries
+    /// the provider returned for the turn; an adapter whose wire cannot express logprobs never
+    /// emits this (it refuses the request instead).
+    Logprobs {
+        /// The returned logprob entries, in token order.
+        entries: Vec<LogprobEntry>,
     },
     /// The turn ended.
     MessageStop {

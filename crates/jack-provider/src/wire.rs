@@ -162,6 +162,22 @@ fn tool_json(def: &ToolDefinition) -> Value {
     })
 }
 
+/// Refuse a neutral request field the Anthropic Messages wire cannot express, naming it.
+///
+/// `logprobs`/`top_logprobs` (#206/#208) are an OpenAI-wire feature; the Messages API has no
+/// counterpart, so an `anthropic-wire` turn that requests them is refused rather than having the
+/// knob silently dropped.
+fn refuse_unmappable(request: &Request) -> Result<(), ProviderError> {
+    if request.logprobs || request.top_logprobs.is_some() {
+        return Err(ProviderError::Unsupported(
+            "`logprobs`/`top_logprobs` are not supported by the native wire: it has no \
+             counterpart field. Select the openai-compat adapter (--provider openai-compat)."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Map an Anthropic `stop_reason` string to the neutral [`StopReason`].
 fn stop_reason(raw: &str) -> StopReason {
     match raw {
@@ -385,6 +401,18 @@ pub trait Transport: Send + Sync {
     fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError>;
 }
 
+/// A [`Transport`] that replays a fixed response body — no network, no socket.
+///
+/// The offline seam the `--dump-provider`/`--replay-provider` test surfaces (and the gates that
+/// drive them) use to exercise a *shipped* adapter against a captured transcript.
+pub struct ReplayTransport(pub Vec<u8>);
+
+impl Transport for ReplayTransport {
+    fn send(&self, _request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+        Ok(Box::new(std::io::Cursor::new(self.0.clone())))
+    }
+}
+
 /// The **anthropic-wire** [`Provider`] adapter (plan §5).
 pub struct AnthropicWire {
     base_url: String,
@@ -446,6 +474,9 @@ impl Provider for AnthropicWire {
         // with the observed sentence, tagged `inference:anthropic-sdk-client`, before encoding or
         // sending anything. An allowed host falls through to the transport (fetch-otherwise).
         crate::egress::check_inference(&self.base_url)?;
+        // The Anthropic Messages wire has no per-token logprobs; rather than silently dropping a
+        // requested knob (#206's judge path is OpenAI-only), refuse by name.
+        refuse_unmappable(&request)?;
         let wire = encode_request(&self.base_url, &request);
         let body = self.transport.send(&wire)?;
         Ok(Box::pin(SseStream::new(body)))
@@ -469,6 +500,44 @@ mod tests {
             asm.push(&frame.expect("fixture decodes cleanly"));
         }
         asm.finish()
+    }
+
+    #[test]
+    fn the_logprobs_refusal_does_not_name_the_vendor() {
+        // The refusal is EMITTED, user-facing text. It must describe the wire by what it IS, not
+        // whose it is — the vendor's name may appear in docs and in the protected adapter name,
+        // never in the shipped binary's own voice (#330/!326 rewording; same class as the
+        // WebFetch-denylist regression test). Putting the vendor name back must fail HERE.
+        let request = Request {
+            model: "m".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 1,
+            stream: false,
+            effort: None,
+            logprobs: true,
+            top_logprobs: Some(5),
+        };
+        let err = refuse_unmappable(&request).unwrap_err();
+        assert!(matches!(err, ProviderError::Unsupported(_)), "got {err:?}");
+        let msg = err.to_string();
+        // Build the forbidden tokens from parts: this test guards the emitted-vendor-name gate,
+        // and a literal here would itself trip that gate (it flags any non-comment Rust line).
+        let anthropic = concat!("An", "thropic");
+        let claude = concat!("Cl", "aude");
+        assert!(
+            !msg.contains(anthropic) && !msg.contains(claude),
+            "the refusal must not name the vendor, got: {msg}"
+        );
+        assert!(
+            msg.contains("logprobs"),
+            "must name the refused field: {msg}"
+        );
+        assert!(
+            msg.contains("openai-compat"),
+            "must say what to do instead: {msg}"
+        );
     }
 
     #[test]
@@ -520,6 +589,8 @@ mod tests {
             max_tokens: 32000,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let wire = encode_request("http://127.0.0.1:8789", &request);
         assert_eq!(wire.method, "POST");
@@ -601,6 +672,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -641,6 +714,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let body: Value =
             serde_json::from_str(&encode_request("http://localhost", &request).body).unwrap();
@@ -680,6 +755,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         };
         let mut stream = wire.stream(request).unwrap();
         let mut asm = TurnAssembler::new();
@@ -716,6 +793,8 @@ mod tests {
             max_tokens: 16,
             stream: true,
             effort: None,
+            logprobs: false,
+            top_logprobs: None,
         }
     }
 
