@@ -1055,7 +1055,7 @@ fn spawn_key_reader<F, M, S, K>(
                         Some(Key::Esc) => {
                             // #213: Esc dismisses the dropdown if it is open; otherwise §9.5 — Esc
                             // aborts only a STREAMING turn; idle it is a no-op.
-                            if !on_menu(MenuKey::Dismiss)
+                            if on_menu(MenuKey::Dismiss).is_none()
                                 && turn_active.load(std::sync::atomic::Ordering::Relaxed)
                             {
                                 let _ = tx.send(InputEvent::Interrupt);
@@ -1133,12 +1133,12 @@ fn spawn_key_reader<F, M, S, K>(
                             // #213: with the dropdown open, Up/Down move its SELECTION; otherwise a
                             // plain Up/Down scrolls one line (composer empty = reading, not editing).
                             KeyCode::Up => {
-                                if !on_menu(MenuKey::Up) && composer.is_empty() {
+                                if on_menu(MenuKey::Up).is_none() && composer.is_empty() {
                                     on_scroll(ScrollCmd::LineUp);
                                 }
                             }
                             KeyCode::Down => {
-                                if !on_menu(MenuKey::Down) && composer.is_empty() {
+                                if on_menu(MenuKey::Down).is_none() && composer.is_empty() {
                                     on_scroll(ScrollCmd::LineDown);
                                 }
                             }
