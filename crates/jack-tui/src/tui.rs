@@ -1277,7 +1277,10 @@ mod tests {
         })
         .await;
         let text = frame(&ui);
-        assert!(text.contains(&format!("{TOOL_BULLET}Bash")), "frame=\n{text}");
+        assert!(
+            text.contains(&format!("{TOOL_BULLET}Bash")),
+            "frame=\n{text}"
+        );
         assert!(text.contains("        hi"), "frame=\n{text}");
         assert!(text.contains("[note] a note"), "frame=\n{text}");
     }
