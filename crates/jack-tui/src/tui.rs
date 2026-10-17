@@ -55,6 +55,12 @@ const TOOL_RESULT: &str = "  \u{23bf}  ";
 /// header bullet.
 const TOOL_RESULT_CONT: &str = "     ";
 
+/// Indent for a **fenced code block's** body (#189): the code is drawn two cells in and dim, so it
+/// reads as a distinct region. A leading bar/box is deliberately NOT used — a frame glyph on a
+/// transcript row is exactly what drag-select copies (#173), the same reason tool results carry no
+/// gutter.
+const CODE_INDENT: &str = "  ";
+
 /// A mouse interaction routed from the terminal to the renderer (#200). The renderer never sees
 /// crossterm types — the CLI translates [`crossterm::event::MouseEvent`] into this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -827,8 +833,9 @@ fn tool_args_summary(name: &str, input: &Value) -> String {
 }
 
 /// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
-/// headings, `-`/`*` list items, and inline `**emphasis**` / `` `code` ``. Anything it does not
-/// recognise falls through as plain text, so no content is ever dropped.
+/// headings, `-`/`*` bullet and `1.` numbered list items, `>` block quotes, **fenced code blocks**
+/// (``` … ```), and inline `**emphasis**` / `` `code` ``. Anything it does not recognise falls
+/// through as plain text, so no content is ever dropped.
 ///
 /// Clean-room: this renderer is Jack's own. The *shape* it targets — a table drawn as aligned
 /// columns with borders — was established from an EXECUTION of the reference (the operator's
@@ -838,6 +845,22 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
+        // A fenced code block (#189): a ``` opener … a ``` (or EOF) closer. Checked BEFORE the
+        // table rule, because a fence body may itself contain `|` rows. The fence markers are
+        // dropped; the body is drawn indented and dim (no frame glyph — #173).
+        if is_fence(lines[i]) {
+            i += 1; // the opening fence
+            while i < lines.len() && !is_fence(lines[i]) {
+                let body = format!("{CODE_INDENT}{}", lines[i]);
+                out.push(Line::from(Span::styled(
+                    body,
+                    Style::default().fg(Color::Yellow),
+                )));
+                i += 1;
+            }
+            i += 1; // the closing fence, or one past EOF when unterminated
+            continue;
+        }
         // A GFM table: a `|`-row immediately followed by a delimiter row.
         if lines[i].trim_start().starts_with('|')
             && i + 1 < lines.len()
@@ -864,6 +887,19 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
             let mut spans = vec![Span::raw("\u{2022} ")];
             spans.extend(inline_spans(item));
             out.push(Line::from(spans));
+        } else if let Some((num, item)) = numbered_item(line) {
+            // An ordered-list item keeps its own number (#189) — `1. first` — so the reader can
+            // tell it apart from a bullet list. The number is drawn in place of the bullet glyph.
+            let mut spans = vec![Span::raw(format!("{num}. "))];
+            spans.extend(inline_spans(item));
+            out.push(Line::from(spans));
+        } else if let Some(quote) = blockquote_text(line) {
+            // A block quote (#189): a `│` lead-in per spec §6.1, dimmed. The `│` is Jack's own
+            // choice of glyph; it is not a frame cell (it is content, one per row, not a border).
+            let marker = Span::styled("\u{2502} ", Style::default().fg(Color::DarkGray));
+            let mut spans = vec![marker];
+            spans.extend(inline_spans(quote));
+            out.push(Line::from(spans));
         } else {
             out.push(Line::from(inline_spans(line)));
         }
@@ -887,6 +923,33 @@ fn heading_text(line: &str) -> Option<String> {
 fn list_item(line: &str) -> Option<&str> {
     let t = line.trim_start();
     t.strip_prefix("- ").or_else(|| t.strip_prefix("* "))
+}
+
+/// Whether `line` opens or closes a fenced code block — a run of ``` at the start of the trimmed
+/// line (``` or ```rust). A `~~~` fence is not recognised; GFM allows both but Jack renders ```` only.
+fn is_fence(line: &str) -> bool {
+    line.trim_start().starts_with("```")
+}
+
+/// A numbered-list item: its number and body (`"3. do it"` → `("3", "do it")`). Requires a `.`
+/// followed by a space, so a sentence that merely begins with a number is left as prose.
+fn numbered_item(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim_start();
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = t.get(digits..)?;
+    let item = rest.strip_prefix(". ")?;
+    Some((&t[..digits], item))
+}
+
+/// The body of a block quote (`"> quoted"` → `"quoted"`), or `None`. A bare `>` (empty quote) yields
+/// an empty body, which is a legitimate blank quote row.
+fn blockquote_text(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let rest = t.strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
 /// Whether `line` is a GFM table delimiter row (`|---|:--:|`).
@@ -1639,6 +1702,68 @@ mod tests {
         assert!(
             text.contains("+18 lines"),
             "the 30-line result was not capped with a remainder (#199):\n{text}"
+        );
+    }
+
+    // --- #189: the remaining markdown constructs — fences, numbered lists, block quotes --------
+
+    /// #189: a fenced code block renders its **body** (indented) and drops the ``` markers. Before
+    /// the fence support the markers and the body were all emitted as plain prose.
+    #[tokio::test]
+    async fn a_fenced_code_block_renders_its_body_and_drops_the_markers() {
+        let ui = TuiUi::new(TestBackend::new(60, 16));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "Intro:\n\n```rust\nCODE_ONE_ZZZ\nCODE_TWO_QQQ\n```\n\nDone.".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        assert!(text.contains("CODE_ONE_ZZZ"), "code body missing:\n{text}");
+        assert!(text.contains("CODE_TWO_QQQ"), "code body missing:\n{text}");
+        assert!(
+            !text.contains("```"),
+            "the fence markers must not be drawn (#189):\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.contains("  CODE_ONE_ZZZ")),
+            "the code body must be indented (#189):\n{text}"
+        );
+    }
+
+    /// #189: an ordered-list item keeps its own number, distinct from a bullet.
+    #[tokio::test]
+    async fn a_numbered_list_renders_with_its_numbers() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "Steps:\n1. NUM_ONE_ZZZ\n2. NUM_TWO_QQQ".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        assert!(text.contains("1. NUM_ONE_ZZZ"), "1st item missing:\n{text}");
+        assert!(text.contains("2. NUM_TWO_QQQ"), "2nd item missing:\n{text}");
+    }
+
+    /// #189: a block quote renders with a per-row quote marker, not as bare prose.
+    #[tokio::test]
+    async fn a_block_quote_renders_with_a_marker() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "> QUOTE_ZZZ".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let text = frame(&ui);
+        assert!(text.contains("QUOTE_ZZZ"), "quote body missing:\n{text}");
+        assert!(
+            text.lines().any(|l| l.contains("\u{2502} QUOTE_ZZZ")),
+            "a block quote must carry a quote marker (#189):\n{text}"
         );
     }
 
