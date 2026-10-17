@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use jack_provider::{
-    ContentBlock, EventStream, Message, Provider, ProviderError, Request, Role, StopReason,
+    ContentBlock, Event, EventStream, Message, Provider, ProviderError, Request, Role, StopReason,
     StreamPlan, ToolDefinition, TurnAssembler,
 };
 use serde_json::Value;
@@ -101,6 +101,31 @@ pub struct ToolOutput {
     pub transcript: Option<Value>,
     /// Whether the tool reported failure.
     pub is_error: bool,
+}
+
+/// A live observer of a running turn's output (#229).
+///
+/// The loop assembles each turn from a streamed frame sequence. Without this seam the caller sees
+/// nothing until the whole turn returns and can only **replay** it then — which is exactly the
+/// defect #229 named (the reply appeared all at once, at the end of the turn). `TurnObserver` is
+/// the UI-agnostic sink for the events the loop knows **as it reaches them**: each streamed text
+/// chunk, the end of a model call's text, and the tool-call lifecycle. jack-core does not know
+/// what a renderer is — the caller (jack-cli) maps these onto its `UiEvent`s and tags them with
+/// its own turn id.
+///
+/// The callbacks are **synchronous and must not block**: they run on the turn's own thread
+/// between provider frames. A caller that needs async rendering (a TUI) should push onto a channel
+/// here and drain that channel on its own task — never await inside a callback.
+pub trait TurnObserver: Send + Sync {
+    /// A chunk of streamed assistant text, in arrival order.
+    fn text_delta(&self, text: &str);
+    /// The assistant's streamed text for the current model call is complete.
+    fn text_done(&self);
+    /// The model requested a tool call; `input` is the assembled arguments. Emitted **before** the
+    /// call executes, so the call renders while it runs rather than after the whole turn.
+    fn tool_call(&self, call_id: &str, name: &str, input: &Value);
+    /// A tool call finished executing.
+    fn tool_result(&self, call_id: &str, content: &Value, is_error: bool);
 }
 
 /// A handle to a subagent spawned in the **background** — returned to the lead the instant the
@@ -509,6 +534,27 @@ impl Agent {
     /// Propagates [`ProviderError`] from starting a stream; a mid-stream error surfaces as
     /// an `Err` frame and is propagated the same way.
     pub async fn run(&self, messages: Vec<Message>) -> Result<RunResult, ProviderError> {
+        self.run_with(messages, None).await
+    }
+
+    /// Run the loop to a stop, reporting each turn's output live to `observer` as it arrives
+    /// (#229).
+    ///
+    /// Identical to [`Self::run`] except that, when an observer is supplied, the loop invokes it
+    /// **at the points it reaches them** — each streamed text chunk, the end of a model call's
+    /// text, each tool call before it runs, and each tool result after — rather than leaving the
+    /// caller to replay the finished turn. The committed transcript ([`RunResult::messages`]) is
+    /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`ProviderError`] from starting a stream; a mid-stream error surfaces as
+    /// an `Err` frame and is propagated the same way.
+    pub async fn run_with(
+        &self,
+        messages: Vec<Message>,
+        observer: Option<&dyn TurnObserver>,
+    ) -> Result<RunResult, ProviderError> {
         let mut messages = messages;
         let mut turns = 0u32;
 
@@ -532,7 +578,7 @@ impl Agent {
                 StreamPlan::Stream
             );
 
-            let mut turn = self.stream_turn(&messages, streamed).await?;
+            let mut turn = self.stream_turn(&messages, streamed, observer).await?;
             turns += 1;
 
             // The streaming path can drop a tool call that the non-streaming path returns
@@ -544,7 +590,7 @@ impl Agent {
                 && tool_calls(&turn.blocks).is_empty()
             {
                 lost_streamed_call = true;
-                turn = self.stream_turn(&messages, false).await?;
+                turn = self.stream_turn(&messages, false, observer).await?;
                 turns += 1;
             }
 
@@ -557,13 +603,22 @@ impl Agent {
             if !calls.is_empty() {
                 let mut results = Vec::with_capacity(calls.len());
                 for (id, name, input) in calls {
+                    // #229: report the call the instant it is assembled, BEFORE it executes — so a
+                    // long-running tool does not hide its own call until the turn ends.
+                    if let Some(obs) = observer {
+                        obs.tool_call(&id, &name, &input);
+                    }
                     let out = self.runner.run(&name, &input).await;
                     // One transcript. `content` is what the model receives (a block array for an
                     // image, else the string); `tool_use_result` is the transcript-only payload (a
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
+                    let content = out.blocks.clone().unwrap_or(Value::String(out.content));
+                    if let Some(obs) = observer {
+                        obs.tool_result(&id, &content, out.is_error);
+                    }
                     results.push(ContentBlock::ToolResult {
                         tool_use_id: id,
-                        content: out.blocks.unwrap_or(Value::String(out.content)),
+                        content,
                         tool_use_result: out.transcript,
                         is_error: out.is_error,
                     });
@@ -589,6 +644,7 @@ impl Agent {
         &self,
         messages: &[Message],
         streamed: bool,
+        observer: Option<&dyn TurnObserver>,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
         let request = Request {
             model: self.config.model.clone(),
@@ -601,7 +657,7 @@ impl Agent {
             logprobs: false,
             top_logprobs: None,
         };
-        drive(self.provider.stream(request)?).await
+        drive(self.provider.stream(request)?, observer).await
     }
 
     /// Decide why a tool-free turn ends the loop (plan §3).
@@ -667,12 +723,31 @@ impl ToolRunner for NoToolRunner {
 }
 
 /// Drain a turn's event stream into an assembled turn, surfacing any mid-stream error.
-async fn drive(mut stream: EventStream) -> Result<jack_provider::AssistantTurn, ProviderError> {
+///
+/// #229: when an observer is supplied it is handed each streamed text chunk the instant the frame
+/// arrives (before the assembler folds it), and told when the model call's text is complete — so
+/// the caller renders the answer as it streams rather than replaying it afterwards.
+async fn drive(
+    mut stream: EventStream,
+    observer: Option<&dyn TurnObserver>,
+) -> Result<jack_provider::AssistantTurn, ProviderError> {
     let mut assembler = TurnAssembler::new();
+    let mut saw_text = false;
     while let Some(frame) = stream.next().await {
         match frame {
-            Ok(event) => assembler.push(&event),
+            Ok(event) => {
+                if let (Some(obs), Event::TextDelta { text }) = (observer, &event) {
+                    obs.text_delta(text);
+                    saw_text = true;
+                }
+                assembler.push(&event);
+            }
             Err(err) => return Err(err),
+        }
+    }
+    if let Some(obs) = observer {
+        if saw_text {
+            obs.text_done();
         }
     }
     Ok(assembler.finish())
