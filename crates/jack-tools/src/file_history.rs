@@ -240,10 +240,7 @@ impl FileHistory {
         let mut fresh: Vec<PathBuf> = Vec::new();
         for p in changed {
             let p = p.as_ref().to_path_buf();
-            let snapshotted_this_turn = self
-                .versions_of(&p)
-                .last()
-                .is_some_and(|v| v.turn == turn);
+            let snapshotted_this_turn = self.versions_of(&p).last().is_some_and(|v| v.turn == turn);
             if !snapshotted_this_turn {
                 fresh.push(p);
             }
@@ -632,7 +629,10 @@ mod tests {
         let cp = fh.checkpoint(1);
         assert_eq!(cp.untracked, vec![shelled.to_path_buf()]);
         assert!(cp.files.contains_key(edited));
-        assert!(!cp.files.contains_key(shelled), "no bytes were ever captured");
+        assert!(
+            !cp.files.contains_key(shelled),
+            "no bytes were ever captured"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
