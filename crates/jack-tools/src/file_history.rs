@@ -225,7 +225,10 @@ impl FileHistory {
                 .collect(),
         };
         let raw = serde_json::to_string_pretty(&index).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("file-history index: {e}"))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file-history index: {e}"),
+            )
         })?;
         std::fs::write(self.root.join(INDEX), raw)
     }
@@ -247,13 +250,19 @@ struct Entry {
 
 impl From<&FileVersion> for Entry {
     fn from(v: &FileVersion) -> Self {
-        Entry { turn: v.turn, content: v.content.map(ContentHash::to_hex) }
+        Entry {
+            turn: v.turn,
+            content: v.content.map(ContentHash::to_hex),
+        }
     }
 }
 
 fn load_index(raw: &str) -> io::Result<BTreeMap<PathBuf, Vec<FileVersion>>> {
     let index: Index = serde_json::from_str(raw).map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("file-history index: {e}"))
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file-history index: {e}"),
+        )
     })?;
     let mut files = BTreeMap::new();
     for (path, entries) in index.files {
@@ -269,7 +278,10 @@ fn load_index(raw: &str) -> io::Result<BTreeMap<PathBuf, Vec<FileVersion>>> {
                     })?),
                     None => None,
                 };
-                Ok(FileVersion { turn: e.turn, content })
+                Ok(FileVersion {
+                    turn: e.turn,
+                    content,
+                })
             })
             .collect::<io::Result<Vec<_>>>()?;
         files.insert(PathBuf::from(path), versions);
@@ -443,9 +455,15 @@ mod tests {
         fh.snapshot(2, p, Some(b"v2")).unwrap();
 
         // Restoring to before turn 1 yields the pre-turn-1 content (v1).
-        assert_eq!(fh.checkpoint(1).files.get(p), Some(&Some(ContentHash::of(b"v1"))));
+        assert_eq!(
+            fh.checkpoint(1).files.get(p),
+            Some(&Some(ContentHash::of(b"v1")))
+        );
         // Restoring to before turn 2 yields the pre-turn-2 content (v2).
-        assert_eq!(fh.checkpoint(2).files.get(p), Some(&Some(ContentHash::of(b"v2"))));
+        assert_eq!(
+            fh.checkpoint(2).files.get(p),
+            Some(&Some(ContentHash::of(b"v2")))
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -474,7 +492,10 @@ mod tests {
         // A fresh open (as after `--resume`) sees the same history and can read its blobs.
         let fh = FileHistory::open(dir.clone()).unwrap();
         assert_eq!(fh.versions_of(p).len(), 2);
-        assert_eq!(fh.version_at(p, 2).unwrap().content, Some(ContentHash::of(b"v2")));
+        assert_eq!(
+            fh.version_at(p, 2).unwrap().content,
+            Some(ContentHash::of(b"v2"))
+        );
         assert_eq!(fh.content(ContentHash::of(b"v1")).unwrap(), b"v1");
         std::fs::remove_dir_all(&dir).ok();
     }
