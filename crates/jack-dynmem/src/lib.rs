@@ -30,7 +30,9 @@ pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use vector::{add_chunk, open_vector_store, search, size, Chunk, VectorStore};
 pub use virtualize::{
-    chunk_candidate, combine_recall, recall_for_request, should_virtualize, split_tail, RecallDeps,
-    RecallOptions, RecallSource, RecalledItem, DEFAULT_BUDGET, DEFAULT_CAP, DEFAULT_DECISIONS_K,
-    DEFAULT_TAIL, DEFAULT_TRANSCRIPT_K, MIN_CHUNK_CHARS,
+    chunk_candidate, combine_recall, fold_history, last_user_text, recall_for_request, resolve_cue,
+    should_virtualize, split_tail, split_tail_safe, FoldCache, FoldOutcome, FoldRefusal,
+    HistoryItem, RecallDeps, RecallOptions, RecallSource, RecalledItem, ThreadKey, DEFAULT_BUDGET,
+    DEFAULT_CAP, DEFAULT_DECISIONS_K, DEFAULT_TAIL, DEFAULT_TOKEN_CAP, DEFAULT_TRANSCRIPT_K,
+    MIN_CHUNK_CHARS,
 };
