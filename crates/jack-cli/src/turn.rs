@@ -559,6 +559,10 @@ async fn prepare(
     // #220: this is the user-facing MAIN thread of the session; the dynmem fold's per-thread caches
     // are keyed to it (a sub-agent shares the id but carries its own agent id and is refused).
     agent_config.session_id = Some(plan.id.clone());
+    // #220 slice 4: the recall scope the fold reads under — session-scoped by default so two
+    // sessions sharing this cwd/store never recall each other. `JACK_DYNMEM_SCOPE=project` opts the
+    // deployment back into whole-cwd recall.
+    agent_config.dynmem_scope = jack_core::dynmem::scope_mode_from_env();
     // The system prompt a turn sends (#335): the **assembled** prompt (P-01/P-02/P-13 plus the
     // conditional sections P-12/14/15/16/17/18) built from THIS session's resolved facts — or the
     // #155 S1 `--system-prompt` override — with the discovered-skills section (#187) appended.

@@ -106,15 +106,47 @@ pub fn search<'a>(
     query_text: &str,
     k: usize,
 ) -> Vec<&'a Chunk> {
+    // The store-wide default is exactly the scoped search with an always-true predicate, so the two
+    // paths share one implementation.
+    search_scoped(store, query_vec, query_text, k, |_| true)
+}
+
+/// Scoped hybrid top-`k` search: like [`search`], but only chunks for which `eligible` returns
+/// `true` are ranked and returned — the candidate pool a session-scoped recall draws from.
+///
+/// **Corpus statistics stay store-wide** (issue #220, the read-scoping half of ledger #228 row 21):
+/// the BM25 index — `df`, `n`, `avgdl`, hence IDF and length normalisation — is built over the
+/// WHOLE store, and only the *candidate* set is narrowed before ranking. A session-filtered corpus
+/// must never compute degenerate/zero IDF; the filter is for *ranking*, not for the statistics.
+#[must_use]
+pub fn search_scoped<'a>(
+    store: &'a VectorStore,
+    query_vec: Option<&[f32]>,
+    query_text: &str,
+    k: usize,
+    eligible: impl Fn(&Chunk) -> bool,
+) -> Vec<&'a Chunk> {
     let chunks = &store.chunks;
     if chunks.is_empty() {
         return Vec::new();
     }
+    // Corpus statistics over the ENTIRE store (global IDF / avgdl) — never the filtered subset.
     let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-    let sparse = bm25_scores(query_text, &build_index(&texts), BM25_K1, BM25_B);
+    let sparse_all = bm25_scores(query_text, &build_index(&texts), BM25_K1, BM25_B);
+    // Candidate pool: only eligible chunks are rankable — and only they can ever be returned.
+    let candidates: Vec<usize> = (0..chunks.len())
+        .filter(|&i| eligible(&chunks[i]))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let sparse: Vec<f64> = candidates.iter().map(|&i| sparse_all[i]).collect();
     let order = match query_vec {
         Some(qv) => {
-            let dense: Vec<f64> = chunks.iter().map(|c| cosine(qv, &c.vec)).collect();
+            let dense: Vec<f64> = candidates
+                .iter()
+                .map(|&i| cosine(qv, &chunks[i].vec))
+                .collect();
             rrf_fuse_scores(&dense, &sparse, RRF_K0)
         }
         // The degradation path: no embedding ⇒ rank by the sparse (token-overlap) signal.
@@ -123,7 +155,8 @@ pub fn search<'a>(
     order
         .into_iter()
         .take(k)
-        .filter_map(|i| chunks.get(i))
+        .filter_map(|j| candidates.get(j).copied())
+        .map(|i| &chunks[i])
         .collect()
 }
 
@@ -219,5 +252,70 @@ mod tests {
         add_chunk(&mut s, c).unwrap();
         let s2 = open_vector_store(&d);
         assert_eq!(s2.chunks[0].meta, Some(json!({ "turn": 3 })));
+    }
+
+    fn mk_session(id: &str, text: &str, session: &str) -> Chunk {
+        Chunk {
+            id: id.into(),
+            text: text.into(),
+            vec: Vec::new(),
+            meta: Some(json!({ "sessionId": session })),
+        }
+    }
+
+    fn session_of(c: &Chunk) -> Option<&str> {
+        c.meta
+            .as_ref()
+            .and_then(|m| m.get("sessionId"))
+            .and_then(|v| v.as_str())
+    }
+
+    /// #220 slice 4: a scoped search NEVER returns an ineligible candidate, even a lexically
+    /// stronger one — the candidate pool is the filter's.
+    #[test]
+    fn scoped_search_never_returns_an_ineligible_candidate() {
+        let d = tmpdir("scope-exclude");
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk_session("a1", "the convention is tabs", "A")).unwrap();
+        add_chunk(&mut s, mk_session("b1", "the convention is tabs too", "B")).unwrap();
+        // eligible = session A only: the matching B chunk must never surface.
+        let hits = search_scoped(&s, None, "convention tabs", 5, |c| session_of(c) == Some("A"));
+        assert_eq!(hits.len(), 1, "only the A chunk may be a candidate: {hits:?}");
+        assert_eq!(hits[0].id, "a1");
+    }
+
+    /// #220 slice 4: BM25 statistics stay STORE-WIDE. Two eligible (session A) chunks have their
+    /// ranking flipped by out-of-scope (session B) chunks via the global `avgdl`; a subset-local
+    /// index (the bug) would hide those docs and rank A1 first. This is the discriminator that
+    /// fails if the index is built over the filtered candidates instead of the whole store.
+    #[test]
+    fn scoped_search_keeps_bm25_stats_store_wide() {
+        let d = tmpdir("scope-stats");
+        let long_a2 = format!("apple apple {}", "w ".repeat(18).trim()); // tf(apple)=2, len=20
+        let mut s = open_vector_store(&d);
+        add_chunk(&mut s, mk_session("A1", "apple x", "A")).unwrap(); // tf(apple)=1, len=2
+        add_chunk(&mut s, mk_session("A2", &long_a2, "A")).unwrap();
+        // Many long out-of-scope (session B) chunks, none containing "apple": they move the
+        // store-wide avgdl — which the candidate filter must NOT hide.
+        for i in 0..10 {
+            add_chunk(&mut s, mk_session(&format!("B{i}"), &"f ".repeat(300).trim(), "B")).unwrap();
+        }
+        let scoped = search_scoped(&s, None, "apple", 2, |c| session_of(c) == Some("A"));
+        assert_eq!(scoped.len(), 2);
+        assert_eq!(
+            scoped[0].id, "A2",
+            "with store-wide stats A2 (long, high tf) outranks A1: {scoped:?}"
+        );
+
+        // Control: statistics over ONLY the eligible docs rank A1 first — so A2-first above proves
+        // the stats are store-wide, not subset-local.
+        let mut only = open_vector_store(tmpdir("scope-stats-only"));
+        add_chunk(&mut only, mk_session("A1", "apple x", "A")).unwrap();
+        add_chunk(&mut only, mk_session("A2", &long_a2, "A")).unwrap();
+        let local = search_scoped(&only, None, "apple", 2, |_| true);
+        assert_eq!(
+            local[0].id, "A1",
+            "the subset-local ranking would put A1 first: {local:?}"
+        );
     }
 }
