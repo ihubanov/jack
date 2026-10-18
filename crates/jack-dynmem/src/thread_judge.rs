@@ -247,7 +247,9 @@ impl JudgeTransport for LiveTransport {
         timeout_ms: u64,
     ) -> Option<BTreeMap<String, f64>> {
         let rt = self.rt.as_ref()?;
-        rt.block_on(crate::judge::judge_yes_no(context, checks, &self.cfg, effort, timeout_ms))
+        rt.block_on(crate::judge::judge_yes_no(
+            context, checks, &self.cfg, effort, timeout_ms,
+        ))
     }
 }
 
@@ -382,7 +384,10 @@ mod tests {
         let mut st = ThreadState::new(true);
         let up = st.observe_turn("t1", "build the table", &j);
         assert_eq!(up, ThreadUpdate::Noop, "fail-open: no pin, no error");
-        assert!(st.pins().is_empty(), "state unchanged on an unreachable judge");
+        assert!(
+            st.pins().is_empty(),
+            "state unchanged on an unreachable judge"
+        );
     }
 
     #[test]
