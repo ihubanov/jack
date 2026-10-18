@@ -42,7 +42,8 @@ pub use agent::{
     JACK_SYSTEM_PROMPT,
 };
 pub use agents::{
-    agent_tool_definition, subagent_definition, subagent_system_prompt, subagent_trailer,
+    agent_tool_definition, subagent_definition, subagent_own_prompt, subagent_system_prompt,
+    subagent_trailer,
     AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory, Isolation,
     ModelChoice, PermissionMode, SubagentDefinition, SubagentRunner, SubagentSpawner, SubagentSpec,
     SubagentSpecError, ToolAllowlist, EXPLORE_SUBAGENT_PROMPT, FALLBACK_SUBAGENT_PROMPT,

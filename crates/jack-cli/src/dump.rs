@@ -697,7 +697,9 @@ pub fn dump_agents(json_out: bool) -> ExitCode {
                     jack_core::ModelChoice::Named(m) => m.to_string(),
                 },
                 "own_prompt": d.system.is_some(),
-                "system": d.system.unwrap_or(jack_core::FALLBACK_SUBAGENT_PROMPT),
+                // The RENDERED prompt (voice rename applied), not the raw document fence — the
+                // scrub stand-in must not reach this shipped surface (#230 supervisor ruling).
+                "system": jack_core::subagent_own_prompt(Some(t)),
             })
         })
         .collect();
