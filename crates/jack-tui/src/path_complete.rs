@@ -15,7 +15,9 @@ use std::path::Path;
 /// is a slash command or ordinary prose, so the file source contributes nothing.
 #[must_use]
 pub fn path_token(input: &str) -> Option<&str> {
-    let tok = input.rsplit_once(char::is_whitespace).map_or(input, |(_, t)| t);
+    let tok = input
+        .rsplit_once(char::is_whitespace)
+        .map_or(input, |(_, t)| t);
     if tok.is_empty() {
         return None;
     }
@@ -131,7 +133,9 @@ mod tests {
 
         // A dotfile is only offered when the fragment itself starts with a dot.
         assert_eq!(path_matches("@.h", &dir), vec!["@.hidden".to_string()]);
-        assert!(path_matches("@st", &dir).iter().all(|m| !m.contains("hidden")));
+        assert!(path_matches("@st", &dir)
+            .iter()
+            .all(|m| !m.contains("hidden")));
 
         // Listing INSIDE a directory keeps the `@dir/` prefix (and adds the entries within).
         let inside = path_matches("@scripts/", &dir);

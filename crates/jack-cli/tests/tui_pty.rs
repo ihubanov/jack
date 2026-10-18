@@ -2592,7 +2592,6 @@ fn gate37_path_token_opens_the_dropdown_and_tab_completes_a_directory() {
         sess.composer_row()
     );
 }
-}
 
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
