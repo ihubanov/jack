@@ -203,7 +203,7 @@ case "${1:-}" in
   --self-test) do_self_test ;;
   --list)      MODE=list; shift ;;
   --history)   MODE=history; HISTORY="${2:?--history needs a repo}"; shift 2; REV="${1:-}"; shift || true ;;
-  ""|--help|-h)
+  --help|-h)
     echo "usage: ops/publish-voice-gate.sh [tree]" >&2
     echo "       ops/publish-voice-gate.sh --history <repo> [rev]" >&2
     echo "       ops/publish-voice-gate.sh --list [tree]" >&2
