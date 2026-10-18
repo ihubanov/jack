@@ -30,6 +30,9 @@
 mod agent;
 // The prompt ASSEMBLER (P-01/P-02/P-13): ordered named sections + the static/dynamic cache boundary.
 pub mod agents;
+// The dynmem fold's live wiring (#220 slice 2): the request-side recall source the CLI arms the
+// agent with. The fold policy itself lives in `jack-dynmem`.
+pub mod dynmem;
 pub mod prompt;
 pub mod session;
 mod stop;

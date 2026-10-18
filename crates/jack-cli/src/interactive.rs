@@ -387,6 +387,9 @@ pub async fn run_interactive(
     // #167: the resolved `--effort` level (default `high`) rides to the provider as
     // `output_config.effort` on the interactive path too — same value the TUI could read back.
     agent_config.effort = Some(effort.to_string());
+    // #220: the lead is the session's MAIN thread; the fold's per-thread caches key to it. The one
+    // `Agent` is reused across turns, so the stable prefix survives between folds within a session.
+    agent_config.session_id = Some(plan.id.clone());
     // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
     // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
     // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
@@ -439,7 +442,9 @@ pub async fn run_interactive(
             agent_config,
         )
         .with_tools(tools, runner)
-        .with_background_reports(channel),
+        .with_background_reports(channel)
+        // #220 slice 2: arm the fold with the transcript-tier recall (fail-open until memory exists).
+        .with_dynmem(jack_core::dynmem::store_recall(&config_home)),
     );
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.

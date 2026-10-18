@@ -31,6 +31,10 @@ use jack_provider::{
     ToolDefinition,
 };
 
+/// A process-unique sequence for minting sub-agent ids (#220). Each child gets its own id so a
+/// sub-agent thread is never confused with the main thread (which shares the session id).
+static SUBAGENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A child [`Provider`] that shares the lead's one live wire.
 ///
 /// `AnthropicWire` is not `Clone` (it owns its transport), so the whole session — the lead and
@@ -159,6 +163,13 @@ impl ChildAgentFactory for ChildFactory {
         if let Some(model) = &spec.model {
             config.model = model.clone();
         }
+        // #220 thread guard: the child shares the lead's session id but is NOT the main thread — give
+        // it its own agent id so the dynmem fold refuses it by construction (it must never fold, or
+        // clobber the main thread's cue/prefix caches, with its own task prompt as the "cue").
+        config.agent_id = Some(format!(
+            "subagent-{}",
+            SUBAGENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         // P-21: a sub-agent runs on its OWN prompt, not the lead's. `self.config.clone()` above
         // carries the lead's `system`, so replace it with the definition's prompt + the P-22
         // trailer. This is the wiring that makes every sub-agent discipline reachable.

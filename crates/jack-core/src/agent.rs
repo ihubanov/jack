@@ -68,6 +68,15 @@ pub struct AgentConfig {
     /// sends no `output_config` (Jack's neutral default). The CLI resolves `--effort` (default
     /// `high`) and sets this so the provider layer carries it on the wire.
     pub effort: Option<String>,
+    /// The session id this agent's **thread** belongs to (#220). Set by the caller to the session's
+    /// UUID so the dynmem fold can key its per-thread caches ([`jack_dynmem::ThreadKey`]). `None`
+    /// (the default) disables the fold entirely.
+    pub session_id: Option<String>,
+    /// The agent id when this agent runs as a **sub-agent** on a thread that shares its session id
+    /// with the lead (#220). `None` is the user-facing **main** thread. A non-main thread never
+    /// folds and never touches the main thread's caches — [`jack_dynmem::ThreadKey::is_main`] is
+    /// the guard, so a sub-agent can never pin its task prompt as the user's or clobber the cache.
+    pub agent_id: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -79,6 +88,8 @@ impl Default for AgentConfig {
             max_tokens: 4096,
             stream: true,
             effort: None,
+            session_id: None,
+            agent_id: None,
         }
     }
 }
@@ -468,6 +479,13 @@ pub struct Agent {
     runner: Box<dyn ToolRunner>,
     reports: Option<NotificationChannel>,
     report_fold: ReportFold,
+    /// #220: the dynmem fold's recall source (the transcript tier). `None` until [`Self::with_dynmem`]
+    /// arms it, which keeps every request byte-identical to today (fail-open, invariant 3).
+    recall: Option<Box<dyn jack_dynmem::RecallDeps + Send + Sync>>,
+    /// #220: the per-thread fold cache (stable prefix + cue), shared across the turns of one
+    /// `Agent` so the prefix the second fold prepends is the one the first fold stored, verbatim.
+    /// Interior-mutable because the fold runs on `&self` (a turn borrows the agent, does not own it).
+    fold_cache: Mutex<jack_dynmem::FoldCache<Message>>,
 }
 
 impl Agent {
@@ -480,7 +498,26 @@ impl Agent {
             runner: Box::new(NoToolRunner),
             reports: None,
             report_fold: ReportFold::default(),
+            recall: None,
+            fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
         }
+    }
+
+    /// Arm the **dynmem fold** (#220, slice 2) with a recall source.
+    ///
+    /// Once armed, [`Self::stream_turn`] shapes the *request* history through the fold: when the
+    /// live transcript exceeds [`jack_dynmem::DEFAULT_BUDGET`] tokens, the evicted `older` history is
+    /// replaced by a **stable recalled-memory attachment** and a bounded verbatim tail, so the sent
+    /// request stops growing monotonically. The **persistent transcript is never destroyed** — the
+    /// live `messages` vector stays full, which is exactly what lets the cue (the user's own prompt)
+    /// survive every fold.
+    ///
+    /// The thread is taken from [`AgentConfig::session_id`] / [`AgentConfig::agent_id`]; a sub-agent
+    /// (shared session id, its own agent id) is refused by construction, and no session id means the
+    /// fold is inert.
+    pub fn with_dynmem(mut self, recall: Box<dyn jack_dynmem::RecallDeps + Send + Sync>) -> Self {
+        self.recall = Some(recall);
+        self
     }
 
     /// Advertise `tools` to the model and run them through `runner`.
@@ -598,6 +635,10 @@ impl Agent {
                 role: Role::Assistant,
                 content: turn.blocks.clone(),
             });
+            // #220 end-of-iteration seam: keep the per-thread cue fed from the LIVE transcript, so
+            // the cache holds the last text-bearing user turn (the user's prompt) even on turns that
+            // did not fold. It is the fold's fallback cue.
+            self.record_cue(&messages);
 
             let calls = tool_calls(&turn.blocks);
             if !calls.is_empty() {
@@ -627,6 +668,9 @@ impl Agent {
                     role: Role::User,
                     content: results,
                 });
+                // #220: the tool-result turn is a text-less user turn; re-resolve so the cue stays
+                // the last TEXT-bearing user turn, not this tool traffic.
+                self.record_cue(&messages);
                 continue;
             }
 
@@ -649,7 +693,9 @@ impl Agent {
         let request = Request {
             model: self.config.model.clone(),
             system: self.config.system.clone(),
-            messages: messages.to_vec(),
+            // #220 request-assembly seam: the fold shapes the REQUEST only. `messages` (the live
+            // transcript) is untouched, so the cue — and the session — survive the fold.
+            messages: self.request_messages(messages),
             tools: self.tools.clone(),
             max_tokens: self.config.max_tokens,
             stream: streamed,
@@ -658,6 +704,95 @@ impl Agent {
             top_logprobs: None,
         };
         drive(self.provider.stream(request)?, observer).await
+    }
+
+    /// The thread this agent's fold is keyed to (#220), or `None` when no session id is configured
+    /// (fold inert). Session id + agent id together, never session id alone: multi-agent sub-agents
+    /// and hooks share a session id and must be told apart.
+    fn thread_key(&self) -> Option<jack_dynmem::ThreadKey> {
+        let session = self.config.session_id.as_deref()?;
+        Some(match self.config.agent_id.as_deref() {
+            None => jack_dynmem::ThreadKey::main(session),
+            Some(agent) => jack_dynmem::ThreadKey::sub_agent(session, agent),
+        })
+    }
+
+    /// The **main** thread this agent may fold/cache under, or `None` for a sub-agent (a non-main
+    /// thread is refused by construction — [`jack_dynmem::ThreadKey::is_main`]).
+    fn main_thread(&self) -> Option<jack_dynmem::ThreadKey> {
+        let thread = self.thread_key()?;
+        thread.is_main().then_some(thread)
+    }
+
+    /// Shape the history fed to the provider (#220). Returns the transcript unchanged unless the
+    /// fold is armed, the thread is main, the history is above budget, a cue resolves, and recall
+    /// yields a non-empty attachment — any miss keeps the full history (fail-open, invariant 3).
+    fn request_messages(&self, messages: &[Message]) -> Vec<Message> {
+        let Some(recall) = self.recall.as_ref() else {
+            return messages.to_vec();
+        };
+        let Some(thread) = self.main_thread() else {
+            return messages.to_vec();
+        };
+        let tokens = history_tokens(messages);
+        if !jack_dynmem::should_virtualize(tokens, jack_dynmem::DEFAULT_BUDGET) {
+            return messages.to_vec();
+        }
+        let mut cache = self.fold_cache.lock().expect("dynmem fold cache poisoned");
+        // Cue resolution on the LIVE transcript: the last text-bearing user turn (the user's own
+        // prompt), falling back to the cached cue only when the tail carries none.
+        let cue = jack_dynmem::resolve_cue(messages, &thread, &mut cache);
+        if cue.is_empty() {
+            return messages.to_vec();
+        }
+        // Build the recalled-memory attachment only on the FIRST fold: a cached stable prefix is
+        // reused verbatim, so the request prefix stays prompt-cache-hot between folds.
+        let prefix = if cache.stable_prefix(&thread).is_some() {
+            None
+        } else {
+            let deps: &dyn jack_dynmem::RecallDeps = &**recall;
+            let items = jack_dynmem::recall_for_request(
+                &cue,
+                deps,
+                jack_dynmem::RecallOptions::default(),
+            );
+            if items.is_empty() {
+                None
+            } else {
+                Some(attachment_message(&items))
+            }
+        };
+        match jack_dynmem::fold_history(
+            &thread,
+            messages,
+            tokens,
+            jack_dynmem::DEFAULT_BUDGET,
+            jack_dynmem::DEFAULT_TAIL,
+            prefix,
+            &mut cache,
+        ) {
+            jack_dynmem::FoldOutcome::Folded { prefix, tail } => {
+                let mut out = Vec::with_capacity(tail.len() + 1);
+                out.push(prefix);
+                out.extend(tail);
+                out
+            }
+            // Unchanged / Refused: send the full history (fail-open).
+            _ => messages.to_vec(),
+        }
+    }
+
+    /// #220 end-of-iteration seam: refresh the per-thread cue cache from the live transcript. No-op
+    /// when the fold is not armed or this is a sub-agent thread.
+    fn record_cue(&self, messages: &[Message]) {
+        if self.recall.is_none() {
+            return;
+        }
+        let Some(thread) = self.main_thread() else {
+            return;
+        };
+        let mut cache = self.fold_cache.lock().expect("dynmem fold cache poisoned");
+        let _ = jack_dynmem::resolve_cue(messages, &thread, &mut cache);
     }
 
     /// Decide why a tool-free turn ends the loop (plan §3).
@@ -751,6 +886,32 @@ async fn drive(
         }
     }
     Ok(assembler.finish())
+}
+
+/// Estimate the tokens of a message history with the `jack-context` ruler (spec §15.6) — the fold's
+/// trigger measurement. jack-core wires the estimator; it does not re-implement token counting.
+fn history_tokens(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|message| jack_context::estimate_tokens(&message.content))
+        .sum::<u64>() as usize
+}
+
+/// Render a non-empty recall list as the fold's **stable prefix** — a synthetic user-role
+/// attachment, prepended verbatim to the bounded tail so the model sees the recalled memory without
+/// the evicted `older` history. User-role so the folded request still begins on a user turn.
+fn attachment_message(items: &[jack_dynmem::RecalledItem]) -> Message {
+    let mut text = String::from("<recalled-memory>\n");
+    for item in items {
+        text.push_str("- ");
+        text.push_str(&item.text);
+        text.push('\n');
+    }
+    text.push_str("</recalled-memory>");
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text }],
+    }
 }
 
 /// Extract `(id, name, input)` for every tool call in the turn, in order.
@@ -1430,5 +1591,244 @@ mod tests {
             "no report seam => no injected turn"
         );
         assert_eq!(requests[0].messages[0].role, Role::User);
+    }
+
+    /// #220 slice 2 — THE BEHAVIOURAL GATE. The fold is wired into the live request path, so a
+    /// session that grows well past the budget must see its **sent** request stop climbing: the
+    /// request is folded behind a stable attachment while the transcript (never destroyed) keeps
+    /// growing.
+    ///
+    /// This measures the actual `Request.messages` the loop hands the provider each turn (via the
+    /// recording stub) — not a seam call. It CANNOT pass with the fold unwired (the sent series
+    /// would then be the transcript, monotone climbing) and it CANNOT pass if the prefix were
+    /// rebuilt each fold (the assertion pins one identical attachment, reused verbatim).
+    #[tokio::test]
+    async fn the_fold_bounds_the_sent_request_as_the_transcript_grows() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
+
+        struct FixedRecall(&'static str);
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: self.0.into(),
+                    source: RecallSource::Transcript,
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        // Each turn requests a tool with a UNIQUE id (tool-pair safety matches by id), so the
+        // transcript grows by one assistant tool_use + one fat tool result per turn.
+        const TURNS: u32 = 48;
+        let big = "x".repeat(2_400); // ~600 estimated tokens per tool result
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for turn in 0..TURNS {
+            provider = provider.with_script(vec![
+                Event::ToolCallDelta {
+                    id: format!("c{turn}"),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]);
+        }
+        let provider = SharedStub::new(provider);
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: TURNS,
+                session_id: Some("sess-220".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning(big)),
+        )
+        .with_dynmem(Box::new(FixedRecall("the recalled memory text")));
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "fold this long session".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        // The transcript is NOT destroyed: every turn accumulated onto it.
+        assert_eq!(result.messages.len(), 1 + (TURNS as usize) * 2);
+        let transcript = history_tokens(&result.messages);
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), TURNS as usize);
+
+        let is_folded = |req: &jack_provider::Request| {
+            req.messages.first().is_some_and(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            })
+        };
+        let sent: Vec<usize> = requests
+            .iter()
+            .map(|r| history_tokens(&r.messages))
+            .collect();
+        let mut folded: Vec<usize> = Vec::new();
+        let mut folded_idx: Vec<usize> = Vec::new();
+        for (i, req) in requests.iter().enumerate() {
+            if is_folded(req) {
+                folded.push(sent[i]);
+                folded_idx.push(i);
+            }
+        }
+
+        assert!(
+            transcript > jack_dynmem::DEFAULT_BUDGET,
+            "the transcript must grow past the budget for the fold to be exercised (got {transcript})"
+        );
+        assert!(
+            folded.len() >= 2,
+            "the fold must engage at least twice (folds={}, sent={sent:?})",
+            folded.len()
+        );
+        // BOUNDED, not monotone: every folded request stays under the trigger budget even though the
+        // transcript has grown well past it.
+        assert!(
+            folded.iter().all(|t| *t <= jack_dynmem::DEFAULT_BUDGET),
+            "post-fold requests must stay bounded (max={:?}, budget={})",
+            folded.iter().max(),
+            jack_dynmem::DEFAULT_BUDGET
+        );
+        // The last sent request is folded far below the full transcript it came from.
+        let last = *sent.last().unwrap();
+        assert!(
+            last * 2 < transcript,
+            "the last request ({last}) must be far below the transcript ({transcript})"
+        );
+        // The stable prefix is reused VERBATIM between folds: one identical attachment throughout.
+        let first_attachment = requests[folded_idx[0]].messages[0].clone();
+        for &i in &folded_idx {
+            assert_eq!(
+                requests[i].messages[0], first_attachment,
+                "the stable prefix must be reused verbatim, not rebuilt"
+            );
+        }
+    }
+
+    /// #220 — the thread guard, measured on the live loop: an agent whose config marks it a
+    /// **sub-agent** (a session id AND an agent id) never folds, even with recall armed — its
+    /// request is the full transcript, byte-identical to an unwired run. This is the property the
+    /// issue calls out: a sub-agent must not fold or touch the main thread's caches.
+    #[tokio::test]
+    async fn a_subagent_thread_never_folds_even_with_recall_armed() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
+
+        struct FixedRecall;
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: "recalled".into(),
+                    source: RecallSource::Transcript,
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        const TURNS: u32 = 2;
+        let big = "x".repeat(80_000); // one fat result blows well past the budget (non-vacuous)
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for turn in 0..TURNS {
+            provider = provider.with_script(vec![
+                Event::ToolCallDelta {
+                    id: format!("c{turn}"),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]);
+        }
+        let provider = SharedStub::new(provider);
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: TURNS,
+                session_id: Some("sess-shared".into()),
+                agent_id: Some("agent-7".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning(big)),
+        )
+        .with_dynmem(Box::new(FixedRecall));
+
+        agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "sub-agent task".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        // No request was folded: every sent message count equals the live transcript's.
+        let requests = provider.requests();
+        assert!(!requests.is_empty());
+        let last = requests.last().unwrap();
+        assert!(
+            last.messages
+                .first()
+                .is_none_or(|m| m.content.iter().all(|b| match b {
+                    ContentBlock::Text { text } => !text.contains("<recalled-memory>"),
+                    _ => true,
+                })),
+            "a sub-agent thread must never fold (the fold would prepend the attachment)"
+        );
+        // The sub-agent's request carries the full history it was given, unfolded: turn 2 sees the
+        // initial user turn plus turn 1's assistant + tool result, and the transcript is by then
+        // well past the budget (so a main thread WOULD have folded here — see the gate above).
+        assert_eq!(
+            last.messages.len(),
+            1 + (TURNS as usize - 1) * 2,
+            "a non-main thread sends its history unchanged"
+        );
+        assert!(
+            history_tokens(&last.messages) > jack_dynmem::DEFAULT_BUDGET,
+            "the sub-agent's history is past the budget, so 'no fold' is the guard, not a small history"
+        );
     }
 }
