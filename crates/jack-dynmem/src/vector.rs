@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::embed::cosine;
 use crate::hybrid::{
-    bm25_scores, build_index, ranks_desc, rrf_fuse_scores, BM25_B, BM25_K1, RRF_K0,
+    bm25_scores, build_index, order_desc, rrf_fuse_scores, BM25_B, BM25_K1, RRF_K0,
 };
 
 /// One stored transcript chunk.
@@ -150,7 +150,9 @@ pub fn search_scoped<'a>(
             rrf_fuse_scores(&dense, &sparse, RRF_K0)
         }
         // The degradation path: no embedding ⇒ rank by the sparse (token-overlap) signal.
-        None => ranks_desc(&sparse),
+        // A best-first *index order* over the candidates — `order_desc`, NOT `ranks_desc`, which
+        // returns the inverse (rank-per-index) and would scramble the result (#240).
+        None => order_desc(&sparse),
     };
     order
         .into_iter()
@@ -233,6 +235,26 @@ mod tests {
         assert_eq!(
             hits[0].id, "tabs",
             "the lexically matching chunk wins on the sparse signal"
+        );
+    }
+
+    /// #240: the no-embedding (degraded) path must return chunks **best-first**, not scrambled.
+    /// At `n >= 3` the rank-per-index inverse diverges from the best-first order, so a store whose
+    /// insertion order is not score-sorted exposes the old bug (`ranks_desc` used as indices).
+    #[test]
+    fn no_embedding_search_orders_chunks_best_first() {
+        let d = tmpdir("degrade-order");
+        let mut s = open_vector_store(&d);
+        // Deliberately un-sorted: the weakest chunk is added first, the strongest second.
+        add_chunk(&mut s, mk("noise", "weather forecast", vec![])).unwrap();
+        add_chunk(&mut s, mk("heavy", "tabs tabs tabs x", vec![])).unwrap();
+        add_chunk(&mut s, mk("light", "tabs x x x", vec![])).unwrap();
+        let hits = search(&s, None, "tabs", 3);
+        let ids: Vec<&str> = hits.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["heavy", "light", "noise"],
+            "the degraded recall path must rank best-first, not by rank-as-index (#240)"
         );
     }
 

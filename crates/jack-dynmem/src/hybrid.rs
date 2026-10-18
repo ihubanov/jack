@@ -113,15 +113,25 @@ pub fn bm25_scores(query: &str, ix: &Bm25Index, k1: f64, b: f64) -> Vec<f64> {
     scores
 }
 
-/// Ranks (0 best) for `scores`, higher score first. Stable on ties.
+/// Indices of `scores` in descending order, higher score first. Stable on ties.
 #[must_use]
-pub fn ranks_desc(scores: &[f64]) -> Vec<usize> {
+pub fn order_desc(scores: &[f64]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..scores.len()).collect();
     order.sort_by(|&a, &b| {
         scores[b]
             .partial_cmp(&scores[a])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    order
+}
+
+/// Ranks (0 best) for `scores`, higher score first. Stable on ties.
+///
+/// The **inverse permutation** of [`order_desc`]: `r[i]` is the rank of element `i`. Do not use
+/// this where a best-first *index order* is wanted — that is `order_desc`.
+#[must_use]
+pub fn ranks_desc(scores: &[f64]) -> Vec<usize> {
+    let order = order_desc(scores);
     let mut r = vec![0usize; scores.len()];
     for (rank, &idx) in order.iter().enumerate() {
         r[idx] = rank;
