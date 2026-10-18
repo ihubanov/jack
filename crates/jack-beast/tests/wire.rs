@@ -88,6 +88,7 @@ fn config(endpoint: String) -> HttpSageConfig {
     HttpSageConfig {
         endpoint: endpoint.clone(),
         embed_endpoint: endpoint,
+        embedder_configured: true,
         agent_seed: vec![7u8; 32],
         embedding_provider: "openai-compatible:test:3".into(),
         min_confidence: 0.7,
@@ -216,6 +217,54 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
         RecallOutcome::from_envelope(envelope).status(),
         jack_beast::RecallStatus::Withheld
     );
+}
+
+/// #226: the envelope's mode fields must be able to say "no". With **no embedder configured**
+/// (`JACK_EMBED_URL` unset) recall is keyword-only and the report says so; with one configured the
+/// same round-trip reports semantic. Proven by driving the real transport both ways — the previous
+/// hardcoded `false`/`"semantic_only"` made a skipped embedder read identically to a working one
+/// (the #217 defect class).
+#[test]
+fn no_configured_embedder_is_reported_as_keyword_only() {
+    // A config whose embedder-configured flag is the only difference between the two runs.
+    fn with_embedder(endpoint: String, configured: bool) -> HttpSageConfig {
+        let mut c = config(endpoint);
+        c.embedder_configured = configured;
+        c
+    }
+    // A node that answers both steps, so the recall completes and we observe the *mode* fields.
+    fn node() -> String {
+        spawn_mock(vec![
+            Route {
+                path: "/v1/embed",
+                status: 200,
+                body: EMBED_OK,
+            },
+            Route {
+                path: "/v1/memory/query",
+                status: 200,
+                body: r#"{"results":[],"total_count":0,"filtered":{"by":["confidence_floor"],"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
+            },
+        ])
+    }
+    let envelope_for = |configured: bool| -> jack_beast::RecallEnvelope {
+        let transport = HttpSageTransport::new(with_embedder(node(), configured)).unwrap();
+        serde_json::from_value(call(&transport, "q").unwrap()).unwrap()
+    };
+
+    let degraded = envelope_for(false);
+    assert!(
+        degraded.semantic_degraded,
+        "no embedder configured must report semantic_degraded=true"
+    );
+    assert_eq!(degraded.recall_mode, "keyword_only");
+
+    let semantic = envelope_for(true);
+    assert!(
+        !semantic.semantic_degraded,
+        "a configured embedder must NOT report degradation"
+    );
+    assert_eq!(semantic.recall_mode, "semantic_only");
 }
 
 #[test]

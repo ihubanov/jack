@@ -92,6 +92,12 @@ pub const DEFAULT_UNGROUNDED_CONFIDENCE: f64 = 0.8;
 pub const EMBED_URL_ENV: &str = "JACK_EMBED_URL";
 /// The node-side embedding endpoint env (named in embedding failures, #109).
 pub const EMBEDDING_BASE_ENV: &str = "SAGE_EMBEDDING_BASE_URL";
+/// The `recall_mode` reported when the client reached a real embedder (#226). The observed value.
+pub const RECALL_MODE_SEMANTIC: &str = "semantic_only";
+/// The `recall_mode` reported when **no** embedder is configured, so recall is keyword-only
+/// (#226). The spec's `recall_mode` enum is OPEN (§7); this is the honest "no" — the report is
+/// able to say recall is degraded rather than always claiming `semantic_only`.
+pub const RECALL_MODE_KEYWORD: &str = "keyword_only";
 /// The observed agent-key env (the reference's explicit override).
 pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
 
@@ -351,10 +357,22 @@ impl WireQueryResponse {
     /// | `filtered.hidden_by_confidence_floor` | `hidden_by_confidence_floor` |
     /// | `initial_confidence`, `committed_at` | **dropped** |
     /// | — | `filter_note`, `recall_mode`, `semantic_degraded` **synthesised** |
+    ///
+    /// `semantic_degraded`/`recall_mode` are **not** hardcoded "semantic". They are derived from
+    /// whether the transport actually has an embedder ([`HttpSageConfig::semantic_degraded`]), so a
+    /// keyword-only install reports keyword-only — the report can say "no" (#226, the #217 defect
+    /// class: a skipped gate and a passing gate must not read identically).
     #[must_use]
-    pub fn into_envelope(self) -> RecallEnvelope {
+    pub fn into_envelope(self, semantic_degraded: bool) -> RecallEnvelope {
         let hidden = self.filtered.hidden_by_confidence_floor;
         let floor = self.filtered.confidence_floor;
+        // Synthesised client-side (not sent by the node); `semantic_only` is the observed value
+        // when an embedder is wired, `keyword_only` is the honest report when none is.
+        let recall_mode = if semantic_degraded {
+            RECALL_MODE_KEYWORD
+        } else {
+            RECALL_MODE_SEMANTIC
+        };
         RecallEnvelope {
             memories: self
                 .results
@@ -365,9 +383,8 @@ impl WireQueryResponse {
             confidence_floor: floor,
             hidden_by_confidence_floor: hidden,
             filter_note: synthesise_filter_note(hidden, floor),
-            // Synthesised client-side (not sent by the node); observed value `semantic_only`.
-            recall_mode: "semantic_only".to_string(),
-            semantic_degraded: false,
+            recall_mode: recall_mode.to_string(),
+            semantic_degraded,
         }
     }
 }
@@ -405,6 +422,14 @@ pub struct HttpSageConfig {
     pub endpoint: String,
     /// The embed-endpoint base (`JACK_EMBED_URL`, defaulting to [`Self::endpoint`]).
     pub embed_endpoint: String,
+    /// Whether a **dedicated embedding endpoint** is configured (`JACK_EMBED_URL` set non-empty).
+    ///
+    /// This is the honesty signal for [`WireQueryResponse::into_envelope`] (#226): a fresh install
+    /// leaves `JACK_EMBED_URL` unset, so the embed step falls back to the node's own `/v1/embed`
+    /// with nothing behind it and recall is keyword-only. Retaining the *raw* env presence — rather
+    /// than inferring it from `embed_endpoint != endpoint` — keeps the signal unambiguous even when
+    /// an embedder is configured at the very same URL as the node.
+    pub embedder_configured: bool,
     /// The agent key seed.
     pub agent_seed: Vec<u8>,
     /// The `embedding_provider` triple sent on the query.
@@ -447,6 +472,11 @@ impl HttpSageConfig {
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim_end_matches('/').to_string())
             .unwrap_or_else(|| endpoint.clone());
+        // A dedicated embedder is "configured" when `JACK_EMBED_URL` is set non-empty. Retain the
+        // raw presence (not `embed_endpoint != endpoint`) so an embedder at the node's own URL
+        // still counts as configured — see the field docs (#226).
+        let embed_env = std::env::var(EMBED_URL_ENV).ok();
+        let embedder_configured = embed_env.is_some_and(|s| !s.trim().is_empty());
         let agent_seed = read_agent_seed()?;
         let embedding_provider = std::env::var("JACK_SAGE_EMBEDDING_PROVIDER")
             .ok()
@@ -461,6 +491,7 @@ impl HttpSageConfig {
         Ok(Some(Self {
             endpoint,
             embed_endpoint,
+            embedder_configured,
             agent_seed,
             embedding_provider,
             min_confidence: OBSERVED_MIN_CONFIDENCE,
@@ -469,6 +500,17 @@ impl HttpSageConfig {
             domain_tag,
             commit_on_remember: true,
         }))
+    }
+
+    /// Whether recall is **semantically degraded** (keyword-only): no dedicated embedder is
+    /// configured (see [`Self::embedder_configured`]).
+    ///
+    /// Fed to [`WireQueryResponse::into_envelope`] so the tool envelope's `semantic_degraded` /
+    /// `recall_mode` describe the mode recall actually ran in, rather than always claiming
+    /// `semantic_only` (#226).
+    #[must_use]
+    pub fn semantic_degraded(&self) -> bool {
+        !self.embedder_configured
     }
 }
 
@@ -804,7 +846,8 @@ impl SageTransport for HttpSageTransport {
                     })?;
                 let embedding = self.embed(&request.query)?;
                 let response = self.query(&request, embedding)?;
-                serde_json::to_value(response.into_envelope()).map_err(|e| SageError::Malformed {
+                let envelope = response.into_envelope(self.config.semantic_degraded());
+                serde_json::to_value(envelope).map_err(|e| SageError::Malformed {
                     tool: tool.to_string(),
                     detail: e.to_string(),
                 })
@@ -862,6 +905,7 @@ mod egress_tests {
         let config = HttpSageConfig {
             endpoint: endpoint.to_string(),
             embed_endpoint: endpoint.to_string(),
+            embedder_configured: true,
             agent_seed: vec![0u8; 32],
             embedding_provider: "openai-compatible:test:1536".into(),
             min_confidence: 0.0,
