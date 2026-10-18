@@ -77,11 +77,8 @@ mod tests {
 
     #[test]
     fn a_burst_of_deltas_for_one_turn_becomes_a_single_delta() {
-        let out = coalesce_stream_events(vec![
-            delta(1, "Hel"),
-            delta(1, "lo, "),
-            delta(1, "world"),
-        ]);
+        let out =
+            coalesce_stream_events(vec![delta(1, "Hel"), delta(1, "lo, "), delta(1, "world")]);
         assert_eq!(out.len(), 1, "the whole burst is one state update: {out:?}");
         assert_eq!(deltas(&out), vec![(1, "Hello, world".to_string())]);
     }
@@ -105,11 +102,7 @@ mod tests {
 
     #[test]
     fn a_non_delta_event_between_deltas_flushes_and_keeps_order() {
-        let out = coalesce_stream_events(vec![
-            delta(1, "before"),
-            done(1),
-            delta(1, "after"),
-        ]);
+        let out = coalesce_stream_events(vec![delta(1, "before"), done(1), delta(1, "after")]);
         // The middle event survives, and it separates the two runs.
         assert_eq!(out.len(), 3);
         assert!(matches!(out[0], UiEvent::AssistantTextDelta { .. }));
