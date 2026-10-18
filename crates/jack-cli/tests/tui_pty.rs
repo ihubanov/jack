@@ -1552,6 +1552,102 @@ fn gate18_a_continued_session_renders_its_history() {
     );
 }
 
+/// GATE 31 (#149) — a session resumed by **explicit id** (`--resume <id>`) renders its history,
+/// exactly as `--continue` does (GATE 18).
+///
+/// #149's own non-coverage flagged this: the issue is verified for `--continue` but "does not cover
+/// `--resume <id>` distinctly". Both reach the same loader (`plan.resume_from` → `store.resume` →
+/// `emit_messages`), but a later change could re-split the paths without GATE 18 noticing — this
+/// pins the explicit-id path the same way.
+///
+/// Driven under a real pty: turn 1 writes a persisted turn; turn 2 launches `--resume <id>` with the
+/// id read back from the config home, and the restored `you ▸`/`jack ▸` rows must render.
+#[test]
+fn gate31_a_resumed_session_renders_its_history() {
+    let _serial = pty_lock();
+    // A DEDICATED home: `temp_home()` is keyed by process id and SHARED across tests, so gate18's
+    // session would sit beside this one and `sole_session_id` could resume the wrong id.
+    let home = std::env::temp_dir().join(format!("jack-tui-pty-resume-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("scratch home (gate31)");
+    let base = serve_sse("PRIORREPLY_ZZZ");
+    // Turn 1: create the session and let it persist to `home`.
+    {
+        let sess = Session::start(&base, &home);
+        assert!(
+            sess.wait_until(|s| s.composer_row_index().is_some()),
+            "the composer never appeared (turn 1):\n{}",
+            sess.grid_text()
+        );
+        for b in b"PRIORMARK_123" {
+            sess.send(&[*b]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sess.send(b"\r");
+        assert!(
+            sess.wait_until(|s| s
+                .grid_text()
+                .contains(&format!("{ASSISTANT_LABEL}PRIORREPLY_ZZZ"))),
+            "turn 1's reply never rendered:\n{}",
+            sess.grid_text()
+        );
+        sess.quit(); // Ctrl-C ×2 → Quit (the session is already persisted); Drop kills the child
+    }
+    // Turn 2: --resume with the persisted id (read from the config home).
+    let id = sole_session_id(&home);
+    let sess = Session::start_with(&base, &home, &["--resume", id.as_str()]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared (turn 2):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("PRIORMARK_123")),
+        "the resumed USER turn did not render (#149):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{USER_LABEL}PRIORMARK_123"))),
+        "the resumed user turn is not attributed (#149):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains(&format!("{ASSISTANT_LABEL}PRIORREPLY_ZZZ"))),
+        "the resumed reply did not render (#149):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// The single persisted session id under `<home>/projects/<slug>/<id>.jsonl` — what `--resume`
+/// takes. Panics if none (a test bug, not a soft condition).
+fn sole_session_id(home: &std::path::Path) -> String {
+    for proj in std::fs::read_dir(home.join("projects"))
+        .expect("projects dir")
+        .flatten()
+    {
+        for entry in std::fs::read_dir(proj.path())
+            .expect("project dir")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                return path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .expect("session id is utf-8")
+                    .to_string();
+            }
+        }
+    }
+    panic!(
+        "no persisted session under {}",
+        home.join("projects").display()
+    );
+}
+
 /// The shared deadline (helper) behaves: a met condition returns true promptly, and an unmet one
 /// expires to FALSE on wall-clock — never a hang. #209.
 #[test]

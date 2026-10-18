@@ -74,9 +74,12 @@ timeout/exit semantics of the `/zzz` rejection (`docs/spec/tui/slash-commands.md
 
 ## Non-coverage (state honestly)
 
-- Does not cover `--resume <id>` distinctly (assumes the same path as `--continue`), nor `--fork-session`.
+- `--resume <id>` is assumed to share the `--continue` path; it is now gated separately
+  (`gate31`) so a future re-split of the two paths is caught. `--fork-session` is not covered.
 - Does not establish how much history *should* be shown — this shows **all** of it, which is the simplest rule consistent with `--continue`.
-- The #149 gate (`measure-resume.py` family / a pty harness driving `--continue` and asserting the prior `You:`/`Jack:` rows render) is **to follow** and will be shown RED-first.
+- The #149 gates are `crates/jack-cli/tests/tui_pty.rs::gate18_a_continued_session_renders_its_history`
+  (`--continue`) and `::gate31_a_resumed_session_renders_its_history` (`--resume <id>`) — both real
+  pty, asserting the restored `you ▸`/`jack ▸` rows render.
 
 | 2026-10-13 | **Init message: absent vs empty (#155.2).** Jack's `system/init` capability lists — `tools`, `mcp_servers`, `slash_commands`, `agents`, `skills`, `plugins` — are `Option`: `Some([...])` = present (possibly empty = configured, nothing loaded); `null` = **not implemented here**. The `-p`/stream-json emitter sets `tools` from the real tool set (Bash/Read/Write/Glob/Grep/WebFetch/TodoWrite/SendMessage) — the false `[]` it replaces — plus `mcp_servers` and `skills` (subsystems Jack ships); `slash_commands`, `agents`, `plugins` stay `null` because they are genuinely absent (no slash dispatch, #134; no plugin or agent subsystem, #155). The KEY SET and ORDER are unchanged from the reference capture | Jack's own representation decision layered on a shape that **mirrors the reference capture** (spec §4.1); no new reference behaviour is reproduced — the reference always emits arrays, so `null` is a deliberate Jack divergence recorded in `docs/spec/tui/stream-json.md §4.1`, not an observation | `docs/spec/tui/stream-json.md` §4.1; `JACK_REWRITE_PLAN.md` §6.4.1 (a structural check satisfied by an empty value is a claim, not a gate) | — (proven by a real `-p --output-format stream-json` run, not a unit test) |
 
