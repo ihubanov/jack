@@ -280,7 +280,7 @@ mod write;
 
 pub use bash::Bash;
 pub use edit::Edit;
-pub use file_history::{Checkpoint, ContentHash, FileHistory, FileVersion};
+pub use file_history::{Checkpoint, ContentHash, FileHistory, FileVersion, SessionHistory};
 pub use glob::Glob;
 #[cfg(feature = "grep-tool")]
 pub use grep::Grep;
@@ -297,13 +297,26 @@ pub use write::Write;
 /// [`Tool`] trait.
 #[must_use]
 pub fn default_set() -> ToolSet {
+    default_set_with_history(None)
+}
+
+/// The default built-in tool set, with [`Edit`]/[`Write`] additionally wired to `history` so every
+/// edit captures the file's pre-edit bytes for `/rewind` (#232).
+///
+/// `None` is the same unwired set [`default_set`] returns — `--dump-tools`, one-shot tool
+/// invocations and tests that never rewind a session. A live session passes `Some`, sharing one
+/// [`SessionHistory`] between the edit tools and its per-turn scan.
+#[must_use]
+pub fn default_set_with_history(history: Option<Arc<SessionHistory>>) -> ToolSet {
     let ledger = ledger::new_ledger();
     let mut set = ToolSet::new();
     set.register(Arc::new(Bash::new()));
     set.register(Arc::new(Read::new(ledger.clone())));
     set.register(Arc::new(Glob::new()));
-    set.register(Arc::new(Edit::new(ledger.clone())));
-    set.register(Arc::new(Write::new(ledger)));
+    set.register(Arc::new(
+        Edit::new(ledger.clone()).with_history(history.clone()),
+    ));
+    set.register(Arc::new(Write::new(ledger).with_history(history)));
     #[cfg(feature = "grep-tool")]
     set.register(Arc::new(Grep::new()));
     set.register(Arc::new(TodoWrite::new()));

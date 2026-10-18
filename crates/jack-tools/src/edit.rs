@@ -11,10 +11,12 @@
 //! open.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::file_history::SessionHistory;
 use crate::ledger::{self, ReadLedger};
 use crate::{Outcome, Tool, ToolContext};
 
@@ -24,13 +26,26 @@ const NOT_READ: &str =
 /// The `Edit` tool.
 pub struct Edit {
     ledger: ReadLedger,
+    /// The session's file-edit history, if this tool set is wired to one. When present, the file's
+    /// pre-edit bytes are captured before the write so `/rewind` can restore it (#232).
+    history: Option<Arc<SessionHistory>>,
 }
 
 impl Edit {
     /// A new `Edit` tool sharing the session read-ledger.
     #[must_use]
     pub fn new(ledger: ReadLedger) -> Self {
-        Self { ledger }
+        Self {
+            ledger,
+            history: None,
+        }
+    }
+
+    /// Attach the session file-edit history, so each edit snapshots the file's pre-edit bytes.
+    #[must_use]
+    pub fn with_history(mut self, history: Option<Arc<SessionHistory>>) -> Self {
+        self.history = history;
+        self
     }
 }
 
@@ -103,6 +118,11 @@ impl Tool for Edit {
         } else {
             original.replacen(old_string, new_string, 1)
         };
+        // #232: capture the pre-edit bytes for `/rewind` BEFORE the write. The file exists (it was
+        // just read), so the snapshot is `Some`; idempotent within the turn.
+        if let Some(history) = &self.history {
+            history.snapshot(&path, Some(original.as_bytes()));
+        }
         if let Err(err) = std::fs::write(&path, &updated) {
             return Outcome::error(format!("Edit: {file_path}: {err}"));
         }

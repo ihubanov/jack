@@ -174,8 +174,16 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         }
     }
 
+    // #232: open the user turn before the tools run (so each edit snapshots against it) and close
+    // it after, scanning for changes made outside the edit tools.
+    let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
     match prep.agent.run(messages).await {
         Ok(result) => {
+            if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
+                if let Err(err) = h.end_turn(turn) {
+                    eprintln!("error: file-history: {err}");
+                }
+            }
             if let Some(session) = prep.session.as_mut() {
                 for message in &result.messages[initial_len..] {
                     if let Err(err) = session.record_message(message) {
@@ -384,8 +392,16 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         }
 
         let started = Instant::now();
+        // #232: open the user turn before the tools run and close it after, scanning for changes
+        // made outside the edit tools (a shell `sed`, `git checkout`) between checkpoints.
+        let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
         match prep.agent.run(messages).await {
             Ok(result) => {
+                if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
+                    if let Err(err) = h.end_turn(turn) {
+                        eprintln!("error: file-history: {err}");
+                    }
+                }
                 if let Some(session) = prep.session.as_mut() {
                     for message in &result.messages[initial_len..] {
                         if let Err(err) = session.record_message(message) {
@@ -451,6 +467,10 @@ struct Prepared {
     model: String,
     session_id: String,
     tool_names: Vec<String>,
+    /// This session's file-edit history (#232), shared with the `Edit`/`Write` tools (each edit
+    /// snapshots the file's pre-edit bytes) and closed once per user turn by the driver, which
+    /// scans for changes the tools did not make. `None` when the store could not be opened.
+    history: Option<Arc<jack_tools::SessionHistory>>,
     /// This session's peering identity, set once the inbox binds (run_held); read by the
     /// outbound `SendMessage to:"uds:…"` transport.
     peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>>,
@@ -494,10 +514,18 @@ async fn prepare(
         .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
     let config_home = store.home().to_path_buf();
 
+    // #232: one session-scoped file-edit history, shared by the `Edit`/`Write` tools (each edits
+    // snapshots the file's pre-edit bytes) and this turn loop (which scans for external changes at
+    // each turn's end). Best-effort: an unopenable store just means no rewind for this session.
+    let file_history =
+        jack_tools::SessionHistory::open(config_home.join("file-history").join(&plan.id))
+            .ok()
+            .map(Arc::new);
+
     // The real built-in tools, gated by the permission engine before they run. The SAGE
     // `remember_fact` record tool (#103) joins them, so the model can stage a fact and the
     // observed staging result appears in the transcript.
-    let mut set = jack_tools::default_set();
+    let mut set = jack_tools::default_set_with_history(file_history.clone());
     crate::sage::register(&mut set);
     // #164: `--disallowed-tools` REMOVES the named bare tools (unknown names ignored; a scoped
     // `Bash(git:*)` entry does not remove). Applied before the set is advertised or dispatched.
@@ -638,6 +666,7 @@ async fn prepare(
         model,
         session_id: plan.id.clone(),
         tool_names,
+        history: file_history,
         peer_identity,
     })
 }
