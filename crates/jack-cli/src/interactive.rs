@@ -33,6 +33,7 @@
 //! The launch is Jack's own wiring; the interactive behaviors it targets are reproduced only
 //! from `docs/spec/tui/interactive.md`. No reference source is read.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -49,6 +50,61 @@ use serde_json::Value;
 /// How long two `Ctrl-C` presses may be apart and still count as the exit double-press (§9.5:
 /// "within a short window (~800 ms)"). Shared with the key reader.
 const CTRL_C_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_millis(800);
+
+/// The most a SINGLE-LINE paste may carry before it is stored out of band behind a placeholder
+/// (**T-15**, spec §3.4). The spec's example keys on the line COUNT (`[pasted #id, N lines]`); a
+/// single very long line (minified JSON, a bundled URL) is just as unreadable in a one-row
+/// composer, so this second gate catches it. Anything multi-line, or longer than this, is "large".
+const PASTE_INLINE_MAX_CHARS: usize = 200;
+
+/// Expand every `[pasted #<id>, <N> lines]` placeholder in `text` back to its stored blob, so the
+/// **request** carries the real content (T-15, spec §3.4). A well-formed placeholder whose id is
+/// NOT in `store` (the user edited the number, or deleted the entry) is left **verbatim** — never a
+/// panic. Text that merely contains `[pasted #` without a valid tail is also passed through.
+fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
+    const PREFIX: &str = "[pasted #";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        match parse_paste_placeholder(tail) {
+            Some((id, len)) => {
+                match store.get(&id) {
+                    Some(blob) => out.push_str(blob),
+                    None => out.push_str(&tail[..len]), // dangling id: keep placeholder as typed
+                }
+                rest = &tail[len..];
+            }
+            None => {
+                // `[pasted #` with no valid `, N lines]` tail — emit the prefix and keep scanning
+                // past it (the rest is ordinary text).
+                out.push_str(PREFIX);
+                rest = &tail[PREFIX.len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse a placeholder at the start of `s`: `[pasted #<id>, <n> lines]`. Returns `(id, consumed
+/// bytes)` when the whole shape matches, else `None` (so the caller treats the text as ordinary).
+fn parse_paste_placeholder(s: &str) -> Option<(u32, usize)> {
+    let after = s.strip_prefix("[pasted #")?;
+    let id_digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    if id_digits == 0 {
+        return None;
+    }
+    let id: u32 = after[..id_digits].parse().ok()?;
+    let after = after[id_digits..].strip_prefix(", ")?;
+    let n_digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    if n_digits == 0 {
+        return None;
+    }
+    let _ = after[n_digits..].strip_prefix(" lines]")?;
+    Some((id, "[pasted #".len() + id_digits + 2 + n_digits + " lines]".len()))
+}
 
 /// The assistant-row text that COMMITS a cancelled turn to the transcript (#212, T-45 coherence):
 /// a cancelled turn is recorded as cancelled, not dropped. Bracket-marked so it is unambiguously
@@ -1007,6 +1063,12 @@ fn spawn_key_reader<F, M, S, K>(
 
     std::thread::spawn(move || {
         let mut composer = jack_tui::Composer::new();
+        // T-15: the session-local paste store. A large paste is kept HERE, out of the editable
+        // buffer, which shows only `[pasted #<id>, <N> lines]`; the blob is expanded back on submit.
+        // (A per-session `HashMap` in this reader scope — not a cross-crate store; #232's
+        // content-addressed file-edit history is a separate concern and is not shared.)
+        let mut paste_store: HashMap<u32, String> = HashMap::new();
+        let mut next_paste_id: u32 = 0;
         // Echo the current composer (text + caret) to the renderer after each edit.
         let echo = |c: &jack_tui::Composer| on_edit(c.text(), c.caret());
         // The Ctrl-C double-press window (§9.5): a second press within `CTRL_C_EXIT_WINDOW` exits.
@@ -1053,9 +1115,15 @@ fn spawn_key_reader<F, M, S, K>(
                                 if submit {
                                     let text = composer.clear();
                                     // T-12: every submitted prompt is appended to the history, so
-                                    // Up/Down can walk it once the user is editing again.
+                                    // Up/Down can walk it once the user is editing again. T-15: the
+                                    // history keeps the PLACEHOLDER text the user saw, not the blob
+                                    // — recalling it must not re-inject thousands of lines.
                                     composer.remember(&text);
                                     echo(&composer); // clear the composer on submit
+                                    // T-15: THIS is where the request is built — expand every
+                                    // placeholder back to its stored blob so the model receives the
+                                    // real content; a dangling id is left verbatim (never panics).
+                                    let text = expand_pastes(&text, &paste_store);
                                     if tx.send(InputEvent::Submit { text }).is_err() {
                                         break;
                                     }
@@ -1201,10 +1269,22 @@ fn spawn_key_reader<F, M, S, K>(
                 }
                 // T-14: a bracketed paste ARRIVES as one `Event::Paste` (the mode is entered in
                 // `Screen::enter`), a DISTINCT variant from `Event::Key` — which is how a paste is
-                // told apart from typing. Insert the whole text at the caret as one edit. It is
-                // inlined for now; the out-of-band placeholder (T-15) builds on this.
+                // told apart from typing. Insert it at the caret as one edit.
+                //
+                // T-15 (spec §3.4): a LARGE paste is not inlined — the whole text is stored out of
+                // band and the composer shows only a compact `[pasted #<id>, <N> lines]`
+                // placeholder, so the prompt stays readable. Small/single-line pastes keep the T-14
+                // inline behaviour. The placeholder is expanded back on submit (below).
                 Ok(Event::Paste(text)) => {
-                    composer.insert_str(&text);
+                    let lines = text.lines().count().max(1);
+                    if lines > 1 || text.chars().count() > PASTE_INLINE_MAX_CHARS {
+                        let id = next_paste_id;
+                        next_paste_id += 1;
+                        composer.insert_str(&format!("[pasted #{id}, {lines} lines] "));
+                        paste_store.insert(id, text);
+                    } else {
+                        composer.insert_str(&text);
+                    }
                     echo(&composer);
                 }
                 // Mouse: with reporting OFF by default (#202) no mouse event arrives, so this arm

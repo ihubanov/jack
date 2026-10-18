@@ -180,6 +180,55 @@ fn serve_bodies_counted(first: Option<String>, rest: Option<String>) -> (String,
     (format!("http://{addr}"), hits)
 }
 
+/// As [`serve_bodies`], but also returns the raw bytes of every request it RECEIVES, so a gate can
+/// assert on what the **request** carried (T-15: the expanded blob, not the placeholder). Reads
+/// headers + `Content-Length` bytes so the whole prompt is captured even when it spans reads.
+fn serve_capturing(reply: &str) -> (String, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let cap = Arc::clone(&captured);
+    let body = text_turn_body(reply);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = sock.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(sep) = find_bytes(&buf, b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..sep]).to_ascii_lowercase();
+                    let clen = head.lines().find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    });
+                    match clen {
+                        Some(len) if buf.len() >= sep + 4 + len => break,
+                        Some(_) => continue, // keep reading toward Content-Length
+                        None => break,       // no length: take what the first read delivered
+                    }
+                }
+                if buf.len() > 1 << 20 {
+                    break;
+                }
+            }
+            cap.lock().unwrap().extend_from_slice(&buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    (format!("http://{addr}"), captured)
+}
+
 /// The SSE bytes of an assistant turn carrying a short text block **followed by a `tool_use`**
 /// (`name`, args `input`), ending `stop_reason: tool_use` — the first half of a tool-calling turn.
 fn text_tool_body(first_text: &str, tool_id: &str, tool_name: &str, input: &str) -> String {
@@ -2224,6 +2273,66 @@ fn gate33_input_history_recalls_a_submitted_prompt() {
         }),
         "Down did not step forward back to the draft (T-12); composer row = {:?}",
         sess.composer_row()
+    );
+}
+
+/// GATE 34 (T-15) — a LARGE paste is kept out of the composer behind a compact placeholder, and the
+/// REQUEST carries the full blob, driven through a real pty. Spec §3.4: the blob is stored out of
+/// band and the editable buffer shows only `[pasted #<id>, <N> lines]`; the real content must reach
+/// the model when the request is built.
+///
+/// Shown failing first: before T-15 the whole paste is inlined (T-14 `Composer::insert_str`), so no
+/// placeholder ever appears and the composer row carries the body's tail.
+#[test]
+fn gate34_a_large_paste_is_shown_as_a_placeholder_and_expanded_on_submit() {
+    let _serial = pty_lock();
+    let (base_url, captured) = serve_capturing("ACK_ZZZ");
+    let sess = Session::start(&base_url, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // A LARGE multi-line blob: 300 lines, each carrying a distinctive token. Sent in chunks (the
+    // bracket wrapper and body may arrive across several reads — crossterm accumulates until the
+    // closing marker).
+    let mut blob = String::new();
+    for i in 0..300 {
+        blob.push_str(&format!("SECRETBLOBZZZ {i}\n"));
+    }
+    sess.send(b"\x1b[200~");
+    for chunk in blob.as_bytes().chunks(512) {
+        sess.send(chunk);
+    }
+    sess.send(b"\x1b[201~");
+    // (a) the composer shows the COMPACT placeholder — never the body.
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("[pasted #")),
+        "the large paste was not shown as a placeholder (T-15); composer row = {:?}",
+        sess.composer_row()
+    );
+    let row = sess.composer_row();
+    assert!(
+        !row.contains("SECRETBLOBZZZ"),
+        "the paste body leaked into the composer instead of a placeholder; composer row = {row:?}"
+    );
+    // (b) submit — the REQUEST must carry the FULL original content, not the placeholder.
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| !captured.lock().unwrap().is_empty()),
+        "no provider request was captured after submit:\n{}",
+        sess.grid_text()
+    );
+    let req = captured.lock().unwrap().clone();
+    let req = String::from_utf8_lossy(&req);
+    assert!(
+        req.contains("SECRETBLOBZZZ 299"),
+        "the submitted request did not carry the END of the pasted blob (T-15 expand-on-submit); \
+         request = {req:?}"
+    );
+    assert!(
+        !req.contains("[pasted #"),
+        "the placeholder itself was sent to the model — it was not expanded; request = {req:?}"
     );
 }
 
