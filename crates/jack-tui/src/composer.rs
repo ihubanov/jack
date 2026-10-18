@@ -406,7 +406,10 @@ mod tests {
         c.set("x");
         assert!(c.history_prev());
         assert_eq!(c.text(), "only");
-        assert!(!c.history_prev(), "no duplicate and no blank entry was kept");
+        assert!(
+            !c.history_prev(),
+            "no duplicate and no blank entry was kept"
+        );
     }
 
     #[test]
