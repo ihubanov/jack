@@ -850,16 +850,34 @@ feature-grep-tool:
 
 # Feature-gated TUI (jack-tui, #73): ratatui/crossterm live behind the off-by-default `tui`
 # feature so the default workspace build stays lean; this builds+tests the gated shell on CI.
+#
+# #233 — the REAL-PTY TUI gates live in jack-cli's integration test `tests/tui_pty.rs`, behind the
+# SAME `tui` feature. They drive the shipped binary through forkpty (rendered bytes, arrow-key bytes),
+# which no unit run can see. Run them HERE so an MR touching the TUI gets pre-merge pty coverage.
+# (`msrv-floor` also runs them — `cargo test -p jack-cli --features tui` — so `main` is guaranteed at
+# the floor; this job is the MR-time gate, not a replacement. The rule therefore fires on jack-cli
+# changes too: the pty gate's INPUT is `crates/jack-cli/**/*`, not just `crates/jack-tui/**/*`.)
 feature-tui:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-tui/**/*", Cargo.toml, Cargo.lock]
+    - changes: ["crates/jack-tui/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
         echo "tui feature present — building + testing it"
         cargo test -p jack-tui --features tui
+        # #233: the real-pty gates. `--features tui` is REQUIRED — `tests/tui_pty.rs` opens with
+        # `#![cfg(feature = "tui")]`, so without the feature the target compiles to ZERO tests and
+        # passes vacuously (the "check exists by name, not by function" class this repo keeps
+        # clearing). Run it, then refuse that vacuous pass outright.
+        cargo test -p jack-cli --features tui --test tui_pty
+        n=$(cargo test -p jack-cli --features tui --test tui_pty -- --list 2>/dev/null | grep -c ': test$' || true)
+        n=${n:-0}
+        if [ "$n" -lt 20 ]; then
+          echo "tui_pty compiled only $n gates — the real-pty gates did not run (#233)"; exit 1
+        fi
+        echo "tui_pty: $n real-pty gates present"
       else
         echo "tui feature not declared yet — skipping"
       fi
