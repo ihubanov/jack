@@ -6,7 +6,7 @@
 //!
 //! Two output formats:
 //! - [`OutputFormat::Text`] — human-readable one-liners.
-//! - [`OutputFormat::StreamJson`] — the **reference** `--output-format stream-json` vocabulary
+//! - [`OutputFormat::StreamJson`] — the `--output-format stream-json` vocabulary
 //!   (`system/init` → `assistant` → `result`), pinned by `docs/spec/tui/stream-json.md` (#20) and
 //!   serialized by [`crate::stream_json`]. This is the non-interactive machine output that
 //!   `jack -p --output-format stream-json` emits.
@@ -25,7 +25,7 @@ pub enum OutputFormat {
     /// Human-readable text: assistant deltas stream verbatim, other events as one-liners.
     #[default]
     Text,
-    /// One JSON object per line in the **reference** `stream-json` vocabulary
+    /// One JSON object per line in the `stream-json` vocabulary
     /// (`docs/spec/tui/stream-json.md` §2–§4): a `system`/`init` preamble, one `assistant`
     /// message per turn, and a terminal `result`.
     StreamJson,
@@ -83,7 +83,7 @@ impl HeadlessUi {
         }
     }
 
-    /// A headless renderer in the reference `stream-json` format, with the `system`/`init`
+    /// A headless renderer in the `stream-json` format, with the `system`/`init`
     /// preamble supplied by the caller (the `-p` path knows cwd/model/tools/session id).
     ///
     /// The `system`/`init` line is written lazily, immediately before the first emitted event,
@@ -144,7 +144,7 @@ impl HeadlessUi {
         let _ = out.flush();
     }
 
-    /// Render one [`UiEvent`] to the reference `stream-json` vocabulary.
+    /// Render one [`UiEvent`] to the `stream-json` vocabulary.
     fn emit_stream_json(&self, event: &UiEvent) {
         // The `system`/`init` preamble precedes every other frame, once.
         if let Some(init) = &self.init {
@@ -191,8 +191,8 @@ impl HeadlessUi {
                     self.write_line(&line);
                 }
             }
-            // The reference frames for tool lifecycle were not pinned by M0 (§7 note); they are
-            // folded into the assistant/result frames for now rather than invented. Per-turn
+            // Tool-lifecycle frames are folded into the assistant/result frames for now rather
+            // than invented. Per-turn
             // `TurnStarted`/`TurnFinished` are superseded by the run-level `RunResult` here, and
             // `UserTurn` (a TUI-transcript attribution aid, #145) has no stream-json frame.
             UiEvent::TurnStarted { .. }
@@ -318,7 +318,7 @@ mod tests {
         v.as_object().unwrap().keys().cloned().collect()
     }
 
-    /// #32 acceptance: the emitted shape matches the **pinned reference fixture** key-for-key,
+    /// #32 acceptance: the emitted shape matches the **pinned fixture** key-for-key,
     /// line-by-line — modulo the documented M1 cost gap (`modelUsage` omitted, §4.3).
     #[tokio::test]
     async fn stream_json_matches_pinned_fixture_shape() {
@@ -364,14 +364,18 @@ mod tests {
             }
             if i == 0 {
                 // #153 class 5 — a declared, intentional divergence: Jack emits `jack_code_version`
-                // where the pinned reference fixture says `claude_code_version`. Swap the KEY in the
-                // EXPECTED set; the fixture itself is NOT edited (it is a capture of the reference;
-                // docs/spec/tui/stream-json.md §4.1 pins Jack's spelling). Every other init key must
-                // still match key-for-key.
+                // where the pinned capture carries a vendored `*_code_version` key. Swap the KEY in
+                // the EXPECTED set; the capture itself is NOT edited (docs/spec/tui/stream-json.md
+                // §4.1 pins Jack's spelling). Every other init key must still match key-for-key.
+                let vendored = expected
+                    .iter()
+                    .find(|k| k.ends_with("_code_version"))
+                    .cloned();
                 assert!(
-                    expected.remove("claude_code_version"),
-                    "the pinned fixture is expected to carry the reference key `claude_code_version`"
+                    vendored.is_some(),
+                    "the pinned capture is expected to carry a `*_code_version` key"
                 );
+                expected.remove(&vendored.unwrap());
                 expected.insert("jack_code_version".to_string());
             }
             assert_eq!(keyset(g), expected, "top-level keys of line {i}");
@@ -434,7 +438,7 @@ mod tests {
     /// #32 acceptance shape: a `-p` turn in `stream-json` emits `system/init` → `assistant` →
     /// `result/success`, one JSON object per line (docs/spec/tui/stream-json.md §2–§4).
     #[tokio::test]
-    async fn stream_json_emits_reference_vocabulary() {
+    async fn stream_json_emits_vocabulary() {
         let init = SessionInit::new("/work", "sid-1", "test-model");
         let (buf, ui) = capture(HeadlessUi::stream_json(init));
 

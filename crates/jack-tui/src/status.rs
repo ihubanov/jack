@@ -31,7 +31,7 @@
 //! and answered by Jack** — the reason it was withheld (#145: the control did not exist) is gone, so
 //! drawing it advertises a command that is real. Wiring it into the status row needs the resolved
 //! effort level to reach the renderer (a `TuiUi` setter), which is the remaining step; the widget
-//! still matches its pinned string. The reference's `? for shortcuts` hint stays dropped — there is
+//! still matches its pinned string. The `? for shortcuts` hint stays dropped — there is
 //! still no shortcuts overlay to open.
 
 use crate::theme::Token;
@@ -130,7 +130,7 @@ pub struct Worktree {
 
 /// **The** statusline payload — exactly the field list in `docs/spec/tui/statusline.md` §1.
 ///
-/// Serialised to the object the reference's `statusLine` command receives on stdin. Field names and
+/// Serialised to the object a `statusLine` command receives on stdin. Field names and
 /// shapes are the reconciled contract; an added field is a spec change, made in the spec page first.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatuslinePayload {
@@ -246,7 +246,7 @@ impl TurnMetrics {
 
 /// The spinner verbs, chosen **once per turn** (T-32) so the verb does not flicker mid-turn.
 ///
-/// The set is Jack's own — the reference's verbs were not captured, so none is reproduced; the
+/// The set is Jack's own — the verbs are not reproduced from any capture; the
 /// *stability* is the behaviour (one verb for the life of a turn), and that is what is pinned.
 pub const SPINNER_VERBS: [&str; 4] = ["Working", "Thinking", "Reading", "Writing"];
 

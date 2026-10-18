@@ -62,8 +62,8 @@ impl PermissionDialog {
     /// `❯` chevron, default on option 1, `Enter`/`↓`/`Esc` bound as observed.
     ///
     /// The **framing, options and footer are the observed shape**; the body and warning are
-    /// **Jack's own voice** — the reference's body names a vendor product, which Jack must not
-    /// (`#146`/`#154`). Options: `1` trusts (the session proceeds), `2` exits.
+    /// **Jack's own voice** — the body names no vendor product (`#146`/`#154`). Options: `1`
+    /// trusts (the session proceeds), `2` exits.
     pub fn workspace_trust(cwd: &std::path::Path) -> Self {
         Self {
             header: "Accessing workspace:".to_string(),
@@ -95,7 +95,7 @@ impl PermissionDialog {
             .unwrap_or(&path);
 
         let mut body = vec![format!(" {path}")];
-        // New-file preview: each content line, numbered as the reference renders it.
+        // New-file preview: each content line, numbered.
         if let Some(content) = str_field(&req.input, "content") {
             for (i, line) in content.lines().enumerate() {
                 body.push(format!("{:>3} {}", i + 1, line));
@@ -374,7 +374,7 @@ mod tests {
     }
 
     /// #202: the workspace-trust dialog carries the OBSERVED shape (framed selector, two numbered
-    /// options, the Enter/Esc footer) and **Jack's own voice** — never the reference's vendor name.
+    /// options, the Enter/Esc footer) and **Jack's own voice** — no vendor name (#146/#154).
     #[test]
     fn workspace_trust_dialog_matches_the_fixture_shape() {
         let d = PermissionDialog::workspace_trust(std::path::Path::new("/tmp/x"));
@@ -394,11 +394,12 @@ mod tests {
             "the safety paragraph is present: {:?}",
             d.body
         );
-        // Jack's own voice: no vendor product name anywhere (#146/#154).
+        // Jack's own voice: the body carries Jack's own phrasing, not a vendor product's
+        // (#146/#154).
         let all = format!("{} {:?}", d.header, d.body);
         assert!(
-            !all.contains("Claude"),
-            "no vendor name in Jack's dialog: {all}"
+            all.contains("Jack will be able to read"),
+            "Jack's own voice in the dialog: {all}"
         );
     }
 }

@@ -200,7 +200,7 @@ assistant/result frames rather than invented.
 
 **Conformance status:** the reference fixtures here remain `pending` until the `-p` CLI path
 (#28/#29/#33, jack-core) drives this renderer end-to-end; the emit shape is covered meanwhile by
-`crates/jack-tui` unit tests (`stream_json_emits_reference_vocabulary`).
+`crates/jack-tui` unit tests (`stream_json_emits_vocabulary`).
 
 **Not a Jack behaviour to invent at the seam:** per `docs/provenance.md`, the `Ui` *trait* is
 Jack's own design and owes no fixture; this page pins the **observable output contract** the

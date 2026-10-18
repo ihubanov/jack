@@ -4,7 +4,7 @@
 //! It is a **leaf**: it depends on neither `jack-core` nor any other Jack crate, so
 //! `jack-core` can depend on it to drive whichever renderer is in play — the headless
 //! `-p` path, the ratatui TUI (M5), or an out-of-tree renderer (herdr) — without core
-//! ever knowing which one it is. See `JACK_REWRITE_PLAN.md` §5.
+//! ever knowing which one it is.
 //!
 //! ## The two directions
 //!
@@ -77,7 +77,7 @@ pub type TurnId = u64;
 /// Identifier for a single tool invocation, echoed back by the model's wire protocol.
 pub type CallId = String;
 
-/// Why a turn stopped. Mirrors the terminal conditions of the Anthropic Messages wire
+/// Why a turn stopped. Mirrors the terminal conditions of the model's Messages wire
 /// format (§4.1); `ToolUse` is not terminal — the loop continues with tool results.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -123,8 +123,8 @@ impl StopReason {
 
 /// Token usage for a run, from the provider's terminal usage report.
 ///
-/// Deliberately minimal: only the counts the provider actually reports. The reference
-/// `result` frame's richer usage (cache tiers, `server_tool_use`, …) is not fabricated here —
+/// Deliberately minimal: only the counts the provider actually reports. The `result`
+/// frame's richer usage (cache tiers, `server_tool_use`, …) is not fabricated here —
 /// absent buckets are emitted as `null`/zero and documented as an M1 gap.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunUsage {
@@ -251,7 +251,7 @@ pub enum UiEvent {
         stop_reason: StopReason,
     },
     /// The run's terminal result — emitted **once**, at the end of a non-interactive (`-p`)
-    /// run, alongside the per-turn [`UiEvent::TurnFinished`]. Carries the summary the reference
+    /// run, alongside the per-turn [`UiEvent::TurnFinished`]. Carries the summary the
     /// `result` frame needs (`docs/spec/tui/stream-json.md` §4.3). A streaming renderer emits
     /// it as the final `result` line; an interactive renderer may ignore it.
     RunResult {

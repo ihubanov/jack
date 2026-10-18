@@ -37,7 +37,7 @@ pub struct PluginRef {
 
 /// The `system`/`init` preamble — the first line of a `--print` stream.
 ///
-/// Field names, types and **serialization order** mirror the reference capture
+/// Field names, types and **serialization order** mirror the pinned capture
 /// (`docs/spec/tui/stream-json.md` §4.1).
 ///
 /// **Absent vs empty (#155.2).** The six capability lists are `Option`:
@@ -71,13 +71,13 @@ pub struct SessionInit {
     /// Slash-command names — `Some(..)` since #213, when `run_interactive` began intercepting them.
     /// `None` would mean dispatch is absent; the former honest `None` is now untrue.
     pub slash_commands: Option<Vec<String>>,
-    /// API-key source (reference shows `"none"`).
+    /// API-key source.
     #[serde(rename = "apiKeySource")]
     pub api_key_source: String,
     /// Build version string (Jack's own `jack <ver>`). The status-JSON KEY is Jack's
-    /// (`jack_code_version`) — the vendored `claude_code_version` key was renamed (#153 class 5).
+    /// (`jack_code_version`) — the vendored version key was renamed (#153 class 5).
     pub jack_code_version: String,
-    /// Output style (reference shows `"default"`).
+    /// Output style.
     pub output_style: String,
     /// Agent names, or `None` if the agent subsystem is absent.
     pub agents: Option<Vec<String>>,
@@ -306,7 +306,7 @@ pub fn system_init(init: &SessionInit) -> serde_json::Result<String> {
     serde_json::to_string(init)
 }
 
-/// The reference's terminal `stop_reason` string for a Jack [`StopReason`].
+/// The terminal `stop_reason` wire string for a Jack [`StopReason`].
 pub fn stop_reason_str(reason: StopReason) -> &'static str {
     match reason {
         StopReason::EndTurn => "end_turn",
