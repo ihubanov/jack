@@ -62,6 +62,9 @@ fn sentinel(dir: &Path) -> PathBuf {
 /// Spawn `jack --dump-tasks` (which starts/attaches Jack's node) and wait until the sentinel records
 /// a live node with THIS jack registered as an attacher — i.e. jack is attached and about to block
 /// on the SAGE call. Returns the child and the node's pid.
+// The spawned `Child` is either returned to the caller (which waits on it) or reaped on the
+// deadline path below; clippy's lint cannot see the handoff across the function boundary.
+#[allow(clippy::zombie_processes)]
 fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
     // A readable agent key so the live HTTP transport is built (jack points SAGE_AGENT_KEY here).
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
