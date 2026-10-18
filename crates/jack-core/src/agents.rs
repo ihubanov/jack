@@ -1862,8 +1862,7 @@ mod tests {
             .next()
             .expect("the fence carries an environment placeholder");
         assert_eq!(
-            SUBAGENT_TRAILER_NOTES,
-            notes,
+            SUBAGENT_TRAILER_NOTES, notes,
             "the trailer is not the document's §9 Notes fence verbatim"
         );
         assert!(

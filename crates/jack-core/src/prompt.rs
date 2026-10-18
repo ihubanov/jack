@@ -576,7 +576,10 @@ fn environment(f: &Facts) -> String {
                 m = f.model
             ));
             if !f.knowledge_cutoff.is_empty() {
-                out.push_str(&format!(" Your knowledge cutoff is {}.", f.knowledge_cutoff));
+                out.push_str(&format!(
+                    " Your knowledge cutoff is {}.",
+                    f.knowledge_cutoff
+                ));
             }
             out.push('\n');
             continue;
