@@ -225,7 +225,8 @@ pub const VOICE_SUBSTITUTIONS: &[(&str, &str)] = &[("the CLI", "Jack"), ("the As
 
 /// Applies [`VOICE_SUBSTITUTIONS`] to a rendered section body, left to right (each entry sees the
 /// previous entry's result). The single seam through which the stand-ins become the product's name.
-fn apply_voice(body: &str) -> String {
+/// Shared with the sub-agent prompt path ([`crate::agents`]), so the same rename covers every prompt.
+pub(crate) fn apply_voice(body: &str) -> String {
     VOICE_SUBSTITUTIONS
         .iter()
         .fold(body.to_string(), |s, &(from, to)| s.replace(from, to))

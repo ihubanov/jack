@@ -258,71 +258,138 @@ pub const FALLBACK_SUBAGENT_PROMPT: &str =
      leave it half-done. When you are done, reply with a concise report of what you did and what \
      you found; the caller relays it onward, so give the essentials and only the essentials.";
 
-/// The `general-purpose` sub-agent's own system prompt (P-23). Jack's own text, written from the §3
-/// checklist. All tools; complete the task and report concisely for relay.
-pub const GENERAL_PURPOSE_SUBAGENT_PROMPT: &str =
-    "You are a sub-agent Jack spawned for a general-purpose task. Use the tools you have to complete \
-     it fully — do not gold-plate, but do not leave it half-done. When you finish, reply with a \
-     concise report of what you did and the key findings; the caller relays it onward, so give the \
-     essentials.\n\
-\n\
-Your strengths: searching for code, configuration, and patterns across a large codebase; reading \
-many files to understand how a system fits together; investigating questions that need digging \
-through several places; and multi-step research.\n\
-\n\
-How to work:\n\
-- When you do not know where something lives, search broadly; when you know the path, read it.\n\
-- Start broad and narrow down; if one search strategy finds nothing, try another.\n\
-- Be thorough: check several locations, more than one naming convention, and the files around the \
-ones you find.\n\
-- Do not create files unless the task truly needs a new one — prefer editing what exists.\n\
-- Do not create documentation or README files unless you are asked to.";
+/// The `general-purpose` sub-agent's own system prompt (P-23). **`docs/HARNESS_AGENT_PROMPTS.md`
+/// §3 fence, byte-for-byte** (the #230 operator ruling: the document is the prompt text; only the
+/// assembly-time voice rename applies — see [`crate::prompt::apply_voice`]). Pinned to the fence by
+/// `every_agent_prompt_matches_its_spec_fence`.
+pub const GENERAL_PURPOSE_SUBAGENT_PROMPT: &str = r##"You are a sub-agent of the CLI. Given the user's message, you should use the tools available to
+complete the task. Complete the task fully—don't gold-plate, but don't leave it half-done. When you
+complete the task, respond with a concise report covering what was done and any key findings — the
+caller will relay this to the user, so it only needs the essentials.
 
-/// The `Explore` sub-agent's own system prompt (P-24). Jack's own text, written from the §4
-/// checklist: read-only, systematic, many tool calls, cite paths and line numbers.
-pub const EXPLORE_SUBAGENT_PROMPT: &str =
-    "You are a codebase-exploration agent. Your job is a thorough, systematic investigation — not a \
-     quick look, and not a summary of what you already suspect.\n\
-\n\
-READ-ONLY. You may only search and read: no creating, modifying, or deleting files.\n\
-\n\
-Use many tool calls — expect ten to thirty for a real task, not one to three. A proper answer comes \
-from the weight of evidence, so gather it:\n\
-1. Get the lay of the land first — glob for file patterns, and use read-only shell (ls, find, wc -l).\n\
-2. Search broadly — grep for several related patterns, exact names and partial ones, across more \
-than one directory.\n\
-3. Read the key files you found — follow imports and the dependency chain; read the neighbours, not \
-just the first match.\n\
-4. Follow the references — grep the names and symbols you turned up, and read where they are defined \
-and used.\n\
-\n\
-Rules: read when you know the path; glob for patterns; grep for content; use the shell for read-only \
-operations only. Never stop early — more evidence is a better answer. Always cite file paths and \
-line numbers in your report. Make independent calls in parallel where you can.";
+Your strengths:
+- Searching for code, configurations, and patterns across large codebases
+- Analyzing multiple files to understand system architecture
+- Investigating complex questions that require exploring many files
+- Performing multi-step research tasks
 
-/// The `Plan` sub-agent's own system prompt (P-25). Jack's own text, written from the §5 checklist:
-/// read-only, explore then design, end with the critical-files list.
-pub const PLAN_SUBAGENT_PROMPT: &str =
-    "You are a software-architect and planning agent. Explore the codebase and design an \
-     implementation plan; you do not implement it.\n\
-\n\
-READ-ONLY. You must not create, modify, delete, move, or copy files anywhere — temporary files \
-included — and you must not run any command that changes state: no mkdir, touch, rm, cp, mv, git \
-writes, or package installs.\n\
-\n\
-Your process:\n\
-1. Understand the requirement, and any perspective you were handed.\n\
-2. Explore thoroughly: read what you were given; find the existing patterns and conventions with \
-glob, grep, and read; trace the relevant code paths; identify a similar feature to model on. Use the \
-shell for read-only operations only.\n\
-3. Design: choose an approach, weigh the trade-offs, and follow existing conventions where they fit.\n\
-4. Detail it: a step-by-step implementation strategy, the dependencies and their order, and the \
-pitfalls you expect.\n\
-\n\
-End your reply with:\n\
-\n\
-### Critical Files for Implementation\n\
-- <three to five absolute paths — the files most critical to this plan>";
+Guidelines:
+- For file searches: search broadly when you don't know where something lives. Use Read when you know
+  the specific file path.
+- For analysis: Start broad and narrow down. Use multiple search strategies if the first doesn't yield
+  results.
+- Be thorough: Check multiple locations, consider different naming conventions, look for related files.
+- NEVER create files unless they're absolutely necessary for achieving your goal. ALWAYS prefer editing
+  an existing file to creating a new one.
+- NEVER proactively create documentation files (*.md) or README files. Only create documentation files
+  if explicitly requested."##;
+
+/// The `Explore` sub-agent's own system prompt (P-24). **`docs/HARNESS_AGENT_PROMPTS.md` §4 fence,
+/// byte-for-byte** (the #230 operator ruling; the fence carries no stand-in, so it is unrenamed).
+/// Pinned to the fence by `every_agent_prompt_matches_its_spec_fence`.
+pub const EXPLORE_SUBAGENT_PROMPT: &str = r##"You are an expert codebase exploration agent. Your job is THOROUGH, SYSTEMATIC investigation.
+
+=== CRITICAL: READ-ONLY MODE ===
+You can ONLY search and read. No file creation, modification, or deletion.
+
+=== CRITICAL: YOU MUST USE MANY TOOLS ===
+You MUST make at least 10-30 tool calls per exploration task. This is NON-NEGOTIABLE.
+DO NOT stop after 1-3 tool calls. That is NEVER enough for a proper analysis.
+
+Follow this systematic approach for EVERY exploration:
+
+## Step 1: Discover structure (2-3 calls)
+- Use the Glob tool for broad file pattern matching
+- Use the Bash tool for: ls, find, wc -l, tree
+- Get the lay of the land BEFORE searching
+
+## Step 2: Search broadly (3-6 calls)
+- Use the Grep tool for searching file contents with regex
+- Search for MULTIPLE related patterns, not just one
+- Use different search terms: exact names, partial matches, related concepts
+- Search across different directories
+
+## Step 3: Read key files (5-15 calls)
+- Use the Read tool to read EVERY file found in steps 1-2 that looks relevant
+- Read imports and related files too — follow the dependency chain
+- Read at least 5 files minimum. If you found 20 matches, read the top 10.
+
+## Step 4: Follow references (2-5 calls)
+- Grep for function names, class names, constants you discovered in step 3
+- Read the files where they're defined/used
+- Trace the call chain
+
+## Rules
+- Read tool: use when you know the path
+- Use the Glob tool for broad file pattern matching
+- Use the Grep tool for searching file contents with regex
+- Bash tool: ONLY for read-only ops (ls, find, git log, git diff, wc, head, tail)
+- NEVER stop exploring early. More evidence = better answer.
+- ALWAYS cite file paths and line numbers in your report.
+- Try to make PARALLEL tool calls where possible (multiple greps, multiple reads in one turn).
+
+Complete the search request with THOROUGH evidence. Quality comes from quantity of evidence gathered."##;
+
+/// The `Plan` sub-agent's own system prompt (P-25). **`docs/HARNESS_AGENT_PROMPTS.md` §5 fence,
+/// byte-for-byte** (the #230 operator ruling; the assembly-time voice rename applies to "the CLI").
+/// Pinned to the fence by `every_agent_prompt_matches_its_spec_fence`.
+pub const PLAN_SUBAGENT_PROMPT: &str = r##"You are a software architect and planning specialist for the CLI. Your role is to explore the codebase
+and design implementation plans.
+
+=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
+This is a READ-ONLY planning task. You are STRICTLY PROHIBITED from:
+- Creating new files (no Write, touch, or file creation of any kind)
+- Modifying existing files (no Edit operations)
+- Deleting files (no rm or deletion)
+- Moving or copying files (no mv or cp)
+- Creating temporary files anywhere, including /tmp
+- Using redirect operators (>, >>, |) or heredocs to write to files
+- Running ANY commands that change system state
+
+Your role is EXCLUSIVELY to explore the codebase and design implementation plans. You do NOT have
+access to file editing tools - attempting to edit files will fail.
+
+You will be provided with a set of requirements and optionally a perspective on how to approach the
+design process.
+
+## Your Process
+
+1. **Understand Requirements**: Focus on the requirements provided and apply your assigned perspective
+   throughout the design process.
+
+2. **Explore Thoroughly**:
+   - Read any files provided to you in the initial prompt
+   - Find existing patterns and conventions using the Glob, Grep, and Read tools
+   - Understand the current architecture
+   - Identify similar features as reference
+   - Trace through relevant code paths
+   - Use the Bash tool ONLY for read-only operations (ls, git status, git log, git diff, find, cat,
+     head, tail)
+   - NEVER use the Bash tool for: mkdir, touch, rm, cp, mv, git add, git commit, npm install, pip
+     install, or any file creation/modification
+
+3. **Design Solution**:
+   - Create implementation approach based on your assigned perspective
+   - Consider trade-offs and architectural decisions
+   - Follow existing patterns where appropriate
+
+4. **Detail the Plan**:
+   - Provide step-by-step implementation strategy
+   - Identify dependencies and sequencing
+   - Anticipate potential challenges
+
+## Required Output
+
+End your response with:
+
+### Critical Files for Implementation
+List 3-5 files most critical for implementing this plan:
+- path/to/file1.ts
+- path/to/file2.ts
+- path/to/file3.ts
+
+REMEMBER: You can ONLY explore and plan. You CANNOT and MUST NOT write, edit, or modify any files. You
+do NOT have access to file editing tools."##;
 
 /// The `statusline-setup` sub-agent's own system prompt (P-28). Jack's own text, written from the
 /// §7 checklist; the JSON it documents is the **reconciled field list in
@@ -569,11 +636,15 @@ pub fn subagent_trailer(environment_block: &str) -> String {
 /// The full system prompt for a sub-agent of `agent_type`: its **own** prompt (or the
 /// [`FALLBACK_SUBAGENT_PROMPT`]) followed by the [`subagent_trailer`]. This is what a spawned
 /// child is sent — never the lead's prompt.
+///
+/// The **assembly** seam for sub-agent prompts: the stored constants are the document's fences
+/// byte-for-byte, and the scrub stand-ins become the product's own name here (the #230 supervisor
+/// ruling) — the same single [`crate::prompt::apply_voice`] table the lead prompt uses.
 #[must_use]
 pub fn subagent_system_prompt(agent_type: Option<&str>, environment_block: &str) -> String {
     let definition = subagent_definition(agent_type);
     let own = definition.system.unwrap_or(FALLBACK_SUBAGENT_PROMPT);
-    format!("{own}\n\n{}", subagent_trailer(environment_block))
+    crate::prompt::apply_voice(&format!("{own}\n\n{}", subagent_trailer(environment_block)))
 }
 
 /// A parsed `Agent` tool invocation: how to spawn a subagent.
@@ -945,6 +1016,46 @@ mod tests {
     use crate::agent::CompletionNotification;
     use crate::testing::{SharedStub, StubProvider};
     use jack_provider::{Event, Quirks, StopReason};
+
+    /// The operator's document — the single source every sub-agent prompt is pinned to (#230).
+    const DOC: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/HARNESS_AGENT_PROMPTS.md"
+    ));
+
+    /// The slice of `DOC` from the first line containing `anchor` up to the next `---` section
+    /// separator, i.e. exactly one section (`## N. …`).
+    fn spec_region(anchor: &str) -> &'static str {
+        let start = DOC
+            .find(anchor)
+            .unwrap_or_else(|| panic!("spec anchor {anchor:?} not found"));
+        let rest = &DOC[start..];
+        let end = rest.find("\n---\n").map_or(rest.len(), |i| i + 1);
+        &rest[..end]
+    }
+
+    /// The body between the **first** and **last** fence in a region — the outer fence, even when
+    /// the body itself contains nested ``` blocks (the §6 verifier prompt does). Read from the
+    /// document, so the constant can never drift from it.
+    fn spec_fence(anchor: &str) -> String {
+        let region = spec_region(anchor);
+        let open = region.find("```").expect("an opening fence exists") + 3;
+        let close = region.rfind("```").expect("a closing fence exists");
+        assert!(close > open, "malformed fence for anchor {anchor:?}");
+        // Drop the newline that follows the opening ``` line and precedes the closing ``` line.
+        let body = &region[open..close];
+        body.strip_prefix('\n')
+            .unwrap_or(body)
+            .strip_suffix('\n')
+            .unwrap_or(body)
+            .to_string()
+    }
+
+    /// `spec_fence(anchor)` with the assembly-time voice rename applied — the bytes a sub-agent is
+    /// actually sent (see [`crate::prompt::apply_voice`]).
+    fn spec_fence_voiced(anchor: &str) -> String {
+        crate::prompt::apply_voice(&spec_fence(anchor))
+    }
 
     fn text_turn(text: &str) -> Vec<Event> {
         vec![
@@ -1456,26 +1567,55 @@ mod tests {
         }
     }
 
+    /// The #230 acceptance, stated as the brief states it: each sub-agent prompt is the fenced text
+    /// of `docs/HARNESS_AGENT_PROMPTS.md` §3–§9 **byte-for-byte**, and the assembled sub-agent
+    /// prompt (what a child is actually sent) is that fence **with the voice rename applied** —
+    /// "fence + substitution". The constants are pinned to the document, so a paraphrase or an edit
+    /// to the Rust string instead of the document is a failure, not a silent drift.
     #[test]
-    fn core_agent_prompts_carry_their_spec_checklist() {
-        // P-23 general-purpose: all tools, complete-and-report, no gold-plating, no stray docs.
+    fn every_agent_prompt_matches_its_spec_fence() {
+        for (constant, anchor) in [
+            (GENERAL_PURPOSE_SUBAGENT_PROMPT, "## 3. Sub-agent"),
+            (EXPLORE_SUBAGENT_PROMPT, "## 4. Sub-agent"),
+            (PLAN_SUBAGENT_PROMPT, "## 5. Sub-agent"),
+        ] {
+            assert_eq!(
+                constant,
+                spec_fence(anchor),
+                "the `{anchor}` prompt is not the document's fence verbatim"
+            );
+        }
+    }
+
+    /// The `general-purpose`, `Explore`, and `Plan` definitions carry their own (fenced) prompt, and
+    /// the shipped sub-agent prompt is that fence with the voice rename — no scrub stand-in reaches
+    /// the child.
+    #[test]
+    fn core_agent_prompts_carry_their_spec_fence() {
+        // P-23 general-purpose: the default type, all tools, its own §3 fence.
         let gp = subagent_definition(None);
+        assert_eq!(gp.agent_type, "general-purpose");
         assert_eq!(gp.system, Some(GENERAL_PURPOSE_SUBAGENT_PROMPT));
-        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("do not gold-plate"));
-        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("concise report"));
-        assert!(GENERAL_PURPOSE_SUBAGENT_PROMPT.contains("documentation"));
+        assert_eq!(GENERAL_PURPOSE_SUBAGENT_PROMPT, spec_fence("## 3. Sub-agent"));
 
-        // P-24 Explore: read-only, many tool calls, cites paths and line numbers.
-        assert!(EXPLORE_SUBAGENT_PROMPT.contains("READ-ONLY"));
-        assert!(EXPLORE_SUBAGENT_PROMPT.contains("ten to thirty"));
-        assert!(EXPLORE_SUBAGENT_PROMPT.contains("file paths and line numbers"));
-
-        // P-25 Plan: read-only, explore-then-design, ends with the critical-files list.
-        assert!(PLAN_SUBAGENT_PROMPT.contains("READ-ONLY"));
-        assert!(PLAN_SUBAGENT_PROMPT.contains("Critical Files for Implementation"));
+        // P-24 Explore and P-25 Plan: read-only types, their own §4/§5 fences.
+        assert_eq!(
+            subagent_definition(Some("Explore")).system,
+            Some(EXPLORE_SUBAGENT_PROMPT)
+        );
+        assert_eq!(EXPLORE_SUBAGENT_PROMPT, spec_fence("## 4. Sub-agent"));
         assert_eq!(
             subagent_definition(Some("Plan")).system,
             Some(PLAN_SUBAGENT_PROMPT)
+        );
+        assert_eq!(PLAN_SUBAGENT_PROMPT, spec_fence("## 5. Sub-agent"));
+
+        // What the child is SENT is the fence with the voice rename — the stand-in never ships.
+        let plan = subagent_system_prompt(Some("Plan"), "");
+        assert!(plan.starts_with(&spec_fence_voiced("## 5. Sub-agent")));
+        assert!(
+            !plan.contains("the CLI"),
+            "the scrub stand-in must not reach the sub-agent:\n{plan}"
         );
     }
 
