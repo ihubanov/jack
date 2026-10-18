@@ -2336,6 +2336,102 @@ fn gate34_a_large_paste_is_shown_as_a_placeholder_and_expanded_on_submit() {
     );
 }
 
+/// GATE 35 (T-16) — **Esc twice quickly** clears the composer and pushes the text into history, so
+/// an accidental clear is recoverable; the slash dropdown keeps Esc, and a bare Up still scrolls.
+/// Spec §3.5.
+///
+/// The sequence pins every half the spec names:
+///   1. the composer shows the typed draft (a non-vacuous populated check);
+///   2. Esc Esc clears it;
+///   3. Up on the now-EMPTY composer SCROLLS, it does NOT recall — the T-12/#215 reading-vs-editing
+///      split, and exactly why §3.5 tells the user to type before recalling;
+///   4. one char then Up RECALLS the cleared draft (the recovery §3.5 promises);
+///   5. with the `/`completion dropdown OPEN, Esc Esc does NOT clear — the dropdown owns Esc (#213)
+///      and the first press only dismisses it.
+///
+/// **Non-coverage:** the exact WIDTH of "quickly" ([`ESC_CLEAR_WINDOW`], stated as 500 ms) is not
+/// exercised — the two presses here are sent well inside it, so retuning the window cannot make this
+/// gate flap; and single-Esc interrupt-during-stream is pinned by gate21 and not re-tested.
+#[test]
+fn gate35_double_esc_clears_the_composer_into_history() {
+    let _serial = pty_lock();
+    let sess = boot();
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // (1) A non-empty draft.
+    for b in b"DOUBLE_ESC_ZZZ" {
+        sess.send(&[*b]);
+    }
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("DOUBLE_ESC_ZZZ")),
+        "the draft did not reach the composer; composer row = {:?}",
+        sess.composer_row()
+    );
+    // (2) Esc Esc — two deliberate presses inside the window (a lag also keeps the pty from reading
+    // the pair as one `Alt+Esc`).
+    sess.send(&[0x1b]);
+    std::thread::sleep(Duration::from_millis(40));
+    sess.send(&[0x1b]);
+    assert!(
+        sess.wait_until(|s| !s.composer_row().contains("DOUBLE_ESC_ZZZ")),
+        "Esc twice did not clear the composer (T-16); composer row = {:?}",
+        sess.composer_row()
+    );
+    // (3) EMPTY composer + Up = scroll, NOT recall (T-12/#215).
+    sess.send(b"\x1b[A");
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !sess.composer_row().contains("DOUBLE_ESC_ZZZ"),
+        "Up recalled from an EMPTY composer — the cleared draft is reachable WITHOUT typing, which \
+         shadows T-17's scroll (#215); composer row = {:?}",
+        sess.composer_row()
+    );
+    // (4) One char + Up = recall of the cleared draft (the recovery §3.5 promises).
+    sess.send(b"x");
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains('x')),
+        "the draft character did not reach the composer; composer row = {:?}",
+        sess.composer_row()
+    );
+    sess.send(b"\x1b[A");
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("DOUBLE_ESC_ZZZ")),
+        "Up did not recall the double-Esc-cleared draft (T-16 recovery); composer row = {:?}",
+        sess.composer_row()
+    );
+    // Reset the composer (it holds the recalled draft) so the dropdown phase starts empty.
+    sess.send(&[0x1b]);
+    std::thread::sleep(Duration::from_millis(40));
+    sess.send(&[0x1b]);
+    assert!(
+        sess.wait_until(|s| !s.composer_row().contains("DOUBLE_ESC_ZZZ")),
+        "the composer was not cleared before the dropdown phase; composer row = {:?}",
+        sess.composer_row()
+    );
+    // (5) The dropdown owns Esc: `/he` opens it, and Esc Esc must NOT clear the composer.
+    for b in b"/he" {
+        sess.send(&[*b]);
+    }
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("/help")),
+        "the slash dropdown did not open for `/he` (#213):\n{}",
+        sess.grid_text()
+    );
+    sess.send(&[0x1b]);
+    std::thread::sleep(Duration::from_millis(40));
+    sess.send(&[0x1b]);
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        sess.composer_row().contains("/he"),
+        "Esc twice with the dropdown OPEN cleared the composer — the dropdown must own Esc (#213); \
+         composer row = {:?}",
+        sess.composer_row()
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {

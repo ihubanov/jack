@@ -57,6 +57,11 @@ const CTRL_C_EXIT_WINDOW: std::time::Duration = std::time::Duration::from_millis
 /// composer, so this second gate catches it. Anything multi-line, or longer than this, is "large".
 const PASTE_INLINE_MAX_CHARS: usize = 200;
 
+/// How long two `Esc` presses may be apart and still count as the **double-Esc clear** (**T-16**,
+/// spec §3.5: "Esc twice quickly"). A modest window — the two presses are deliberate, so it need
+/// not be as wide as [`CTRL_C_EXIT_WINDOW`]. Used only in the key reader.
+const ESC_CLEAR_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Expand every `[pasted #<id>, <N> lines]` placeholder in `text` back to its stored blob, so the
 /// **request** carries the real content (T-15, spec §3.4). A well-formed placeholder whose id is
 /// NOT in `store` (the user edited the number, or deleted the entry) is left **verbatim** — never a
@@ -1038,10 +1043,11 @@ fn to_keymap_key(
 /// (`docs/TUI_ARCHITECTURE_SPEC.md` §9.5/§10): the pure keymap is the authority on what each key
 /// *means*, while the policy this loop owns is the timing and the empty-composer condition —
 /// - `Esc` and `Ctrl-C` are the **interrupt** intent. `Esc` fires only while a turn streams
-///   (`turn_active`), matching §9.5 "Esc while streaming aborts"; on an idle composer it is a
-///   no-op. `Ctrl-C` is a **double-press**: the first press interrupts a running turn, or — on an
-///   idle composer — is forwarded as `Interrupt` so the driver can show the hint; a second press
-///   within [`CTRL_C_EXIT_WINDOW`] exits.
+///   (`turn_active`), matching §9.5 "Esc while streaming aborts". On an idle, non-empty composer a
+///   **double** `Esc` within [`ESC_CLEAR_WINDOW`] clears the input into history (T-16, §3.5); the
+///   dropdown keeps precedence either way (#213). `Ctrl-C` is a **double-press**: the first press
+///   interrupts a running turn, or — on an idle composer — is forwarded as `Interrupt` so the driver
+///   can show the hint; a second press within [`CTRL_C_EXIT_WINDOW`] exits.
 /// - `Ctrl-D` is the **exit** intent but **only on an empty composer** (§9.5); on a non-empty
 ///   composer it is not a quit. `Ctrl-Q` is an unconditional exit. The exit keys, `/quit`, and the
 ///   `Ctrl-C` double-press all resolve to the one `InputEvent::Quit`.
@@ -1063,6 +1069,7 @@ fn spawn_key_reader<F, M, S, K>(
     K: Fn(MenuKey) -> Option<String> + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::time::Instant;
 
     std::thread::spawn(move || {
         let mut composer = jack_tui::Composer::new();
@@ -1076,6 +1083,46 @@ fn spawn_key_reader<F, M, S, K>(
         let echo = |c: &jack_tui::Composer| on_edit(c.text(), c.caret());
         // The Ctrl-C double-press window (§9.5): a second press within `CTRL_C_EXIT_WINDOW` exits.
         let mut last_ctrl_c: Option<std::time::Instant> = None;
+        // T-16 (§3.5): Esc has TWO handling sites in this loop — the keymap's `Some(Key::Esc)` arm
+        // (which fires today, since `to_keymap_key` maps Esc unconditionally) and the fall-through
+        // `KeyCode::Esc` arm. Both call this ONE helper so the double-press detector sees every
+        // press wherever an Esc lands, and the single-Esc interrupt (§9.5) and the dropdown's
+        // precedence (#213) stay in step with it.
+        let mut last_esc: Option<Instant> = None;
+        let handle_esc = |composer: &mut jack_tui::Composer, last_esc: &mut Option<Instant>| {
+            // #213: the dropdown wins Esc. Dismissing it resets the window, so a dropdown-close is
+            // never counted as the first half of a clear (two Escs with the menu open must NOT
+            // clear the composer).
+            if on_menu(MenuKey::Dismiss).is_some() {
+                *last_esc = None;
+                return;
+            }
+            // §9.5: a single Esc aborts a STREAMING turn (gate21/T-45). That is a different intent,
+            // so it neither arms nor triggers the clear.
+            if turn_active.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = tx.send(InputEvent::Interrupt);
+                *last_esc = None;
+                return;
+            }
+            // Idle with no dropdown: only a non-empty composer can be cleared, so only it arms the
+            // window — an Esc on an empty composer, then typing, must not clear the fresh draft.
+            if composer.is_empty() {
+                *last_esc = None;
+                return;
+            }
+            let now = std::time::Instant::now();
+            let is_double = last_esc.is_some_and(|t| now.duration_since(t) < ESC_CLEAR_WINDOW);
+            if is_double {
+                // Clear, then push what was cleared onto the history: an accidental clear is
+                // recoverable by typing one char (Up recalls only on a non-empty composer, T-12).
+                let cleared = composer.clear();
+                composer.remember(&cleared);
+                echo(composer);
+                *last_esc = None;
+            } else {
+                *last_esc = Some(now);
+            }
+        };
         loop {
             match crossterm::event::read() {
                 Ok(Event::Key(key)) => {
@@ -1147,13 +1194,9 @@ fn spawn_key_reader<F, M, S, K>(
                             let _ = tx.send(InputEvent::Interrupt);
                         }
                         Some(Key::Esc) => {
-                            // #213: Esc dismisses the dropdown if it is open; otherwise §9.5 — Esc
-                            // aborts only a STREAMING turn; idle it is a no-op.
-                            if on_menu(MenuKey::Dismiss).is_none()
-                                && turn_active.load(std::sync::atomic::Ordering::Relaxed)
-                            {
-                                let _ = tx.send(InputEvent::Interrupt);
-                            }
+                            // #213 dismisses the dropdown; §9.5 aborts a streaming turn; T-16 clears
+                            // on a double press. All of that lives in the one helper (above).
+                            handle_esc(&mut composer, &mut last_esc);
                         }
                         Some(Key::CtrlD) => {
                             // §9.5: Ctrl-D exits only an EMPTY composer.
@@ -1250,9 +1293,10 @@ fn spawn_key_reader<F, M, S, K>(
                                     }
                                 }
                             }
-                            // Esc closes the completion dropdown (#213).
+                            // Esc closes the completion dropdown (#213) and — via the shared helper
+                            // — is the SECOND half of the T-16 double-press when it lands here.
                             KeyCode::Esc => {
-                                let _ = on_menu(MenuKey::Dismiss);
+                                handle_esc(&mut composer, &mut last_esc);
                             }
                             KeyCode::PageUp => on_scroll(ScrollCmd::PageUp),
                             KeyCode::PageDown => on_scroll(ScrollCmd::PageDown),
