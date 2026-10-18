@@ -443,8 +443,9 @@ pub async fn run_interactive(
         )
         .with_tools(tools, runner)
         .with_background_reports(channel)
-        // #220 slice 2: arm the fold with the transcript-tier recall (fail-open until memory exists).
-        .with_dynmem(jack_core::dynmem::store_recall(&config_home)),
+        // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
+        // the fold recalls what this session has written (#235). Fail-open until memory exists.
+        .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home)),
     );
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
