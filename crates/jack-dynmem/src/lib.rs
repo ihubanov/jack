@@ -37,6 +37,14 @@
 //! `_API_KEY`) and defaults the URL to the judge service's loopback address. **Fail-open** on every
 //! path — unreachable, non-2xx, timeout, or an unreadable shape all return `None` (don't act), so
 //! the tier degrades to a quiet no-op rather than an error on the turn path.
+//!
+//! [`thread_judge`] is the **live judge** (#221) that adapts the tier's sync [`thread::ThreadJudge`]
+//! onto that async client: [`thread_judge::pin_check`] / [`thread_judge::switch_check`] answer check
+//! 1, [`thread_judge::retire_check`] answers check 2 (one check per pin, batched into a single
+//! request), and [`thread_judge::HttpThreadJudge`] maps the calibrated `p_yes` back to the tier's
+//! [`thread::Objective`] and retired ids. The check strings are **provisional** (the tier's
+//! `threadState.ts` is not readable here); the mechanism is the deliverable and the wording is
+//! flagged for the operator.
 
 #![deny(missing_docs)]
 
@@ -45,6 +53,7 @@ pub mod embed;
 pub mod hybrid;
 pub mod judge;
 pub mod thread;
+pub mod thread_judge;
 pub mod vector;
 pub mod virtualize;
 
@@ -61,6 +70,11 @@ pub use judge::{
 pub use thread::{
     falsy, inject_pins_first, log_pins, rank_pins, thread_enabled, thread_enabled_from, Objective,
     Pin, ThreadJudge, ThreadState, ThreadUpdate, UnreachableJudge, DEFAULT_STALE_TURNS, MAX_PINS,
+};
+pub use thread_judge::{
+    live_thread_judge, objective_from_verdict, pin_check, retire_check, retired_from_verdicts,
+    switch_check, topic_key, HttpThreadJudge, JudgeTransport, NoTransport, JUDGE_BAR,
+    PIN_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
 };
 pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
 pub use virtualize::{

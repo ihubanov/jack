@@ -1,0 +1,418 @@
+//! The **live judge** for the active-thread tier (#221) — the adapter that answers the tier's two
+//! [`ThreadJudge`] checks with the real judge client ([`crate::judge::judge_yes_no`]).
+//!
+//! Slice 1 shipped the tier pure, behind the **sync** [`ThreadJudge`] trait with only
+//! [`UnreachableJudge`](crate::thread::UnreachableJudge). Slice 2 shipped the judge **client**
+//! ([`crate::judge`]) — an async, fire-and-forget `POST <url>/v1/judge`. This module is the missing
+//! adapter: it turns the tier's two questions into the judge's yes/no checks, reads the calibrated
+//! `p_yes`, and returns the tier's own shapes ([`Objective`], the retired pin ids).
+//!
+//! # Why a synchronous seam over an asynchronous client
+//!
+//! The tier's [`ThreadJudge`] is deliberately **sync** so the whole state machine stays unit-testable
+//! with no network. The judge client is async. Rather than make the pure tier async (and its tests
+//! too), this adapter holds a **callable** and drives it synchronously; the callable is the only
+//! thing that touches the network. In tests the callable is a **fake HTTP** that returns a canned
+//! verdict; in production [`live_thread_judge`] wraps the real async client with a `block_on`.
+//!
+//! Because the tier runs **fire-and-forget off the turn path**, that `block_on` must run off the
+//! session's async runtime — the wiring site is a `spawn_blocking` (or a dedicated thread), never the
+//! turn itself. A judge that cannot be reached fails **open**: every check returns `None`, the tier
+//! is a quiet no-op, and the turn is never an error.
+//!
+//! # The checks, and the one thing that is AWAITING
+//!
+//! Two questions per the tier contract, plus the retirement read:
+//!
+//! - [`pin_check`] — does this turn **define the objective / referent**? A yes pins the turn verbatim.
+//! - [`switch_check`] — is this a **clean switch** to unrelated work? A yes lets the tier retire the
+//!   stale objectives the reference could not evict.
+//! - [`retire_check`] — does this turn **resolve or complete** an existing objective? A yes (bar
+//!   [`JUDGE_BAR`], the reference's `0.7`) retires that pin. Asked once **per pin**, all in one
+//!   request so a full set rides one cached prefix.
+//!
+//! **AWAITING OPERATOR — the exact wording.** The tier's source (`threadState.ts`) is not readable
+//! from here (the staging bundle has no `threadState.ts`; the live copy is clean-room-blocked), and
+//! the issue/ledger give the *behaviour* but not the check strings. The wording below is modelled on
+//! the two sanctioned, operator-authored analogue judges that ARE staged —
+//! `memory-orchestration/turnJudge.ts` (a tailored check about a `request`, with the near-miss named
+//! in `no_if`) and `memory-orchestration/supersedeJudge.ts` (the restatement trap in `no_if`) — and
+//! carries the ledger #228 constraints (`441614b0`: retire bar 0.7; `1a817c45`: an acknowledgement
+//! never retires). It is **provisional**: the mechanism is the deliverable, the strings are flagged
+//! for the operator to pin against the real `threadState.ts`.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+
+use crate::judge::{Effort, JudgeConfig, YesNoCheck};
+use crate::thread::{Objective, Pin, ThreadJudge};
+
+/// The probability a check must reach to act: the reference's pin/retire bar (ledger #228 row
+/// `441614b0`, "retire a pin when the reply resolves it (bar 0.7)").
+pub const JUDGE_BAR: f64 = 0.7;
+
+/// Budget for the **per-turn pin check**. The per-turn gate uses the fast path; sized above the tail
+/// so a slow judgement fails open rather than cutting off a real answer (`hunch.ts`,
+/// `DEFAULT_HUNCH_TIMEOUT_MS`).
+pub const PIN_TIMEOUT_MS: u64 = 30_000;
+
+/// Budget for the **batched retire check**: one request carries a check per existing pin, and a full
+/// set takes appreciably longer than a single read (ledger #228 row `9b10bec`, "batched resolve-check
+/// 60 s, single 30 s").
+pub const RETIRE_TIMEOUT_MS: u64 = 60_000;
+
+/// Check 1a — is this turn the user **setting the objective or referent**? A yes pins it verbatim.
+///
+/// `no_if` names the near-misses outright (acknowledgement, status, restatement): naming the case
+/// that *looks* like a yes is the highest-value thing a check does (see `judge::YesNoCheck`).
+#[must_use]
+pub fn pin_check() -> YesNoCheck {
+    YesNoCheck::new(
+        "Is this turn the user setting the objective or the referent for the work?",
+        "the turn states what the user wants done, which subject is in play, or what a name \
+         means — a fresh ask, a corrected objective, or a definition of a term",
+        "the turn is an acknowledgement, a status request, a continuation or restatement of an \
+         objective already set, or a question that does not (re)define what is being worked on",
+    )
+}
+
+/// Check 1b — is this a **clean switch** to unrelated work? The reference could not evict the old
+/// objectives on a switch, which is the dilution defect the tier exists to avoid; this check is the
+/// signal that lets [`crate::thread`] retire them.
+#[must_use]
+pub fn switch_check() -> YesNoCheck {
+    YesNoCheck::new(
+        "Does this turn start work unrelated to the objectives already in progress?",
+        "the user has moved to a different task or subject that has no bearing on the earlier work",
+        "the turn continues, refines, or is part of the same work already under way",
+    )
+}
+
+/// Check 2 — does this turn **resolve or complete** the objective carried by `old`? The retired pin's
+/// verbatim text is named in the question so one batched request can ask about every pin.
+///
+/// `no_if` carries the ledger's acknowledgement rule (`1a817c45`, "never retire a rule/name/convention
+/// on acknowledgement"): a pure acknowledgement is a near-miss that must not retire.
+#[must_use]
+pub fn retire_check(old: &str) -> YesNoCheck {
+    YesNoCheck::new(
+        &format!("Does this turn resolve or complete the objective: \"{old}\"?"),
+        "the objective is now done, abandoned, or replaced by a newer one, so it is no longer part \
+         of the live thread",
+        "the objective is still open, or this turn only acknowledges or refers to it without \
+         resolving it — an acknowledgement never retires",
+    )
+}
+
+/// The normalised **topic key** for a turn's objective. A yes/no judge cannot emit a free-form topic
+/// label, so the topic is derived from the verbatim text itself (lowercased, whitespace-collapsed):
+/// pins whose text does not match are the unrelated objectives a switch must evict, and the key is
+/// what the tier's token-overlap relevance ranks on. A proxy for the judge's own relevance read; it
+/// arrives with the operator's pinned wording.
+#[must_use]
+pub fn topic_key(turn_text: &str) -> String {
+    turn_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// The tier's check-1 verdict, interpreted. [`PIN_CHECK`](pin_check)'s `p_yes` at/above
+/// [`JUDGE_BAR`] means an objective turn; [`switch_check`]'s read sets `topic_switch`. Pure, so the
+/// bar and the topic derivation are testable with no network.
+#[must_use]
+pub fn objective_from_verdict(pin_yes: f64, switch_yes: f64, turn_text: &str) -> Option<Objective> {
+    if pin_yes < JUDGE_BAR {
+        return None;
+    }
+    Some(Objective {
+        topic: topic_key(turn_text),
+        topic_switch: switch_yes >= JUDGE_BAR,
+    })
+}
+
+/// The tier's check-2 verdicts, interpreted: the ids of `existing` whose `p_yes` reached
+/// [`JUDGE_BAR`]. Pure. Ids the judge did not answer, or answered below the bar, are kept.
+#[must_use]
+pub fn retired_from_verdicts(verdicts: &BTreeMap<String, f64>, existing: &[Pin]) -> Vec<String> {
+    existing
+        .iter()
+        .filter(|p| verdicts.get(&p.id).is_some_and(|p_yes| *p_yes >= JUDGE_BAR))
+        .map(|p| p.id.clone())
+        .collect()
+}
+
+/// The sync seam over the async judge client: given a shared `context`, a map of checks, an optional
+/// effort and a timeout, return `{ id → p_yes }`, or `None` when the judgement did not happen.
+/// Production uses the transport built by [`live_thread_judge`]; tests pass a **fake HTTP** returning
+/// a canned verdict. This is the one thing that touches the network, and it is the only reason the
+/// tier's otherwise-pure [`ThreadJudge`] can be asked a real question.
+pub trait JudgeTransport: Send + Sync {
+    /// Ask the judge one or more yes/no checks about one shared context, or `None` when the
+    /// judgement did not happen (unreachable, non-2xx, timeout, unreadable shape — all fail-open).
+    fn judge(
+        &self,
+        context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        effort: Option<Effort>,
+        timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>>;
+}
+
+/// A transport that **never reaches a judge** — the floor when there is no HTTP client (no
+/// `live-transport` feature) and in tests that want a fail-open judge. Every call is `None`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoTransport;
+
+impl JudgeTransport for NoTransport {
+    fn judge(
+        &self,
+        _context: &Value,
+        _checks: &BTreeMap<String, YesNoCheck>,
+        _effort: Option<Effort>,
+        _timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        None
+    }
+}
+
+/// The **live** [`ThreadJudge`]: it answers the tier's two checks through a [`JudgeTransport`].
+/// Fail-open throughout — a judge that cannot be reached makes every check `None`, so
+/// [`crate::thread::observe_turn`] is a quiet no-op and the turn is never an error.
+pub struct HttpThreadJudge {
+    transport: Box<dyn JudgeTransport>,
+}
+
+impl HttpThreadJudge {
+    /// A live judge over an injected transport. The real transport is [`live_thread_judge`]; tests
+    /// inject a fake.
+    #[must_use]
+    pub fn new(transport: impl JudgeTransport + 'static) -> Self {
+        Self {
+            transport: Box::new(transport),
+        }
+    }
+}
+
+impl ThreadJudge for HttpThreadJudge {
+    fn defines_objective(&self, turn_text: &str) -> Option<Objective> {
+        let mut checks = BTreeMap::new();
+        checks.insert("pin".to_string(), pin_check());
+        checks.insert("switch".to_string(), switch_check());
+        let context = json!({ "turn": turn_text });
+        let r = self
+            .transport
+            .judge(&context, &checks, Some(Effort::High), PIN_TIMEOUT_MS)?;
+        // A judge that did not answer the pin check is a fail-open no-op: nothing is pinned.
+        let pin_yes = *r.get("pin")?;
+        // An unanswered switch check is treated as "no switch" — conservative: it never retires.
+        let switch_yes = r.get("switch").copied().unwrap_or(0.0);
+        objective_from_verdict(pin_yes, switch_yes, turn_text)
+    }
+
+    fn supersedes(&self, turn_text: &str, existing: &[Pin]) -> Option<Vec<String>> {
+        if existing.is_empty() {
+            return Some(Vec::new());
+        }
+        // One batched request: a check per pin over a shared context, so a full set rides one
+        // cached prefix (ledger #228 row 9b10bec).
+        let mut checks = BTreeMap::new();
+        for p in existing {
+            checks.insert(p.id.clone(), retire_check(&p.text));
+        }
+        let context = json!({ "turn": turn_text });
+        let r = self
+            .transport
+            .judge(&context, &checks, None, RETIRE_TIMEOUT_MS)?;
+        Some(retired_from_verdicts(&r, existing))
+    }
+}
+
+/// The real transport: it `block_on`s [`crate::judge::judge_yes_no`] on a private runtime.
+#[cfg(feature = "live-transport")]
+struct LiveTransport {
+    cfg: JudgeConfig,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+#[cfg(feature = "live-transport")]
+impl JudgeTransport for LiveTransport {
+    fn judge(
+        &self,
+        context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        effort: Option<Effort>,
+        timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        let rt = self.rt.as_ref()?;
+        rt.block_on(crate::judge::judge_yes_no(
+            context, checks, &self.cfg, effort, timeout_ms,
+        ))
+    }
+}
+
+/// The **live** judge wired to the real client: a [`HttpThreadJudge`] whose transport `block_on`s
+/// [`crate::judge::judge_yes_no`]. Returns `None`-safe results exactly like the client.
+///
+/// **Run this off the session's async runtime.** The tier is fire-and-forget off the turn path, so
+/// the call site is a `spawn_blocking` (or a dedicated thread); `block_on` from inside the session's
+/// own runtime would panic. Without the `live-transport` feature there is no HTTP client, so
+/// [`crate::judge::judge_yes_no`] is already absent and every check here is fail-open `None`.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn live_thread_judge(cfg: JudgeConfig) -> HttpThreadJudge {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok();
+    HttpThreadJudge::new(LiveTransport { cfg, rt })
+}
+
+/// Without the `live-transport` feature there is no HTTP client, so the live judge is simply
+/// **absent** — every check fails open to `None` and the tier is a quiet no-op. The transport never
+/// reaches a judge, but it is still a valid [`ThreadJudge`], so callers need no feature gate of their
+/// own.
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub fn live_thread_judge(_cfg: JudgeConfig) -> HttpThreadJudge {
+    HttpThreadJudge::new(NoTransport)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thread::{ThreadState, ThreadUpdate};
+    use std::sync::{Arc, Mutex};
+
+    /// A **fake HTTP**: a scripted response per check id, or `None` for an unreachable judge. Records
+    /// the ids it was asked, so a test can assert the batched retire call carried one check per pin.
+    #[derive(Default)]
+    struct Fake {
+        verdicts: Mutex<Option<BTreeMap<String, f64>>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn answering(pairs: &[(&str, f64)]) -> Arc<Self> {
+            let mut m = BTreeMap::new();
+            for (id, p) in pairs {
+                m.insert((*id).to_string(), *p);
+            }
+            Arc::new(Self {
+                verdicts: Mutex::new(Some(m)),
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// An unreachable judge — every call fails open.
+        fn unreachable() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn judge(self: &Arc<Self>) -> HttpThreadJudge {
+            HttpThreadJudge::new(Arc::clone(self))
+        }
+    }
+
+    impl JudgeTransport for Arc<Fake> {
+        fn judge(
+            &self,
+            _context: &Value,
+            checks: &BTreeMap<String, YesNoCheck>,
+            _effort: Option<Effort>,
+            _timeout_ms: u64,
+        ) -> Option<BTreeMap<String, f64>> {
+            for id in checks.keys() {
+                self.asked.lock().unwrap().push(id.clone());
+            }
+            self.verdicts.lock().unwrap().clone()
+        }
+    }
+
+    #[test]
+    fn check_wording_carries_the_ledger_constraints() {
+        // The acknowledgement near-miss must be named in the retire check's no_if (ledger 1a817c45).
+        let rc = retire_check("build the table");
+        assert!(rc.question.contains("build the table"), "{}", rc.question);
+        assert!(
+            rc.no_if.contains("acknowledgement"),
+            "the acknowledgement near-miss is named: {}",
+            rc.no_if
+        );
+        // The pin and switch questions are distinct — they answer different checks.
+        assert_ne!(pin_check().question, switch_check().question);
+    }
+
+    #[test]
+    fn objective_from_verdict_gates_on_the_bar_and_reads_the_switch() {
+        // At/above the bar: an objective, with the switch read.
+        let o = objective_from_verdict(0.9, 0.9, "  Build the  WIDGET  ").unwrap();
+        assert!(o.topic_switch);
+        assert_eq!(o.topic, "build the widget", "normalised topic key");
+        // Below the bar: not an objective.
+        assert!(objective_from_verdict(0.69, 0.9, "hi").is_none());
+        // A decisive yes with no switch read: an objective, no switch.
+        let o = objective_from_verdict(0.7, 0.0, "hi").unwrap();
+        assert!(!o.topic_switch);
+    }
+
+    #[test]
+    fn a_verdict_pins_a_turn_and_a_retire_verdict_retires_it() {
+        let judge = Fake::answering(&[("pin", 0.95), ("switch", 0.02), ("t1", 0.9)]);
+        let j = judge.judge();
+        let mut st = ThreadState::new(true);
+        let up = st.observe_turn("t1", "build the table", &j);
+        assert!(matches!(up, ThreadUpdate::Pinned { .. }), "{up:?}");
+        assert_eq!(st.pins().len(), 1);
+        // A later objective that resolves t1: the batched retire check retires it.
+        let up = st.observe_turn("t2", "the table is done, now write the report", &j);
+        assert!(
+            up.retired().iter().any(|p| p.id == "t1"),
+            "t1 retired: {:?}",
+            up.retired()
+        );
+        // The retire request asked one check per existing pin.
+        assert!(judge.asked.lock().unwrap().iter().any(|id| id == "t1"));
+    }
+
+    #[test]
+    fn unreachable_judge_is_fail_open_and_leaves_state_unchanged() {
+        let judge = Fake::unreachable();
+        let j = judge.judge();
+        let mut st = ThreadState::new(true);
+        let up = st.observe_turn("t1", "build the table", &j);
+        assert_eq!(up, ThreadUpdate::Noop, "fail-open: no pin, no error");
+        assert!(
+            st.pins().is_empty(),
+            "state unchanged on an unreachable judge"
+        );
+    }
+
+    #[test]
+    fn a_below_bar_pin_verdict_does_not_pin() {
+        // The judge answered, but not an objective (below the bar) — no pin, no error.
+        let judge = Fake::answering(&[("pin", 0.1), ("switch", 0.0)]);
+        let mut st = ThreadState::new(true);
+        assert_eq!(
+            st.observe_turn("t1", "thanks!", &judge.judge()),
+            ThreadUpdate::Noop
+        );
+        assert!(st.pins().is_empty());
+    }
+
+    #[test]
+    fn supersedes_with_no_pins_makes_no_request() {
+        let judge = Fake::answering(&[("pin", 0.9)]);
+        let mut st = ThreadState::new(true);
+        // No pins yet: check 2 must short-circuit without touching the transport.
+        st.observe_turn("t1", "hi", &judge.judge());
+        let asked = judge.asked.lock().unwrap().clone();
+        // Only the check-1 ids were asked; there was no retire check to send.
+        assert!(
+            !asked.iter().any(|id| id.starts_with('t')),
+            "no per-pin retire check was sent: {asked:?}"
+        );
+    }
+}

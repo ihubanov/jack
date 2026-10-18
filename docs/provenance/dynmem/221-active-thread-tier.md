@@ -19,12 +19,25 @@ the first commit, not retrofits.
 | 2026-10-18 | **The judge client (slice 2) — one `POST <url>/v1/judge` for a calibrated yes/no, fail-open on every path.** The active-thread tier's two checks are answered by Jack's own judge client: a shared `context` plus a map of `YesNoCheck {question, yes_if, no_if}`, answered by `{results:{id:{p_yes}}}`. `judge_request_body` is the pure request shape; `parse_yes_no_results` reads `p_yes` (finite, in `0..=1`) and returns `None` for every unreadable shape (no `results`, non-object, empty, out-of-range); an unreachable service, a non-2xx, a timeout, or no transport at all are **all** `None` = "don't act". `is_unsure` marks the middle band `(0.15, 0.85)` — a shrug, not an answer — so a durable caller can raise `Effort` rather than act on a coin flip. | Ported from `judge/hunch.ts` and `judge/hunchProvision.ts` (operator-authored, staging bundle); graded by `judge::tests::request_body_has_the_yesno_shape_and_omits_unset_fields`, `judge::tests::parse_reads_p_yes_and_rejects_bad_shapes`, `judge::tests::is_unsure_is_the_open_middle_band`, `judge::tests::empty_checks_is_an_empty_success_with_no_request`, `judge::tests::without_live_transport_the_judge_is_absent_and_fail_open`. | — (operator-authored port) | — (unit fixtures) |
 | 2026-10-18 | **The judge endpoint is Jack's own knob and defaults to the service's loopback address.** `JACK_JUDGE_URL` (+ `JACK_JUDGE_MODEL`, `JACK_JUDGE_API_KEY`) replaces the reference's `HUNCH_URL`/`HUNCH_MODEL`/`HUNCH_API_KEY` (#153 class 2 — never a tool-shared name; #207 is the failure mode). Unlike the embedding tier there is always a config: an unset URL resolves to `http://127.0.0.1:8791`. Missing `live-transport` ⇒ the judge is absent ⇒ `None` (fail-open), the same as every other failure. | Jack's own names (operator ruling 2026-10-13, #153 class 2); graded by `judge::tests::config_defaults_to_loopback_and_reads_jack_names` and `jack-config::tests::env_key_chains_are_jack_only`. | — | — |
 
-**Non-coverage (slice 2).** The judge client is **not yet wired to a `ThreadJudge`**: the tier's
-`ThreadJudge` trait is **sync** while the judge is an async, fire-and-forget call, so the adapter
-that drives `observe_turn` from a completed judgement is the next increment. `HUNCH_REF` /
-`hunchProvision` (auto-starting the judge service) is **not** ported — the reference's provisioner
-`git clone`s and `pip install`s a service into `$HOME`, which the observer's own launch-safety note
-records as a network side-door (§ the #202 provenance row), not a behaviour to reproduce.
+| 2026-10-18 | **The live judge (slice 3) — the sync `ThreadJudge` answered by the async judge client, fail-open.** `HttpThreadJudge` implements the tier's sync `ThreadJudge` on top of a `JudgeTransport` seam; the trait stays sync so the pure tier stays network-free, and the transport is the only thing that touches the wire. In production `live_thread_judge` wraps `judge_yes_no` in a `block_on` (run off the turn path — a `spawn_blocking`); in tests a **fake HTTP** returns a canned verdict. A judge that cannot be reached makes every check `None` and `observe_turn` is a quiet no-op. | Contract from issue #221 ("the judge is Jack's own judge client … a judge that cannot be reached must make the tier a quiet no-op"); graded by `thread_judge::tests::a_verdict_pins_a_turn_and_a_retire_verdict_retires_it`, `thread_judge::tests::unreachable_judge_is_fail_open_and_leaves_state_unchanged`, `thread_judge::tests::a_below_bar_pin_verdict_does_not_pin`. | — (operator-authored port) | — (unit fixtures) |
+| 2026-10-18 | **The tier's two checks, plus the batched retire read.** Check 1 is `pin_check` (is this turn setting the objective/referent) and `switch_check` (is this a clean switch to unrelated work) in one request; check 2 is `retire_check` (does this turn resolve/complete an existing objective), asked **once per pin in a single batched request** so a full set rides one cached prefix. A verdict acts only at/above `JUDGE_BAR = 0.7` (ledger #228 row `441614b0`); the pin text named in the retire question keeps the acknowledgement near-miss out (row `1a817c45`). | The #221 issue contract + ledger #228 rows (`441614b0` bar 0.7, `1a817c45` acknowledgement-never-retires, `9b10bec` batched 60 s / single 30 s timeouts); graded by `thread_judge::tests::check_wording_carries_the_ledger_constraints`, `thread_judge::tests::objective_from_verdict_gates_on_the_bar_and_reads_the_switch`, `thread_judge::tests::supersedes_with_no_pins_makes_no_request`. | — | — (unit fixtures) |
+| 2026-10-18 | **The `ThreadJudge` is sync over an async client — the adapter is a callable seam, not a second transport.** A yes/no judge cannot emit a free-form topic, so the objective's topic key is derived from the verbatim turn text (lowercased, whitespace-collapsed) — the same token-overlap proxy the tier already ranks on; the switch signal rides `switch_check`, not the topic. | Contract from the sync trait (slice 1) + the async client (slice 2); graded by `thread_judge::tests::objective_from_verdict_gates_on_the_bar_and_reads_the_switch`. | — | — (unit fixtures) |
+
+**Non-coverage (slice 2).** The judge client is **not yet wired to a `ThreadJudge`** by itself — that
+is slice 3, which supplies `HttpThreadJudge` (above). `HUNCH_REF` / `hunchProvision` (auto-starting
+the judge service) is **not** ported — the reference's provisioner `git clone`s and `pip install`s a
+service into `$HOME`, which the observer's own launch-safety note records as a network side-door (§
+the #202 provenance row), not a behaviour to reproduce.
+
+**Non-coverage (slice 3).** The live judge is a real `ThreadJudge` but is **not yet wired into the
+agent loop**: nothing holds a `ThreadState` beside the fold cache or calls `observe_turn` yet (that
+is the same #220 fold-wiring gap as slice 1, `jack-core/220-fold-core`). `live_thread_judge` builds a
+private `tokio` runtime and `block_on`s the client, so its call site **must** be off the session's
+async runtime (a `spawn_blocking`/dedicated thread) — a `block_on` inside the session's own runtime
+would panic; this is documented on the function and is the contract the wiring must honour. The
+`hunchBoolAccurate` re-ask (raise `Effort` to `max` when a durable verdict lands in the unsure middle
+band) is **not** ported: slice 3 sends `High` for the per-turn pin check and the service default for
+the retire check, and does not yet re-ask on a shrug.
 
 **Non-coverage (slice 1).** The **live judge client** is a trait seam only: `UnreachableJudge`
 (always fail-open) ships, but no fire-and-forget network judge is wired, and the tier is **not yet
@@ -38,3 +51,11 @@ judge. This module is **additive** to `crates/jack-dynmem` (new `thread` module;
 **Decision AWAITING OPERATOR** (recorded here, not assumed): `DEFAULT_STALE_TURNS = 6` (the
 abandonment window) is a Jack-side choice — the reference had no such rule. The operator may want a
 different window, or abandonment keyed on the judge rather than on token overlap.
+
+**Decision AWAITING OPERATOR — the check wording (slice 3).** The tier's `threadState.ts` is not
+readable here (absent from the staging bundle; the live copy is clean-room-blocked), so the *exact*
+`pin_check`/`switch_check`/`retire_check` strings are **not** available. The slice-3 strings are
+modelled on the two sanctioned operator-authored analogue judges that ARE staged
+(`memory-orchestration/turnJudge.ts`, `memory-orchestration/supersedeJudge.ts`) and carry the ledger
+#228 constraints, but they are **provisional**: the operator should pin them against the real
+`threadState.ts` before the tier is relied on in a live session.
