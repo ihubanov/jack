@@ -7,7 +7,7 @@
 //!
 //! The **heading `# Language` is load-bearing** (a model keys off it; `docs/HARNESS_AGENT_PROMPTS.md`
 //! §2.12 pins it). The body is Jack's own prose carrying the same instruction; per the register's §1
-//! ruling the reference's reproduced string is not a copy source.
+//! ruling the earlier harness's reproduced string is not a copy source.
 //!
 //! **Dynamic** — the language is a per-session configuration fact, so the section lives below the
 //! cache boundary.

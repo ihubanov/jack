@@ -9,7 +9,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Jack's dynamic-memory transcript tier (spec §5 / the operator's SHARPSHOOTER port): the embedding client + on-disk vector store + hybrid recall, with a token-overlap degradation path."
+description = "Jack's dynamic-memory transcript tier (spec §5): the embedding client + on-disk vector store + hybrid recall, with a token-overlap degradation path."
 
 [features]
 # The live embedding transport (`POST /v1/embeddings`). Off by default so the core stays

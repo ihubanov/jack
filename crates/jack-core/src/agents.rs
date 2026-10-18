@@ -197,13 +197,13 @@ pub enum ToolAllowlist {
 
 /// The tools a subagent type may use, per the observed `Agent` description.
 ///
-/// Unknown types fall back to [`ToolAllowlist::All`]: the reference uses `general-purpose`
-/// when `subagent_type` is omitted, and its description marks that type as `Tools: *`.
+/// Unknown types fall back to [`ToolAllowlist::All`]: `general-purpose` applies
+/// when `subagent_type` is omitted, and the sub-agent description marks that type as `Tools: *`.
 pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
     match subagent_type {
         None | Some("general-purpose") => ToolAllowlist::All,
         Some("statusline-setup") => ToolAllowlist::Only(vec!["Read".into(), "Edit".into()]),
-        Some("claude-takeover") => ToolAllowlist::Only(vec![
+        Some("session-takeover") => ToolAllowlist::Only(vec![
             "Bash".into(),
             "Read".into(),
             "Edit".into(),
@@ -519,7 +519,7 @@ Guidelines:
   must be used for further status line changes. Also ensure that the user is informed that they can ask
   the Assistant to continue to make changes to the status line."####;
 
-/// The `claude-takeover` (session-takeover) sub-agent's own system prompt (P-31).
+/// The `session-takeover` sub-agent's own system prompt (P-31).
 /// **`docs/HARNESS_AGENT_PROMPTS.md` §8 fence, verbatim as written** — the doc marks this agent's
 /// prompt *generalised* (2026-10-18 supervisor ruling: the generalised text **is** the spec). It names
 /// command-line *applications* ("an upstream CLI installation", "this CLI"), not the product stand-in,
@@ -746,7 +746,7 @@ pub const SUBAGENT_TYPES: &[&str] = &[
     "Plan",
     "verification",
     "statusline-setup",
-    "claude-takeover",
+    "session-takeover",
 ];
 
 /// The registered definition for `agent_type`, or the general-purpose fallback for an unknown or
@@ -754,7 +754,7 @@ pub const SUBAGENT_TYPES: &[&str] = &[
 ///
 /// A `system` of `None` means "no prompt written for this type yet", and [`FALLBACK_SUBAGENT_PROMPT`]
 /// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25), `verification` (P-26),
-/// `statusline-setup` (P-28) and `claude-takeover` (P-31) all supply their own. `when_to_use` is
+/// `statusline-setup` (P-28) and `session-takeover` (P-31) all supply their own. `when_to_use` is
 /// Jack's own brief description, not a copied string.
 #[must_use]
 pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
@@ -790,8 +790,8 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             Some(STATUSLINE_SETUP_SUBAGENT_PROMPT),
         ),
         // P-31 — the session-takeover agent; it carries its own (§8, generalised) prompt.
-        Some("claude-takeover") => d(
-            "claude-takeover",
+        Some("session-takeover") => d(
+            "session-takeover",
             "imports another tool's project configuration into Jack",
             Some(SESSION_TAKEOVER_SUBAGENT_PROMPT),
         ),
@@ -1004,7 +1004,7 @@ where
 /// This is the "scheduler/notification channel that is not part of this seam" (`agents.rs:330`):
 /// jack-core owns the **contract**, the caller owns the **execution** — a thread pool, a task on
 /// the caller's own async runtime, or a separate process. The contract is what makes the free lead
-/// (`JACK_REWRITE_PLAN.md:49`) possible at this layer:
+/// possible at this layer:
 ///
 /// - `dispatch` **must return before the child finishes** — that is the whole point; the lead
 ///   keeps its turn;
@@ -1733,7 +1733,7 @@ mod tests {
             Some(STATUSLINE_SETUP_SUBAGENT_PROMPT)
         );
         assert_eq!(
-            subagent_definition(Some("claude-takeover")).system,
+            subagent_definition(Some("session-takeover")).system,
             Some(SESSION_TAKEOVER_SUBAGENT_PROMPT)
         );
         // The allowlist still comes from the one existing source of truth.
@@ -1765,7 +1765,7 @@ mod tests {
         assert!(p.starts_with(EXPLORE_SUBAGENT_PROMPT));
         // The takeover agent (P-31) carries its own §8 prompt too — rendered (voice-applied), never
         // the fallback, and never the lead's prompt.
-        let s = subagent_system_prompt(Some("claude-takeover"), "");
+        let s = subagent_system_prompt(Some("session-takeover"), "");
         assert!(s.starts_with(&crate::prompt::apply_voice(
             SESSION_TAKEOVER_SUBAGENT_PROMPT
         )));
@@ -1973,11 +1973,11 @@ mod tests {
     /// tool, "this CLI" install), not the product stand-in, so the voice rename leaves them alone.
     #[test]
     fn takeover_prompt_is_the_generalised_spec_text_verbatim() {
-        let shipped = subagent_system_prompt(Some("claude-takeover"), "");
+        let shipped = subagent_system_prompt(Some("session-takeover"), "");
         assert!(shipped.contains("an upstream CLI installation"));
         assert!(shipped.contains("this CLI\nuses a differently-named config directory"));
         assert_eq!(
-            subagent_definition(Some("claude-takeover")).system,
+            subagent_definition(Some("session-takeover")).system,
             Some(SESSION_TAKEOVER_SUBAGENT_PROMPT)
         );
     }

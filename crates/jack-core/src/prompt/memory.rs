@@ -25,7 +25,7 @@ pub fn render(f: &Facts) -> String {
         if index > 0 {
             out.push_str("\n\n");
         }
-        // Jack's own marker wording (the register ruling: Jack's text, not the reference's).
+        // Jack's own marker wording (the register ruling: Jack's text, not a copy of the harness).
         let path = &file.path;
         out.push_str(&format!("Contents of {path}:\n\n"));
         out.push_str(file.contents.trim_end());

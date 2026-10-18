@@ -1,8 +1,8 @@
 //! #129 — every turn carries a non-null `system` block naming Jack.
 //!
 //! Jack previously sent **no** system block, so a model answered from its own priors and
-//! introduced itself as "Claude, made by Anthropic" (the model's default — not a string in
-//! Jack). This exercises the real encode path (`jack_provider::encode_request`) and pins the
+//! introduced itself with its own default identity (not a string in Jack). This exercises the
+//! real encode path (`jack_provider::encode_request`) and pins the
 //! assertion, together with the **negative control** that proves it is load-bearing: the same
 //! predicate must FAIL on a request with no system (today's pre-fix capture).
 
@@ -59,7 +59,7 @@ fn wire_body_carries_a_system_block_naming_jack() {
         "expected a non-null system naming Jack, got: {}",
         wire.body
     );
-    // The block is a text block — the reference's `system` shape is a list of text blocks.
+    // The block is a text block — the wire `system` shape is a list of text blocks.
     let v: serde_json::Value = serde_json::from_str(&wire.body).unwrap();
     assert_eq!(v["system"][0]["type"], "text");
 }

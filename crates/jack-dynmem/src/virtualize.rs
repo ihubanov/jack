@@ -24,11 +24,11 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// History-token budget above which the fold engages: 2x the tail cap, so a folded request still
-/// has room to regrow before the next fold. The operator's `BEAST_SAGE_SHARPSHOOTER_BUDGET`.
+/// has room to regrow before the next fold.
 pub const DEFAULT_BUDGET: usize = 16_000;
 
 /// The verbatim tail is capped at this many messages — the secondary ceiling that keeps a burst of
-/// tool traffic from refilling the window. The operator's `BEAST_SAGE_SHARPSHOOTER_TAIL`.
+/// tool traffic from refilling the window.
 pub const DEFAULT_TAIL: usize = 16;
 
 /// Dense/sparse transcript recall depth (tier A).
@@ -196,7 +196,7 @@ pub fn chunk_candidate<'a>(id: &'a str, text: &'a str) -> Option<(&'a str, &'a s
 /// The **thread** a fold or a store write is attributable to.
 ///
 /// Keying by session id alone is WRONG: Agent-tool sub-agents and agent-type hooks run in the same
-/// process under the **same session id** (found live in the operator's claude-local !187). Every
+/// process under the **same session id** (found live in the operator's harness !187). Every
 /// cache entry and every store write must be attributable to the thread that produced it, and the
 /// fold must **refuse a non-main thread by construction**. A [`ThreadKey`] therefore carries the
 /// session id *and* the agent id: [`ThreadKey::main`] is the user-facing thread, and

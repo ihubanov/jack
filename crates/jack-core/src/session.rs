@@ -17,7 +17,7 @@
 //!
 //! The on-disk layout, record types/fields, and resume semantics are reproduced from the
 //! M0 observation (`docs/spec/session/session-store.md`) and its fixtures
-//! (`conformance/fixtures/session/`). The reference was run and observed; its source was
+//! (`conformance/fixtures/session/`). The harness was run and observed; its source was
 //! never read. Jack's own config home is `JACK_CONFIG_DIR` else `~/.jack` — Jack reads and writes
 //! that single home and no legacy directory (operator ruling 2026-10-13, #153).
 
@@ -36,7 +36,7 @@ pub const TRANSCRIPT_EXT: &str = "jsonl";
 
 /// One parsed transcript record, kept only as far as resume needs it.
 enum Record {
-    /// A `user`/`assistant` record carrying an Anthropic-shaped `message`.
+    /// A `user`/`assistant` record carrying a Messages-API-shaped `message`.
     Message {
         /// The decoded message.
         message: Message,
@@ -54,7 +54,7 @@ pub fn resolve_home(jack_config_dir: Option<&str>, home: &Path) -> PathBuf {
     jack_config::resolve_config_home(jack_config_dir, home)
 }
 
-/// Whether `id` is a canonical UUID (8-4-4-4-12 hex). The reference's `--resume` contract
+/// Whether `id` is a canonical UUID (8-4-4-4-12 hex). The `--resume` contract
 /// rejects anything else when used with `--print` (spec §6).
 #[must_use]
 pub fn is_valid_session_id(id: &str) -> bool {
@@ -582,7 +582,7 @@ impl Session {
         })
     }
 
-    /// Journal an inbound peer message exactly as the reference does on receipt: the two
+    /// Journal an inbound peer message exactly as the observed harness does on receipt: the two
     /// `queue-operation` records then a `user` text record carrying the wrapped
     /// `<peer-message …>` body.
     ///
@@ -737,7 +737,7 @@ fn parse_record(value: &Value) -> Record {
     }
 }
 
-/// Encode a [`Message`] in the Anthropic Messages block shape the transcript stores (spec §4).
+/// Encode a [`Message`] in the Messages API block shape the transcript stores (spec §4).
 fn message_to_wire(message: &Message) -> Value {
     let blocks: Vec<Value> = message.content.iter().map(block_to_wire).collect();
     // A plain user text turn is stored as a bare string (spec §4.1); everything else is a
@@ -772,7 +772,7 @@ fn role_str(role: Role) -> &'static str {
     }
 }
 
-/// One content block → the Anthropic block JSON stored in a transcript.
+/// One content block → the Messages API block JSON stored in a transcript.
 fn block_to_wire(block: &ContentBlock) -> Value {
     match block {
         ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
@@ -841,7 +841,7 @@ fn block_from_wire(value: &Value) -> Option<ContentBlock> {
 /// the `<peer-message …>` envelope, a blank-line-separated self-asserted-sender warning, and
 /// the reply instruction naming the sender's `replyTo` socket.
 ///
-/// Byte-for-byte from the reference receive-path observation
+/// Byte-for-byte from the observed receive path
 /// (`docs/provenance/peer/82-m6-peer-gate.md`, 2026-10-05): the sender name is echoed in the
 /// warning (it is self-asserted, hence `identity="unverified"`). Deliberately not "cleaned up":
 /// the warning text is the observed contract.
@@ -1030,7 +1030,7 @@ mod tests {
             .record_peer_message(
                 "peerC-yj",
                 "HELLO-FROM-A-PROBE",
-                "uds:/tmp/claude-local-1000/1129353.sock",
+                "uds:/tmp/jack-1000/1129353.sock",
             )
             .unwrap();
 
@@ -1051,9 +1051,9 @@ mod tests {
         assert!(body.starts_with("<peer-message from=\"peerC-yj\" identity=\"unverified\">\n"));
         assert!(body.contains("HELLO-FROM-A-PROBE"));
         assert!(body.contains("\n</peer-message>\n"));
-        assert!(body.contains(
-            "Reply to it with SendMessage to \"uds:/tmp/claude-local-1000/1129353.sock\"."
-        ));
+        assert!(
+            body.contains("Reply to it with SendMessage to \"uds:/tmp/jack-1000/1129353.sock\".")
+        );
         // The wrapped body is the same text queued for the model.
         assert_eq!(records[0]["content"].as_str().unwrap(), body);
         std::fs::remove_dir_all(&home).ok();
