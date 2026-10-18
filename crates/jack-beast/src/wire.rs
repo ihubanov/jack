@@ -37,8 +37,8 @@
 //! - The `recall_mode` enum and the exact wording of `filter_note` (redacted in the envelope
 //!   fixture) — [`synthesise_filter_note`] composes the observed sentence shape.
 
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -49,6 +49,7 @@ use serde_json::{json, Value};
 use crate::client::{SageError, SageTransport};
 use crate::request::{BacklogRequest, MemoryType, RecallRequest, RememberRequest};
 use crate::response::{MemoryRecord, RecallEnvelope, StagedRecord};
+use crate::submit_class::{classify_submit, SubmitClass};
 
 /// The embed step (observed: `POST /v1/embed {"text": q}`).
 pub const EMBED_PATH: &str = "/v1/embed";
@@ -554,6 +555,39 @@ fn read_agent_seed() -> Result<Vec<u8>, SageError> {
 pub struct HttpSageTransport {
     config: HttpSageConfig,
     signer: SageSigner,
+    /// The single-process write serialization (#238): one `Arc<Mutex<()>>` shared by every clone
+    /// of this transport, so at most **one** SAGE write is in flight per process. Across processes
+    /// of the same user (who shares one signing key) the fence is handled by the held-retry below.
+    write_lock: Arc<Mutex<()>>,
+}
+
+/// The held-fence retry schedule for a SAGE write: 2/4/6 s between attempts (#238, port of the
+/// operator's ruling that one user has one signing key, so concurrent sessions contend for it).
+///
+/// Up to three retries — four attempts in total — of the **identical** call. This is safe because
+/// the fence is checked **before** anything is signed or sent, so a retry cannot double-write.
+/// (This is the cross-process fence policy. [`crate::submit_class::HELD_DELAY_MS`] is the narrower
+/// session-local default carried by the #210 classifier.)
+pub const HELD_RETRY_BACKOFF_SECS: [u64; 3] = [2, 4, 6];
+
+/// The held-retry log line (#238; ledger #228 row 26 names `…, held, retry n/3`). A pure function
+/// so the wording is asserted directly rather than by capturing stderr.
+fn held_retry_log(attempt: usize, max: usize) -> String {
+    format!("sage-submit: held, retry {attempt}/{max}")
+}
+
+/// The **agent-independent** idempotency key for a **task create**, derived from `domain` +
+/// `content` only (#238). Two concurrent sessions of the same user creating the same task compute
+/// the same key, so SAGE converges on one task. The signing agent id is deliberately **not** an
+/// input: a per-session key would defeat exactly the convergence the fence needs.
+fn task_idempotency_key(domain: &str, content: &str) -> String {
+    let mut canonical = Vec::with_capacity(domain.len() + content.len() + 1);
+    canonical.extend_from_slice(domain.as_bytes());
+    // A `\0` separator so ("ab","c") and ("a","bc") do NOT collide.
+    canonical.push(0);
+    canonical.extend_from_slice(content.as_bytes());
+    let hash = digest::digest(&digest::SHA256, &canonical);
+    format!("sage-task:{}", hex(hash.as_ref()))
 }
 
 impl HttpSageTransport {
@@ -564,7 +598,11 @@ impl HttpSageTransport {
     /// [`SageError::Config`] if the agent seed is invalid.
     pub fn new(config: HttpSageConfig) -> Result<Self, SageError> {
         let signer = SageSigner::from_seed(&config.agent_seed)?;
-        Ok(Self { config, signer })
+        Ok(Self {
+            config,
+            signer,
+            write_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Build from the environment; `Ok(None)` when the node is not configured.
@@ -708,7 +746,9 @@ impl HttpSageTransport {
         })
     }
 
-    fn submit(&self, request: &RememberRequest) -> Result<(), SageError> {
+    /// The observed `POST /v1/memory/submit` body, with the #238 **agent-independent** idempotency
+    /// key added for a **task** create.
+    fn submit_body(&self, request: &RememberRequest) -> Result<Vec<u8>, SageError> {
         let memory_type = request.memory_type.unwrap_or(MemoryType::Fact);
         let memory_type = serde_json::to_value(memory_type)
             .ok()
@@ -722,6 +762,11 @@ impl HttpSageTransport {
             .or_else(|| self.config.domain_tag.clone())
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| OBSERVED_AGENT_DOMAIN.to_string());
+        // Non-task memory has NO idempotency key (see `submit_class.rs`), which is why an
+        // `Indeterminate` write must never be resubmitted; a TASK create does, so concurrent
+        // sessions converge on one task (#238).
+        let is_task = memory_type == "task";
+        let idempotency_key = is_task.then(|| task_idempotency_key(&domain, &request.content));
         let mut body = json!({
             "confidence_score": request.confidence.unwrap_or(DEFAULT_UNGROUNDED_CONFIDENCE),
             "content": request.content,
@@ -730,30 +775,97 @@ impl HttpSageTransport {
             "memory_type": memory_type,
             "provider": self.config.provider,
         });
+        if let Some(key) = idempotency_key {
+            body["idempotency_key"] = json!(key);
+        }
         if let Some(tags) = &request.tags {
             body["tags"] = json!(tags);
         }
-        let body = serde_json::to_vec(&body).map_err(|e| SageError::Malformed {
+        serde_json::to_vec(&body).map_err(|e| SageError::Malformed {
             tool: "sage_remember".into(),
             detail: format!("serialize submit request: {e}"),
-        })?;
-        let headers = self.auth_headers("POST", SUBMIT_PATH, &body)?;
+        })
+    }
+
+    /// Submit one write. Serialized within the process and retried on the signer fence (#238).
+    ///
+    /// At most **one** SAGE write is in flight per process ([`Self::write_lock`]); across processes
+    /// of the same user, a response naming the signing-key fence is retried **identically** up to
+    /// three times at 2/4/6 s ([`HELD_RETRY_BACKOFF_SECS`]). An `Indeterminate` response is
+    /// **never** retried — it is a 2xx whose tx may already have committed and there is no
+    /// idempotency key for non-task memory, so a resubmit would double-write (the node reconciles
+    /// by `tx_hash`).
+    fn submit(&self, request: &RememberRequest) -> Result<(), SageError> {
+        let schedule: Vec<Duration> = HELD_RETRY_BACKOFF_SECS
+            .iter()
+            .map(|&secs| Duration::from_secs(secs))
+            .collect();
+        self.submit_with_schedule(request, &schedule)
+    }
+
+    /// [`Self::submit`] with an explicit retry schedule (the unit tests pass `&[]` or zero-length
+    /// delays so the fence logic is exercised without a real 2/4/6 s wait).
+    fn submit_with_schedule(
+        &self,
+        request: &RememberRequest,
+        schedule: &[Duration],
+    ) -> Result<(), SageError> {
+        let body = self.submit_body(request)?;
         let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
-        self.ensure_egress(&url)?;
-        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+        // One write in flight per process: every clone shares this `Arc`, so a second session in
+        // this process serializes behind the first. Held across the retries on purpose.
+        let _writing = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut retries = 0usize;
+        loop {
+            let (status, parsed) = self.submit_once(&url, &body)?;
+            match classify_submit(status, &parsed) {
+                // 2xx, not indeterminate (or an empty/200 body): the write committed.
+                SubmitClass::Ok => return Ok(()),
+                // The tx MAY have committed and there is no idempotency key for non-task memory:
+                // resubmitting would double-write. The node reconciles by `tx_hash` — stop.
+                SubmitClass::Indeterminate => return Ok(()),
+                SubmitClass::Held => {
+                    if retries < schedule.len() {
+                        retries += 1;
+                        eprintln!("{}", held_retry_log(retries, schedule.len()));
+                        std::thread::sleep(schedule[retries - 1]);
+                        continue;
+                    }
+                    return Err(SageError::Rejected {
+                        tool: "sage_remember".into(),
+                        detail: format!("signing key still held after {retries} held-retries"),
+                    });
+                }
+                // No second/shared write path exists in Jack, so there is nothing to fall back to;
+                // surface it (the `sage_remember` caller treats the commit as best-effort).
+                SubmitClass::Fail | SubmitClass::GrantMissing => {
+                    return Err(SageError::Rejected {
+                        tool: "sage_remember".into(),
+                        detail: format!("HTTP {status}: {parsed}"),
+                    });
+                }
+            }
+        }
+    }
+
+    /// One `POST /v1/memory/submit` round-trip: the raw status and the parsed body (for the
+    /// response classifier). A fresh nonce/timestamp per attempt — the signature covers both, so
+    /// this is still the *identical* payload; reusing a nonce would be a replay. A transport
+    /// failure is **not** a fence and is not retried here.
+    fn submit_once(&self, url: &str, body: &[u8]) -> Result<(u16, Value), SageError> {
+        let headers = self.auth_headers("POST", SUBMIT_PATH, body)?;
+        self.ensure_egress(url)?;
+        let response = crate::http::request(url, "POST", &headers, body).map_err(|e| {
             SageError::Transport(format!(
                 "SAGE node unreachable at {}: {e}",
                 self.config.endpoint
             ))
         })?;
-        // 200/201/202 all mean the write was accepted (observed 202 for the fact submit).
-        if !(200..300).contains(&response.status) {
-            return Err(SageError::Rejected {
-                tool: "sage_remember".into(),
-                detail: format!("HTTP {}: {}", response.status, response.body_text()),
-            });
-        }
-        Ok(())
+        let parsed = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        Ok((response.status, parsed))
     }
 
     /// The board **read**: a signed `GET /v1/memory/tasks` (observed shape). The node returns
@@ -992,5 +1104,171 @@ mod egress_tests {
                 "`{tool}` must name the missing write route: {err}"
             );
         }
+    }
+
+    // ---- #238: the signing-key fence on the write path -----------------------------------------
+
+    /// One `HTTP/1.1` response with a JSON body.
+    fn http_response(status_line: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    }
+
+    /// The requests a scripted test server recorded.
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// A server that serves each canned response in turn, one per connection, recording the raw
+    /// request it saw. Returns the endpoint URL and the recorded requests.
+    fn serve_scripted(responses: Vec<String>) -> (String, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for response in responses {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                sink.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    /// The JSON body of a recorded HTTP request (after the header terminator).
+    fn request_body(raw: &str) -> Value {
+        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default();
+        serde_json::from_str(body).unwrap_or(Value::Null)
+    }
+
+    /// Acceptance (1): a write the node holds behind the signer fence is retried **identically**
+    /// and then succeeds. The recorded request bodies must be byte-identical — the retry is the
+    /// same call, only the nonce/timestamp (not part of the body) differ.
+    #[test]
+    fn a_held_write_is_retried_identically_and_then_succeeds() {
+        let held = http_response(
+            "503 Service Unavailable",
+            r#"{"title":"Signing key temporarily held","detail":"still waiting to be confirmed"}"#,
+        );
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![held, ok]);
+        let t = transport(&endpoint);
+        let request = RememberRequest::new("a fact");
+        let result = t.submit_with_schedule(&request, &[Duration::ZERO]);
+        assert!(result.is_ok(), "a held-then-ok write must succeed: {result:?}");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the write must have been retried exactly once");
+        assert_eq!(request_body(&seen[0]), request_body(&seen[1]), "identical retry");
+    }
+
+    /// Acceptance (2): an `Indeterminate` response is **never** retried. If the code resubmitted,
+    /// the scripted extra responses would be consumed and the request count would exceed one.
+    #[test]
+    fn an_indeterminate_write_is_never_retried() {
+        let make = || http_response("202 Accepted", r#"{"status":"indeterminate"}"#);
+        let (endpoint, seen) = serve_scripted(vec![make(), make(), make()]);
+        let t = transport(&endpoint);
+        let request = RememberRequest::new("x");
+        let result = t.submit_with_schedule(&request, &[Duration::ZERO, Duration::ZERO]);
+        assert!(result.is_ok(), "indeterminate is Done: {result:?}");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(seen.lock().unwrap().len(), 1, "never resubmitted");
+    }
+
+    /// A write the fence never releases becomes a loud error after the bounded retries.
+    #[test]
+    fn a_write_still_held_after_the_retries_is_a_loud_error() {
+        let held = || http_response("503 Service Unavailable", r#"{"reason_code":"held"}"#);
+        let (endpoint, seen) = serve_scripted(vec![held(), held()]);
+        let t = transport(&endpoint);
+        let request = RememberRequest::new("x");
+        let err = t.submit_with_schedule(&request, &[Duration::ZERO]).unwrap_err();
+        assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "1 attempt + 1 retry, then stop");
+    }
+
+    /// The fence backoff is the ledger's 2/4/6 s (three retries), not the classifier's narrower
+    /// session-local default.
+    #[test]
+    fn the_fence_backoff_is_two_four_six_seconds() {
+        assert_eq!(HELD_RETRY_BACKOFF_SECS, [2, 4, 6]);
+    }
+
+    /// The held-retry log line names the fence and the attempt (`held, retry n/3`).
+    #[test]
+    fn the_held_retry_line_names_the_fence_and_the_attempt() {
+        let line = held_retry_log(2, 3);
+        assert!(line.contains("held"), "{line}");
+        assert!(line.contains("retry 2/3"), "{line}");
+    }
+
+    /// The task idempotency key depends on `domain` + `content` only — never on the signing agent —
+    /// so two sessions converge on one task, and the `\0` separator prevents a concatenation
+    /// collision.
+    #[test]
+    fn the_task_idempotency_key_is_agent_independent_domain_content() {
+        assert_eq!(task_idempotency_key("d", "c"), task_idempotency_key("d", "c"));
+        assert_ne!(task_idempotency_key("d", "c"), task_idempotency_key("d", "c2"));
+        assert_ne!(task_idempotency_key("d", "c"), task_idempotency_key("d2", "c"));
+        assert_ne!(task_idempotency_key("ab", "c"), task_idempotency_key("a", "bc"));
+    }
+
+    /// A task-tier submit carries the derived idempotency key; a fact-tier submit does not (there
+    /// is no key for non-task memory, which is why `Indeterminate` must never be resubmitted).
+    #[test]
+    fn a_task_submit_carries_the_key_and_a_fact_submit_does_not() {
+        let ok = || http_response("200 OK", "{}");
+        let (endpoint, seen) = serve_scripted(vec![ok(), ok()]);
+        let t = transport(&endpoint);
+
+        let mut task = RememberRequest::new("do the thing");
+        task.memory_type = Some(MemoryType::Task);
+        task.domain = Some("d".into());
+        let request = RememberRequest::new("a fact");
+        t.submit_with_schedule(&task, &[]).unwrap();
+        t.submit_with_schedule(&request, &[]).unwrap();
+
+        let seen = seen.lock().unwrap();
+        let task_body = request_body(&seen[0]);
+        assert_eq!(task_body["idempotency_key"], task_idempotency_key("d", "do the thing"));
+        let fact_body = request_body(&seen[1]);
+        assert!(fact_body.get("idempotency_key").is_none(), "no key for non-task memory");
+    }
+
+    /// Every clone of a transport shares **one** write lock, so the process allows at most one SAGE
+    /// write in flight (#238).
+    #[test]
+    fn clones_share_the_single_process_write_lock() {
+        let t = transport("http://127.0.0.1:1");
+        let clone = t.clone();
+        assert!(Arc::ptr_eq(&t.write_lock, &clone.write_lock));
+    }
+
+    /// Acceptance (1) end-to-end: two concurrent writes in one process both succeed, one of them
+    /// after the held-retry. The retry schedule is zero-length so the fence path runs instantly.
+    #[test]
+    fn two_concurrent_writes_both_succeed_one_via_the_held_retry() {
+        let held = http_response("503 Service Unavailable", r#"{"reason_code":"held"}"#);
+        let ok = http_response("200 OK", "{}");
+        let (endpoint, _seen) = serve_scripted(vec![held, ok.clone(), ok]);
+        let a_transport = transport(&endpoint);
+        let b_transport = a_transport.clone();
+        let a = std::thread::spawn(move || {
+            a_transport.submit_with_schedule(&RememberRequest::new("a"), &[Duration::ZERO])
+        });
+        let b = std::thread::spawn(move || {
+            b_transport.submit_with_schedule(&RememberRequest::new("b"), &[Duration::ZERO])
+        });
+        assert!(a.join().unwrap().is_ok(), "session A must succeed");
+        assert!(b.join().unwrap().is_ok(), "session B must succeed");
     }
 }
