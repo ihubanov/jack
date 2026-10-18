@@ -74,7 +74,7 @@ impl UdsTransport for SessionUdsTransport {
 /// A held session's bound peer inbox plus the registry entry that points at it.
 ///
 /// The socket is served on a background thread for the process lifetime; [`SessionPeer::cleanup`]
-/// unlinks both the socket and the registry entry (the reference unlinks on exit).
+/// unlinks both the socket and the registry entry on exit.
 #[derive(Clone)]
 pub struct SessionPeer {
     socket_path: PathBuf,
@@ -104,7 +104,7 @@ impl SessionPeer {
     ) -> io::Result<Self> {
         let pid = std::process::id();
         // #168 S6: `--messaging-socket-path` overrides the default per-uid socket path. The path is
-        // taken as given (the reference does not validate it); `PeerInbox::bind` creates its parent.
+        // taken as given (it is not validated); `PeerInbox::bind` creates its parent.
         let socket_path = socket_path
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PeerInbox::socket_path(default_socket_dir(current_uid()), pid));
@@ -120,7 +120,7 @@ impl SessionPeer {
             messaging_socket_path: socket_path.display().to_string(),
             // `--name <n>` (#142) is the session's reported identity: written into the discovery
             // entry so a workspace manager and the board can address the session by name. Absent
-            // without it (`None`), as the reference's no-name launch is.
+            // without it (`None`), as a no-name launch is.
             name,
             agent_id: None,
         };

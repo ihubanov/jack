@@ -3,7 +3,7 @@
 //! These assert the observable contract from `docs/spec/core/cli-surface.md` (§1, §3, §6)
 //! against the built binary — the same strings captured in
 //! `conformance/fixtures/core/cli-exit-codes.json`. Implemented from the spec + fixtures,
-//! never the reference source.
+//! never a source tree.
 
 use std::process::Command;
 
@@ -87,7 +87,7 @@ fn dump_effort_resolves_and_defaults_to_high() {
 
 #[test]
 fn invalid_effort_is_the_reference_parser_error() {
-    // #167: an invalid `--effort` value exits 1 with the reference's `It must be one of:` wording
+    // #167: an invalid `--effort` value exits 1 with the `It must be one of:` wording
     // (the #164–#172 sweep observation), NOT a warning and NOT commander's `Allowed choices are`.
     let (code, stdout, stderr) = run(&["--effort", "bogus", "-p", "hi"]);
     assert_eq!(code, Some(1));
@@ -135,7 +135,7 @@ fn the_ten_accept_and_ignore_flags_parse_and_change_nothing() {
     // #155 bucket A (docs/surface-plan.md). Without this test, A1 is a claim: it proves each flag
     // PARSES (not an unknown-option error) AND does not change a deterministic surface. `--version`
     // short-circuits after clap has parsed every argument, so identical output with and without the
-    // flag is exactly "accepted, and no behaviour change". Invocations mirror the reference arity
+    // flag is exactly "accepted, and no behaviour change". Invocations mirror the CLI arity
     // (bools take none; `--from-pr [value]`; `--max-budget-usd <amount>`; `--betas`/`--file` one+).
     let (vcode, vout, verr) = run(&["--version"]);
     assert_eq!(vcode, Some(0), "{verr:?}");
@@ -317,7 +317,7 @@ fn debug_file_writes_the_observed_line_shape_and_appends() {
 
 #[test]
 fn debug_file_with_a_bad_directory_exits_nonzero_naming_the_path() {
-    // #165: the reference's uncaught-ENOENT startup crash, reproduced as exit 1 with the path
+    // #165: the uncaught-ENOENT startup crash, reproduced as exit 1 with the path
     // named (Jack's own error style, not a Node stack trace).
     let dir = scratch("baddir");
     let path = dir.join("no-such-subdir").join("x.log");
@@ -375,7 +375,7 @@ fn include_partial_messages_enforces_the_print_streamjson_guard() {
     // byte-exact stderr.
     let (code, stdout, stderr) = run(&["--include-partial-messages", "-p", "hi"]);
     assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
-    // Byte-faithful: the reference's guard line has NO trailing newline (observed 83 bytes).
+    // Byte-faithful: the guard line has NO trailing newline (observed 83 bytes).
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
@@ -398,7 +398,7 @@ fn include_hook_events_enforces_no_prerequisite() {
 
 #[test]
 fn json_schema_rejects_invalid_json_without_hanging() {
-    // #166: the reference logs an unhandled SyntaxError and then HANGS (never exits). Jack
+    // #166: an invalid value logs an unhandled SyntaxError and then HANGS (never exits). Jack
     // refuses with a NAMED error and exits 1 — a hang is a defect, not a contract to reproduce.
     let (code, _, stderr) = run(&["--json-schema", "notjson", "-p", "hi"]);
     assert_eq!(code, Some(1), "stderr={stderr:?}");
@@ -433,7 +433,7 @@ fn s6_flags_are_visible_in_help() {
 }
 #[test]
 fn setting_sources_validates_its_value() {
-    // #168: the reference VALIDATES `--setting-sources` — an unknown source is refused, exit 1,
+    // #168: `--setting-sources` is VALIDATED — an unknown source is refused, exit 1,
     // byte-exact stderr and empty stdout.
     let (code, stdout, stderr) = run(&["--setting-sources", "bogus", "-p", "hi"]);
     assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");

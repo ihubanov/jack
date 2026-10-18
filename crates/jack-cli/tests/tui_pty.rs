@@ -1360,8 +1360,8 @@ fn gate30_a_read_result_gutter_is_stripped() {
 /// GATE 13 (#189) — assistant markdown is RENDERED, not drawn as source.
 ///
 /// The operator, reading the installed binary, saw literal `|`/`*`: a GFM pipe table was drawn
-/// verbatim (raw `| File | Description |` rows) and emphasis as asterisks. The reference renders
-/// tables as **aligned, bordered columns** (observed from an execution of the reference — the
+/// verbatim (raw `| File | Description |` rows) and emphasis as asterisks. Jack renders
+/// tables as **aligned, bordered columns** (observed from an execution — the
 /// operator's side-by-side run; the exact glyphs here are Jack's own choice, the *shape* is the
 /// observed axis). This drives the shipped binary under a pty with a table-plus-emphasis turn and
 /// asserts the rendered grid: the raw source must NOT survive, and the table must be drawn as
@@ -2128,7 +2128,7 @@ fn gate25_q_tab_completes_to_quit() {
 /// GATE 26 (#189) — a fenced code block, a numbered list and a block quote render as structure,
 /// not raw source.
 ///
-/// The remaining #189 constructs plus the spec §6.1 block quote. The reference draws a fenced block
+/// The remaining #189 constructs plus the spec §6.1 block quote. A fenced block is drawn
 /// as an indented body with no ``` markers, and an ordered list with its numbers; a `>` quote gets a
 /// per-row lead-in. Assert the code body and its indentation are on the grid, that the fence markers
 /// are NOT, that the numbered items keep their numbers, and that the quote carries its marker.

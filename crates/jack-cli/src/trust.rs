@@ -24,7 +24,7 @@
 //!
 //! ## What is observed and what is Jack's own
 //!
-//! **Observed** (from the reference's behaviour): the *shape* — a per-workspace boolean, a
+//! **Observed**: the *shape* — a per-workspace boolean, a
 //! first-run prompt with a default of **no**, and a persisted allow-list. **Jack's own design**:
 //! the storage location (`<config-home>/trusted-workspaces.json`, via `jack-config`), the key
 //! (`canonical workspace root`), and the prompt/refusal wording. The second does not borrow the

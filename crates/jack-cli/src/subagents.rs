@@ -37,7 +37,7 @@ static SUBAGENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// A child [`Provider`] that shares the lead's one live wire.
 ///
-/// `AnthropicWire` is not `Clone` (it owns its transport), so the whole session — the lead and
+/// The live wire is not `Clone` (it owns its transport), so the whole session — the lead and
 /// every background child — talks through one `Arc`. `Provider::stream` takes `&self` and returns
 /// an owned stream, so concurrent streams over the shared wire are sound.
 struct SharedProvider(Arc<dyn Provider>);

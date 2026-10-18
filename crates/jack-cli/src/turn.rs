@@ -1,7 +1,7 @@
 //! The live `-p` turn (M1 acceptance, issue #33).
 //!
-//! Wires the three seams into one run: the live `anthropic-wire` provider
-//! ([`AnthropicWire::live_from_env`], talking to `JACK_BASE_URL`), the agent loop
+//! Wires the three seams into one run: the live provider wire (its `live_from_env`
+//! constructor, talking to `JACK_BASE_URL`), the agent loop
 //! (jack-core), and the real built-in tools run through jack-tools' permission-gated
 //! [`ToolRuntime`]. The turn's transcript is emitted on stdout.
 //!
@@ -74,7 +74,7 @@ pub struct Launch<'a> {
     /// Already validated in `main` (an invalid `--effort` was rejected there with exit 1), so this
     /// is always one of the four accepted levels the provider sends as `output_config.effort`.
     pub effort: &'a str,
-    /// The **resolved** provider adapter name (#206 MR2): `anthropic-wire` (default) or
+    /// The **resolved** provider adapter name (#206 MR2): the wire adapter (default) or
     /// `openai-compat`. Resolved in `main` from `--provider`/`JACK_PROVIDER`; the whole session —
     /// lead, background children, held turns — speaks this one adapter.
     pub provider: &'a str,
@@ -83,8 +83,8 @@ pub struct Launch<'a> {
 /// Build the live provider for `name` (the resolved adapter), reading the base URL from the
 /// `JACK_BASE_URL` chain and using a real `reqwest`+`rustls` transport.
 ///
-/// Emits the startup preconnect line for a denylisted host (matching the reference's ordering:
-/// preconnect, then the inference refusal from `stream`). Shared by the `-p` turn, the held
+/// Emits the startup preconnect line for a denylisted host, then the inference refusal from
+/// `stream`. Shared by the `-p` turn, the held
 /// session and the interactive launch, so all three select the SAME adapter (#206 MR2) — the
 /// selector is explicit (`--provider`/`JACK_PROVIDER`), never sniffed from the URL.
 ///
@@ -216,10 +216,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
 }
 
 /// Run a **held session** (#96): read newline-delimited `stream-json` user turns from stdin,
-/// run each as a turn, emit the reference `stream-json` events on stdout, and stay alive until
+/// run each as a turn, emit the `stream-json` events on stdout, and stay alive until
 /// stdin reaches EOF.
 ///
-/// The per-turn frame group reproduces what was observed from the reference
+/// The per-turn frame group is the observed stream-json group
 /// (`docs/spec/core/cli-surface.md` §3, `docs/spec/tui/stream-json.md`): one `system`/`init`,
 /// one `assistant`, one terminal `result` per turn; the session id is stable across turns.
 /// The observed stdin frame is
@@ -416,14 +416,14 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         }
     }
 
-    // Normal exit (stdin EOF): unlink the socket + registry entry (the reference unlinks on exit).
+    // Normal exit (stdin EOF): unlink the socket + registry entry.
     peer.cleanup();
     ExitCode::SUCCESS
 }
 
-/// Unlink the peer socket and registry entry on `SIGTERM`, reproducing the reference's observed
-/// exit behavior — the M6 gate's teardown asserts each bound socket path is gone after the child
-/// is terminated (`docs/gates/m6-peer-gate.md` §3). A terminating signal does not run destructors,
+/// Unlink the peer socket and registry entry on `SIGTERM` — the M6 gate's teardown asserts each
+/// bound socket path is gone after the child is terminated (`docs/gates/m6-peer-gate.md` §3).
+/// A terminating signal does not run destructors,
 /// so the cleanup must be explicit.
 #[cfg(unix)]
 fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
@@ -494,7 +494,7 @@ async fn prepare(
         .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
     let config_home = store.home().to_path_buf();
 
-    // The real built-in tools, gated by the permission engine before they run. The beast/SAGE
+    // The real built-in tools, gated by the permission engine before they run. The SAGE
     // `remember_fact` record tool (#103) joins them, so the model can stage a fact and the
     // observed staging result appears in the transcript.
     let mut set = jack_tools::default_set();

@@ -35,7 +35,7 @@ pub fn split_names(values: &[String]) -> Vec<String> {
 
 /// The tool names `--disallowed-tools` REMOVES: the split names that are bare tool names, i.e.
 /// carry no `(`. A scoped entry such as `Bash(git:*)` is dropped — it does not make the tool
-/// unavailable (the reference keeps it in the advertised set). Unknown names are kept here and
+/// unavailable (it stays in the advertised set). Unknown names are kept here and
 /// simply match no registered tool when [`jack_tools::ToolSet::disallow`] runs.
 #[must_use]
 pub fn denied_names(disallowed: &[String]) -> BTreeSet<String> {

@@ -3,7 +3,7 @@
 //!
 //! The mock gateway serves a **tool_use** turn naming `remember_fact` on the first request and a
 //! captured **text** turn (`end_turn`) on the second, so the transcript must show the tool result
-//! carrying the observed staging note (`fixtures/beast/remember-fact.json`). This proves the
+//! carrying the observed staging note (`fixtures/remember-fact.json`). This proves the
 //! session path advertises AND dispatches the SAGE record tool — not merely `--invoke-tool`.
 //!
 //! The live HTTP transport is feature-gated, so the whole file compiles out of the default build.
