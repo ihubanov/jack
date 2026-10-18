@@ -861,7 +861,9 @@ feature-tui:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-tui/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock]
+    # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it — a CI change that redefines
+    # a gate must be able to reach the gate it redefines (otherwise the change is unverifiable).
+    - changes: ["crates/jack-tui/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
