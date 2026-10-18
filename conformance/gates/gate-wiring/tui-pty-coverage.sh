@@ -16,7 +16,7 @@ set -u
 CI="${1:-.gitlab-ci.yml}"
 SUITE="crates/jack-cli/tests/tui_pty.rs"
 # Bump this when a gate is added — and wire a job that NAMES the suite in the same change.
-EXPECTED_GATES=35
+EXPECTED_GATES=36
 
 fail=0
 

@@ -557,14 +557,29 @@ impl<B: Backend> TuiUi<B> {
     /// Re-render the current assistant message into the transcript **in place** (#189), attributed
     /// (#145): truncate back to where the message began and re-emit the whole markdown-rendered
     /// block. Called on every delta, so text is visible as it arrives and a table is aligned the
-    /// moment its rows are complete — progressive rendering, not a message-end flush.
+    /// moment its rows are complete — progressive rendering, not a message-end flush. The final
+    /// (incomplete) line is **clipped** (T-18, spec §4.2/§13.4) while the turn is in flight.
     fn rerender_assistant(&self) {
-        let message = self.assistant_buf.lock().unwrap().clone();
+        self.render_assistant(true);
+    }
+
+    /// Render the assistant buffer into the transcript in place; `clipped` hides the partial final
+    /// line while streaming (T-18), `false` draws the whole buffer (message end / commit).
+    fn render_assistant(&self, clipped: bool) {
+        let buf = self.assistant_buf.lock().unwrap().clone();
+        if buf.is_empty() {
+            return;
+        }
+        let message: &str = if clipped {
+            clip_streaming_tail(&buf)
+        } else {
+            &buf
+        };
         if message.is_empty() {
             return;
         }
         let start = *self.assistant_start.lock().unwrap();
-        let mut lines = render_markdown(&message);
+        let mut lines = render_markdown(message);
         if lines.is_empty() {
             return;
         }
@@ -1037,6 +1052,23 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
     out
 }
 
+/// Clip the **in-flight** assistant text to its last complete line (T-18, spec §4.2/§13.4).
+///
+/// While a turn streams, the transcript's last logical line grows; ratatui word-wraps at draw time
+/// (`Paragraph::wrap`, `Wrap { trim: false }`), so a word crossing the pane width makes the wrapped
+/// tail jump — the re-wrap-mid-word jitter. Hide the partial final line (everything after the last
+/// `\n`) so the visible tail ends on a line break. A message with **no** interior newline yet — a
+/// single in-progress first line — is returned whole: there is no complete line to clip against, and
+/// hiding it entirely would blank a short reply (the #229 streaming case). The committed transcript
+/// is unaffected: on `AssistantTextDone` the whole buffer is drawn by `render_assistant(false)`.
+fn clip_streaming_tail(text: &str) -> &str {
+    match text.rfind('\n') {
+        // Include the newline so `render_markdown`'s `lines()` sees the line as complete.
+        Some(nl) => &text[..=nl],
+        None => text,
+    }
+}
+
 /// The text of an ATX heading (`## Title` → `Title`), or `None` if `line` is not a heading.
 fn heading_text(line: &str) -> Option<String> {
     let t = line.trim_start();
@@ -1242,8 +1274,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.rerender_assistant();
             }
             UiEvent::AssistantTextDone { .. } => {
-                // Separator only; the text is already drawn progressively. Sealing ends this message
-                // block, so the next one (e.g. the answer after a tool call) starts fresh (#186).
+                // The text is already drawn progressively, but the partial final line was hidden
+                // while streaming (T-18) — draw the WHOLE message now that the turn is complete, so
+                // the committed transcript carries every line. Sealing ends this message block, so
+                // the next one (e.g. the answer after a tool call) starts fresh (#186).
+                self.render_assistant(false);
                 self.push_line(String::new());
                 self.seal_assistant_block();
             }
@@ -1473,6 +1508,55 @@ mod tests {
         let text = frame(&ui);
         assert!(text.contains("hello world"), "frame=\n{text}");
         assert!(text.contains("turn 1"), "status line missing: \n{text}");
+    }
+
+    /// T-18 (spec §4.2/§13.4): while streaming, the tail is clipped to its **last complete line** —
+    /// the partial final line is hidden so the wrapped tail cannot re-wrap mid-word; on
+    /// `AssistantTextDone` the whole message is drawn (the committed transcript keeps every line).
+    /// A single line with no newline yet is NOT hidden (nothing complete to clip against; #229).
+    #[tokio::test]
+    async fn streaming_tail_is_clipped_to_its_last_complete_line() {
+        let ui = TuiUi::new(TestBackend::new(80, 12));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        // A COMPLETE line, then a partial one still being formed.
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "HEAD_LINE_AAA\nTAIL_BBB".into(),
+        })
+        .await;
+        let mid = frame(&ui);
+        assert!(
+            mid.contains("HEAD_LINE_AAA"),
+            "the complete line must show while streaming: \n{mid}"
+        );
+        assert!(
+            !mid.contains("TAIL_BBB"),
+            "the partial final line must be hidden while streaming (T-18): \n{mid}"
+        );
+        // The partial line completes, then the turn ends — the whole message is committed.
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "_CCC\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        let done = frame(&ui);
+        assert!(
+            done.contains("TAIL_BBB_CCC"),
+            "the completed line must appear once committed (T-18): \n{done}"
+        );
+        // A single line with no interior newline is never hidden — it cannot re-wrap.
+        let ui2 = TuiUi::new(TestBackend::new(80, 12));
+        ui2.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui2.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "SOLO_LINE_DDD".into(),
+        })
+        .await;
+        assert!(
+            frame(&ui2).contains("SOLO_LINE_DDD"),
+            "a newline-less in-progress line must show (the #229 streaming case)"
+        );
     }
 
     #[tokio::test]
