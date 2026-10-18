@@ -17,6 +17,11 @@
 //!   it.
 //! * The index (`index.json`) is the durable record; the blobs are `blobs/<sha256-hex>`. History
 //!   therefore survives `--resume`/`--continue`: [`FileHistory::open`] reloads it.
+//! * Not every change is one of ours. A file the *edit tools* never touched — a `bash` redirect, a
+//!   `git checkout` — has no pre-change snapshot, so a rewind cannot restore it. [`FileHistory::note_external`]
+//!   records those paths per turn; [`FileHistory::untracked`] (and [`Checkpoint::untracked`]) surface
+//!   them so `/rewind` can warn "changed outside the edit tools — cannot be restored" rather than
+//!   silently clobber them. Only paths are remembered, never their bytes: there is nothing to restore.
 //!
 //! ## Not a VCS
 //!
@@ -31,7 +36,7 @@
 //! small, std-only SHA-256 — verified against the NIST test vectors in the tests below. It is an
 //! integrity/dedup hash, not a security boundary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -106,6 +111,9 @@ pub struct Checkpoint {
     pub turn: u64,
     /// Every tracked path's content at `turn` (`None` for a file that did not yet exist).
     pub files: BTreeMap<PathBuf, Option<ContentHash>>,
+    /// Paths changed at this turn by something other than the edit tools (see
+    /// [`FileHistory::note_external`]). A rewind to `turn` cannot restore these — the picker warns.
+    pub untracked: Vec<PathBuf>,
 }
 
 /// The per-session file-edit history. One instance per session, rooted at the session's
@@ -114,6 +122,9 @@ pub struct Checkpoint {
 pub struct FileHistory {
     root: PathBuf,
     files: BTreeMap<PathBuf, Vec<FileVersion>>,
+    /// Per user turn, the paths flagged as changed outside the edit tools — recorded so the flag
+    /// survives `--resume` and the picker can still warn.
+    untracked: BTreeMap<u64, BTreeSet<PathBuf>>,
 }
 
 impl FileHistory {
@@ -121,12 +132,16 @@ impl FileHistory {
     /// subdir as needed. A reload is how history survives `--resume`.
     pub fn open(root: PathBuf) -> io::Result<Self> {
         std::fs::create_dir_all(root.join("blobs"))?;
-        let files = match std::fs::read_to_string(root.join(INDEX)) {
+        let loaded = match std::fs::read_to_string(root.join(INDEX)) {
             Ok(raw) => load_index(&raw)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Loaded::default(),
             Err(e) => return Err(e),
         };
-        Ok(Self { root, files })
+        Ok(Self {
+            root,
+            files: loaded.files,
+            untracked: loaded.untracked,
+        })
     }
 
     /// The session's history directory.
@@ -190,7 +205,8 @@ impl FileHistory {
 
     /// The checkpoint for user turn `turn`: every path tracked by then, mapped to its content at
     /// that turn (`None` = did not exist yet). Paths first tracked *after* `turn` are absent — a
-    /// rewind that created them deletes them.
+    /// rewind that created them deletes them. [`Checkpoint::untracked`] carries the paths flagged
+    /// by [`Self::note_external`] at that turn, which a rewind cannot restore.
     #[must_use]
     pub fn checkpoint(&self, turn: u64) -> Checkpoint {
         let mut files = BTreeMap::new();
@@ -199,7 +215,61 @@ impl FileHistory {
                 files.insert(path.clone(), v.content);
             }
         }
-        Checkpoint { turn, files }
+        Checkpoint {
+            turn,
+            files,
+            untracked: self.untracked(turn),
+        }
+    }
+
+    /// Record paths a workspace scan reports as changed, keeping only those the edit tools did
+    /// **not** snapshot at `turn` — i.e. changed by something else (`bash`, `git`) and therefore
+    /// **not** restorable. A path the tools already snapshotted at `turn` has its pre-turn bytes in
+    /// the store, so it is restorable and is not flagged. Idempotent per `(turn, path)`; returns
+    /// the paths newly flagged (already-known ones are not repeated).
+    ///
+    /// The caller supplies the scan (the store never touches the working tree — see the module note
+    /// on "Not a VCS"); this only classifies and remembers.
+    pub fn note_external<P: AsRef<Path>>(
+        &mut self,
+        turn: u64,
+        changed: impl IntoIterator<Item = P>,
+    ) -> io::Result<Vec<PathBuf>> {
+        // Classify first, without holding a borrow on `untracked` (a second `&self` field read via
+        // `versions_of` cannot overlap the `entry()` borrow — E0502).
+        let mut fresh: Vec<PathBuf> = Vec::new();
+        for p in changed {
+            let p = p.as_ref().to_path_buf();
+            let snapshotted_this_turn = self
+                .versions_of(&p)
+                .last()
+                .is_some_and(|v| v.turn == turn);
+            if !snapshotted_this_turn {
+                fresh.push(p);
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(Vec::new());
+        }
+        let set = self.untracked.entry(turn).or_default();
+        let mut newly = Vec::new();
+        for p in fresh {
+            if set.insert(p.clone()) {
+                newly.push(p);
+            }
+        }
+        self.save()?;
+        Ok(newly)
+    }
+
+    /// The paths flagged as changed outside the edit tools at `turn` (see [`Self::note_external`]),
+    /// sorted and de-duplicated. Empty if none were flagged.
+    #[must_use]
+    pub fn untracked(&self, turn: u64) -> Vec<PathBuf> {
+        self.untracked
+            .get(&turn)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// The bytes stored under `hash`, if this session ever captured them.
@@ -221,7 +291,7 @@ impl FileHistory {
 
     fn save(&self) -> io::Result<()> {
         let index = Index {
-            v: 1,
+            v: 2,
             files: self
                 .files
                 .iter()
@@ -229,6 +299,18 @@ impl FileHistory {
                     let path = p.to_string_lossy().into_owned();
                     let versions = vs.iter().map(Entry::from).collect();
                     (path, versions)
+                })
+                .collect(),
+            untracked: self
+                .untracked
+                .iter()
+                .map(|(turn, paths)| {
+                    let turn = turn.to_string();
+                    let paths: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    (turn, paths)
                 })
                 .collect(),
         };
@@ -248,6 +330,10 @@ const INDEX: &str = "index.json";
 struct Index {
     v: u32,
     files: BTreeMap<String, Vec<Entry>>,
+    /// Turn → paths flagged as changed outside the edit tools. Absent in a v1 index (pre-#232
+    /// outside-change coverage), so it defaults empty and old sessions load unchanged.
+    #[serde(default)]
+    untracked: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -265,7 +351,16 @@ impl From<&FileVersion> for Entry {
     }
 }
 
-fn load_index(raw: &str) -> io::Result<BTreeMap<PathBuf, Vec<FileVersion>>> {
+/// The two maps [`FileHistory::open`] reloads from `index.json`: the per-file version history and
+/// the per-turn untracked flags. A named struct so the signature stays one line and the two maps
+/// cannot be silently swapped at the call site.
+#[derive(Default)]
+struct Loaded {
+    files: BTreeMap<PathBuf, Vec<FileVersion>>,
+    untracked: BTreeMap<u64, BTreeSet<PathBuf>>,
+}
+
+fn load_index(raw: &str) -> io::Result<Loaded> {
     let index: Index = serde_json::from_str(raw).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -294,7 +389,17 @@ fn load_index(raw: &str) -> io::Result<BTreeMap<PathBuf, Vec<FileVersion>>> {
             .collect::<io::Result<Vec<_>>>()?;
         files.insert(PathBuf::from(path), versions);
     }
-    Ok(files)
+    let mut untracked = BTreeMap::new();
+    for (turn, paths) in index.untracked {
+        let turn: u64 = turn.parse().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file-history index: malformed untracked turn {turn:?}"),
+            )
+        })?;
+        untracked.insert(turn, paths.into_iter().map(PathBuf::from).collect());
+    }
+    Ok(Loaded { files, untracked })
 }
 
 /// A std-only SHA-256 (FIPS 180-4). Integrity/dedup only — see the module note on why it is in-tree.
@@ -505,6 +610,85 @@ mod tests {
             Some(ContentHash::of(b"v2"))
         );
         assert_eq!(fh.content(ContentHash::of(b"v1")).unwrap(), b"v1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_change_outside_the_tools_is_flagged_and_not_restorable() {
+        let dir = scratch("external");
+        let mut fh = FileHistory::open(dir.clone()).unwrap();
+        let edited = Path::new("src/a.rs");
+        let shelled = Path::new("src/b.rs");
+
+        // Turn 1: an edit tool snapshots `edited`; `shelled` changed via `bash`, so the scan
+        // reports both but only the shell-changed one lacks a snapshot.
+        fh.snapshot(1, edited, Some(b"a")).unwrap();
+        let flagged = fh
+            .note_external(1, [edited, shelled])
+            .expect("note_external");
+        assert_eq!(flagged, vec![shelled.to_path_buf()]);
+
+        // The picker reads it off the checkpoint: a rewind cannot restore `shelled`.
+        let cp = fh.checkpoint(1);
+        assert_eq!(cp.untracked, vec![shelled.to_path_buf()]);
+        assert!(cp.files.contains_key(edited));
+        assert!(!cp.files.contains_key(shelled), "no bytes were ever captured");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_path_already_snapshotted_this_turn_is_never_flagged() {
+        let dir = scratch("external-tracked");
+        let mut fh = FileHistory::open(dir.clone()).unwrap();
+        let p = Path::new("src/a.rs");
+        // The tools own this one this turn (pre-turn bytes are stored) → restorable, not flagged,
+        // even though the scan lists it.
+        fh.snapshot(4, p, Some(b"pre")).unwrap();
+        let flagged = fh.note_external(4, [p]).unwrap();
+        assert!(flagged.is_empty());
+        assert!(fh.untracked(4).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn note_external_is_idempotent_within_a_turn() {
+        let dir = scratch("external-idem");
+        let mut fh = FileHistory::open(dir.clone()).unwrap();
+        let p = Path::new("src/b.rs");
+        assert_eq!(fh.note_external(1, [p]).unwrap(), vec![p.to_path_buf()]);
+        // A second scan reporting the same path adds nothing.
+        assert!(fh.note_external(1, [p]).unwrap().is_empty());
+        assert_eq!(fh.untracked(1), vec![p.to_path_buf()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn untracked_flags_survive_a_resume() {
+        let dir = scratch("external-resume");
+        let p = Path::new("src/b.rs");
+        {
+            let mut fh = FileHistory::open(dir.clone()).unwrap();
+            fh.note_external(2, [p]).unwrap();
+        }
+        let fh = FileHistory::open(dir.clone()).unwrap();
+        assert_eq!(fh.untracked(2), vec![p.to_path_buf()]);
+        assert_eq!(fh.checkpoint(2).untracked, vec![p.to_path_buf()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v1_index_without_untracked_still_loads() {
+        let dir = scratch("external-v1");
+        std::fs::create_dir_all(dir.join("blobs")).unwrap();
+        // A pre-#232 index: version 1, no `untracked` key at all.
+        std::fs::write(
+            dir.join("index.json"),
+            r#"{"v":1,"files":{"src/a.rs":[{"turn":1,"content":null}]}}"#,
+        )
+        .unwrap();
+        let fh = FileHistory::open(dir.clone()).unwrap();
+        assert_eq!(fh.versions_of(Path::new("src/a.rs")).len(), 1);
+        assert!(fh.untracked(1).is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
