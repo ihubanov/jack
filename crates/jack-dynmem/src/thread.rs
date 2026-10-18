@@ -21,7 +21,7 @@
 //!
 //! # The defect this tier must not inherit
 //!
-//! The reference tier saturates at `MAX_PINS = 8` and retires a pin **only** when a new objective
+//! The earlier harness tier saturates at `MAX_PINS = 8` and retires a pin **only** when a new objective
 //! completes/replaces it *on the same topic*. A clean **topic switch** to unrelated work therefore
 //! cannot evict the old objectives: at the cap the tier injects a stack of stale objectives first
 //! and **dilutes the latest ask**. Two requirements are in the contract from the first commit:
@@ -310,7 +310,7 @@ impl ThreadState {
             retired.extend(dead);
             self.pins = live;
         }
-        // 3. topic switch: retire the unrelated objectives the reference could not evict.
+        // 3. topic switch: retire the unrelated objectives the earlier harness could not evict.
         if obj.topic_switch {
             let (dead, live): (Vec<Pin>, Vec<Pin>) = std::mem::take(&mut self.pins)
                 .into_iter()
@@ -430,9 +430,9 @@ pub fn inject_pins_first(
     combine_recall(&pin_items, recalled, cap)
 }
 
-/// Emit the pin **count and every pin's text together** under the one debug gate (#225). claude-local
-/// gated the count and the text on two different flags, so a session could log `pins=8` while the
-/// contents stayed dark — a diluted, stale set looked healthy. Here both ride the same sink, so the
+/// Emit the pin **count and every pin's text together** under the one debug gate (#225). The earlier
+/// harness gated the count and the text on two different flags, so a session could log `pins=8` while
+/// the contents stayed dark — a diluted, stale set looked healthy. Here both ride the same sink, so the
 /// dilution is legible from the log.
 pub fn log_pins(sink: Option<&std::path::Path>, sid: &str, tid: &str, pins: &[Pin]) {
     let mut body = format!("pins: n={}", pins.len());

@@ -1,8 +1,8 @@
 //! # The dynmem debug sink (#225) — a diagnostic channel the TUI cannot swallow.
 //!
 //! In an interactive session the TUI owns the terminal, so a diagnostic written to stdout or
-//! stderr is either swallowed or painted into the alternate screen. `BEAST_SAGE_DEBUG` was a
-//! **silent no-op in every interactive claude-local session** for exactly this reason, and a whole
+//! stderr is either swallowed or painted into the alternate screen. An env-gated debug channel was a
+//! **silent no-op in every interactive session** for exactly this reason, and a whole
 //! wrong conclusion ("stderr was silent, therefore no folds happened") was drawn from it. Jack has
 //! the same hazard — a ratatui TUI owning the terminal — so the fix is the same: **the sink is a
 //! file from the start.** When a debug-file path is set, every line is appended to it through the
@@ -10,10 +10,10 @@
 //!
 //! ## One gate, and it is the file (#225)
 //!
-//! claude-local gated pin **count** and pin **text** on two different flags, so a session could log
-//! counts while the contents stayed dark — making a diluted, stale pin set look identical to a
-//! healthy one. Here there is **one** gate: a sink exists iff a non-empty debug-file path resolves.
-//! The master switch (`JACK_DYN_MEM_DEBUG`) is accepted for symmetry with the reference but is
+//! the earlier harness gated pin **count** and pin **text** on two different flags, so a session
+//! could log counts while the contents stayed dark — making a diluted, stale pin set look identical
+//! to a healthy one. Here there is **one** gate: a sink exists iff a non-empty debug-file path
+//! resolves. The master switch (`JACK_DYN_MEM_DEBUG`) is accepted for compatibility but is
 //! **inert without a file** — see [`sink_from`]. Nothing is ever written to stdout/stderr.
 //!
 //! ## Fail-open, by construction
@@ -24,8 +24,8 @@
 //!
 //! ## Line shapes
 //!
-//! The record shapes are the observed claude-local ones, so a Jack debug file and a claude-local
-//! one read the same way:
+//! The record shapes are the observed ones, so a Jack debug file reads the same way as the harness
+//! it replaces:
 //!
 //! * `[thread] sid=<sid> tid=<tid> <msg>` — every thread-tier line starts `[thread] ` and carries
 //!   the session id (#225 note), with Jack's **thread id** beside it (#220).
@@ -42,12 +42,11 @@ use std::path::{Path, PathBuf};
 
 use jack_config::{env_first_set, DYN_MEM_DEBUG_FILE_KEYS};
 
-/// The tag every fold/recall diagnostic carries, the counterpart of the reference's
-/// `[sharpshooter]`. Jack's own name for the tier it instruments.
+/// The tag every fold/recall diagnostic carries — Jack's own name for the tier it instruments.
 pub const TAG: &str = "dynmem";
 
-/// Is `value` an explicit truthy value — the reference's `isEnvTruthy` set, `{1,true,yes,on}`
-/// (case-insensitive, trimmed)? `None`, an empty string, and anything else are `false`.
+/// Is `value` an explicit truthy value — the set `{1,true,yes,on}` (case-insensitive, trimmed)?
+/// `None`, an empty string, and anything else are `false`.
 #[must_use]
 pub fn truthy(value: Option<&str>) -> bool {
     matches!(
@@ -173,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn truthy_matches_the_reference_set() {
+    fn truthy_matches_the_expected_set() {
         for v in ["1", "true", "TRUE", "yes", " Yes ", "on", "ON"] {
             assert!(truthy(Some(v)), "{v:?} is truthy");
         }
@@ -232,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn line_shapes_match_the_reference() {
+    fn line_shapes_match_the_contract() {
         assert_eq!(
             thread_line("s1", "t1", "cursor: set active=\"build the table\""),
             "[thread] sid=s1 tid=t1 cursor: set active=\"build the table\"\n"

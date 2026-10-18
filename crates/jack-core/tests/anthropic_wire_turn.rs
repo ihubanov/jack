@@ -1,4 +1,4 @@
-//! End-to-end provider path (issue #29): the agent loop over the **real** `anthropic-wire`
+//! End-to-end provider path (issue #29): the agent loop over the **real** provider wire
 //! adapter, completing a streamed turn and calling a tool.
 //!
 //! The adapter and its decoder are exercised against the captured SSE fixtures (the same

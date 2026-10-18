@@ -31,7 +31,7 @@
 //! become Jack's own name only in the **assembled** output, through the single [`VOICE_SUBSTITUTIONS`]
 //! table — the supervisor ruling (2026-10-18): render the stand-in as the product's own name in the
 //! binary, everything else byte-for-byte. The document names no vendor, so the `vendor-voice` /
-//! `anthropic-trace` gates stay quiet.
+//! vendor-trace gates stay quiet.
 
 /// Which side of the cache boundary a section belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

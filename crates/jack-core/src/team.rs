@@ -633,20 +633,20 @@ mod tests {
         let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM)
             .with_uds_transport(transport.clone());
 
-        let out = bus.send("uds:/tmp/claude-local-1000/42.sock", "hello", "NONCE-abc");
+        let out = bus.send("uds:/tmp/jack-1000/42.sock", "hello", "NONCE-abc");
         assert!(!out.is_error);
         let value: Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(value["success"], json!(true));
         assert_eq!(
             value["message"],
-            json!("“hello” → uds:/tmp/claude-local-1000/42.sock")
+            json!("“hello” → uds:/tmp/jack-1000/42.sock")
         );
 
         let delivered = transport.delivered.lock().unwrap();
         assert_eq!(
             delivered.as_slice(),
             &[(
-                "/tmp/claude-local-1000/42.sock".to_string(),
+                "/tmp/jack-1000/42.sock".to_string(),
                 "NONCE-abc".to_string()
             )]
         );

@@ -26,7 +26,7 @@ use crate::stop::{StopCondition, TurnOutcome};
 
 /// Jack's identity prompt, sent as the request `system` on every turn (#129, #146).
 ///
-/// The reference always sends a non-empty `system` block that establishes its identity
+/// The observed harness always sends a non-empty `system` block that establishes its identity
 /// (observed: a 4-block list, whose second block is the one-line identity; spec
 /// `docs/spec/core/system-prompt.md`). Jack previously sent **no** system block at all, so a
 /// model answered from its own priors. Jack sends its own identity instead — a plain, positive
