@@ -51,7 +51,7 @@ const USER_CONT: &str = "        ";
 /// SPACES — no `│`/`▎` — so a drag-select copies the text, never a frame glyph.
 const ASSISTANT_PREFIX: &str = " jack \u{25b8} ";
 
-/// The tool-call header bullet (`●`) — claude-local's shape for a tool-use line: a one-line
+/// The tool-call header bullet (`●`) — Jack's shape for a tool-use line: a one-line
 /// `● Name(args)` header at column 0, distinct from the ` you ▸ `/` jack ▸ ` prose gutter.
 const TOOL_BULLET: &str = "\u{25cf} ";
 /// The tool-result detail lead-in (`⎿`) — the first line of a result is drawn as `  ⎿  ` with the
@@ -705,7 +705,7 @@ impl<B: Backend> TuiUi<B> {
     ///
     /// The old renderer collapsed every result to `content.lines().next()` — a single bare line —
     /// so a `Read` of a forty-line file showed only its first line. Render the whole output, one
-    /// `Line` per line so embedded newlines survive (#186), but **capped** (#199): the reference
+    /// `Line` per line so embedded newlines survive (#186), but **capped** (#199): a result
     /// shows a preview plus a `+N lines` remainder, and unbounded output would swamp the pane.
     ///
     /// #190: the result is the **indented detail** under the ` jack ▸ <tool>` call line — an 8-cell
@@ -814,7 +814,7 @@ impl<B: Backend> TuiUi<B> {
             // The transcript is a **top rule only** (#173), never a box. `Block::bordered()` drew
             // all four sides, so every transcript row was flanked by `│` cells and a terminal-native
             // drag to select a line copied the frame too — the operator's complaint. Selectable
-            // content is never boxed: the reference draws a horizontal rule, not a box, above/below
+            // content is never boxed: Jack draws a horizontal rule, not a box, above/below
             // the input region (the captured frame `conformance/fixtures/tui/pty/main-ui.txt`), and
             // reserving the side columns for `│` costs two cells of text on every row. Bordered
             // boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
@@ -1027,7 +1027,7 @@ fn strip_read_gutter(line: &str) -> &str {
 }
 
 /// Render a tool-call's input as the parenthesised argument in the `● Name(args)` header (#190).
-/// The reference shows the tool's *salient* argument, not the raw JSON envelope, so a known tool
+/// Jack shows the tool's *salient* argument, not the raw JSON envelope, so a known tool
 /// maps to its primary key (Bash→command, Read/Edit/Write→file_path, …). A tool without a mapping
 /// falls back to its single string argument, then to compact JSON, then to empty — never a
 /// multi-line blob, since the header is one line.
@@ -1078,8 +1078,8 @@ fn tool_args_summary(name: &str, input: &Value) -> String {
 /// through as plain text, so no content is ever dropped.
 ///
 /// Clean-room: this renderer is Jack's own. The *shape* it targets — a table drawn as aligned
-/// columns with borders — was established from an EXECUTION of the reference (the operator's
-/// side-by-side run), never its source; the exact glyphs are Jack's choice.
+/// columns with borders — was established from an observed side-by-side run (the operator's),
+/// never from source; the exact glyphs are Jack's choice.
 fn render_markdown(text: &str) -> Vec<Line<'static>> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -1388,7 +1388,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .lock()
                     .unwrap()
                     .insert(call_id, name.clone());
-                // #190: tool calls wear claude-local's one-line header — `● Name(args)` at column
+                // #190: tool calls wear Jack's one-line header — `● Name(args)` at column
                 // 0 — with the result drawn as a `⎿` detail beneath (not a wall of raw output).
                 self.push_line(format!(
                     "{TOOL_BULLET}{name}({})",
