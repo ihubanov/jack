@@ -17,3 +17,4 @@ crates/jack-provider/src/wire.rs:96	The `anthropic-version` request-header name 
 crates/jack-provider/src/wire.rs:97	The `anthropic-beta` request-header name — the Messages API wire format (ruling 2)
 crates/jack-sandbox/src/egress.rs:23	EGRESS DENYLIST entry `anthropic.com` — the host the string exists to BLOCK (ruling 2)
 crates/jack-sandbox/src/egress.rs:36	EGRESS PURPOSE_INFERENCE label `inference:anthropic-sdk-client` (ruling 2)
+crates/jack-cli/src/main.rs:94	The `ADAPTER_ANTHROPIC` provider-id constant — the Messages API wire identifier (ruling 2)

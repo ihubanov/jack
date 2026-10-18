@@ -63,11 +63,20 @@ allow_keys() {
   done < "$ALLOW"
 }
 
-# scan_tree <tree> : print "path:line:content" for every denylist hit (relative paths, sorted).
+# scan_tree <tree> : print "path:line:content" for every CONTENT hit, plus "<path>:0:<reason>" for
+# every PATH whose NAME matches the denylist. A vendor token in a FILENAME is a MENTION in the
+# public repo (it shows in the GitHub file tree) even when the contents are clean — and the content
+# grep cannot see it, because `grep -r` matches line CONTENT, not names.
 scan_tree() {
   local tree="$1"
   ( cd "$tree" && grep -rInE -i -- "$DENY" . 2>/dev/null ) \
     | sed 's|^\./||' | LC_ALL=C sort || true
+  # path-name hits: never excusable by the file:line allowlist (you RENAME or EXCLUDE a path, you
+  # do not allowlist it) — emitted as `<path>:0:<reason>` so `judge` reports them as survivors.
+  ( cd "$tree" && find . -type f -print 2>/dev/null ) \
+    | sed 's|^\./||' \
+    | grep -iE -- "$DENY" \
+    | sed 's|$|:0:path-name matches the vendor denylist|' || true
 }
 
 # scan_history <repo> [rev] : "commit:path:line:content" over every commit reachable from rev.
@@ -79,6 +88,10 @@ scan_history() {
     < <(git -C "$repo" rev-list ${rev:+--all} ${rev:-HEAD} 2>/dev/null)
   local c
   for c in "${revs[@]}"; do
+    # path-NAME hits in this commit (a filename that carries a token, contents clean).
+    git -C "$repo" ls-tree -r --name-only "$c" 2>/dev/null \
+      | grep -iE -- "$DENY" \
+      | sed "s|^|$c:ORD:0:path-name matches the vendor denylist|" || true
     git -C "$repo" grep -InE -i -- "$DENY" "$c" -- . 2>/dev/null \
       | sed "s|^|$c:|" || true
   done
@@ -172,8 +185,15 @@ do_self_test() {
   elif printf '%s' "$out" | grep -q 'a.txt:1'; then ok "--history -> RED (a commit that no longer exists in the tip still leaks)"
   else bad "history: RED for the WRONG reason: $out"; fi
 
+  # 8. a denylisted token in a FILENAME (contents clean) -> RED (the content grep cannot see it)
+  printf 'pub fn f() {}\n' > "$tmp/tree/crates/jack-anthropic-turn.rs"
+  if out="$(run "$tmp/tree")"; then bad "path-name: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'jack-anthropic-turn.rs'; then ok "vendor token in a FILENAME -> RED"
+  else bad "path-name: RED for the WRONG reason: $out"; fi
+  rm -f "$tmp/tree/crates/jack-anthropic-turn.rs"
+
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; --history catches a leak present only in a non-tip commit; the copy is exercised."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; the copy is exercised."
   exit 0
 }
 
