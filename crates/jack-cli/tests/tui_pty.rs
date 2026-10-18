@@ -43,6 +43,9 @@
 //!  24. **the reply STREAMS** (#229) — against a gateway that streams the answer as deltas ~300 ms
 //!      apart: the call renders before its result, a mid-stream capture shows a prefix only, and the
 //!      finished transcript carries the answer exactly once (no whole-turn replay).
+//!  36. **the streaming tail is clipped to its last complete line** (T-18, spec §4.2/§13.4) — while a
+//!      turn streams the partial final line is hidden (so the wrapped tail cannot re-wrap mid-word),
+//!      and the whole message is drawn on completion.
 //!
 //! Feature-gated on `tui`. Run with `cargo test -p jack-cli --features tui --test tui_pty`.
 
@@ -335,6 +338,51 @@ fn serve_hang() -> String {
             held.push(sock); // no response, ever
         }
         drop(held);
+    });
+    format!("http://{addr}")
+}
+
+/// A gateway that **streams** its answer on the single connection (T-18): each text delta is flushed
+/// as it is written so the client renders it live, and a **2 s hold precedes the LAST part** — wide
+/// enough that a capture taken after the second part has arrived is unambiguously *mid-stream*, before
+/// the turn ends. The parts concatenate into `p0+p1+p2` (mind the newlines between them). Used only by
+/// gate36; modelled on [`serve_streaming_tool_turn`] but without the tool call.
+fn serve_streaming_reply(parts: [String; 3]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming gateway");
+    let addr = listener.local_addr().expect("streaming gateway addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let mut buf = [0u8; 65536];
+            let _ = sock.read(&mut buf);
+            // No Content-Length: the body ends at EOF (socket close), so the client reads the deltas
+            // AS THEY FLUSH rather than waiting for the whole body.
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            let _ = sock.flush();
+            let head = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"t\",\"type\":\"assistant\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n\
+                        event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"},\"index\":0}\n\n";
+            let _ = sock.write_all(head.as_bytes());
+            let _ = sock.flush();
+            for (i, part) in parts.iter().enumerate() {
+                // Hold before the final part: a capture between part 1 and part 2 lands mid-stream.
+                if i == parts.len() - 1 {
+                    std::thread::sleep(Duration::from_millis(2000));
+                }
+                let ev = format!(
+                    "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{}}},\"index\":0}}\n\n",
+                    serde_json::to_string(part).expect("part is JSON-encodable")
+                );
+                let _ = sock.write_all(ev.as_bytes());
+                let _ = sock.flush();
+            }
+            let tail = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                        event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n\n\
+                        event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+            let _ = sock.write_all(tail.as_bytes());
+            let _ = sock.flush();
+        }
     });
     format!("http://{addr}")
 }
@@ -2430,6 +2478,82 @@ fn gate35_double_esc_clears_the_composer_into_history() {
          composer row = {:?}",
         sess.composer_row()
     );
+}
+
+/// GATE 36 (T-18, spec §4.2/§13.4) — while a turn **streams**, the in-flight assistant text is clipped
+/// to its **last complete line**: the partial final line is hidden so the (ratatui-wrapped) tail
+/// cannot re-wrap mid-word, and the whole message is drawn once the turn completes.
+///
+/// The defect: `rerender_assistant` draws the growing buffer verbatim on every delta, so a word
+/// crossing the pane width makes the wrapped tail jump. This drives the shipped binary against a
+/// gateway that streams `p0` (a complete line), `p1` (a second complete line **plus** an in-progress
+/// partial line), then — 2 s later — `p2`, and asserts on the rendered grid:
+///   (1) while streaming, the complete lines are shown;
+///   (2) the partial final line is **not** on screen (non-vacuous: its own sibling complete line from
+///       the SAME delta is, so we know `p1` arrived and are genuinely mid-stream);
+///   (3) once the turn completes, the deferred line appears (the committed transcript is whole) — and
+///       `p2`'s own partial final line is revealed, which only the message-end redraw can do.
+#[test]
+fn gate36_streaming_tail_is_clipped_to_its_last_complete_line() {
+    let _serial = pty_lock();
+    const HEAD: &str = "T18_HEAD_111";
+    const MID: &str = "T18_MID_222";
+    const TAIL: &str = "T18_TAIL_INFLIGHT_333";
+    const FINAL: &str = "T18_FINAL_444";
+    // `p1` carries MID (a complete line, the non-vacuity sentinel for "p1 arrived") followed by TAIL,
+    // the partial line still being formed. `p2` completes TAIL and leaves FINAL partial, so FINAL can
+    // only appear via the message-end redraw.
+    let base = serve_streaming_reply([
+        format!("{HEAD}\n"),
+        format!("{MID}\n{TAIL}"),
+        format!("_DONE\n{FINAL}"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // (1) The first complete line renders as it streams.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(HEAD)),
+        "the streamed leading line never rendered:\n{}",
+        sess.grid_text()
+    );
+    // (2) Mid-stream: `p1` has arrived (MID proves it), yet its partial line TAIL is hidden.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(MID)),
+        "the second complete line never rendered — the reply did not stream:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains(TAIL),
+        "the partial final line is on screen while streaming — the tail is not clipped to its last \
+         complete line (T-18):\n{}",
+        sess.grid_text()
+    );
+    // (3) The turn completes; the deferred partial line appears whole, and the message-end redraw
+    //     reveals `p2`'s own trailing partial line (FINAL is never a complete line while streaming).
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains(FINAL)),
+        "the message-end redraw never drew the whole (unclipped) turn (T-18):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains(&format!("{TAIL}_DONE")),
+        "the deferred line was dropped instead of drawn on completion (T-18):\n{grid}"
+    );
+    for needle in [HEAD, MID] {
+        assert!(
+            grid.contains(needle),
+            "the committed transcript lost an earlier line ({needle}) (T-18):\n{grid}"
+        );
+    }
 }
 
 /// The index of the first occurrence of `needle` in `hay`.

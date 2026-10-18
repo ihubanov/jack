@@ -87,7 +87,7 @@ Two limits still stand:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| T-18 | Streaming text clipped to its last complete line so the tail does not re-wrap mid-word | `ABSENT` | spec §4.2, §13.4 |
+| T-18 | Streaming text clipped to its last complete line so the tail does not re-wrap mid-word | `GATED` | the in-flight assistant buffer is rendered through `clip_streaming_tail` (`crates/jack-tui/src/tui.rs`): while a delta is in flight `rerender_assistant` draws only up to the last `\n`, so the partial final line is hidden and a word crossing the pane width cannot re-wrap the wrapped tail; on `AssistantTextDone` the whole buffer is drawn **unclipped** (`render_assistant(false)`) so the committed transcript keeps every line. A single line with **no** interior newline yet is returned whole — there is no complete line to clip against, and hiding it would blank a short reply (#229). Gate: `tui_pty.rs::gate36_streaming_tail_is_clipped_to_its_last_complete_line`. **Non-coverage:** only the tail *after the last newline* is hidden; a single logical line with no interior newline (a one-paragraph answer) still grows and wraps live — the spec's `clipToLastNewline` mechanism (§4.2) is adopted as-is, not extended to per-visual-row clipping. Delta **batching** is T-19, a separate row. |
 | T-19 | Rapid deltas batched into one state update within a short window | `ABSENT` | every delta currently re-renders |
 | T-20 | Transcript render cost tracks the **viewport**, not the history | `ABSENT` | `transcript: Mutex<Vec<..>>` is rendered whole; cost grows with the conversation |
 | T-21 | A progress tick from the same tool **replaces** its previous row rather than appending | `PRESENT` | the upsert path exists |
@@ -177,10 +177,10 @@ Two limits still stand:
 
 | ABSENT | PARTIAL | PRESENT | GATED / DONE |
 |---|---|---|---|
-| 20 | 16 | 15 | 5 |
+| 19 | 16 | 15 | 6 |
 
-Rows moved off `ABSENT`: **T-06, T-08, T-13, T-45, T-46, T-47, T-51, T-55** → `PRESENT`; **T-11, T-14, T-15** →
-`GATED`; **T-52, T-53** → `PARTIAL`; **T-25** `PARTIAL` → `PRESENT`. 56 rows. No row is `DONE`:
+Rows moved off `ABSENT`: **T-06, T-08, T-13, T-45, T-46, T-47, T-51, T-55** → `PRESENT`; **T-11, T-14, T-15,
+T-18** → `GATED`; **T-52, T-53** → `PARTIAL`; **T-25** `PARTIAL` → `PRESENT`. 56 rows. No row is `DONE`:
 `DONE` needs green on **main** *and* a demonstration.
 
 ## 13. Sequencing
