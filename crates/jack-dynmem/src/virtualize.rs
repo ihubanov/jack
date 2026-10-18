@@ -428,7 +428,7 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
         let mut move_to: Option<usize> = None;
         for (idx, m) in messages.iter().enumerate().skip(cut) {
             for rid in m.tool_result_ids() {
-                if tail_use_ids.iter().any(|u| *u == rid) {
+                if tail_use_ids.contains(&rid) {
                     continue;
                 }
                 if let Some(uidx) = messages[..idx]
