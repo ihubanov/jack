@@ -844,16 +844,50 @@ feature-grep-tool:
 
 # Feature-gated TUI (jack-tui, #73): ratatui/crossterm live behind the off-by-default `tui`
 # feature so the default workspace build stays lean; this builds+tests the gated shell on CI.
+#
+# #233 — the REAL-PTY TUI gates live in jack-cli's integration test `tests/tui_pty.rs`, behind the
+# SAME `tui` feature. They drive the shipped binary through forkpty (rendered bytes, arrow-key bytes),
+# which no unit run can see. Run them HERE so an MR touching the TUI gets pre-merge pty coverage.
+# (`msrv-floor` also runs them — `cargo test -p jack-cli --features tui` — so `main` is guaranteed at
+# the floor; this job is the MR-time gate, not a replacement. The rule therefore fires on jack-cli
+# changes too: the pty gate's INPUT is `crates/jack-cli/**/*`, not just `crates/jack-tui/**/*`.)
 feature-tui:
   extends: .cargo-job
   stage: test
   rules:
-    - changes: ["crates/jack-tui/**/*", Cargo.toml, Cargo.lock]
+    # `.gitlab-ci.yml` is in the list so an edit to THIS job re-runs it — a CI change that redefines
+    # a gate must be able to reach the gate it redefines (otherwise the change is unverifiable).
+    - changes: ["crates/jack-tui/**/*", "crates/jack-cli/**/*", Cargo.toml, Cargo.lock, ".gitlab-ci.yml"]
   script:
     - |
       if cargo metadata --no-deps --format-version 1 | grep -q '"tui"'; then
         echo "tui feature present — building + testing it"
         cargo test -p jack-tui --features tui
+        # #233: the real-pty gates. `--features tui` is REQUIRED — `tests/tui_pty.rs` opens with
+        # `#![cfg(feature = "tui")]`, so without the feature the target compiles to ZERO tests and
+        # passes vacuously (the "check exists by name, not by function" class this repo keeps
+        # clearing). This `cargo test` IS the gate: a deliberately broken gate fails it and reds
+        # the job — the issue's acceptance.
+        cargo test -p jack-cli --features tui --test tui_pty
+        # Non-vacuity guard (#233): a feature/cfg drift compiles the target to ZERO tests, and the
+        # `cargo test` above would still exit 0. Refuse a count below the floor — and PROVE the
+        # refusal fires, because a guard only ever seen to pass is a claim, not a gate (§6.4.1).
+        require_min_gates() { # $1 = observed gate count, $2 = floor
+          if [ "$1" -lt "$2" ]; then
+            echo "tui_pty: only $1 gate(s) compiled, floor is $2 — the real-pty gates did not run (#233)"
+            return 1
+          fi
+        }
+        # negative control: a vacuous (0-test) list must be REJECTED ...
+        if require_min_gates 0 20; then
+          echo "SELFTEST FAILED: the non-vacuity guard accepted a 0-gate list"; exit 1
+        fi
+        echo "self-test ok: the guard rejects a vacuous 0-gate count"
+        # ... and the real runner count must be ACCEPTED.
+        n=$(cargo test -p jack-cli --features tui --test tui_pty -- --list 2>/dev/null | grep -c ': test$' || true)
+        n=${n:-0}
+        require_min_gates "$n" 20 || exit 1
+        echo "tui_pty: $n real-pty gates present"
       else
         echo "tui feature not declared yet — skipping"
       fi
