@@ -34,7 +34,7 @@
 //! from `docs/spec/tui/interactive.md`. No reference source is read.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -91,6 +91,26 @@ fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Run `body` as a shell command in `cwd` — the `!`-prefix shell mode (T-42, spec §9.2),
+/// returning its combined stdout+stderr. Jack's **own** local execution: the model never sees the
+/// command or its output. A command that cannot be spawned (no `sh`, a bad cwd) is `Err`. A
+/// non-zero exit is NOT an `Err` — the output is still what the user asked to see, with the code
+/// appended so a failure is never indistinguishable from an empty success.
+fn run_shell(body: &str, cwd: &Path) -> Result<String, String> {
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(body)
+        .current_dir(cwd)
+        .output()
+        .map_err(|err| format!("shell: {err}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() {
+        text.push_str(&format!("[exit {}]", out.status.code().unwrap_or(-1)));
+    }
+    Ok(text)
 }
 
 /// Parse a placeholder at the start of `s`: `[pasted #<id>, <n> lines]`. Returns `(id, consumed
@@ -618,6 +638,46 @@ pub async fn run_interactive(
                 if text.trim().is_empty() {
                     continue;
                 }
+                // T-42 (§9.2): a leading `!` runs the rest of the line as a SHELL command in the
+                // session, and its output is inserted into the transcript — Jack handles it
+                // locally, so the model never sees it. The sibling of the `/word` intercept below:
+                // like that one, the user's own text is echoed so the transcript shows what ran.
+                if let Some(body) = text.trim_start().strip_prefix('!') {
+                    let body = body.trim();
+                    ui.emit(UiEvent::UserTurn {
+                        turn,
+                        text: text.clone(),
+                    })
+                    .await;
+                    match run_shell(body, &cwd) {
+                        Ok(out) => {
+                            // One `Notice` per line: the renderer builds a single row per event and
+                            // an embedded `\n` would be welded into it (the #186 defect), so
+                            // multi-line output is split here rather than passed through whole.
+                            let out = out.trim_end_matches('\n');
+                            if out.is_empty() {
+                                ui.emit(UiEvent::Notice {
+                                    level: jack_tui::NoticeLevel::Info,
+                                    message: "(no output)".into(),
+                                })
+                                .await;
+                            } else {
+                                for line in out.lines() {
+                                    ui.emit(UiEvent::Notice {
+                                        level: jack_tui::NoticeLevel::Info,
+                                        message: line.to_string(),
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                        Err(message) => {
+                            ui.emit(UiEvent::Error { message }).await;
+                        }
+                    }
+                    continue;
+                }
+
                 // #171 / #202 defect 3: INTERCEPT a leading `/word` BEFORE the model sees it. An
                 // unimplemented slash command is not inert — sent to the model it is SIMULATED,
                 // convincingly (`/quit` made the model role-play ending the session while the
