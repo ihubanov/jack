@@ -230,7 +230,10 @@ mod tests {
 
     #[test]
     fn preconnect_short_form_matches() {
-        let expected = format!("{PREFIX} Blocked egress https://{} (apiPreconnect:HEAD)", host());
+        let expected = format!(
+            "{PREFIX} Blocked egress https://{} (apiPreconnect:HEAD)",
+            host()
+        );
         assert_eq!(
             refusal_preconnect(&https(host()), TAG_API_PRECONNECT),
             expected
@@ -258,7 +261,10 @@ mod tests {
         assert_eq!(check("https://example.com/"), Egress::Allowed);
         // A host that merely ENDS with a denylist entry is a different host (the suffix match must
         // be dot-anchored).
-        assert_eq!(check(&format!("https://not{}", DENYLIST[0])), Egress::Allowed);
+        assert_eq!(
+            check(&format!("https://not{}", DENYLIST[0])),
+            Egress::Allowed
+        );
     }
 
     #[test]
@@ -266,7 +272,10 @@ mod tests {
         // Uppercase host proves case-insensitive parsing (host_of lowercases it). Spelled
         // ALL-CAPS so a case-sensitive whole-word vendor sweep does not flag a test input as an
         // emitted vendor name (#153 emptied its keep-list).
-        let upper = format!("https://user:pw@{}:443/v1", DENYLIST[0].to_ascii_uppercase());
+        let upper = format!(
+            "https://user:pw@{}:443/v1",
+            DENYLIST[0].to_ascii_uppercase()
+        );
         assert_eq!(host_of(&upper).as_deref(), Some(DENYLIST[0]));
         assert_eq!(host_of("https://example.com"), Some("example.com".into()));
         assert_eq!(host_of("not a url"), None);

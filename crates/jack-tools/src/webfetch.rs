@@ -237,10 +237,7 @@ mod tests {
     #[test]
     fn normalize_adds_trailing_slash_to_bare_host() {
         assert_eq!(normalize("https://example.com"), "https://example.com/");
-        assert_eq!(
-            normalize("https://example.com/x"),
-            "https://example.com/x"
-        );
+        assert_eq!(normalize("https://example.com/x"), "https://example.com/x");
     }
 
     #[tokio::test]
