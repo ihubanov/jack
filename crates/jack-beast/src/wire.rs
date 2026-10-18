@@ -1138,7 +1138,9 @@ mod egress_tests {
                 };
                 let mut buf = [0u8; 8192];
                 let n = sock.read(&mut buf).unwrap_or(0);
-                sink.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
                 let _ = sock.write_all(response.as_bytes());
                 let _ = sock.flush();
             }
@@ -1148,7 +1150,10 @@ mod egress_tests {
 
     /// The JSON body of a recorded HTTP request (after the header terminator).
     fn request_body(raw: &str) -> Value {
-        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or_default();
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or_default();
         serde_json::from_str(body).unwrap_or(Value::Null)
     }
 
@@ -1166,11 +1171,22 @@ mod egress_tests {
         let t = transport(&endpoint);
         let request = RememberRequest::new("a fact");
         let result = t.submit_with_schedule(&request, &[Duration::ZERO]);
-        assert!(result.is_ok(), "a held-then-ok write must succeed: {result:?}");
+        assert!(
+            result.is_ok(),
+            "a held-then-ok write must succeed: {result:?}"
+        );
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "the write must have been retried exactly once");
-        assert_eq!(request_body(&seen[0]), request_body(&seen[1]), "identical retry");
+        assert_eq!(
+            seen.len(),
+            2,
+            "the write must have been retried exactly once"
+        );
+        assert_eq!(
+            request_body(&seen[0]),
+            request_body(&seen[1]),
+            "identical retry"
+        );
     }
 
     /// Acceptance (2): an `Indeterminate` response is **never** retried. If the code resubmitted,
@@ -1194,9 +1210,15 @@ mod egress_tests {
         let (endpoint, seen) = serve_scripted(vec![held(), held()]);
         let t = transport(&endpoint);
         let request = RememberRequest::new("x");
-        let err = t.submit_with_schedule(&request, &[Duration::ZERO]).unwrap_err();
+        let err = t
+            .submit_with_schedule(&request, &[Duration::ZERO])
+            .unwrap_err();
         assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
-        assert_eq!(seen.lock().unwrap().len(), 2, "1 attempt + 1 retry, then stop");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "1 attempt + 1 retry, then stop"
+        );
     }
 
     /// The fence backoff is the ledger's 2/4/6 s (three retries), not the classifier's narrower
@@ -1219,10 +1241,22 @@ mod egress_tests {
     /// collision.
     #[test]
     fn the_task_idempotency_key_is_agent_independent_domain_content() {
-        assert_eq!(task_idempotency_key("d", "c"), task_idempotency_key("d", "c"));
-        assert_ne!(task_idempotency_key("d", "c"), task_idempotency_key("d", "c2"));
-        assert_ne!(task_idempotency_key("d", "c"), task_idempotency_key("d2", "c"));
-        assert_ne!(task_idempotency_key("ab", "c"), task_idempotency_key("a", "bc"));
+        assert_eq!(
+            task_idempotency_key("d", "c"),
+            task_idempotency_key("d", "c")
+        );
+        assert_ne!(
+            task_idempotency_key("d", "c"),
+            task_idempotency_key("d", "c2")
+        );
+        assert_ne!(
+            task_idempotency_key("d", "c"),
+            task_idempotency_key("d2", "c")
+        );
+        assert_ne!(
+            task_idempotency_key("ab", "c"),
+            task_idempotency_key("a", "bc")
+        );
     }
 
     /// A task-tier submit carries the derived idempotency key; a fact-tier submit does not (there
@@ -1242,9 +1276,15 @@ mod egress_tests {
 
         let seen = seen.lock().unwrap();
         let task_body = request_body(&seen[0]);
-        assert_eq!(task_body["idempotency_key"], task_idempotency_key("d", "do the thing"));
+        assert_eq!(
+            task_body["idempotency_key"],
+            task_idempotency_key("d", "do the thing")
+        );
         let fact_body = request_body(&seen[1]);
-        assert!(fact_body.get("idempotency_key").is_none(), "no key for non-task memory");
+        assert!(
+            fact_body.get("idempotency_key").is_none(),
+            "no key for non-task memory"
+        );
     }
 
     /// Every clone of a transport shares **one** write lock, so the process allows at most one SAGE
