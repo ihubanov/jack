@@ -1295,68 +1295,58 @@ fn inline_spans(text: &str) -> Vec<Span<'static>> {
     loop {
         // The next inline construct, whichever comes first: `**bold**`, `` `code` ``, or
         // `[text](url)`. A `[` that does not open a well-formed link is treated as literal text.
-        let next = [
-            (rest.find("**"), 1u8),
-            (rest.find('`'), 2),
-            (rest.find('['), 3),
-        ]
-        .into_iter()
-        .filter_map(|(pos, kind)| pos.map(|pos| (pos, kind)))
-        .min_by_key(|(pos, _)| *pos);
-        let Some((idx, kind)) = next else {
+        let Some(idx) = [rest.find("**"), rest.find('`'), rest.find('[')]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
             break;
         };
         if idx > 0 {
             spans.push(Span::raw(rest[..idx].to_string()));
         }
-        match kind {
-            1 => {
-                if let Some(end) = rest[idx + 2..].find("**") {
-                    let bold = &rest[idx + 2..idx + 2 + end];
-                    spans.push(Span::styled(
-                        bold.to_string(),
-                        Style::default().add_modifier(Modifier::BOLD),
-                    ));
-                    rest = &rest[idx + 2 + end + 2..];
-                } else {
-                    spans.push(Span::raw("**".to_string()));
-                    rest = &rest[idx + 2..];
-                }
+        if rest[idx..].starts_with("**") {
+            if let Some(end) = rest[idx + 2..].find("**") {
+                let bold = &rest[idx + 2..idx + 2 + end];
+                spans.push(Span::styled(
+                    bold.to_string(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+                rest = &rest[idx + 2 + end + 2..];
+            } else {
+                spans.push(Span::raw("**".to_string()));
+                rest = &rest[idx + 2..];
             }
-            2 => {
-                if let Some(end) = rest[idx + 1..].find('`') {
-                    let code = &rest[idx + 1..idx + 1 + end];
-                    spans.push(Span::styled(
-                        code.to_string(),
-                        Style::default().fg(Color::Yellow),
-                    ));
-                    rest = &rest[idx + 1 + end + 1..];
-                } else {
-                    spans.push(Span::raw("`".to_string()));
-                    rest = &rest[idx + 1..];
-                }
+        } else if rest[idx..].starts_with('`') {
+            if let Some(end) = rest[idx + 1..].find('`') {
+                let code = &rest[idx + 1..idx + 1 + end];
+                spans.push(Span::styled(
+                    code.to_string(),
+                    Style::default().fg(Color::Yellow),
+                ));
+                rest = &rest[idx + 1 + end + 1..];
+            } else {
+                spans.push(Span::raw("`".to_string()));
+                rest = &rest[idx + 1..];
             }
-            _ => {
-                // A link renders as its (underlined) text; when the target differs from the text,
-                // the URL is appended dim in parentheses so the transcript keeps where it points —
-                // a terminal cannot click. §6.1 names "links", not the presentation (Jack-design).
-                if let Some((label, url, consumed)) = parse_link(&rest[idx..]) {
-                    spans.push(Span::styled(
-                        label.to_string(),
-                        Style::default().add_modifier(Modifier::UNDERLINED),
-                    ));
-                    if url != label {
-                        spans.push(Span::styled(
-                            format!(" ({url})"),
-                            Style::default().fg(Color::DarkGray),
-                        ));
-                    }
-                    rest = &rest[idx + consumed..];
-                } else {
-                    spans.push(Span::raw("[".to_string()));
-                    rest = &rest[idx + 1..];
-                }
+        } else if let Some((label, url, consumed)) = parse_link(&rest[idx..]) {
+            // A link renders as its (underlined) text; when the target differs from the text, the
+            // URL is appended dim in parentheses so the transcript keeps where it points — a
+            // terminal cannot click. §6.1 names "links", not the presentation (Jack-design).
+            spans.push(Span::styled(
+                label.to_string(),
+                Style::default().add_modifier(Modifier::UNDERLINED),
+            ));
+            if url != label {
+                spans.push(Span::styled(
+                    format!(" ({url})"),
+                    Style::default().fg(Color::DarkGray),
+                ));
             }
+            rest = &rest[idx + consumed..];
+        } else {
+            spans.push(Span::raw("[".to_string()));
+            rest = &rest[idx + 1..];
         }
     }
     if !rest.is_empty() {
