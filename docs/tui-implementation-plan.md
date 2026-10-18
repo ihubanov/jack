@@ -111,7 +111,7 @@ Two limits still stand:
 | T-28 | Fast-path that skips the lexer for plain text | `ABSENT` | spec §6.1 |
 | T-29 | Parsed tokens cached by source string so an unchanged block is not re-lexed during streaming | `ABSENT` | matters most under T-19/T-22 |
 | T-30 | Fenced code blocks syntax-highlighted against the active theme | `ABSENT` | no highlighter in the tree |
-| T-31 | Diffs rendered with added/removed lines painted | `ABSENT` | needed by T-34 (the edit-approval preview) |
+| T-31 | Diffs rendered with added/removed lines painted | `PRESENT` | `TuiUi::push_diff_line` paints `+`=green, `-`=red, `\ No newline`=dim, and `render_patch` renders a tool result's `structuredPatch` hunks into the transcript (`crates/jack-tui/src/tui.rs:650,664`, #74); covered by `tui::tests::edit_result_renders_a_diff_view`. The row was stale-`ABSENT` (the register's "needed by T-34" note predates #74 landing). **Non-coverage:** the *dialog's* edit-approval preview (T-36) still shows the plain summary, not the diff |
 
 ## 7. Status, spinner, statusline (spec §7)
 
@@ -150,7 +150,7 @@ Two limits still stand:
 |---|---|---|---|
 | T-48 | Keys resolve to **action ids** through a table, per context, not by hard-coded comparisons in components | `PARTIAL` | `keymap.rs` is a key→intent map for two contexts (dialog, composer) and returns `None` for everything unobserved. The structure is right; the table is nearly empty |
 | T-49 | User overrides merged over the defaults | `ABSENT` | — |
-| T-50 | Footer hint strings derived from the same table, so the hints always match the live bindings | `ABSENT` | `status.rs` hard-codes, and stopped drawing the slash hint rather than lie |
+| T-50 | Footer hint strings derived from the same table, so the hints always match the live bindings | `PRESENT` | the idle status row derives its hint line from `keymap::composer_hints()` — the single `COMPOSER_HINTS` table in `crates/jack-tui/src/keymap.rs:118`, with the consumer at `crates/jack-tui/src/tui.rs:818-822` — so a hint can never advertise a key that does nothing (the #145 defect class). The row was stale-`ABSENT`: `status.rs` no longer hard-codes. |
 
 ## 11. Slash commands and autocomplete (spec §12)
 
@@ -182,6 +182,10 @@ Two limits still stand:
 Rows moved off `ABSENT`: **T-06, T-08, T-13, T-45, T-46, T-47, T-51, T-55** → `PRESENT`; **T-11, T-14, T-15,
 T-18** → `GATED`; **T-52, T-53** → `PARTIAL`; **T-25** `PARTIAL` → `PRESENT`. 56 rows. No row is `DONE`:
 `DONE` needs green on **main** *and* a demonstration.
+
+A later correction (2026-10-18) moved **T-31** and **T-50** `ABSENT` → `PRESENT`: both had already landed
+(#74's diff view; the `keymap::composer_hints()` consumer) but were still listed absent — the
+register-drift class. Recompute each row against the shipped code before trusting its status here.
 
 ## 13. Sequencing
 
