@@ -119,6 +119,7 @@ impl Screen {
             return Ok(Self { is_tty: false });
         }
         use crossterm::cursor::Hide;
+        use crossterm::event::EnableBracketedPaste;
         use crossterm::terminal::EnterAlternateScreen;
         // Capture the pre-launch line settings and arm the signal path before raw mode goes on.
         unsafe {
@@ -151,7 +152,10 @@ impl Screen {
         // Jack's own choice, UNPINNED — the reference's alt-screen/mouse were not observed (#132).
         use std::io::Write as _;
         let mut out = std::io::stdout();
-        crossterm::execute!(out, EnterAlternateScreen, Hide)?;
+        // T-14: bracketed paste ON. A paste then arrives as one `Event::Paste`, distinguishable from
+        // typing (a stream of `Event::Key`s) — the reader inserts it at the caret as a single edit.
+        // Jack's own choice, unpinned by the reference.
+        crossterm::execute!(out, EnableBracketedPaste, EnterAlternateScreen, Hide)?;
         out.flush()?;
         Ok(Self { is_tty: true })
     }
@@ -163,11 +167,13 @@ impl Drop for Screen {
             return;
         }
         use crossterm::cursor::Show;
+        use crossterm::event::DisableBracketedPaste;
         use crossterm::terminal::LeaveAlternateScreen;
         let _ = crossterm::terminal::disable_raw_mode();
         let mut out = std::io::stdout();
-        // Nothing to undo for mouse reporting — `enter` sets none (#202).
-        let _ = crossterm::execute!(out, LeaveAlternateScreen, Show);
+        // Nothing to undo for mouse reporting — `enter` sets none (#202). Bracketed paste IS turned
+        // back off (T-14), so the shell is not left in paste mode.
+        let _ = crossterm::execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show);
     }
 }
 
@@ -1175,6 +1181,14 @@ fn spawn_key_reader<F, M, S, K>(
                             _ => {}
                         },
                     }
+                }
+                // T-14: a bracketed paste ARRIVES as one `Event::Paste` (the mode is entered in
+                // `Screen::enter`), a DISTINCT variant from `Event::Key` — which is how a paste is
+                // told apart from typing. Insert the whole text at the caret as one edit. It is
+                // inlined for now; the out-of-band placeholder (T-15) builds on this.
+                Ok(Event::Paste(text)) => {
+                    composer.insert_str(&text);
+                    echo(&composer);
                 }
                 // Mouse: with reporting OFF by default (#202) no mouse event arrives, so this arm
                 // is inert in the shipped default — kept for an explicit opt-in that would re-enable

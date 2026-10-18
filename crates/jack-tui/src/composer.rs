@@ -61,6 +61,15 @@ impl Composer {
         self.insert('\n');
     }
 
+    /// Insert `s` at the caret as **one** edit (bracketed paste, **T-14**): the whole string in a
+    /// single buffer mutation, with the caret landing after it. The caller distinguishes a paste
+    /// from typing by the event kind, not here.
+    pub fn insert_str(&mut self, s: &str) {
+        let at = self.byte_at(self.caret);
+        self.text.insert_str(at, s);
+        self.caret += s.chars().count();
+    }
+
     /// The composer's text split into physical lines (`\n`-separated); always at least one, so a
     /// multiline composer (T-11) can be drawn without a special empty case.
     pub fn lines(&self) -> std::str::Split<'_, char> {
@@ -213,6 +222,18 @@ mod tests {
         c.home();
         c.delete_forward(); // removes 'a'
         assert_eq!(c.text(), "bc");
+    }
+
+    #[test]
+    fn insert_str_lands_at_the_caret_as_one_edit() {
+        // T-14: a paste is inserted whole, at the caret, with the caret landing after it.
+        let mut c = Composer::new();
+        c.set("ab");
+        c.home();
+        c.move_right(); // caret between a and b
+        c.insert_str("XY");
+        assert_eq!(c.text(), "aXYb");
+        assert_eq!(c.caret(), 3);
     }
 
     #[test]
