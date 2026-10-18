@@ -59,6 +59,10 @@ pub enum RecallSource {
     /// The **active-thread tier** (#221) — the user's own objective-defining turns, injected
     /// **first**, ahead of every recall tier, so the live thread is never diluted by stale memory.
     Pin,
+    /// The active-thread tier's **done ledger** (#221) — the asks the reply already resolved,
+    /// injected **after** the live pins as one item (`thread://done`), framed as delivered so it is
+    /// neither re-chased as pending nor denied.
+    Resolved,
 }
 
 /// One piece of recalled memory to inject as a synthetic attachment before the tail.

@@ -136,6 +136,9 @@ the first commit, not retrofits.
 | 2026-10-18 | **The live judge (slice 3) — the sync `ThreadJudge` answered by the async judge client, fail-open.** `HttpThreadJudge` implements the tier's sync `ThreadJudge` on top of a `JudgeTransport` seam; the trait stays sync so the pure tier stays network-free, and the transport is the only thing that touches the wire. In production `live_thread_judge` wraps `judge_yes_no` in a `block_on` (run off the turn path — a `spawn_blocking`); in tests a **fake HTTP** returns a canned verdict. A judge that cannot be reached makes every check `None` and `observe_turn` is a quiet no-op. | Contract from issue #221 ("the judge is Jack's own judge client … a judge that cannot be reached must make the tier a quiet no-op"); graded by `thread_judge::tests::a_verdict_pins_a_turn_and_a_retire_verdict_retires_it`, `thread_judge::tests::unreachable_judge_is_fail_open_and_leaves_state_unchanged`, `thread_judge::tests::a_below_bar_pin_verdict_does_not_pin`. | — (operator-authored port) | — (unit fixtures) |
 | 2026-10-18 | **The tier's two checks, plus the batched retire read.** Check 1 is `pin_check` (is this turn setting the objective/referent) and `switch_check` (is this a clean switch to unrelated work) in one request; check 2 is `retire_check` (does this turn resolve/complete an existing objective), asked **once per pin in a single batched request** so a full set rides one cached prefix. A verdict acts only at/above `JUDGE_BAR = 0.7` (ledger #228 row `441614b0`); the pin text named in the retire question keeps the acknowledgement near-miss out (row `1a817c45`). | The #221 issue contract + ledger #228 rows (`441614b0` bar 0.7, `1a817c45` acknowledgement-never-retires, `9b10bec` batched 60 s / single 30 s timeouts); graded by `thread_judge::tests::check_wording_carries_the_ledger_constraints`, `thread_judge::tests::objective_from_verdict_gates_on_the_bar_and_reads_the_switch`, `thread_judge::tests::supersedes_with_no_pins_makes_no_request`. | — | — (unit fixtures) |
 | 2026-10-18 | **The `ThreadJudge` is sync over an async client — the adapter is a callable seam, not a second transport.** A yes/no judge cannot emit a free-form topic, so the objective's topic key is derived from the verbatim turn text (lowercased, whitespace-collapsed) — the same token-overlap proxy the tier already ranks on; the switch signal rides `switch_check`, not the topic. | Contract from the sync trait (slice 1) + the async client (slice 2); graded by `thread_judge::tests::objective_from_verdict_gates_on_the_bar_and_reads_the_switch`. | — | — (unit fixtures) |
+| 2026-10-18 | **Retired is not deleted — a resolved pin moves to a capped, verbatim done ledger (slice 4).** A pin the reply **resolved** (the completion-supersede path) is **not** deleted: it is recorded on the done ledger (`ThreadState::resolved`), capped at `MAX_RESOLVED = 12` and kept **verbatim**, newest kept. Deleting it made the reference agent claim delivered work was "never delivered" and lose what came before. | Ledger #228 row `01c7718e`; graded by `thread::tests::a_resolved_pin_moves_to_the_done_ledger_not_deleted` and `thread::tests::the_done_ledger_keeps_only_the_newest`. | — (operator-authored port) | — (unit fixtures) |
+| 2026-10-18 | **The done ledger is injected after the live pins as ONE item (`thread://done`), framed as delivered.** `done_ledger` renders the resolved asks as a single `RecallSource::Resolved` item: `RESOLVED_HEADER` on the first line, then one verbatim line per ask (`format_resolved`, whitespace-collapsed, cut at a word boundary at `RESOLVED_WIDTH = 160`). `inject_pins_first` orders the head **live pins → done ledger → recall**, so a finished ask sits behind the live thread and ahead of recalled memory. | Ledger #228 row `01c7718e` + the byte-exact `RESOLVED_HEADER` / `formatResolved(width=160)`; graded by `thread::tests::the_done_ledger_is_injected_after_the_live_pins`, `thread::tests::format_resolved_cuts_at_a_word_boundary`, and `thread::tests::done_ledger_is_none_when_nothing_resolved`. | — | — (unit fixtures) |
+| 2026-10-18 | **The thread headers and the ledger caps are pinned as the operator's constants.** `MAX_PINS = 8`, `MAX_RESOLVED = 12`, `RESOLVED_WIDTH = 160`, `THREAD_PIN_HEADER`, `RESOLVED_HEADER` are exposed and golden-tested so a future change to any one is a deliberate edit. | The operator's `e7c20c97` constant list (ledger #228 rows `00e3795e`/`e7c20c97`); graded by `thread::tests::headers_and_caps_are_the_operator_constants`. | — | — (unit fixtures) |
 
 **Non-coverage (slice 2).** The judge client is **not yet wired to a `ThreadJudge`** by itself — that
 is slice 3, which supplies `HttpThreadJudge` (above). `HUNCH_REF` / `hunchProvision` (auto-starting
@@ -173,6 +176,25 @@ modelled on the two sanctioned operator-authored analogue judges that ARE staged
 (`memory-orchestration/turnJudge.ts`, `memory-orchestration/supersedeJudge.ts`) and carry the ledger
 #228 constraints, but they are **provisional**: the operator should pin them against the real
 `threadState.ts` before the tier is relied on in a live session.
+
+**Decision AWAITING OPERATOR — which retirements populate the done ledger (slice 4).** The contract
+(`01c7718e`) says "retired pins are not deleted — they go to the done ledger". Slice 4 records the
+pins the reply **resolved** (the completion-supersede path, the "delivered" sense the ledger header
+speaks to: *things the user asked that you already delivered*). The tier's other retirement paths —
+topic-switch, abandonment, cap-eviction — are **not** routed to the ledger here, because a pin
+evicted while still *open* is not "delivered"; calling it so would recreate the exact failure the
+ledger exists to prevent. The operator's later correction comment (`13d31e79`) reframes those paths
+(a switch **parks** an unfinished objective as a recallable handle; an unfinished objective is never
+dropped), which is a change to the **flat-tier retirement model** itself — tracked with the groups
+slice below, not silently folded into this one.
+
+**Non-coverage (slice 4).** The `THREAD_PIN_HEADER` constant is exposed and golden-tested but the
+live pins are still injected one `RecalledItem` per pin (slice 1) rather than as one header-framed
+block; framing the live-pin block with `THREAD_PIN_HEADER` pairs naturally with the working-memory
+**groups** slice (the operator's `HEAD_CHECK` groups model), where the active objective is injected
+in full as one item. The durable cold-start ledger (`53a1cd0`, `thread-done.jsonl`) and the
+retire/park **reason** distinction are also **not** in this slice — the tier remains **not wired into
+the agent loop** (the `#220` fold-wiring gap, `jack-core/220-fold-core`).
 
 # Provenance — dynmem — the debug sink and the sufficiency measure (#225)
 
