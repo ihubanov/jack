@@ -94,15 +94,14 @@ KEEP=()
 # denylisted HOSTNAMES and the wire-protocol header names stay (class 4) and are lowercase, so rule
 # B (case-sensitive whole-word `Anthropic`/`Claude`) never sees them.
 #
-# #202: the vendor literal in the trust-dialog test exists ONLY inside a NEGATIVE assertion — the
-# dialog must emit no vendor name. Rule B cannot tell EMITTING a name from ASSERTING one is absent,
-# so this is kept by path+line rather than by teaching the gate a bypass pattern (a syntactic bypass
-# would let anyone emit a name by wrapping it in a negative-looking assertion). The stale-ratchet
-# fails this entry the moment the assertion stops matching, so it cannot rot; removing this keep
-# makes the GATE red, not the test wrong.
-KEEP_STR=(
-  "crates/jack-tui/src/permission_dialog.rs|contains.*Claude|#202: vendor literal inside a negative assertion (the trust dialog emits no vendor name)"
-)
+# EMPTY as of #242. The #202 entry sat here: the trust-dialog test carried a vendor literal inside a
+# NEGATIVE assertion (the dialog must emit no vendor name). For the clean public export that assertion
+# was rewritten to its POSITIVE form — it asserts Jack's own phrasing is present rather than naming the
+# vendor to assert its absence — so the literal is gone and this keep entry, which pinned it by
+# path+line, went stale. An entry that matches nothing FAILS the gate (the stale-ratchet), so it is
+# removed here, in the same change that dropped the literal: removing the keep makes the GATE red, not
+# the test wrong.
+KEEP_STR=()
 
 # Self-test seam ONLY: extra "path-suffix|line-regex|note" entries (newline-separated) appended to
 # keep-list A, so the stale-ratchet branch can still be exercised now the real list is empty.

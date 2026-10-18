@@ -394,13 +394,11 @@ mod tests {
             "the safety paragraph is present: {:?}",
             d.body
         );
-        // Jack's own voice: no vendor product name anywhere (#146/#154). This negative
-        // assertion is on the anthropic-trace gate's KEEP_STR (a vendor literal inside a
-        // negative assertion) — keep it in sync with ops/anthropic-trace-gate.sh.
+        // Jack's own voice: the body carries Jack's own phrasing, not a vendor product's (#146/#154).
         let all = format!("{} {:?}", d.header, d.body);
         assert!(
-            !all.contains("Claude"),
-            "no vendor name in Jack's dialog: {all}"
+            all.contains("Jack will be able to read"),
+            "Jack's own voice in the dialog: {all}"
         );
     }
 }
