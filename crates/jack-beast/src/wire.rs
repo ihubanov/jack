@@ -765,8 +765,11 @@ impl HttpSageTransport {
         // Non-task memory has NO idempotency key (see `submit_class.rs`), which is why an
         // `Indeterminate` write must never be resubmitted; a TASK create does, so concurrent
         // sessions converge on one task (#238).
-        let is_task = memory_type == "task";
-        let idempotency_key = is_task.then(|| task_idempotency_key(&domain, &request.content));
+        let idempotency_key = if memory_type == "task" {
+            Some(task_idempotency_key(&domain, &request.content))
+        } else {
+            None
+        };
         let mut body = json!({
             "confidence_score": request.confidence.unwrap_or(DEFAULT_UNGROUNDED_CONFIDENCE),
             "content": request.content,
