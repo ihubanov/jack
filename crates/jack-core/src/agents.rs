@@ -249,14 +249,12 @@ impl SubagentDefinition {
 }
 
 /// The default sub-agent prompt (P-29), used when a definition supplies none of its own.
-///
-/// Jack's own text, written from spec §9 as a behavioural checklist: complete the task, do not
-/// gold-plate, and end with the essentials the caller can relay.
-pub const FALLBACK_SUBAGENT_PROMPT: &str =
-    "You are a sub-agent Jack spawned to carry out one task. \
-     Use the tools available to complete it. Complete it fully — do not gold-plate, but do not \
-     leave it half-done. When you are done, reply with a concise report of what you did and what \
-     you found; the caller relays it onward, so give the essentials and only the essentials.";
+/// **`docs/HARNESS_AGENT_PROMPTS.md` §9 fence, byte-for-byte** (the #230 operator ruling; the
+/// assembly-time voice rename applies). Pinned by `every_agent_prompt_matches_its_spec_fence`.
+pub const FALLBACK_SUBAGENT_PROMPT: &str = r####"You are a sub-agent of the CLI. Given the user's message, you should use the tools available to complete
+the task. Complete the task fully—don't gold-plate, but don't leave it half-done. When you complete the
+task, respond with a concise report covering what was done and any key findings — the caller will relay
+this to the user, so it only needs the essentials."####;
 
 /// The `general-purpose` sub-agent's own system prompt (P-23). **`docs/HARNESS_AGENT_PROMPTS.md`
 /// §3 fence, byte-for-byte** (the #230 operator ruling: the document is the prompt text; only the
@@ -744,7 +742,23 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
     }
 }
 
-/// The environment trailer appended to **every** sub-agent, after its own prompt (spec §9).
+/// The `Notes:` trailer text appended to **every** sub-agent, after its own prompt — the
+/// **`docs/HARNESS_AGENT_PROMPTS.md` §9 fence, byte-for-byte** (the #230 operator ruling). The
+/// fence also carries a `{{ENVIRONMENT BLOCK}}` placeholder line; that is the document's own
+/// runtime-data marker, substituted by the real environment block in [`subagent_trailer`], so it is
+/// not stored here. Pinned by `the_trailer_is_the_spec_notes_fence`.
+pub const SUBAGENT_TRAILER_NOTES: &str = r####"Notes:
+- Agent threads always have their cwd reset between bash calls, as a result please only use absolute
+  file paths.
+- In your final response, share file paths (always absolute, never relative) that are relevant to the
+  task. Include code snippets only when the exact text is load-bearing (e.g., a bug you found, a function
+  signature the caller asked for) — do not recap code you merely read.
+- For clear communication with the user the assistant MUST avoid using emojis.
+- Do not use a colon before tool calls. Text like "Let me read the file:" followed by a read tool call
+  should just be "Let me read the file." with a period."####;
+
+/// The environment trailer appended to **every** sub-agent, after its own prompt (spec §9): the
+/// [`SUBAGENT_TRAILER_NOTES`] fence, then the lead's environment block.
 ///
 /// The cwd-reset note is a **correctness** matter, not style: an agent thread's working directory
 /// resets between bash calls, so a relative path used across two calls is silently wrong.
@@ -754,17 +768,7 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
 /// it rather than growing a second copy that drifts. It may be empty until that renderer lands.
 #[must_use]
 pub fn subagent_trailer(environment_block: &str) -> String {
-    let mut out = String::from(
-        "Notes:\n\
-         - An agent thread's working directory resets between bash calls, so use absolute file \
-         paths only. A relative path used across two calls is silently wrong, not merely untidy.\n\
-         - In your final report, give absolute file paths. Include a code snippet only when the \
-         exact text is load-bearing (a bug you found, a signature the caller asked for) — do not \
-         recap code you merely read.\n\
-         - Do not use emoji.\n\
-         - Do not put a colon before a tool call. Write \"Let me read the file.\" with a period, \
-         not \"Let me read the file:\".",
-    );
+    let mut out = String::from(SUBAGENT_TRAILER_NOTES);
     if !environment_block.is_empty() {
         out.push_str("\n\n");
         out.push_str(environment_block);
@@ -1176,22 +1180,31 @@ mod tests {
     /// The slice of `DOC` from the first line containing `anchor` up to the next `---` section
     /// separator, i.e. exactly one section (`## N. …`).
     fn spec_region(anchor: &str) -> &'static str {
+        spec_region_between(anchor, None)
+    }
+
+    /// The slice of `DOC` from `anchor` up to `end` (exclusive), or to the next `---` section
+    /// separator when `end` is `None`. Isolates §9's two fences, which share one section.
+    fn spec_region_between(anchor: &str, end: Option<&str>) -> &'static str {
         let start = DOC
             .find(anchor)
             .unwrap_or_else(|| panic!("spec anchor {anchor:?} not found"));
         let rest = &DOC[start..];
-        let end = rest.find("\n---\n").map_or(rest.len(), |i| i + 1);
-        &rest[..end]
+        let stop = match end {
+            Some(e) => rest
+                .find(e)
+                .unwrap_or_else(|| panic!("spec end-marker {e:?} not found after {anchor:?}")),
+            None => rest.find("\n---\n").map_or(rest.len(), |i| i + 1),
+        };
+        &rest[..stop]
     }
 
     /// The body between the **first** and **last** fence in a region — the outer fence, even when
-    /// the body itself contains nested ``` blocks (the §6 verifier prompt does). Read from the
-    /// document, so the constant can never drift from it.
-    fn spec_fence(anchor: &str) -> String {
-        let region = spec_region(anchor);
+    /// the body itself contains nested ``` blocks (the §6 verifier prompt does).
+    fn fence_body(region: &str) -> String {
         let open = region.find("```").expect("an opening fence exists") + 3;
         let close = region.rfind("```").expect("a closing fence exists");
-        assert!(close > open, "malformed fence for anchor {anchor:?}");
+        assert!(close > open, "malformed fence");
         // Drop the newline that follows the opening ``` line and precedes the closing ``` line.
         let body = &region[open..close];
         body.strip_prefix('\n')
@@ -1199,6 +1212,11 @@ mod tests {
             .strip_suffix('\n')
             .unwrap_or(body)
             .to_string()
+    }
+
+    /// The §N fence verbatim, read from the document, so the constant can never drift from it.
+    fn spec_fence(anchor: &str) -> String {
+        fence_body(spec_region(anchor))
     }
 
     /// `spec_fence(anchor)` with the assembly-time voice rename applied — the bytes a sub-agent is
@@ -1661,9 +1679,9 @@ mod tests {
             "a sub-agent must not be sent the lead's prompt"
         );
         assert!(p.starts_with(EXPLORE_SUBAGENT_PROMPT));
-        // A type with no prompt of its own still falls back coherently.
+        // A type with no prompt of its own still falls back coherently — rendered (voice-applied).
         let s = subagent_system_prompt(Some("claude-takeover"), "");
-        assert!(s.starts_with(FALLBACK_SUBAGENT_PROMPT));
+        assert!(s.starts_with(&crate::prompt::apply_voice(FALLBACK_SUBAGENT_PROMPT)));
         assert!(!s.contains(crate::JACK_SYSTEM_PROMPT));
     }
 
@@ -1737,6 +1755,34 @@ mod tests {
                 "the `{anchor}` prompt is not the document's fence verbatim"
             );
         }
+        // §9's fallback fence is the FIRST of the section's two fences (the trailer is the second).
+        assert_eq!(
+            FALLBACK_SUBAGENT_PROMPT,
+            fence_body(spec_region_between(
+                "## 9. The default",
+                Some("**Appended to every sub-agent**")
+            )),
+            "the §9 fallback prompt is not the document's fence verbatim"
+        );
+    }
+
+    /// The `Notes:` trailer is the document's §9 second fence, byte-for-byte, with the fence's own
+    /// `{{ENVIRONMENT BLOCK}}` placeholder line substituted at runtime (so it is not stored).
+    #[test]
+    fn the_trailer_is_the_spec_notes_fence() {
+        let fence = fence_body(spec_region_between("**Appended to every sub-agent**", None));
+        let notes = fence
+            .split("\n\n{{ENVIRONMENT BLOCK}}")
+            .next()
+            .expect("the fence carries an environment placeholder");
+        assert_eq!(
+            SUBAGENT_TRAILER_NOTES, notes,
+            "the trailer is not the document's §9 Notes fence verbatim"
+        );
+        assert!(
+            fence.contains("{{ENVIRONMENT BLOCK}}"),
+            "the §9 fence still carries the environment placeholder line"
+        );
     }
 
     /// The `general-purpose`, `Explore`, and `Plan` definitions carry their own (fenced) prompt, and
@@ -1787,10 +1833,10 @@ mod tests {
     #[test]
     fn trailer_states_the_cwd_reset_as_a_correctness_note() {
         let t = subagent_trailer("");
-        assert!(t.contains("working directory resets between bash calls"));
+        assert!(t.contains("cwd reset between bash calls"));
         assert!(t.contains("absolute"));
-        assert!(t.contains("Do not use emoji"));
-        assert!(t.contains("colon before a tool call"));
+        assert!(t.contains("avoid using emojis"));
+        assert!(t.contains("colon before tool calls"));
         // No environment block passed -> none appended (no trailing separator).
         assert!(!t.ends_with("\n\n"));
     }
