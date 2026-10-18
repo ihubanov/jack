@@ -2154,6 +2154,79 @@ fn gate32_bracketed_paste_lands_in_the_composer() {
     );
 }
 
+/// GATE 33 (T-12) — input history over previously submitted prompts, driven through a real pty.
+///
+/// The **reading-vs-editing split** is the operator's ruling in issue #215: the bare Up/Down arrows
+/// SCROLL while the composer is empty and reach the input history only while it is non-empty. So the
+/// sequence below pins BOTH halves:
+///   * after a submit the composer is EMPTY, and `Up` scrolls — it must NOT recall (this is the half
+///     that keeps T-17's wheel path, `gate16`, alive);
+///   * with the composer NON-empty (editing), `Up` recalls the last submitted prompt and `Down`
+///     steps forward, past the newest entry back to the draft.
+///
+/// Shown failing first: before T-12 there is no history store, so the recalled row never appears.
+///
+/// **Non-coverage / conflict:** spec §3.3/§3.5 and the §10 keymap read `up = historyPrev`
+/// unconditionally, and §3.5 relies on a cleared (empty) composer being recallable with `Up`. That
+/// reading contradicts #215's "empty = scroll" and cannot coexist with `gate16`; #215 is the newer,
+/// explicit reconciliation and is what this gate — and the shipped code — follow.
+#[test]
+fn gate33_input_history_recalls_a_submitted_prompt() {
+    let _serial = pty_lock();
+    let sess = boot_reply("ACK_ZZZ");
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"HIST_ONE_ZZZ" {
+        sess.send(&[*b]);
+    }
+    sess.send(b"\r"); // submit — the prompt is recorded in the history and the composer is cleared
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("ACK_ZZZ")),
+        "the prompt never completed its turn; grid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.composer_row().contains("HIST_ONE_ZZZ"),
+        "the composer was not cleared on submit; composer row = {:?}",
+        sess.composer_row()
+    );
+    // (1) EMPTY composer + Up = scroll, NOT recall (#215): the wheel path must survive.
+    sess.send(b"\x1b[A");
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(
+        !sess.composer_row().contains("HIST_ONE_ZZZ"),
+        "Up recalled history from an EMPTY composer — that shadows T-17's scroll (#215); \
+         composer row = {:?}",
+        sess.composer_row()
+    );
+    // (2) NON-EMPTY composer + Up = history recall (editing).
+    sess.send(b"x");
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains('x')),
+        "the draft character did not reach the composer; composer row = {:?}",
+        sess.composer_row()
+    );
+    sess.send(b"\x1b[A"); // Up
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("HIST_ONE_ZZZ")),
+        "Up did not recall the previously submitted prompt (T-12); composer row = {:?}",
+        sess.composer_row()
+    );
+    // (3) Down steps forward, past the newest entry, back to the saved draft.
+    sess.send(b"\x1b[B"); // Down
+    assert!(
+        sess.wait_until(|s| {
+            let row = s.composer_row();
+            !row.contains("HIST_ONE_ZZZ") && row.contains('x')
+        }),
+        "Down did not step forward back to the draft (T-12); composer row = {:?}",
+        sess.composer_row()
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
