@@ -48,7 +48,7 @@ Fixture `cli-exit-codes.json` case `unknown-subcommand`.
 
 **Consequence for Jack:** do **not** implement "unknown subcommand → error". Unknown leading
 tokens fall through to the prompt. This is a deliberate behavioural requirement, not an
-oversight — reproducing it is required for drop-in parity.
+oversight: Jack's argument parser must reproduce it.
 
 ---
 
@@ -313,7 +313,7 @@ fixtures captured before this date need re-capture.
 ## 9. Open questions / not reproduced
 
 - **`claude` alias.** Must Jack answer to `claude`? *(Assumed no; Jack is `jack`. Needs a
-  decision if drop-in argv-compatibility with the name matters.)*
+  decision if argv compatibility under that name matters.)*
 - **Subcommand runtime behaviour** (`auth login`, `doctor`, `install`, `update`,
   `setup-token`, `mcp add`, `plugin install`, `agents`) — pinned only as *grammar + `--help`*
   here. Implementing vs stubbing each is a scoping decision for the Architect.
