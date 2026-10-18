@@ -1756,12 +1756,10 @@ mod tests {
             );
         }
         // §9's fallback fence is the FIRST of the section's two fences (the trailer is the second).
+        let fb = spec_region_between("## 9. The default", Some("**Appended to every sub-agent**"));
         assert_eq!(
             FALLBACK_SUBAGENT_PROMPT,
-            fence_body(spec_region_between(
-                "## 9. The default",
-                Some("**Appended to every sub-agent**")
-            )),
+            fence_body(fb),
             "the §9 fallback prompt is not the document's fence verbatim"
         );
     }
@@ -1776,7 +1774,8 @@ mod tests {
             .next()
             .expect("the fence carries an environment placeholder");
         assert_eq!(
-            SUBAGENT_TRAILER_NOTES, notes,
+            SUBAGENT_TRAILER_NOTES,
+            notes,
             "the trailer is not the document's §9 Notes fence verbatim"
         );
         assert!(
@@ -1794,7 +1793,10 @@ mod tests {
         let gp = subagent_definition(None);
         assert_eq!(gp.agent_type, "general-purpose");
         assert_eq!(gp.system, Some(GENERAL_PURPOSE_SUBAGENT_PROMPT));
-        assert_eq!(GENERAL_PURPOSE_SUBAGENT_PROMPT, spec_fence("## 3. Sub-agent"));
+        assert_eq!(
+            GENERAL_PURPOSE_SUBAGENT_PROMPT,
+            spec_fence("## 3. Sub-agent")
+        );
 
         // P-24 Explore and P-25 Plan: read-only types, their own §4/§5 fences.
         assert_eq!(
