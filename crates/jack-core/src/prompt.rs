@@ -716,7 +716,9 @@ mod tests {
                 .join("\n\n"),
             spec_fence_voiced("### 2.9 "),
             apply_voice(&environment(&facts())),
-            apply_voice(&spec_fence_dedented("- **summarize-tool-results reminder**")),
+            apply_voice(&spec_fence_dedented(
+                "- **summarize-tool-results reminder**"
+            )),
         );
         assert_eq!(
             got, want,
