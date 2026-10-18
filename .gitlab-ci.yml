@@ -185,8 +185,14 @@ task-board-gate:
 # from the MR — so a closing keyword next to an issue reference auto-closes that issue on merge,
 # bypassing architect-only closure (§10; issue #78 was closed this way). A session hook only guards
 # sessions that have the plugin loaded; the PIPELINE sees exactly the title+description GitLab will
-# act on. Fail the MR if either carries the trigger. Runs on MR pipelines (the predefined vars exist
-# only there).
+# act on. Runs on MR pipelines (the predefined vars exist only there).
+#
+# AMENDMENT (supervisor ruling — narrowing the §10 guard, NOT an operator decision): every new MR
+# must carry `Closes #N` on its own line in the MR DESCRIPTION so the board actually moves. This
+# job therefore ALLOWS a closing keyword ONLY on an exact standalone description line
+# ^Closes #N( #N)*$ (case-sensitive), and still DENIES it everywhere else — an MR title, prose in
+# the description, or any mixed case. This mirrors the session hook (no-closing-keywords.sh),
+# narrowed the same way on 2026-10-17 (75de40e), so both sides of the convention agree.
 mr-closing-guard:
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
@@ -197,14 +203,27 @@ mr-closing-guard:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   script:
     - |
-      if printf '%s\n%s\n' "$CI_MERGE_REQUEST_TITLE" "$CI_MERGE_REQUEST_DESCRIPTION" \
-         | grep -inE '\b(close[sd]?|closing|fix(es|ed|ing)?|resolve[sd]?|resolving)[[:space:]]*:?[[:space:]]*#[0-9]+'; then
-        echo "ERROR: this MR's title/description carries a closing keyword + an issue reference." >&2
-        echo "       GitLab will AUTO-CLOSE that issue when the MR merges (it matches" >&2
-        echo "       case-insensitively, anywhere). Use 'Relates to #N'. Fix the title or description." >&2
+      kw='\b(close[sd]?|closing|fix(es|ed|ing)?|resolve[sd]?|resolving)[[:space:]]*:?[[:space:]]*#[0-9]+'
+      # 1) The MR TITLE may never carry a closing keyword + issue ref (GitLab matches it anywhere).
+      if printf '%s\n' "$CI_MERGE_REQUEST_TITLE" | grep -inE "$kw"; then
+        echo "ERROR: this MR's TITLE carries a closing keyword + an issue reference." >&2
+        echo "       GitLab matches case-insensitively, ANYWHERE, and will AUTO-CLOSE that issue" >&2
+        echo "       when the MR merges — bypassing architect-only closure (§10). Use 'Relates to #N'." >&2
         exit 1
       fi
-    - echo "mr-closing-guard OK — no closing keyword near an issue reference."
+      # 2) In the DESCRIPTION the ONLY permitted closing form is one exact standalone line
+      #    'Closes #N' (case-sensitive). Strip those lines, then any residual closing keyword +
+      #    issue ref (prose, other case) is a violation.
+      residual="$(printf '%s\n' "$CI_MERGE_REQUEST_DESCRIPTION" \
+        | grep -vxE '[[:space:]]*Closes #[0-9]+( #[0-9]+)*[[:space:]]*' || true)"
+      if printf '%s\n' "$residual" | grep -inE "$kw"; then
+        echo "ERROR: this MR's DESCRIPTION carries a closing keyword + an issue reference outside a" >&2
+        echo "       standalone 'Closes #N' line (mid-sentence prose, or wrong case)." >&2
+        echo "       The ONLY permitted form is one exact line: Closes #N (case-sensitive, alone on" >&2
+        echo "       its line, no trailing prose). Anywhere else use 'Relates to #N'." >&2
+        exit 1
+      fi
+    - echo "mr-closing-guard OK — no closing keyword outside a standalone 'Closes #N' description line."
 
 # Provenance rollup drift check (#79). Rows live ONLY in the per-issue fragments under
 # docs/provenance/<area>/<issue>-<slug>.md; docs/provenance/<area>.md is GENERATED from them
