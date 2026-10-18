@@ -25,6 +25,8 @@ the first commit, not retrofits.
 | 2026-10-18 | **Retired is not deleted — a resolved pin moves to a capped, verbatim done ledger (slice 4).** A pin the reply **resolved** (the completion-supersede path) is **not** deleted: it is recorded on the done ledger (`ThreadState::resolved`), capped at `MAX_RESOLVED = 12` and kept **verbatim**, newest kept. Deleting it made the reference agent claim delivered work was "never delivered" and lose what came before. | Ledger #228 row `01c7718e`; graded by `thread::tests::a_resolved_pin_moves_to_the_done_ledger_not_deleted` and `thread::tests::the_done_ledger_keeps_only_the_newest`. | — (operator-authored port) | — (unit fixtures) |
 | 2026-10-18 | **The done ledger is injected after the live pins as ONE item (`thread://done`), framed as delivered.** `done_ledger` renders the resolved asks as a single `RecallSource::Resolved` item: `RESOLVED_HEADER` on the first line, then one verbatim line per ask (`format_resolved`, whitespace-collapsed, cut at a word boundary at `RESOLVED_WIDTH = 160`). `inject_pins_first` orders the head **live pins → done ledger → recall**, so a finished ask sits behind the live thread and ahead of recalled memory. | Ledger #228 row `01c7718e` + the byte-exact `RESOLVED_HEADER` / `formatResolved(width=160)`; graded by `thread::tests::the_done_ledger_is_injected_after_the_live_pins`, `thread::tests::format_resolved_cuts_at_a_word_boundary`, and `thread::tests::done_ledger_is_none_when_nothing_resolved`. | — | — (unit fixtures) |
 | 2026-10-18 | **The thread headers and the ledger caps are pinned as the operator's constants.** `MAX_PINS = 8`, `MAX_RESOLVED = 12`, `RESOLVED_WIDTH = 160`, `THREAD_PIN_HEADER`, `RESOLVED_HEADER` are exposed and golden-tested so a future change to any one is a deliberate edit. | The operator's `e7c20c97` constant list (ledger #228 rows `00e3795e`/`e7c20c97`); graded by `thread::tests::headers_and_caps_are_the_operator_constants`. | — | — (unit fixtures) |
+| 2026-10-18 | **Wired into the agent loop (slice 5) — pins injected first at request assembly, the tier observed at the turn seam.** `Agent` now holds the `ThreadState` (beside the fold cache) and a `ThreadJudge`; `with_thread_tier` arms both. `request_messages` builds the fold attachment from `inject_pins_first(cue, pins, resolved, &recall, cap)` — live pins first, then the done ledger, then the store recall — so the acceptance "pins injected FIRST, ahead of recall" now holds on the **live** path (before this, `request_messages` passed no pins at all). `record_tier` runs at the end-of-iteration seam: it takes the last text-bearing **user** turn, judges it **at most once** (the state's seen-set is the guard), and updates the pin set. Main-thread only by construction (invariant 1). | Contract from issue #221 (acceptance: "pins injected first in the recalled-memory attachment, ahead of recall"); graded by `agent::tests::the_active_thread_tier_injects_pins_first_ahead_of_recall`, `agent::tests::record_tier_pins_the_objective_turn_off_the_turn_path`, and `agent::tests::a_subagent_thread_never_pins_an_objective`. | — (operator-authored port) | — (unit fixtures) |
+| 2026-10-18 | **The tier update runs OFF the turn path, on a dedicated OS thread.** `record_tier` spawns a `std::thread` (`jack-core` is runtime-agnostic — no `tokio` in its dependencies, so `spawn_blocking` is unavailable) to run `observe_turn`; the live judge `block_on`s its own private runtime, which would **panic** inside the session's async runtime. The pre-check on the seen-set avoids spawning for a turn already judged. | Contract from issue #221 ("fire-and-forget off the turn path") + the `live_thread_judge` runtime warning; graded by `agent::tests::record_tier_pins_the_objective_turn_off_the_turn_path`. | — | — (unit fixtures) |
 
 **Non-coverage (slice 2).** The judge client is **not yet wired to a `ThreadJudge`** by itself — that
 is slice 3, which supplies `HttpThreadJudge` (above). `HUNCH_REF` / `hunchProvision` (auto-starting
@@ -34,7 +36,9 @@ the #202 provenance row), not a behaviour to reproduce.
 
 **Non-coverage (slice 3).** The live judge is a real `ThreadJudge` but is **not yet wired into the
 agent loop**: nothing holds a `ThreadState` beside the fold cache or calls `observe_turn` yet (that
-is the same #220 fold-wiring gap as slice 1, `jack-core/220-fold-core`). `live_thread_judge` builds a
+is the same #220 fold-wiring gap as slice 1, `jack-core/220-fold-core`). *(Superseded by slice 5
+above: the tier is now held beside the fold cache and `observe_turn` is called at the turn seam.)*
+`live_thread_judge` builds a
 private `tokio` runtime and `block_on`s the client, so its call site **must** be off the session's
 async runtime (a `spawn_blocking`/dedicated thread) — a `block_on` inside the session's own runtime
 would panic; this is documented on the function and is the contract the wiring must honour. The
@@ -46,7 +50,9 @@ the retire check, and does not yet re-ask on a shrug.
 (always fail-open) ships, but no fire-and-forget network judge is wired, and the tier is **not yet
 wired into the agent loop** — `ThreadState` is not held by the fold cache and `inject_pins_first` is
 not yet called at the attachment build (#220's wiring is a separate, unmerged branch,
-`jack-core/220-fold-core`; the pin set is designed to live beside `FoldCache` there). `touch`/eviction
+`jack-core/220-fold-core`; the pin set is designed to live beside `FoldCache` there). *(Superseded
+by slice 5 above: `ThreadState` is held beside the fold cache and `inject_pins_first` is called at
+the attachment build.)* `touch`/eviction
 relevance is a token-overlap proxy for the judge's own relevance read, which arrives with the live
 judge. This module is **additive** to `crates/jack-dynmem` (new `thread` module; one new
 `RecallSource::Pin` variant; one new `jack_config` knob).
@@ -80,4 +86,6 @@ block; framing the live-pin block with `THREAD_PIN_HEADER` pairs naturally with 
 **groups** slice (the operator's `HEAD_CHECK` groups model), where the active objective is injected
 in full as one item. The durable cold-start ledger (`53a1cd0`, `thread-done.jsonl`) and the
 retire/park **reason** distinction are also **not** in this slice — the tier remains **not wired into
-the agent loop** (the `#220` fold-wiring gap, `jack-core/220-fold-core`).
+the agent loop** (the `#220` fold-wiring gap, `jack-core/220-fold-core`). *(Superseded by slice 5
+above: the tier is now wired into the agent loop; the pin-group framing and the durable cold-start
+ledger remain open.)*
