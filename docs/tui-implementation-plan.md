@@ -79,7 +79,7 @@ Two limits still stand:
 | T-12 | Input history on Up/Down over previously submitted prompts | `GATED` | a bounded history on `Composer` (`remember` / `history_prev` / `history_next`, `crates/jack-tui/src/composer.rs`); the key reader records each submit and maps the bare arrows to it **while the composer is non-empty** (`crates/jack-cli/src/interactive.rs`). The classifier is the operator's #215 rule — empty composer = scroll (reading), non-empty = history (editing) — which keeps T-17/`gate16`'s wheel path. Gate: `tui_pty.rs::gate33_input_history_recalls_a_submitted_prompt`. **Non-coverage / conflict:** spec §3.3/§3.5 and the §10 `up: historyPrev` map read the arrows as history *unconditionally* and rely on a cleared composer being recallable with Up; that reading contradicts #215 and cannot coexist with `gate16` — #215 is the newer ruling and is what ships. Multiline line-caret motion is out of scope, so Up/Down on a **multiline** draft are line-gated no-ops. |
 | T-13 | History navigation suppressed while a multi-item suggestion dropdown is open | `PRESENT` | with the dropdown open Up/Down move its selection and never scroll/history; the dropdown owns Up/Down/Enter/Esc "ONLY while it is open" (`crates/jack-cli/src/interactive.rs:500-520,1133-1148`) |
 | T-14 | **Bracketed paste** enabled; paste distinguished from typing | `GATED` | `Screen::enter` emits `EnableBracketedPaste` (and `Drop` the disable), so a paste arrives as one `Event::Paste` — distinct from `Event::Key`; the reader inserts it at the caret as a single edit (`Composer::insert_str`). `crates/jack-cli/src/interactive.rs`, `crates/jack-tui/src/composer.rs`. Gate: `tui_pty.rs::gate32_bracketed_paste_lands_in_the_composer`. **Non-coverage:** the paste is inlined, not stored out of band behind a placeholder (T-15) |
-| T-15 | A large paste is stored out of band and shown as a compact placeholder, expanded only when the request is built | `ABSENT` | spec §3.4, §13.7 |
+| T-15 | A large paste is stored out of band and shown as a compact placeholder, expanded only when the request is built | `GATED` | a session-local paste store lives in the key reader (`crates/jack-cli/src/interactive.rs`); a multi-line or >200-char paste (`PASTE_INLINE_MAX_CHARS`) is kept out of the buffer and the composer shows `[pasted #<id>, <N> lines] `; on submit `expand_pastes` restores each blob into the request while history keeps the placeholder, and a dangling id is left verbatim. Small/single-line pastes stay inline (T-14). Gate: `tui_pty.rs::gate34_a_large_paste_is_shown_as_a_placeholder_and_expanded_on_submit` |
 | T-16 | Double-Esc clears the composer and pushes the cleared text into history | `ABSENT` | — |
 | T-17 | **Mouse reporting OFF by default**; keyboard scrollback (PgUp/PgDn, shift+arrows) instead of the wheel | `GATED` | `Screen::enter` no longer writes `\x1b[?1000h\x1b[?1006h` (the restore is just `\x1b[?1049l\x1b[?25h`). Graded by `crates/jack-cli/tests/tui_pty.rs::gate17_emits_no_mouse_mode_by_default` (asserts neither `?1000h` nor `?1006h` is emitted) and `::gate16_keyboard_scrollback_scrolls_the_transcript`; both were green on this MR's pipeline. Scrollback is KEYS: shift+arrows / PgUp/PgDn, and Up/Down/Home/End while the composer is empty |
 
@@ -177,9 +177,9 @@ Two limits still stand:
 
 | ABSENT | PARTIAL | PRESENT | GATED / DONE |
 |---|---|---|---|
-| 21 | 16 | 15 | 4 |
+| 20 | 16 | 15 | 5 |
 
-Rows moved off `ABSENT`: **T-06, T-08, T-13, T-45, T-46, T-47, T-51, T-55** → `PRESENT`; **T-11, T-14** →
+Rows moved off `ABSENT`: **T-06, T-08, T-13, T-45, T-46, T-47, T-51, T-55** → `PRESENT`; **T-11, T-14, T-15** →
 `GATED`; **T-52, T-53** → `PARTIAL`; **T-25** `PARTIAL` → `PRESENT`. 56 rows. No row is `DONE`:
 `DONE` needs green on **main** *and* a demonstration.
 
