@@ -1097,7 +1097,7 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     );
 }
 
-/// GATE 25 (#199) — a tool result is **capped**: a preview of a few lines plus a `… +N lines`
+/// GATE 28 (#199) — a tool result is **capped**: a preview of a few lines plus a `… +N lines`
 /// remainder; the tail never reaches the screen.
 ///
 /// Before the fix `push_tool_result` pushed one transcript `Line` per output line with **no bound**,
@@ -1107,7 +1107,7 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
 /// line. The cap **size** (N) is Jack-design and is deliberately NOT pinned (#199 gate: "not 'the
 /// cap is N'") — only the *shape* is asserted.
 #[test]
-fn gate25_a_long_tool_result_is_capped_with_a_remainder() {
+fn gate28_a_long_tool_result_is_capped_with_a_remainder() {
     let _serial = pty_lock();
     let base = serve_turn_shape(
         "RUNNING_199_ZZZ",
@@ -1153,7 +1153,7 @@ fn gate25_a_long_tool_result_is_capped_with_a_remainder() {
     );
 }
 
-/// GATE 26 (#199) — the `Read` line-number gutter is stripped **only for `Read`**: a `Bash` result
+/// GATE 29 (#199) — the `Read` line-number gutter is stripped **only for `Read`**: a `Bash` result
 /// whose line is shaped `  <n>\t…` keeps its first column.
 ///
 /// Before the fix `strip_read_gutter` ran on **every** tool result, so `cat -n`, a tab-separated
@@ -1162,7 +1162,7 @@ fn gate25_a_long_tool_result_is_capped_with_a_remainder() {
 /// must still carry the leading `     1` — a stripped line would read `⎿  KEEPGUTTER_ZZZ` with no
 /// digit between the gutter glyph and the content.
 #[test]
-fn gate26_a_bash_gutter_column_is_not_stripped() {
+fn gate29_a_bash_gutter_column_is_not_stripped() {
     let _serial = pty_lock();
     let home = temp_home();
     let file = home.join("gate199.txt");
