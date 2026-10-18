@@ -1204,6 +1204,58 @@ fn gate29_a_bash_gutter_column_is_not_stripped() {
     );
 }
 
+/// GATE 30 (#199) — the `Read` line-number gutter **is** stripped: a `Read` result renders its
+/// content with the `  <n>\t` gutter removed.
+///
+/// This is the other half of GATE 29 (which proves the strip is NOT applied to `Bash`). The issue's
+/// gate requires **both** — its own text: "a single test that only checks Read would pass with the
+/// strip still unconditional", and symmetrically a Bash-only test passes with the strip never
+/// applied to Read.
+///
+/// Driven under a real pty: the mock gateway answers the first model call with a `Read` tool_use for
+/// a file whose content is `READGUTTER_ZZZ`; jack's Read returns `1\tREADGUTTER_ZZZ` (`cat -n`
+/// shape), and the rendered row must read `⎿  READGUTTER_ZZZ` — the `1\t` gone. Were the strip to
+/// stop firing for `Read`, the row would be `⎿  1\tREADGUTTER_ZZZ` and this assertion would fail.
+#[test]
+fn gate30_a_read_result_gutter_is_stripped() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let file = home.join("gate199read.txt");
+    std::fs::write(&file, "READGUTTER_ZZZ\n").expect("write the `Read` fixture");
+    let base = serve_turn_shape(
+        "RUNNING_199C_ZZZ",
+        "call_199c",
+        "Read",
+        &format!("{{\"file_path\":\"{}\"}}", file.display()),
+        "FINAL_199C_QQQ",
+    );
+    let sess = Session::start(&base, &home);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"run");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("FINAL_199C_QQQ")),
+        "the turn never completed (#199); grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    // The content reached the screen WITH the gutter gone — the row is `⎿  READGUTTER_ZZZ`.
+    assert!(
+        grid.contains("READGUTTER_ZZZ"),
+        "the Read result never rendered (#199):\n{grid}"
+    );
+    assert!(
+        grid.contains("\u{23bf}  READGUTTER_ZZZ"),
+        "a Read result kept its `  <n>\\t` gutter — the strip must apply to Read (#199):\n{grid}"
+    );
+}
+
 /// GATE 13 (#189) — assistant markdown is RENDERED, not drawn as source.
 ///
 /// The operator, reading the installed binary, saw literal `|`/`*`: a GFM pipe table was drawn
