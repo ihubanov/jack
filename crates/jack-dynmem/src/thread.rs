@@ -228,6 +228,10 @@ pub struct ThreadState {
     resolved: Vec<Pin>,
     seen: HashSet<String>,
     turn: u64,
+    /// #221 slice 6: where the done ledger is persisted, so a session's finished objectives survive
+    /// a restart. `None` = in-memory only (the pre-slice-6 behaviour). The per-project done file is
+    /// written on the retire-as-done path and restored on cold start ([`Self::restore_done`]).
+    done_log: Option<crate::done::DoneLog>,
 }
 
 impl Default for ThreadState {
@@ -250,7 +254,35 @@ impl ThreadState {
             resolved: Vec::new(),
             seen: HashSet::new(),
             turn: 0,
+            done_log: None,
         }
+    }
+
+    /// #221 slice 6: arm the per-project **done file** ([`crate::done::DoneLog`]) so finished
+    /// objectives are persisted on retire and can be restored on a cold start ([`Self::restore_done`]).
+    #[must_use]
+    pub fn with_done_log(mut self, log: crate::done::DoneLog) -> Self {
+        self.done_log = Some(log);
+        self
+    }
+
+    /// #221 slice 6: on a cold start, restore the newest [`Self::max_resolved`] finished objectives
+    /// **for this session** into the done ledger, before any new turn is judged, so the session
+    /// neither re-pins nor re-chases work it already finished (note 8305). A no-op with no done log
+    /// armed. Emits `done-restore: N finished objectives` through `sink`. Returns the count restored.
+    pub fn restore_done(&mut self, sink: Option<&std::path::Path>) -> usize {
+        let Some(log) = &self.done_log else {
+            return 0;
+        };
+        let restored = log.restore(self.max_resolved);
+        let n = restored.len();
+        let sid = log.sid().to_string();
+        self.resolved = restored;
+        debug::emit(
+            sink,
+            &debug::thread_line(&sid, "main", &format!("done-restore: {n} finished objectives")),
+        );
+        n
     }
 
     /// Override the cap (tests, and a future operator knob).
@@ -407,6 +439,14 @@ impl ThreadState {
     /// not deleted: the ask stays recallable so the agent neither re-chases finished work nor
     /// denies having done it.
     fn record_resolved(&mut self, dead: Vec<Pin>) {
+        // #221 slice 6: persist each finished objective to the per-project done file so it survives a
+        // restart. Best-effort — a filesystem failure is a durability miss, never an error on the
+        // (already off-turn-path) retire path.
+        if let Some(log) = &self.done_log {
+            for p in &dead {
+                let _ = log.append(p);
+            }
+        }
         self.resolved.extend(dead);
         if self.resolved.len() > self.max_resolved {
             let excess = self.resolved.len() - self.max_resolved;
