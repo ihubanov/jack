@@ -120,7 +120,11 @@ fn is_separator(cells: &[String]) -> bool {
 
 /// Parse the rows of the markdown table that starts at `header_prefix`, returning
 /// `(first_cell, disposition, grounding)` for every data row.
-fn table_rows(header_prefix: &str, disp_idx: usize, grnd_idx: usize) -> Vec<(String, String, String)> {
+fn table_rows(
+    header_prefix: &str,
+    disp_idx: usize,
+    grnd_idx: usize,
+) -> Vec<(String, String, String)> {
     let mut rows = Vec::new();
     let mut started = false;
     for line in SPEC.lines() {
@@ -157,7 +161,9 @@ fn command_name(cell: &str) -> String {
 fn first_bad_row(rows: &[(String, String, String)]) -> Option<String> {
     for (key, disposition, grounding) in rows {
         if !DISPOSITIONS.contains(&disposition.as_str()) {
-            return Some(format!("row `{key}` has an invalid/empty disposition `{disposition}`"));
+            return Some(format!(
+                "row `{key}` has an invalid/empty disposition `{disposition}`"
+            ));
         }
         if grounding.trim().is_empty() {
             return Some(format!("row `{key}` has an empty grounding"));
@@ -183,7 +189,10 @@ fn every_fixture_flag_has_a_row_and_every_row_a_fixture_flag() {
     fixture.sort();
     fixture.dedup();
 
-    let mut table: Vec<String> = s3_rows().iter().flat_map(|(key, _, _)| flags_in(key)).collect();
+    let mut table: Vec<String> = s3_rows()
+        .iter()
+        .flat_map(|(key, _, _)| flags_in(key))
+        .collect();
     table.sort();
     table.dedup();
 
@@ -191,7 +200,11 @@ fn every_fixture_flag_has_a_row_and_every_row_a_fixture_flag() {
         table, fixture,
         "§3 flag set and the fixture flag set differ (left = spec table, right = fixture)"
     );
-    assert_eq!(table.len(), EXPECTED_FLAGS, "the pinned surface is 52 long flags");
+    assert_eq!(
+        table.len(),
+        EXPECTED_FLAGS,
+        "the pinned surface is 52 long flags"
+    );
 }
 
 /// The §4 table's command set must equal the fixture's, and the count is the pinned 8.
@@ -201,7 +214,10 @@ fn every_fixture_command_has_a_row_and_every_row_a_fixture_command() {
     fixture.sort();
     fixture.dedup();
 
-    let mut table: Vec<String> = s4_rows().iter().map(|(key, _, _)| command_name(key)).collect();
+    let mut table: Vec<String> = s4_rows()
+        .iter()
+        .map(|(key, _, _)| command_name(key))
+        .collect();
     table.sort();
     table.dedup();
 
@@ -209,7 +225,11 @@ fn every_fixture_command_has_a_row_and_every_row_a_fixture_command() {
         table, fixture,
         "§4 command set and the fixture command set differ (left = spec table, right = fixture)"
     );
-    assert_eq!(table.len(), EXPECTED_COMMANDS, "the pinned surface is 8 subcommands");
+    assert_eq!(
+        table.len(),
+        EXPECTED_COMMANDS,
+        "the pinned surface is 8 subcommands"
+    );
 }
 
 /// No flag and no command is left without a grounded disposition.
@@ -228,14 +248,34 @@ fn every_row_has_a_grounded_disposition() {
 #[test]
 fn disposition_validator_rejects_missing_or_ungrounded_rows() {
     let missing_disp = vec![("--x".to_string(), String::new(), "main.rs:1".to_string())];
-    assert!(first_bad_row(&missing_disp).is_some(), "an empty disposition must be rejected");
+    assert!(
+        first_bad_row(&missing_disp).is_some(),
+        "an empty disposition must be rejected"
+    );
 
-    let bogus = vec![("--x".to_string(), "maybe".to_string(), "main.rs:1".to_string())];
-    assert!(first_bad_row(&bogus).is_some(), "an unknown disposition must be rejected");
+    let bogus = vec![(
+        "--x".to_string(),
+        "maybe".to_string(),
+        "main.rs:1".to_string(),
+    )];
+    assert!(
+        first_bad_row(&bogus).is_some(),
+        "an unknown disposition must be rejected"
+    );
 
     let ungrounded = vec![("--x".to_string(), "implemented".to_string(), String::new())];
-    assert!(first_bad_row(&ungrounded).is_some(), "an empty grounding must be rejected");
+    assert!(
+        first_bad_row(&ungrounded).is_some(),
+        "an empty grounding must be rejected"
+    );
 
-    let ok = vec![("--x".to_string(), "gap".to_string(), "surface-gaps.txt:30".to_string())];
-    assert!(first_bad_row(&ok).is_none(), "a well-formed row must be accepted");
+    let ok = vec![(
+        "--x".to_string(),
+        "gap".to_string(),
+        "surface-gaps.txt:30".to_string(),
+    )];
+    assert!(
+        first_bad_row(&ok).is_none(),
+        "a well-formed row must be accepted"
+    );
 }
