@@ -119,10 +119,12 @@ struct ChildFactory {
     allowed_roots: Vec<PathBuf>,
     /// The parent's **resolved** trust (#188): a child INHERITS it and has no path to `Trusted`.
     trust: WorkspaceTrust,
-    /// The lead's `# Environment` block, appended by the sub-agent trailer (P-22). It is the
-    /// assembler's own render (jack-architect, P-01/P-02/P-13) — **reused, never re-rendered
-    /// here** — so this is empty until that renderer lands.
-    environment_block: String,
+    /// This session's resolved [`Facts`](jack_core::prompt::Facts) — the same values the lead's
+    /// assembled prompt renders from. [`ChildAgentFactory::build`] derives the `# Environment`
+    /// block from them (P-22) with the assembler's own render, so the trailer carries the lead's
+    /// environment **by construction**: there is no call site at which an empty block could be
+    /// passed.
+    facts: jack_core::prompt::Facts,
 }
 
 impl ChildAgentFactory for ChildFactory {
@@ -173,9 +175,16 @@ impl ChildAgentFactory for ChildFactory {
         // P-21: a sub-agent runs on its OWN prompt, not the lead's. `self.config.clone()` above
         // carries the lead's `system`, so replace it with the definition's prompt + the P-22
         // trailer. This is the wiring that makes every sub-agent discipline reachable.
+        //
+        // P-22: the trailer's `# Environment` block is the lead's own §2.11 render, derived HERE
+        // from the session facts (the assembler's `environment_block`) — the child sees the same
+        // environment text the lead carries. Deriving it in `build` (rather than taking a string
+        // from the caller) is what makes an empty trailer unrepresentable: the two call sites
+        // passed `String::new()` before, dropping the block on every spawn.
+        let environment_block = jack_core::prompt::environment_block(&self.facts);
         config.system = Some(jack_core::subagent_system_prompt(
             spec.subagent_type.as_deref(),
-            &self.environment_block,
+            &environment_block,
         ));
         Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
             .with_tools(definitions, Box::new(runner))
@@ -205,7 +214,7 @@ pub fn agent_tool_runner(
     engine: Arc<dyn PermissionEngine>,
     allowed_roots: Vec<PathBuf>,
     trust: WorkspaceTrust,
-    environment_block: String,
+    facts: jack_core::prompt::Facts,
     channel: NotificationChannel,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
@@ -216,9 +225,86 @@ pub fn agent_tool_runner(
         engine,
         allowed_roots,
         trust,
-        environment_block,
+        facts,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
     let spawner = SubagentRunner::new(factory).with_background(Arc::new(dispatcher), channel);
     Box::new(AgentToolRunner::new(spawner, inner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jack_core::prompt::Facts;
+    use jack_perm::RulesEngine;
+
+    /// A fixture session, mirroring the lead's own golden facts.
+    fn facts() -> Facts {
+        Facts {
+            cwd: "/work/project".into(),
+            is_git: true,
+            os: "linux".into(),
+            platform: "x86_64".into(),
+            shell: "/bin/bash".into(),
+            model: "jack-1".into(),
+            knowledge_cutoff: "2026-01".into(),
+            ..Default::default()
+        }
+    }
+
+    fn factory(facts: Facts) -> ChildFactory {
+        let provider: Arc<dyn Provider> = Arc::new(jack_core::testing::StubProvider::default());
+        let engine: Arc<dyn PermissionEngine> = Arc::new(RulesEngine::allow_all());
+        ChildFactory {
+            provider,
+            config: AgentConfig::default(),
+            cwd: PathBuf::from("/work/project"),
+            engine,
+            allowed_roots: vec![],
+            trust: WorkspaceTrust::Untrusted,
+            facts,
+        }
+    }
+
+    /// THE P-22 GOLDEN TEST — asserted at the **child seam**, the string a spawned child is actually
+    /// sent, not on the lead's stream: `ChildFactory::build` → `AgentConfig::system`. The prompt must
+    /// carry the sub-agent trailer **and** end with the lead's own `# Environment` render, derived by
+    /// the assembler from the same facts the lead renders from (`prompt::environment_block`). Before
+    /// the P-22 wire the caller passed `String::new()`, so the trailer's environment block was empty
+    /// on every spawn; this pins the child-seam bytes against that regression.
+    #[test]
+    fn spawned_child_prompt_carries_the_leads_environment_trailer() {
+        let facts = facts();
+        let environment_block = jack_core::prompt::environment_block(&facts);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find it", "prompt": "look at src/", "subagent_type": "Explore"
+        }))
+        .unwrap();
+
+        let child = factory(facts).build(&spec);
+        let system = child
+            .config()
+            .system
+            .as_deref()
+            .expect("the child carries a system prompt");
+
+        // The trailer's cwd-reset note is present (P-22's correctness note) …
+        assert!(
+            system.contains("Agent threads always have their cwd reset between bash calls"),
+            "the sub-agent trailer is missing from the child prompt:\n{system}"
+        );
+        // … and the child carries the lead's `# Environment` block, byte-for-byte, at its tail.
+        assert!(
+            system.contains("# Environment"),
+            "the child prompt must carry the Environment trailer:\n{system}"
+        );
+        assert!(
+            system.ends_with(&environment_block),
+            "the child prompt must end with the lead's # Environment render:\n{system}"
+        );
+        assert!(system.contains(" - Primary working directory: /work/project"));
+        assert!(system.contains(" - You are powered by the model named jack-1."));
+        // The sub-agent runs on its own prompt, never the lead's.
+        assert!(!system.contains(jack_core::JACK_SYSTEM_PROMPT));
+    }
 }

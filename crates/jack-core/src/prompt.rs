@@ -608,6 +608,16 @@ fn environment(f: &Facts) -> String {
     out
 }
 
+/// The lead's rendered `# Environment` section for `facts` — §2.11 with its `{{PLACEHOLDER}}`s
+/// filled by [`environment`] and the assembly-time voice rename applied, i.e. **the exact bytes the
+/// lead's assembled prompt carries** (the lead renders it through [`assemble_with`], which voices
+/// every section). Exposed so the sub-agent trailer (P-22, [`crate::agents::subagent_trailer`])
+/// reuses the assembler's own render instead of growing a second copy that drifts from §2.11.
+#[must_use]
+pub fn environment_block(facts: &Facts) -> String {
+    apply_voice(&environment(facts))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
