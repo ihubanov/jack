@@ -18,15 +18,17 @@
 //! any reference source (provenance class `operator-specified`, never `observed`). Each `SPEC_*`
 //! constant is the fence byte-for-byte; `every_static_section_matches_its_spec_fence` asserts the
 //! constant equals the fence, and `assembled_prompt_contains_every_spec_fence` asserts the assembled
-//! prompt carries each fence exactly, so the code cannot drift from the document.
+//! prompt carries each fence (after the assembly-time voice rename) exactly, so the code cannot drift
+//! from the document.
 //!
-//! **Product voice is left as the document writes it.** The scrubbed document calls the application
-//! **"the CLI"** and its persona **"the Assistant"** (§1 "Scrubbing") — stand-ins for the real
-//! product/vendor names. The `SPEC_*` constants carry those strings as-is, because the ruling is
-//! byte-for-byte with only the document's own `{{PLACEHOLDERS}}` substituted, and none of §2.1–§2.8
-//! contain a placeholder. Renaming the stand-in to Jack is therefore an OPEN question for the
-//! operator — a one-line change per string, not a paraphrase to slip in here. The `vendor-voice` /
-//! `anthropic-trace` gates run over this file; the document names no vendor.
+//! **Product voice is renamed at assembly, not in the text.** The scrubbed document calls the
+//! application **"the CLI"** and its persona **"the Assistant"** (§1 "Scrubbing") — stand-ins for the
+//! real product/vendor names, not prompt content. The `SPEC_*` constants therefore carry the
+//! document's bytes **exactly**, stand-ins and all (so each stays pinned to its fence); the stand-ins
+//! become Jack's own name only in the **assembled** output, through the single [`VOICE_SUBSTITUTIONS`]
+//! table — the supervisor ruling (2026-10-18): render the stand-in as the product's own name in the
+//! binary, everything else byte-for-byte. The document names no vendor, so the `vendor-voice` /
+//! `anthropic-trace` gates stay quiet.
 
 /// Which side of the cache boundary a section belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +211,26 @@ pub fn assemble(facts: &Facts) -> String {
     assemble_with(&registry(), facts)
 }
 
+/// **The scrub stand-ins, renamed at assembly.** §1 "Scrubbing" of the document names the product
+/// **"the CLI"** and its persona **"the Assistant"** — stand-ins for the real names, not prompt
+/// content. The supervisor ruling (2026-10-18) is to render them as the product's own name in the
+/// binary and leave **everything else byte-for-byte**; this table is that rename, in one named place,
+/// applied by [`assemble_with`]. It runs over the **assembled** text only — the `SPEC_*` constants
+/// keep the document's bytes, so the fence-matching tests still prove there is no paraphrase.
+///
+/// Deliberately **not** an entry: the bare token `CLI` where the document uses it as a *generic*
+/// term (e.g. "**CLI**/script changes" in §6, "the user's **CLI** settings" in §7), which is not the
+/// product stand-in and stays exactly as written.
+pub const VOICE_SUBSTITUTIONS: &[(&str, &str)] = &[("the CLI", "Jack"), ("the Assistant", "Jack")];
+
+/// Applies [`VOICE_SUBSTITUTIONS`] to a rendered section body, left to right (each entry sees the
+/// previous entry's result). The single seam through which the stand-ins become the product's name.
+fn apply_voice(body: &str) -> String {
+    VOICE_SUBSTITUTIONS
+        .iter()
+        .fold(body.to_string(), |s, &(from, to)| s.replace(from, to))
+}
+
 /// The assembler over an EXPLICIT section list — the seam the boundary check is tested through,
 /// so the refusal is provoked by a real bad registry rather than described.
 pub fn assemble_with(sections: &[Section], facts: &Facts) -> String {
@@ -228,7 +250,7 @@ pub fn assemble_with(sections: &[Section], facts: &Facts) -> String {
         if s.side == Side::Dynamic {
             seen_dynamic = Some(s.name);
         }
-        let body = (s.render)(facts);
+        let body = apply_voice(&(s.render)(facts));
         if body.is_empty() {
             continue;
         }
@@ -245,12 +267,13 @@ pub fn assemble_with(sections: &[Section], facts: &Facts) -> String {
 // The #230 operator ruling (2026-10-17): every lead-prompt section is the fenced text of
 // `docs/HARNESS_AGENT_PROMPTS.md` §2 **byte-for-byte**, substituting only the document's own
 // `{{PLACEHOLDERS}}`. The strings below were copied from those fences, not paraphrased; §2.1–§2.8
-// contain no placeholder, so they are the fence exactly (the document's own "the CLI" stand-in and
-// all). Edit the document, not these strings — the tests assert the two are equal and say so.
+// contain no placeholder, so they are the fence exactly — including the document's own "the CLI"
+// stand-in, which is renamed to the product's name only at assembly (see [`VOICE_SUBSTITUTIONS`]).
+// Edit the document, not these strings — the tests assert the two are equal and say so.
 //
 // Each constant is pinned to its fence by `every_static_section_matches_its_spec_fence`, and the
-// assembled prompt is pinned to carry each fence by `assembled_prompt_contains_every_spec_fence`
-// and `golden_assembled_prompt_bytes`.
+// assembled prompt is pinned to carry each fence (after the voice rename) by
+// `assembled_prompt_contains_every_spec_fence` and `golden_assembled_prompt_bytes`.
 
 /// §2.1 identity preamble.
 const SPEC_IDENTITY: &str = r##"You are the CLI, an interactive command-line coding agent."##;
@@ -547,6 +570,14 @@ mod tests {
         body.join("\n")
     }
 
+    /// The document's fence with the assembly-time voice rename applied — i.e. the bytes `assemble`
+    /// must actually carry: the operator's text with only the "the CLI"/"the Assistant" stand-ins
+    /// rendered as the product's own name (the 2026-10-18 supervisor ruling). This is "fence +
+    /// substitution", the thing the golden tests pin.
+    fn spec_fence_voiced(anchor: &str) -> String {
+        apply_voice(&spec_fence(anchor))
+    }
+
     /// The static sections, in the spec's assembly order (§1), each anchored to its §2 fence.
     const ANCHORS: [(&str, &str); 8] = [
         ("§2.1", "### 2.1 "),
@@ -559,10 +590,11 @@ mod tests {
         ("§2.8", "### 2.8 "),
     ];
 
-    /// THE GOLDEN TEST. The assembled bytes equal the operator's document: each static section is
-    /// its §2 fence byte-for-byte, in the spec's assembly order (§1), followed by the `# Environment`
-    /// block. `want` is READ from the document, so the two can never drift, and a section that stops
-    /// tracking the document — or a stray section added to the registry — is caught here.
+    /// THE GOLDEN TEST. The assembled bytes equal the operator's document **with the voice rename
+    /// applied**: each static section is its §2 fence byte-for-byte except the stand-ins, in the
+    /// spec's assembly order (§1), followed by the `# Environment` block. `want` is READ from the
+    /// document, so the two can never drift, and a section that stops tracking the document — or a
+    /// stray section added to the registry — is caught here.
     #[test]
     fn golden_assembled_prompt_bytes() {
         let got = assemble(&facts());
@@ -570,10 +602,10 @@ mod tests {
             "{}\n\n{}",
             ANCHORS
                 .iter()
-                .map(|(_, anchor)| spec_fence(anchor))
+                .map(|(_, anchor)| spec_fence_voiced(anchor))
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-            environment(&facts()),
+            apply_voice(&environment(&facts())),
         );
         assert_eq!(
             got, want,
@@ -604,18 +636,37 @@ mod tests {
     }
 
     /// The #230 acceptance, stated as the brief states it: the ASSEMBLED prompt contains each
-    /// operator fence **exactly** — so the shipped bytes can never drift from the document, even if
-    /// a section were re-rendered through some transform. (The golden test above is the stronger
-    /// equality; this names the property the brief asks for.)
+    /// operator fence **exactly**, after the assembly-time voice rename ("fence + substitution") —
+    /// so the shipped bytes can never drift from the document, even if a section were re-rendered
+    /// through some transform. (The golden test above is the stronger equality; this names the
+    /// property the brief asks for.)
     #[test]
     fn assembled_prompt_contains_every_spec_fence() {
         let got = assemble(&facts());
         for (label, anchor) in ANCHORS {
-            let fence = spec_fence(anchor);
+            let fence = spec_fence_voiced(anchor);
             assert!(
                 got.contains(&fence),
-                "the assembled prompt is missing the {label} fence from \
-                 docs/HARNESS_AGENT_PROMPTS.md verbatim"
+                "the assembled prompt is missing the {label} fence (with the voice rename) from \
+                 docs/HARNESS_AGENT_PROMPTS.md"
+            );
+        }
+    }
+
+    /// The supervisor ruling (2026-10-18): the scrub stand-ins do **not** ship in the binary — the
+    /// identity line reads the product's own name, and no bare "the CLI"/"the Assistant" survives
+    /// the rename. This pins the rename itself against a regression that would re-leak the stand-in.
+    #[test]
+    fn the_voice_stand_ins_are_renamed_at_assembly() {
+        let got = assemble(&facts());
+        assert!(
+            got.contains("You are Jack, an interactive command-line coding agent."),
+            "the identity line must read the product's own name:\n{got}"
+        );
+        for stand_in in ["the CLI", "the Assistant"] {
+            assert!(
+                !got.contains(stand_in),
+                "the scrubbed stand-in `{stand_in}` must not appear in the assembled prompt"
             );
         }
     }
