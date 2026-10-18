@@ -1018,24 +1018,38 @@ fn spawn_key_reader<F, M, S, K>(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                     match to_keymap_key(key.code, key.modifiers) {
                         Some(Key::Enter) => {
-                            // #213: with the dropdown open, Enter ACCEPTS the completion. If that
-                            // does not CHANGE the composer the command is already fully typed, so
-                            // Enter must RUN it — otherwise `/quit` typed in full could never
-                            // submit (the dropdown would swallow every Enter; gate20).
-                            let submit = match on_menu(MenuKey::Accept) {
-                                None => true,                            // no dropdown; plain submit
-                                Some(t) if t == composer.text() => true, // completion was a no-op
-                                Some(t) => {
-                                    composer.set(t);
-                                    echo(&composer);
-                                    false
+                            // T-11 (multiline): an EXPLICIT modifier — `shift+Enter` — inserts a
+                            // newline instead of submitting; and a trailing `\` is the shell-style
+                            // continuation, so Enter on `...\` drops the backslash and inserts a
+                            // newline. Either way Enter on a multi-line buffer submits the whole
+                            // buffer as ONE turn (spec §3.2); the buffer may span several lines.
+                            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                            if shift || composer.text().ends_with('\\') {
+                                if !shift {
+                                    composer.delete_back(); // drop the trailing backslash
                                 }
-                            };
-                            if submit {
-                                let text = composer.clear();
-                                echo(&composer); // clear the composer on submit
-                                if tx.send(InputEvent::Submit { text }).is_err() {
-                                    break;
+                                composer.insert_newline();
+                                echo(&composer);
+                            } else {
+                                // #213: with the dropdown open, Enter ACCEPTS the completion. If that
+                                // does not CHANGE the composer the command is already fully typed, so
+                                // Enter must RUN it — otherwise `/quit` typed in full could never
+                                // submit (the dropdown would swallow every Enter; gate20).
+                                let submit = match on_menu(MenuKey::Accept) {
+                                    None => true,                            // no dropdown; plain submit
+                                    Some(t) if t == composer.text() => true, // no-op completion
+                                    Some(t) => {
+                                        composer.set(t);
+                                        echo(&composer);
+                                        false
+                                    }
+                                };
+                                if submit {
+                                    let text = composer.clear();
+                                    echo(&composer); // clear the composer on submit
+                                    if tx.send(InputEvent::Submit { text }).is_err() {
+                                        break;
+                                    }
                                 }
                             }
                         }

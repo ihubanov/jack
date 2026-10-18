@@ -54,6 +54,42 @@ impl Composer {
         std::mem::take(&mut self.text)
     }
 
+    /// Insert a newline at the caret (**T-11**). The explicit-modifier (`shift+Enter`) and the
+    /// trailing-backslash paths both funnel here, so a trailing `\` is deleted first by the caller
+    /// and this is the single place a `\n` enters the buffer.
+    pub fn insert_newline(&mut self) {
+        self.insert('\n');
+    }
+
+    /// The composer's text split into physical lines (`\n`-separated); always at least one, so a
+    /// multiline composer (T-11) can be drawn without a special empty case.
+    pub fn lines(&self) -> std::str::Split<'_, char> {
+        self.text.split('\n')
+    }
+
+    /// The number of physical lines (T-11) — the composer's rendered height. Always ≥ 1.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.text.split('\n').count()
+    }
+
+    /// The caret's `(line, column)` as char indices (**T-11**) — where the terminal cursor is
+    /// parked. `column` is a char count within its line (not a byte offset), matching the renderer.
+    #[must_use]
+    pub fn line_col(&self) -> (usize, usize) {
+        let mut line = 0usize;
+        let mut col = 0usize;
+        for c in self.text.chars().take(self.caret) {
+            if c == '\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
+    }
+
     /// Insert `c` at the caret and step the caret past it.
     pub fn insert(&mut self, c: char) {
         let at = self.byte_at(self.caret);
@@ -199,5 +235,34 @@ mod tests {
         assert_eq!(c.caret(), 0);
         c.end();
         assert_eq!(c.caret(), 5);
+    }
+
+    #[test]
+    fn a_newline_makes_a_second_line_at_the_caret() {
+        let mut c = Composer::new();
+        c.set("ab");
+        c.end();
+        c.insert_newline();
+        c.insert('c');
+        assert_eq!(c.text(), "ab\nc");
+        assert_eq!(c.line_count(), 2);
+        assert_eq!(c.line_col(), (1, 1));
+    }
+
+    #[test]
+    fn line_col_tracks_the_caret_across_lines() {
+        let mut c = Composer::new();
+        c.set("one\ntwo\nthree");
+        assert_eq!(c.line_count(), 3);
+        c.home();
+        assert_eq!(c.line_col(), (0, 0));
+        c.move_right();
+        c.move_right();
+        c.move_right(); // caret just past "one" == (0,3)
+        assert_eq!(c.line_col(), (0, 3));
+        c.move_right(); // onto the '\n' == start of line 1
+        assert_eq!(c.line_col(), (1, 0));
+        c.end();
+        assert_eq!(c.line_col(), (2, 5));
     }
 }

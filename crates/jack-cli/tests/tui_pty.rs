@@ -1820,6 +1820,56 @@ fn gate26_assistant_markdown_renders_a_fenced_block_and_a_numbered_list() {
     );
 }
 
+/// GATE 27 (T-11) — a **multiline composer**: a trailing `\` + Enter inserts a newline instead of
+/// submitting, and the multi-line buffer then submits as ONE turn whose lines render separately.
+///
+/// The backslash path is used (not `shift+Enter`) because a legacy pty sends plain bytes: crossterm
+/// only reports a `SHIFT` modifier for Enter under the keyboard-enhancement protocol, which Jack
+/// does not enable, so shift+Enter arrives as a bare `\r` and cannot be driven here. Shown failing
+/// first: with a one-line composer the `\` + Enter submitted the line immediately (a trailing `\`
+/// was not special) and the second line could not be typed at all.
+///
+/// **Non-coverage:** the `shift+Enter` modifier path (needs keyboard enhancement), and the caret's
+/// on-screen row while editing a multiline buffer.
+#[test]
+fn gate27_a_multiline_composer_submits_lines_separately() {
+    let _serial = pty_lock();
+    let sess = boot_reply("ACK_ZZZ");
+    for b in b"BACKSLASH_ONE_ZZZ\\" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    sess.send(b"\r"); // Enter on a trailing `\` → newline, NOT a submit (T-11)
+    std::thread::sleep(Duration::from_millis(80));
+    for b in b"BACKSLASH_TWO_QQQ" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    sess.send(b"\r"); // Enter → submit the two-line buffer
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("ACK_ZZZ")),
+        "the multiline prompt never submitted / the reply never rendered (T-11); grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains("BACKSLASH_ONE_ZZZ"),
+        "line 1 of the multiline prompt is missing (T-11):\n{grid}"
+    );
+    assert!(
+        grid.contains("BACKSLASH_TWO_QQQ"),
+        "line 2 of the multiline prompt is missing (T-11):\n{grid}"
+    );
+    assert!(
+        !grid.contains("BACKSLASH_ONE_ZZZ\\"),
+        "the trailing backslash was submitted literally (T-11):\n{grid}"
+    );
+    assert!(
+        !grid.contains("BACKSLASH_ONE_ZZZBACKSLASH_TWO_QQQ"),
+        "the two prompt lines welded onto one row (T-11):\n{grid}"
+    );
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {

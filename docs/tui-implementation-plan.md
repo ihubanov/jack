@@ -63,9 +63,9 @@ Two limits still stand:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| T-06 | **One turn at a time**: a second submission while streaming is refused, not queued | `ABSENT` | no concurrency guard; spec §2.2 and §13.3 |
+| T-06 | **One turn at a time**: a second submission while streaming is refused, not queued | `PRESENT` | the driver loop's `select!` reads input only to *interrupt* while a turn runs and drops a `Submit` — "Other input while a turn runs is ignored (no queueing yet)" (`crates/jack-cli/src/interactive.rs:664-667`); spec §2.2 |
 | T-07 | Committed transcript vs in-flight state kept separate, flushed on message stop | `PARTIAL` | `assistant_buf`/`assistant_start` (`tui.rs:86-93`) do this for text only; tool calls and thinking have no in-flight tier |
-| T-08 | **Every turn carries a cancel handle**; the UI loop keeps reading while the request is in flight | `ABSENT` | **#212.** The blocking call owns the thread, so Ctrl-C arrives as byte `0x03` at a loop that never reads it. Raw mode has `ISIG` off, so the signal path cannot save it either |
+| T-08 | **Every turn carries a cancel handle**; the UI loop keeps reading while the request is in flight | `PRESENT` | **#212.** The turn runs on its OWN thread (`std::thread::spawn` + `run_with`) while the driver `select!`s over done/streamed/input; a cancel drops the receiver, and a cancelled turn is committed as `[turn cancelled by the user]` (`crates/jack-cli/src/interactive.rs:56,637-671,691-716`) |
 | T-09 | Per-turn metrics: elapsed, output tokens, tokens/sec, time to first token | `PRESENT` | status line shows some of this; TTFT absent |
 
 ## 3. Input capture — the composer (spec §3)
@@ -75,9 +75,9 @@ Two limits still stand:
 | id | row | status | evidence / gap |
 |---|---|---|---|
 | T-10 | A **caret model** over the composer: insert, delete back/forward, word motions, line motions, kill-to-line-start/end | `PRESENT` | implemented in `crates/jack-tui/src/composer.rs` (pure; insert-at-caret, delete back/forward, word/line motions) and **wired** in `spawn_key_reader`: `Char` inserts *at* the caret, `Backspace`/`Delete` remove before/at it, `Left`/`Right`/`Ctrl-Left`/`Ctrl-Right` move it. The caret reaches the renderer via `TuiUi::set_composer_caret` (`tui.rs`), which the draw parks the terminal cursor at. Was **the cursor bug**: `composer_cursor` was written only by `click_composer`, so the caret never advanced as you typed. `Home`/`End` move the caret while editing but scroll only while the composer is empty (as `Up`/`Down` do). Covered by unit tests (`tui::tests::set_composer_caret_places_the_caret_mid_text`, `composer::tests::*`); kill-to-line-start/end (`Ctrl-K`/`Ctrl-U`) not yet wired |
-| T-11 | Multiline composer; Enter submits a single logical line, an explicit modifier inserts a newline | `ABSENT` | `composer: Mutex<String>` is one line by construction |
+| T-11 | Multiline composer; Enter submits a single logical line, an explicit modifier inserts a newline | `GATED` | `Composer` holds `\n` (insert-newline, `line_col`, `line_count`); the key reader inserts a newline on `shift+Enter` or a trailing `\`+Enter and otherwise submits the whole buffer (`crates/jack-tui/src/composer.rs`, `crates/jack-cli/src/interactive.rs`); the renderer draws one row per physical line and parks the caret on its line (`crates/jack-tui/src/tui.rs`). Gate: `tui_pty.rs::gate27_a_multiline_composer_submits_lines_separately`. **Non-coverage:** the `shift+Enter` path needs keyboard enhancement (a legacy pty sends plain `\r`) |
 | T-12 | Input history on Up/Down over previously submitted prompts | `ABSENT` | — |
-| T-13 | History navigation suppressed while a multi-item suggestion dropdown is open | `ABSENT` | depends on T-46 |
+| T-13 | History navigation suppressed while a multi-item suggestion dropdown is open | `PRESENT` | with the dropdown open Up/Down move its selection and never scroll/history; the dropdown owns Up/Down/Enter/Esc "ONLY while it is open" (`crates/jack-cli/src/interactive.rs:500-520,1133-1148`) |
 | T-14 | **Bracketed paste** enabled; paste distinguished from typing | `ABSENT` | — |
 | T-15 | A large paste is stored out of band and shown as a compact placeholder, expanded only when the request is built | `ABSENT` | spec §3.4, §13.7 |
 | T-16 | Double-Esc clears the composer and pushes the cleared text into history | `ABSENT` | — |
@@ -100,7 +100,7 @@ Two limits still stand:
 |---|---|---|---|
 | T-23 | Per-kind dispatcher: user text, assistant text, thinking, tool use, tool result, plan, notice | `PARTIAL` | user/assistant/tool rows exist; thinking and plan have no renderer |
 | T-24 | Thinking rendered dimmed and collapsible | `ABSENT` | — |
-| T-25 | Tool results truncated with a `+N lines` footer | `PARTIAL` | !308 open |
+| T-25 | Tool results truncated with a `+N lines` footer | `PRESENT` | `push_tool_result` caps at `CAP=12` lines and appends `… +N lines` (`crates/jack-tui/src/tui.rs`); MR !308 on main. Verified by driving the main binary in a pty: a 30-line `Read` rendered 12 lines + `… +19 lines` |
 | T-26 | Live assistant text rendered by a streaming variant, committed on message stop | `PRESENT` | `rerender_assistant`, `tui.rs:244-253` |
 
 ## 6. Markdown, highlighting and diffs (spec §6)
@@ -140,9 +140,9 @@ Two limits still stand:
 | T-42 | A `!` prefix runs the line as a shell command in the session, with the composer's colour changing to signal it | `ABSENT` | — |
 | T-43 | Plan mode: read-only until a plan block is approved; plan and approval are dedicated rows | `ABSENT` | the mode is named in the `Agent` tool enum but has no interactive behaviour |
 | T-44 | A key toggles a full-screen transcript scrollback view | `ABSENT` | — |
-| T-45 | **Esc while streaming aborts the in-flight turn** | `ABSENT` | **#212**, with T-08 |
-| T-46 | **Ctrl-C double-press exits**; first press hints, second within ~800 ms unmounts. During a turn the first press interrupts | `ABSENT` | **#212.** `keymap.rs` declines to bind it |
-| T-47 | Ctrl-D on an empty composer exits | `ABSENT` | — |
+| T-45 | **Esc while streaming aborts the in-flight turn** | `PRESENT` | **#212.** The key reader sends `Interrupt` on Esc only while `turn_active`; the driver breaks its `select!` on `Interrupt`, dropping the turn's receiver (`crates/jack-cli/src/interactive.rs:1055-1062,664-670`). Gate: `tui_pty.rs::gate21` |
+| T-46 | **Ctrl-C double-press exits**; first press hints, second within ~800 ms unmounts. During a turn the first press interrupts | `PRESENT` | **#212.** `Ctrl-C` is the interrupt intent; the reader double-press-times it within `CTRL_C_EXIT_WINDOW` and sends `Quit` on the second (`crates/jack-cli/src/interactive.rs:1042-1053`). Gate: `tui_pty.rs::gate22` |
+| T-47 | Ctrl-D on an empty composer exits | `PRESENT` | `Ctrl-D` sends `Quit` only when the composer is empty (`crates/jack-cli/src/interactive.rs:1064-1070`); gate: `tui_pty.rs::gate22` |
 
 ## 10. Keybindings (spec §10)
 
@@ -156,21 +156,32 @@ Two limits still stand:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| T-51 | **`/word` is intercepted before the model ever sees it**; Jack answers for itself, including to say the command does not exist | `ABSENT` | **#213.** Today there is no dispatch anywhere (`stream_json.rs:71`, `turn.rs:747`, `status.rs:9` all declare the absence honestly) — so the model **role-plays** the command. `/quit` printed "Session ending — nothing in flight to wrap up." and did not quit. **This row is the minimum fix and ships ahead of the rest of the block** |
-| T-52 | A real command set with a fuzzy index over name and description | `ABSENT` | #134 |
-| T-53 | One dropdown merging several suggestion sources: commands, file paths, server resources, sub-agent names | `ABSENT` | — |
+| T-51 | **`/word` is intercepted before the model ever sees it**; Jack answers for itself, including to say the command does not exist | `PRESENT` | **#213.** The `Submit` arm intercepts a leading `/word` before the model: `/help`,`/effort`,`/quit`,`/exit` are answered by Jack and any other `/word` is refused by name — never sent to the model (`crates/jack-cli/src/interactive.rs:535-581`). Gates: `tui_pty.rs::gate19` (unknown command refused) + `::gate23` (help tells the truth) |
+| T-52 | A real command set with a fuzzy index over name and description | `PARTIAL` | **#213** ships a fuzzy index over a small set (`/help`,`/effort`,`/quit`,`/exit`) in `crates/jack-tui/src/slash_menu.rs`; the wider set is #134 |
+| T-53 | One dropdown merging several suggestion sources: commands, file paths, server resources, sub-agent names | `PARTIAL` | the dropdown merged (`crates/jack-tui/src/tui.rs` + `slash_menu.rs`, MR !340/3131eff); **commands only** — paths, `@`, server resources and sub-agent names are later |
 | T-54 | `@` or a path-like token completes file paths; Tab completes a directory prefix | `ABSENT` | — |
-| T-55 | Dropdown keys: Up/Down select, Tab completes, Enter accepts, Esc dismisses; Enter submits only when the dropdown is closed | `ABSENT` | with T-13 |
+| T-55 | Dropdown keys: Up/Down select, Tab completes, Enter accepts, Esc dismisses; Enter submits only when the dropdown is closed | `PRESENT` | Up/Down move the selection, Tab completes, Enter accepts (or submits when the completion was a no-op), Esc dismisses (`crates/jack-cli/src/interactive.rs:500-520,1020-1041,1075-1084`); gates `tui_pty.rs::gate25` (`/q`+Tab) and `::gate20` (`/quit` submits) |
 
 ---
 
-## 12. Counts at filing
+## 12. Counts
+
+**At filing:**
 
 | ABSENT | PARTIAL | PRESENT | GATED / DONE |
 |---|---|---|---|
 | 33 | 15 | 6 | 2 |
 
-56 rows. No row is `DONE`: `DONE` needs green on main **and** a demonstration.
+**After the 2026-10-18 re-audit** (the status column is re-derived from the tree, not inherited —
+`#212`, `#213`, `!308`, `!330` and `!367` had all landed since the filing edit):
+
+| ABSENT | PARTIAL | PRESENT | GATED / DONE |
+|---|---|---|---|
+| 22 | 16 | 15 | 3 |
+
+Rows moved off `ABSENT`: **T-06, T-08, T-13, T-45, T-46, T-47, T-51, T-55** → `PRESENT`; **T-11** →
+`GATED`; **T-52, T-53** → `PARTIAL`; **T-25** `PARTIAL` → `PRESENT`. 56 rows. No row is `DONE`:
+`DONE` needs green on **main** *and* a demonstration.
 
 ## 13. Sequencing
 
