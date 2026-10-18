@@ -267,6 +267,7 @@ impl ToolSet {
 
 mod bash;
 mod edit;
+mod file_history;
 mod glob;
 #[cfg(feature = "grep-tool")]
 mod grep;
@@ -279,6 +280,7 @@ mod write;
 
 pub use bash::Bash;
 pub use edit::Edit;
+pub use file_history::{Checkpoint, ContentHash, FileHistory, FileVersion};
 pub use glob::Glob;
 #[cfg(feature = "grep-tool")]
 pub use grep::Grep;
