@@ -82,9 +82,12 @@ fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
         .env("HOME", dir)
         .env("JACK_CONFIG_DIR", dir)
         .env("JACK_SAGE_BIN", node)
+        .env("JACK239_DEBUG", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join("jack.err")).expect("jack stderr file"),
+        ))
         .spawn()
         .expect("spawn jack");
 
@@ -190,13 +193,16 @@ fn sigterm_runs_the_teardown() {
         );
     }
 
+    let jack_err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
     assert!(
         wait_gone(node_pid, 5),
-        "SIGTERMed jack left its SAGE node (pid {node_pid}) running — #239 regression"
+        "SIGTERMed jack left its SAGE node (pid {node_pid}) running — #239 regression; jack.err:\n{jack_err}"
     );
+    let sentinel_now = std::fs::read_to_string(sentinel(&dir)).unwrap_or_default();
     assert!(
         !sentinel(&dir).exists(),
-        "the teardown must also remove the node sentinel (detach_on_exit did not run)"
+        "the teardown must also remove the node sentinel (detach_on_exit did not run); \
+         sentinel:\n{sentinel_now}\njack.err:\n{jack_err}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
