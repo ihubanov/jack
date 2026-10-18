@@ -2319,7 +2319,7 @@ fn gate34_a_large_paste_is_shown_as_a_placeholder_and_expanded_on_submit() {
     // (b) submit — the REQUEST must carry the FULL original content, not the placeholder.
     sess.send(b"\r");
     assert!(
-        sess.wait_until(|s| !captured.lock().unwrap().is_empty()),
+        sess.wait_until(|_| !captured.lock().unwrap().is_empty()),
         "no provider request was captured after submit:\n{}",
         sess.grid_text()
     );
