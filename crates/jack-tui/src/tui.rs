@@ -607,12 +607,12 @@ impl<B: Backend> TuiUi<B> {
             // bare word.
             let composer_line_count = composer.split('\n').count().max(1) as u16;
             let chunks = Layout::vertical([
-                Constraint::Length(1), // header (#190)
-                Constraint::Min(1),    // transcript
-                Constraint::Length(1), // rule above the composer (#200)
+                Constraint::Length(1),                   // header (#190)
+                Constraint::Min(1),                      // transcript
+                Constraint::Length(1),                   // rule above the composer (#200)
                 Constraint::Length(composer_line_count), // composer (T-11: grows with the buffer)
-                Constraint::Length(1), // rule below the composer (#200)
-                Constraint::Length(1), // status
+                Constraint::Length(1),                   // rule below the composer (#200)
+                Constraint::Length(1),                   // status
             ])
             .split(f.area());
             // The header (#190), dimmed chrome. Empty → a blank row (harmless).
@@ -1793,7 +1793,8 @@ mod tests {
         .await;
         let text = frame(&ui);
         assert!(
-            text.lines().any(|l| l.contains("you \u{25b8} LINE_ONE_ZZZ")),
+            text.lines()
+                .any(|l| l.contains("you \u{25b8} LINE_ONE_ZZZ")),
             "the first line lost its attribution (T-11):\n{text}"
         );
         assert!(
