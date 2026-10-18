@@ -40,6 +40,10 @@ use std::sync::Mutex;
 /// assistant's so a gate can assert the user's turn *with its own attribution* — a form the model
 /// cannot produce by quoting the prompt back in its reply.
 const USER_PREFIX: &str = "  you \u{25b8} ";
+/// Continuation indent for a **multiline** user turn (T-11) — eight spaces, matching
+/// [`USER_PREFIX`]'s width, so a prompt spanning two lines reads as one attributed block rather than
+/// welding into `line1line2` (ratatui's `Line` eats `\n`, the #186 defect).
+const USER_CONT: &str = "        ";
 /// Transcript attribution (#145): the label drawn before the assistant's reply. **#190:** right-
 /// aligned in a fixed 8-cell gutter with the user's, then a `▸` and the text. The gutter is
 /// SPACES — no `│`/`▎` — so a drag-select copies the text, never a frame glyph.
@@ -601,11 +605,12 @@ impl<B: Backend> TuiUi<B> {
             // Panes (#190): an information header, the transcript (fills), the composer between two
             // rules, and a status row. The header carries model/cwd/branch so the top row is not a
             // bare word.
+            let composer_line_count = composer.split('\n').count().max(1) as u16;
             let chunks = Layout::vertical([
                 Constraint::Length(1), // header (#190)
                 Constraint::Min(1),    // transcript
                 Constraint::Length(1), // rule above the composer (#200)
-                Constraint::Length(1), // composer
+                Constraint::Length(composer_line_count), // composer (T-11: grows with the buffer)
                 Constraint::Length(1), // rule below the composer (#200)
                 Constraint::Length(1), // status
             ])
@@ -646,19 +651,25 @@ impl<B: Backend> TuiUi<B> {
             // non-default style, so the diff writes it and the wire carries a real `"❯ "` (chevron
             // + U+0020) — the M5 liveness needle. The composer text is a second span so it redraws
             // as it grows/shrinks (and vacated cells are cleared by the diff).
-            let composer_width = composer.chars().count() as u16;
             // The composer is bounded ABOVE and BELOW by a horizontal rule (#200; the oracle
             // `conformance/fixtures/tui/pty/main-ui.txt`): a visibly bounded input with no side
             // borders, so a drag never grabs a frame glyph and the input no longer looks adrift.
             let rule = "\u{2500}".repeat(f.area().width as usize);
             f.render_widget(Paragraph::new(rule.clone()), chunks[2]);
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("\u{276f} ", Style::default().fg(Color::Green)),
-                    Span::raw(composer),
-                ])),
-                chunks[3],
-            );
+            // The composer prompt (#132, T-10/T-11): the chevron on the FIRST physical line, a
+            // two-cell continuation indent on the rest so a multiline buffer aligns under the text.
+            // One `Line` per physical line; ratatui's diff writes only the cells that changed.
+            let c_lines: Vec<&str> = composer.split('\n').collect();
+            let mut c_spans: Vec<Line> = Vec::with_capacity(c_lines.len());
+            for (i, l) in c_lines.iter().enumerate() {
+                let lead = if i == 0 {
+                    Span::styled("\u{276f} ", Style::default().fg(Color::Green))
+                } else {
+                    Span::raw("  ")
+                };
+                c_spans.push(Line::from(vec![lead, Span::raw(l.to_string())]));
+            }
+            f.render_widget(Paragraph::new(c_spans), chunks[3]);
             f.render_widget(Paragraph::new(rule), chunks[4]);
             // #213 (T-53): the completion dropdown, drawn as a small overlay at the bottom of the
             // transcript pane — directly above the composer. A list, not a box: no side borders.
@@ -695,11 +706,16 @@ impl<B: Backend> TuiUi<B> {
             // otherwise — before this nothing ever set one, so the cursor was hidden 27× and
             // shown 0×: no blinking caret, nothing showing where typing goes. The cell is 2 in
             // (past `❯ `) plus the composer's width, clamped to the row.
-            // The caret sits at `composer_cursor` (a click moves it, #200), clamped to the text.
-            let caret = (*self.composer_cursor.lock().unwrap()).min(composer_width);
-            let cursor_x =
-                (chunks[3].x + 2 + caret).min(chunks[3].x + chunks[3].width.saturating_sub(1));
-            f.set_cursor_position((cursor_x, chunks[3].y));
+            // The caret sits at `composer_cursor` (a click moves it, #200). T-11: map the char
+            // index to its (line, column) so a multiline composer parks the cursor on the right
+            // row, two cells in (past the `❯ `/continuation lead).
+            let caret = *self.composer_cursor.lock().unwrap() as usize;
+            let (caret_line, caret_col) = caret_line_col(&composer, caret);
+            let cursor_x = (chunks[3].x + 2 + caret_col as u16)
+                .min(chunks[3].x + chunks[3].width.saturating_sub(1));
+            let cursor_y = (chunks[3].y + caret_line as u16)
+                .min(chunks[3].y + chunks[3].height.saturating_sub(1));
+            f.set_cursor_position((cursor_x, cursor_y));
             // Status row: only real state. `? for shortcuts` and `/effort` were drawn here but
             // neither worked — there is no slash-command dispatch anywhere — so drawing them
             // advertised features that do not exist (#145). The status is the turn label during a
@@ -764,6 +780,27 @@ impl TuiUi<CrosstermBackend<Stdout>> {
     pub fn crossterm() -> std::io::Result<Self> {
         Ok(Self::new(CrosstermBackend::new(std::io::stdout())))
     }
+}
+
+/// Map a composer caret (a **char** index) to its `(line, column)` — both char counts — for a
+/// multiline buffer (T-11). `line` is the 0-based physical line and `column` the char offset within
+/// it; both are what the renderer needs to park the terminal cursor, and they mirror
+/// [`crate::composer::Composer::line_col`]. An index past the end clamps to the last position.
+fn caret_line_col(text: &str, caret: usize) -> (usize, usize) {
+    let mut line = 0usize;
+    let mut col = 0usize;
+    for (i, c) in text.chars().enumerate() {
+        if i >= caret {
+            break;
+        }
+        if c == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
 }
 
 /// Strip a `Read`-style line-number gutter — a leading run of spaces and digits followed by a tab
@@ -1091,7 +1128,17 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
-                self.push_line(format!("{USER_PREFIX}{text}"));
+                // T-11: a multiline prompt renders one row per physical line — the ` you ▸ `
+                // attribution on the first, an 8-space continuation indent on the rest. Pushing the
+                // raw text as a single `Line` would weld the lines (`Line` eats `\n`, the #186
+                // defect), so a two-line prompt must be split here.
+                let mut lines = text.split('\n');
+                if let Some(first) = lines.next() {
+                    self.push_line(format!("{USER_PREFIX}{first}"));
+                }
+                for cont in lines {
+                    self.push_line(format!("{USER_CONT}{cont}"));
+                }
                 self.seal_assistant_block();
             }
             UiEvent::AssistantTextDelta { text, .. } => {
@@ -1702,6 +1749,60 @@ mod tests {
         assert!(
             text.contains("+18 lines"),
             "the 30-line result was not capped with a remainder (#199):\n{text}"
+        );
+    }
+
+    // --- T-11: a multiline composer ----------------------------------------------------------
+
+    /// T-11: a composer holding a `\n` renders each physical line, the first carrying the `❯ `
+    /// prompt and the rest a two-cell continuation indent.
+    #[tokio::test]
+    async fn a_multiline_composer_renders_each_line() {
+        let ui = TuiUi::new(TestBackend::new(40, 10));
+        ui.set_composer("first\nsecond");
+        let text = frame(&ui);
+        assert!(text.contains("first"), "line 1 missing:\n{text}");
+        assert!(text.contains("second"), "line 2 missing:\n{text}");
+        assert!(
+            text.lines().any(|l| l.contains("  second")),
+            "the second line needs the continuation indent (T-11):\n{text}"
+        );
+    }
+
+    /// T-11: the caret's char index maps to its `(line, column)` across a multiline buffer.
+    #[test]
+    fn caret_line_col_maps_across_lines() {
+        assert_eq!(caret_line_col("a\nbb\nc", 0), (0, 0));
+        assert_eq!(caret_line_col("a\nbb\nc", 1), (0, 1));
+        assert_eq!(caret_line_col("a\nbb\nc", 2), (1, 0));
+        assert_eq!(caret_line_col("a\nbb\nc", 4), (1, 2));
+        assert_eq!(caret_line_col("a\nbb\nc", 5), (2, 0));
+        assert_eq!(caret_line_col("a\nbb\nc", 99), (2, 1));
+    }
+
+    /// T-11: a multiline user turn renders its two lines on separate rows (attributed first,
+    /// indented second) rather than welding them into `line1line2`.
+    #[tokio::test]
+    async fn a_multiline_user_turn_renders_both_lines() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "LINE_ONE_ZZZ\nLINE_TWO_QQQ".into(),
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.lines().any(|l| l.contains("you \u{25b8} LINE_ONE_ZZZ")),
+            "the first line lost its attribution (T-11):\n{text}"
+        );
+        assert!(
+            text.lines().any(|l| l.contains("LINE_TWO_QQQ")),
+            "the second line is missing (T-11):\n{text}"
+        );
+        assert!(
+            !text.contains("LINE_ONE_ZZZLINE_TWO_QQQ"),
+            "the two lines welded onto one row (T-11):\n{text}"
         );
     }
 
