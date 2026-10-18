@@ -46,9 +46,8 @@ pub use debug::{
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use thread::{
-    falsy, inject_pins_first, log_pins, rank_pins, thread_enabled, thread_enabled_from,
-    Objective, Pin, ThreadJudge, ThreadState, ThreadUpdate, UnreachableJudge, DEFAULT_STALE_TURNS,
-    MAX_PINS,
+    falsy, inject_pins_first, log_pins, rank_pins, thread_enabled, thread_enabled_from, Objective,
+    Pin, ThreadJudge, ThreadState, ThreadUpdate, UnreachableJudge, DEFAULT_STALE_TURNS, MAX_PINS,
 };
 pub use vector::{add_chunk, open_vector_store, search, size, Chunk, VectorStore};
 pub use virtualize::{

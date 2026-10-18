@@ -304,8 +304,9 @@ impl ThreadState {
         let mut retired: Vec<Pin> = Vec::new();
         // 2. completion-supersede (judge check 2; fail-open `None` = no supersede this turn).
         if let Some(ids) = judge.supersedes(turn_text, &self.pins) {
-            let (dead, live): (Vec<Pin>, Vec<Pin>) =
-                std::mem::take(&mut self.pins).into_iter().partition(|p| ids.contains(&p.id));
+            let (dead, live): (Vec<Pin>, Vec<Pin>) = std::mem::take(&mut self.pins)
+                .into_iter()
+                .partition(|p| ids.contains(&p.id));
             retired.extend(dead);
             self.pins = live;
         }
@@ -506,7 +507,10 @@ mod tests {
         assert!(thread_enabled_from(|_| Some("yes".into())));
         assert!(thread_enabled_from(|_| Some("whatever".into())));
         for v in ["0", "false", "FALSE", " no ", "off"] {
-            assert!(!thread_enabled_from(|_| Some(v.into())), "{v:?} turns it off");
+            assert!(
+                !thread_enabled_from(|_| Some(v.into())),
+                "{v:?} turns it off"
+            );
         }
     }
 
@@ -537,7 +541,10 @@ mod tests {
         let ThreadUpdate::Pinned { pin, .. } = up else {
             panic!("expected a pin");
         };
-        assert_eq!(pin.text, "  Please build the  WIDGET table  ", "verbatim, nothing generated");
+        assert_eq!(
+            pin.text, "  Please build the  WIDGET table  ",
+            "verbatim, nothing generated"
+        );
         assert_eq!(pin.id, "t1");
     }
 
@@ -545,7 +552,10 @@ mod tests {
     fn each_turn_is_judged_at_most_once_per_session() {
         let judge = Scripted::new(&[("do X", "x", false)]);
         let mut st = ThreadState::new(true);
-        assert!(matches!(st.observe_turn("t1", "do X", &judge), ThreadUpdate::Pinned { .. }));
+        assert!(matches!(
+            st.observe_turn("t1", "do X", &judge),
+            ThreadUpdate::Pinned { .. }
+        ));
         // The same turn id re-delivered must not re-pin.
         assert_eq!(st.observe_turn("t1", "do X", &judge), ThreadUpdate::Noop);
         assert_eq!(st.pins().len(), 1);
@@ -554,11 +564,19 @@ mod tests {
     #[test]
     fn completion_supersede_retires_the_named_pin() {
         let mut judge = Scripted::new(&[("start A", "a", false), ("A is done", "a", false)]);
-        judge.supersedes.push(("A is done".into(), vec!["t1".into()]));
+        judge
+            .supersedes
+            .push(("A is done".into(), vec!["t1".into()]));
         let mut st = ThreadState::new(true);
         st.observe_turn("t1", "start A", &judge);
         let up = st.observe_turn("t2", "A is done", &judge);
-        assert_eq!(up.retired().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["t1"]);
+        assert_eq!(
+            up.retired()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t1"]
+        );
         assert_eq!(st.pins().len(), 1);
         assert_eq!(st.pins()[0].id, "t2");
     }
@@ -570,8 +588,18 @@ mod tests {
         let mut st = ThreadState::new(true);
         st.observe_turn("t1", "start A", &judge);
         let up = st.observe_turn("t2", "now build B", &judge);
-        assert_eq!(up.retired().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["t1"]);
-        assert_eq!(st.pins().len(), 1, "the stale objective is evicted on the switch");
+        assert_eq!(
+            up.retired()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t1"]
+        );
+        assert_eq!(
+            st.pins().len(),
+            1,
+            "the stale objective is evicted on the switch"
+        );
         assert_eq!(st.pins()[0].topic, "b");
     }
 
@@ -610,8 +638,14 @@ mod tests {
         st.observe_turn("t3", "objective three", &judge);
         let up = st.observe_turn("t4", "objective four", &judge);
         assert_eq!(st.pins().len(), 3, "capped");
-        assert!(st.pins().iter().any(|p| p.id == "t4"), "the newest is anchored");
-        assert!(up.retired().iter().any(|p| p.id == "t1"), "the oldest untouched is dropped");
+        assert!(
+            st.pins().iter().any(|p| p.id == "t4"),
+            "the newest is anchored"
+        );
+        assert!(
+            up.retired().iter().any(|p| p.id == "t1"),
+            "the oldest untouched is dropped"
+        );
         assert!(!st.pins().iter().any(|p| p.id == "t1"));
     }
 
@@ -628,9 +662,15 @@ mod tests {
         st.observe_turn("t2", "work on beta system", &judge);
         st.observe_turn("t3", "alpha system again please", &judge);
         assert_eq!(st.pins().len(), 2);
-        assert!(st.pins().iter().any(|p| p.id == "t1"), "cue-relevant alpha anchored");
+        assert!(
+            st.pins().iter().any(|p| p.id == "t1"),
+            "cue-relevant alpha anchored"
+        );
         assert!(st.pins().iter().any(|p| p.id == "t3"));
-        assert!(!st.pins().iter().any(|p| p.id == "t2"), "irrelevant beta evicted");
+        assert!(
+            !st.pins().iter().any(|p| p.id == "t2"),
+            "irrelevant beta evicted"
+        );
     }
 
     #[test]
@@ -651,7 +691,11 @@ mod tests {
             },
         ];
         let out = inject_pins_first("build the widget", st.pins(), &recalled, 8);
-        assert_eq!(out[0].source, RecallSource::Pin, "the pin is first: {out:?}");
+        assert_eq!(
+            out[0].source,
+            RecallSource::Pin,
+            "the pin is first: {out:?}"
+        );
         assert_eq!(out[0].text, "build the widget");
         // recall follows, order preserved
         assert_eq!(out[1].id, "d1");
@@ -677,7 +721,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "jack-dynmem-thread-{}-{:?}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("d.log");
@@ -692,8 +739,14 @@ mod tests {
         let body = std::fs::read_to_string(&path).unwrap();
         // One line, one gate: BOTH the count and the text are present.
         assert!(body.contains("n=1"), "count logged: {body:?}");
-        assert!(body.contains("\"build the widget\""), "text logged: {body:?}");
-        assert!(body.starts_with("[thread] sid=s1 tid=x "), "thread-line shape: {body:?}");
+        assert!(
+            body.contains("\"build the widget\""),
+            "text logged: {body:?}"
+        );
+        assert!(
+            body.starts_with("[thread] sid=s1 tid=x "),
+            "thread-line shape: {body:?}"
+        );
         // No sink => no I/O, no panic.
         log_pins(None, "s1", "x", &pins);
         std::fs::remove_dir_all(&dir).ok();
