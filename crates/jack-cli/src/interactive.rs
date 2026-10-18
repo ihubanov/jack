@@ -733,7 +733,18 @@ pub async fn run_interactive(
                         finished = done_rx.recv() => break finished,
                         ev = ui_rx.recv() => {
                             if let Some(event) = ev {
-                                ui.emit(event).await;
+                                // T-19: batch the burst. Drain everything already queued and merge
+                                // each run of consecutive text deltas, so a fast stream costs ONE
+                                // state update per burst instead of one per delta. Order is preserved
+                                // and nothing is dropped; a slow stream (one delta at a time) has
+                                // nothing queued behind it, so it still updates per delta.
+                                let mut batch = vec![event];
+                                while let Ok(queued) = ui_rx.try_recv() {
+                                    batch.push(queued);
+                                }
+                                for event in jack_tui::coalesce_stream_events(batch) {
+                                    ui.emit(event).await;
+                                }
                                 streamed_live = true;
                             }
                         }
@@ -748,8 +759,15 @@ pub async fn run_interactive(
                 // Forward anything the turn streamed just before it finished: `done_rx` can win the
                 // select race against the last deltas, which are still queued on the channel. We
                 // hold the only remaining sender, so `recv` cannot spuriously close here.
+                // Drain the tail through the same coalescer (T-19), so the last burst is one update.
+                let mut tail = Vec::new();
                 while let Ok(event) = ui_rx.try_recv() {
-                    ui.emit(event).await;
+                    tail.push(event);
+                }
+                if !tail.is_empty() {
+                    for event in jack_tui::coalesce_stream_events(tail) {
+                        ui.emit(event).await;
+                    }
                     streamed_live = true;
                 }
                 drop(ui_tx);
