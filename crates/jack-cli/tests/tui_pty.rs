@@ -1625,7 +1625,10 @@ fn sole_session_id(home: &std::path::Path) -> String {
         .expect("projects dir")
         .flatten()
     {
-        for entry in std::fs::read_dir(proj.path()).expect("project dir").flatten() {
+        for entry in std::fs::read_dir(proj.path())
+            .expect("project dir")
+            .flatten()
+        {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
                 return path
