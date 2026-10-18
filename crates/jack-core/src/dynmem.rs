@@ -22,9 +22,7 @@
 
 use std::path::Path;
 
-use jack_dynmem::{
-    open_vector_store, search, RecallDeps, RecallSource, RecalledItem, VectorStore,
-};
+use jack_dynmem::{open_vector_store, search, RecallDeps, RecallSource, RecalledItem, VectorStore};
 
 /// A [`RecallDeps`] backed by the on-disk transcript store, using the sparse ranking path.
 #[derive(Debug, Clone)]

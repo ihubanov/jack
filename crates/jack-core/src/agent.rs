@@ -751,11 +751,8 @@ impl Agent {
             None
         } else {
             let deps: &dyn jack_dynmem::RecallDeps = &**recall;
-            let items = jack_dynmem::recall_for_request(
-                &cue,
-                deps,
-                jack_dynmem::RecallOptions::default(),
-            );
+            let items =
+                jack_dynmem::recall_for_request(&cue, deps, jack_dynmem::RecallOptions::default());
             if items.is_empty() {
                 None
             } else {
