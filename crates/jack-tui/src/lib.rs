@@ -47,6 +47,7 @@ pub mod permission_dialog;
 pub mod rewind;
 pub mod slash_menu;
 pub mod status;
+pub mod stream_batch;
 pub mod stream_json;
 pub mod theme;
 #[cfg(feature = "tui")]
@@ -60,6 +61,7 @@ pub use keymap::{composer_key, dialog_key, ComposerKey, DialogKey, Key};
 pub use permission_dialog::PermissionDialog;
 pub use rewind::{Checkpoint, RewindChoice, RewindDialog, RewindScope};
 pub use status::{effort_status_token, header_line};
+pub use stream_batch::coalesce_stream_events;
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 pub use theme::{Rgb, Theme, Token};
 #[cfg(feature = "tui")]
