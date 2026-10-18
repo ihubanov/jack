@@ -141,7 +141,11 @@ impl FileHistory {
     /// `path` should be the same normalised key the tools will later restore by; the store treats
     /// it as opaque and never touches the working tree.
     pub fn snapshot(&mut self, turn: u64, path: &Path, current: Option<&[u8]>) -> io::Result<()> {
-        if self.versions_of(path).last().is_some_and(|v| v.turn == turn) {
+        if self
+            .versions_of(path)
+            .last()
+            .is_some_and(|v| v.turn == turn)
+        {
             return Ok(()); // already captured at this turn's start
         }
         // Write the blob BEFORE taking the mutable borrow on `self.files` below; `write_blob`
