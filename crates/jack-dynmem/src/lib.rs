@@ -29,7 +29,9 @@
 //! recalled-memory attachment. It differs from the earlier harness in two ways that are in the contract
 //! from the first commit: pins are retired on a **topic switch or abandonment** (not only on
 //! same-topic completion), and the cap **evicts by relevance** — anchor the newest and most
-//! cue-relevant, drop the oldest untouched. Fail-open: an unreachable judge is a quiet no-op.
+//! cue-relevant, drop the oldest untouched. A pin the reply **resolved** is not deleted: it moves to
+//! a capped, **verbatim** done ledger ([`thread::done_ledger`], `thread://done`) injected after the
+//! live pins and framed as delivered. Fail-open: an unreachable judge is a quiet no-op.
 //!
 //! [`judge`] is the **judge client** (#221/#224) the thread tier's two checks call: a
 //! `POST <url>/v1/judge` carrying a shared context and a map of yes/no checks, answered by
@@ -68,8 +70,9 @@ pub use judge::{
     DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
 };
 pub use thread::{
-    falsy, inject_pins_first, log_pins, rank_pins, thread_enabled, thread_enabled_from, Objective,
-    Pin, ThreadJudge, ThreadState, ThreadUpdate, UnreachableJudge, DEFAULT_STALE_TURNS, MAX_PINS,
+    done_ledger, falsy, format_resolved, inject_pins_first, log_pins, rank_pins, thread_enabled,
+    thread_enabled_from, Objective, Pin, ThreadJudge, ThreadState, ThreadUpdate, UnreachableJudge,
+    DEFAULT_STALE_TURNS, MAX_PINS, MAX_RESOLVED, RESOLVED_HEADER, RESOLVED_WIDTH, THREAD_PIN_HEADER,
 };
 pub use thread_judge::{
     live_thread_judge, objective_from_verdict, pin_check, retire_check, retired_from_verdicts,

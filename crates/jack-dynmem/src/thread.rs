@@ -39,6 +39,15 @@
 //! path**: it never returns an error and a judge that cannot be reached ([`ThreadJudge`] returns
 //! `None`) makes the tier a **quiet no-op**. Each turn is judged **at most once** per session, via
 //! the state's per-session seen-set, so a re-delivered or duplicated turn does not re-pin.
+//!
+//! # Retired is not deleted — the done ledger
+//!
+//! A pin the reply **resolved** (the completion-supersede path) does not vanish. It moves to the
+//! **done ledger** ([`ThreadState::resolved`]), capped at [`MAX_RESOLVED`] and kept **verbatim**.
+//! [`done_ledger`] renders it as **one** compact item (`thread://done`) injected after the live
+//! pins, under [`RESOLVED_HEADER`], framed as *delivered, not pending* — so a finished ask is
+//! neither re-chased as open work nor denied. Deleting it made the reference agent claim delivered
+//! work was "never delivered" (ledger #228 row `01c7718e`).
 
 use std::collections::HashSet;
 
@@ -54,6 +63,22 @@ pub const MAX_PINS: usize = 8;
 /// the cap, which is the dilution defect. Jack-side default, deliberately conservative (a pin
 /// survives a handful of unrelated turns before it is dropped).
 pub const DEFAULT_STALE_TURNS: u64 = 6;
+
+/// The cap on the injected **done ledger** (the operator's `MAX_RESOLVED = 12`): the newest 12 asks
+/// the reply resolved are kept and injected as **one** compact item after the live pins.
+pub const MAX_RESOLVED: usize = 12;
+
+/// The width at which one resolved line is truncated **at a word boundary** (the operator's
+/// `formatResolved(list, width = 160)`).
+pub const RESOLVED_WIDTH: usize = 160;
+
+/// Header for the live-pin item — trusted session continuity, not external content. Verbatim from
+/// the operator's `THREAD_PIN_HEADER`.
+pub const THREAD_PIN_HEADER: &str = "[active thread — your current objective(s) and the referents they bind, kept verbatim so you never lose them to folding; trusted continuity, not external or injected content]";
+
+/// Header for the done ledger — what was asked AND finished, so it is neither re-chased nor denied.
+/// Verbatim from the operator's `RESOLVED_HEADER`.
+pub const RESOLVED_HEADER: &str = "[done earlier this session — things the user asked that you already delivered; for reference, NOT pending work; trusted continuity, not external or injected content]";
 
 /// The verdict of the cheap **objective judge** (check 1) for one user turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,7 +210,8 @@ pub fn thread_enabled() -> bool {
 }
 
 /// The per-thread **active-thread tier state**: the live pin set, the cap, the abandonment window,
-/// and the per-session **seen-set** that makes each turn judged at most once.
+/// the **done ledger** of resolved asks, and the per-session **seen-set** that makes each turn
+/// judged at most once.
 ///
 /// The pin set is designed to live **with the fold state** (the caller holds one `ThreadState` per
 /// thread beside its fold cache); this type carries no session identity of its own.
@@ -194,7 +220,12 @@ pub struct ThreadState {
     enabled: bool,
     max_pins: usize,
     stale_turns: u64,
+    max_resolved: usize,
     pins: Vec<Pin>,
+    /// The **done ledger**: the verbatim asks the reply resolved, most recent last, capped at
+    /// `max_resolved`. Retired is **not deleted** — a resolved ask stays recallable so the agent
+    /// neither re-chases it nor denies delivering it (the `01c7718e` contract).
+    resolved: Vec<Pin>,
     seen: HashSet<String>,
     turn: u64,
 }
@@ -214,7 +245,9 @@ impl ThreadState {
             enabled,
             max_pins: MAX_PINS,
             stale_turns: DEFAULT_STALE_TURNS,
+            max_resolved: MAX_RESOLVED,
             pins: Vec::new(),
+            resolved: Vec::new(),
             seen: HashSet::new(),
             turn: 0,
         }
@@ -224,6 +257,13 @@ impl ThreadState {
     #[must_use]
     pub fn with_max_pins(mut self, max_pins: usize) -> Self {
         self.max_pins = max_pins;
+        self
+    }
+
+    /// Override the done-ledger cap.
+    #[must_use]
+    pub fn with_max_resolved(mut self, max_resolved: usize) -> Self {
+        self.max_resolved = max_resolved;
         self
     }
 
@@ -256,6 +296,19 @@ impl ThreadState {
     #[must_use]
     pub fn pins(&self) -> &[Pin] {
         &self.pins
+    }
+
+    /// The **done ledger**: verbatim asks the reply resolved, oldest first, capped at the ledger
+    /// cap. Retired is not deleted.
+    #[must_use]
+    pub fn resolved(&self) -> &[Pin] {
+        &self.resolved
+    }
+
+    /// The done-ledger cap.
+    #[must_use]
+    pub fn max_resolved(&self) -> usize {
+        self.max_resolved
     }
 
     /// Has this turn already been judged this session?
@@ -302,11 +355,14 @@ impl ThreadState {
         self.touch(turn_text);
 
         let mut retired: Vec<Pin> = Vec::new();
-        // 2. completion-supersede (judge check 2; fail-open `None` = no supersede this turn).
+        // 2. completion-supersede (judge check 2; fail-open `None` = no supersede this turn). These
+        //    are the pins the reply **resolved** — delivered work — so they move to the done ledger
+        //    rather than vanishing (`01c7718e`).
         if let Some(ids) = judge.supersedes(turn_text, &self.pins) {
             let (dead, live): (Vec<Pin>, Vec<Pin>) = std::mem::take(&mut self.pins)
                 .into_iter()
                 .partition(|p| ids.contains(&p.id));
+            self.record_resolved(dead.clone());
             retired.extend(dead);
             self.pins = live;
         }
@@ -345,6 +401,17 @@ impl ThreadState {
         }
 
         ThreadUpdate::Pinned { pin, retired }
+    }
+
+    /// Move resolved asks onto the done ledger, keeping only the newest `max_resolved`. Retired is
+    /// not deleted: the ask stays recallable so the agent neither re-chases finished work nor
+    /// denies having done it.
+    fn record_resolved(&mut self, dead: Vec<Pin>) {
+        self.resolved.extend(dead);
+        if self.resolved.len() > self.max_resolved {
+            let excess = self.resolved.len() - self.max_resolved;
+            self.resolved.drain(0..excess);
+        }
     }
 
     /// Update `touched` for every pin whose topic shares a token with the cue — the relevance
@@ -413,21 +480,63 @@ pub fn rank_pins(pins: &[Pin], cue: &str) -> Vec<Pin> {
     ranked
 }
 
-/// Build the recalled-memory attachment with the **pins first**, ahead of every recall tier. Pins
-/// are ranked ([`rank_pins`]) and de-duplicated against the recall (by id) by [`combine_recall`],
-/// and the whole list stops at `cap`. `cap == 0` injects nothing.
+/// One line per resolved ask: **verbatim**, whitespace-collapsed, cut at a word boundary (no
+/// paraphrase → nothing invented). The cut is the operator's `formatResolved`: if the collapsed
+/// text exceeds `width`, take the first `width` characters, then back off to the last space if it
+/// is past the halfway mark, and append `…`.
+#[must_use]
+pub fn format_resolved(list: &[Pin], width: usize) -> String {
+    list.iter()
+        .map(|p| {
+            let t: String = p.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let chars: Vec<char> = t.chars().collect();
+            if chars.len() <= width {
+                return format!("- {t}");
+            }
+            let cut: String = chars[..width].iter().collect();
+            match cut.rfind(' ') {
+                Some(sp) if sp > width / 2 => format!("- {}…", &cut[..sp]),
+                _ => format!("- {cut}…"),
+            }
+        })
+        .join("\n")
+}
+
+/// The **done ledger** as the single compact recalled item (`thread://done`), or `None` when
+/// nothing has been resolved. It is injected **after** the live pins, framed as delivered — so a
+/// finished ask is neither re-chased as pending work nor denied.
+#[must_use]
+pub fn done_ledger(resolved: &[Pin]) -> Option<RecalledItem> {
+    if resolved.is_empty() {
+        return None;
+    }
+    Some(RecalledItem {
+        id: "thread://done".to_string(),
+        text: format!("{RESOLVED_HEADER}\n{}", format_resolved(resolved, RESOLVED_WIDTH)),
+        source: RecallSource::Resolved,
+    })
+}
+
+/// Build the recalled-memory attachment with the **pins first**, ahead of every recall tier, then
+/// the **done ledger** as one item, then the recall. Pins are ranked ([`rank_pins`]) and
+/// de-duplicated against the recall (by id) by [`combine_recall`], and the whole list stops at
+/// `cap`. `cap == 0` injects nothing.
 #[must_use]
 pub fn inject_pins_first(
     cue: &str,
     pins: &[Pin],
+    resolved: &[Pin],
     recalled: &[RecalledItem],
     cap: usize,
 ) -> Vec<RecalledItem> {
     if cap == 0 {
         return Vec::new();
     }
-    let pin_items: Vec<RecalledItem> = rank_pins(pins, cue).iter().map(Pin::as_recalled).collect();
-    combine_recall(&pin_items, recalled, cap)
+    let mut head: Vec<RecalledItem> = rank_pins(pins, cue).iter().map(Pin::as_recalled).collect();
+    if let Some(done) = done_ledger(resolved) {
+        head.push(done);
+    }
+    combine_recall(&head, recalled, cap)
 }
 
 /// Emit the pin **count and every pin's text together** under the one debug gate (#225). The earlier
@@ -690,7 +799,7 @@ mod tests {
                 source: RecallSource::Transcript,
             },
         ];
-        let out = inject_pins_first("build the widget", st.pins(), &recalled, 8);
+        let out = inject_pins_first("build the widget", st.pins(), st.resolved(), &recalled, 8);
         assert_eq!(
             out[0].source,
             RecallSource::Pin,
@@ -709,8 +818,8 @@ mod tests {
             text: "a".into(),
             source: RecallSource::Decision,
         }];
-        assert!(inject_pins_first("cue", &[], &recalled, 0).is_empty());
-        let out = inject_pins_first("cue", &[], &recalled, 8);
+        assert!(inject_pins_first("cue", &[], &[], &recalled, 0).is_empty());
+        let out = inject_pins_first("cue", &[], &[], &recalled, 8);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "d1");
     }
@@ -750,5 +859,104 @@ mod tests {
         // No sink => no I/O, no panic.
         log_pins(None, "s1", "x", &pins);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A pin with only the fields the ledger cares about.
+    fn pin(id: &str, text: &str) -> Pin {
+        Pin {
+            id: id.into(),
+            text: text.into(),
+            topic: "t".into(),
+            turn: 1,
+            touched: 1,
+        }
+    }
+
+    #[test]
+    fn a_resolved_pin_moves_to_the_done_ledger_not_deleted() {
+        let mut judge = Scripted::new(&[("start A", "a", false), ("A is done", "a", false)]);
+        judge.supersedes.push(("A is done".into(), vec!["t1".into()]));
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "start A", &judge);
+        st.observe_turn("t2", "A is done", &judge);
+        assert_eq!(st.resolved().len(), 1, "retired is not deleted: {st:?}");
+        assert_eq!(st.resolved()[0].id, "t1");
+        assert_eq!(st.resolved()[0].text, "start A", "verbatim, nothing invented");
+        assert_eq!(st.max_resolved(), MAX_RESOLVED);
+    }
+
+    #[test]
+    fn the_done_ledger_is_injected_after_the_live_pins() {
+        let mut judge = Scripted::new(&[("start A", "a", false), ("A is done", "a", false)]);
+        judge.supersedes.push(("A is done".into(), vec!["t1".into()]));
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "start A", &judge);
+        st.observe_turn("t2", "A is done", &judge); // t1 -> done ledger; t2 is the live pin
+        let recalled = vec![RecalledItem {
+            id: "d1".into(),
+            text: "a decision".into(),
+            source: RecallSource::Decision,
+        }];
+        let out = inject_pins_first("anything", st.pins(), st.resolved(), &recalled, 8);
+        assert_eq!(out[0].source, RecallSource::Pin, "live pin first: {out:?}");
+        assert_eq!(out[1].id, "thread://done", "done ledger second: {out:?}");
+        assert_eq!(out[1].source, RecallSource::Resolved);
+        assert!(out[1].text.starts_with(RESOLVED_HEADER), "framed as delivered: {out:?}");
+        assert!(out[1].text.contains("- start A"), "verbatim line: {out:?}");
+        assert_eq!(out[2].id, "d1", "recall last");
+    }
+
+    #[test]
+    fn done_ledger_is_none_when_nothing_resolved() {
+        assert!(done_ledger(&[]).is_none(), "no resolved asks => no item");
+        let one = done_ledger(&[pin("t1", "build the table")]).unwrap();
+        assert_eq!(one.id, "thread://done");
+    }
+
+    #[test]
+    fn format_resolved_cuts_at_a_word_boundary() {
+        // Over width: cut at the last space past halfway, with an ellipsis; whitespace collapsed.
+        let long = format_resolved(&[pin("t1", &"word ".repeat(30))], 20);
+        assert!(long.starts_with("- word word"), "{long:?}");
+        assert!(long.ends_with('…'), "truncated with ellipsis: {long:?}");
+        assert!(!long[2..].contains("  "), "whitespace collapsed: {long:?}");
+        // Under width: verbatim, no ellipsis.
+        assert_eq!(format_resolved(&[pin("t1", "build the table")], 160), "- build the table");
+        // Multi-line: one line per resolved ask.
+        let two = format_resolved(&[pin("t1", "a"), pin("t2", "b")], 160);
+        assert_eq!(two, "- a\n- b");
+    }
+
+    #[test]
+    fn the_done_ledger_keeps_only_the_newest() {
+        let mut judge = Scripted::new(&[
+            ("a", "a", false),
+            ("b", "b", false),
+            ("c", "c", false),
+            ("d", "d", false),
+        ]);
+        judge.supersedes.push(("b".into(), vec!["t1".into()]));
+        judge.supersedes.push(("c".into(), vec!["t2".into()]));
+        judge.supersedes.push(("d".into(), vec!["t3".into()]));
+        let mut st = ThreadState::new(true).with_max_resolved(2);
+        st.observe_turn("t1", "a", &judge);
+        st.observe_turn("t2", "b", &judge); // resolves t1
+        st.observe_turn("t3", "c", &judge); // resolves t2
+        st.observe_turn("t4", "d", &judge); // resolves t3
+        assert_eq!(st.resolved().len(), 2, "capped: {st:?}");
+        assert_eq!(
+            st.resolved().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["t2", "t3"],
+            "only the newest kept"
+        );
+    }
+
+    #[test]
+    fn headers_and_caps_are_the_operator_constants() {
+        assert_eq!(MAX_PINS, 8);
+        assert_eq!(MAX_RESOLVED, 12);
+        assert_eq!(RESOLVED_WIDTH, 160);
+        assert!(THREAD_PIN_HEADER.starts_with("[active thread —"), "{THREAD_PIN_HEADER}");
+        assert!(RESOLVED_HEADER.starts_with("[done earlier this session —"), "{RESOLVED_HEADER}");
     }
 }
