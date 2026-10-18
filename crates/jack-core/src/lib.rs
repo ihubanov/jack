@@ -45,13 +45,13 @@ pub use agent::{
     JACK_SYSTEM_PROMPT,
 };
 pub use agents::{
-    agent_tool_definition, subagent_definition, subagent_system_prompt, subagent_trailer,
-    AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory, Isolation,
-    ModelChoice, PermissionMode, SubagentDefinition, SubagentRunner, SubagentSpawner, SubagentSpec,
-    SubagentSpecError, ToolAllowlist, EXPLORE_SUBAGENT_PROMPT, FALLBACK_SUBAGENT_PROMPT,
-    GENERAL_PURPOSE_SUBAGENT_PROMPT, PLAN_SUBAGENT_PROMPT, STATUSLINE_SETUP_SUBAGENT_PROMPT,
-    STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES, VERIFICATION_SUBAGENT_PROMPT,
-    VERIFICATION_WHEN_TO_USE,
+    agent_tool_definition, subagent_definition, subagent_own_prompt, subagent_system_prompt,
+    subagent_trailer, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,
+    Isolation, ModelChoice, PermissionMode, SubagentDefinition, SubagentRunner, SubagentSpawner,
+    SubagentSpec, SubagentSpecError, ToolAllowlist, EXPLORE_SUBAGENT_PROMPT,
+    FALLBACK_SUBAGENT_PROMPT, GENERAL_PURPOSE_SUBAGENT_PROMPT, PLAN_SUBAGENT_PROMPT,
+    STATUSLINE_SETUP_SUBAGENT_PROMPT, STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES,
+    VERIFICATION_SUBAGENT_PROMPT, VERIFICATION_WHEN_TO_USE,
 };
 pub use stop::{StopCondition, TurnOutcome};
 pub use team::{
