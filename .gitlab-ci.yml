@@ -924,7 +924,24 @@ conformance:
 # also carries the paths of the gates that CONSUME the shipped artifact — `kanban-e2e/` and
 # `ops/sage-url-ownership-gate.sh` — so editing one of those gates runs the job that executes it
 # (one anchor, never a copied `changes:` list; ci-needs-coherence enforces the subset).
+#
+# DRAFT MRs SKIP this whole anchor — `sage-node`, `build`, `sage-bundle`, `install-smoke`, the five
+# `.artifact-gate` consumers, `kanban-e2e` and `sage-url-ownership` — UNLESS the MR carries the
+# `run-build` label. A draft is not a merge candidate: the musl `build` is the heaviest job (~9 min)
+# and the artifact it ships does not need to exist yet, so the whole build stage is capacity the
+# fleet can spend elsewhere. Draft is detected with `CI_MERGE_REQUEST_DRAFT` (GitLab >= 17.10; this
+# fleet's instance is 18.9.2) — NOT a title regex, which drifts with the `Draft:` / `[Draft]` /
+# `(Draft)` spellings GitLab accepts. The `run-build` label is the explicit "unless asked for":
+# `CI_MERGE_REQUEST_LABELS` is UNSET until the MR has its first label, so `!~ /(^|,)run-build(,|$)/`
+# is TRUE for an unlabelled draft (skip) and FALSE once `run-build` is added (build). This is the
+# single shared anchor, so `build` and every `needs: [build]` consumer are created or skipped
+# TOGETHER — no dangling `needs` (the #204 wall), which ci-needs-coherence also enforces.
+# `m8-evidence-drift` / `m8-evidence-staleness` deliberately do NOT use this anchor and keep running
+# on drafts: they are lightweight python, and their `needs: {build, optional: true}` already tolerates
+# the missing job, so a hand-edited evidence field is still caught on a draft.
 .release-inputs: &release-inputs
+  - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
+    when: never
   - if: '$CI_COMMIT_TAG'
   - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "sage-version.lock", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*"]
 
