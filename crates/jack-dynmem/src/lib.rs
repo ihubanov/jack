@@ -18,14 +18,22 @@
 //!
 //! The store is **embedding-agnostic**: callers pass vectors in, so the whole tier is unit-testable
 //! against fixture vectors with no network.
+//!
+//! [`debug`] is the tier's **observability** half (#225): a diagnostic sink that is a *file* from
+//! the start (never stdout/stderr — a ratatui TUI owns the terminal), gated by one flag, with the
+//! observed claude-local record shapes (`[thread] sid=/tid=`, `recalled:`, `sufficiency:`, `FOLD`).
 
 #![deny(missing_docs)]
 
+pub mod debug;
 pub mod embed;
 pub mod hybrid;
 pub mod vector;
 pub mod virtualize;
 
+pub use debug::{
+    emit, fold_line, recalled_line, sink, sink_from, sufficiency_line, thread_line, truthy, TAG,
+};
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use vector::{add_chunk, open_vector_store, search, size, Chunk, VectorStore};
