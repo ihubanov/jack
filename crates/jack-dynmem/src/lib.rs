@@ -22,12 +22,21 @@
 //! [`debug`] is the tier's **observability** half (#225): a diagnostic sink that is a *file* from
 //! the start (never stdout/stderr — a ratatui TUI owns the terminal), gated by one flag, with the
 //! observed claude-local record shapes (`[thread] sid=/tid=`, `recalled:`, `sufficiency:`, `FOLD`).
+//!
+//! [`thread`] is the **active-thread tier** (#221, flag `JACK_DYN_MEM_THREAD`, default **ON**): a
+//! cheap judge pins the user's own objective-defining turns **verbatim**, a second check supersedes
+//! completed ones, and the set — capped at [`thread::MAX_PINS`] — is injected **first** in the
+//! recalled-memory attachment. It differs from the reference in two ways that are in the contract
+//! from the first commit: pins are retired on a **topic switch or abandonment** (not only on
+//! same-topic completion), and the cap **evicts by relevance** — anchor the newest and most
+//! cue-relevant, drop the oldest untouched. Fail-open: an unreachable judge is a quiet no-op.
 
 #![deny(missing_docs)]
 
 pub mod debug;
 pub mod embed;
 pub mod hybrid;
+pub mod thread;
 pub mod vector;
 pub mod virtualize;
 
@@ -36,6 +45,11 @@ pub use debug::{
 };
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
+pub use thread::{
+    falsy, inject_pins_first, log_pins, rank_pins, thread_enabled, thread_enabled_from,
+    Objective, Pin, ThreadJudge, ThreadState, ThreadUpdate, UnreachableJudge, DEFAULT_STALE_TURNS,
+    MAX_PINS,
+};
 pub use vector::{add_chunk, open_vector_store, search, size, Chunk, VectorStore};
 pub use virtualize::{
     chunk_candidate, combine_recall, fold_history, last_user_text, recall_for_request, resolve_cue,

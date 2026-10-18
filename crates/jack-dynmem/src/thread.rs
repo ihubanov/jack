@@ -1,0 +1,701 @@
+//! The **active-thread tier** (#221) — the cheap judge that pins the user's *own* objective-defining
+//! turns, verbatim, and keeps only the **live** thread.
+//!
+//! A port of the operator's own `threadState.ts` (operator-authored, not vendor-forked, so the
+//! clean-room discipline is not engaged). The policy is expressed here as pure state, so the whole
+//! tier is unit-testable with no judge and no network; the live judge client and the fire-and-forget
+//! wiring are the next increment.
+//!
+//! # What the tier is
+//!
+//! Two judge checks guard a set of **pins**:
+//!
+//! 1. A cheap Y/N judge decides whether a user turn **defines the objective / referent** of the
+//!    session. When it does, the turn is pinned **verbatim** — nothing is generated, summarised or
+//!    paraphrased.
+//! 2. A second judge check **supersedes** a pin whose objective has since been completed, so the
+//!    set stays the *live* thread rather than a growing archive.
+//!
+//! Pins are injected **first** in the recalled-memory attachment, ahead of every recall tier, so the
+//! latest ask is never buried behind recalled memory. The set is capped at [`MAX_PINS`].
+//!
+//! # The defect this tier must not inherit
+//!
+//! The reference tier saturates at `MAX_PINS = 8` and retires a pin **only** when a new objective
+//! completes/replaces it *on the same topic*. A clean **topic switch** to unrelated work therefore
+//! cannot evict the old objectives: at the cap the tier injects a stack of stale objectives first
+//! and **dilutes the latest ask**. Two requirements are in the contract from the first commit:
+//!
+//! 1. **Retirement on topic switch or abandonment**, not only on completion-supersede —
+//!    [`ThreadState::observe_turn`] retires pins on a clean switch ([`Objective::topic_switch`]) and
+//!    any pin left untouched for [`ThreadState::stale_turns`].
+//! 2. **Relevance-ranked eviction at the cap** — when a new pin would exceed [`MAX_PINS`], the
+//!    newest and the most cue-relevant pins are anchored and the **oldest untouched** one is
+//!    dropped.
+//!
+//! # Off the turn path, judged at most once, fail-open
+//!
+//! [`ThreadState::observe_turn`] is a pure state transition that runs **fire-and-forget off the turn
+//! path**: it never returns an error and a judge that cannot be reached ([`ThreadJudge`] returns
+//! `None`) makes the tier a **quiet no-op**. Each turn is judged **at most once** per session, via
+//! the state's per-session seen-set, so a re-delivered or duplicated turn does not re-pin.
+
+use std::collections::HashSet;
+
+use crate::debug;
+use crate::hybrid::tokenize;
+use crate::virtualize::{combine_recall, RecallSource, RecalledItem};
+
+/// The cap on the live pin set (the operator's `MAX_PINS = 8`).
+pub const MAX_PINS: usize = 8;
+
+/// After this many turns without the objective being cued, a pin is **abandoned** and retired. The
+/// reference had no such rule; without it a dormant objective survives a topic switch and sits at
+/// the cap, which is the dilution defect. Jack-side default, deliberately conservative (a pin
+/// survives a handful of unrelated turns before it is dropped).
+pub const DEFAULT_STALE_TURNS: u64 = 6;
+
+/// The verdict of the cheap **objective judge** (check 1) for one user turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Objective {
+    /// The **topic key** this turn's objective is about (already normalized by the judge). Two pins
+    /// share a topic when they are about the same work; a pin whose topic differs from the live
+    /// turn's is the stale objective a clean switch must evict.
+    pub topic: String,
+    /// The judge's read that this turn is a **clean switch** to unrelated work — the case the
+    /// reference could not handle. When true, every pin whose topic is not this turn's topic is
+    /// retired, so the cap cannot hold a stack of old objectives.
+    pub topic_switch: bool,
+}
+
+/// Jack's own **judge client** seam for the active-thread tier. Both methods are **fail-open**:
+/// returning `None` (the judge is unreachable, timed out, or answered in a shape we cannot read)
+/// makes the tier a quiet no-op — never an error on the turn path.
+///
+/// The two checks mirror the two judge calls of the ported tier. A live implementation is a
+/// fire-and-forget client (the next increment); the tier itself only depends on this trait, so it is
+/// exercised here with [`UnreachableJudge`] and test doubles.
+pub trait ThreadJudge {
+    /// Check 1 — is this user turn **objective/referent-defining**? `None` means the judge could not
+    /// be reached (fail-open: nothing is pinned).
+    fn defines_objective(&self, turn_text: &str) -> Option<Objective>;
+
+    /// Check 2 — which existing pins does this objective **complete or supersede**? `None` means the
+    /// judge could not be reached (fail-open: no completion-supersede this turn; the pure
+    /// topic-switch / abandonment rules still apply).
+    fn supersedes(&self, turn_text: &str, existing: &[Pin]) -> Option<Vec<String>>;
+}
+
+/// A judge that is **never reachable** — every call returns `None`. This is the fail-open floor: a
+/// session with no judge configured behaves as if the tier were not there at all (no pins, no
+/// errors), which is exactly the "unreachable judge ⇒ quiet no-op" contract.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnreachableJudge;
+
+impl ThreadJudge for UnreachableJudge {
+    fn defines_objective(&self, _turn_text: &str) -> Option<Objective> {
+        None
+    }
+
+    fn supersedes(&self, _turn_text: &str, _existing: &[Pin]) -> Option<Vec<String>> {
+        None
+    }
+}
+
+/// One **verbatim** pin: the user's own objective-defining turn text, exactly as they wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    /// Stable id — the turn id (the dedupe and supersede key).
+    pub id: String,
+    /// The **verbatim** turn text. Never generated, summarised or paraphrased.
+    pub text: String,
+    /// The topic key this objective is about (from [`Objective::topic`]).
+    pub topic: String,
+    /// The turn at which the pin was inserted (the recency anchor for eviction).
+    pub turn: u64,
+    /// The last turn at which this pin's topic was cued (the relevance anchor for abandonment).
+    pub touched: u64,
+}
+
+impl Pin {
+    /// A recalled-memory item for this pin, ready to inject **first** in the attachment.
+    #[must_use]
+    pub fn as_recalled(&self) -> RecalledItem {
+        RecalledItem {
+            id: format!("pin:{}", self.id),
+            text: self.text.clone(),
+            source: RecallSource::Pin,
+        }
+    }
+}
+
+/// What one [`ThreadState::observe_turn`] did — the fire-and-forget result the caller may log. It is
+/// never an error: an unreachable judge is [`ThreadUpdate::Noop`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadUpdate {
+    /// Nothing changed (tier disabled, turn already judged, judge unreachable, or not an objective).
+    Noop,
+    /// A new objective was pinned, and these pins were retired in the same turn.
+    Pinned {
+        /// The verbatim pin that was added.
+        pin: Pin,
+        /// Pins retired this turn (supersede, topic switch, abandonment, or cap eviction).
+        retired: Vec<Pin>,
+    },
+}
+
+impl ThreadUpdate {
+    /// The retired pins, empty for [`ThreadUpdate::Noop`].
+    #[must_use]
+    pub fn retired(&self) -> &[Pin] {
+        match self {
+            ThreadUpdate::Noop => &[],
+            ThreadUpdate::Pinned { retired, .. } => retired,
+        }
+    }
+}
+
+/// Is `value` an explicit **falsy** value — `{0,false,no,off}` (case-insensitive, trimmed)? Absent,
+/// empty and anything unrecognized are **not** falsy, because [`ThreadState::enabled`] is default
+/// **ON**.
+#[must_use]
+pub fn falsy(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+/// Resolve the tier switch through a caller-supplied key getter — the pure core of [`thread_enabled`].
+///
+/// **Default ON:** an absent or empty value enables the tier; only an explicit falsy value disables
+/// it. This is the one dynmem switch that is on by default.
+#[must_use]
+pub fn thread_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
+    match get(jack_config::DYN_MEM_THREAD_KEYS) {
+        Some(v) if !v.trim().is_empty() => !falsy(Some(v.as_str())),
+        _ => true,
+    }
+}
+
+/// Resolve the active-thread tier switch from the process environment (default ON).
+#[must_use]
+pub fn thread_enabled() -> bool {
+    thread_enabled_from(jack_config::env_first_set)
+}
+
+/// The per-thread **active-thread tier state**: the live pin set, the cap, the abandonment window,
+/// and the per-session **seen-set** that makes each turn judged at most once.
+///
+/// The pin set is designed to live **with the fold state** (the caller holds one `ThreadState` per
+/// thread beside its fold cache); this type carries no session identity of its own.
+#[derive(Debug, Clone)]
+pub struct ThreadState {
+    enabled: bool,
+    max_pins: usize,
+    stale_turns: u64,
+    pins: Vec<Pin>,
+    seen: HashSet<String>,
+    turn: u64,
+}
+
+impl Default for ThreadState {
+    fn default() -> Self {
+        Self::new(thread_enabled())
+    }
+}
+
+impl ThreadState {
+    /// A state with the given switch, the operator's [`MAX_PINS`] cap and the default abandonment
+    /// window.
+    #[must_use]
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            max_pins: MAX_PINS,
+            stale_turns: DEFAULT_STALE_TURNS,
+            pins: Vec::new(),
+            seen: HashSet::new(),
+            turn: 0,
+        }
+    }
+
+    /// Override the cap (tests, and a future operator knob).
+    #[must_use]
+    pub fn with_max_pins(mut self, max_pins: usize) -> Self {
+        self.max_pins = max_pins;
+        self
+    }
+
+    /// Override the abandonment window, in turns.
+    #[must_use]
+    pub fn with_stale_turns(mut self, stale_turns: u64) -> Self {
+        self.stale_turns = stale_turns;
+        self
+    }
+
+    /// Is the tier on?
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The cap on the live pin set.
+    #[must_use]
+    pub fn max_pins(&self) -> usize {
+        self.max_pins
+    }
+
+    /// The abandonment window, in turns.
+    #[must_use]
+    pub fn stale_turns(&self) -> u64 {
+        self.stale_turns
+    }
+
+    /// The live pins, newest first.
+    #[must_use]
+    pub fn pins(&self) -> &[Pin] {
+        &self.pins
+    }
+
+    /// Has this turn already been judged this session?
+    #[must_use]
+    pub fn seen(&self, turn_id: &str) -> bool {
+        self.seen.contains(turn_id)
+    }
+
+    /// The number of turns observed so far.
+    #[must_use]
+    pub fn turns(&self) -> u64 {
+        self.turn
+    }
+
+    /// Judge one user turn and update the live pin set. Pure, never errors, and **judged at most
+    /// once** per session: a `turn_id` already seen returns [`ThreadUpdate::Noop`] without calling
+    /// the judge. An unreachable judge (either check returns `None`) is fail-open — nothing pinned,
+    /// nothing retired.
+    ///
+    /// The lifecycle applied to an objective turn:
+    /// 1. touch pins whose topic is cued by this turn (relevance + abandonment recency);
+    /// 2. **completion-supersede** — retire the pins check 2 names;
+    /// 3. **topic switch** — retire every pin whose topic is not this turn's;
+    /// 4. **abandonment** — retire every pin untouched for `stale_turns`;
+    /// 5. pin the verbatim text, then **evict by relevance** down to the cap.
+    pub fn observe_turn(
+        &mut self,
+        turn_id: &str,
+        turn_text: &str,
+        judge: &dyn ThreadJudge,
+    ) -> ThreadUpdate {
+        self.turn = self.turn.saturating_add(1);
+        if !self.enabled {
+            return ThreadUpdate::Noop;
+        }
+        // Judged at most once per session — the seen-set is the guard.
+        if !self.seen.insert(turn_id.to_string()) {
+            return ThreadUpdate::Noop;
+        }
+        let Some(obj) = judge.defines_objective(turn_text) else {
+            return ThreadUpdate::Noop; // fail-open: unreachable judge
+        };
+
+        self.touch(turn_text);
+
+        let mut retired: Vec<Pin> = Vec::new();
+        // 2. completion-supersede (judge check 2; fail-open `None` = no supersede this turn).
+        if let Some(ids) = judge.supersedes(turn_text, &self.pins) {
+            let (dead, live): (Vec<Pin>, Vec<Pin>) =
+                std::mem::take(&mut self.pins).into_iter().partition(|p| ids.contains(&p.id));
+            retired.extend(dead);
+            self.pins = live;
+        }
+        // 3. topic switch: retire the unrelated objectives the reference could not evict.
+        if obj.topic_switch {
+            let (dead, live): (Vec<Pin>, Vec<Pin>) = std::mem::take(&mut self.pins)
+                .into_iter()
+                .partition(|p| p.topic != obj.topic);
+            retired.extend(dead);
+            self.pins = live;
+        }
+        // 4. abandonment: untouched beyond the window.
+        let now = self.turn;
+        let stale = self.stale_turns;
+        let (dead, live): (Vec<Pin>, Vec<Pin>) = std::mem::take(&mut self.pins)
+            .into_iter()
+            .partition(|p| now.saturating_sub(p.touched) >= stale);
+        retired.extend(dead);
+        self.pins = live;
+
+        // 5. pin verbatim, then evict down to the cap.
+        let pin = Pin {
+            id: turn_id.to_string(),
+            text: turn_text.to_string(), // VERBATIM — nothing generated
+            topic: obj.topic,
+            turn: now,
+            touched: now,
+        };
+        self.pins.push(pin.clone());
+        while self.pins.len() > self.max_pins {
+            if let Some(victim) = self.evict_one(turn_text) {
+                retired.push(victim);
+            } else {
+                break;
+            }
+        }
+
+        ThreadUpdate::Pinned { pin, retired }
+    }
+
+    /// Update `touched` for every pin whose topic shares a token with the cue — the relevance
+    /// recency that keeps a still-live objective from being abandoned.
+    fn touch(&mut self, cue: &str) {
+        let cue_tokens = tokenize(cue);
+        if cue_tokens.is_empty() {
+            return;
+        }
+        let now = self.turn;
+        for p in &mut self.pins {
+            if overlaps(&p.topic, &cue_tokens) || overlaps(&p.text, &cue_tokens) {
+                p.touched = now;
+            }
+        }
+    }
+
+    /// Remove and return the pin to drop at the cap: the **oldest untouched** one, ranking the
+    /// newest and the most cue-relevant pins first. The pin just inserted this turn is never the
+    /// victim. Returns `None` only if every pin is the just-inserted one.
+    fn evict_one(&mut self, cue: &str) -> Option<Pin> {
+        let cue_tokens = tokenize(cue);
+        let newest = self.turn;
+        let mut victim: Option<usize> = None;
+        let mut best: Option<(usize, u64, u64)> = None; // (relevance, touched, turn): lower = evict
+        for (i, p) in self.pins.iter().enumerate() {
+            if p.turn == newest {
+                continue;
+            }
+            let rel = relevance(&p.topic, &cue_tokens);
+            let key = (rel, p.touched, p.turn);
+            if best.is_none_or(|b| key < b) {
+                best = Some(key);
+                victim = Some(i);
+            }
+        }
+        victim.map(|i| self.pins.remove(i))
+    }
+}
+
+/// How many of `tokens` appear in `text` (the relevance count used for eviction and touching).
+fn relevance(text: &str, tokens: &[String]) -> usize {
+    if tokens.is_empty() {
+        return 0;
+    }
+    let have = tokenize(text);
+    tokens.iter().filter(|t| have.contains(*t)).count()
+}
+
+/// Does `text` share any token with `tokens`?
+fn overlaps(text: &str, tokens: &[String]) -> bool {
+    relevance(text, tokens) > 0
+}
+
+/// Rank the pins for injection: **most cue-relevant first, then newest first**. This anchors the
+/// latest ask at the head of the attachment even when the set is full.
+#[must_use]
+pub fn rank_pins(pins: &[Pin], cue: &str) -> Vec<Pin> {
+    let cue_tokens = tokenize(cue);
+    let mut ranked = pins.to_vec();
+    ranked.sort_by(|a, b| {
+        relevance(&b.topic, &cue_tokens)
+            .cmp(&relevance(&a.topic, &cue_tokens))
+            .then(b.turn.cmp(&a.turn))
+    });
+    ranked
+}
+
+/// Build the recalled-memory attachment with the **pins first**, ahead of every recall tier. Pins
+/// are ranked ([`rank_pins`]) and de-duplicated against the recall (by id) by [`combine_recall`],
+/// and the whole list stops at `cap`. `cap == 0` injects nothing.
+#[must_use]
+pub fn inject_pins_first(
+    cue: &str,
+    pins: &[Pin],
+    recalled: &[RecalledItem],
+    cap: usize,
+) -> Vec<RecalledItem> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let pin_items: Vec<RecalledItem> = rank_pins(pins, cue).iter().map(Pin::as_recalled).collect();
+    combine_recall(&pin_items, recalled, cap)
+}
+
+/// Emit the pin **count and every pin's text together** under the one debug gate (#225). claude-local
+/// gated the count and the text on two different flags, so a session could log `pins=8` while the
+/// contents stayed dark — a diluted, stale set looked healthy. Here both ride the same sink, so the
+/// dilution is legible from the log.
+pub fn log_pins(sink: Option<&std::path::Path>, sid: &str, tid: &str, pins: &[Pin]) {
+    let mut body = format!("pins: n={}", pins.len());
+    for p in pins {
+        // The verbatim text, quoted so a multi-word objective stays one record.
+        body.push_str(&format!(" [{}]=\"{}\"", p.topic, p.text));
+    }
+    debug::emit(sink, &debug::thread_line(sid, tid, &body));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtualize::RecallSource;
+
+    /// A scripted judge: check 1 answers from a table keyed by turn text; check 2 names pin ids.
+    struct Scripted {
+        objectives: Vec<(String, Objective)>,
+        supersedes: Vec<(String, Vec<String>)>,
+        reachable: bool,
+    }
+
+    impl Scripted {
+        fn new(objectives: &[(&str, &str, bool)]) -> Self {
+            Self {
+                objectives: objectives
+                    .iter()
+                    .map(|(t, topic, sw)| {
+                        (
+                            (*t).into(),
+                            Objective {
+                                topic: (*topic).into(),
+                                topic_switch: *sw,
+                            },
+                        )
+                    })
+                    .collect(),
+                supersedes: Vec::new(),
+                reachable: true,
+            }
+        }
+    }
+
+    impl ThreadJudge for Scripted {
+        fn defines_objective(&self, turn_text: &str) -> Option<Objective> {
+            if !self.reachable {
+                return None;
+            }
+            self.objectives
+                .iter()
+                .find(|(t, _)| t == turn_text)
+                .map(|(_, o)| o.clone())
+        }
+        fn supersedes(&self, turn_text: &str, _existing: &[Pin]) -> Option<Vec<String>> {
+            if !self.reachable {
+                return None;
+            }
+            Some(
+                self.supersedes
+                    .iter()
+                    .find(|(t, _)| t == turn_text)
+                    .map(|(_, ids)| ids.clone())
+                    .unwrap_or_default(),
+            )
+        }
+    }
+
+    #[test]
+    fn flag_is_default_on_and_only_explicit_falsy_turns_it_off() {
+        assert!(thread_enabled_from(|_| None));
+        assert!(thread_enabled_from(|_| Some(String::new())));
+        assert!(thread_enabled_from(|_| Some("yes".into())));
+        assert!(thread_enabled_from(|_| Some("whatever".into())));
+        for v in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(!thread_enabled_from(|_| Some(v.into())), "{v:?} turns it off");
+        }
+    }
+
+    #[test]
+    fn unreachable_judge_is_a_quiet_noop() {
+        let judge = UnreachableJudge;
+        let mut st = ThreadState::new(true);
+        let up = st.observe_turn("t1", "build the table please", &judge);
+        assert_eq!(up, ThreadUpdate::Noop);
+        assert!(st.pins().is_empty(), "no pins, no error, fail-open");
+    }
+
+    #[test]
+    fn disabled_tier_never_calls_the_judge_or_pins() {
+        let judge = Scripted::new(&[("do X", "x", false)]);
+        let mut st = ThreadState::new(false);
+        assert_eq!(st.observe_turn("t1", "do X", &judge), ThreadUpdate::Noop);
+        assert!(st.pins().is_empty());
+        // and the turn was not even recorded as seen
+        assert!(!st.seen("t1"));
+    }
+
+    #[test]
+    fn a_pin_is_verbatim() {
+        let judge = Scripted::new(&[("  Please build the  WIDGET table  ", "widget", false)]);
+        let mut st = ThreadState::new(true);
+        let up = st.observe_turn("t1", "  Please build the  WIDGET table  ", &judge);
+        let ThreadUpdate::Pinned { pin, .. } = up else {
+            panic!("expected a pin");
+        };
+        assert_eq!(pin.text, "  Please build the  WIDGET table  ", "verbatim, nothing generated");
+        assert_eq!(pin.id, "t1");
+    }
+
+    #[test]
+    fn each_turn_is_judged_at_most_once_per_session() {
+        let judge = Scripted::new(&[("do X", "x", false)]);
+        let mut st = ThreadState::new(true);
+        assert!(matches!(st.observe_turn("t1", "do X", &judge), ThreadUpdate::Pinned { .. }));
+        // The same turn id re-delivered must not re-pin.
+        assert_eq!(st.observe_turn("t1", "do X", &judge), ThreadUpdate::Noop);
+        assert_eq!(st.pins().len(), 1);
+    }
+
+    #[test]
+    fn completion_supersede_retires_the_named_pin() {
+        let mut judge = Scripted::new(&[("start A", "a", false), ("A is done", "a", false)]);
+        judge.supersedes.push(("A is done".into(), vec!["t1".into()]));
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "start A", &judge);
+        let up = st.observe_turn("t2", "A is done", &judge);
+        assert_eq!(up.retired().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["t1"]);
+        assert_eq!(st.pins().len(), 1);
+        assert_eq!(st.pins()[0].id, "t2");
+    }
+
+    #[test]
+    fn topic_switch_retires_unrelated_objectives() {
+        // The defect: without this, "start A" survives and dilutes "build B".
+        let judge = Scripted::new(&[("start A", "a", false), ("now build B", "b", true)]);
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "start A", &judge);
+        let up = st.observe_turn("t2", "now build B", &judge);
+        assert_eq!(up.retired().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["t1"]);
+        assert_eq!(st.pins().len(), 1, "the stale objective is evicted on the switch");
+        assert_eq!(st.pins()[0].topic, "b");
+    }
+
+    #[test]
+    fn abandonment_retires_a_pin_left_untouched() {
+        // Distinct, non-overlapping cues so the abandonment window is actually reached.
+        let judge = Scripted::new(&[
+            ("alpha task", "alpha", false),
+            ("beta work", "beta", false),
+            ("gamma plan", "gamma", false),
+        ]);
+        let mut st = ThreadState::new(true).with_stale_turns(2);
+        st.observe_turn("t1", "alpha task", &judge);
+        st.observe_turn("t2", "beta work", &judge);
+        let up = st.observe_turn("t3", "gamma plan", &judge);
+        assert!(
+            up.retired().iter().any(|p| p.id == "t1"),
+            "t1 abandoned: {:?}",
+            up.retired()
+        );
+        assert!(!st.pins().iter().any(|p| p.id == "t1"));
+    }
+
+    #[test]
+    fn cap_evicts_the_oldest_untouched_and_anchors_the_newest() {
+        let mut st = ThreadState::new(true).with_max_pins(3);
+        // Pin three distinct objectives with no topic overlap.
+        let judge = Scripted::new(&[
+            ("objective one", "one", false),
+            ("objective two", "two", false),
+            ("objective three", "three", false),
+            ("objective four", "four", false),
+        ]);
+        st.observe_turn("t1", "objective one", &judge);
+        st.observe_turn("t2", "objective two", &judge);
+        st.observe_turn("t3", "objective three", &judge);
+        let up = st.observe_turn("t4", "objective four", &judge);
+        assert_eq!(st.pins().len(), 3, "capped");
+        assert!(st.pins().iter().any(|p| p.id == "t4"), "the newest is anchored");
+        assert!(up.retired().iter().any(|p| p.id == "t1"), "the oldest untouched is dropped");
+        assert!(!st.pins().iter().any(|p| p.id == "t1"));
+    }
+
+    #[test]
+    fn cap_keeps_the_cue_relevant_pin_over_an_irrelevant_older_one() {
+        let mut st = ThreadState::new(true).with_max_pins(2);
+        let judge = Scripted::new(&[
+            ("work on alpha system", "alpha", false),
+            ("work on beta system", "beta", false),
+            // New turn cued to alpha: alpha must be anchored, beta evicted.
+            ("alpha system again please", "alpha", false),
+        ]);
+        st.observe_turn("t1", "work on alpha system", &judge);
+        st.observe_turn("t2", "work on beta system", &judge);
+        st.observe_turn("t3", "alpha system again please", &judge);
+        assert_eq!(st.pins().len(), 2);
+        assert!(st.pins().iter().any(|p| p.id == "t1"), "cue-relevant alpha anchored");
+        assert!(st.pins().iter().any(|p| p.id == "t3"));
+        assert!(!st.pins().iter().any(|p| p.id == "t2"), "irrelevant beta evicted");
+    }
+
+    #[test]
+    fn pins_are_injected_first_ahead_of_recall() {
+        let judge = Scripted::new(&[("build the widget", "widget", false)]);
+        let mut st = ThreadState::new(true);
+        st.observe_turn("t1", "build the widget", &judge);
+        let recalled = vec![
+            RecalledItem {
+                id: "d1".into(),
+                text: "a decision".into(),
+                source: RecallSource::Decision,
+            },
+            RecalledItem {
+                id: "x1".into(),
+                text: "a transcript".into(),
+                source: RecallSource::Transcript,
+            },
+        ];
+        let out = inject_pins_first("build the widget", st.pins(), &recalled, 8);
+        assert_eq!(out[0].source, RecallSource::Pin, "the pin is first: {out:?}");
+        assert_eq!(out[0].text, "build the widget");
+        // recall follows, order preserved
+        assert_eq!(out[1].id, "d1");
+        assert_eq!(out[2].id, "x1");
+    }
+
+    #[test]
+    fn inject_first_zero_cap_is_empty_and_no_pins_passes_recall_through() {
+        let recalled = vec![RecalledItem {
+            id: "d1".into(),
+            text: "a".into(),
+            source: RecallSource::Decision,
+        }];
+        assert!(inject_pins_first("cue", &[], &recalled, 0).is_empty());
+        let out = inject_pins_first("cue", &[], &recalled, 8);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "d1");
+    }
+
+    #[test]
+    fn log_pins_writes_count_and_text_under_one_gate() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "jack-dynmem-thread-{}-{:?}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d.log");
+        let pins = vec![Pin {
+            id: "t1".into(),
+            text: "build the widget".into(),
+            topic: "widget".into(),
+            turn: 1,
+            touched: 1,
+        }];
+        log_pins(Some(&path), "s1", "x", &pins);
+        let body = std::fs::read_to_string(&path).unwrap();
+        // One line, one gate: BOTH the count and the text are present.
+        assert!(body.contains("n=1"), "count logged: {body:?}");
+        assert!(body.contains("\"build the widget\""), "text logged: {body:?}");
+        assert!(body.starts_with("[thread] sid=s1 tid=x "), "thread-line shape: {body:?}");
+        // No sink => no I/O, no panic.
+        log_pins(None, "s1", "x", &pins);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

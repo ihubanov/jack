@@ -56,6 +56,9 @@ pub enum RecallSource {
     Decision,
     /// Tier A — a transcript slice (`vec://transcript`).
     Transcript,
+    /// The **active-thread tier** (#221) — the user's own objective-defining turns, injected
+    /// **first**, ahead of every recall tier, so the live thread is never diluted by stale memory.
+    Pin,
 }
 
 /// One piece of recalled memory to inject as a synthetic attachment before the tail.

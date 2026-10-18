@@ -164,6 +164,12 @@ pub const DYN_MEM_DEBUG_KEYS: &[&str] = &["JACK_DYN_MEM_DEBUG"];
 /// a non-empty path, diagnostics are **appended** to it through the sink's own handle and
 /// stdout/stderr are never written (the TUI-immune property). Jack's own name (#153 class 2).
 pub const DYN_MEM_DEBUG_FILE_KEYS: &[&str] = &["JACK_DYN_MEM_DEBUG_FILE"];
+/// The env name for the **active-thread tier switch** (#221): `JACK_DYN_MEM_THREAD`. Jack's own
+/// name (#153 class 2). Unlike every other dynmem switch this one is **default ON**: absent counts
+/// as enabled, and only an explicit falsy value (`0`/`false`/`no`/`off`, case-insensitive) turns it
+/// off. An empty value is treated as unset (still on). The tier is **fail-open** — with no
+/// reachable judge it is a quiet no-op, never an error on the turn path.
+pub const DYN_MEM_THREAD_KEYS: &[&str] = &["JACK_DYN_MEM_THREAD"];
 
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
