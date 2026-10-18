@@ -1565,7 +1565,10 @@ fn gate18_a_continued_session_renders_its_history() {
 #[test]
 fn gate31_a_resumed_session_renders_its_history() {
     let _serial = pty_lock();
-    let home = temp_home();
+    // A DEDICATED home: `temp_home()` is keyed by process id and SHARED across tests, so gate18's
+    // session would sit beside this one and `sole_session_id` could resume the wrong id.
+    let home = std::env::temp_dir().join(format!("jack-tui-pty-resume-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("scratch home (gate31)");
     let base = serve_sse("PRIORREPLY_ZZZ");
     // Turn 1: create the session and let it persist to `home`.
     {
