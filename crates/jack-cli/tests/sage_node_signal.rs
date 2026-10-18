@@ -121,6 +121,10 @@ fn alive(pid: u64) -> bool {
 }
 
 /// Poll until `pid` is gone, or the deadline passes. Returns whether it is gone.
+///
+/// Only correct for a pid that is NOT our `Child` (e.g. the node, whose real parent is jack): an
+/// exited-but-UNREAPED child is a zombie that still owns a `/proc/<pid>` entry, so this would call
+/// it alive for the whole window. Use [`wait_child_exit`] to test a direct child's exit.
 fn wait_gone(pid: u64, secs: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
@@ -130,6 +134,24 @@ fn wait_gone(pid: u64, secs: u64) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     !alive(pid)
+}
+
+/// Wait for a direct `Child` to EXIT, REAPING it via `try_wait`, up to `secs`. Returns whether it
+/// exited.
+///
+/// [`wait_gone`] cannot be used for this: a child that exited but has not been reaped is a zombie
+/// that still has a `/proc/<pid>` entry, so it would read as "alive" for the entire deadline —
+/// failing the test against a jack that exited perfectly. `try_wait` reaps on exit, so a `false`
+/// here means jack genuinely did not exit.
+fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    matches!(child.try_wait(), Ok(Some(_)))
 }
 
 fn signal(pid: u64, sig: libc::c_int) {
@@ -149,8 +171,24 @@ fn sigterm_runs_the_teardown() {
     assert!(alive(node_pid), "precondition: the node should be running");
 
     signal(jack_pid, libc::SIGTERM);
-    assert!(wait_gone(jack_pid, 8), "jack did not exit on SIGTERM");
-    let _ = child.wait();
+    if !wait_child_exit(&mut child, 8) {
+        // Distinguish "did not exit" from "exited but unreaped": report jack's process state and
+        // whether the node + sentinel survived — BEFORE reaping, or the state would be moot.
+        let status =
+            std::fs::read_to_string(format!("/proc/{jack_pid}/status")).unwrap_or_default();
+        let state = status
+            .lines()
+            .find(|l| l.starts_with("State:"))
+            .unwrap_or("State: (no /proc entry)");
+        let node_alive = alive(node_pid);
+        let sentinel_left = sentinel(&dir).exists();
+        // Reap before failing so no `Child` is dropped unwaited (clippy::zombie_processes).
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "jack did not exit on SIGTERM ({state}; node alive={node_alive}; sentinel={sentinel_left})"
+        );
+    }
 
     assert!(
         wait_gone(node_pid, 5),
@@ -174,8 +212,7 @@ fn sigkill_still_kills_the_node() {
 
     // SIGKILL runs NO handler: only PR_SET_PDEATHSIG on the node can save us.
     signal(jack_pid, libc::SIGKILL);
-    let _ = child.wait();
-    assert!(wait_gone(jack_pid, 5), "jack did not die on SIGKILL");
+    assert!(wait_child_exit(&mut child, 5), "jack did not die on SIGKILL");
 
     assert!(
         wait_gone(node_pid, 8),
