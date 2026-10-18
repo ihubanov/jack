@@ -454,6 +454,9 @@ pub async fn run_interactive(
     // #220: the lead is the session's MAIN thread; the fold's per-thread caches key to it. The one
     // `Agent` is reused across turns, so the stable prefix survives between folds within a session.
     agent_config.session_id = Some(plan.id.clone());
+    // #220 slice 4: session-scoped recall by default (two sessions in one cwd/store never recall
+    // each other); `JACK_DYNMEM_SCOPE=project` opts back into whole-cwd recall.
+    agent_config.dynmem_scope = jack_core::dynmem::scope_mode_from_env();
     // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
     // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
     // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).

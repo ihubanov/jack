@@ -79,6 +79,13 @@ pub struct AgentConfig {
     /// folds and never touches the main thread's caches — [`jack_dynmem::ThreadKey::is_main`] is
     /// the guard, so a sub-agent can never pin its task prompt as the user's or clobber the cache.
     pub agent_id: Option<String>,
+    /// The **recall scope** the dynmem fold reads under (#220 slice 4; ledger #228 row 21, the read
+    /// half). [`crate::dynmem::ScopeMode::Session`] (the default) restricts recall to this session's
+    /// chunks (plus live ids), so two sessions sharing one cwd/store never recall each other;
+    /// [`crate::dynmem::ScopeMode::Project`] is the deployment opt-out that recalls the whole store.
+    /// The CLI sets this from `JACK_DYNMEM_SCOPE`. Only a main thread reaches recall, so the scope
+    /// can never be driven by a sub-agent (invariant 1).
+    pub dynmem_scope: crate::dynmem::ScopeMode,
 }
 
 impl Default for AgentConfig {
@@ -92,6 +99,7 @@ impl Default for AgentConfig {
             effort: None,
             session_id: None,
             agent_id: None,
+            dynmem_scope: crate::dynmem::ScopeMode::Session,
         }
     }
 }
@@ -536,9 +544,22 @@ impl Agent {
     /// recalls what it just wrote — without it, recall would only ever see the file as it was at
     /// startup and the fold could never engage.
     pub fn with_dynmem_store(mut self, store: crate::dynmem::DynmemStore) -> Self {
-        self.recall = Some(store.recall_deps());
+        self.recall = Some(store.recall_deps(self.recall_scope()));
         self.sink = Some(store);
         self
+    }
+
+    /// #220 slice 4: the recall scope for this agent's fold — session-scoped (the default) when a
+    /// session id is configured, else project scope. Only a main thread reaches recall
+    /// ([`Self::main_thread`]), so a session-scoped recall can never be driven by a sub-agent.
+    fn recall_scope(&self) -> crate::dynmem::RecallScope {
+        match (self.config.dynmem_scope, self.config.session_id.as_deref()) {
+            (crate::dynmem::ScopeMode::Session, Some(session)) => {
+                crate::dynmem::RecallScope::session(session)
+            }
+            // The project opt-out — or no session id to scope by (the fold is inert then anyway).
+            _ => crate::dynmem::RecallScope::project(),
+        }
     }
 
     /// Advertise `tools` to the model and run them through `runner`.
@@ -1998,6 +2019,106 @@ mod tests {
         assert!(
             !dir.join("dynmem").join("chunks.jsonl").exists(),
             "no store file may be created by a non-main thread"
+        );
+    }
+
+    /// #220 slice 4 (ledger #228 row 21, the READ half) — THE acceptance artifact: two sessions
+    /// sharing one cwd and one store never recall each other's chunks.
+    ///
+    /// Session B seeds a secret turn into the shared store; session A then folds on a history whose
+    /// cue lexically matches BOTH sessions' chunks. The folded attachment is produced through the
+    /// REAL `StoreRecall` filter (`search_scoped` + `RecallScope::session`) — not a mock — so it
+    /// must carry A's chunk and NEVER B's. The project-scope control proves the same store DOES hold
+    /// B's chunk, so the exclusion is the scope, not an empty store.
+    #[tokio::test]
+    async fn two_sessions_in_one_cwd_never_recall_each_others_chunks() {
+        let dir = tmp_store_dir("scope-sessions");
+        let store = crate::dynmem::DynmemStore::open(&dir);
+
+        // Session B writes a secret turn into the SAME store (shared cwd / one store dir).
+        store.record(
+            "sess-scope-B",
+            "sess-scope-B:u0",
+            "the passphrase ORANGES42 belongs to session B",
+        );
+
+        // Session A folds on a history past the budget; A's own turn carries the cue, so a correct
+        // (session-scoped) recall returns A's chunk and never B's.
+        const TURNS: u32 = 48;
+        let big = "x".repeat(2_400); // ~600 estimated tokens per tool result
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for turn in 0..TURNS {
+            provider = provider.with_script(vec![
+                Event::ToolCallDelta {
+                    id: format!("c{turn}"),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]);
+        }
+        let provider = SharedStub::new(provider);
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: TURNS,
+                session_id: Some("sess-scope-A".into()),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning(big)),
+        )
+        // The REAL write seam + the REAL scoped recall source over one shared store.
+        .with_dynmem_store(store.clone());
+
+        agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "recall ORANGES42 across sessions".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        // Find the folded request and read its recalled-memory attachment.
+        let requests = provider.requests();
+        let attachment = requests
+            .iter()
+            .find_map(|req| {
+                req.messages.first().and_then(|m| {
+                    m.content.iter().find_map(|b| match b {
+                        ContentBlock::Text { text } if text.contains("<recalled-memory>") => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                })
+            })
+            .expect("the fold must engage on this long history");
+
+        assert!(
+            attachment.contains("ORANGES42"),
+            "session A's own chunk must be recalled: {attachment}"
+        );
+        assert!(
+            !attachment.contains("belongs to session B"),
+            "session A must NEVER recall session B's chunk: {attachment}"
+        );
+
+        // Control: the same store under PROJECT scope DOES hold B's chunk — so A's exclusion above
+        // is the session scope, not an empty store.
+        let project = store.recall_deps(crate::dynmem::RecallScope::project());
+        let hits = project.search_transcript(None, "ORANGES42", 10);
+        assert!(
+            hits.iter().any(|h| h.text.contains("belongs to session B")),
+            "project scope sees the whole store (B's chunk present): {hits:?}"
         );
     }
 

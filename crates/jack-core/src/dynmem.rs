@@ -1,12 +1,13 @@
-//! The dynmem fold's **live wiring** — the request-side recall source (slice 2) and the
-//! store-**write** seam (slice 3, #235).
+//! The dynmem fold's **live wiring** — the request-side recall source (slice 2), the store-**write**
+//! seam (slice 3, #235), and the read-side **recall scope** (slice 4).
 //!
 //! Slice 1 (`jack-dynmem::virtualize`) is the pure policy: split the history, keep a bounded tail,
 //! reuse a stable prefix, and resolve the cue so a fold cannot destroy its own cue. Slice 2 wired
 //! the request-side **recall source**: a [`RecallDeps`] over the on-disk transcript store the
-//! storage half already ships (`jack_dynmem::vector`). This slice adds the **writer** that populates
-//! that store ([#235]): the fold was wired but nothing filled the store, so recall was empty
-//! end-to-end and the fold never engaged.
+//! storage half already ships (`jack_dynmem::vector`). Slice 3 added the **writer** that populates
+//! that store ([#235]). This slice scopes the **read**: recall draws candidates only from *this
+//! session's* chunks (plus any live ids), so two sessions sharing one cwd and one store never recall
+//! each other (ledger #228 row 21, the read half).
 //!
 //! # One store, shared
 //!
@@ -14,15 +15,27 @@
 //! so a reader that saw the file only at startup would recall nothing and the fold would stay off.
 //! [`DynmemStore`] is therefore a single handle over one [`VectorStore`], shared (behind a lock)
 //! between the writer ([`DynmemStore::record`]) and the reader ([`DynmemStore::recall_deps`]);
-//! [`crate::Agent::with_dynmem_store`] arms both at once.
+//! [`crate::Agent::with_dynmem_store`] arms both at once. Because the store is per **cwd**
+//! (`<config_home>/dynmem`), a shared-cwd deployment keeps several sessions in it — so the reader
+//! must scope, not see everything.
+//!
+//! # Scoping, without losing the corpus
+//!
+//! [`RecallScope`] is the candidate filter: [`ScopeMode::Session`] (the default) admits a chunk only
+//! when its `sessionId` tag matches the reader's session, or its id is a "live id" the caller pinned.
+//! [`ScopeMode::Project`] (the `JACK_DYNMEM_SCOPE=project` opt-out) admits the whole store. The
+//! filter is applied at the **ranking** seam ([`jack_dynmem::search_scoped`]) so the BM25 corpus
+//! statistics — IDF, `avgdl` — stay store-wide; a session-filtered corpus must never compute
+//! degenerate IDF. Scoping is reachable only from the main thread ([`crate::Agent`] returns early
+//! for a non-main thread), so it never has to key on a sub-agent's behalf (invariant 1).
 //!
 //! # Fail-open, by construction
 //!
 //! The fold only replaces the evicted `older` history when recall returns a non-empty attachment
-//! (invariant 3). An empty store, an absent store directory, or an empty cue therefore leaves the
-//! request **byte-identical to today** — the fold simply does not engage. The write seam is
-//! likewise fail-open: a write error is swallowed and never fails the turn. This mirrors
-//! [`jack_dynmem::recall_for_request`]'s contract; nothing here errors.
+//! (invariant 3). An empty store, an absent store directory, an empty cue, or a scope that admits
+//! nothing therefore leaves the request **byte-identical to today** — the fold simply does not
+//! engage. The write seam is likewise fail-open: a write error is swallowed and never fails the
+//! turn. This mirrors [`jack_dynmem::recall_for_request`]'s contract; nothing here errors.
 //!
 //! # The embedding tier
 //!
@@ -33,33 +46,149 @@
 //!
 //! [#235]: https://example.invalid/jack/-/issues/235
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{
-    add_chunk, chunk_candidate, open_vector_store, search, Chunk, RecallDeps, RecallSource,
+    add_chunk, chunk_candidate, open_vector_store, search_scoped, Chunk, RecallDeps, RecallSource,
     RecalledItem, VectorStore,
 };
 
-/// A [`RecallDeps`] backed by the on-disk transcript store, using the sparse ranking path.
+/// The **recall scope** a reader may draw candidates from (#220 slice 4; ledger #228 row 21, the
+/// read-scoping half). Two sessions sharing one cwd and one store must never recall each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeMode {
+    /// Only the current session's chunks (its `sessionId` tag) plus any live ids — the **default**.
+    #[default]
+    Session,
+    /// The whole store (project / cwd scope): the deployment opt-out.
+    Project,
+}
+
+impl ScopeMode {
+    /// Parse a configured scope value: `"project"` selects [`ScopeMode::Project`]; anything else
+    /// (including absent/empty) keeps the session-scoped default. Case-insensitive and trimmed.
+    #[must_use]
+    pub fn from_config(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("project") => Self::Project,
+            _ => Self::Session,
+        }
+    }
+}
+
+/// Resolve the recall scope from the process environment (`JACK_DYNMEM_SCOPE`, the deployment
+/// opt-out). Absent → the session-scoped default. Jack's own env name (#153 class 2); the operator's
+/// original `BEAST_SAGE_RECALL_SCOPE=project` opt-out is renamed to Jack's namespace on the port.
+#[must_use]
+pub fn scope_mode_from_env() -> ScopeMode {
+    ScopeMode::from_config(jack_config::env_first_set(jack_config::DYNMEM_SCOPE_KEYS).as_deref())
+}
+
+/// The candidate filter for one recall: a session id (plus always-recallable live ids), or the
+/// whole store.
+#[derive(Debug, Clone, Default)]
+pub struct RecallScope {
+    mode: ScopeMode,
+    session_id: Option<String>,
+    live_ids: HashSet<String>,
+}
+
+impl RecallScope {
+    /// Session scope: only chunks tagged with `session_id`, plus any live ids added later.
+    #[must_use]
+    pub fn session(session_id: impl Into<String>) -> Self {
+        Self {
+            mode: ScopeMode::Session,
+            session_id: Some(session_id.into()),
+            live_ids: HashSet::new(),
+        }
+    }
+
+    /// Project scope: the whole store — the deployment opt-out.
+    #[must_use]
+    pub fn project() -> Self {
+        Self {
+            mode: ScopeMode::Project,
+            session_id: None,
+            live_ids: HashSet::new(),
+        }
+    }
+
+    /// Pin "live ids": chunk ids that must always be recallable whatever their session tag — the
+    /// chunks of the current live turn/context. The write seam tags every chunk with its session, so
+    /// this is the escape hatch for an untagged (or foreign-id) chunk that is nevertheless part of
+    /// the live context.
+    #[must_use]
+    pub fn with_live_ids<I, S>(mut self, ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.live_ids = ids.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Whether `chunk` is an eligible recall candidate under this scope.
+    #[must_use]
+    pub fn permits(&self, chunk: &Chunk) -> bool {
+        match self.mode {
+            ScopeMode::Project => true,
+            ScopeMode::Session => {
+                if self.live_ids.contains(&chunk.id) {
+                    return true;
+                }
+                match (self.session_id.as_deref(), chunk_session_id(chunk)) {
+                    (Some(want), Some(got)) => want == got,
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// This scope's mode.
+    #[must_use]
+    pub fn mode(&self) -> ScopeMode {
+        self.mode
+    }
+}
+
+/// The `sessionId` a chunk was tagged with (by [`DynmemStore::record`]), or `None` if untagged.
+fn chunk_session_id(chunk: &Chunk) -> Option<&str> {
+    chunk
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("sessionId"))
+        .and_then(|v| v.as_str())
+}
+
+/// A [`RecallDeps`] backed by the on-disk transcript store, using the sparse ranking path and a
+/// [`RecallScope`].
 #[derive(Debug, Clone)]
 pub struct StoreRecall {
     store: Arc<Mutex<VectorStore>>,
+    scope: RecallScope,
 }
 
 impl StoreRecall {
-    /// Open (or create) the transcript store at `dir` and recall from it. A missing directory or a
-    /// corrupt line yields an empty / partial store rather than an error (the store's own contract).
+    /// Open (or create) the transcript store at `dir` and recall the **whole** store (project
+    /// scope). The session-scoped path is built by [`DynmemStore::recall_deps`]. A missing directory
+    /// or a corrupt line yields an empty / partial store rather than an error (the store's own
+    /// contract).
     #[must_use]
     pub fn open(dir: impl AsRef<Path>) -> Self {
-        Self::from_shared(Arc::new(Mutex::new(open_vector_store(dir))))
+        Self::from_shared(
+            Arc::new(Mutex::new(open_vector_store(dir))),
+            RecallScope::project(),
+        )
     }
 
-    /// Recall over a store **shared with the write seam** (slice 3): a chunk written this session is
-    /// recallable in the same process, without reopening the file.
+    /// Recall over a store **shared with the write seam** (slice 3), under `scope` (slice 4): a
+    /// chunk written this session is recallable in the same process, without reopening the file.
     #[must_use]
-    pub fn from_shared(store: Arc<Mutex<VectorStore>>) -> Self {
-        Self { store }
+    pub fn from_shared(store: Arc<Mutex<VectorStore>>, scope: RecallScope) -> Self {
+        Self { store, scope }
     }
 }
 
@@ -76,7 +205,10 @@ impl RecallDeps for StoreRecall {
         k: usize,
     ) -> Vec<RecalledItem> {
         let store = self.store.lock().expect("dynmem store poisoned");
-        search(&store, None, query_text, k)
+        let scope = &self.scope;
+        // Scoped ranking: only this session's chunks (plus live ids) are candidates, while the BM25
+        // corpus statistics stay store-wide (see the module doc / #220 slice 4).
+        search_scoped(&store, None, query_text, k, |chunk| scope.permits(chunk))
             .into_iter()
             .map(|chunk| RecalledItem {
                 id: chunk.id.clone(),
@@ -98,7 +230,8 @@ impl RecallDeps for StoreRecall {
 ///
 /// A running session must recall what it just wrote (see the module doc), so the reader and writer
 /// share one [`VectorStore`] behind a lock. Arm an [`crate::Agent`] with
-/// [`crate::Agent::with_dynmem_store`] to wire both.
+/// [`crate::Agent::with_dynmem_store`] to wire both; the agent supplies the recall
+/// [`RecallScope`] (session-scoped by default) at that point.
 ///
 /// Store writes are **main-thread only** (invariant 1): the caller ([`crate::Agent`]) refuses a
 /// sub-agent by construction, so a child that shares the session id never writes the user's store.
@@ -120,10 +253,12 @@ impl DynmemStore {
         }
     }
 
-    /// A recall source over **this** store (shares the writer's in-memory chunks).
+    /// A recall source over **this** store (shares the writer's in-memory chunks), scoped by
+    /// `scope`. Pass [`RecallScope::session`] to recall only this session's chunks, or
+    /// [`RecallScope::project`] for the whole store.
     #[must_use]
-    pub fn recall_deps(&self) -> Box<dyn RecallDeps + Send + Sync> {
-        Box::new(StoreRecall::from_shared(Arc::clone(&self.store)))
+    pub fn recall_deps(&self, scope: RecallScope) -> Box<dyn RecallDeps + Send + Sync> {
+        Box::new(StoreRecall::from_shared(Arc::clone(&self.store), scope))
     }
 
     /// The store directory (`<config_home>/dynmem`).
@@ -162,11 +297,67 @@ impl DynmemStore {
     }
 }
 
-/// Arm the fold with a recall source rooted at the session's config home.
+/// Arm the fold with a recall source rooted at the session's config home, recalling the **whole**
+/// store (project scope).
 ///
-/// A convenience over [`DynmemStore`] for a recall-only caller. The **write** side needs the shared
-/// handle — [`DynmemStore::open`] + [`crate::Agent::with_dynmem_store`].
+/// A convenience over [`DynmemStore`] for a recall-only caller that has no session id to scope by.
+/// A session-scoped reader (and the write side) needs the shared handle — [`DynmemStore::open`] +
+/// [`DynmemStore::recall_deps`] + [`crate::Agent::with_dynmem_store`].
 #[must_use]
 pub fn store_recall(config_home: impl AsRef<Path>) -> Box<dyn RecallDeps + Send + Sync> {
     Box::new(StoreRecall::open(config_home.as_ref().join("dynmem")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chunk(id: &str, session: Option<&str>) -> Chunk {
+        Chunk {
+            id: id.into(),
+            text: "text long enough to be a chunk".into(),
+            vec: Vec::new(),
+            meta: session.map(|s| json!({ "sessionId": s })),
+        }
+    }
+
+    #[test]
+    fn session_scope_admits_only_its_own_tag_plus_live_ids() {
+        let scope = RecallScope::session("sess-A").with_live_ids(["live-1"]);
+        assert!(
+            scope.permits(&chunk("a1", Some("sess-A"))),
+            "own tag admitted"
+        );
+        assert!(
+            !scope.permits(&chunk("b1", Some("sess-B"))),
+            "another session refused"
+        );
+        assert!(!scope.permits(&chunk("n1", None)), "untagged refused");
+        assert!(
+            scope.permits(&chunk("live-1", Some("sess-B"))),
+            "a live id admits its chunk"
+        );
+    }
+
+    #[test]
+    fn project_scope_admits_every_chunk() {
+        let scope = RecallScope::project();
+        assert_eq!(scope.mode(), ScopeMode::Project);
+        assert!(scope.permits(&chunk("a1", Some("sess-A"))));
+        assert!(scope.permits(&chunk("b1", Some("sess-B"))));
+        assert!(scope.permits(&chunk("n1", None)));
+    }
+
+    #[test]
+    fn scope_mode_defaults_to_session_and_parses_project() {
+        assert_eq!(ScopeMode::default(), ScopeMode::Session);
+        assert_eq!(ScopeMode::from_config(None), ScopeMode::Session);
+        assert_eq!(ScopeMode::from_config(Some("")), ScopeMode::Session);
+        assert_eq!(ScopeMode::from_config(Some("session")), ScopeMode::Session);
+        assert_eq!(
+            ScopeMode::from_config(Some(" PROJect ")),
+            ScopeMode::Project
+        );
+    }
 }

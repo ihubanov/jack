@@ -181,6 +181,14 @@ pub const JUDGE_MODEL_KEYS: &[&str] = &["JACK_JUDGE_MODEL"];
 /// The env name for the **judge API key**: `JACK_JUDGE_API_KEY`. Only needed when the judge listens
 /// beyond localhost; sent as a `Bearer` token. Jack's own name (#153 class 2).
 pub const JUDGE_API_KEY_KEYS: &[&str] = &["JACK_JUDGE_API_KEY"];
+/// The env name for the dynmem **recall scope** opt-out (#220 slice 4): `JACK_DYNMEM_SCOPE`.
+///
+/// The default (absent/empty) is **session-scoped** recall — only this session's chunks may be
+/// recalled. `JACK_DYNMEM_SCOPE=project` opts a deployment back into **project (whole-cwd)** scope.
+/// Jack's own name (#153 class 2): the operator's original claude-local opt-out
+/// (`BEAST_SAGE_RECALL_SCOPE=project`) is renamed to Jack's namespace on the port, exactly as
+/// `SAGE_API_URL` became `JACK_SAGE_URL` (#207).
+pub const DYNMEM_SCOPE_KEYS: &[&str] = &["JACK_DYNMEM_SCOPE"];
 
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
@@ -335,6 +343,7 @@ mod tests {
             JUDGE_URL_KEYS,
             JUDGE_MODEL_KEYS,
             JUDGE_API_KEY_KEYS,
+            DYNMEM_SCOPE_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(
