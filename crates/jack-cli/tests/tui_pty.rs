@@ -2874,11 +2874,13 @@ fn gate38_ctrl_c_on_an_open_dialog_answers_no() {
     let base_url = serve_sse("unused");
     let sess = Session::start_untrusted(&base_url, &home);
 
-    // The workspace-trust dialog is what greets an untrusted session. Assert on the RAW stream (not
-    // the final grid): the refusal is printed while still in the alternate screen, and the Screen
-    // Drop that leaves it is captured by the raw bytes, not by the torn-down grid.
+    // The workspace-trust dialog is what greets an untrusted session. Assert PRESENCE on the
+    // reconstructed GRID, not on the raw byte stream: ratatui draws the dialog as positioned cells
+    // (a diff paint writes each cell after a cursor move), so a phrase is never a contiguous byte
+    // run in `raw`. The whole suite asserts presence on the grid and uses `raw` only for escape
+    // sequences and for `eprintln!` output — which is what the refusal below is.
     assert!(
-        sess.wait_until(|s| find_bytes(&s.raw_bytes(), b"Accessing workspace:").is_some()),
+        sess.wait_until(|s| s.grid_text().contains("Accessing workspace:")),
         "the workspace-trust dialog never appeared:\n{}",
         sess.grid_text()
     );
