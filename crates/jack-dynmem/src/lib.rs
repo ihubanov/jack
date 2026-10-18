@@ -72,7 +72,8 @@ pub use judge::{
 pub use thread::{
     done_ledger, falsy, format_resolved, inject_pins_first, log_pins, rank_pins, thread_enabled,
     thread_enabled_from, Objective, Pin, ThreadJudge, ThreadState, ThreadUpdate, UnreachableJudge,
-    DEFAULT_STALE_TURNS, MAX_PINS, MAX_RESOLVED, RESOLVED_HEADER, RESOLVED_WIDTH, THREAD_PIN_HEADER,
+    DEFAULT_STALE_TURNS, MAX_PINS, MAX_RESOLVED, RESOLVED_HEADER, RESOLVED_WIDTH,
+    THREAD_PIN_HEADER,
 };
 pub use thread_judge::{
     live_thread_judge, objective_from_verdict, pin_check, retire_check, retired_from_verdicts,

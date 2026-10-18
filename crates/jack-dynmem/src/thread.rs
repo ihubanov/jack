@@ -512,7 +512,10 @@ pub fn done_ledger(resolved: &[Pin]) -> Option<RecalledItem> {
     }
     Some(RecalledItem {
         id: "thread://done".to_string(),
-        text: format!("{RESOLVED_HEADER}\n{}", format_resolved(resolved, RESOLVED_WIDTH)),
+        text: format!(
+            "{RESOLVED_HEADER}\n{}",
+            format_resolved(resolved, RESOLVED_WIDTH)
+        ),
         source: RecallSource::Resolved,
     })
 }
@@ -875,20 +878,28 @@ mod tests {
     #[test]
     fn a_resolved_pin_moves_to_the_done_ledger_not_deleted() {
         let mut judge = Scripted::new(&[("start A", "a", false), ("A is done", "a", false)]);
-        judge.supersedes.push(("A is done".into(), vec!["t1".into()]));
+        judge
+            .supersedes
+            .push(("A is done".into(), vec!["t1".into()]));
         let mut st = ThreadState::new(true);
         st.observe_turn("t1", "start A", &judge);
         st.observe_turn("t2", "A is done", &judge);
         assert_eq!(st.resolved().len(), 1, "retired is not deleted: {st:?}");
         assert_eq!(st.resolved()[0].id, "t1");
-        assert_eq!(st.resolved()[0].text, "start A", "verbatim, nothing invented");
+        assert_eq!(
+            st.resolved()[0].text,
+            "start A",
+            "verbatim, nothing invented"
+        );
         assert_eq!(st.max_resolved(), MAX_RESOLVED);
     }
 
     #[test]
     fn the_done_ledger_is_injected_after_the_live_pins() {
         let mut judge = Scripted::new(&[("start A", "a", false), ("A is done", "a", false)]);
-        judge.supersedes.push(("A is done".into(), vec!["t1".into()]));
+        judge
+            .supersedes
+            .push(("A is done".into(), vec!["t1".into()]));
         let mut st = ThreadState::new(true);
         st.observe_turn("t1", "start A", &judge);
         st.observe_turn("t2", "A is done", &judge); // t1 -> done ledger; t2 is the live pin
@@ -901,7 +912,10 @@ mod tests {
         assert_eq!(out[0].source, RecallSource::Pin, "live pin first: {out:?}");
         assert_eq!(out[1].id, "thread://done", "done ledger second: {out:?}");
         assert_eq!(out[1].source, RecallSource::Resolved);
-        assert!(out[1].text.starts_with(RESOLVED_HEADER), "framed as delivered: {out:?}");
+        assert!(
+            out[1].text.starts_with(RESOLVED_HEADER),
+            "framed as delivered: {out:?}"
+        );
         assert!(out[1].text.contains("- start A"), "verbatim line: {out:?}");
         assert_eq!(out[2].id, "d1", "recall last");
     }
@@ -921,7 +935,10 @@ mod tests {
         assert!(long.ends_with('…'), "truncated with ellipsis: {long:?}");
         assert!(!long[2..].contains("  "), "whitespace collapsed: {long:?}");
         // Under width: verbatim, no ellipsis.
-        assert_eq!(format_resolved(&[pin("t1", "build the table")], 160), "- build the table");
+        assert_eq!(
+            format_resolved(&[pin("t1", "build the table")], 160),
+            "- build the table"
+        );
         // Multi-line: one line per resolved ask.
         let two = format_resolved(&[pin("t1", "a"), pin("t2", "b")], 160);
         assert_eq!(two, "- a\n- b");
@@ -945,7 +962,10 @@ mod tests {
         st.observe_turn("t4", "d", &judge); // resolves t3
         assert_eq!(st.resolved().len(), 2, "capped: {st:?}");
         assert_eq!(
-            st.resolved().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            st.resolved()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
             ["t2", "t3"],
             "only the newest kept"
         );
@@ -956,7 +976,13 @@ mod tests {
         assert_eq!(MAX_PINS, 8);
         assert_eq!(MAX_RESOLVED, 12);
         assert_eq!(RESOLVED_WIDTH, 160);
-        assert!(THREAD_PIN_HEADER.starts_with("[active thread —"), "{THREAD_PIN_HEADER}");
-        assert!(RESOLVED_HEADER.starts_with("[done earlier this session —"), "{RESOLVED_HEADER}");
+        assert!(
+            THREAD_PIN_HEADER.starts_with("[active thread —"),
+            "{THREAD_PIN_HEADER}"
+        );
+        assert!(
+            RESOLVED_HEADER.starts_with("[done earlier this session —"),
+            "{RESOLVED_HEADER}"
+        );
     }
 }
