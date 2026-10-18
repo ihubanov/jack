@@ -2032,8 +2032,6 @@ mod tests {
     /// B's chunk, so the exclusion is the scope, not an empty store.
     #[tokio::test]
     async fn two_sessions_in_one_cwd_never_recall_each_others_chunks() {
-        use jack_dynmem::RecallDeps;
-
         let dir = tmp_store_dir("scope-sessions");
         let store = crate::dynmem::DynmemStore::open(&dir);
 
