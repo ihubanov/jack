@@ -279,8 +279,14 @@ mod tests {
         add_chunk(&mut s, mk_session("a1", "the convention is tabs", "A")).unwrap();
         add_chunk(&mut s, mk_session("b1", "the convention is tabs too", "B")).unwrap();
         // eligible = session A only: the matching B chunk must never surface.
-        let hits = search_scoped(&s, None, "convention tabs", 5, |c| session_of(c) == Some("A"));
-        assert_eq!(hits.len(), 1, "only the A chunk may be a candidate: {hits:?}");
+        let hits = search_scoped(&s, None, "convention tabs", 5, |c| {
+            session_of(c) == Some("A")
+        });
+        assert_eq!(
+            hits.len(),
+            1,
+            "only the A chunk may be a candidate: {hits:?}"
+        );
         assert_eq!(hits[0].id, "a1");
     }
 

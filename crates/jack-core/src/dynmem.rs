@@ -178,7 +178,10 @@ impl StoreRecall {
     /// contract).
     #[must_use]
     pub fn open(dir: impl AsRef<Path>) -> Self {
-        Self::from_shared(Arc::new(Mutex::new(open_vector_store(dir))), RecallScope::project())
+        Self::from_shared(
+            Arc::new(Mutex::new(open_vector_store(dir))),
+            RecallScope::project(),
+        )
     }
 
     /// Recall over a store **shared with the write seam** (slice 3), under `scope` (slice 4): a
@@ -322,10 +325,19 @@ mod tests {
     #[test]
     fn session_scope_admits_only_its_own_tag_plus_live_ids() {
         let scope = RecallScope::session("sess-A").with_live_ids(["live-1"]);
-        assert!(scope.permits(&chunk("a1", Some("sess-A"))), "own tag admitted");
-        assert!(!scope.permits(&chunk("b1", Some("sess-B"))), "another session refused");
+        assert!(
+            scope.permits(&chunk("a1", Some("sess-A"))),
+            "own tag admitted"
+        );
+        assert!(
+            !scope.permits(&chunk("b1", Some("sess-B"))),
+            "another session refused"
+        );
         assert!(!scope.permits(&chunk("n1", None)), "untagged refused");
-        assert!(scope.permits(&chunk("live-1", Some("sess-B"))), "a live id admits its chunk");
+        assert!(
+            scope.permits(&chunk("live-1", Some("sess-B"))),
+            "a live id admits its chunk"
+        );
     }
 
     #[test]
@@ -343,6 +355,9 @@ mod tests {
         assert_eq!(ScopeMode::from_config(None), ScopeMode::Session);
         assert_eq!(ScopeMode::from_config(Some("")), ScopeMode::Session);
         assert_eq!(ScopeMode::from_config(Some("session")), ScopeMode::Session);
-        assert_eq!(ScopeMode::from_config(Some(" PROJect ")), ScopeMode::Project);
+        assert_eq!(
+            ScopeMode::from_config(Some(" PROJect ")),
+            ScopeMode::Project
+        );
     }
 }
