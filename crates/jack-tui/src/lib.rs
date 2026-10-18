@@ -44,6 +44,7 @@ pub mod headless;
 pub mod herdr;
 pub mod keymap;
 pub mod permission_dialog;
+pub mod rewind;
 pub mod slash_menu;
 pub mod status;
 pub mod stream_json;
@@ -57,6 +58,7 @@ pub use headless::{HeadlessUi, OutputFormat};
 pub use herdr::HerdrPublisher;
 pub use keymap::{composer_key, dialog_key, ComposerKey, DialogKey, Key};
 pub use permission_dialog::PermissionDialog;
+pub use rewind::{Checkpoint, RewindChoice, RewindDialog, RewindScope};
 pub use status::{effort_status_token, header_line};
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 pub use theme::{Rgb, Theme, Token};
@@ -355,6 +357,15 @@ pub trait Ui: Send + Sync {
 
     /// Ask the user to approve or deny a proposed action.
     async fn request_permission(&self, request: PermissionRequest) -> PermissionDecision;
+
+    /// Ask the user to rewind the session to an earlier checkpoint (#232).
+    ///
+    /// `checkpoints` is the per-turn list (owned by `jack-core`); the renderer shows a picker and
+    /// returns which checkpoint to restore and over what [`RewindScope`] — or
+    /// [`RewindChoice::Cancel`] to do nothing. The picker **only returns the choice**: applying the
+    /// file half (jack-tools) and the transcript half (jack-core) is the caller's job. A
+    /// non-interactive renderer ([`HeadlessUi`]) cancels without blocking.
+    async fn request_rewind(&self, checkpoints: &[Checkpoint]) -> RewindChoice;
 }
 
 #[cfg(test)]
