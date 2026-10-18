@@ -97,7 +97,7 @@ trace_contains_addr() {
 # once the last attacher exits, so the ownership proof must be evaluated on the live node.
 case_c_verdict() {
   python3 - "$1" <<'PY'
-import json, os, socket, sys
+import json, os, socket, sys, time
 p = sys.argv[1]
 try:
     d = json.load(open(p))

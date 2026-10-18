@@ -63,6 +63,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -380,6 +381,119 @@ def _stop_node(cfg_dir):
         time.sleep(0.2)
 
 
+def _proc_starttime(pid):
+    """`sage_node::proc_starttime` — field 22 of `/proc/<pid>/stat`: token 19 after the LAST `)`
+    (the parenthesised `comm` may itself contain spaces/parens). `None` when unreadable."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+            raw = handle.read()
+    except OSError:
+        return None
+    after = raw.rsplit(")", 1)[-1]
+    fields = after.split()
+    if len(fields) < 20:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _stop_proc_group(proc):
+    """Stop a node the gate started: SIGTERM its own session/group, then SIGKILL if it lingers. A
+    `sage-gui` manages its own children, so signalling the GROUP (not the lone pid) is what actually
+    frees the four ports."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=8)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _start_primed_node(sage_bin, sage_home, timeout=40):
+    """Stand up the SHIPPED node (`sage-gui serve`) on freshly-chosen free ports and record Jack's
+    ownership sentinel, mirroring `sage_node::spawn_and_wait`. Returns `(proc, sentinel)` or
+    `(None, None)`.
+
+    WHY THE GATE STARTS THE NODE (#218). A `jack` run now STOPS its node on exit (last attacher
+    out), and the node's own auto-import (`pending-import.json`) submits only AFTER a **~5s** startup
+    delay (`cmd/sage-gui/node.go`, `autoImport`: `time.After(5 * time.Second)`) and then removes the
+    file. A begin-and-immediately-read run therefore tears the node down long before the seed lands
+    — the pre-#218 gate only saw the seed because the node PERSISTED across its retry loop (retry 2
+    attached to the still-running node the first retry started). With teardown, every retry is a
+    fresh node that dies in <5s, so the seed never lands (observed: 90s of an empty board).
+
+    The gate therefore starts the node once, waits for the import to land, and lets `jack` ATTACH
+    (the sentinel records a LIVE pid on an ANSWERING address, so `sage_node::ensure()` attaches
+    rather than starts) and read the delivered bytes — the path under test (#191). Jack's own START
+    path is covered by `ops/sage-url-ownership-gate.sh` CASE C.
+    """
+    if not sage_bin or not os.path.isfile(sage_bin):
+        return None, None
+    ports = {name: _free_port("127.0.0.1") for name in ("rest", "tls", "cmt_rpc", "cmt_p2p")}
+    rest = f"127.0.0.1:{ports['rest']}"
+    # Exactly the isolation env `sage_node::spawn_and_wait` hands the node (#147) — nothing else.
+    env = dict(os.environ)
+    env["SAGE_HOME"] = sage_home
+    env["REST_ADDR"] = rest
+    env["SAGE_TLS_ADDR"] = f"127.0.0.1:{ports['tls']}"
+    env["SAGE_CMT_RPC_ADDR"] = f"tcp://127.0.0.1:{ports['cmt_rpc']}"
+    env["SAGE_CMT_P2P_ADDR"] = f"tcp://127.0.0.1:{ports['cmt_p2p']}"
+    proc = subprocess.Popen(  # noqa: S603 - fixed argv; the shipped binary is the caller's artifact
+        [sage_bin, "serve"], env=env, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    sentinel = {
+        "pid": proc.pid,
+        "starttime": _proc_starttime(proc.pid),
+        "addr": rest,
+        "ports": ports,
+        "attachers": [],
+    }
+    with open(os.path.join(sage_home, os.path.basename(SENTINEL_REL)), "w",
+              encoding="utf-8") as handle:
+        json.dump(sentinel, handle)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return None, None
+        if addr_answers(rest):
+            return proc, sentinel
+        time.sleep(0.2)
+    _stop_proc_group(proc)
+    return None, None
+
+
+def _await_import(sage_home, timeout=25):
+    """Wait for the node's auto-import to LAND: `import-done.txt` is written only after every seed
+    submission completes (`cmd/sage-gui/node.go`, `autoImport`), so its presence is the node's own
+    signal that the board now carries the seeded task. Returns True once it appears."""
+    done = os.path.join(sage_home, "import-done.txt")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(done):
+            return True
+        time.sleep(0.25)
+    return False
+
+
 def e2e(jack_bin, sage_bin, timeout_s):
     """The five-step driver. Returns (ok, report_lines)."""
     report = []
@@ -403,37 +517,63 @@ def e2e(jack_bin, sage_bin, timeout_s):
         # The node's own auto-import signs and submits each entry with its OWN key at startup
         # (cmd/sage-gui autoImport). `type:"task"` + the node's REST projection assign the task to
         # the submitting agent, which is the same key Jack reads with. This is the node's API.
-        with open(os.path.join(sage_home, "pending-import.json"), "w", encoding="utf-8") as handle:
-            json.dump(
-                [{"content": f"[TASK] {marker}", "domain": "jack-e2e",
-                  "type": "task", "confidence": 0.9}],
-                handle,
-            )
+        def seed_task():
+            with open(os.path.join(sage_home, "pending-import.json"), "w",
+                      encoding="utf-8") as handle:
+                json.dump(
+                    [{"content": f"[TASK] {marker}", "domain": "jack-e2e",
+                      "type": "task", "confidence": 0.9}],
+                    handle,
+                )
+
+        seed_task()
         report.append(
             "[step2/3] task seeded via the node's OWN auto-import "
             "(pending-import.json; Jack's sage_task write route is unimplemented and fails loudly)"
         )
 
-        # ---- STEP 1 — Jack starts its OWN node and reads the board ------------------------------
+        # ---- STEP 1 — a board read THROUGH Jack's own node --------------------------------------
+        # #218: `jack` STOPS its node on last detach, and the node's own autoImport submits only
+        # after a ~5s startup delay — so a jack-started node lives too briefly for its OWN seed to
+        # land (see `_start_primed_node`). The gate stands the SHIPPED node up once, waits for the
+        # seed to land, then lets `jack` ATTACH to that live node and read it — the delivered-bytes
+        # path under test (#191). Re-primed on each attempt because a completed import removes
+        # `pending-import.json`, so a retry must re-seed before it re-primes.
         env = env_for(cfg)
         result = None
-        # The sentinel is captured WHILE jack runs (#218 tears the node down at exit), so the
-        # ownership proof below is the live snapshot, not a post-exit read.
         sentinel = None
-        deadline = time.time() + timeout_s
-        while time.time() < deadline:
-            try:
-                result, sentinel = _run_jack_observing(
-                    jack_bin, "sage_backlog", env, cfg, timeout=timeout_s
+        for attempt in range(3):
+            if attempt:
+                seed_task()
+            prime, _primed = _start_primed_node(sage_bin, sage_home)
+            if prime is None:
+                report.append(
+                    "[step1] could not stand up the shipped node (no `sage-gui`, or it never "
+                    "answered) — the E2E cannot run; refusing to pass"
                 )
-            except (RuntimeError, subprocess.TimeoutExpired) as err:
-                report.append(f"[step1] board read error: {err}")
-                result = None
-                time.sleep(2)
-                continue
-            if result.get("status") == "ok" and marker in json.dumps(result.get("data")):
-                break
-            time.sleep(2)
+                return False, report
+            try:
+                if not _await_import(sage_home):
+                    report.append(
+                        "[step1] the node's auto-import never completed — the seed did not land; "
+                        "refusing to pass"
+                    )
+                    continue
+                try:
+                    result, sentinel = _run_jack_observing(
+                        jack_bin, "sage_backlog", env, cfg, timeout=timeout_s
+                    )
+                except (RuntimeError, subprocess.TimeoutExpired) as err:
+                    report.append(f"[step1] board read error: {err}")
+                    result = None
+                    continue
+                if result.get("status") == "ok" and marker in json.dumps(result.get("data")):
+                    break
+            finally:
+                # `jack` stops the node it attached to on exit; this covers a run that did not, and
+                # frees the four ports so the next attempt (or step 5) can bind them.
+                _stop_proc_group(prime)
+                _stop_node(cfg)
         if result is None:
             report.append(
                 "[step1] Jack's own node never answered (no `sage-gui`, or the node did not come "
@@ -476,6 +616,13 @@ def e2e(jack_bin, sage_bin, timeout_s):
         with open(os.path.join(cfg_foreign, SENTINEL_REL), "w", encoding="utf-8") as handle:
             json.dump({"pid": 999_999_999, "addr": foreign_addr}, handle)
         fhost, _, fport = foreign_addr.rpartition(":")
+        # #218: `jack` already stopped the node it attached to, and removed the sentinel, so
+        # `_stop_node` above was a no-op — wait for the recorded port to stop answering before we
+        # bind it ourselves (SO_REUSEADDR does not cover a port a live process still holds).
+        for _ in range(50):
+            if not addr_answers(foreign_addr):
+                break
+            time.sleep(0.2)
         listener = _foreign_listener(fhost or "127.0.0.1", int(fport))
         try:
             r = _run_jack(jack_bin, "sage_backlog", env_for(cfg_foreign), timeout=timeout_s)

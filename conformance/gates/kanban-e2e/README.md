@@ -7,10 +7,13 @@ node; #191 fixed the delivery; the live path was never exercised. This gate stan
 
 ## What it does, step by step
 
-1. **Jack's own node.** `jack --invoke-tool sage_backlog` under a scratch `JACK_CONFIG_DIR` makes
-   `sage_node::ensure()` start Jack's **own** node and attach (attach-or-start, #147). The harness
-   does **not** stand up a node itself — it drives the shipped binary, so the path under test is the
-   shipped one. (The port is mirrored from `sage_node.rs`, never invented here.)
+1. **Jack's own node.** The gate stands the **shipped** node (`sage-gui serve`, the same four
+   `SAGE_*` isolation envs `sage_node::spawn_and_wait` hands it) up on freshly-chosen free ports and
+   records Jack's ownership sentinel, then `jack --invoke-tool sage_backlog` under a scratch
+   `JACK_CONFIG_DIR` makes `sage_node::ensure()` **attach** to that live node and read the board
+   (attach-or-start, #147). The node binary is the shipped one, and the READ path is the shipped one;
+   only the node's *start* is performed by the gate here — see the #218 note below. (The port comes
+   from the sentinel at runtime, never invented here.)
 2. **A task really exists on that node.** A seed task is created through the **node's own API** —
    never a process-local store (operator ruling `143cabe`).
 3. **Which write path.** Jack has **no** task-write route: `sage_task` fails loudly naming the
@@ -38,6 +41,16 @@ when the last attacher exits, so a post-exit read would find nothing and could n
 4. `jack` is run in the background and the sentinel polled while it is alive; the ownership predicate
 is evaluated on that **live** snapshot. A missing sentinel is still a RED (the poll never captures
 one), never a vacuous pass.
+
+**Why the gate stands the node up (#218).** #218 also stops the node a `jack` run STARTS when that
+run exits, and the node's own `autoImport` submits the seeded task only after a **~5s** startup delay
+(`cmd/sage-gui/node.go`) before removing `pending-import.json`. A begin-and-immediately-read run
+therefore tears its node down long before the seed lands. The pre-#218 gate never noticed because it
+RETRIED: retry 1 started the node, retry 2 ATTACHED to the same still-running node, by which time the
+import had landed — teardown removed that persistence, so every retry became a fresh node that died
+in <5s and the seed never landed (observed: 90s of an empty board). So the gate starts the node once,
+waits for the import to land (the node's own `import-done.txt`), and lets `jack` attach and read.
+Jack's own *start* path is covered by `ops/sage-url-ownership-gate.sh` CASE C.
 
 ## Usage
 
