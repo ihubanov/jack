@@ -716,7 +716,7 @@ mod tests {
                 .join("\n\n"),
             spec_fence_voiced("### 2.9 "),
             apply_voice(&environment(&facts())),
-            apply_voice(&spec_fence_dedented("summarize-tool-results reminder")),
+            apply_voice(&spec_fence_dedented("- **summarize-tool-results reminder**")),
         );
         assert_eq!(
             got, want,
@@ -730,7 +730,7 @@ mod tests {
     /// (de-indented).
     #[test]
     fn the_summarize_reminder_is_always_present_and_last() {
-        let fence = spec_fence_dedented("summarize-tool-results reminder");
+        let fence = spec_fence_dedented("- **summarize-tool-results reminder**");
         for facts in [facts(), Facts::default()] {
             let got = assemble(&facts);
             assert!(
@@ -739,7 +739,7 @@ mod tests {
             );
             assert!(
                 got.ends_with(&fence),
-                "the summarize reminder must be the LAST section of the prompt (\"near the end\"):\n{got}"
+                "the summarize reminder must be the LAST section (\"near the end\"):\n{got}"
             );
         }
     }

@@ -32,18 +32,19 @@ mod tests {
 
     #[test]
     fn always_present_regardless_of_session_facts() {
-        assert_eq!(
-            render(&Facts::default()),
-            "When working with tool results, write down any important information you might need \
-             later in your response, as the original tool result may be cleared later."
+        let got = render(&Facts::default());
+        assert_eq!(got, SPEC_SUMMARIZE_REMINDER);
+        assert!(
+            got.contains("write down any important information you might need later"),
+            "got: {got}"
         );
-        // …and identical for a fully-populated session: the reminder is not session-specific.
+        // …and identical for a populated session: the reminder is not session-specific.
         let facts = Facts {
             cwd: "/elsewhere".into(),
             is_git: true,
             ..Default::default()
         };
-        assert_eq!(render(&facts), render(&Facts::default()));
+        assert_eq!(render(&facts), got);
     }
 
     /// The constant IS its fence, byte-for-byte after stripping the document's markdown list-nesting
@@ -55,7 +56,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../docs/HARNESS_AGENT_PROMPTS.md"
         ));
-        let anchor = "summarize-tool-results reminder";
+        // Anchor on the §2.12 bullet (unique), not the bare phrase — the §1 layout also names it.
+        let anchor = "- **summarize-tool-results reminder**";
         let start = doc.find(anchor).expect("reminder anchor not found");
         let mut lines = doc[start..].lines();
         for line in lines.by_ref() {

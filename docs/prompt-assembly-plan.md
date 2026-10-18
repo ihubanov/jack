@@ -87,7 +87,7 @@ Jack's text for the "not reproduced in full" gap), §8 (the *generalised* text i
 | P-16 | `# MCP Server Instructions` — one sub-heading per connected server that supplied instructions | `IN-FLIGHT` | `prompt/mcp_instructions.rs`; `jack-mcp` `connect` now captures the initialize `instructions`, and only **connected** servers reach `Facts::mcp_servers` (a failed server is never advertised) — same MR |
 | P-17 | `# Scratchpad Directory` — only when a per-session scratchpad is enabled | `IN-FLIGHT` | `prompt/scratchpad.rs` + `Facts::scratchpad` (setting `scratchpad` / `JACK_SCRATCHPAD_DIR`); same MR |
 | P-18 | `# Function Result Clearing` — only when tool-result clearing is on, naming how many are kept | `IN-FLIGHT` | `prompt/function_result_clearing.rs` + `Facts::clearing_kept` (setting `functionResultClearing` / `JACK_FUNCTION_RESULT_CLEARING`); same MR |
-| P-19 | The closing summarize-tool-results reminder | `ABSENT` | load-bearing whenever P-18 is on: it is what makes clearing safe |
+| P-19 | The closing summarize-tool-results reminder | `PRESENT` | `SPEC_SUMMARIZE_REMINDER` = the §2.12 fence verbatim (its two-column bullet-nesting indent stripped — markdown list nesting, not prompt text); an ALWAYS-on `Dynamic` section placed LAST in the registry ("always, near the end" — not gated on P-18). Pinned by `the_reminder_matches_its_spec_fence`, `the_summarize_reminder_is_always_present_and_last`, and the golden test. #230 P-19 slice |
 
 ## 3. Sub-agents (spec §3–§9)
 
