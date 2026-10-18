@@ -194,8 +194,7 @@ mod tests {
         assert!(sink_from(|_| None).is_none());
         // the master switch alone is inert: only the FILE key is consulted
         let only_master = |keys: &[&str]| {
-            (keys == DYN_MEM_DEBUG_FILE_KEYS)
-                .then(String::new) // the file key resolves to empty
+            (keys == DYN_MEM_DEBUG_FILE_KEYS).then(String::new) // the file key resolves to empty
         };
         assert!(
             sink_from(only_master).is_none(),
