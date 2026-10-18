@@ -30,12 +30,20 @@
 //! from the first commit: pins are retired on a **topic switch or abandonment** (not only on
 //! same-topic completion), and the cap **evicts by relevance** — anchor the newest and most
 //! cue-relevant, drop the oldest untouched. Fail-open: an unreachable judge is a quiet no-op.
+//!
+//! [`judge`] is the **judge client** (#221/#224) the thread tier's two checks call: a
+//! `POST <url>/v1/judge` carrying a shared context and a map of yes/no checks, answered by
+//! `{ results: { id: { p_yes } } }`. It reads Jack's own knobs (`JACK_JUDGE_URL` / `_MODEL` /
+//! `_API_KEY`) and defaults the URL to the judge service's loopback address. **Fail-open** on every
+//! path — unreachable, non-2xx, timeout, or an unreadable shape all return `None` (don't act), so
+//! the tier degrades to a quiet no-op rather than an error on the turn path.
 
 #![deny(missing_docs)]
 
 pub mod debug;
 pub mod embed;
 pub mod hybrid;
+pub mod judge;
 pub mod thread;
 pub mod vector;
 pub mod virtualize;
@@ -45,6 +53,11 @@ pub use debug::{
 };
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
+pub use judge::{
+    is_unsure, judge_config, judge_config_with, judge_request_body, judge_yes_no,
+    parse_yes_no_results, Effort, JudgeConfig, YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS,
+    DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
+};
 pub use thread::{
     falsy, inject_pins_first, log_pins, rank_pins, thread_enabled, thread_enabled_from, Objective,
     Pin, ThreadJudge, ThreadState, ThreadUpdate, UnreachableJudge, DEFAULT_STALE_TURNS, MAX_PINS,

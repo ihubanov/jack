@@ -170,6 +170,17 @@ pub const DYN_MEM_DEBUG_FILE_KEYS: &[&str] = &["JACK_DYN_MEM_DEBUG_FILE"];
 /// off. An empty value is treated as unset (still on). The tier is **fail-open** — with no
 /// reachable judge it is a quiet no-op, never an error on the turn path.
 pub const DYN_MEM_THREAD_KEYS: &[&str] = &["JACK_DYN_MEM_THREAD"];
+/// The env name for the **judge endpoint** (#221/#224): `JACK_JUDGE_URL`. The judge is Jack's own
+/// client for a local calibrated-yes/no service; the reference read `HUNCH_URL`, so Jack uses its
+/// own name (#153 class 2) and defaults to the service's loopback address when unset. **Fail-open**:
+/// an unreachable judge is a quiet no-op, never an error on the turn path.
+pub const JUDGE_URL_KEYS: &[&str] = &["JACK_JUDGE_URL"];
+/// The env name for the **judge model override**: `JACK_JUDGE_MODEL`. Unset means the judge service
+/// uses its own configured default (the session's own model). Jack's own name (#153 class 2).
+pub const JUDGE_MODEL_KEYS: &[&str] = &["JACK_JUDGE_MODEL"];
+/// The env name for the **judge API key**: `JACK_JUDGE_API_KEY`. Only needed when the judge listens
+/// beyond localhost; sent as a `Bearer` token. Jack's own name (#153 class 2).
+pub const JUDGE_API_KEY_KEYS: &[&str] = &["JACK_JUDGE_API_KEY"];
 
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
@@ -321,6 +332,9 @@ mod tests {
             CONFIG_DIR_KEYS,
             SAGE_URL_KEYS,
             PROVIDER_KEYS,
+            JUDGE_URL_KEYS,
+            JUDGE_MODEL_KEYS,
+            JUDGE_API_KEY_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(
