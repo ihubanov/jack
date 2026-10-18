@@ -22,6 +22,7 @@
 //! are Jack's, pending #72.
 
 use crate::permission_dialog::PermissionDialog;
+use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
 use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -138,6 +139,13 @@ pub struct TuiUi<B: Backend> {
     input_queue: Mutex<VecDeque<InputEvent>>,
     /// The `❯` cursor position on the open permission dialog (1-based); #77 moves it.
     dialog_selected: Mutex<usize>,
+    /// The `/rewind` picker currently awaiting an answer, if any (#232) — drawn as an overlay.
+    pending_rewind: Mutex<Option<RewindDialog>>,
+    /// Scripted answers for [`Ui::request_rewind`], drained in order (#232). The live key capture
+    /// that selects a checkpoint is #77; until then a renderer is driven by queueing choices here.
+    scripted_rewinds: Mutex<VecDeque<RewindChoice>>,
+    /// The `❯` cursor position on the open rewind picker (1-based); #77 moves it.
+    rewind_selected: Mutex<usize>,
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
@@ -186,6 +194,9 @@ impl<B: Backend> TuiUi<B> {
             scripted_trust: Mutex::new(VecDeque::new()),
             input_queue: Mutex::new(VecDeque::new()),
             dialog_selected: Mutex::new(1),
+            pending_rewind: Mutex::new(None),
+            scripted_rewinds: Mutex::new(VecDeque::new()),
+            rewind_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
             header: Mutex::new(String::new()),
             slash_matches: Mutex::new(Vec::new()),
@@ -431,6 +442,72 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
+    /// Queue an answer for the next [`Ui::request_rewind`] call (#232). Empty ⇒ fail-safe cancel.
+    pub fn queue_rewind_choice(&self, choice: RewindChoice) {
+        self.scripted_rewinds.lock().unwrap().push_back(choice);
+    }
+
+    /// Build the rewind picker for `checkpoints` and draw it as the pending overlay (#232),
+    /// leaving it open (unlike [`Ui::request_rewind`], which resolves and clears it).
+    pub fn render_rewind(&self, checkpoints: &[Checkpoint]) {
+        *self.pending_rewind.lock().unwrap() = Some(RewindDialog::from_checkpoints(checkpoints));
+        *self.rewind_selected.lock().unwrap() = 1;
+        self.draw();
+    }
+
+    /// Move the open rewind picker's selection by `delta` rows, clamped to the checkpoint count
+    /// (#232/#77).
+    pub fn rewind_move(&self, delta: i32) {
+        let n = self
+            .pending_rewind
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.checkpoints.len())
+            .unwrap_or(1)
+            .max(1);
+        let mut sel = self.rewind_selected.lock().unwrap();
+        *sel = (*sel as i32 + delta).clamp(1, n as i32) as usize;
+        drop(sel);
+        self.draw();
+    }
+
+    /// Close the open rewind picker and redraw (#232/#77).
+    pub fn clear_rewind(&self) {
+        *self.pending_rewind.lock().unwrap() = None;
+        self.draw();
+    }
+
+    /// Apply a key to the open rewind picker (#232 → #77), mirroring [`TuiUi::apply_dialog_key`].
+    ///
+    /// Returns the [`RewindChoice`] when the key resolves the picker (confirm/cancel), `None` when
+    /// the key has no terminal meaning for the picker or no picker is open. On a choice the picker
+    /// is cleared and the frame redrawn.
+    pub fn apply_rewind_key(&self, key: crate::Key) -> Option<RewindChoice> {
+        use crate::DialogKey;
+        let intent = crate::dialog_key(key)?;
+        // No allow-always / amend / explain meaning in the picker; ignore those intents.
+        if matches!(
+            intent,
+            DialogKey::AllowAlways | DialogKey::Amend | DialogKey::Explain
+        ) {
+            return None;
+        }
+
+        let selected = *self.rewind_selected.lock().unwrap();
+        let mut pending = self.pending_rewind.lock().unwrap();
+        let dialog = pending.as_ref()?;
+        let choice = match intent {
+            DialogKey::Cancel => RewindChoice::Cancel,
+            DialogKey::Confirm => dialog.resolve(selected),
+            _ => unreachable!("handled above"),
+        };
+        *pending = None;
+        drop(pending);
+        self.draw();
+        Some(choice)
+    }
+
     /// Apply a key from the observed map (spec §6) to the open permission dialog (#77 → #75).
     ///
     /// Returns the `PermissionDecision` when the key resolves the dialog (confirm/cancel),
@@ -600,6 +677,8 @@ impl<B: Backend> TuiUi<B> {
         let status = self.status.lock().unwrap().clone();
         let dialog = self.pending_dialog.lock().unwrap().clone();
         let selected = *self.dialog_selected.lock().unwrap();
+        let rewind = self.pending_rewind.lock().unwrap().clone();
+        let rewind_selected = *self.rewind_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         let _ = term.draw(|f| {
             // Panes (#190): an information header, the transcript (fills), the composer between two
@@ -739,21 +818,16 @@ impl<B: Backend> TuiUi<B> {
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
+            if let Some(rewind) = &rewind {
+                render_rewind_overlay(f, rewind, rewind_selected);
+            }
         });
     }
 }
 
-/// Draw the permission dialog as a centered, bordered overlay (spec §5 framing).
-fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, selected: usize) {
-    // The dialog content: header, title, body, question, options (with the ❯ cursor), footer.
-    let mut lines = vec![dialog.header.clone(), dialog.title.clone()];
-    lines.extend(dialog.body.iter().cloned());
-    lines.push(dialog.question.clone());
-    lines.extend(dialog.options_with_cursor(selected));
-    lines.push(String::new());
-    lines.push(dialog.footer.clone());
-
-    // Size the box to the content, bounded by the frame.
+/// Draw `lines` as a centered, bordered overlay titled `title`, bounded by the frame (spec §5
+/// framing) — the shared shape of the permission dialog and the rewind picker.
+fn render_centered_overlay(f: &mut ratatui::Frame, title: &str, lines: Vec<String>) {
     let area = f.area();
     let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1) + 4;
     let width = (width as u16).min(area.width).max(1);
@@ -770,9 +844,27 @@ fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, sele
     f.render_widget(
         Paragraph::new(lines.join("\n"))
             .wrap(Wrap { trim: false })
-            .block(Block::bordered().title("permission")),
+            .block(Block::bordered().title(title)),
         rect,
     );
+}
+
+/// Draw the permission dialog as a centered, bordered overlay (spec §5 framing).
+fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, selected: usize) {
+    // The dialog content: header, title, body, question, options (with the ❯ cursor), footer.
+    let mut lines = vec![dialog.header.clone(), dialog.title.clone()];
+    lines.extend(dialog.body.iter().cloned());
+    lines.push(dialog.question.clone());
+    lines.extend(dialog.options_with_cursor(selected));
+    lines.push(String::new());
+    lines.push(dialog.footer.clone());
+    render_centered_overlay(f, "permission", lines);
+}
+
+/// Draw the rewind picker (#232) as a centered, bordered overlay — the numbered checkpoints (with
+/// the ❯ cursor), the always-on-screen untracked note, the flagged untracked paths, and the footer.
+fn render_rewind_overlay(f: &mut ratatui::Frame, dialog: &RewindDialog, selected: usize) {
+    render_centered_overlay(f, "rewind", dialog.lines_with_cursor(selected));
 }
 
 impl TuiUi<CrosstermBackend<Stdout>> {
@@ -1251,6 +1343,26 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
         self.draw();
         decision
     }
+
+    async fn request_rewind(&self, checkpoints: &[Checkpoint]) -> RewindChoice {
+        // Build the picker and show it as an overlay; the untracked note and any flagged paths are
+        // drawn with it (see `RewindDialog::lines_with_cursor`).
+        self.render_rewind(checkpoints);
+
+        // Take the answer if one is queued; the live key capture that selects a checkpoint is the
+        // input loop of #77. Until then, no queued answer is a fail-safe cancel (restore nothing).
+        let choice = self
+            .scripted_rewinds
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(RewindChoice::Cancel);
+
+        // Clear the picker and redraw the transcript now that the prompt is answered.
+        *self.pending_rewind.lock().unwrap() = None;
+        self.draw();
+        choice
+    }
 }
 
 #[cfg(test)]
@@ -1511,6 +1623,105 @@ mod tests {
         assert_eq!(
             ui.apply_dialog_key(crate::Key::Esc),
             Some(PermissionDecision::Deny { feedback: None })
+        );
+    }
+
+    /// A checkpoint with a turn, a label, and any untracked paths (#232).
+    fn ckpt(turn: u64, label: &str, untracked: &[&str]) -> Checkpoint {
+        Checkpoint {
+            turn_index: turn,
+            label: label.to_string(),
+            files: vec![],
+            untracked: untracked.iter().map(std::path::PathBuf::from).collect(),
+        }
+    }
+
+    /// #232: the picker returns the queued choice, and clears the overlay afterward.
+    #[tokio::test]
+    async fn request_rewind_returns_the_queued_choice_and_clears_the_picker() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.queue_rewind_choice(RewindChoice::Restore {
+            checkpoint: 1,
+            scope: crate::RewindScope::Both,
+        });
+        let choice = ui
+            .request_rewind(&[ckpt(1, "a", &[]), ckpt(2, "b", &[])])
+            .await;
+        assert_eq!(
+            choice,
+            RewindChoice::Restore {
+                checkpoint: 1,
+                scope: crate::RewindScope::Both
+            }
+        );
+        let text = frame(&ui);
+        assert!(
+            !text.contains("Rewind to a checkpoint"),
+            "picker should be cleared: \n{text}"
+        );
+    }
+
+    /// #232: with no queued answer (no key capture yet), the picker cancels — restores nothing.
+    #[tokio::test]
+    async fn request_rewind_without_an_answer_cancels() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        let choice = ui.request_rewind(&[ckpt(1, "a", &[])]).await;
+        assert_eq!(choice, RewindChoice::Cancel);
+    }
+
+    /// #232 acceptance: the untracked note is ON SCREEN whenever the picker is open, and the
+    /// flagged paths are reported — a rewind must never silently discard them.
+    #[tokio::test]
+    async fn rewind_picker_draws_the_untracked_note_and_paths() {
+        let ui = TuiUi::new(TestBackend::new(120, 30));
+        ui.render_rewind(&[ckpt(1, "a", &["/w/shell.txt"])]);
+        let text = frame(&ui);
+        assert!(
+            text.contains("untracked"),
+            "the untracked note must be on screen:\n{text}"
+        );
+        assert!(
+            text.contains("/w/shell.txt"),
+            "the flagged path must be reported:\n{text}"
+        );
+        assert!(
+            text.contains("1. turn 1"),
+            "checkpoint rows are drawn:\n{text}"
+        );
+    }
+
+    /// #232: the untracked note stays on screen even with no checkpoints yet.
+    #[tokio::test]
+    async fn rewind_picker_shows_the_untracked_note_with_no_checkpoints() {
+        let ui = TuiUi::new(TestBackend::new(120, 30));
+        ui.render_rewind(&[]);
+        let text = frame(&ui);
+        assert!(text.contains("untracked"), "\n{text}");
+    }
+
+    /// #232/#77: moving the cursor then Enter restores the highlighted checkpoint.
+    #[tokio::test]
+    async fn rewind_keys_select_then_confirm() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_rewind(&[ckpt(1, "a", &[]), ckpt(2, "b", &[])]);
+        ui.rewind_move(1);
+        assert_eq!(
+            ui.apply_rewind_key(crate::Key::Enter),
+            Some(RewindChoice::Restore {
+                checkpoint: 1,
+                scope: crate::RewindScope::Both
+            })
+        );
+    }
+
+    /// #232/#77: Esc cancels the picker, restoring nothing.
+    #[tokio::test]
+    async fn rewind_escape_cancels() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_rewind(&[ckpt(1, "a", &[])]);
+        assert_eq!(
+            ui.apply_rewind_key(crate::Key::Esc),
+            Some(RewindChoice::Cancel)
         );
     }
 

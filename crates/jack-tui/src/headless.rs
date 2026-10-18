@@ -12,7 +12,9 @@
 //!   `jack -p --output-format stream-json` emits.
 
 use crate::stream_json::{self, AssistantEvent, ResultEvent, SessionInit};
-use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
+use crate::{
+    Checkpoint, InputEvent, PermissionDecision, PermissionRequest, RewindChoice, Ui, UiEvent,
+};
 use async_trait::async_trait;
 use std::io::{self, Write};
 use std::sync::Mutex;
@@ -279,6 +281,12 @@ impl Ui for HeadlessUi {
             },
         }
     }
+
+    async fn request_rewind(&self, _checkpoints: &[Checkpoint]) -> RewindChoice {
+        // No human and no key capture: never rewind. Cancelling restores nothing, which is the
+        // fail-safe — a headless run must not silently pick a checkpoint and discard work.
+        RewindChoice::Cancel
+    }
 }
 
 #[cfg(test)]
@@ -518,5 +526,19 @@ mod tests {
             })
             .await;
         assert!(matches!(d, PermissionDecision::Deny { .. }));
+    }
+
+    #[tokio::test]
+    async fn headless_rewind_cancels() {
+        // A headless run cannot pick a checkpoint: it must cancel, never silently rewind.
+        let ui = HeadlessUi::new(OutputFormat::Text);
+        let ck = Checkpoint {
+            turn_index: 1,
+            label: "first".into(),
+            files: vec![],
+            untracked: vec![],
+        };
+        let choice = ui.request_rewind(&[ck]).await;
+        assert_eq!(choice, RewindChoice::Cancel);
     }
 }
