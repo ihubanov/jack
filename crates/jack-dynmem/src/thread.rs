@@ -46,8 +46,8 @@
 //! **done ledger** ([`ThreadState::resolved`]), capped at [`MAX_RESOLVED`] and kept **verbatim**.
 //! [`done_ledger`] renders it as **one** compact item (`thread://done`) injected after the live
 //! pins, under [`RESOLVED_HEADER`], framed as *delivered, not pending* — so a finished ask is
-//! neither re-chased as open work nor denied. Deleting it made the reference agent claim delivered
-//! work was "never delivered" (ledger #228 row `01c7718e`).
+//! neither re-chased as open work nor denied. Deleting it made the agent claim delivered work was
+//! "never delivered" (ledger #228 row `01c7718e`).
 
 use std::collections::HashSet;
 
@@ -58,9 +58,9 @@ use crate::virtualize::{combine_recall, RecallSource, RecalledItem};
 /// The cap on the live pin set (the operator's `MAX_PINS = 8`).
 pub const MAX_PINS: usize = 8;
 
-/// After this many turns without the objective being cued, a pin is **abandoned** and retired. The
-/// reference had no such rule; without it a dormant objective survives a topic switch and sits at
-/// the cap, which is the dilution defect. Jack-side default, deliberately conservative (a pin
+/// After this many turns without the objective being cued, a pin is **abandoned** and retired.
+/// Without such a rule a dormant objective survives a topic switch and sits at the cap, which is
+/// the dilution defect this guards against. Jack-side default, deliberately conservative (a pin
 /// survives a handful of unrelated turns before it is dropped).
 pub const DEFAULT_STALE_TURNS: u64 = 6;
 
@@ -87,9 +87,9 @@ pub struct Objective {
     /// share a topic when they are about the same work; a pin whose topic differs from the live
     /// turn's is the stale objective a clean switch must evict.
     pub topic: String,
-    /// The judge's read that this turn is a **clean switch** to unrelated work — the case the
-    /// reference could not handle. When true, every pin whose topic is not this turn's topic is
-    /// retired, so the cap cannot hold a stack of old objectives.
+    /// The judge's read that this turn is a **clean switch** to unrelated work. When true, every
+    /// pin whose topic is not this turn's topic is retired, so the cap cannot hold a stack of old
+    /// objectives.
     pub topic_switch: bool,
 }
 
