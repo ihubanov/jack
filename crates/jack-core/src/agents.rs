@@ -45,7 +45,7 @@ duplicating work that subagents are already doing - if you delegate research to 
 perform the same searches yourself."##;
 
 /// §10 **fork mode** fence (the doc's `fork mode on` block) — `docs/HARNESS_AGENT_PROMPTS.md` verbatim.
-const SPEC_AGENT_FORK: &str = r##"Calling the Agent tool without a subagent_type creates a fork, which runs in the background and keeps
+pub const SPEC_AGENT_FORK: &str = r##"Calling the Agent tool without a subagent_type creates a fork, which runs in the background and keeps
 its tool output out of your context — so you can keep chatting with the user while it works. Reach for
 it when research or multi-step implementation work would otherwise fill your context with raw output you
 won't need again. **If you ARE the fork** — execute directly; do not re-delegate."##;
