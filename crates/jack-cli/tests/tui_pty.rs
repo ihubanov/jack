@@ -2129,7 +2129,7 @@ fn gate27_a_multiline_composer_submits_lines_separately() {
     );
 }
 
-/// GATE 28 (T-14) — a bracketed paste is ENABLED and DISTINGUISHED from typing: the
+/// GATE 32 (T-14) — a bracketed paste is ENABLED and DISTINGUISHED from typing: the
 /// `ESC[200~ … ESC[201~` wrapper arrives as ONE `Event::Paste`, inserted into the composer as a
 /// single edit. Shown failing first: before T-14 the wrapper was not recognised, so the bytes never
 /// reached the composer.
@@ -2137,7 +2137,7 @@ fn gate27_a_multiline_composer_submits_lines_separately() {
 /// **Non-coverage:** the paste is inlined, not stored out of band behind a compact placeholder —
 /// that is T-15.
 #[test]
-fn gate28_bracketed_paste_lands_in_the_composer() {
+fn gate32_bracketed_paste_lands_in_the_composer() {
     let _serial = pty_lock();
     let sess = boot();
     assert!(
