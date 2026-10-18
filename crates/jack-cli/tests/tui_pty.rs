@@ -1229,7 +1229,11 @@ fn gate30_a_read_result_gutter_is_stripped() {
         &format!("{{\"file_path\":\"{}\"}}", file.display()),
         "FINAL_199C_QQQ",
     );
-    let sess = Session::start(&base, &home);
+    // The fixture lives in the scratch home, which is OUTSIDE the session's workspace — jack's
+    // `Read` refuses that by design ("outside the session's workspace"), so add the dir to the
+    // readable roots as the tool's own remedy names (#142).
+    let home_dir = home.to_string_lossy().into_owned();
+    let sess = Session::start_with(&base, &home, &["--add-dir", &home_dir]);
     assert!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
