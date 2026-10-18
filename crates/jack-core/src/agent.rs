@@ -20,6 +20,8 @@ use jack_provider::{
 };
 use serde_json::Value;
 
+use jack_dynmem::HistoryItem;
+
 use crate::stop::{StopCondition, TurnOutcome};
 
 /// Jack's identity prompt, sent as the request `system` on every turn (#129, #146).
@@ -486,6 +488,11 @@ pub struct Agent {
     /// `Agent` so the prefix the second fold prepends is the one the first fold stored, verbatim.
     /// Interior-mutable because the fold runs on `&self` (a turn borrows the agent, does not own it).
     fold_cache: Mutex<jack_dynmem::FoldCache<Message>>,
+    /// #220 slice 3 (#235): the dynmem **write** seam — the store recorder. `None` until
+    /// [`Self::with_dynmem_store`] arms it. Main-thread only (invariant 1): a sub-agent never writes
+    /// the user's store. Shares the recall source's memory, so a chunk written this session is
+    /// recallable in the same process.
+    sink: Option<crate::dynmem::DynmemStore>,
 }
 
 impl Agent {
@@ -500,6 +507,7 @@ impl Agent {
             report_fold: ReportFold::default(),
             recall: None,
             fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
+            sink: None,
         }
     }
 
@@ -517,6 +525,19 @@ impl Agent {
     /// fold is inert.
     pub fn with_dynmem(mut self, recall: Box<dyn jack_dynmem::RecallDeps + Send + Sync>) -> Self {
         self.recall = Some(recall);
+        self
+    }
+
+    /// Arm the **dynmem store** (#220 slice 3, #235): both the fold's recall source and the request
+    /// **write** seam over one shared on-disk store.
+    ///
+    /// The CLI arms this ([`crate::dynmem::DynmemStore::open`]); it is the write-seam counterpart to
+    /// [`Self::with_dynmem`], which takes a recall source alone. Sharing one store means a session
+    /// recalls what it just wrote — without it, recall would only ever see the file as it was at
+    /// startup and the fold could never engage.
+    pub fn with_dynmem_store(mut self, store: crate::dynmem::DynmemStore) -> Self {
+        self.recall = Some(store.recall_deps());
+        self.sink = Some(store);
         self
     }
 
@@ -690,6 +711,9 @@ impl Agent {
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
+        // #220 slice 3 (#235): record the turns this request carries into the dynmem store BEFORE
+        // the fold reads it, so the fold recalls what this session has written (main thread only).
+        self.record_transcript(messages);
         let request = Request {
             model: self.config.model.clone(),
             system: self.config.system.clone(),
@@ -790,6 +814,37 @@ impl Agent {
         };
         let mut cache = self.fold_cache.lock().expect("dynmem fold cache poisoned");
         let _ = jack_dynmem::resolve_cue(messages, &thread, &mut cache);
+    }
+
+    /// #220 slice 3 (#235): persist the live transcript into the dynmem store, **tagged with the
+    /// session id** (ledger #228 row 21). Called at the request seam ([`Self::stream_turn`]) so
+    /// every request records the turns it is about to send.
+    ///
+    /// Only text-bearing **user** turns become chunks — the recall tier is "a message you sent" —
+    /// and the store's own `chunk_candidate` min-length guard and id-dedupe apply. Every miss is a
+    /// **fail-open no-op**: no sink armed, no session id, a sub-agent thread (invariant 1 — a child
+    /// shares the session id and must never write the user's store), or an empty/too-short turn.
+    fn record_transcript(&self, messages: &[Message]) {
+        let Some(sink) = self.sink.as_ref() else {
+            return;
+        };
+        let Some(thread) = self.main_thread() else {
+            return;
+        };
+        let session = thread.session_id();
+        for (index, message) in messages.iter().enumerate() {
+            if !message.is_user_turn() {
+                continue;
+            }
+            let text = message.user_text();
+            if text.is_empty() {
+                continue;
+            }
+            // A stable id per (session, position): the live transcript is append-only, so the same
+            // turn keeps the same id across requests and the store dedupes it.
+            let id = format!("{session}:u{index}");
+            sink.record(session, &id, &text);
+        }
     }
 
     /// Decide why a tool-free turn ends the loop (plan §3).
@@ -1827,5 +1882,132 @@ mod tests {
             history_tokens(&last.messages) > jack_dynmem::DEFAULT_BUDGET,
             "the sub-agent's history is past the budget, so 'no fold' is the guard, not a small history"
         );
+    }
+
+    /// #220 slice 3 (#235): the request seam writes the transcript into the dynmem store, tagged
+    /// with the session id (ledger #228 row 21) — and the write **persists to disk**. Without this
+    /// slice the store stays empty and slice 2's fold can never recall anything end-to-end (#235).
+    #[tokio::test]
+    async fn the_request_seam_writes_the_transcript_tagged_with_the_session() {
+        let dir = tmp_store_dir("write");
+        let store = crate::dynmem::DynmemStore::open(&dir);
+
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStart {
+                id: "m1".into(),
+                role: Role::Assistant,
+            },
+            Event::TextDelta {
+                text: "acknowledged".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let agent = Agent::new(
+            Box::new(SharedStub::new(provider)),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-write-220".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem_store(store.clone());
+
+        agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "the operator's own turn text".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        assert!(
+            store.size() >= 1,
+            "the request seam must have written the store (size=0 means nothing filled it)"
+        );
+
+        // Durable, not just in memory: a fresh open of the same directory sees the chunk.
+        let reopened = crate::dynmem::DynmemStore::open(&dir);
+        assert!(
+            reopened.size() >= 1,
+            "the written chunk must persist on disk, not only in the writer's memory"
+        );
+
+        // Tagged with the session id (ledger #228 row 21).
+        let jsonl = std::fs::read_to_string(dir.join("dynmem").join("chunks.jsonl"))
+            .expect("the write seam must have created the store file");
+        assert!(
+            jsonl.contains("the operator's own turn text"),
+            "the user turn text must be stored (jsonl: {jsonl})"
+        );
+        assert!(
+            jsonl.contains("\"sessionId\":\"sess-write-220\""),
+            "each chunk must be tagged with its session id (jsonl: {jsonl})"
+        );
+    }
+
+    /// #220 invariant 1, measured at the write seam: a **sub-agent** shares the session id and must
+    /// never write the user's store. With a sink armed, the request seam is a fail-open no-op on a
+    /// non-main thread — no chunk, no store file.
+    #[tokio::test]
+    async fn a_subagent_thread_never_writes_the_store() {
+        let dir = tmp_store_dir("subagent");
+        let store = crate::dynmem::DynmemStore::open(&dir);
+
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStart {
+                id: "m1".into(),
+                role: Role::Assistant,
+            },
+            Event::TextDelta {
+                text: "child report".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let agent = Agent::new(
+            Box::new(SharedStub::new(provider)),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-shared".into()),
+                agent_id: Some("agent-7".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem_store(store.clone());
+
+        agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "sub-agent task prompt".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.size(),
+            0,
+            "a sub-agent must never write the user's store (invariant 1)"
+        );
+        assert!(
+            !dir.join("dynmem").join("chunks.jsonl").exists(),
+            "no store file may be created by a non-main thread"
+        );
+    }
+
+    /// A unique scratch store dir per test (no `tempfile` dev-dependency).
+    fn tmp_store_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-core-dynmem-write-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
     }
 }
