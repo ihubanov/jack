@@ -425,6 +425,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
 /// bound socket path is gone after the child is terminated (`docs/gates/m6-peer-gate.md` §3).
 /// A terminating signal does not run destructors,
 /// so the cleanup must be explicit.
+///
+/// #239: this handler REPLACES the `sage_node` SIGTERM handler for a held session, and
+/// `std::process::exit` skips the `detach_on_exit` in `main` — so the node teardown must run HERE
+/// too, or a SIGTERMed held session leaks the node it started (the reported bug).
 #[cfg(unix)]
 fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     use tokio::signal::unix::{signal, SignalKind};
@@ -434,6 +438,7 @@ fn spawn_peer_cleanup(peer: crate::peer::SessionPeer) {
     tokio::spawn(async move {
         sigterm.recv().await;
         peer.cleanup();
+        crate::sage_node::detach_on_exit();
         std::process::exit(0);
     });
 }

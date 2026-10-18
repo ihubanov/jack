@@ -701,6 +701,11 @@ fn acknowledge_noop_flags(cli: &Cli) {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // #239: arm teardown for a TERMINATING SIGNAL before anything can attach a node. A SIGTERMed
+    // jack (a `timeout`, a killed pane, a closed tab) must run the SAME node teardown a clean exit
+    // does — the `detach_on_exit()` below only fires when `run` returns, which a signal does not let
+    // it do. Installed FIRST so it is active for every path, including the early refusals.
+    sage_node::install_shutdown_teardown();
     let code = match Cli::try_parse() {
         Ok(cli) => run(cli).await,
         Err(err) => report(err),

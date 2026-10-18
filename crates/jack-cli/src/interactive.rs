@@ -186,13 +186,15 @@ fn restore_line_settings() {
     }
 }
 
-/// Signal handler: restore the terminal, then re-raise so the exit status still reflects the signal.
+/// Signal handler: restore the terminal, then hand the signal to `sage_node`'s shutdown watcher.
+///
+/// #239: the watcher runs the node teardown and RE-RAISES with the default disposition, so the
+/// exit status still reflects the signal. This handler must NOT re-raise itself — it would kill the
+/// process before the teardown ran, leaking the node Jack started (the bug for a SIGTERMed TUI
+/// jack). `restore_line_settings` stays here because it is async-signal-safe and must be immediate.
 extern "C" fn restore_on_signal(sig: libc::c_int) {
     restore_line_settings();
-    unsafe {
-        libc::signal(sig, libc::SIG_DFL);
-        libc::raise(sig);
-    }
+    crate::sage_node::record_fatal_signal(sig);
 }
 
 impl Screen {
