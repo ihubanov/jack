@@ -284,7 +284,10 @@ mod tests {
         assert_eq!(cfg.api_key.as_deref(), Some("sk-x"));
 
         // An empty/whitespace URL falls back to the default rather than an unusable base.
-        assert_eq!(judge_config_with(|_| Some("   ".into())).url, DEFAULT_JUDGE_URL);
+        assert_eq!(
+            judge_config_with(|_| Some("   ".into())).url,
+            DEFAULT_JUDGE_URL
+        );
     }
 
     #[test]
@@ -317,7 +320,8 @@ mod tests {
         assert!(parse_yes_no_results(&json!({"results": "no"})).is_none()); // not an object
         assert!(parse_yes_no_results(&json!({"results": {}})).is_none()); // empty
         assert!(parse_yes_no_results(&json!({"results": {"q": {}}})).is_none()); // no p_yes
-        // out-of-range or non-finite p_yes is dropped, and dropping the only one is None
+
+        // an out-of-range or non-finite p_yes is dropped (and dropping the only one is None)
         assert!(parse_yes_no_results(&json!({"results": {"q": {"p_yes": 1.5}}})).is_none());
         assert!(parse_yes_no_results(&json!({"results": {"q": {"p_yes": "x"}}})).is_none());
         // one good entry survives beside a bad one
@@ -363,6 +367,9 @@ mod tests {
             model: None,
             api_key: None,
         };
-        assert_eq!(judge_yes_no(&json!({}), &checks(), &cfg, None, 1000).await, None);
+        assert_eq!(
+            judge_yes_no(&json!({}), &checks(), &cfg, None, 1000).await,
+            None
+        );
     }
 }
