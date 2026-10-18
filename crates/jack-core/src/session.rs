@@ -1051,9 +1051,9 @@ mod tests {
         assert!(body.starts_with("<peer-message from=\"peerC-yj\" identity=\"unverified\">\n"));
         assert!(body.contains("HELLO-FROM-A-PROBE"));
         assert!(body.contains("\n</peer-message>\n"));
-        assert!(body.contains(
-            "Reply to it with SendMessage to \"uds:/tmp/jack-1000/1129353.sock\"."
-        ));
+        assert!(
+            body.contains("Reply to it with SendMessage to \"uds:/tmp/jack-1000/1129353.sock\".")
+        );
         // The wrapped body is the same text queued for the model.
         assert_eq!(records[0]["content"].as_str().unwrap(), body);
         std::fs::remove_dir_all(&home).ok();
