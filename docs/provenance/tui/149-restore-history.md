@@ -6,6 +6,9 @@
 
 ## Non-coverage (state honestly)
 
-- Does not cover `--resume <id>` distinctly (assumes the same path as `--continue`), nor `--fork-session`.
+- `--resume <id>` is assumed to share the `--continue` path; it is now gated separately
+  (`gate31`) so a future re-split of the two paths is caught. `--fork-session` is not covered.
 - Does not establish how much history *should* be shown — this shows **all** of it, which is the simplest rule consistent with `--continue`.
-- The #149 gate (`measure-resume.py` family / a pty harness driving `--continue` and asserting the prior `You:`/`Jack:` rows render) is **to follow** and will be shown RED-first.
+- The #149 gates are `crates/jack-cli/tests/tui_pty.rs::gate18_a_continued_session_renders_its_history`
+  (`--continue`) and `::gate31_a_resumed_session_renders_its_history` (`--resume <id>`) — both real
+  pty, asserting the restored `you ▸`/`jack ▸` rows render.
