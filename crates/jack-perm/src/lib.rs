@@ -2,8 +2,7 @@
 //!
 //! This crate owns Jack's permission vocabulary: the three-way [`Decision`] (allow / deny /
 //! ask), [`WorkspaceTrust`], the declarative [`PermissionRule`] and [`DangerousPattern`]
-//! shapes, and the [`PermissionEngine`] interface that judges a proposed tool call — see
-//! `JACK_REWRITE_PLAN.md` §3 (permissions & sandbox) and §5.
+//! shapes, and the [`PermissionEngine`] interface that judges a proposed tool call.
 //!
 //! ## What is (and is not) here
 //!
@@ -24,8 +23,7 @@
 //!
 //! This contract is Jack's own design (§5 names the permission model as a seam). It
 //! reproduces no specific reference behavior, so it carries no fixture. The *behavior* a
-//! rule must produce is captured later against the running reference CLI — see
-//! `docs/provenance.md`.
+//! rule must produce is captured against the running CLI — see `docs/provenance.md`.
 
 #![deny(missing_docs)]
 

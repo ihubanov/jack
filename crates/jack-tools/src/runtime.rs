@@ -9,7 +9,7 @@
 //! ## Observed contract
 //!
 //! `docs/spec/perm/permission-model.md`: a denied call must **not** execute and must surface a
-//! denial to the model (the reference records a `tool_result` with `is_error: true` carrying
+//! denial to the model (the observed outcome is a `tool_result` with `is_error: true` carrying
 //! the denial text). A call to a name that is not registered mirrors the observed
 //! "No such tool available: <name>" outcome (`deny-outcomes.json`, `tool-unavailable`).
 //!

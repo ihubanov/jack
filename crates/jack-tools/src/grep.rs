@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 
 use crate::{Outcome, Tool, ToolContext};
 
-/// The reference description, verbatim from `conformance/fixtures/tools/tools.json`.
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json`.
 const DESCRIPTION: &str = include_str!("descriptions/Grep.txt");
 
 /// How results are shaped (`output_mode`).
@@ -153,7 +153,7 @@ impl Tool for Grep {
     }
 }
 
-/// One file's matches, keyed by its path **relative to the search root** (as the reference
+/// One file's matches, keyed by its path **relative to the search root** (as the observed output
 /// prints them).
 struct FileHits {
     path: String,
@@ -176,7 +176,7 @@ fn search(
     let mut searcher = SearcherBuilder::new().line_number(true).build();
 
     let mut walk = WalkBuilder::new(root);
-    // Spec §3: the reference does NOT skip hidden files (`.hidden.txt` was matched).
+    // Spec §3: the observed behavior does NOT skip hidden files (`.hidden.txt` was matched).
     walk.hidden(false);
     // Apply `.gitignore` even when the search root is not inside a `.git` repo (the temp-dir
     // fixture tree has a `.gitignore` but no repo) — otherwise `ignore` would skip the rules.

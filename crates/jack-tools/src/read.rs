@@ -4,13 +4,13 @@
 //!
 //! - `tool_result.content` is `cat -n`-numbered (`<n>\t<line>`), line numbers from `offset`.
 //! - `toolUseResult.file.content` is the **raw** slice (no numbers); `numLines`/`totalLines`
-//!   count the phantom line after a trailing newline (the reference's off-by-one — reproduced).
+//!   count the phantom line after a trailing newline (the observed off-by-one — reproduced).
 //! - missing file → `File does not exist. Note: your current working directory is <cwd>.`
 //! - empty file → a warning `<system-reminder>` as content (not an error).
 //!
 //! ## Not byte-pinned here
 //!
-//! The **trailing `<system-reminder>` block** the reference appends to a successful read is
+//! The **trailing `<system-reminder>` block** the observed harness appends to a successful read is
 //! elided (`…`) in the spec itself, so it is **not reproduced** below (documented, not faked).
 //! Read of a directory/binary/symlink and the >size truncation threshold remain open (§3).
 

@@ -5,7 +5,7 @@
 //! given process may touch, and the [`Availability`] a backend reports for the host. The
 //! native Linux backend (namespaces + Landlock + seccomp) ships behind this trait under the
 //! `linux-sandbox` feature (issue #44); macOS and Windows backends can be added later without
-//! touching the call sites — see `JACK_REWRITE_PLAN.md` §5 and §6.3.
+//! touching the call sites.
 //!
 //! ## What is (and is not) here
 //!
@@ -23,10 +23,10 @@
 //!
 //! ## Clean-room note
 //!
-//! This contract is Jack's own design (§5/§6.3 name the sandbox trait as a seam, precisely so
-//! the backend stays swappable). It reproduces no specific reference behavior, so it carries
-//! no fixture. The confinement *behavior* a backend must produce is captured later against
-//! the running reference CLI — see `docs/provenance.md`.
+//! This contract is Jack's own design (the sandbox trait is a seam, precisely so the backend
+//! stays swappable). It reproduces no specific behavior, so it carries no fixture. The
+//! confinement *behavior* a backend must produce is captured against the running CLI — see
+//! `docs/provenance.md`.
 
 #![deny(missing_docs)]
 
