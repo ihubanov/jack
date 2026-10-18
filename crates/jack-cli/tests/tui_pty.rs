@@ -1097,6 +1097,113 @@ fn gate12_a_tool_calling_turn_renders_whole_under_the_pane() {
     );
 }
 
+/// GATE 25 (#199) — a tool result is **capped**: a preview of a few lines plus a `… +N lines`
+/// remainder; the tail never reaches the screen.
+///
+/// Before the fix `push_tool_result` pushed one transcript `Line` per output line with **no bound**,
+/// so a large `Read`/`find`/`grep` swamped the pane. This drives that shape under a real pty: the
+/// mock gateway answers the first model call with a `Bash` tool_use whose command emits 40 numbered
+/// lines; the rendered grid must show the preview, the `… +N lines` remainder, and **not** the last
+/// line. The cap **size** (N) is Jack-design and is deliberately NOT pinned (#199 gate: "not 'the
+/// cap is N'") — only the *shape* is asserted.
+#[test]
+fn gate25_a_long_tool_result_is_capped_with_a_remainder() {
+    let _serial = pty_lock();
+    let base = serve_turn_shape(
+        "RUNNING_199_ZZZ",
+        "call_199",
+        "Bash",
+        "{\"command\":\"seq -f RES%g 1 40\"}",
+        "FINAL_199_QQQ",
+    );
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"run");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("FINAL_199_QQQ")),
+        "the turn never completed (#199); grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    // The tool header and a preview line are on screen...
+    assert!(
+        grid.contains(&format!("{TOOL_BULLET}Bash")),
+        "the tool header never rendered (#199):\n{grid}"
+    );
+    assert!(
+        grid.contains("RES1"),
+        "no preview of the tool result reached the grid (#199):\n{grid}"
+    );
+    // ...a remainder is named...
+    assert!(
+        grid.contains('\u{2026}') && grid.contains(" lines"),
+        "the result rendered without a `… +N lines` remainder (#199):\n{grid}"
+    );
+    // ...and the tail is capped, not drawn whole.
+    assert!(
+        !grid.contains("RES40"),
+        "the whole 40-line result was rendered — the cap never fired (#199):\n{grid}"
+    );
+}
+
+/// GATE 26 (#199) — the `Read` line-number gutter is stripped **only for `Read`**: a `Bash` result
+/// whose line is shaped `  <n>\t…` keeps its first column.
+///
+/// Before the fix `strip_read_gutter` ran on **every** tool result, so `cat -n`, a tab-separated
+/// table, or `diff --unified=0` output silently lost a column. Driven under a real pty: the command
+/// is `cat -n <file>` (its `     1\t…` shape is exactly the `Read` gutter), and the rendered line
+/// must still carry the leading `     1` — a stripped line would read `⎿  KEEPGUTTER_ZZZ` with no
+/// digit between the gutter glyph and the content.
+#[test]
+fn gate26_a_bash_gutter_column_is_not_stripped() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let file = home.join("gate199.txt");
+    std::fs::write(&file, "KEEPGUTTER_ZZZ\n").expect("write the `cat -n` fixture");
+    let base = serve_turn_shape(
+        "RUNNING_199B_ZZZ",
+        "call_199b",
+        "Bash",
+        &format!("{{\"command\":\"cat -n {}\"}}", file.display()),
+        "FINAL_199B_QQQ",
+    );
+    let sess = Session::start(&base, &home);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"run");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("FINAL_199B_QQQ")),
+        "the turn never completed (#199); grid:\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    // The content reached the screen...
+    assert!(
+        grid.contains("KEEPGUTTER_ZZZ"),
+        "the Bash result never rendered (#199):\n{grid}"
+    );
+    // ...WITH its leading column intact. The gutter prefix is `  ⎿  ` (two spaces after the glyph),
+    // so if the strip had fired the row would read `⎿  KEEPGUTTER_ZZZ` — no digit in between.
+    assert!(
+        !grid.contains("\u{23bf}  KEEPGUTTER_ZZZ"),
+        "a Bash line shaped `  <n>\\t…` lost its first column — the Read gutter must be \
+         Read-only (#199):\n{grid}"
+    );
+}
+
 /// GATE 13 (#189) — assistant markdown is RENDERED, not drawn as source.
 ///
 /// The operator, reading the installed binary, saw literal `|`/`*`: a GFM pipe table was drawn
