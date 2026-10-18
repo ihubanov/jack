@@ -600,16 +600,19 @@ fn start_locked(home: &Path) -> Result<(), String> {
     ))
 }
 
-/// Spawn `sage-gui serve` on `ports`, record the ownership sentinel, and wait for readiness. On a
-/// readiness failure the child is killed and REAPED so the next attempt can re-select ports
-/// cleanly. On success the child handle is retained ([`NODE_CHILD`]) so [`detach_on_exit`] can reap
-/// it when the last attacher exits (#218 item 3).
-fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), String> {
-    let rest = format!("127.0.0.1:{}", ports.rest);
-    let child = Command::new(bin)
-        .arg("serve")
+/// Build the `sage-gui serve` command Jack spawns, carrying the FULL environment the node runs
+/// under.
+///
+/// Split out from [`spawn_and_wait`] so the environment is inspectable **without spawning a real
+/// node** (#237). `SAGE_NO_BROWSER=1` is set **unconditionally**: Jack's node is a background
+/// service, and without it every start — and every test run — opens the SAGE dashboard in a browser
+/// tab on the operator's machine. Opening the dashboard can become an explicit user command later,
+/// but a background service must never do it implicitly (#237).
+fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.arg("serve")
         .env("SAGE_HOME", home)
-        .env("REST_ADDR", &rest)
+        .env("REST_ADDR", format!("127.0.0.1:{}", ports.rest))
         .env("SAGE_TLS_ADDR", format!("127.0.0.1:{}", ports.tls))
         .env(
             "SAGE_CMT_RPC_ADDR",
@@ -619,6 +622,17 @@ fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), Strin
             "SAGE_CMT_P2P_ADDR",
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
+        .env("SAGE_NO_BROWSER", "1");
+    cmd
+}
+
+/// Spawn `sage-gui serve` on `ports`, record the ownership sentinel, and wait for readiness. On a
+/// readiness failure the child is killed and REAPED so the next attempt can re-select ports
+/// cleanly. On success the child handle is retained ([`NODE_CHILD`]) so [`detach_on_exit`] can reap
+/// it when the last attacher exits (#218 item 3).
+fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), String> {
+    let rest = format!("127.0.0.1:{}", ports.rest);
+    let child = spawn_command(bin, home, ports)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -731,6 +745,31 @@ mod tests {
     fn jack_node_fallback_address_is_its_own_port() {
         // The FALLBACK (never the source of truth for a running node) is still not claude-local's.
         assert_eq!(JACK_NODE_ADDR, "127.0.0.1:8097");
+    }
+
+    /// #237: the command Jack uses to start its node ALWAYS carries `SAGE_NO_BROWSER=1`, so a
+    /// background start (and every test run) never opens a dashboard tab on the operator's machine.
+    /// Asserted on the built command's environment, not by spawning a real node.
+    #[test]
+    fn spawned_node_disables_the_browser() {
+        let ports = NodePorts {
+            rest: 1,
+            tls: 2,
+            cmt_rpc: 3,
+            cmt_p2p: 4,
+        };
+        let cmd = spawn_command(
+            Path::new("/nonexistent/sage-gui"),
+            Path::new("/tmp/sage-home"),
+            ports,
+        );
+        let has = cmd
+            .get_envs()
+            .any(|(k, v)| k == "SAGE_NO_BROWSER" && v == Some(std::ffi::OsStr::new("1")));
+        assert!(
+            has,
+            "the spawn command must set SAGE_NO_BROWSER=1 so no browser tab opens"
+        );
     }
 
     /// The fallback port for a named address, for the "dynamic, not the fallback" assertion.
