@@ -102,7 +102,9 @@ pub struct FileVersion {
 /// path maps to the content current at `turn` (`None` = the file did not yet exist).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Checkpoint {
+    /// The user turn this checkpoint represents.
     pub turn: u64,
+    /// Every tracked path's content at `turn` (`None` for a file that did not yet exist).
     pub files: BTreeMap<PathBuf, Option<ContentHash>>,
 }
 
