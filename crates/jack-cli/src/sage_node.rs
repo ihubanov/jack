@@ -353,6 +353,11 @@ pub(crate) fn ensure() -> Result<String, String> {
     let Some(home) = sage_home() else {
         return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
     };
+    // The start lock lives UNDER the data root (`<home>/start.lock`) and the sentinel is written
+    // there too, so the root must exist BEFORE we take the lock. On a fresh install — no
+    // `~/.jack/sage` yet — acquiring the lock first fails with ENOENT and the node is never even
+    // attempted (#218 regression: `start_locked`'s `create_dir_all` ran only *after* the lock).
+    std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
     // Serialise the whole attach-or-start against concurrent attachers and a possible teardown.
     let lock = home.join("start.lock");
     let _held = acquire_lock(&lock)?;

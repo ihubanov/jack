@@ -183,18 +183,29 @@ run_gate() {
   # a bare sentinel file written BEFORE readiness would be a vacuous pass (the #185/#193 shape).
   # (A pre-#218 binary leaves the sentinel behind, so a final post-exit read still reads OK there.)
   scratch="$(make_scratch)"
-  local verdict="" jpid
+  local verdict="" info="" jpid
   timeout "$TIMEOUT" env -i PATH=/usr/bin:/bin HOME="$scratch" JACK_CONFIG_DIR="$scratch" \
     JACK_SAGE_BIN="$sage_bin" "$bin" --dump-tasks >/dev/null 2>&1 &
   jpid=$!
   while kill -0 "$jpid" 2>/dev/null; do
     verdict="$(case_c_verdict "$scratch/sage/jack-node.json")"
-    case "$verdict" in OK\ *) break ;; esac
+    case "$verdict" in
+      OK\ *) break ;;
+      NONE*) ;; # not yet written (or already gone) — keep polling
+      *)     info="$verdict" ;; # DEAD/NOANSWER/FOREIGN/LIVEPORT seen live — remember it
+    esac
     sleep 0.2
   done
-  # Jack has exited. If we never caught the node up, take one final reading: a pre-#218 binary
-  # leaves its sentinel behind (still OK); a #218 binary leaves none — the expected NONE.
-  if ! printf '%s' "$verdict" | grep -q '^OK '; then
+  # Pick the most INFORMATIVE verdict. An OK seen live wins. Failing that, prefer a live
+  # non-NONE verdict — a post-exit re-read would return NONE (the #218 node is torn down) and
+  # MASK what was actually observed while jack ran, turning "NOANSWER during the run" into the
+  # misleading "no sentinel was ever seen". Only if the sentinel was NEVER observed while jack
+  # ran do we take one post-exit reading (a pre-#218 binary leaves its sentinel behind → OK).
+  if printf '%s' "$verdict" | grep -q '^OK '; then
+    : # caught live — keep it
+  elif [ -n "$info" ]; then
+    verdict="$info"
+  else
     verdict="$(case_c_verdict "$scratch/sage/jack-node.json")"
   fi
   wait "$jpid" 2>/dev/null || true
