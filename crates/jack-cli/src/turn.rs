@@ -556,6 +556,9 @@ async fn prepare(
     // #167: the resolved `--effort` level (default `high`) rides to the provider as
     // `output_config.effort`. Already validated in `main`, so it is a real level.
     agent_config.effort = Some(effort.to_string());
+    // #220: this is the user-facing MAIN thread of the session; the dynmem fold's per-thread caches
+    // are keyed to it (a sub-agent shares the id but carries its own agent id and is refused).
+    agent_config.session_id = Some(plan.id.clone());
     // The system prompt a turn sends (#335): the **assembled** prompt (P-01/P-02/P-13 plus the
     // conditional sections P-12/14/15/16/17/18) built from THIS session's resolved facts — or the
     // #155 S1 `--system-prompt` override — with the discovered-skills section (#187) appended.
@@ -601,7 +604,10 @@ async fn prepare(
         agent_config,
     )
     .with_tools(tools, runner)
-    .with_background_reports(channel);
+    .with_background_reports(channel)
+    // #220 slice 2: arm the fold with the transcript-tier recall. Fail-open — an empty store leaves
+    // the request byte-identical until memory exists (invariant 3).
+    .with_dynmem(jack_core::dynmem::store_recall(&config_home));
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).

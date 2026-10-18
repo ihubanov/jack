@@ -12,6 +12,13 @@ jack-provider.workspace = true
 # The config-home rule (`JACK_CONFIG_DIR` else `$HOME/.jack`) is owned by jack-config; the session
 # store resolves its home through it rather than duplicating it (#153: one definition, not two).
 jack-config = { path = "../jack-config" }
+# The token estimator (spec §15.6) is the RULER the dynmem fold measures history with; jack-core
+# wires it but does not re-implement counting (#220 slice 2).
+jack-context = { path = "../jack-context" }
+# The fold core (#220). `provider-msg` is enabled as a REAL dependency feature (not dev-only) so
+# the concrete `impl HistoryItem for jack_provider::Message` is available to the live request path
+# in `agent.rs` — the fold in `request_messages` runs over the real `Message` type.
+jack-dynmem = { path = "../jack-dynmem", features = ["provider-msg"] }
 async-trait.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
@@ -22,7 +29,3 @@ uuid.workspace = true
 [dev-dependencies]
 # Drives the async agent loop in tests; the lib itself stays runtime-agnostic.
 tokio = { version = "1", features = ["macros", "rt"] }
-# The fold core (#220). Enabling `provider-msg` here exercises the concrete
-# `impl HistoryItem for jack_provider::Message` on the real type through jack-core's tests; the
-# agent-loop wiring (the two seams in `agent.rs`) is slice 2 and is NOT added here.
-jack-dynmem = { path = "../jack-dynmem", features = ["provider-msg"] }
