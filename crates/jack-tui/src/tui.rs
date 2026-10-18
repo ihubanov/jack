@@ -35,6 +35,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::Stdout;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Transcript attribution (#145): the label drawn before the user's own turn. Kept apart from the
@@ -97,7 +98,7 @@ pub enum ScrollCmd {
     End,
 }
 
-/// A key routed to the **slash-command completion dropdown** (#213, T-53). Handled only while the
+/// A key routed to the **suggestion dropdown** (#213, T-52/T-53; T-54). Handled only while the
 /// menu is open; the caller reports whether it consumed the key, so Up/Down fall back to scrolling
 /// and Enter falls back to submitting when the menu is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +109,43 @@ pub enum MenuKey {
     Down,
     /// Accept the selected completion.
     Accept,
+    /// Tab: extend the composer to the unambiguous completion of the current source — a slash
+    /// command, or a file path (a **directory** entry completes to its prefix, §12 T-54).
+    Complete,
     /// Dismiss the dropdown without changing the composer.
     Dismiss,
+}
+
+/// The composer's trailing whitespace-delimited token — the span a completion replaces (#213,
+/// T-54). Commands are the whole buffer (no whitespace); a path token sits after a space.
+fn trailing_token(text: &str) -> &str {
+    match text.rfind(char::is_whitespace) {
+        Some(i) => &text[i + 1..],
+        None => text,
+    }
+}
+
+/// Replace the composer's trailing token with `repl`, keeping everything before it (#213, T-54).
+fn replace_trailing_token(text: &str, repl: &str) -> String {
+    match text.rfind(char::is_whitespace) {
+        Some(i) => format!("{}{}", &text[..=i], repl),
+        None => repl.to_string(),
+    }
+}
+
+/// The longest common prefix of `ms` (byte-wise, ASCII-ish identifiers), or `None` if fewer than
+/// two or the prefix is empty.
+fn longest_common_prefix(ms: &[String]) -> Option<String> {
+    let first = ms.first()?.as_str();
+    let mut end = first.len();
+    for other in &ms[1..] {
+        let other = other.as_str();
+        end = end.min(other.len());
+        while end > 0 && first[..end] != other[..end] {
+            end -= 1;
+        }
+    }
+    (end > 0).then(|| first[..end].to_string())
 }
 
 /// The interactive renderer: a transcript pane over a one-line status bar.
@@ -158,6 +194,9 @@ pub struct TuiUi<B: Backend> {
     slash_matches: Mutex<Vec<String>>,
     /// Selected row in the completion dropdown.
     slash_sel: Mutex<usize>,
+    /// The session working directory (#213, T-54), against which an `@`/path-like completion token
+    /// is resolved. Set once by the runner ([`TuiUi::set_cwd`]); the default is `.`.
+    cwd: Mutex<PathBuf>,
     /// Buffered assistant text for the current message (#189). Re-rendered into the transcript as
     /// each delta arrives ([`TuiUi::rerender_assistant`]) so plain text shows immediately and
     /// markdown structure (a pipe table) resolves as soon as it is recognisable — text is never
@@ -201,6 +240,7 @@ impl<B: Backend> TuiUi<B> {
             header: Mutex::new(String::new()),
             slash_matches: Mutex::new(Vec::new()),
             slash_sel: Mutex::new(0),
+            cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
             scroll_back: Mutex::new(0),
@@ -240,14 +280,25 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
-    /// Recompute the completion dropdown from the composer (#213): open while the composer is a
-    /// `/word`, closed otherwise. Selection resets to the first row.
+    /// Recompute the completion dropdown from the composer (#213, T-52/53/54): a unified engine
+    /// over two sources. A `/word` that matches a real command uses the **slash-command** source;
+    /// otherwise the **file-paths** source opens when the trailing token is `@`/path-like. Empty
+    /// means the dropdown is closed. Selection resets to the first row.
     fn refresh_slash_menu(&self) {
         let text = self.composer.lock().unwrap().clone();
-        let ms: Vec<String> = crate::slash_menu::matches(&text)
+        let cmds: Vec<String> = crate::slash_menu::matches(&text)
             .into_iter()
             .map(str::to_string)
             .collect();
+        // Commands win where both could apply (a lone `/word`); a real command match is never
+        // shadowed by the path source. An absolute path (`/etc/h`) matches no command, so it falls
+        // through to the file source.
+        let ms = if cmds.is_empty() {
+            let cwd = self.cwd.lock().unwrap().clone();
+            crate::path_complete::path_matches(&text, &cwd)
+        } else {
+            cmds
+        };
         *self.slash_matches.lock().unwrap() = ms;
         *self.slash_sel.lock().unwrap() = 0;
     }
@@ -264,7 +315,9 @@ impl<B: Backend> TuiUi<B> {
         self.draw();
     }
 
-    /// Accept the selected completion (#213, T-53): sets the composer to it and closes the menu.
+    /// Accept the selected completion (#213, T-52/53/54): replaces the composer's **trailing token**
+    /// with it and closes the menu. Uniform across sources — a command replaces the whole buffer
+    /// (`/q` → `/quit`), a path replaces only the trailing token (`see @src/m` → `see @src/main.rs`).
     /// `None` when the menu is closed — nothing to accept — so a caller can fall through to submit.
     pub fn slash_accept(&self) -> Option<String> {
         let ms = self.slash_matches.lock().unwrap().clone();
@@ -273,11 +326,54 @@ impl<B: Backend> TuiUi<B> {
         }
         let sel = (*self.slash_sel.lock().unwrap()).min(ms.len() - 1);
         let chosen = ms[sel].clone();
-        *self.composer.lock().unwrap() = chosen.clone();
-        *self.composer_cursor.lock().unwrap() = chosen.chars().count() as u16;
+        let text = self.composer.lock().unwrap().clone();
+        let new_text = replace_trailing_token(&text, &chosen);
+        *self.composer.lock().unwrap() = new_text.clone();
+        *self.composer_cursor.lock().unwrap() = new_text.chars().count() as u16;
         self.refresh_slash_menu();
         self.draw();
-        Some(chosen)
+        Some(new_text)
+    }
+
+    /// Tab: extend the composer to the unambiguous completion of the current source (#213, T-54).
+    /// The sole candidate, or the longest common prefix of several — but only when that lengthens
+    /// the current token (otherwise Tab is a no-op and the dropdown disambiguates). A directory
+    /// entry carries a trailing `/`, so completing it moves the token **into** the directory. `None`
+    /// means "leave the composer alone".
+    pub fn slash_complete(&self) -> Option<String> {
+        let ms = self.slash_matches.lock().unwrap().clone();
+        if ms.is_empty() {
+            return None;
+        }
+        let text = self.composer.lock().unwrap().clone();
+        let token = trailing_token(&text);
+        let repl = match ms.as_slice() {
+            [only] => only.clone(),
+            many => {
+                let lcp = longest_common_prefix(many)?;
+                if lcp.len() <= token.len() {
+                    return None;
+                }
+                lcp
+            }
+        };
+        let new_text = replace_trailing_token(&text, &repl);
+        if new_text == text {
+            return None;
+        }
+        *self.composer.lock().unwrap() = new_text.clone();
+        *self.composer_cursor.lock().unwrap() = new_text.chars().count() as u16;
+        self.refresh_slash_menu();
+        self.draw();
+        Some(new_text)
+    }
+
+    /// The session working directory (#213, T-54), against which an `@`/path-like token resolves.
+    /// The runner sets it once at session start; the renderer cannot know the cwd itself.
+    pub fn set_cwd(&self, cwd: impl Into<PathBuf>) {
+        *self.cwd.lock().unwrap() = cwd.into();
+        self.refresh_slash_menu();
+        self.draw();
     }
 
     /// Close the completion dropdown without changing the composer (#213, Esc).
@@ -2213,5 +2309,29 @@ mod tests {
             "a non-slash closes the dropdown"
         );
         assert_eq!(ui.slash_accept(), None);
+    }
+
+    /// #213 (T-54): the file-path source — an `@`/path-like trailing token opens the dropdown on
+    /// the cwd's entries, a directory completes to its `/` prefix, and a slash command is
+    /// unaffected (the two sources never shadow each other).
+    #[test]
+    fn path_token_opens_the_dropdown_against_the_cwd() {
+        let dir = std::env::temp_dir().join(format!("jack-tui-pc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(dir.join("src"));
+        let _ = std::fs::write(dir.join("Cargo.toml"), "x");
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.set_cwd(dir.clone());
+        // `@sr` → the directory `src/` (single match).
+        ui.set_composer("@sr");
+        assert_eq!(ui.slash_menu_matches(), vec!["@src/".to_string()]);
+        assert_eq!(ui.slash_accept().as_deref(), Some("@src/"));
+        // The command source is unaffected by a set cwd.
+        ui.set_composer("/q");
+        assert_eq!(ui.slash_menu_matches(), vec!["/quit".to_string()]);
+        // Accept replaces ONLY the trailing token, keeping the prose before it.
+        ui.set_composer("look @Car");
+        assert_eq!(ui.slash_accept().as_deref(), Some("look @Cargo.toml"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
