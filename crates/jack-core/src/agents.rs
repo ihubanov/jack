@@ -35,22 +35,50 @@ use crate::agent::{Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutp
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
 
-/// The `Agent` tool's model-facing description: **Jack's own delegation guidance** (P-30), written
-/// from the §10 checklist — when to reach for a sub-agent, when not to, and how to write its task.
+/// §10 **classic delegation** fence (the doc's `fork mode off` block) — `docs/HARNESS_AGENT_PROMPTS.md`
+/// verbatim. The document states the Assistant receives its delegation guidance *via the Agent tool's
+/// own description*; this is the reproduced part of that description.
+pub const SPEC_AGENT_DELEGATION: &str = r##"Use the Agent tool with specialized agents when the task at hand matches the agent's description.
+Subagents are valuable for parallelizing independent queries or for protecting the main context window
+from excessive results, but they should not be used excessively when not needed. Importantly, avoid
+duplicating work that subagents are already doing - if you delegate research to a subagent, do not also
+perform the same searches yourself."##;
+
+/// §10 **fork mode** fence (the doc's `fork mode on` block) — `docs/HARNESS_AGENT_PROMPTS.md` verbatim.
+const SPEC_AGENT_FORK: &str = r##"Calling the Agent tool without a subagent_type creates a fork, which runs in the background and keeps
+its tool output out of your context — so you can keep chatting with the user while it works. Reach for
+it when research or multi-step implementation work would otherwise fill your context with raw output you
+won't need again. **If you ARE the fork** — execute directly; do not re-delegate."##;
+
+/// The `Agent` tool's model-facing description.
 ///
-/// The `input_schema` below mirrors the observed reference schema; this *text* is Jack's own, not
-/// the reference's reproduced prose.
-pub const AGENT_TOOL_DESCRIPTION: &str =
-    "Launch a sub-agent to carry out a complex, multi-step task on its own, and get its report back.\n\
-\n\
-Reach for it when the task matches a sub-agent type's description, when you can run independent \
-searches in parallel, or when the raw output would otherwise fill your own context with material you \
-will not need again. Do not reach for it on every turn, and once you have delegated something do not \
-do the same work yourself — that duplicates effort and wastes you both.\n\
-\n\
-Write the task for a colleague who cannot see this conversation: give the goal, the constraints, and \
-exactly what you want back. Name the files, paths, or symbols you already know. The sub-agent starts \
-with no history but your prompt.";
+/// **§10 of `docs/HARNESS_AGENT_PROMPTS.md` is reproduced here, verbatim** (the #230 supervisor ruling,
+/// 2026-10-18): the two fenced blocks the document carries — classic delegation and fork mode — appear
+/// above as [`SPEC_AGENT_DELEGATION`] and [`SPEC_AGENT_FORK`] and are composed into this string
+/// unchanged. The document says the remaining part of the tool description ("guidance on *writing the
+/// prompt* for a sub-agent … worked examples of good vs. poor delegation") is **not reproduced in full**
+/// (§10, final paragraph); that gap is filled by Jack's own text (the first and last paragraphs below),
+/// which is Jack's existing wording — **not invented here**, and marked as covering the gap.
+///
+/// The `input_schema` below mirrors the observed reference schema; the schema *prose* is a concise
+/// stand-in. (Provenance: structure `observed`, the two reproduced fences `operator-specified`, the
+/// gap-filling prose `operator-specified`.)
+pub const AGENT_TOOL_DESCRIPTION: &str = r##"Launch a sub-agent to carry out a complex, multi-step task on its own, and get its report back.
+
+Use the Agent tool with specialized agents when the task at hand matches the agent's description.
+Subagents are valuable for parallelizing independent queries or for protecting the main context window
+from excessive results, but they should not be used excessively when not needed. Importantly, avoid
+duplicating work that subagents are already doing - if you delegate research to a subagent, do not also
+perform the same searches yourself.
+
+Calling the Agent tool without a subagent_type creates a fork, which runs in the background and keeps
+its tool output out of your context — so you can keep chatting with the user while it works. Reach for
+it when research or multi-step implementation work would otherwise fill your context with raw output you
+won't need again. **If you ARE the fork** — execute directly; do not re-delegate.
+
+Write the task for a colleague who cannot see this conversation: give the goal, the constraints, and
+exactly what you want back. Name the files, paths, or symbols you already know. The sub-agent starts
+with no history but your prompt."##;
 
 /// The `Agent` tool definition as advertised to the model.
 ///
@@ -206,8 +234,10 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
 // refusal to write, the verifier's `VERDICT:` contract) was unenforced by construction: the tool
 // allowlist stopped the call, nothing shaped the behaviour.
 //
-// Provenance class: **operator-specified** (the structure), never `observed` — the text is Jack's
-// own, written from the spec as a behavioural checklist, not copied from any reference.
+// Provenance class: **operator-specified**, never `observed` — the per-type prompts are the fenced
+// text of the operator's own `docs/HARNESS_AGENT_PROMPTS.md` §3–§9 (#230 operator ruling, 2026-10-17),
+// copied byte-for-byte from that document; only the assembly-time voice rename is applied (see
+// [`crate::prompt::apply_voice`]).
 
 /// How a sub-agent picks its model (spec §1): inherit the lead's, or a named (typically
 /// smaller/faster) one.
@@ -226,8 +256,8 @@ pub enum ModelChoice {
 /// source of truth, reachable through [`SubagentDefinition::allowlist`].
 ///
 /// `system: None` means "no prompt written for this type yet"; [`FALLBACK_SUBAGENT_PROMPT`] then
-/// applies, so a definition supplying none still gets something coherent. The per-type prompts
-/// (Explore, Plan, verification, …) land with P-23..P-29.
+/// applies, so a definition supplying none still gets something coherent. Every registered type
+/// (P-23..P-29, P-31) supplies its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentDefinition {
     /// The type name (`agentType`), e.g. `Explore`.
@@ -489,6 +519,38 @@ Guidelines:
   must be used for further status line changes. Also ensure that the user is informed that they can ask
   the Assistant to continue to make changes to the status line."####;
 
+/// The `claude-takeover` (session-takeover) sub-agent's own system prompt (P-31).
+/// **`docs/HARNESS_AGENT_PROMPTS.md` §8 fence, verbatim as written** — the doc marks this agent's
+/// prompt *generalised* (2026-10-18 supervisor ruling: the generalised text **is** the spec). It names
+/// command-line *applications* ("an upstream CLI installation", "this CLI"), not the product stand-in,
+/// so — per the bare-`CLI` ruling — those tokens stay exactly as written and the voice table does not
+/// touch them. Pinned to the fence by `every_agent_prompt_matches_its_spec_fence`.
+pub const SESSION_TAKEOVER_SUBAGENT_PROMPT: &str = r##"You are the session-takeover agent. Your job is to migrate assets from an upstream CLI installation
+into this one and to set up chat-session takeover, so the user can continue work they started in the
+upstream CLI.
+
+The upstream CLI stores project config and chat transcripts under its own config directory; this CLI
+uses a differently-named config directory. File formats are identical — only the directory name differs.
+
+Use the takeover CLI subcommand (it reads the upstream config READ-ONLY and only writes under this
+CLI's config; it is idempotent and supports --dry-run):
+  takeover detect                    # recon: importable config + session list
+  takeover session list              # rich list of upstream sessions
+  takeover session info <uuid>       # deep dive on one session
+  takeover config                    # import agents/skills/commands/hooks (project + global)
+  takeover config --project-only     # only this repo's config
+  takeover session <uuid|latest>     # import a session to continue
+
+Operating rules:
+- ALWAYS run `detect` first and base your actions on what it reports.
+- Do exactly the migration the caller asked for; use --dry-run first if the scope is large or ambiguous,
+  then apply.
+- Never write under the upstream config directory and never modify anything there.
+- A session cannot be resumed from within an agent. After importing a session, report the exact command
+  to continue it: `cd <project> && <cli> --resume <uuid>`.
+- End with a concise report: what config was copied, which sessions were imported, and the resume
+  command(s). The caller relays this to the user."##;
+
 /// The when-to-use text for the `statusline-setup` type, shown to the lead (P-28).
 pub const STATUSLINE_SETUP_WHEN_TO_USE: &str =
     "configure the user's status line setting — use it when the user asks to set up or change the \
@@ -691,9 +753,9 @@ pub const SUBAGENT_TYPES: &[&str] = &[
 /// omitted type (mirroring [`tool_allowlist`]'s fallback).
 ///
 /// A `system` of `None` means "no prompt written for this type yet", and [`FALLBACK_SUBAGENT_PROMPT`]
-/// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25), `verification` (P-26) and
-/// `statusline-setup` (P-28) supply their own; the takeover type stays `None` (P-31, deliberately
-/// not built). `when_to_use` is Jack's own brief description, not a copied string.
+/// applies. `general-purpose` (P-23), `Explore` (P-24), `Plan` (P-25), `verification` (P-26),
+/// `statusline-setup` (P-28) and `claude-takeover` (P-31) all supply their own. `when_to_use` is
+/// Jack's own brief description, not a copied string.
 #[must_use]
 pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
     let d = |agent_type, when_to_use, system| SubagentDefinition {
@@ -727,10 +789,11 @@ pub fn subagent_definition(agent_type: Option<&str>) -> SubagentDefinition {
             STATUSLINE_SETUP_WHEN_TO_USE,
             Some(STATUSLINE_SETUP_SUBAGENT_PROMPT),
         ),
+        // P-31 — the session-takeover agent; it carries its own (§8, generalised) prompt.
         Some("claude-takeover") => d(
             "claude-takeover",
             "imports another tool's project configuration into Jack",
-            None,
+            Some(SESSION_TAKEOVER_SUBAGENT_PROMPT),
         ),
         // P-23 — the general-purpose agent.
         _ => d(
@@ -1219,6 +1282,25 @@ mod tests {
         fence_body(spec_region(anchor))
     }
 
+    /// Every **top-level** fence body in a region, in document order — for §10, which carries two
+    /// separate fenced blocks (classic delegation, then fork mode). A line that is exactly ``` toggles
+    /// in/out; the §10 fences contain no nested ```, so this is exact.
+    fn fence_bodies(region: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current: Option<Vec<&str>> = None;
+        for line in region.lines() {
+            if line.trim() == "```" {
+                match current.take() {
+                    None => current = Some(Vec::new()),
+                    Some(body) => out.push(body.join("\n")),
+                }
+            } else if let Some(body) = current.as_mut() {
+                body.push(line);
+            }
+        }
+        out
+    }
+
     /// `spec_fence(anchor)` with the assembly-time voice rename applied — the bytes a sub-agent is
     /// actually sent (see [`crate::prompt::apply_voice`]).
     fn spec_fence_voiced(anchor: &str) -> String {
@@ -1644,14 +1726,16 @@ mod tests {
             "the record carries when-to-use"
         );
         assert_eq!(explore.model, ModelChoice::Inherit);
-        // Explore (P-24) and statusline-setup (P-28) carry their own prompts; the takeover type
-        // is the only one still on the fallback (P-31, deliberately not built).
+        // Explore (P-24), statusline-setup (P-28) and turnover (P-31) all carry their own prompts.
         assert_eq!(explore.system, Some(EXPLORE_SUBAGENT_PROMPT));
         assert_eq!(
             subagent_definition(Some("statusline-setup")).system,
             Some(STATUSLINE_SETUP_SUBAGENT_PROMPT)
         );
-        assert_eq!(subagent_definition(Some("claude-takeover")).system, None);
+        assert_eq!(
+            subagent_definition(Some("claude-takeover")).system,
+            Some(SESSION_TAKEOVER_SUBAGENT_PROMPT)
+        );
         // The allowlist still comes from the one existing source of truth.
         assert_eq!(
             explore.allowlist(),
@@ -1679,9 +1763,12 @@ mod tests {
             "a sub-agent must not be sent the lead's prompt"
         );
         assert!(p.starts_with(EXPLORE_SUBAGENT_PROMPT));
-        // A type with no prompt of its own still falls back coherently — rendered (voice-applied).
+        // The takeover agent (P-31) carries its own §8 prompt too — rendered (voice-applied), never
+        // the fallback, and never the lead's prompt.
         let s = subagent_system_prompt(Some("claude-takeover"), "");
-        assert!(s.starts_with(&crate::prompt::apply_voice(FALLBACK_SUBAGENT_PROMPT)));
+        assert!(s.starts_with(&crate::prompt::apply_voice(
+            SESSION_TAKEOVER_SUBAGENT_PROMPT
+        )));
         assert!(!s.contains(crate::JACK_SYSTEM_PROMPT));
     }
 
@@ -1748,6 +1835,7 @@ mod tests {
             (PLAN_SUBAGENT_PROMPT, "## 5. Sub-agent"),
             (VERIFICATION_SUBAGENT_PROMPT, "## 6. Sub-agent"),
             (STATUSLINE_SETUP_SUBAGENT_PROMPT, "## 7. Sub-agent"),
+            (SESSION_TAKEOVER_SUBAGENT_PROMPT, "## 8. Sub-agent"),
         ] {
             assert_eq!(
                 constant,
@@ -1820,16 +1908,79 @@ mod tests {
     }
 
     #[test]
-    fn agent_tool_description_carries_delegation_guidance() {
-        // P-30: when to delegate, when not, and how to write the sub-agent's task.
+    fn agent_tool_description_carries_the_spec_delegation_fences() {
+        // §10 (2026-10-18 supervisor ruling): every part the document reproduces is in, verbatim —
+        // the two fenced blocks (classic delegation, fork mode). These fences carry no stand-in, so
+        // the assembly-time voice rename leaves them untouched.
         let d = AGENT_TOOL_DESCRIPTION;
-        assert!(d.contains("Reach for it when"));
-        assert!(d.contains("Do not reach for it on every turn"));
-        assert!(d.contains("do not do the same work yourself"));
+        assert!(
+            d.contains(SPEC_AGENT_DELEGATION),
+            "the classic-delegation fence is missing from the Agent tool description"
+        );
+        assert!(
+            d.contains(SPEC_AGENT_FORK),
+            "the fork-mode fence is missing from the Agent tool description"
+        );
+        // The part the document does NOT reproduce ("guidance on writing the prompt") is filled with
+        // Jack's own existing wording, not invented — marked as the gap in the const's doc comment.
         assert!(d.contains("exactly what you want back"));
-        // It is Jack's own text (no vendor name appears in it — checked by the anthropic-trace
-        // gate over this very file, so it is not re-asserted with the vendor literal here).
-        assert!(d.contains("sub-agent"));
+        assert!(d.contains("The sub-agent starts"));
+    }
+
+    /// Both §10 fences are the document's own text, byte-for-byte, so an edit to the Rust string (or
+    /// a paraphrase) drifts the suite red rather than silently.
+    #[test]
+    fn the_delegation_fences_are_the_spec_text() {
+        let fences = fence_bodies(spec_region_between("## 10. The fork", None));
+        assert_eq!(fences.len(), 2, "§10 carries two fenced blocks");
+        assert_eq!(
+            SPEC_AGENT_DELEGATION, fences[0],
+            "the classic-delegation fence is not the document's text verbatim"
+        );
+        assert_eq!(
+            SPEC_AGENT_FORK, fences[1],
+            "the fork-mode fence is not the document's text verbatim"
+        );
+    }
+
+    /// The 2026-10-18 supervisor ruling on bare product `CLI`: §7's `the user's CLI settings` renders
+    /// as the product's own name in the shipped prompt, while the fence constant keeps the document's
+    /// bytes (so the fence test still pins it). A `CLI` meaning a command-line interface in general
+    /// (§6's `CLI/script changes`) stays exactly as written.
+    #[test]
+    fn statusline_prompt_renames_the_bare_product_cli() {
+        let shipped = subagent_system_prompt(Some("statusline-setup"), "");
+        assert!(
+            shipped.contains("the user's Jack settings"),
+            "the §7 bare product `CLI` must render as the product's name:\n{shipped}"
+        );
+        assert!(
+            !shipped.contains("the user's CLI settings"),
+            "the bare product `CLI` must not survive the rename"
+        );
+        // The fence constant is untouched (still the document's bytes).
+        assert!(STATUSLINE_SETUP_SUBAGENT_PROMPT.contains("the user's CLI settings"));
+        // §6's `CLI/script changes` is a generic term (a category of change) and stays written.
+        assert!(VERIFICATION_SUBAGENT_PROMPT.contains("**CLI/script changes**"));
+        let verifier = subagent_system_prompt(Some("verification"), "");
+        assert!(
+            verifier.contains("**CLI/script changes**"),
+            "a generic `CLI` must stay exactly as written"
+        );
+    }
+
+    /// §8 (2026-10-18 supervisor ruling): the session-takeover prompt is the document's *generalised*
+    /// text verbatim as written. Its `CLI` tokens name command-line **applications** (the upstream
+    /// tool, "this CLI" install), not the product stand-in, so the voice rename leaves them alone.
+    #[test]
+    fn takeover_prompt_is_the_generalised_spec_text_verbatim() {
+        let shipped = subagent_system_prompt(Some("claude-takeover"), "");
+        assert!(shipped.contains("an upstream CLI installation"));
+        assert!(shipped.contains("this CLI\nuses a differently-named config directory"));
+        assert_eq!(
+            subagent_definition(Some("claude-takeover")).system,
+            Some(SESSION_TAKEOVER_SUBAGENT_PROMPT)
+        );
     }
 
     #[test]

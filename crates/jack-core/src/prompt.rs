@@ -19,7 +19,10 @@
 //! constant is the fence byte-for-byte; `every_static_section_matches_its_spec_fence` asserts the
 //! constant equals the fence, and `assembled_prompt_contains_every_spec_fence` asserts the assembled
 //! prompt carries each fence (after the assembly-time voice rename) exactly, so the code cannot drift
-//! from the document.
+//! from the document. The two DYNAMIC §2 sections are pinned the same way: §2.9 `# Session-specific
+//! guidance` is the fence exactly, and §2.11 `# Environment` is the fence with its `{{PLACEHOLDER}}`s
+//! **kept as placeholders** in the constant ([`SPEC_ENVIRONMENT`]) and filled only at render
+//! ([`environment`]).
 //!
 //! **Product voice is renamed at assembly, not in the text.** The scrubbed document calls the
 //! application **"the CLI"** and its persona **"the Assistant"** (§1 "Scrubbing") — stand-ins for the
@@ -163,8 +166,13 @@ pub fn registry() -> Vec<Section> {
             render: output_efficiency,
         },
         // --- dynamic: per-session, below the cache boundary (P-02) -----------------------------
-        // Order follows the spec's assembly (§1): MEMORY, then # Environment, then the conditional
-        // tail sections P-14..P-18.
+        // Order follows the spec's assembly (§1): # Session-specific guidance, then MEMORY, then
+        // # Environment, then the conditional tail sections P-14..P-18.
+        Section {
+            name: "session_guidance",
+            side: Side::Dynamic,
+            render: session_guidance,
+        },
         Section {
             name: "memory",
             side: Side::Dynamic,
@@ -218,10 +226,21 @@ pub fn assemble(facts: &Facts) -> String {
 /// applied by [`assemble_with`]. It runs over the **assembled** text only — the `SPEC_*` constants
 /// keep the document's bytes, so the fence-matching tests still prove there is no paraphrase.
 ///
-/// Deliberately **not** an entry: the bare token `CLI` where the document uses it as a *generic*
-/// term (e.g. "**CLI**/script changes" in §6, "the user's **CLI** settings" in §7), which is not the
-/// product stand-in and stays exactly as written.
-pub const VOICE_SUBSTITUTIONS: &[(&str, &str)] = &[("the CLI", "Jack"), ("the Assistant", "Jack")];
+/// Deliberately **not** an entry: the bare token `CLI` where the document uses it as a *generic* term
+/// (a command-line interface in general) — "**CLI**/script changes" in §6 (a category of change, like
+/// "frontend changes"), and every `CLI` token in §8 (which names a command-line *application* —
+/// the upstream tool and "this CLI" install — not the product stand-in) — stays exactly as written.
+///
+/// The bare `CLI` that **does** stand for the product is listed here explicitly (supervisor ruling,
+/// 2026-10-18), each with its own golden test — never a blanket `CLI → Jack`:
+/// - §7 `the user's CLI settings` → the product's settings;
+/// - §2.9 `built-in CLI commands` → the commands built into the product.
+pub const VOICE_SUBSTITUTIONS: &[(&str, &str)] = &[
+    ("the CLI", "Jack"),
+    ("the Assistant", "Jack"),
+    ("the user's CLI settings", "the user's Jack settings"),
+    ("built-in CLI commands", "built-in Jack commands"),
+];
 
 /// Applies [`VOICE_SUBSTITUTIONS`] to a rendered section body, left to right (each entry sees the
 /// previous entry's result). The single seam through which the stand-ins become the product's name.
@@ -448,6 +467,45 @@ Focus text output on:
 If you can say it in one sentence, don't use three. Prefer short, direct sentences over long
 explanations. This does not apply to code or tool calls."##;
 
+/// §2.9 `# Session-specific guidance`. The document's fence verbatim (see the module note on voice).
+/// The document marks it *dynamic* (assembled from whichever bullets apply); in the standard profile
+/// the "common" bullets shown are the active set, so the section is always present.
+const SPEC_SESSION_GUIDANCE: &str = r##"# Session-specific guidance
+ - If you do not understand why the user has denied a tool call, use the AskUserQuestion tool to ask
+   them.
+ - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth
+   login`), suggest they type `! <command>` in the prompt — the `!` prefix runs the command in this
+   session so its output lands directly in the conversation.
+ - Use the Agent tool with specialized agents when the task at hand matches the agent's description.
+   Subagents are valuable for parallelizing independent queries or for protecting the main context
+   window from excessive results, but they should not be used excessively when not needed. Importantly,
+   avoid duplicating work that subagents are already doing - if you delegate research to a subagent, do
+   not also perform the same searches yourself.
+ - For simple, directed codebase searches (e.g. for a specific file/class/function) use the Glob or
+   Grep tools directly.
+ - For broader codebase exploration and deep research, use the Agent tool with subagent_type=Explore.
+   This is slower than using Glob/Grep directly, so use this only when a simple, directed search proves
+   to be insufficient or when your task will clearly require more than 3 queries.
+ - /<skill-name> (e.g., /commit) is shorthand for users to invoke a user-invocable skill. When
+   executed, the skill gets expanded to a full prompt. Use the Skill tool to execute them. IMPORTANT:
+   Only use the Skill tool for skills listed in its user-invocable skills section - do not guess or use
+   built-in CLI commands."##;
+
+/// §2.11 `# Environment` — the document's fence verbatim, `{{PLACEHOLDER}}`s kept as placeholders and
+/// **filled at assembly** ([`environment`], P-13). The `{{MODEL_INFO}}` line carries the document's
+/// own `← …` note explaining what that placeholder expands to (the vendor-specific model bullets it
+/// stands in for); the whole line, note and all, is filled at render, never shipped. Pinned to the
+/// fence — placeholders and all — by `the_environment_section_matches_its_spec_fence`. The document's
+/// prose (§2.11) adds the worktree warning and any additional working directories after the fence.
+const SPEC_ENVIRONMENT: &str = r##"# Environment
+You have been invoked in the following environment:
+ - Primary working directory: {{CWD}}
+ - Is a git repository: {{true|false}}
+ - Platform: {{linux|darwin|win32}}
+ - Shell: {{shell name}}
+ - OS Version: {{uname -sr}}
+ - {{MODEL_INFO}}   ← "You are powered by the model named <name>. The exact model ID is <id>." + knowledge-cutoff line"##;
+
 /// §2.1 identity preamble. Static. The document's fence verbatim (see the module note on voice).
 fn identity(_: &Facts) -> String {
     SPEC_IDENTITY.to_string()
@@ -488,37 +546,63 @@ fn output_efficiency(_: &Facts) -> String {
     SPEC_OUTPUT_EFFICIENCY.to_string()
 }
 
-/// Environment (P-13) — what the model could not see before. Dynamic.
+/// §2.9 `# Session-specific guidance`. Dynamic (assembled from the applicable bullets); the standard
+/// profile's set is the fence verbatim, so it reads no per-session fact here.
+fn session_guidance(_: &Facts) -> String {
+    SPEC_SESSION_GUIDANCE.to_string()
+}
+
+/// Environment (P-13) — the `# Environment` section (doc §2.11), what the model could not see before.
+/// Dynamic.
+///
+/// The static text is the document's §2.11 fence byte-for-byte ([`SPEC_ENVIRONMENT`], placeholders
+/// included); assembly fills its placeholders from the session's [`Facts`]. Filling:
+/// `{{CWD}}` → cwd, `{{true|false}}` → the git flag, `{{linux|darwin|win32}}` → the OS family,
+/// `{{shell name}}` → the shell, `{{uname -sr}}` → `platform` (the host triple — Jack captures no
+/// separate `uname`, so the closest fact fills the version slot), and `{{MODEL_INFO}}` → the model
+/// identity line (dropped whole when no model is known). The document's prose adds the worktree
+/// warning and any extra directories, appended here after the fence.
 fn environment(f: &Facts) -> String {
-    let mut s = String::from("# Environment\n");
-    s.push_str(&format!("- Working directory: {}", f.cwd));
-    s.push_str(&format!(
-        "\n- Git repository: {}",
-        if f.is_git { "yes" } else { "no" }
-    ));
+    let mut out = String::new();
+    for line in SPEC_ENVIRONMENT.lines() {
+        // The `{{MODEL_INFO}}` line — placeholder *and* the document's own trailing `← …` note — is
+        // filled as one unit, or dropped entirely when no model identity is known.
+        if line.contains("{{MODEL_INFO}}") {
+            if f.model.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                " - You are powered by the model named {m}. The exact model ID is {m}.",
+                m = f.model
+            ));
+            if !f.knowledge_cutoff.is_empty() {
+                out.push_str(&format!(" Your knowledge cutoff is {}.", f.knowledge_cutoff));
+            }
+            out.push('\n');
+            continue;
+        }
+        let filled = line
+            .replace("{{CWD}}", &f.cwd)
+            .replace("{{true|false}}", if f.is_git { "true" } else { "false" })
+            .replace("{{linux|darwin|win32}}", &f.os)
+            .replace("{{shell name}}", &f.shell)
+            .replace("{{uname -sr}}", &f.platform);
+        out.push_str(&filled);
+        out.push('\n');
+    }
     if f.is_worktree {
-        s.push_str(
-            "\n- NOTE: this session is inside a git worktree — edits here are not on the main \
-             working tree.",
+        out.push_str(
+            " - NOTE: this session is inside a git worktree — run everything from the worktree \
+             directory; do not `cd` to the original repository root.\n",
         );
     }
     if !f.extra_dirs.is_empty() {
-        s.push_str(&format!(
-            "\n- Additional directories: {}",
+        out.push_str(&format!(
+            " - Additional directories: {}\n",
             f.extra_dirs.join(", ")
         ));
     }
-    s.push_str(&format!("\n- Platform: {} ({})", f.platform, f.os));
-    if !f.shell.is_empty() {
-        s.push_str(&format!("\n- Shell: {}", f.shell));
-    }
-    if !f.model.is_empty() {
-        s.push_str(&format!("\n- Model: {}", f.model));
-    }
-    if !f.knowledge_cutoff.is_empty() {
-        s.push_str(&format!("\n- Knowledge cutoff: {}", f.knowledge_cutoff));
-    }
-    s
+    out
 }
 
 #[cfg(test)]
@@ -592,20 +676,22 @@ mod tests {
     ];
 
     /// THE GOLDEN TEST. The assembled bytes equal the operator's document **with the voice rename
-    /// applied**: each static section is its §2 fence byte-for-byte except the stand-ins, in the
-    /// spec's assembly order (§1), followed by the `# Environment` block. `want` is READ from the
-    /// document, so the two can never drift, and a section that stops tracking the document — or a
-    /// stray section added to the registry — is caught here.
+    /// applied**: each §2 section is its fence byte-for-byte except the stand-ins, in the spec's
+    /// assembly order (§1) — the eight static sections, then the §2.9 `# Session-specific guidance`
+    /// section, then the `# Environment` block. `want` is READ from the document, so the two can
+    /// never drift, and a section that stops tracking the document — or a stray section added to the
+    /// registry — is caught here.
     #[test]
     fn golden_assembled_prompt_bytes() {
         let got = assemble(&facts());
         let want = format!(
-            "{}\n\n{}",
+            "{}\n\n{}\n\n{}",
             ANCHORS
                 .iter()
                 .map(|(_, anchor)| spec_fence_voiced(anchor))
                 .collect::<Vec<_>>()
                 .join("\n\n"),
+            spec_fence_voiced("### 2.9 "),
             apply_voice(&environment(&facts())),
         );
         assert_eq!(
@@ -652,6 +738,78 @@ mod tests {
                  docs/HARNESS_AGENT_PROMPTS.md"
             );
         }
+        // §2.9 is dynamic but its fence is fixed in the standard profile, so it too is carried
+        // byte-for-byte (after the voice rename).
+        assert!(
+            got.contains(&spec_fence_voiced("### 2.9 ")),
+            "the assembled prompt is missing the §2.9 Session-specific guidance fence"
+        );
+    }
+
+    /// The §2.9 constant IS its fence, byte-for-byte — a paraphrase (or an edit to the Rust string
+    /// instead of the document) is a failure, not a silent drift.
+    #[test]
+    fn the_session_guidance_section_matches_its_spec_fence() {
+        assert_eq!(
+            SPEC_SESSION_GUIDANCE,
+            spec_fence("### 2.9 "),
+            "the §2.9 section is not the document's fence verbatim"
+        );
+    }
+
+    /// The §2.11 constant IS its fence, byte-for-byte, **placeholders kept as placeholders** — a
+    /// paraphrase, a dropped `{{PLACEHOLDER}}`, or an edit to the Rust string instead of the document
+    /// is a failure, not a silent drift.
+    #[test]
+    fn the_environment_section_matches_its_spec_fence() {
+        assert_eq!(
+            SPEC_ENVIRONMENT,
+            spec_fence("### 2.11 "),
+            "the §2.11 Environment section is not the document's fence verbatim"
+        );
+    }
+
+    /// §2.11 "fence + substitution": the rendered `# Environment` is the document's fence with every
+    /// placeholder **filled from the session facts** — none survives, and the document's own static
+    /// labels (`Primary working directory`, `Is a git repository`, …) are carried through unchanged.
+    #[test]
+    fn the_environment_render_fills_the_spec_placeholders() {
+        let got = environment(&facts());
+        for placeholder in [
+            "{{CWD}}",
+            "{{true|false}}",
+            "{{linux|darwin|win32}}",
+            "{{shell name}}",
+            "{{uname -sr}}",
+            "{{MODEL_INFO}}",
+        ] {
+            assert!(
+                !got.contains(placeholder),
+                "the §2.11 placeholder `{placeholder}` was not filled at assembly:\n{got}"
+            );
+        }
+        // The document's static labels and the filled values — the fence's structure, byte-for-byte.
+        for expected in [
+            "# Environment",
+            "You have been invoked in the following environment:",
+            " - Primary working directory: /work/project",
+            " - Is a git repository: true",
+            " - Platform: linux",
+            " - Shell: /bin/bash",
+            " - OS Version: x86_64",
+            " - You are powered by the model named jack-1. The exact model ID is jack-1. Your knowledge cutoff is 2026-01.",
+        ] {
+            assert!(
+                got.contains(expected),
+                "the rendered Environment is missing `{expected}`:\n{got}"
+            );
+        }
+        // The document's `← …` annotation of the placeholder is its note, not prompt text: it must not
+        // ship.
+        assert!(
+            !got.contains("←"),
+            "the document's own placeholder note must not reach the assembled prompt:\n{got}"
+        );
     }
 
     /// The supervisor ruling (2026-10-18): the scrub stand-ins do **not** ship in the binary — the
@@ -672,6 +830,23 @@ mod tests {
         }
     }
 
+    /// The supervisor ruling (2026-10-18) on bare `CLI`: the one that stands for the *product* is
+    /// renamed, in the table explicitly (§2.9 `built-in CLI commands` here; §7's settings string in
+    /// `agents`), while a `CLI` meaning a command-line interface in general stays written. Pins the
+    /// §2.9 entry so a regression cannot re-leak the bare token.
+    #[test]
+    fn the_bare_product_cli_is_renamed_at_assembly() {
+        let got = assemble(&facts());
+        assert!(
+            got.contains("built-in Jack commands"),
+            "the §2.9 bare product `CLI` must render as the product's name:\n{got}"
+        );
+        assert!(
+            !got.contains("built-in CLI commands"),
+            "the bare product `CLI` must not survive the rename"
+        );
+    }
+
     #[test]
     fn the_static_prefix_is_byte_identical_across_sessions() {
         // P-02, as a property not an assertion: two DIFFERENT sessions must share the exact bytes
@@ -682,8 +857,12 @@ mod tests {
         other.shell = "/bin/zsh".into();
         other.is_git = false;
         let b = assemble(&other);
-        let cut = a.find("# Environment").expect("the dynamic section exists");
-        let cut_b = b.find("# Environment").unwrap();
+        // Cut at the first DYNAMIC section's heading (the cache boundary), not at `# Environment`:
+        // §2.9 `# Session-specific guidance` and the memory section are dynamic too.
+        let cut = a
+            .find("# Session-specific guidance")
+            .expect("the dynamic section exists");
+        let cut_b = b.find("# Session-specific guidance").unwrap();
         assert_eq!(
             &a[..cut],
             &b[..cut_b],

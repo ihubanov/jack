@@ -52,6 +52,17 @@ Two consequences recorded so the distinction survives:
 - The `vendor-voice` and `anthropic-trace` gates run over all of it. A prompt section that names the
   vendor in the binary's voice is a gate failure, not an allowlist candidate.
 
+**SUPERSEDED (2026-10-17, #230).** The default above ("Jack's own text") was overturned: the operator
+ruled that `docs/HARNESS_AGENT_PROMPTS.md` is used **verbatim** — the document is the source, only its
+own `{{PLACEHOLDERS}}` substituted — and #230's description reads "same approach as !343". This is why
+the section constants below are the document's fences byte-for-byte, with a golden test
+(`golden_assembled_prompt_bytes`) reading `want` from the document so the two cannot drift. The
+scrubbed stand-ins ("the CLI"/"the Assistant", and the product-referring bare `CLI`) are renamed at
+assembly by `prompt::VOICE_SUBSTITUTIONS` (supervisor ruling), leaving the fences pinned. Three further
+scope calls were resolved by the supervisor, not here: §10 (reproduce every part the doc carries; keep
+Jack's text for the "not reproduced in full" gap), §8 (the *generalised* text is the spec), and bare
+`CLI` (product-referring → the product's name; generic → unchanged).
+
 ---
 
 ## 2. The assembler (spec §1, §2)
@@ -60,17 +71,17 @@ Two consequences recorded so the distinction survives:
 |---|---|---|---|
 | P-01 | A prompt **assembler**: ordered named sections concatenated per session, replacing the single constant | `IN-FLIGHT` | `prompt.rs` registry; **wired** by `jack-core/p-conditional-sections` — the live `-p` turn, the interactive launch and `--dump-system-prompt` now all compose through `session_facts::compose`, so the assembler is no longer dead (`git grep 'prompt::assemble' crates/jack-cli` hits) |
 | P-02 | A **static/dynamic boundary**: everything above it is identical across sessions and cacheable, everything below is per-session | `IN-FLIGHT` | enforced in `assemble_with`; the boundary property test + a conditional-section-above-the-line refusal test pin it — wired by the same MR as P-01 |
-| P-03 | Identity preamble, with the interactive and non-interactive variants distinguished | `PARTIAL` | one constant serves both |
-| P-04 | Intro section, including the security-testing posture and the no-guessed-URLs rule | `ABSENT` | |
-| P-05 | `# System` — output is user-visible, permission modes and denial handling, `<system-reminder>` tags are system-sourced, suspected injection in tool results is flagged to the user, hook feedback counts as the user's, context is compacted automatically | **IN-FLIGHT** | text landed as a STATIC section in !343 (with P-07/P-08) — pending its golden-bytes measurement. |
-| P-06 | `# Doing tasks` | `ABSENT` | |
-| P-07 | `# Executing actions with care` — reversibility and blast radius, confirm before hard-to-reverse or outward-facing actions, authorization does not generalise, no destructive shortcuts around obstacles | **IN-FLIGHT** | text landed as a STATIC section in !343. |
-| P-08 | `# Using your tools` — prefer the dedicated tool over shell, track work, parallelise independent calls | **IN-FLIGHT** | text landed as a STATIC section in !343. |
-| P-09 | `# Tone and style` — including `file_path:line_number` references | `PARTIAL` | the identity constant gestures at tone |
-| P-10 | `# Output efficiency` | `ABSENT` | |
-| P-11 | `# Session-specific guidance` — assembled from whichever bullets apply to the session | `ABSENT` | needs the conditional machinery of P-01 first |
+| P-03 | Identity preamble, with the interactive and non-interactive variants distinguished | `PARTIAL` | `SPEC_IDENTITY` is the §2.1 fence verbatim; **non-coverage:** only the interactive variant is shipped — SDK/non-interactive variants are not distinguished |
+| P-04 | Intro section, including the security-testing posture and the no-guessed-URLs rule | `PRESENT` | `SPEC_INTRO` = §2.2 fence verbatim; **non-coverage:** the Output Style first-sentence rewrite (couples with P-15) is not implemented |
+| P-05 | `# System` — output is user-visible, permission modes and denial handling, `<system-reminder>` tags are system-sourced, suspected injection in tool results is flagged to the user, hook feedback counts as the user's, context is compacted automatically | `PRESENT` | `SPEC_SYSTEM` = §2.3 fence verbatim; pinned by `golden_assembled_prompt_bytes` (!343 text, measured this MR) |
+| P-06 | `# Doing tasks` | `PRESENT` | `SPEC_DOING_TASKS` = §2.4 fence verbatim; pinned by the golden test |
+| P-07 | `# Executing actions with care` — reversibility and blast radius, confirm before hard-to-reverse or outward-facing actions, authorization does not generalise, no destructive shortcuts around obstacles | `PRESENT` | `SPEC_EXECUTING_CARE` = §2.5 fence verbatim; pinned by the golden test |
+| P-08 | `# Using your tools` — prefer the dedicated tool over shell, track work, parallelise independent calls | `PRESENT` | `SPEC_USING_TOOLS` = §2.6 fence verbatim; pinned by the golden test |
+| P-09 | `# Tone and style` — including `file_path:line_number` references | `PRESENT` | `SPEC_TONE_AND_STYLE` = §2.7 fence verbatim; pinned by the golden test |
+| P-10 | `# Output efficiency` | `PRESENT` | `SPEC_OUTPUT_EFFICIENCY` = §2.8 fence verbatim; pinned by the golden test |
+| P-11 | `# Session-specific guidance` — assembled from whichever bullets apply to the session | `PRESENT` | `SPEC_SESSION_GUIDANCE` = §2.9 fence verbatim, a DYNAMIC section placed first below the boundary; the standard-profile bullet set is rendered as-is. This MR |
 | P-12 | Memory / persistent-instruction files injected verbatim | `IN-FLIGHT` | `prompt/memory.rs` + `Facts::memory_files`; resolved from `<config-home>/JACK.md` + `<cwd>/JACK.md` by `jack-cli/src/session_facts.rs`, shown at `--dump-system-prompt` (MR `jack-core/p-conditional-sections`) |
-| P-13 | `# Environment` — cwd, git-or-not, platform, shell, OS version, model identity and cutoff; the extra worktree warning; any additional working directories | **PARTIAL** | `# Environment` renders (cwd/git/worktree/platform/shell/model) but NO model receives it: the block reaches sub-agents (`subagents.rs:138`) and not the lead. OBSERVED COST: the installed build guessed a macOS home dir and burned a turn. Wiring is the row. |
+| P-13 | `# Environment` — cwd, git-or-not, platform, shell, OS version, model identity and cutoff; the extra worktree warning; any additional working directories | **PARTIAL** | `SPEC_ENVIRONMENT` is the §2.11 fence verbatim, placeholders kept as placeholders and filled at assembly (`environment`); the worktree warning + extra dirs are appended. The **lead** now receives it (the live turn composes through `session_facts::compose`, `turn.rs:573`); the **sub-agent trailer** still passes an EMPTY block (`turn.rs:595`, `interactive.rs`/`dump.rs` likewise), so `# Environment` reaches the lead and not yet the child — the remaining wire. OBSERVED COST: the installed build guessed a macOS home dir and burned a turn. |
 | P-14 | `# Language` — only when a non-default language is configured | `IN-FLIGHT` | `prompt/language.rs` + `Facts::language` (setting `language` / `JACK_LANGUAGE`); same MR |
 | P-15 | `# Output Style: <name>` — only when a style is active, and it also rewrites the intro's first sentence | `IN-FLIGHT` | `prompt/output_style.rs` + `Facts::output_style` (setting `output_style` / `JACK_OUTPUT_STYLE`); the intro coupling (P-04) is **not** implemented — P-04 is `ABSENT` |
 | P-16 | `# MCP Server Instructions` — one sub-heading per connected server that supplied instructions | `IN-FLIGHT` | `prompt/mcp_instructions.rs`; `jack-mcp` `connect` now captures the initialize `instructions`, and only **connected** servers reach `Facts::mcp_servers` (a failed server is never advertised) — same MR |
@@ -91,9 +102,9 @@ Two consequences recorded so the distinction survives:
 | P-26 | `verification` — adversarial; may write ephemeral scripts to a temp dir but never touch the project; every check carries the command and its real output; ends with a parseable `VERDICT: PASS\|FAIL\|PARTIAL` | `PRESENT` | `VERIFICATION_SUBAGENT_PROMPT` + a `tool_allowlist` arm denying Agent/ExitPlanMode/Edit/Write/NotebookEdit. !342 |
 | P-27 | The **verification contract** bullet in the lead's own prompt: the lead owns the gate and must verify before reporting completion | `PRESENT` | `JACK_SYSTEM_PROMPT` gains a `# Verification` section naming `subagent_type="verification"`. !342 |
 | P-28 | `statusline-setup` — Read and Edit only; the statusline JSON schema it documents | `PRESENT` | `STATUSLINE_SETUP_SUBAGENT_PROMPT` documents the **reconciled** field list in `docs/spec/tui/statusline.md` §1 (the same list `T-34` emits) — not a second schema; Read+Edit only. This MR |
-| P-29 | The default / fallback sub-agent prompt for a definition that supplies none | `PRESENT` | `FALLBACK_SUBAGENT_PROMPT`; the only type still on it is the takeover type (P-31, not built). !338 |
-| P-30 | Delegation guidance in the `Agent` tool's description: when to delegate, when not to, and the fork regime if enabled | `PRESENT` | `AGENT_TOOL_DESCRIPTION` carries it. **Non-coverage:** the spec's *fork regime* is not implemented (an omitted `subagent_type` resolves to `general-purpose`, not a fork), so the description does not announce one. !345 |
-| P-31 | session-takeover sub-agent | `N/A` | the spec marks it environment-specific and it presupposes an upstream CLI to import from. Jack has no `takeover` subcommand and no upstream. Recorded as deliberately not built, not as a gap |
+| P-29 | The default / fallback sub-agent prompt for a definition that supplies none | `PRESENT` | `FALLBACK_SUBAGENT_PROMPT` is the §9 fence verbatim; every registered type now supplies its own prompt, so it is the `unwrap_or` default only. This MR |
+| P-30 | Delegation guidance in the `Agent` tool's description: when to delegate, when not to, and the fork regime if enabled | `PRESENT` | `AGENT_TOOL_DESCRIPTION` carries **both** §10 fences the document reproduces (classic delegation, fork mode) verbatim — 2026-10-18 supervisor ruling: "put in verbatim every part the doc reproduces". The part the doc says is "not reproduced in full" (how to write the prompt/worked examples) keeps Jack's existing text, marked as the gap. **Non-coverage:** fork *mode itself* is still not implemented (an omitted `subagent_type` resolves to `general-purpose`), so the description announces the regime while the runtime does not yet branch on it. This MR |
+| P-31 | session-takeover sub-agent | `PRESENT` | `SESSION_TAKEOVER_SUBAGENT_PROMPT` is the document's §8 *generalised* fence verbatim as written (2026-10-18 supervisor ruling: the generalised text **is** the spec). The agent is registered; the `takeover` **subcommand** the prompt names is still not implemented (the prompt presupposes it). This MR |
 
 ## 4. Non-agent prompt surfaces (spec §12)
 
