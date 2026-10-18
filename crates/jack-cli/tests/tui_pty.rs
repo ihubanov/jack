@@ -2590,3 +2590,44 @@ fn next_cup_row(bytes: &[u8]) -> Option<usize> {
     }
     (i < bytes.len() && bytes[i] == b'H').then_some(row)
 }
+
+/// GATE 38 (T-42, spec §9.2) — a leading `!` runs the line as a SHELL command in the session and
+/// inserts its output into the conversation, and the model NEVER sees it.
+///
+/// The row: a submission's leading character switches the input mode; `!` is shell mode. Jack runs
+/// the command LOCALLY — no provider call — echoes the `!command` as the user's own turn, and
+/// renders the command's output beneath it. The load-bearing assertion is the same one gate19
+/// makes for `/word`: a reach to the provider (hits == 0) would mean the model was in a position to
+/// role-play the command.
+#[test]
+fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_the_provider() {
+    let _serial = pty_lock();
+    let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
+    let sess = Session::start(&base, &temp_home());
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"!echo t42_probe_output" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("t42_probe_output")),
+        "the shell command's output did not render (T-42):\n{}",
+        sess.grid_text()
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        *hits.lock().unwrap(),
+        0,
+        "a `!` shell command reached the PROVIDER — the model would role-play it (T-42)"
+    );
+    assert!(
+        !sess.grid_text().contains("SHOULD_NOT_RUN"),
+        "the model ran for a `!` shell command (T-42):\n{}",
+        sess.grid_text()
+    );
+}
