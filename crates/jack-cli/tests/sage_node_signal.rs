@@ -67,7 +67,7 @@ fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
     std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
     std::fs::write(dir.join("sage").join("agent.key"), b"jack-239-test-key").expect("agent key");
 
-    let child = Command::new(env!("CARGO_BIN_EXE_jack"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--dump-tasks")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -97,10 +97,13 @@ fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
                 }
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "jack never attached its node (no live sentinel with an attacher)"
-        );
+        if Instant::now() >= deadline {
+            // Reap on the failure path so no `Child` is dropped unwaited
+            // (clippy::zombie_processes).
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("jack never attached its node (no live sentinel with an attacher)");
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
