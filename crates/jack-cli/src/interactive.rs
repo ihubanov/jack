@@ -103,7 +103,10 @@ fn parse_paste_placeholder(s: &str) -> Option<(u32, usize)> {
         return None;
     }
     let _ = after[n_digits..].strip_prefix(" lines]")?;
-    Some((id, "[pasted #".len() + id_digits + 2 + n_digits + " lines]".len()))
+    Some((
+        id,
+        "[pasted #".len() + id_digits + 2 + n_digits + " lines]".len(),
+    ))
 }
 
 /// The assistant-row text that COMMITS a cancelled turn to the transcript (#212, T-45 coherence):
@@ -1119,11 +1122,11 @@ fn spawn_key_reader<F, M, S, K>(
                                     // history keeps the PLACEHOLDER text the user saw, not the blob
                                     // — recalling it must not re-inject thousands of lines.
                                     composer.remember(&text);
-                                    echo(&composer); // clear the composer on submit
                                     // T-15: THIS is where the request is built — expand every
                                     // placeholder back to its stored blob so the model receives the
                                     // real content; a dangling id is left verbatim (never panics).
                                     let text = expand_pastes(&text, &paste_store);
+                                    echo(&composer); // clear the composer on submit
                                     if tx.send(InputEvent::Submit { text }).is_err() {
                                         break;
                                     }
