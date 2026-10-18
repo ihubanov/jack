@@ -13,31 +13,87 @@
 # The publish surface is the EXPORT TREE (ops/publish-export.sh), not git history.
 # A path listed here must be absent from that tree; ops/publish-gate.sh enforces it.
 #
-# NOTE — `crates/jack-beast/` (and the rest of the beast/beast-sage layer) is IN SCOPE ON PURPOSE
-# and must NOT be added to this list. beast-sage is CORE, not deferrable, and ships in the public
-# repo (operator ruling 2026-10-12; docs/operator-decisions.md). It is the only part of Jack that
-# is original work rather than a reimplementation. Its absence below is deliberate, not an oversight.
-
-# The jack-dev plugin: the dev fleet's tooling (roles, hooks, board skills), not the
-# Jack product. Operator-decided EXCLUDE (#106).
+# #242 (2026-10-18) — the public GitHub repo must carry NO vendor/reference trace and NO
+# wording that presents Jack as a reimplementation of "the reference". Two gates enforce
+# that on the export tree AND on every commit of the export history:
+#   * ops/publish-gate.sh       — excluded PATHS present + host/IP/internal-path content leak
+#   * ops/publish-voice-gate.sh — vendor & wording denylist (its own exact file:line allowlist)
+# The list below is the PATHS half: it keeps internal material (plans, evidence, provenance,
+# CI, the publishing toolchain) out of the export so the content/voice gates never have to
+# whitelist it. What survives is the PRODUCT: source, README/legal, install, and the spec.
+#
+# ---------------------------------------------------------------------------------------------
+# The dev fleet's own tooling (roles, hooks, board skills) — operator-decided EXCLUDE (#106).
 .claude-local/
 
-# Operator-decided EXCLUDE (#112): internal development shift-log, not publish material.
-ops/shift-log.md
+# The publishing TOOLCHAIN and every internal gate/shift-log. Not product (#201, #242): these
+# scripts hold internal values BY CONSTRUCTION (a redactor holds its find/replace pairs, the
+# gates hold their class patterns and the internal host as a literal). Excluding ops/ en bloc
+# removes the leak class AND the scanner's findings from ONE place — scan.py derives its skip
+# from THIS file, so there is no second list to drift. The gates stay runnable from the repo;
+# they are only pruned from the EXPORT.
+ops/
 
-# The publish-sync local ledger (#151): records the internal source sha + the remote it published
-# to. LOCAL bookkeeping, never publish material.
-ops/publish-sync.log
+# Internal CI configuration and its local includes (#242 ruling 1/3: the GitHub export has no CI).
+.gitlab-ci.yml
+ci/
 
-# The publishing TOOLCHAIN is not product (#201). These scripts carry internal values BY
-# CONSTRUCTION — a redactor holds its find/replace pairs (ops/publish-scope.sh holds the internal
-# host as a LITERAL), and the gate holds its class patterns. ops/ is inside the export tree, so the
-# published repo would carry them. Excluding the toolchain removes the leak class AND the scanner's
-# findings from ONE place: scan.py derives its skip from THIS file, so there is no second list to
-# drift. The gate stays runnable from the repo (it is only pruned from the EXPORT).
-ops/publish-scope.sh
-ops/publish-gate.sh
-ops/publish-export.sh
-ops/publish-push.sh
-ops/publish-sync.sh
-conformance/ab/dynmem/**
+# Conformance corpora — fixtures and captures RECORDED FROM the reference (#242 A). Observing
+# the running reference is the clean-room method; the recordings are internal evidence, not
+# product, and some carry vendor wire tokens verbatim.
+conformance/
+
+# The provenance corpus and milestone evidence — observation records that pin Jack's behaviour
+# (#242 A). Evidence must never be edited to green a gate; it is excluded instead.
+docs/provenance/
+docs/evidence/
+docs/gates/
+docs/ci/
+docs/release/
+
+# Internal working docs: plans of record, audits, triage, inventories, operator decisions.
+# None is product documentation. The PRODUCT spec ships (docs/spec/**), together with the three
+# operator design inputs kept below.
+docs/anthropic-trace-triage.md
+docs/beast-sage-roadmap.md
+docs/claude-local-inventory.md
+docs/definition-of-complete.md
+docs/fixtures-publication-scan.md
+docs/harness-gap-analysis.md
+docs/harness-implementation-plan.md
+docs/operator-decisions.md
+docs/prompt-assembly-plan.md
+docs/provenance.md
+docs/provenance-corpus-audit.md
+docs/publication-audit-non-fixture.md
+docs/surface-plan.md
+docs/surface-scope.md
+docs/tui-implementation-plan.md
+
+# The plan of record (#242 ruling 3): not published, and nothing public refers to it.
+JACK_REWRITE_PLAN.md
+
+# Internal project state snapshot and the reference pin (#242 A). The reference is an internal
+# observation target, never named in the product.
+STATE.md
+reference.lock
+
+# The license-DECISION workspace (#101) — the drafted options and the internal rationale. The
+# APPLIED licence publishes instead: the root LICENSE + NOTICE (+ CONTRIBUTING.md).
+licensing/
+
+# The internal dev-session launcher (#242 A): it wires this fleet's tree and the reference.
+run-jack-session.sh
+
+# ---------------------------------------------------------------------------------------------
+# KEPT DELIBERATELY (not product-internal; do NOT add):
+#   * crates/**              — the product source. Renamed/handled by the lanes (#242 C), never
+#                              excluded: jack-beast is being RENAMED (not removed), so the crate
+#                              ships under its new name with no "beast" trace. Its absence from
+#                              this list is deliberate.
+#   * docs/spec/**           — the product specification, in Jack's own voice (#242 C).
+#   * docs/AGENTIC_HARNESS_SPEC.md, docs/HARNESS_AGENT_PROMPTS.md, docs/TUI_ARCHITECTURE_SPEC.md
+#                            — the operator's design inputs. Vendor-clean and the product's spec.
+#   * sage-version.lock      — pins Jack's own SAGE brain (#147); install.sh reads it.
+#   * README.md, LICENSE, NOTICE, CONTRIBUTING.md, CHANGELOG.md, Cargo.toml, Cargo.lock,
+#     install.sh, bootstrap.sh, .gitignore, .gitattributes — the product's public face.

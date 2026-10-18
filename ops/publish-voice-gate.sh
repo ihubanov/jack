@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Publish VOICE gate (#242 B): the public export must name no vendor and carry no wording that
+# presents Jack as a reimplementation of "the reference".
+#
+#   ops/publish-voice-gate.sh [tree]                 # scan a tree (default: a fresh export)
+#   ops/publish-voice-gate.sh --history <repo> [rev] # scan EVERY commit of a git repo (default all refs)
+#   ops/publish-voice-gate.sh --list [tree]          # print the hits, do not judge (for worklists)
+#   ops/publish-voice-gate.sh --self-test
+#
+# WHY A SEPARATE GATE. ops/publish-gate.sh enforces the PATHS half of the exclusion list and
+# scans for a host/IP/internal-path CLASS. It says nothing about vendor names or the "we
+# reimplement the reference" Wording — the leak that shipped: README.md read "Jack is a clean-room
+# reimplementation of ... the `claude-local` fork". That is a different class, with its own
+# precise allowlist, so it is a different gate. Both run on the export (ops/publish-sync.sh).
+#
+# DENYLIST (case-insensitive) — #242. Any hit refuses the sync until it is scrubbed:
+#   claude (covers claude-local) · anthropic · beast · sharpshooter · "the reference" ·
+#   reimplement* · "parity with" · "rewrite plan" / REWRITE_PLAN · nirholas
+#
+# ALLOWLIST — ops/publish-voice-allow.txt, EXACT path:line, each with a reason (ruling 2: the wire
+# names stay, as protocol identifiers in code only, with no prose around them). A hit is excused
+# ONLY if its exact path:line is listed. It is deliberately not a token-substring or a path glob:
+# "anthropic" is excused at the ONE line that is the wire header, not everywhere the word appears.
+# Line drift therefore makes the gate RED again — the correct behaviour for a publish gate: re-land
+# the allowlist on purpose. `--list` prints the live path:line to refresh it.
+#
+# SCOPE — the TREE (export) and, with --history, every commit of the export history. It never reads
+# the built binary (that is ops/vendor-voice-gate.sh's job) and it never reads docs/provenance/** or
+# conformance/** — those are excluded from the export (#242 A) and are EVIDENCE, never a place to
+# edit green.
+#
+# Exit: 0 GREEN; 1 RED; 2 usage/precondition error (never a vacuous pass).
+set -euo pipefail
+
+self_path() {
+  local s="$1"
+  case "$s" in
+    */*) printf '%s/%s\n' "$(cd "$(dirname "$s")" && pwd)" "$(basename "$s")" ;;
+    *)   command -v -- "$s" 2>/dev/null || printf '%s\n' "$s" ;;
+  esac
+}
+SELF="$(self_path "$0")"
+HERE="$(cd "$(dirname "$SELF")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+ALLOW="$HERE/publish-voice-allow.txt"
+
+refuse() { echo "publish-voice-gate: $1" >&2; exit 2; }
+
+# #242 denylist, case-insensitive ERE. `claude` covers `claude-local`; `rewrite[ _-]?plan` covers
+# "rewrite plan", "rewrite-plan", "rewrite_plan" and JACK_REWRITE_PLAN.
+DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas'
+
+# ---------------------------------------------------------------------------------------------
+# allowlist: path:line -> reason. Read once into a newline-delimited "path:line" set.
+allow_keys() {
+  [ -f "$ALLOW" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in ''|\#*) continue ;; esac
+    # entry is `path:line<TAB>reason` (or whitespace-separated); the KEY is the FIRST field.
+    local key; key="$(printf '%s' "$line" | awk '{print $1}')"
+    [ -n "$key" ] && printf '%s\n' "$key"
+  done < "$ALLOW"
+}
+
+# scan_tree <tree> : print "path:line:content" for every denylist hit (relative paths, sorted).
+scan_tree() {
+  local tree="$1"
+  ( cd "$tree" && grep -rInE -i -- "$DENY" . 2>/dev/null ) \
+    | sed 's|^\./||' | LC_ALL=C sort || true
+}
+
+# scan_history <repo> [rev] : "commit:path:line:content" over every commit reachable from rev.
+scan_history() {
+  local repo="$1" rev="${2:-}" g
+  [ -d "$repo/.git" ] || refuse "not a git repo: $repo"
+  local -a revs=()
+  while IFS= read -r g; do [ -n "$g" ] && revs+=("$g"); done \
+    < <(git -C "$repo" rev-list ${rev:+--all} ${rev:-HEAD} 2>/dev/null)
+  local c
+  for c in "${revs[@]}"; do
+    git -C "$repo" grep -InE -i -- "$DENY" "$c" -- . 2>/dev/null \
+      | sed "s|^|$c:|" || true
+  done
+}
+
+judge() {  # stdin: hits (path:line:content) ; stdout: the hits whose path:line is NOT allowlisted
+  local keyf; keyf="$(mktemp)"; allow_keys > "$keyf"
+  # one awk pass: strip the trailing `:content`, drop a line iff its `path:line` is allowlisted.
+  awk -v kf="$keyf" '
+    BEGIN { while ((getline k < kf) > 0) if (k != "") allow[k] = 1 }
+    { pl = $0; sub(/:[^:]*$/, "", pl); if (!(pl in allow)) print }
+  '
+  rm -f "$keyf"
+}
+
+do_self_test() {
+  local tmp; tmp="$(mktemp -d)"; trap 'rm -rf "${tmp:-}"' EXIT
+  local fails=0
+  ok()  { echo "  ok:   $1"; }
+  bad() { echo "  FAIL: $1" >&2; fails=$((fails + 1)); }
+
+  # the gate UNDER TEST, as a COPY under a new name with an observable marker after the shebang.
+  mkdir -p "$tmp/ops"
+  awk 'NR==1{ print; print "printf \"VOICE-COPY\\n\" >&2"; next } { print }' "$SELF" > "$tmp/ops/publish-voice-gate.sh"
+  chmod +x "$tmp/ops/publish-voice-gate.sh"
+  local GATE="$tmp/ops/publish-voice-gate.sh"
+  # a COPY of the allowlist, seeded with ONE exact path:line (a wire line at line 7).
+  mkdir -p "$tmp/tree/crates/jack-provider/src"
+  printf 'crates/jack-provider/src/wire.rs:7\twire header (self-test)\n' > "$tmp/ops/publish-voice-allow.txt"
+  run() { "$GATE" "$1" 2>&1; }
+
+  # 1. a clean tree -> GREEN, and the copy marker proves the copy ran.
+  printf 'pub const X: &str = "ok";\n' > "$tmp/tree/src.rs"
+  if out="$(run "$tmp/tree")"; then
+    printf '%s' "$out" | grep -q 'VOICE-COPY' \
+      && ok "copy control: the run printed the COPY marker" || bad "copy control: marker absent"
+    ok "clean -> GREEN"
+  else
+    bad "clean: expected GREEN, got: $out"
+  fi
+
+  # 2. a "the reference" prose hit -> RED
+  printf 'Jack reimplements the reference CLI.\n' > "$tmp/tree/bad.md"
+  if out="$(run "$tmp/tree")"; then bad "prose-hit: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'RED' && printf '%s' "$out" | grep -q 'bad.md:1'; then
+    ok "prose 'the reference'/'reimplements' hit -> RED"
+  else bad "prose-hit: RED for the WRONG reason: $out"; fi
+  rm -f "$tmp/tree/bad.md"
+
+  # 3. a vendor word at an UNLISTED line -> RED (the allowlist is not a blanket)
+  printf 'let s = "anthropic.com";\n' > "$tmp/tree/crates/jack-provider/src/wire.rs"
+  if out="$(run "$tmp/tree")"; then bad "unlisted-line: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'wire.rs:1'; then ok "vendor at an UNLISTED line -> RED"
+  else bad "unlisted-line: RED for the WRONG reason: $out"; fi
+
+  # 4. the vendor word AT the allowlisted exact path:line -> excused (GREEN)
+  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version";\n'; } \
+     > "$tmp/tree/crates/jack-provider/src/wire.rs"
+  if out="$(run "$tmp/tree")"; then ok "allowlisted exact path:line -> GREEN (excused)"
+  else bad "allowlist: a listed path:line was still RED: $out"; fi
+
+  # 5. the SAME token at a DIFFERENT line -> RED (per-line, not per-token)
+  printf 'let v = "anthropic-version";\n// extra\n' > "$tmp/tree/crates/jack-provider/src/wire.rs"
+  if out="$(run "$tmp/tree")"; then bad "line-drift: expected RED (token moved off line 7), got GREEN"
+  elif printf '%s' "$out" | grep -q 'wire.rs:1'; then ok "the same token at a DIFFERENT line -> RED (allowlist is exact path:line)"
+  else bad "line-drift: RED for the WRONG reason: $out"; fi
+
+  # 6. a denylisted DIRECTORY/name in the path is caught through the file content path
+  printf 'pub fn f() {}\n' > "$tmp/tree/crates/jack-beast-marker.rs"
+  # a path is not content; the gate judges CONTENT. A path-only leak (e.g. crates/jack-beast/) is
+  # caught by the exclusion list / a rename, so this asserts the CONTENT path still works after a
+  # beast word appears in content:
+  printf 'let beast = 1;\n' > "$tmp/tree/crates/jack-beast-marker.rs"
+  if out="$(run "$tmp/tree")"; then bad "beast-content: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'jack-beast-marker.rs:1'; then ok "'beast' in content -> RED"
+  else bad "beast-content: RED for the WRONG reason: $out"; fi
+  rm -f "$tmp/tree/crates/jack-beast-marker.rs"
+
+  # 7. --history scans every commit and reports per-commit
+  local h="$tmp/hist"; mkdir -p "$h"; git -C "$h" init -q
+  printf 'clean\n' > "$h/a.txt"
+  git -C "$h" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$h" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm one
+  printf 'Jack is a reimplementation of the reference.\n' > "$h/a.txt"
+  git -C "$h" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$h" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm two
+  printf 'clean again\n' > "$h/a.txt"
+  git -C "$h" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$h" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm three
+  if out="$("$GATE" --history "$h" 2>&1)"; then bad "history: expected RED (a MIDDLE commit leaks), got GREEN"
+  elif printf '%s' "$out" | grep -q 'a.txt:1'; then ok "--history -> RED (a commit that no longer exists in the tip still leaks)"
+  else bad "history: RED for the WRONG reason: $out"; fi
+
+  if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; --history catches a leak present only in a non-tip commit; the copy is exercised."
+  exit 0
+}
+
+# ---------------------------------------------------------------------------------------------
+MODE=gate; TREE=""; HISTORY=""; REV=""
+case "${1:-}" in
+  --self-test) do_self_test ;;
+  --list)      MODE=list; shift ;;
+  --history)   MODE=history; HISTORY="${2:?--history needs a repo}"; shift 2; REV="${1:-}"; shift || true ;;
+  ""|--help|-h)
+    echo "usage: ops/publish-voice-gate.sh [tree]" >&2
+    echo "       ops/publish-voice-gate.sh --history <repo> [rev]" >&2
+    echo "       ops/publish-voice-gate.sh --list [tree]" >&2
+    echo "       ops/publish-voice-gate.sh --self-test" >&2
+    exit 2 ;;
+esac
+
+if [ "$MODE" = history ]; then
+  hits="$(scan_history "$HISTORY" "$REV")"
+else
+  TREE="${1:-}"
+  if [ -z "$TREE" ]; then
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    "$HERE/publish-export.sh" "$tmp" >/dev/null || refuse "fresh export failed"
+    TREE="$tmp"
+  fi
+  [ -d "$TREE" ] || refuse "not a directory: $TREE"
+  hits="$(scan_tree "$TREE")"
+fi
+
+if [ "$MODE" = list ]; then
+  [ -n "$hits" ] && printf '%s\n' "$hits" || echo "(no denylist hits)"
+  exit 0
+fi
+
+survivors="$(printf '%s\n' "$hits" | judge)"
+if [ -n "${survivors//[[:space:]]/}" ]; then
+  n="$(printf '%s\n' "$survivors" | grep -c .)"
+  echo "publish-voice-gate RED: $n unlisted vendor/wording hit(s) — do NOT publish:" >&2
+  printf '  %s\n' "$survivors" >&2
+  echo "  (allowlist: $ALLOW — exact path:line only)" >&2
+  exit 1
+fi
+echo "publish-voice-gate GREEN: no unlisted vendor name or reimplementation wording in the publish surface."

@@ -1,0 +1,19 @@
+# Publish-VOICE allowlist (#242 ruling 2) — the wire names that MAY appear in the export.
+#
+#   exact path:line<TAB>reason
+#
+# Consumed by ops/publish-voice-gate.sh. A denylist hit is excused ONLY when its EXACT path:line is
+# listed here — never a token-substring, never a path glob. Ruling 2: "the wire names stay, as
+# protocol identifiers in code only (anthropic-version, anthropic-beta in wire.rs, plus the egress
+# DENYLIST and PURPOSE_INFERENCE). No prose around them."
+#
+# The reason is REQUIRED. An entry that no longer matches a live hit is a STALE allowlist: line
+# drift makes the gate RED again on purpose, and it is re-landed here only after a human re-reads
+# the line. `ops/publish-voice-gate.sh --list` prints the live path:line to refresh this file.
+#
+# If a piece of code ever needs the host/value not as THIS exact identifier (a test fixture, a doc
+# comment), fix the code — build the value from the constant — do not widen this list.
+crates/jack-provider/src/wire.rs:96	The `anthropic-version` request-header name — the Messages API wire format (ruling 2)
+crates/jack-provider/src/wire.rs:97	The `anthropic-beta` request-header name — the Messages API wire format (ruling 2)
+crates/jack-sandbox/src/egress.rs:23	EGRESS DENYLIST entry `anthropic.com` — the host the string exists to BLOCK (ruling 2)
+crates/jack-sandbox/src/egress.rs:36	EGRESS PURPOSE_INFERENCE label `inference:anthropic-sdk-client` (ruling 2)

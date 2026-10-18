@@ -132,6 +132,9 @@ sync() {
   fi
   "$HERE/publish-gate.sh" "$export_dir" >/dev/null \
     || refuse gate-red "publish-gate is RED on the fresh export (an excluded path, or the internal host/domain, is present) — refusing; the published repo stays on the previous good tree"
+  # #242 B — the VOICE half: no vendor name and no reimplementation wording in the export.
+  "$HERE/publish-voice-gate.sh" "$export_dir" >/dev/null \
+    || refuse voice-red "publish-voice-gate is RED on the fresh export (an unlisted vendor name or reimplementation wording is present) — refusing; the published repo stays on the previous good tree"
 
   # NEW-TOP-LEVEL-PATH TRIPWIRE — the one check that covers leak classes the scanner does not know.
   local tip_top p n new_paths uncleared allowed a
@@ -186,7 +189,8 @@ do_self_test() {
   # --- a scratch "source repo" holding a COPY of the publish toolchain -------------------------
   local src="$tmp/src"
   mkdir -p "$src/ops"
-  cp "$HERE/publish-export.sh" "$HERE/publish-gate.sh" "$HERE/publish-push.sh" "$HERE/publish-exclude.txt" "$src/ops/"
+  cp "$HERE/publish-export.sh" "$HERE/publish-gate.sh" "$HERE/publish-voice-gate.sh" \
+     "$HERE/publish-voice-allow.txt" "$HERE/publish-push.sh" "$HERE/publish-exclude.txt" "$src/ops/"
   # the tool UNDER TEST, as a COPY under a new name, with an observable marker right after the
   # shebang — a re-invocation of the ORIGINAL by an absolute "$HERE/<name>" path would not print it.
   awk 'NR==1{ print; print "printf \"PUBLISH-SYNC-COPY\\n\" >&2"; next } { print }' "$SELF" > "$src/ops/publish-sync.sh"
