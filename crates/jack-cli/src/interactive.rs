@@ -443,6 +443,10 @@ pub async fn run_interactive(
             branch.as_ref().map(|(b, d)| (b.as_str(), *d)),
         ));
     }
+    // #213 (T-54): the file-path completion source resolves `@`/path tokens against the session
+    // cwd, which only the runner knows. Sets it here (once) so it is right regardless of the
+    // launch's own process cwd.
+    ui.set_cwd(cwd.clone());
     let mut agent_config = AgentConfig {
         model,
         max_turns: 8,
@@ -595,6 +599,9 @@ pub async fn run_interactive(
                 // Accept completes the composer to the highlighted command (or `None` if the menu
                 // somehow closed) — the caller needs that text to update its buffer.
                 MenuKey::Accept => menu_ui.slash_accept(),
+                // Tab (T-54): extend to the unambiguous completion. Routed here (not the free
+                // `slash_menu::complete`) so the file-path source can resolve against the cwd.
+                MenuKey::Complete => menu_ui.slash_complete(),
                 MenuKey::Dismiss => {
                     menu_ui.slash_dismiss();
                     Some(menu_ui.composer_text())
@@ -1237,11 +1244,13 @@ fn spawn_key_reader<F, M, S, K>(
                             break;
                         }
                         Some(Key::Tab) => {
-                            // #213 (T-52/T-53): Tab completes the slash command — commands ONLY
-                            // for now (paths and `@` are later). `/q` + Tab → `/quit`; with several
-                            // matches it extends to their longest unambiguous prefix, and is a
-                            // no-op if that would not lengthen the input.
-                            if let Some(done) = jack_tui::slash_menu::complete(composer.text()) {
+                            // #213 (T-52/T-53/T-54): Tab completes the current dropdown source —
+                            // a slash command (`/q` → `/quit`), or a file path when the menu is open
+                            // on an `@`/path-like token (`@sr` → `@src/`). Routed through the
+                            // renderer so a directory completion can resolve against the session
+                            // cwd; with several matches it extends to their longest unambiguous
+                            // prefix, and a closed dropdown is a no-op.
+                            if let Some(done) = on_menu(MenuKey::Complete) {
                                 composer.set(done);
                                 echo(&composer);
                             }

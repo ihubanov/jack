@@ -2556,6 +2556,44 @@ fn gate36_streaming_tail_is_clipped_to_its_last_complete_line() {
     }
 }
 
+/// GATE 37 (#213, T-54) — an `@`/path-like token completes file paths; Tab completes a directory
+/// prefix.
+///
+/// The second suggestion source (§12): a trailing `@`-token opens the dropdown on the entries of
+/// the session cwd, and Tab extends the token to the unambiguous completion — a **directory** entry
+/// carries a trailing `/`. Driven through a real pty, in the test's cwd (`crates/jack-cli`, which
+/// holds `src/`), so `@sr` is a single match.
+///
+/// **Non-coverage:** one trigger token and one completion; not `~` expansion, not a multi-match
+/// longest-common-prefix extension, not a path with spaces.
+#[test]
+fn gate37_path_token_opens_the_dropdown_and_tab_completes_a_directory() {
+    let _serial = pty_lock();
+    let sess = boot();
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // (1) `@sr` opens the file-path dropdown on `src/`.
+    for b in b"@sr" {
+        sess.send(&[*b]);
+    }
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("@src")),
+        "the file-path dropdown did not open for `@sr` (T-54):\n{}",
+        sess.grid_text()
+    );
+    // (2) Tab completes to the directory prefix — the trailing `/` moves INTO the directory.
+    sess.send(b"\t");
+    assert!(
+        sess.wait_until(|s| s.composer_row().contains("@src/")),
+        "`@sr`+Tab did not complete to the directory prefix `@src/` (T-54); composer row = {:?}",
+        sess.composer_row()
+    );
+}
+}
+
 /// The index of the first occurrence of `needle` in `hay`.
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {

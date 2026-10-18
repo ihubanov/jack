@@ -43,6 +43,7 @@ pub mod headless;
 #[cfg(feature = "herdr")]
 pub mod herdr;
 pub mod keymap;
+pub mod path_complete;
 pub mod permission_dialog;
 pub mod rewind;
 pub mod slash_menu;
