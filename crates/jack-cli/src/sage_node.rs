@@ -15,10 +15,33 @@
 //!
 //! An absent node stays **BROKEN**, never a silent empty store (the loud-failure property the
 //! staging transport already has).
+//!
+//! ## Teardown — a node Jack starts must not outlive its Jack (#218)
+//!
+//! Before #218 the child was `Stdio::null()`'d and then **dropped**: dropping a `Child` in Rust
+//! neither kills nor reaps it, so the node reparented to `systemd --user` and ran until a human
+//! killed it or the box rebooted. Two such orphans were found on the operator's work machine long
+//! after their Jack exited (one at 14.0% CPU for 36 minutes, one at 22.8% for thirteen hours),
+//! each holding four ports on a 15 W-capped laptop. So now:
+//!
+//! - **The sentinel counts attachers.** Each Jack that attaches records itself (its `pid` **and**
+//!   its process `starttime`) in the sentinel's `attachers` list.
+//! - **On exit, the LAST live attacher stops the node and removes the sentinel** ([`detach_on_exit`],
+//!   called once from `main`), reaping the child it started with `kill` + `wait` (#218 item 3).
+//! - **A dead attacher's claim AGES OUT.** Liveness is `pid` **plus** `starttime` (`/proc/<pid>/stat`
+//!   field 22), so a RECYCLED pid never counts and a Jack that was **SIGKILLed** — which runs no
+//!   exit hook — cannot pin the node forever: its stale claim is ignored by the next attacher and by
+//!   [`stop`] (`jack sage stop`), the explicit escape hatch.
+//!
+//! Getting the age-out the OTHER way round (a crashed Jack leaving the node *unstoppable*) would
+//! just reproduce the original bug with extra steps, so the "is any attacher live?" test is the
+//! load-bearing part and is deliberately exact (identity, not a timeout).
 
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Jack's own SAGE node REST address — **the FALLBACK**, used only when nothing was discovered from
@@ -146,11 +169,59 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const START_ATTEMPTS: u32 = 3;
 const LOCK_STALE: Duration = Duration::from_secs(120);
 
+// --- #218 lifecycle state, process-global. ---
+
+/// Set once this process has attached to (or started) Jack's node, so [`detach_on_exit`] knows
+/// whether it owns a claim to drop. Cleared by [`detach_on_exit`] so a double call is a no-op.
+static ATTACHED: AtomicBool = AtomicBool::new(false);
+
+/// The `sage-gui` child THIS process spawned, if it is the one that **started** the node. Holding
+/// it lets the starter `kill` + `wait` (reap) instead of reparenting on exit (#218 item 3). A
+/// process that only *attached* has no child and stops the node by pid signal.
+static NODE_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+
+// --- Process identity: pid AND start time, so a recycled pid is never mistaken for the original. ---
+
+/// `/proc/<pid>` exists — the cheap liveness probe (Linux).
+fn is_alive(pid: u64) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// The `starttime` field (22) of `/proc/<pid>/stat`, or `None` if it cannot be read. The field is
+/// counted from the first token AFTER the parenthesised `comm`, which may itself contain spaces and
+/// parentheses — hence the split on the LAST `)` rather than a whitespace split from the front.
+fn proc_starttime(pid: u64) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = raw.rsplit_once(')')?.1;
+    // After `)`: token 0 = state (field 3), so field 22 (starttime) is token index 19.
+    after.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Is `pid` alive **and**, when a `starttime` was recorded, still the SAME process that recorded
+/// it? A recycled pid has a different `starttime`, so it never reads as the original (#218 item 4).
+/// With no recorded `starttime` (an older sentinel) this falls back to plain liveness.
+fn process_matches(pid: u64, starttime: Option<u64>) -> bool {
+    if !is_alive(pid) {
+        return false;
+    }
+    match starttime {
+        Some(st) => proc_starttime(pid) == Some(st),
+        None => true,
+    }
+}
+
+/// THIS process as a JSON attacher entry (`pid` + `starttime`), for the sentinel's `attachers`.
+fn self_attacher() -> serde_json::Value {
+    let pid = u64::from(std::process::id());
+    serde_json::json!({ "pid": pid, "starttime": proc_starttime(pid) })
+}
+
 /// The address the node recorded in Jack's sentinel, if any and well-formed.
 fn sentinel_addr(home: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(sentinel(home)).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    v.get("addr").and_then(|a| a.as_str()).map(str::to_string)
+    read_sentinel_json(home)?
+        .get("addr")
+        .and_then(|a| a.as_str())
+        .map(str::to_string)
 }
 
 /// Jack's node base URL: the address from Jack's **OWN sentinel**, else the documented fallback.
@@ -186,6 +257,18 @@ fn sentinel(home: &Path) -> PathBuf {
     home.join("jack-node.json")
 }
 
+/// The sentinel as JSON, or `None` if it is absent/unreadable/malformed.
+fn read_sentinel_json(home: &Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(sentinel(home)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Write the sentinel JSON back (used by attach/detach to update the `attachers` list).
+fn write_sentinel_json(home: &Path, v: &serde_json::Value) -> Result<(), String> {
+    std::fs::write(sentinel(home), v.to_string())
+        .map_err(|e| format!("write sentinel {}: {e}", sentinel(home).display()))
+}
+
 /// Is anything answering on the address Jack recorded in its own sentinel (else the fallback)?
 fn addr_answers(home: &Path) -> bool {
     let addr = sentinel_addr(home).unwrap_or_else(|| JACK_NODE_ADDR.to_string());
@@ -198,21 +281,18 @@ fn addr_answers(home: &Path) -> bool {
 /// Is the node on Jack's address **Jack's**? Requires a sentinel whose pid is still alive **and** a
 /// live port. A bare "something answers" is not enough — that is the foreign-brain case, and dynamic
 /// selection is NOT a reason to relax this (#195).
+///
+/// #218: liveness is `pid` **anded** with the recorded `starttime`, so a RECYCLED pid (an unrelated
+/// process now holding that number) does not make a dead node read as Jack's.
 fn node_is_jacks(home: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(sentinel(home)) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Some(v) = read_sentinel_json(home) else {
         return false;
     };
     let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) else {
         return false;
     };
-    is_alive(pid) && addr_answers(home)
-}
-
-fn is_alive(pid: u64) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
+    process_matches(pid, starttime) && addr_answers(home)
 }
 
 /// Is the node at `url` **provably Jack's own**?
@@ -254,8 +334,11 @@ fn find_bin(home: &Path) -> Option<PathBuf> {
 /// Ensure Jack's SAGE node is up and return its base URL.
 ///
 /// Attach if **Jack's own** node is listening; refuse a foreign node on Jack's address; otherwise
-/// start Jack's node and attach. Returns a loud message (never a silent empty store) when the
-/// node cannot be reached or started.
+/// start Jack's node and attach. On a successful attach this process records itself as an attacher
+/// in the sentinel, so the node is torn down when the LAST attacher exits (#218).
+///
+/// The whole check-then-attach runs under the start lock, so two Jacks racing on one config home
+/// converge on ONE node with both claims recorded — never two nodes, never a lost claim.
 ///
 /// # Errors
 ///
@@ -270,19 +353,213 @@ pub(crate) fn ensure() -> Result<String, String> {
     let Some(home) = sage_home() else {
         return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
     };
-    if node_is_jacks(&home) {
-        return Ok(node_url(&home));
+    // The start lock lives UNDER the data root (`<home>/start.lock`) and the sentinel is written
+    // there too, so the root must exist BEFORE we take the lock. On a fresh install — no
+    // `~/.jack/sage` yet — acquiring the lock first fails with ENOENT and the node is never even
+    // attempted (#218 regression: `start_locked`'s `create_dir_all` ran only *after* the lock).
+    std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    // Serialise the whole attach-or-start against concurrent attachers and a possible teardown.
+    let lock = home.join("start.lock");
+    let _held = acquire_lock(&lock)?;
+    if !node_is_jacks(&home) {
+        if addr_answers(&home) {
+            return Err(format!(
+                "a SAGE node is listening on {} but it is not Jack's (no live node sentinel at {}); \
+                 refusing to attach to a foreign brain",
+                node_url(&home),
+                sentinel(&home).display()
+            ));
+        }
+        start_locked(&home)?;
     }
-    if addr_answers(&home) {
+    register_attacher(&home)?;
+    ATTACHED.store(true, Ordering::SeqCst);
+    Ok(node_url(&home))
+}
+
+/// Record THIS process as an attacher of Jack's node, pruning claims whose process has exited
+/// (#218). Idempotent: a claim equal to ours is not duplicated. Called under the start lock.
+fn register_attacher(home: &Path) -> Result<(), String> {
+    let Some(v) = read_sentinel_json(home) else {
         return Err(format!(
-            "a SAGE node is listening on {} but it is not Jack's (no live node sentinel at {}); \
-             refusing to attach to a foreign brain",
-            node_url(&home),
-            sentinel(&home).display()
+            "no Jack SAGE node sentinel at {} to attach to",
+            sentinel(home).display()
+        ));
+    };
+    let me = self_attacher();
+    let mut live = live_attachers(&v);
+    if !live.iter().any(|a| a == &me) {
+        live.push(me);
+    }
+    let mut obj = into_object(v);
+    obj.insert("attachers".into(), serde_json::Value::Array(live));
+    write_sentinel_json(home, &serde_json::Value::Object(obj))
+}
+
+/// The attachers recorded in the sentinel whose process is STILL the one that claimed it. A claim
+/// whose pid is gone — or whose pid was RECYCLED by a different process (mismatched start time) —
+/// is dropped here, so a SIGKILLed Jack's stale entry ages out instead of pinning the node.
+fn live_attachers(v: &serde_json::Value) -> Vec<serde_json::Value> {
+    v.get("attachers")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|a| {
+                    let Some(pid) = a.get("pid").and_then(serde_json::Value::as_u64) else {
+                        return false;
+                    };
+                    let starttime = a.get("starttime").and_then(serde_json::Value::as_u64);
+                    process_matches(pid, starttime)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A mutable JSON object view of `v` (a fresh map if `v` is not an object).
+fn into_object(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    match v {
+        serde_json::Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// Stop Jack's node on the LAST attacher's exit, and remove the sentinel (#218 item 1).
+///
+/// A no-op unless THIS process attached ([`ensure`]). Under the start lock it drops this process's
+/// own claim, prunes claims whose process has exited, and — **only if no live attacher remains** —
+/// stops the node (reaping it with `kill` + `wait` when this process started it) and removes the
+/// sentinel. It never fires while another live instance still uses the node.
+///
+/// Called once from `main` after the session ends. A Jack that is **SIGKILLed** runs no hook at
+/// all; its claim then ages out via [`live_attachers`] and the node is reclaimable by the next
+/// attacher or by [`stop`].
+pub(crate) fn detach_on_exit() {
+    if !ATTACHED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let Some(home) = sage_home() else {
+        return;
+    };
+    let lock = home.join("start.lock");
+    let Ok(_held) = acquire_lock(&lock) else {
+        return; // best-effort: the age-out path still recovers a stuck node
+    };
+    let Some(v) = read_sentinel_json(&home) else {
+        return;
+    };
+    let me = self_attacher();
+    let mut live = live_attachers(&v);
+    live.retain(|a| a != &me);
+    if live.is_empty() {
+        stop_locked(&home, &v);
+    } else {
+        let mut obj = into_object(v);
+        obj.insert("attachers".into(), serde_json::Value::Array(live));
+        let _ = write_sentinel_json(&home, &serde_json::Value::Object(obj));
+    }
+}
+
+/// `jack sage stop` — stop Jack's SAGE node and remove its sentinel: the EXPLICIT escape hatch
+/// (#218 item 2). Unlike [`detach_on_exit`] this fires regardless of live attachers (the operator
+/// asked for it), which is what makes a node whose last Jack was SIGKILLed reclaimable rather than
+/// orphaned. Nothing to stop (no sentinel, or the pid is already gone) is a success, not an error.
+///
+/// # Errors
+///
+/// Only when the config home cannot be resolved or the start lock cannot be taken.
+pub(crate) fn stop() -> Result<String, String> {
+    let Some(home) = sage_home() else {
+        return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
+    };
+    let lock = home.join("start.lock");
+    let _held = acquire_lock(&lock)?;
+    let Some(v) = read_sentinel_json(&home) else {
+        return Ok("no Jack SAGE node to stop (no sentinel)".into());
+    };
+    let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) else {
+        let _ = std::fs::remove_file(sentinel(&home));
+        return Ok("removed a malformed Jack SAGE node sentinel".into());
+    };
+    // Identity, not bare existence (#218 item 4): a dead node whose pid was RECYCLED by an
+    // unrelated process must NOT be signalled — this is the escape hatch, so it is the last place
+    // allowed to SIGTERM a stranger. `process_matches` is false for a dead pid and for a recycled
+    // one (mismatched start time), so both collapse to the same safe "stale" outcome.
+    let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
+    if !process_matches(pid, starttime) {
+        let _ = std::fs::remove_file(sentinel(&home));
+        return Ok(format!(
+            "removed a stale Jack SAGE node sentinel (pid {pid} was already gone)"
         ));
     }
-    start(&home)?;
-    Ok(node_url(&home))
+    let live = live_attachers(&v).len();
+    stop_locked(&home, &v);
+    if live > 0 {
+        Ok(format!(
+            "stopped Jack's SAGE node (pid {pid}); detached {live} live attacher(s) by request"
+        ))
+    } else {
+        Ok(format!("stopped Jack's SAGE node (pid {pid})"))
+    }
+}
+
+/// Stop the node recorded in `v` and remove the sentinel. Assumes the start lock is held.
+///
+/// When THIS process spawned the node its `Child` handle is used so the exit is **reaped** (no
+/// zombie, no reparent to `systemd --user`); otherwise the pid is signalled directly and reaping is
+/// left to the node's real parent (for an orphan, `systemd`).
+fn stop_locked(home: &Path, v: &serde_json::Value) {
+    if let Some(pid) = v.get("pid").and_then(serde_json::Value::as_u64) {
+        // Only signal a pid that is still the recorded node (#218 item 4); a recycled pid is not
+        // ours to kill. The sentinel is removed either way.
+        let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
+        if process_matches(pid, starttime) {
+            let child = take_child().filter(|c| u64::from(c.id()) == pid);
+            stop_pid(pid, child);
+        }
+    }
+    let _ = std::fs::remove_file(sentinel(home));
+}
+
+/// Take (if any) the `sage-gui` child this process spawned.
+fn take_child() -> Option<Child> {
+    NODE_CHILD.lock().ok().and_then(|mut g| g.take())
+}
+
+/// Stop `pid`: SIGTERM, wait up to ~3s, then SIGKILL, waiting for it to disappear. When `child` is
+/// this process's own handle it is `wait`ed so it is reaped; otherwise disappearance is polled via
+/// `/proc`.
+fn stop_pid(pid: u64, mut child: Option<Child>) {
+    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    match child.as_mut() {
+        Some(c) => {
+            for _ in 0..20 {
+                // `try_wait` reaps the child once it has exited.
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        None => {
+            for _ in 0..20 {
+                if !is_alive(pid) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            for _ in 0..20 {
+                if !is_alive(pid) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
 }
 
 /// The `SocketAddr` a Jack address binds, tolerating the `tcp://` scheme the CMT vars carry.
@@ -290,7 +567,12 @@ fn bind_addr(addr: &str) -> Option<SocketAddr> {
     addr.strip_prefix("tcp://").unwrap_or(addr).parse().ok()
 }
 
-fn start(home: &Path) -> Result<(), String> {
+/// Start the node, assuming the start lock is ALREADY held by the caller ([`ensure`]).
+///
+/// #195: ports are SELECTED FRESH each attempt. Between probing a free port and `sage-gui` binding
+/// it, something else can take it — so a failed start retries with a NEW selection, bounded, and
+/// exhaustion fails with a NAMED error (never a 30s timeout hiding the cause).
+fn start_locked(home: &Path) -> Result<(), String> {
     let bin = find_bin(home).ok_or_else(|| {
         format!(
             "Jack's SAGE node binary (sage-gui) was not found: set JACK_SAGE_BIN or run \
@@ -300,17 +582,6 @@ fn start(home: &Path) -> Result<(), String> {
     })?;
     std::fs::create_dir_all(home).map_err(|e| format!("create {}: {e}", home.display()))?;
 
-    // One start per host: N concurrent sessions must converge on ONE node. A create-new lock
-    // serialises the check-then-start; the winner starts, the rest observe the sentinel.
-    let lock = home.join("start.lock");
-    let _held = acquire_lock(&lock)?;
-    if node_is_jacks(home) {
-        return Ok(()); // another starter won the race while we waited
-    }
-
-    // #195: ports are SELECTED FRESH each attempt. Between probing a free port and `sage-gui`
-    // binding it, something else can take it — so a failed start retries with a NEW selection,
-    // bounded, and exhaustion fails with a NAMED error (never a 30s timeout hiding the cause).
     let mut last = String::new();
     let mut tried = String::new();
     for _ in 0..START_ATTEMPTS {
@@ -330,10 +601,12 @@ fn start(home: &Path) -> Result<(), String> {
 }
 
 /// Spawn `sage-gui serve` on `ports`, record the ownership sentinel, and wait for readiness. On a
-/// readiness failure the child is killed so the next attempt can re-select ports cleanly.
+/// readiness failure the child is killed and REAPED so the next attempt can re-select ports
+/// cleanly. On success the child handle is retained ([`NODE_CHILD`]) so [`detach_on_exit`] can reap
+/// it when the last attacher exits (#218 item 3).
 fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), String> {
     let rest = format!("127.0.0.1:{}", ports.rest);
-    let mut child = Command::new(bin)
+    let child = Command::new(bin)
         .arg("serve")
         .env("SAGE_HOME", home)
         .env("REST_ADDR", &rest)
@@ -353,21 +626,34 @@ fn spawn_and_wait(home: &Path, bin: &Path, ports: NodePorts) -> Result<(), Strin
         .map_err(|e| format!("start {}: {e}", bin.display()))?;
 
     // The sentinel is the ownership record: only a node Jack started has one, and it records the
-    // address Jack CHOSE — the source of truth for `node_url`/`addr_answers` thereafter.
+    // address Jack CHOSE — the source of truth for `node_url`/`addr_answers` thereafter. #218 adds
+    // the node's `starttime` (pid-reuse safety) and an empty `attachers` list this Jack fills in.
+    let pid = u64::from(child.id());
     let record = serde_json::json!({
-        "pid": child.id(),
+        "pid": pid,
+        "starttime": proc_starttime(pid),
         "addr": rest,
         "ports": { "rest": ports.rest, "tls": ports.tls,
                    "cmt_rpc": ports.cmt_rpc, "cmt_p2p": ports.cmt_p2p },
+        "attachers": [],
     });
-    std::fs::write(sentinel(home), record.to_string())
-        .map_err(|e| format!("write sentinel {}: {e}", sentinel(home).display()))?;
+    if let Err(e) = write_sentinel_json(home, &record) {
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    if let Ok(mut slot) = NODE_CHILD.lock() {
+        *slot = Some(child);
+    }
 
     match wait_ready(home) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Some(mut child) = take_child() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             Err(e)
         }
     }
@@ -388,15 +674,34 @@ fn wait_ready(home: &Path) -> Result<(), String> {
     ))
 }
 
-/// A create-new lock file, with a stale-lock takeover so a crashed starter cannot wedge the node.
-fn acquire_lock(path: &Path) -> Result<std::fs::File, String> {
+/// A held start lock. Its `Drop` unlinks the lock file, so the file never lingers on disk to block
+/// the NEXT attacher: without this, a fresh lock from a start less than [`LOCK_STALE`] ago would
+/// make the next `acquire_lock` wait its whole budget and give up — turning a second Jack's attach
+/// (or the teardown itself) into a spurious 30-second stall.
+struct HeldLock {
+    path: PathBuf,
+}
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A create-new lock file, with a stale-lock takeover so a crashed holder cannot wedge the node.
+/// The returned guard unlinks the file on drop (see [`HeldLock`]).
+fn acquire_lock(path: &Path) -> Result<HeldLock, String> {
     for _ in 0..100 {
         match std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(path)
         {
-            Ok(f) => return Ok(f),
+            Ok(_f) => {
+                return Ok(HeldLock {
+                    path: path.to_path_buf(),
+                })
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let stale = std::fs::metadata(path)
                     .and_then(|m| m.modified())
@@ -518,5 +823,65 @@ mod tests {
     /// Pure form of [`sage_home`] for a given config home (the env-free part).
     fn sage_home_for(config_home: &Path) -> PathBuf {
         config_home.join("sage")
+    }
+
+    // --- #218: pid-reuse safety and the age-out predicate. ---
+
+    /// Our OWN process reads as alive (the cheap positive control); an unused pid reads dead.
+    #[test]
+    fn this_process_is_alive_and_an_unused_pid_is_not() {
+        let me = u64::from(std::process::id());
+        assert!(is_alive(me), "our own pid must read as alive");
+        assert!(!is_alive(999_999_999), "an unused pid must read as dead");
+    }
+
+    /// A pid that is ALIVE but whose recorded start time is wrong does NOT match — the recycled-pid
+    /// guard (#218 item 4). Without a start time it falls back to plain liveness.
+    #[test]
+    fn a_mismatched_start_time_is_not_the_same_process() {
+        let me = u64::from(std::process::id());
+        let real = proc_starttime(me).expect("our own start time is readable");
+        assert!(
+            process_matches(me, Some(real)),
+            "the real start time matches"
+        );
+        assert!(
+            !process_matches(me, Some(real.wrapping_add(1))),
+            "a different start time is a DIFFERENT process — the recycled-pid case"
+        );
+        assert!(
+            process_matches(me, None),
+            "no recorded start time falls back to plain liveness"
+        );
+        assert!(
+            !process_matches(999_999_999, Some(1)),
+            "a dead pid never matches"
+        );
+    }
+
+    /// The age-out predicate (#218): a claim whose process is gone is dropped, one whose process is
+    /// THIS one is kept. This is the whole "a SIGKILLed Jack does not pin the node" mechanism.
+    #[test]
+    fn live_attachers_drops_dead_claims_and_keeps_live_ones() {
+        let me = self_attacher();
+        let dead = serde_json::json!({ "pid": 999_999_999, "starttime": 1 });
+        let v = serde_json::json!({ "attachers": [ me.clone(), dead ] });
+        let live = live_attachers(&v);
+        assert_eq!(live, vec![me], "only the live claim survives the age-out");
+        // A claim with no pid at all is not live either.
+        let junk = serde_json::json!({ "attachers": [ { "starttime": 3 } ] });
+        assert!(live_attachers(&junk).is_empty());
+        // No `attachers` key at all (an old sentinel) is simply empty, never a panic.
+        assert!(live_attachers(&serde_json::json!({ "pid": 1 })).is_empty());
+    }
+
+    /// A non-object sentinel body does not panic when we merge the `attachers` list back in.
+    #[test]
+    fn into_object_tolerates_a_non_object() {
+        assert!(into_object(serde_json::Value::Null).is_empty());
+        assert_eq!(
+            into_object(serde_json::json!({ "pid": 7 })).get("pid"),
+            Some(&serde_json::json!(7))
+        );
     }
 }
