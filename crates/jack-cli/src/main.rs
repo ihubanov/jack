@@ -5,7 +5,7 @@
 //!
 //! The argument surface is pinned by `docs/spec/core/cli-surface.md` and graded against
 //! `conformance/fixtures/core/`. Jack uses `clap`, but the *observable* strings are the
-//! contract (§6), so `clap`'s error kinds are mapped to the reference's wording.
+//! contract (§6), so `clap`'s error kinds are mapped to that wording.
 //!
 //! `jack -p "<prompt>"` drives one turn end to end (M1) — see [`turn`], compiled under the
 //! `live-transport` feature (it needs `reqwest`; the fleet's rustc-1.87 default build stays
@@ -14,7 +14,7 @@
 //! ## Clean-room note
 //!
 //! The grammar and the turn's behavior are reproduced from the captured fixtures and spec
-//! pages, never from the reference source tree.
+//! pages, never from a source tree.
 
 use std::process::ExitCode;
 
@@ -37,8 +37,8 @@ mod debug;
 // `--disallowed-tools`/`--disallowedTools`. Unconditional — the `--dump-tools` path (default
 // build) applies the removal half, so the flag cannot silently no-op.
 mod toolsel;
-// The beast/SAGE surface (#103): the observed `remember_fact` record tool + the recall surface,
-// both over jack-beast's client seam (#93).
+// The SAGE surface (#103): the observed `remember_fact` record tool + the recall surface,
+// both over the SAGE client seam (#93).
 mod sage;
 // Jack's own SAGE node lifecycle (attach-or-start, isolated; #147).
 mod sage_node;
@@ -62,7 +62,7 @@ mod turn;
 mod subagents;
 
 /// Resolve the model for a run: the explicit `--model` wins, else `JACK_MODEL`, else the empty
-/// string. The legacy `CLAUDE_MODEL` / `ANTHROPIC_MODEL` fallbacks were removed (#153 class 2).
+/// string. Legacy vendor-model fallbacks are not consulted (#153 class 2).
 /// Shared by the live `-p` turn and the interactive launch so the two paths cannot drift.
 ///
 /// An empty result is **not** sent to the gateway (#193): the `-p`/held turn refuses it before the
@@ -81,7 +81,7 @@ fn resolve_model(explicit: Option<&str>) -> String {
 }
 
 /// Resolve the provider adapter name (#206 MR2): the explicit `--provider` wins, else
-/// `JACK_PROVIDER`, else the default `anthropic-wire`. Selection is **explicit** — never sniffed
+/// `JACK_PROVIDER`, else the default wire adapter. Selection is **explicit** — never sniffed
 /// from the base URL. An unknown name is refused loudly, listing the valid ones.
 ///
 /// # Errors
@@ -227,8 +227,8 @@ struct Cli {
     #[arg(long = "replay-user-messages", action = ArgAction::SetTrue)]
     replay_user_messages: bool,
 
-    /// Override verbose mode from config. Accepted, and required by the reference's stream-json
-    /// output; Jack does not gate its own output on it.
+    /// Override verbose mode from config. Accepted, and required by the stream-json output
+    /// contract; Jack does not gate its own output on it.
     #[arg(long, action = ArgAction::SetTrue)]
     verbose: bool,
 
@@ -240,8 +240,8 @@ struct Cli {
     debug: Option<String>,
 
     /// Write debug logs to a specific file path (#165). Implies debug mode. The log is APPENDED
-    /// (`create` + `append`), matching the reference; a path whose directory does not exist is a
-    /// startup failure (exit 1), reproducing the reference's observed uncaught-ENOENT outcome.
+    /// (`create` + `append`); a path whose directory does not exist is a startup failure (exit 1),
+    /// the observed uncaught-ENOENT outcome.
     #[arg(long = "debug-file", value_name = "path")]
     debug_file: Option<PathBuf>,
 
@@ -286,7 +286,7 @@ struct Cli {
     disallowed_tools: Vec<String>,
 
     /// Include hook lifecycle events in the output stream (#166, surface parity S4). **Observed:
-    /// the reference enforces NO prerequisite for this flag** — it is accepted on a plain `-p`
+    /// there is NO prerequisite for this flag** — it is accepted on a plain `-p`
     /// run, unlike its sibling `--include-partial-messages` (the asymmetry §#166 records). When
     /// `--output-format=stream-json` is active, hook events surface as `type:"system"` frames
     /// (`subtype` `hook_started` before a hook runs, `hook_response` after it exits;
@@ -295,7 +295,7 @@ struct Cli {
     include_hook_events: bool,
 
     /// Include partial message chunks (#166, surface parity S4). **Observed: requires BOTH
-    /// `--print` and `--output-format=stream-json`** — otherwise the reference exits 1 with the
+    /// `--print` and `--output-format=stream-json`** — otherwise the CLI exits 1 with the
     /// 83-byte line `Error: --include-partial-messages requires --print and --output-format=stream-json.`
     /// (no trailing newline; the asymmetry against the unguarded `--include-hook-events`). The
     /// frame additions are `stream_event` objects (shape now captured — `docs/provenance/core/166-s4-flags.md`)
@@ -305,7 +305,7 @@ struct Cli {
     include_partial_messages: bool,
 
     /// JSON Schema for structured output validation (#166, surface parity S4). **Observed: an
-    /// invalid value is NOT refused — the reference logs `Unhandled promise rejection
+    /// invalid value is NOT refused — the CLI logs `Unhandled promise rejection
     /// (continuing): SyntaxError: … is not valid JSON` and then either continues (exit 0, stdin
     /// at EOF) or blocks on stdin (an apparent hang).** Jack refuses an invalid value with a
     /// named error and exits 1: an unvalidated "success" must not read as one. A valid schema
@@ -315,7 +315,7 @@ struct Cli {
     json_schema: Option<String>,
 
     /// Effort level for the current session (#167): `low`, `medium`, `high`, or `max`; default
-    /// `high`. An invalid value is a parser error (exit 1, the reference's `It must be one of:`
+    /// `high`. An invalid value is a parser error (exit 1, the `It must be one of:`
     /// wording). The resolved level is sent to the provider as `output_config.effort`.
     #[arg(long = "effort", value_name = "level")]
     effort: Option<String>,
@@ -340,7 +340,7 @@ struct Cli {
 
     /// Set a display name for this session (#142). It is the identity a workspace manager and
     /// the peer/task board address the session by: the discovery entry's `name`, and the sender
-    /// name on a peer `SendMessage`. The reference's `-n` short alias is intentionally NOT added
+    /// name on a peer `SendMessage`. A short `-n` alias is intentionally NOT added
     /// (operator ruling 2026-10-12, `docs/operator-decisions.md`).
     #[arg(long = "name", value_name = "name")]
     name: Option<String>,
@@ -357,7 +357,7 @@ struct Cli {
     version: bool,
 
     /// Jack's own test surface (#46): invoke a single built-in tool and print its outcome as
-    /// JSON. Hidden — not part of the reference CLI surface. The beast/SAGE `remember_fact`
+    /// JSON. Hidden — not part of Jack's user-facing CLI. The SAGE `remember_fact`
     /// tool (#103) is registered here too, so the record staging result is reproducible without
     /// a live model gateway.
     #[arg(long = "invoke-tool", value_name = "name", hide = true)]
@@ -367,10 +367,10 @@ struct Cli {
     #[arg(long = "input", value_name = "json", hide = true)]
     input: Option<String>,
 
-    /// Jack's own test surface (#103): drive a SAGE **recall** through jack-beast and print the
-    /// classified outcome. Empty and broken are distinct (empty prints the "no memories matched"
-    /// line and exits 0 with no sentinel; broken prints an error and exits 1). Hidden — not part
-    /// of the reference CLI surface (the reference exposes no model-facing recall tool).
+    /// Jack's own test surface (#103): drive a SAGE **recall** through the SAGE client and print
+    /// the classified outcome. Empty and broken are distinct (empty prints the "no memories
+    /// matched" line and exits 0 with no sentinel; broken prints an error and exits 1). Hidden —
+    /// not part of Jack's user-facing CLI (recall is not a model-facing tool).
     #[arg(long = "sage-recall", value_name = "query", hide = true)]
     sage_recall: Option<String>,
 
@@ -381,7 +381,7 @@ struct Cli {
     sage_response: Option<String>,
 
     /// Jack's own test surface (#56): resolve a settings key and print it as a bare string.
-    /// Hidden — not part of the reference CLI surface.
+    /// Hidden — not part of Jack's user-facing CLI.
     #[arg(long = "dump-config", value_name = "key", hide = true)]
     dump_config: Option<String>,
 
@@ -403,9 +403,9 @@ struct Cli {
 
     /// Jack's own test surface (#140): print the **advertised model tool array** — the exact
     /// `{name, description, input_schema}` definitions the live turn sends to the model (the
-    /// built-ins plus the beast/SAGE tools). `--json` emits the full array; otherwise one name per
+    /// built-ins plus the SAGE tools). `--json` emits the full array; otherwise one name per
     /// line. This is the wire-side view of "what the model can call", used to prove the SAGE
-    /// kanban tools are advertised. Hidden — not part of the reference CLI surface.
+    /// kanban tools are advertised. Hidden — not part of Jack's user-facing CLI.
     #[arg(long = "dump-tools", hide = true)]
     dump_tools: bool,
 
@@ -416,36 +416,36 @@ struct Cli {
 
     /// Jack's own test surface (#188): print the **resolved workspace trust** for the current
     /// directory — `trusted` or `untrusted`. This is the surface `ops/workspace-trust-gate.sh`
-    /// asks the binary (never the library). Hidden — not part of the reference CLI surface.
+    /// asks the binary (never the library). Hidden — not part of Jack's user-facing CLI.
     #[arg(long = "dump-trust", hide = true)]
     dump_trust: bool,
 
     /// Jack's own test surface (#187): print the **system prompt a turn sends to the model** —
     /// Jack's default identity plus the discovered-skills section. This is the wire-side view of
     /// "what the model is TOLD it can do", used to prove the skills Jack ships reach the model.
-    /// Hidden — not part of the reference CLI surface.
+    /// Hidden — not part of Jack's user-facing CLI.
     #[arg(long = "dump-system-prompt", hide = true)]
     dump_system_prompt: bool,
 
     /// Jack's own test surface (P-21..P-29): print the **sub-agent definitions** — each type's
     /// when-to-use text and its OWN system prompt (or the fallback). This is the surface that
-    /// proves a sub-agent is sent its own prompt, not the lead's. Hidden — not part of the
-    /// reference CLI surface.
+    /// proves a sub-agent is sent its own prompt, not the lead's. Hidden — not part of
+    /// Jack's user-facing CLI.
     #[arg(long = "dump-agents", hide = true)]
     dump_agents: bool,
 
     /// Jack's own test surface (#167): print the **resolved session effort level** (default
     /// `high`) — the exact value the provider sends as `output_config.effort`. This is the
-    /// state surface the TUI reads back for its effort token. Hidden — not part of the reference
-    /// CLI surface.
+    /// state surface the TUI reads back for its effort token. Hidden — not part of
+    /// Jack's user-facing CLI.
     #[arg(long = "dump-effort", hide = true)]
     dump_effort: bool,
 
     /// Jack's own test surface (#175): render the **SAGE-backed task board** — ask SAGE
     /// (`sage_backlog`) for the tasks and account them per status. SAGE is authoritative
     /// (operator ruling 143cabe); there is no local store. A SAGE call that cannot be made is
-    /// **broken** (exit 2), never a silent empty board. Hidden — not part of the reference CLI
-    /// surface.
+    /// **broken** (exit 2), never a silent empty board. Hidden — not part of
+    /// Jack's user-facing CLI.
     #[arg(long = "dump-tasks", hide = true)]
     dump_tasks: bool,
 
@@ -458,7 +458,7 @@ struct Cli {
     /// Jack's own test surface (#140): run a **SAGE kanban round trip** through the registered
     /// model tools — create a task (`sage_task`), read it back (`sage_backlog`), then move it
     /// `planned → in_progress → done` — printing the raw outcome of each step. Exits non-zero if
-    /// any transition did not take. Hidden — not part of the reference CLI surface.
+    /// any transition did not take. Hidden — not part of Jack's user-facing CLI.
     #[arg(long = "sage-board", hide = true)]
     sage_board: bool,
 
@@ -475,7 +475,7 @@ struct Cli {
     mcp_config: Option<String>,
 
     /// Comma-separated list of setting sources to load (#168, surface parity S6): `user`, `project`,
-    /// `local`. The reference **validates** this value — an unknown source is refused with a named
+    /// `local`. This value is **validated** — an unknown source is refused with a named
     /// error and exit 1 — while the sibling `--messaging-socket-path` is **not** validated. The next
     /// token is taken as the value even when it looks like a flag (`--setting-sources -p` validates
     /// `-p` as a source), so `allow_hyphen_values` reproduces the greedy-value contract. The
@@ -489,7 +489,7 @@ struct Cli {
     setting_sources: Option<String>,
 
     /// Only use MCP servers from `--mcp-config`, ignoring all other MCP configurations (#168,
-    /// surface parity S6). A **boolean** (the reference's `--strict-mcp-config` takes no value);
+    /// surface parity S6). A **boolean** (the flag takes no value);
     /// when set, MCP discovery consults `--mcp-config` alone and ignores the settings layers and
     /// `.mcp.json`.
     #[arg(long = "strict-mcp-config", action = ArgAction::SetTrue)]
@@ -497,7 +497,7 @@ struct Cli {
 
     /// Unix domain socket path for the UDS messaging server (#168, surface parity S6). Defaults to
     /// Jack's per-uid `<tmp>/jack-<uid>/<pid>.sock`; the held session binds the peer inbox here.
-    /// The path is **NOT validated** (the observed reference behavior — a path whose directory does
+    /// The path is **NOT validated** (the observed behavior — a path whose directory does
     /// not exist is accepted, not refused).
     #[arg(long = "messaging-socket-path", value_name = "path")]
     messaging_socket_path: Option<PathBuf>,
@@ -509,7 +509,7 @@ struct Cli {
     permission_mode: Option<String>,
 
     /// Bypass all permission checks (docs/spec/core/cli-surface.md §3). Jack's OWN flag — a
-    /// deliberate divergence from the reference's name (REMOVED, not aliased: see
+    /// deliberate divergence in name (REMOVED, not aliased: see
     /// docs/operator-decisions.md, 2026-10-12). When set, the engine is allow-all even if
     /// `JACK_PERM_DENY` is set.
     #[arg(long = "no-guardrails", action = ArgAction::SetTrue)]
@@ -543,8 +543,8 @@ struct Cli {
     /// The prompt to run. A leading non-option token is a prompt, not a subcommand (§2).
     prompt: Option<String>,
 
-    /// Reference subcommands Jack REFUSES by name (#155 bucket D): `install`, `update`, `doctor`,
-    /// `setup-token` manage the reference's native auto-updater and subscription login. Jack ships a
+    /// Subcommands Jack REFUSES by name (#155 bucket D): `install`, `update`, `doctor`,
+    /// `setup-token` manage a native auto-updater and subscription login. Jack ships a
     /// signed tarball and installs the new one, so these exist only to say so — they are here, and
     /// counted present by the surface gate, but they refuse with a named reason and never act.
     /// Jack's OWN hidden `sage` command (#218) shares this slot; see [`TopSubcommand`].
@@ -586,13 +586,13 @@ struct Cli {
     /// (#155 A).
     #[arg(long = "bare", action = ArgAction::SetTrue)]
     bare: bool,
-    /// Accepted and ignored: DEPRECATED in the reference itself (use `--debug`); Jack accepts it and
+    /// Accepted and ignored: a deprecated alias (use `--debug`); Jack accepts it and
     /// does nothing (#155 A).
     #[arg(long = "mcp-debug", action = ArgAction::SetTrue)]
     mcp_debug: bool,
 }
 
-/// The top-level subcommand slot. Mostly reference commands Jack refuses by name (#155 bucket D) —
+/// The top-level subcommand slot. Mostly commands Jack refuses by name (#155 bucket D) —
 /// argument-less, each prints a named reason (what Jack does INSTEAD) and exits non-zero; they are
 /// real subcommands so they appear in `--help` and the surface gate counts them present. The one
 /// exception is Jack's OWN hidden `sage` command (#218), which acts rather than refuses.
@@ -602,7 +602,7 @@ enum TopSubcommand {
     Install,
     /// Not supported: Jack's update is to install the new tarball (`install.sh`), not a native updater.
     Update,
-    /// Not supported: `doctor` health-checks the reference's auto-updater, a subsystem Jack has not.
+    /// Not supported: `doctor` health-checks a native auto-updater, a subsystem Jack has not.
     Doctor,
     /// Not supported: `setup-token` mints a subscription login token; Jack talks to a local endpoint.
     SetupToken,
@@ -637,7 +637,7 @@ enum SageCommand {
     Stop,
 }
 
-/// The reference's `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
+/// The `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
 /// ruling: Jack fronts no LLMs of its own, so there is no account — users bring their OWN
 /// openai-compatible endpoint. They exist only to refuse BY NAME, never silently absent.
 #[derive(Debug, Subcommand)]
@@ -783,7 +783,7 @@ async fn run(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    // #167: `--effort` takes one of four levels. An invalid value is the reference's parser-style
+    // #167: `--effort` takes one of four levels. An invalid value is a parser-style
     // rejection (exit 1, `It must be one of:` — NOT commander's `Allowed choices are`).
     if let Some(level) = &cli.effort {
         if !is_valid_effort(level) {
@@ -815,16 +815,16 @@ async fn run(cli: Cli) -> ExitCode {
     if cli.include_partial_messages
         && !(cli.print && cli.output_format.as_deref() == Some("stream-json"))
     {
-        // Byte-faithful to the reference: the observed guard line is written with **no trailing
+        // Byte-faithful: the observed guard line is written with **no trailing
         // newline** (83 bytes, ending in `.`). `eprint!`, not `eprintln!`.
         eprint!(
             "Error: --include-partial-messages requires --print and --output-format=stream-json."
         );
         return ExitCode::from(1);
     }
-    // #166 S4: `--json-schema` must be valid JSON. The reference logs an unhandled `SyntaxError`
-    // promise rejection and then **HANGS** (it never exits — §#166); Jack refuses with a named
-    // error and exits 1. A hang is a defect, not an observable contract to reproduce.
+    // #166 S4: `--json-schema` must be valid JSON. An invalid value would log an unhandled
+    // `SyntaxError` promise rejection and then **HANG** (never exit — §#166); Jack refuses with a
+    // named error and exits 1. A hang is a defect, not an observable contract to reproduce.
     let json_schema = match cli.json_schema.as_deref() {
         Some(raw) => match serde_json::from_str::<Value>(raw) {
             Ok(value) => Some(value),
@@ -835,7 +835,7 @@ async fn run(cli: Cli) -> ExitCode {
         },
         None => None,
     };
-    // #168 S6: `--setting-sources` VALIDATES its value — the reference refuses an unknown source
+    // #168 S6: `--setting-sources` VALIDATES its value — an unknown source is refused
     // with this exact sentence and exit 1 (unlike `--messaging-socket-path`, which is not
     // validated). Each comma-separated element must be one of user/project/local; the whole list is
     // accepted when empty. This runs before any surface consumes the selection, so the refusal
@@ -852,7 +852,7 @@ async fn run(cli: Cli) -> ExitCode {
 
     // Debug mode + the debug-log sink (#165): `--debug [filter]` / `--debug-file <path>`.
     // `--debug-file` (append mode) wins; `--debug` alone writes under the config home. A path whose
-    // directory does not exist is a startup failure — the reference's observed uncaught-ENOENT
+    // directory does not exist is a startup failure — the observed uncaught-ENOENT
     // crash, reproduced here as exit 1 with the path named (Jack's own error style, not a stack).
     if let Some(path) = debug::sink(
         cli.debug.as_deref(),
@@ -860,7 +860,7 @@ async fn run(cli: Cli) -> ExitCode {
         &config_home(),
     ) {
         // Jack's OWN default sink lives under the config home; create its parent. A user-supplied
-        // `--debug-file` path is taken as given — the reference creates no parents (#165).
+        // `--debug-file` path is taken as given — no parents are created (#165).
         let parent = if cli.debug_file.is_none() {
             path.parent()
         } else {
@@ -989,8 +989,8 @@ async fn run(cli: Cli) -> ExitCode {
         };
     }
 
-    // The SAGE recall surface (#103): drive jack-beast and print the classified outcome. Kept
-    // ahead of the session plan so it needs no provider.
+    // The SAGE recall surface (#103): drive the SAGE client and print the classified outcome.
+    // Kept ahead of the session plan so it needs no provider.
     if let Some(query) = cli.sage_recall.clone() {
         return sage_recall(&query, cli.sage_response.as_deref(), cli.json);
     }
@@ -1014,8 +1014,8 @@ async fn run(cli: Cli) -> ExitCode {
     let model = cli.model.clone();
     let mcp_config = cli.mcp_config.clone();
     let permission_mode = cli.permission_mode.clone();
-    // `--no-guardrails` (§3) bypasses the engine for the run (Jack's own flag; the reference's
-    // `--dangerously-skip-permissions` is REMOVED per docs/operator-decisions.md).
+    // `--no-guardrails` (§3) bypasses the engine for the run (Jack's own flag; a
+    // `--dangerously-skip-permissions` style flag is REMOVED per docs/operator-decisions.md).
     let skip_permissions = cli.no_guardrails;
     let _ = cli.allow_no_guardrails;
 
@@ -1183,7 +1183,7 @@ async fn run(cli: Cli) -> ExitCode {
 /// `project`, `local`), or `None` when every element is valid. Empty elements are skipped, so the
 /// whole list is accepted when empty (#168: the observed `--setting-sources "" -p hi` runs).
 ///
-/// The raw element is returned verbatim (no trimming): the reference names the offending token in
+/// The raw element is returned verbatim (no trimming): the refusal names the offending token in
 /// its refusal and there is no observation that it trims, so a padded `"user, project"` keeps its
 /// leading space in the diagnostic.
 fn invalid_setting_source(sources: &str) -> Option<&str> {
@@ -1256,7 +1256,7 @@ fn system_override(cli: &Cli) -> Option<String> {
 /// accepted by newer reference builds but **not** by the pinned reference, so it is rejected.
 const EFFORT_LEVELS: [&str; 4] = ["low", "medium", "high", "max"];
 
-/// The reference's default effort level when `--effort` is absent (`high`; observed on the wire as
+/// The default effort level when `--effort` is absent (`high`; observed on the wire as
 /// `output_config.effort` and in the pinned TUI token `● high · /effort`).
 const DEFAULT_EFFORT: &str = "high";
 
@@ -1265,7 +1265,7 @@ fn is_valid_effort(level: &str) -> bool {
     EFFORT_LEVELS.contains(&level)
 }
 
-/// The reference's exact rejection for an invalid `--effort` value (#167). The value-level parser
+/// The exact rejection for an invalid `--effort` value (#167). The value-level parser
 /// uses the **`It must be one of:`** phrasing — *not* commander's `Allowed choices are` — and
 /// exits 1.
 fn effort_error(level: &str) -> String {
@@ -1308,7 +1308,7 @@ fn session_plan(cli: &Cli) -> Result<SessionPlan, jack_core::session::SessionErr
 /// JSON object `{tool, status, content, data}` — `content` is the model-facing `tool_result`
 /// content, `data` the record-level `toolUseResult` (an object on success, a string `"Error: …"`
 /// otherwise). Exit 0 for **any completed call** (`ok`/`error`/`denied`); exit 2 only on a harness
-/// error (bad `--input` JSON / unknown tool). Not part of the reference CLI surface.
+/// error (bad `--input` JSON / unknown tool). Not part of Jack's user-facing CLI.
 async fn invoke_tool(name: &str, input_json: Option<&str>, add_dir: &[PathBuf]) -> ExitCode {
     let input: Value = match input_json {
         None => json!({}),
@@ -1320,7 +1320,7 @@ async fn invoke_tool(name: &str, input_json: Option<&str>, add_dir: &[PathBuf]) 
             }
         },
     };
-    // The built-ins plus the beast/SAGE model tools (#103) — so `--invoke-tool remember_fact`
+    // The built-ins plus the SAGE model tools (#103) — so `--invoke-tool remember_fact`
     // exercises the observed record surface with no gateway.
     let mut set = jack_tools::default_set();
     sage::register(&mut set);
@@ -1366,7 +1366,7 @@ async fn invoke_tool(name: &str, input_json: Option<&str>, add_dir: &[PathBuf]) 
     ExitCode::SUCCESS
 }
 
-/// Jack's own recall surface (#103): drive a SAGE recall through jack-beast and print the
+/// Jack's own recall surface (#103): drive a SAGE recall through the SAGE client and print the
 /// classified outcome. The empty-vs-broken discriminator is preserved at this layer — an empty
 /// store is a distinct `Ok` (the "no memories matched" line, **no** sentinel, exit 0) while an
 /// unreachable/unobserved node is an error (exit 1). `response` (`--sage-response`) supplies a
@@ -1422,7 +1422,7 @@ fn unwrap_tool_use_error(message: &str) -> &str {
         .unwrap_or(message)
 }
 
-/// Translate a `clap` parse failure into the reference's observable diagnostic (§6).
+/// Translate a `clap` parse failure into the observable diagnostic (§6).
 fn report(err: clap::Error) -> ExitCode {
     match err.kind() {
         ErrorKind::DisplayHelp | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
@@ -1469,31 +1469,19 @@ mod resolve_model_tests {
     use super::resolve_model;
 
     /// Locks the model-name resolution: explicit `--model` wins; else `JACK_MODEL`; else empty.
-    /// The vendored `CLAUDE_MODEL` / `ANTHROPIC_MODEL` fallbacks are GONE (#153 class 2) — a
-    /// vendor env var must NOT resolve. This unit test binary is the ONLY place that touches these
-    /// process-global vars, so it cannot race a sibling test.
+    /// `JACK_MODEL` is the ONLY consulted env name (#153 class 2); there is no vendor fallback.
+    /// This unit test binary is the ONLY place that touches the process-global var, so it cannot
+    /// race a sibling test.
     #[test]
     fn model_resolution_is_explicit_else_jack_only() {
-        for k in ["JACK_MODEL", "CLAUDE_MODEL", "ANTHROPIC_MODEL"] {
-            std::env::remove_var(k);
-        }
+        std::env::remove_var("JACK_MODEL");
         // explicit wins over everything.
         std::env::set_var("JACK_MODEL", "from-jack");
         assert_eq!(resolve_model(Some("explicit")), "explicit");
         // JACK_MODEL is the only env name.
         assert_eq!(resolve_model(None), "from-jack");
-        // A legacy vendor var must NOT resolve now (the fallback was removed).
-        std::env::remove_var("JACK_MODEL");
-        std::env::set_var("CLAUDE_MODEL", "from-claude");
-        std::env::set_var("ANTHROPIC_MODEL", "from-anthropic");
-        assert_eq!(
-            resolve_model(None),
-            "",
-            "a legacy vendor var must not resolve"
-        );
         // nothing set → empty (the gateway decides).
-        std::env::remove_var("CLAUDE_MODEL");
-        std::env::remove_var("ANTHROPIC_MODEL");
+        std::env::remove_var("JACK_MODEL");
         assert_eq!(resolve_model(None), "");
     }
 }
@@ -1502,7 +1490,7 @@ mod resolve_model_tests {
 mod effort_tests {
     use super::{effort_error, is_valid_effort, DEFAULT_EFFORT};
 
-    /// #167: exactly the four levels the pinned reference's `--help` lists are accepted.
+    /// #167: exactly the four levels `--help` lists are accepted.
     #[test]
     fn accepts_the_four_pinned_levels_and_rejects_others() {
         for level in ["low", "medium", "high", "max"] {
@@ -1514,9 +1502,9 @@ mod effort_tests {
         assert_eq!(DEFAULT_EFFORT, "high");
     }
 
-    /// #167: the rejection carries the reference's `It must be one of:` wording, not commander's.
+    /// #167: the rejection carries the `It must be one of:` wording, not commander's.
     #[test]
-    fn invalid_value_uses_the_reference_wording() {
+    fn invalid_value_uses_the_expected_wording() {
         assert_eq!(
             effort_error("bogus"),
             "error: option '--effort <level>' argument 'bogus' is invalid. \

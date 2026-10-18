@@ -1,25 +1,24 @@
 //! # Debug mode and the debug-log sink (#165)
 //!
 //! `--debug [filter]` enables debug mode; `--debug-file <path>` writes the debug log to a
-//! specific file (and implies debug mode). The reference's log line shape is
+//! specific file (and implies debug mode). The log line shape is
 //! `<rfc3339-millis>Z [DEBUG] <message>`; Jack writes its own diagnostics in that shape.
 //!
 //! ## Observed contract (`docs/spec/core/observation-sweep-noninteractive.md` §3, #165)
 //!
-//! Observed by EXECUTION of the pinned reference (`claude-local` → `node dist/cli.mjs`, no
-//! reference source read):
+//! Observed by EXECUTION (no source read):
 //!
 //! * `--debug [filter]` — optional category filter (`-d, --debug [filter]`, e.g. `api,hooks`).
 //!   With `--debug` alone the log is written to a FILE under the config home
 //!   (`<home>/debug/<session>.txt`), **not** to stderr; stdout/stderr are unchanged.
 //! * `--debug-file <path>` — writes the same `[DEBUG]` lines to `<path>` in **append** mode
 //!   (create + append; a repeated run grows the file), and does **not** also print them to
-//!   stderr. It implies debug mode. The reference does **not** create the parent directory.
+//!   stderr. It implies debug mode. The parent directory is **not** created.
 //! * A **bad/unwritable `--debug-file` directory is an uncaught startup crash** — exit 1, stderr
 //!   `Error: ENOENT: no such file or directory, open '<path>'` … `at …appendFileSync` …
 //!   `Node.js v26.5.0`, no friendly diagnostic. Jack reproduces the OUTCOME (exit 1) with a named
-//!   diagnostic instead of a stack trace (Jack's own error style; the crash-shape is the
-//!   reference's defect, not a contract worth reproducing byte-for-byte).
+//!   diagnostic instead of a stack trace (Jack's own error style; the crash-shape is a
+//!   defect, not a contract worth reproducing byte-for-byte).
 //! * Neither flag (the **absent case**) — no debug output anywhere.
 //!
 //! ## Non-coverage
@@ -49,9 +48,9 @@ pub fn sink(debug: Option<&str>, debug_file: Option<&Path>, config_home: &Path) 
 
 /// Append one `<rfc3339-millis>Z [DEBUG] <message>` line to `path` (the observed line shape).
 ///
-/// Append (`create(true).append(true)`), matching the reference. The parent directory is NOT
-/// created here — a user-supplied `--debug-file` path is opened as given, exactly as the reference
-/// does (its absence is the observed startup failure); the caller creates the parent for Jack's own
+/// Append (`create(true).append(true)`). The parent directory is NOT
+/// created here — a user-supplied `--debug-file` path is opened as given (its absence is the
+/// observed startup failure); the caller creates the parent for Jack's own
 /// default sink under the config home.
 pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -130,7 +129,7 @@ mod tests {
         let path = dir.join("no-such-subdir").join("x.log");
         assert!(
             line(&path, "nope").is_err(),
-            "a missing parent directory must surface as an error (the reference's startup failure)"
+            "a missing parent directory must surface as an error (the observed startup failure)"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

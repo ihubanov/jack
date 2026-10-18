@@ -213,12 +213,12 @@ impl Screen {
         // selection and copy work exactly as in any other terminal program. Scrolling is by
         // KEYBOARD (PgUp/PgDn, shift+arrows). The wheel would be an explicit opt-in if ever wanted.
         //
-        // Jack's own choice, UNPINNED — the reference's alt-screen/mouse were not observed (#132).
+        // Jack's own choice, unpinned by any capture (#132).
         use std::io::Write as _;
         let mut out = std::io::stdout();
         // T-14: bracketed paste ON. A paste then arrives as one `Event::Paste`, distinguishable from
         // typing (a stream of `Event::Key`s) — the reader inserts it at the caret as a single edit.
-        // Jack's own choice, unpinned by the reference.
+        // Jack's own choice, unpinned by any capture.
         crossterm::execute!(out, EnableBracketedPaste, EnterAlternateScreen, Hide)?;
         out.flush()?;
         Ok(Self { is_tty: true })
@@ -379,7 +379,7 @@ pub async fn run_interactive(
     };
 
     // The same built-in tools the `-p` turn advertises, gated by the permission engine. The
-    // beast/SAGE `remember_fact` record tool (#103) is advertised here too.
+    // SAGE `remember_fact` record tool (#103) is advertised here too.
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal

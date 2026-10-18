@@ -1,4 +1,4 @@
-//! Tests for the beast/SAGE surface in `jack-cli` (#103): the observed `remember_fact` record
+//! Tests for the SAGE surface in `jack-cli` (#103): the observed `remember_fact` record
 //! tool and the recall surface.
 //!
 //! The load-bearing assertion is the **empty-vs-broken** discriminator: a recall whose node could
@@ -66,7 +66,7 @@ fn remember_fact_stages_with_the_observed_shape() {
     assert_eq!(code, Some(0));
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["status"], "ok");
-    // The model-facing content is the observed staging note (fixture beast/remember-fact.json).
+    // The model-facing content is the observed staging note (fixture remember-fact.json).
     assert!(v["content"]
         .as_str()
         .unwrap()

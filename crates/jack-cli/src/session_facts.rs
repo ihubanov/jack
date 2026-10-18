@@ -18,9 +18,9 @@
 //! | P-18 result clearing | `JACK_FUNCTION_RESULT_CLEARING` (kept count), else setting `functionResultClearing` |
 //!
 //! Every knob is Jack's **own** name (the `JACK_*` convention, #153 class 2); these features have no
-//! reference-observed config surface, so the names are Jack's design, chosen to match the env chains
+//! observed config surface, so the names are Jack's design, chosen to match the env chains
 //! in [`jack_config`]. The register ruling applies: Jack's own text and Jack's own config names,
-//! never the reference's.
+//! never a borrowed name.
 
 use std::path::{Path, PathBuf};
 

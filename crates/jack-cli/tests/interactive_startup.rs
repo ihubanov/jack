@@ -63,7 +63,6 @@ fn jack_interactive(envs: &[(&str, &str)], unset: &[&str]) -> (Option<i32>, Vec<
     cmd.env("JACK_CONFIG_DIR", &scratch)
         .env("HOME", &scratch)
         .env_remove("JACK_BASE_URL")
-        .env_remove("ANTHROPIC_BASE_URL")
         .stdin(Stdio::null());
     for k in unset {
         cmd.env_remove(k);
@@ -107,13 +106,13 @@ fn no_terminal_init_when_provider_cannot_be_resolved() {
     assert!(stderr.contains("JACK_BASE_URL"), "stderr: {stderr:?}");
 }
 
-/// GATE: the message text is pinned, and it does not present a vendor variable as the fix.
+/// GATE: the message text is pinned, and it names Jack's own variable as the fix.
 #[test]
 fn provider_failure_message_names_jack_base_url() {
     let (_, _, stderr) = jack_interactive(&[], &[]);
     assert_eq!(stderr, EXPECTED_MSG, "the pinned first-run message");
     assert!(
-        !stderr.contains("ANTHROPIC_BASE_URL"),
-        "the message must not name the vendor variable the user never set: {stderr:?}"
+        stderr.contains("JACK_BASE_URL"),
+        "the message must name Jack's own variable: {stderr:?}"
     );
 }

@@ -79,7 +79,7 @@ fn context() -> Option<Context> {
 }
 
 /// Which settings layers `--setting-sources` selects (#168 S6). `None` (the flag absent) selects
-/// all three — the reference's default, which loads every layer. An explicit list selects exactly
+/// all three — the default, which loads every layer. An explicit list selects exactly
 /// the named sources; an empty list selects none. The value is already validated by `main` (an
 /// unknown source is refused there), so elements are valid names or empty strings.
 struct LayerSelection {
@@ -644,7 +644,7 @@ pub fn dump_effort(effort: &str, json_out: bool) -> ExitCode {
 ///
 /// Print the **advertised model tool array**: the exact `{name, description, input_schema}`
 /// definitions the live turn sends to the model, built from the same `jack_tools::default_set()`
-/// plus the beast/SAGE tools ([`crate::sage::register`]). With `--json` the whole array is emitted
+/// plus the SAGE tools ([`crate::sage::register`]). With `--json` the whole array is emitted
 /// as one JSON value; otherwise one tool name per line. This is the wire-side answer to "which
 /// tools can the model call", and the artifact that proves the SAGE kanban tools are advertised.
 ///

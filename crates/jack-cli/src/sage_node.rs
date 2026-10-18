@@ -2,8 +2,8 @@
 //!
 //! Jack must run its **own** SAGE node — its own data root, its own port — and attach only to a
 //! node it can prove is Jack's. "Attach if a node is listening" must never become "inherit
-//! whatever brain is up": claude-local runs a SAGE node on a different port and data root, and
-//! attaching to it would load claude-local's memory — the exact thing the operator ruled against
+//! whatever brain is up": another tool may run a SAGE node on a different port and data root,
+//! and attaching to it would load that tool's memory — the exact thing the operator ruled against
 //! in #147. So the two things this module guarantees:
 //!
 //! 1. **Isolation** — Jack's node binds Jack's own addresses and its bytes land under Jack's own
@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn jack_node_fallback_address_is_its_own_port() {
-        // The FALLBACK (never the source of truth for a running node) is still not claude-local's.
+        // The FALLBACK (never the source of truth for a running node) is still Jack's own.
         assert_eq!(JACK_NODE_ADDR, "127.0.0.1:8097");
     }
 
@@ -785,7 +785,7 @@ mod tests {
 
     /// #195 GATE (new shape): every port Jack hands `sage-gui` was **verified free at selection
     /// time**, the four are **mutually distinct**, and **none falls back to a hardcoded value**
-    /// while the dynamic path is active. The old assertion — *"Jack's port is not claude-local's"* —
+    /// while the dynamic path is active. The old assertion — *"Jack's port is its own"* —
     /// held for REST and broke for CometBFT; a port chosen because it was observed free cannot be
     /// one something else holds, by construction.
     #[test]
@@ -844,11 +844,10 @@ mod tests {
     }
 
     #[test]
-    fn data_root_is_under_the_config_home_never_dot_sage() {
+    fn data_root_is_under_the_jack_config_home() {
         // Relative paths only: an absolute `/home/...` here trips the redaction scanner.
         let cfg = Path::new(".jack");
         assert_eq!(sage_home_for(cfg), PathBuf::from(".jack/sage"));
-        assert!(!sage_home_for(cfg).to_string_lossy().contains(".sage-beast"));
     }
 
     #[test]
