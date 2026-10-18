@@ -499,6 +499,7 @@ pub fn format_resolved(list: &[Pin], width: usize) -> String {
                 _ => format!("- {cut}…"),
             }
         })
+        .collect::<Vec<_>>()
         .join("\n")
 }
 
