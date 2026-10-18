@@ -40,10 +40,11 @@ to the dynmem tier yet, and that call needs the live fold wiring (#220's next in
 **`[thread]` line emitters** used by the thread tier are here, but the tier that produces the
 cursor/classify/consolidate decisions is #221.
 
-**Decisions AWAITING OPERATOR** (recorded here, not assumed): the tag for fold/recall lines
-(`[dynmem]`, Jack's own name for the reference's `[sharpshooter]`) and the two knob names
-(`JACK_DYN_MEM_DEBUG` / `JACK_DYN_MEM_DEBUG_FILE`) are Jack-side choices; if the operator wants the
-reference's `[sharpshooter]` tag or a claude-local-compatible name, both are a one-line change.
+**Decisions** (settled by the **supervisor** on 2026-10-18, not by the operator — Jack's own choices,
+previously recorded here as AWAITING OPERATOR): the tag for fold/recall lines stays `[dynmem]` — Jack
+names it for itself, not the upstream's `[sharpshooter]` — and the two knob names stay
+`JACK_DYN_MEM_DEBUG` / `JACK_DYN_MEM_DEBUG_FILE`. These remain a one-line change if the operator
+later rules otherwise, but they are not held open.
 
 # Provenance — dynmem — the embedding client + transcript vector store
 
