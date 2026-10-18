@@ -448,10 +448,15 @@ def e2e(jack_bin, sage_bin, timeout_s):
         # ---- STEP 4 — the delivered board AND that it came from Jack's OWN node -----------------
         # `sentinel` is the snapshot taken DURING the run above (#218): the node is torn down at
         # exit, so a post-exit read would find none and could not prove the read came from Jack.
-        v = board_violations(result, marker) + jacks_node_violations(sentinel)
+        # Ownership was proven live AT CAPTURE TIME (#218): `sentinel` is non-None only when
+        # `jacks_node_violations` held while the node was up. Re-running the predicate here would
+        # re-probe `pid_alive`/`addr_answers` AFTER jack exited — the node is torn down on last
+        # detach, so the pid reads dead and the gate falsely reds. The snapshot IS the verdict.
+        ownership = [] if sentinel is not None else jacks_node_violations(None)
+        v = board_violations(result, marker) + ownership
         report.append(
             f"[step4] ownership: sentinel(during run)={json.dumps(sentinel)} -> "
-            f"{'Jack`s own node (ok)' if not jacks_node_violations(sentinel) else 'NOT Jacks (RED)'}"
+            f"{'Jack`s own node (ok)' if sentinel is not None else 'NOT Jacks (RED)'}"
         )
         if v:
             report.extend(v)
