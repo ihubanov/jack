@@ -709,34 +709,44 @@ impl Session {
     /// As [`Session::start`], but appends `extra` args to the `jack` invocation (e.g.
     /// `--continue`), so a restored-session gate (#149) can be driven the way the user does.
     fn start_with(base_url: &str, home: &std::path::Path, extra: &[&str]) -> Self {
-        Self::start_full(base_url, home, extra, true, &[])
+        Self::start_full(base_url, home, extra, true, &[], true)
     }
 
     /// #247: like [`Session::start_with`], but WITHOUT `--no-guardrails` — so the permission engine
     /// actually runs — and with `child_env` set in the forked `jack` (the gate's `JACK_PERM_ASK`).
     fn start_perm(base_url: &str, home: &std::path::Path, child_env: &[(&str, &str)]) -> Self {
-        Self::start_full(base_url, home, &[], false, child_env)
+        Self::start_full(base_url, home, &[], false, child_env, true)
     }
 
-    /// The full constructor: `extra` args, whether to pass `--no-guardrails`, and extra child env.
+    /// As [`Session::start`], but WITHOUT pre-recording trust — so the workspace-trust dialog
+    /// (#202) is what greets the session. Used to drive the dialog itself (T-38).
+    fn start_untrusted(base_url: &str, home: &std::path::Path) -> Self {
+        Self::start_full(base_url, home, &[], true, &[], false)
+    }
+
+    /// The full constructor: `extra` args, whether to pass `--no-guardrails`, extra child env, and
+    /// whether to pre-record workspace trust (#188 / #202 / #247).
     fn start_full(
         base_url: &str,
         home: &std::path::Path,
         extra: &[&str],
         guardrails: bool,
         child_env: &[(&str, &str)],
+        record_trust: bool,
     ) -> Self {
-        // #188: the TUI is a live session; a fresh config home holds no trust record, and the trust
-        // gate REFUSES there by design. Opt in exactly as a user does — record THIS test's cwd (the
-        // forked child inherits it) with the config home at `home` — so the gate is exercised, not
-        // bypassed. No env var or cfg skips the check.
-        let status = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
-            .arg("--trust-workspace")
-            .env("JACK_CONFIG_DIR", home)
-            .env("HOME", home)
-            .status()
-            .expect("run jack --trust-workspace");
-        assert!(status.success(), "recording trust must succeed");
+        if record_trust {
+            // #188: the TUI is a live session; a fresh config home holds no trust record, and the
+            // trust gate REFUSES there by design. Opt in exactly as a user does — record THIS test's
+            // cwd (the forked child inherits it) with the config home at `home` — so the gate is
+            // exercised, not bypassed. No env var or cfg skips the check.
+            let status = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
+                .arg("--trust-workspace")
+                .env("JACK_CONFIG_DIR", home)
+                .env("HOME", home)
+                .status()
+                .expect("run jack --trust-workspace");
+            assert!(status.success(), "recording trust must succeed");
+        }
 
         let mut master: c_int = 0;
         let mut ws = libc::winsize {
@@ -2841,6 +2851,59 @@ fn gate37_path_token_opens_the_dropdown_and_tab_completes_a_directory() {
         sess.wait_until(|s| s.composer_row().contains("@src/")),
         "`@sr`+Tab did not complete to the directory prefix `@src/` (T-54); composer row = {:?}",
         sess.composer_row()
+    );
+}
+
+/// GATE 38 (T-38) — while a dialog is OPEN, `Ctrl-C` answers **no** rather than killing the app.
+///
+/// A single `Ctrl-C` (0x03) on the open workspace-trust dialog must resolve to the same intent as
+/// `Esc`: jack refuses (fail closed) and exits — NOT a signal death, and NOT a hang. The dialog is
+/// reached by launching WITHOUT `--trust-workspace` under a **fresh, private** config home, so no
+/// trust record exists (the shared `temp_home()` is dirtied by the other gates that DO record one).
+///
+/// **Non-coverage:** the permission dialog (§8) has no live loop yet (#75); this drives the one
+/// dialog that exists. The double-`Ctrl-C`-exits path is gate22.
+#[test]
+fn gate38_ctrl_c_on_an_open_dialog_answers_no() {
+    let _serial = pty_lock();
+    // A home that can hold NO trust record, unique to this gate (not the shared temp_home()).
+    let home = std::env::temp_dir().join(format!("jack-pty-t38-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("scratch home");
+
+    let base_url = serve_sse("unused");
+    let sess = Session::start_untrusted(&base_url, &home);
+
+    // The workspace-trust dialog is what greets an untrusted session. Assert on the RAW stream (not
+    // the final grid): the refusal is printed while still in the alternate screen, and the Screen
+    // Drop that leaves it is captured by the raw bytes, not by the torn-down grid.
+    assert!(
+        sess.wait_until(|s| find_bytes(&s.raw_bytes(), b"Accessing workspace:").is_some()),
+        "the workspace-trust dialog never appeared:\n{}",
+        sess.grid_text()
+    );
+
+    // A SINGLE Ctrl-C answers `no` — the Esc intent, not the app's exit.
+    sess.send(&[0x03]);
+
+    assert!(
+        sess.wait_exit(6),
+        "a single Ctrl-C on the open dialog did not resolve: jack neither refused nor exited; \
+         grid=\n{}",
+        sess.grid_text()
+    );
+    let raw = sess.raw_bytes();
+    // The refusal (the `no` answer, fail closed) names the directory it refused.
+    assert!(
+        find_bytes(&raw, b"is not recorded as trusted").is_some(),
+        "Ctrl-C on the dialog must REFUSE (answer no), not continue; raw=\n{}",
+        String::from_utf8_lossy(&raw)
+    );
+    // ... and it did NOT take the app-exit path (which prints the double-press hint).
+    assert!(
+        find_bytes(&raw, b"Press Ctrl-C again to exit").is_none(),
+        "Ctrl-C on the open dialog took the app-exit path instead of answering no:\n{}",
+        String::from_utf8_lossy(&raw)
     );
 }
 

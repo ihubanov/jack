@@ -2070,6 +2070,18 @@ mod tests {
         );
     }
 
+    /// T-38: while a dialog is open, `Ctrl-C` answers **no** (the same deny as Esc) rather than
+    /// killing the app — so it must resolve through the dialog keymap, not fall through.
+    #[tokio::test]
+    async fn dialog_ctrl_c_answers_no() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_permission(&write_req());
+        assert_eq!(
+            ui.apply_dialog_key(crate::Key::CtrlC),
+            Some(PermissionDecision::Deny { feedback: None })
+        );
+    }
+
     /// A checkpoint with a turn, a label, and any untracked paths (#232).
     fn ckpt(turn: u64, label: &str, untracked: &[&str]) -> Checkpoint {
         Checkpoint {
