@@ -178,10 +178,7 @@ impl StoreRecall {
     /// contract).
     #[must_use]
     pub fn open(dir: impl AsRef<Path>) -> Self {
-        Self::from_shared(
-            Arc::new(Mutex::new(open_vector_store(dir))),
-            RecallScope::project(),
-        )
+        Self::from_shared(Arc::new(Mutex::new(open_vector_store(dir))), RecallScope::project())
     }
 
     /// Recall over a store **shared with the write seam** (slice 3), under `scope` (slice 4): a

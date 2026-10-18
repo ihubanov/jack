@@ -298,7 +298,9 @@ mod tests {
         // Many long out-of-scope (session B) chunks, none containing "apple": they move the
         // store-wide avgdl — which the candidate filter must NOT hide.
         for i in 0..10 {
-            add_chunk(&mut s, mk_session(&format!("B{i}"), &"f ".repeat(300).trim(), "B")).unwrap();
+            let id = format!("B{i}");
+            let filler = "f ".repeat(300);
+            add_chunk(&mut s, mk_session(&id, filler.trim(), "B")).unwrap();
         }
         let scoped = search_scoped(&s, None, "apple", 2, |c| session_of(c) == Some("A"));
         assert_eq!(scoped.len(), 2);

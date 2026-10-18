@@ -2103,7 +2103,7 @@ mod tests {
                     })
                 })
             })
-            .expect("the fold must have engaged on this long history (no recalled-memory attachment)");
+            .expect("the fold must engage on this long history");
 
         assert!(
             attachment.contains("ORANGES42"),
