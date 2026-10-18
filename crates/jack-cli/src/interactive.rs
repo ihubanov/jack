@@ -1052,6 +1052,9 @@ fn spawn_key_reader<F, M, S, K>(
                                 };
                                 if submit {
                                     let text = composer.clear();
+                                    // T-12: every submitted prompt is appended to the history, so
+                                    // Up/Down can walk it once the user is editing again.
+                                    composer.remember(&text);
                                     echo(&composer); // clear the composer on submit
                                     if tx.send(InputEvent::Submit { text }).is_err() {
                                         break;
@@ -1142,24 +1145,38 @@ fn spawn_key_reader<F, M, S, K>(
                             // reporting steals drag-select in VTE), so the wheel arrives as plain
                             // arrow keys (xterm alternate-scroll) and the engine is KEYS.
                             // shift+arrows always scroll one line; Up/Down/Home/End scroll ONLY
-                            // while the composer is empty — editing keeps them for the caret /
-                            // input history (T-12). PgUp/PgDn a page (#215).
+                            // while the composer is empty — editing keeps them for the caret and
+                            // the input history (T-12). PgUp/PgDn a page (#215).
                             KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                                 on_scroll(ScrollCmd::LineUp);
                             }
                             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                                 on_scroll(ScrollCmd::LineDown);
                             }
-                            // #213: with the dropdown open, Up/Down move its SELECTION; otherwise a
-                            // plain Up/Down scrolls one line (composer empty = reading, not editing).
+                            // #213/#215/T-12: the dropdown wins first; otherwise the bare arrows
+                            // split on the composer — SCROLL while it is empty (reading) and walk the
+                            // input history while it is non-empty (editing). #215 chose that split so
+                            // T-17's wheel path (Up/Down in the alternate screen) is not shadowed by
+                            // history. History is reached only when editing, so after a submit the
+                            // composer is empty and Up scrolls, exactly as #215 specifies.
                             KeyCode::Up => {
-                                if on_menu(MenuKey::Up).is_none() && composer.is_empty() {
-                                    on_scroll(ScrollCmd::LineUp);
+                                if on_menu(MenuKey::Up).is_none() {
+                                    if composer.is_empty() {
+                                        on_scroll(ScrollCmd::LineUp);
+                                    } else {
+                                        composer.history_prev();
+                                        echo(&composer);
+                                    }
                                 }
                             }
                             KeyCode::Down => {
-                                if on_menu(MenuKey::Down).is_none() && composer.is_empty() {
-                                    on_scroll(ScrollCmd::LineDown);
+                                if on_menu(MenuKey::Down).is_none() {
+                                    if composer.is_empty() {
+                                        on_scroll(ScrollCmd::LineDown);
+                                    } else {
+                                        composer.history_next();
+                                        echo(&composer);
+                                    }
                                 }
                             }
                             // Esc closes the completion dropdown (#213).

@@ -8,6 +8,14 @@
 //!
 //! T-11 (multiline), T-12 (history) and T-16 (double-Esc) all sit on this — do not re-implement a
 //! second caret.
+//!
+//! **T-12** adds the bounded input history here: [`Composer::remember`] records a submitted prompt,
+//! and [`Composer::history_prev`] / [`Composer::history_next`] walk it. The **empty-composer split**
+//! (issue #215) lives in the key reader, not here: the bare arrows SCROLL while the composer is
+//! empty (reading) and reach this history only while it is non-empty (editing).
+
+/// How many submitted prompts the history keeps before it drops the oldest (**T-12**).
+const HISTORY_MAX: usize = 100;
 
 /// A caret over the composer text. `caret` is a **char** index (0..=len), so multi-byte glyphs move
 /// one keystroke at a time and never split a character.
@@ -15,6 +23,14 @@
 pub struct Composer {
     text: String,
     caret: usize,
+    /// Previously submitted prompts, oldest first (**T-12**).
+    history: Vec<String>,
+    /// `Some(i)` while the composer shows `history[i]`; `None` on the fresh line. This is the
+    /// "browsing vs editing" state that lets a recalled entry be told from the user's own draft.
+    nav: Option<usize>,
+    /// The line the user was editing when history navigation began, restored when forwarding past
+    /// the newest entry — readline's behaviour, so a recall is not a one-way edit loss.
+    draft: String,
 }
 
 impl Composer {
@@ -36,22 +52,96 @@ impl Composer {
         self.caret
     }
 
-    /// Whether the composer is empty (the Up/Down-scroll condition, T-12).
+    /// Whether the composer is empty — the **reading-vs-editing** condition (T-12, #215): the bare
+    /// Up/Down arrows scroll the transcript while this is true and walk the input history when false.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
 
-    /// Replace the text wholesale and park the caret at its end (typing, a click, an accept).
+    /// Replace the text wholesale and park the caret at its end (typing, a click, an accept). A
+    /// replacement is a *fresh edit*, not a history recall, so it leaves history navigation.
     pub fn set(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.caret = self.len();
+        self.nav = None;
     }
 
     /// Clear the composer and return what was cleared — for T-16 to push onto history.
     pub fn clear(&mut self) -> String {
         self.caret = 0;
+        self.nav = None;
+        self.draft.clear();
         std::mem::take(&mut self.text)
+    }
+
+    /// Record a submitted prompt in the input history (**T-12**): blank prompts are ignored and an
+    /// immediate repeat of the newest entry is collapsed; the history is bounded to [`HISTORY_MAX`]
+    /// by dropping the oldest. Recording also returns navigation to the fresh line.
+    pub fn remember(&mut self, prompt: &str) {
+        if !prompt.trim().is_empty() && self.history.last().map(String::as_str) != Some(prompt) {
+            if self.history.len() == HISTORY_MAX {
+                self.history.remove(0);
+            }
+            self.history.push(prompt.to_string());
+        }
+        self.nav = None;
+        self.draft.clear();
+    }
+
+    /// Recall the previous (older) submitted prompt — `Up` (**T-12**). Returns whether the composer
+    /// changed; `false` lets the caller fall back to its normal job (scrolling).
+    ///
+    /// A **draft** is left only when its caret sits on the **first** line: on a multiline draft `Up`
+    /// would otherwise mean a line motion, which this minimal version does not implement, so it is a
+    /// deliberate no-op rather than a surprise recall. While already browsing, the gate is dropped —
+    /// a recalled entry is one unit, so its internal lines do not block `Up`.
+    pub fn history_prev(&mut self) -> bool {
+        if self.nav.is_none() && self.line_col().0 != 0 {
+            return false;
+        }
+        let prev = match self.nav {
+            None => {
+                if self.history.is_empty() {
+                    return false;
+                }
+                self.draft = std::mem::take(&mut self.text);
+                self.history.len() - 1
+            }
+            Some(0) => return false, // already at the oldest entry
+            Some(i) => i - 1,
+        };
+        self.show(self.history[prev].clone(), Some(prev));
+        true
+    }
+
+    /// Move forward (newer) through the history — `Down` (**T-12**). Returns whether the composer
+    /// changed. Stepping past the newest entry restores the saved draft and leaves history mode.
+    /// Symmetric line gate: only a caret on the **last** line may leave a multiline entry.
+    pub fn history_next(&mut self) -> bool {
+        let i = match self.nav {
+            None => return false,
+            Some(i) => i,
+        };
+        if self.line_col().0 + 1 != self.line_count() {
+            return false;
+        }
+        if i + 1 < self.history.len() {
+            self.show(self.history[i + 1].clone(), Some(i + 1));
+        } else {
+            let draft = std::mem::take(&mut self.draft);
+            self.show(draft, None);
+        }
+        true
+    }
+
+    /// Place `text` under history index `nav`, caret at its end — the one place a recall writes the
+    /// buffer, kept off [`Composer::set`] so that `set` (a normal edit) can reset navigation without
+    /// discarding a recall.
+    fn show(&mut self, text: String, nav: Option<usize>) {
+        self.text = text;
+        self.caret = self.len();
+        self.nav = nav;
     }
 
     /// Insert a newline at the caret (**T-11**). The explicit-modifier (`shift+Enter`) and the
@@ -285,5 +375,62 @@ mod tests {
         assert_eq!(c.line_col(), (1, 0));
         c.end();
         assert_eq!(c.line_col(), (2, 5));
+    }
+
+    #[test]
+    fn history_recalls_oldest_first_and_returns_to_the_draft() {
+        // T-12: submit two prompts, recall newest then older, and step forward past the newest to
+        // the draft that was being edited.
+        let mut c = Composer::new();
+        c.remember("first");
+        c.remember("second");
+        c.set("draft"); // the user is now editing a fresh line
+        assert!(c.history_prev());
+        assert_eq!(c.text(), "second");
+        assert!(c.history_prev());
+        assert_eq!(c.text(), "first");
+        assert!(!c.history_prev(), "the oldest entry is a floor");
+        assert_eq!(c.text(), "first");
+        assert!(c.history_next());
+        assert_eq!(c.text(), "second");
+        assert!(c.history_next());
+        assert_eq!(c.text(), "draft", "past the newest entry the draft returns");
+    }
+
+    #[test]
+    fn history_ignores_blank_and_immediate_repeat() {
+        let mut c = Composer::new();
+        c.remember("   ");
+        c.remember("only");
+        c.remember("only");
+        c.set("x");
+        assert!(c.history_prev());
+        assert_eq!(c.text(), "only");
+        assert!(!c.history_prev(), "no duplicate and no blank entry was kept");
+    }
+
+    #[test]
+    fn history_is_bounded_to_the_max() {
+        let mut c = Composer::new();
+        for n in 0..(HISTORY_MAX + 5) {
+            c.remember(&format!("p{n}"));
+        }
+        c.set("x");
+        for _ in 0..HISTORY_MAX {
+            assert!(c.history_prev());
+        }
+        assert_eq!(c.text(), "p5", "the oldest five were dropped");
+    }
+
+    #[test]
+    fn recall_from_a_multiline_draft_needs_the_first_line() {
+        // T-12: a caret below the first line of a multiline draft must NOT be hijacked into a recall.
+        let mut c = Composer::new();
+        c.remember("kept");
+        c.set("a\nb");
+        c.end(); // caret on line 1
+        assert_eq!(c.line_col().0, 1);
+        assert!(!c.history_prev());
+        assert_eq!(c.text(), "a\nb");
     }
 }
