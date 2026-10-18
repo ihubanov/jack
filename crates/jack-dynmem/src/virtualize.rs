@@ -20,6 +20,9 @@
 //! 3. **Never drop history without a replacement** — the live wiring must only replace `older` when
 //!    [`recall_for_request`] returned a non-empty list (see the caller's contract below).
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 /// History-token budget above which the fold engages: 2x the tail cap, so a folded request still
 /// has room to regrow before the next fold. The operator's `BEAST_SAGE_SHARPSHOOTER_BUDGET`.
 pub const DEFAULT_BUDGET: usize = 16_000;
@@ -36,6 +39,12 @@ pub const DEFAULT_DECISIONS_K: usize = 4;
 
 /// Size of the merged, de-duplicated recall list injected as the attachment.
 pub const DEFAULT_CAP: usize = 8;
+
+/// The **output/tail token cap** (#220): the provider's `max_tokens` ceiling, half of
+/// [`DEFAULT_BUDGET`] so a folded request has room to regrow before the next fold. **Not** the same
+/// quantity as [`DEFAULT_CAP`] (which caps the merged recall list at 8 *items*); the two are the
+/// issue's `CAP = 8000` and `combined cap 8` respectively and are deliberately kept distinct.
+pub const DEFAULT_TOKEN_CAP: usize = 8_000;
 
 /// A chunk shorter than this is not worth storing — the operator's `min-chunk 16 chars`.
 pub const MIN_CHUNK_CHARS: usize = 16;
@@ -177,6 +186,407 @@ pub fn chunk_candidate<'a>(id: &'a str, text: &'a str) -> Option<(&'a str, &'a s
     Some((id, t))
 }
 
+// ---------------------------------------------------------------------------------------------------
+// The fold core (#220): thread attribution, tool-pair safety, the stable prefix, and cue survival.
+// ---------------------------------------------------------------------------------------------------
+
+/// The **thread** a fold or a store write is attributable to.
+///
+/// Keying by session id alone is WRONG: Agent-tool sub-agents and agent-type hooks run in the same
+/// process under the **same session id** (found live in the operator's claude-local !187). Every
+/// cache entry and every store write must be attributable to the thread that produced it, and the
+/// fold must **refuse a non-main thread by construction**. A [`ThreadKey`] therefore carries the
+/// session id *and* the agent id: [`ThreadKey::main`] is the user-facing thread, and
+/// [`ThreadKey::sub_agent`] is a child that shares the session id but must never touch the main
+/// thread's caches, pins or store rows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThreadKey {
+    session_id: String,
+    agent_id: Option<String>,
+}
+
+impl ThreadKey {
+    /// The main (user-facing) thread of a session.
+    #[must_use]
+    pub fn main(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            agent_id: None,
+        }
+    }
+
+    /// A sub-agent (or agent-type hook) thread that shares the session id but carries its own agent
+    /// id. Such a thread must never write the main thread's caches, pins or store rows.
+    #[must_use]
+    pub fn sub_agent(session_id: impl Into<String>, agent_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            agent_id: Some(agent_id.into()),
+        }
+    }
+
+    /// Whether this is the main thread — the only thread the fold and a store write may act on.
+    #[must_use]
+    pub fn is_main(&self) -> bool {
+        self.agent_id.is_none()
+    }
+
+    /// The session id (shared by the main thread and all its sub-agents).
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// The agent id, or `None` for the main thread.
+    #[must_use]
+    pub fn agent_id(&self) -> Option<&str> {
+        self.agent_id.as_deref()
+    }
+}
+
+/// The minimal view the fold needs of one history item, so `jack-dynmem` stays independent of the
+/// provider's concrete `Message` type (the real `Message` lives in `jack-provider`; the adapter impl
+/// is behind the `provider-msg` feature). The id accessors are what make **tool-pair safety** exact
+/// — a `tool_use` and the `tool_result` that answers it are matched by id, not merely by adjacency —
+/// and [`HistoryItem::user_text`] supplies the recall cue. The three boolean predicates the design
+/// named are provided here in terms of the id accessors.
+pub trait HistoryItem {
+    /// Ids of any `tool_use` blocks in this item (empty for a plain message).
+    fn tool_use_ids(&self) -> Vec<&str>;
+    /// Ids of any `tool_result` blocks in this item (empty for a plain message).
+    fn tool_result_ids(&self) -> Vec<&str>;
+    /// Whether this item is a user turn.
+    fn is_user_turn(&self) -> bool;
+    /// Best-effort readable text of a user turn; empty (`Cow::Borrowed("")`) when the turn carries
+    /// no text (e.g. a tool-result-only user message). A single text block is borrowed, several are
+    /// joined with a space.
+    fn user_text(&self) -> Cow<'_, str>;
+
+    /// Whether this item contains a `tool_use` block.
+    fn is_tool_use(&self) -> bool {
+        !self.tool_use_ids().is_empty()
+    }
+    /// Whether this item contains a `tool_result` block.
+    fn is_tool_result(&self) -> bool {
+        !self.tool_result_ids().is_empty()
+    }
+}
+
+/// The per-session caches the fold reuses between folds, **keyed by thread** (never by session id
+/// alone), so a sub-agent cannot see or clobber the main thread's state.
+///
+/// - `prefixes` holds the one attachment built at the last fold, reused *verbatim* so the request
+///   prefix stays prompt-cache-hot.
+/// - `cues` holds the last resolved cue, the fallback that survives a fold which leaves no
+///   text-bearing user message in the tail.
+///
+/// Every mutator and accessor **refuses a non-main thread**: a write returns `false` and stores
+/// nothing, a read returns `None`.
+#[derive(Debug, Clone)]
+pub struct FoldCache<T> {
+    prefixes: HashMap<ThreadKey, T>,
+    cues: HashMap<ThreadKey, String>,
+}
+
+impl<T> Default for FoldCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> FoldCache<T> {
+    /// An empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            prefixes: HashMap::new(),
+            cues: HashMap::new(),
+        }
+    }
+
+    /// The stable prefix stored for `thread`, or `None`. Refuses (returns `None`) for a non-main
+    /// thread by construction.
+    #[must_use]
+    pub fn stable_prefix(&self, thread: &ThreadKey) -> Option<&T> {
+        if !thread.is_main() {
+            return None;
+        }
+        self.prefixes.get(thread)
+    }
+
+    /// Store the stable prefix for `thread`. Refuses a non-main thread: nothing is written and
+    /// `false` is returned.
+    pub fn set_stable_prefix(&mut self, thread: &ThreadKey, prefix: T) -> bool {
+        if !thread.is_main() {
+            return false;
+        }
+        self.prefixes.insert(thread.clone(), prefix);
+        true
+    }
+
+    /// The cached cue for `thread`, or `None`. Refuses a non-main thread.
+    #[must_use]
+    pub fn cue(&self, thread: &ThreadKey) -> Option<&str> {
+        if !thread.is_main() {
+            return None;
+        }
+        self.cues.get(thread).map(String::as_str)
+    }
+
+    /// Store the cue for `thread`. Refuses a non-main thread: nothing is written and `false` is
+    /// returned.
+    pub fn set_cue(&mut self, thread: &ThreadKey, cue: impl Into<String>) -> bool {
+        if !thread.is_main() {
+            return false;
+        }
+        self.cues.insert(thread.clone(), cue.into());
+        true
+    }
+
+    /// Drop all cached state for `thread` (e.g. on `/clear`). Refuses a non-main thread.
+    pub fn clear(&mut self, thread: &ThreadKey) {
+        if !thread.is_main() {
+            return;
+        }
+        self.prefixes.remove(thread);
+        self.cues.remove(thread);
+    }
+}
+
+/// The most recent user turn's text, or the empty string when no user turn carries any. Scans from
+/// the end, skipping text-less user turns (a tool-result-only user message is a user turn with no
+/// text).
+#[must_use]
+pub fn last_user_text<T: HistoryItem>(history: &[T]) -> String {
+    for m in history.iter().rev() {
+        if m.is_user_turn() {
+            let t = m.user_text();
+            let t = t.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Resolve this request's cue: the last text-bearing user turn's text **first**; only when no such
+/// turn remains (the fold evicted it into `older` and the tail is pure tool traffic) does it fall
+/// back to the per-thread cue cache. A fresh cue refreshes the cache; a cache miss yields `""`.
+///
+/// This is the fix for the fold destroying its own cue: without it the sequence is FOLD, FOLD, then
+/// `FAILOPEN no-cue` forever, with history climbing monotonically.
+pub fn resolve_cue<T: HistoryItem>(
+    history: &[T],
+    thread: &ThreadKey,
+    cache: &mut FoldCache<T>,
+) -> String {
+    let fresh = last_user_text(history);
+    if !fresh.is_empty() {
+        cache.set_cue(thread, fresh.clone());
+        return fresh;
+    }
+    match cache.cue(thread) {
+        Some(c) => c.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Split a message list into `{older, tail}` with **tool-pair safety** and **final-user-turn
+/// retention**, keeping the last `keep_tail` items verbatim as a starting point.
+///
+/// Two corrections are applied to the naive count cut:
+///
+/// 1. **Never evict the final user turn.** The last user-role item (the newest user-side input —
+///    the current request, or the current turn's tool result) must stay in `tail`; if the count cut
+///    would move it into `older`, the cut moves back so it stays.
+/// 2. **Never separate a `tool_use` from its `tool_result`.** Pull the cut left until every
+///    `tool_result` in the tail has the `tool_use` that answers it also in the tail.
+///
+/// Both corrections only move the cut **left** (more into the tail), so they compose; the result is
+/// a superset of the count tail and satisfies both invariants.
+#[must_use]
+pub fn split_tail_safe<T: HistoryItem + Clone>(
+    messages: &[T],
+    keep_tail: usize,
+) -> (Vec<T>, Vec<T>) {
+    let n = messages.len();
+    let keep = keep_tail.min(n);
+    let mut cut = n - keep;
+
+    // (1) Keep the final user turn (the newest user-side input) in the tail.
+    if let Some(last_user) = messages.iter().rposition(|m| m.is_user_turn()) {
+        cut = cut.min(last_user);
+    }
+
+    // (2) Tool-pair safety: no `tool_result` may sit in the tail without its `tool_use`.
+    loop {
+        let tail_use_ids: Vec<&str> = messages[cut..]
+            .iter()
+            .flat_map(|m| m.tool_use_ids())
+            .collect();
+        let mut move_to: Option<usize> = None;
+        for (idx, m) in messages.iter().enumerate().skip(cut) {
+            for rid in m.tool_result_ids() {
+                if tail_use_ids.iter().any(|u| *u == rid) {
+                    continue;
+                }
+                if let Some(uidx) = messages[..idx]
+                    .iter()
+                    .rposition(|x| x.tool_use_ids().contains(&rid))
+                {
+                    move_to = Some(move_to.map_or(uidx, |c: usize| c.min(uidx)));
+                }
+            }
+        }
+        match move_to {
+            Some(uidx) if uidx < cut => cut = uidx,
+            _ => break,
+        }
+    }
+
+    (messages[..cut].to_vec(), messages[cut..].to_vec())
+}
+
+/// Why the fold refused to act on a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldRefusal {
+    /// The fold was asked to act on a thread that is not the main thread. By construction a
+    /// sub-agent / agent-type hook must never fold or record under the shared session id.
+    NonMainThread,
+}
+
+/// The outcome of a fold attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FoldOutcome<T> {
+    /// The history is returned **unchanged**: below the budget (byte-identical to today), recall
+    /// returned nothing to replace `older` with (invariant 3), or the tail already holds everything.
+    Unchanged(Vec<T>),
+    /// The history is folded to `[prefix, ...tail]`, where `prefix` is the stable recalled-memory
+    /// attachment (reused verbatim between folds).
+    Folded {
+        /// The stable attachment to prepend.
+        prefix: T,
+        /// The recent turns kept verbatim.
+        tail: Vec<T>,
+    },
+    /// The fold refused to act. The caller still owns its history and must send it unchanged
+    /// (fail-open).
+    Refused {
+        /// Why.
+        reason: FoldRefusal,
+    },
+}
+
+/// Compose the fold: given the history, its token count, the budget/tail knobs, an optional freshly
+/// built attachment (`prefix`), and the per-thread [`FoldCache`], return either the history
+/// unchanged or `[stable_prefix, ...tail]`.
+///
+/// The contract:
+///
+/// - **Refuse a non-main thread** ([`FoldOutcome::Refused`]): a sub-agent shares the session id and
+///   must never fold or touch the caches.
+/// - **Byte-identical below the budget** — [`should_virtualize`] gates the fold.
+/// - **Cue survival** — [`resolve_cue`] runs first (fresh user text, else the cache), so a second
+///   fold over a tool-only tail still resolves its cue.
+/// - **Stable prefix** — once set, the cached prefix is reused **verbatim**, ignoring a freshly
+///   built `prefix`; only the first fold adopts (and stores) the passed `prefix`.
+/// - **Invariant 3** — with no cached prefix and no `prefix` supplied (recall returned nothing),
+///   the history is returned unchanged rather than crippled.
+pub fn fold_history<T: HistoryItem + Clone>(
+    thread: &ThreadKey,
+    history: &[T],
+    history_tokens: usize,
+    budget: usize,
+    tail_count: usize,
+    prefix: Option<T>,
+    cache: &mut FoldCache<T>,
+) -> FoldOutcome<T> {
+    if !thread.is_main() {
+        return FoldOutcome::Refused {
+            reason: FoldRefusal::NonMainThread,
+        };
+    }
+    if !should_virtualize(history_tokens, budget) {
+        return FoldOutcome::Unchanged(history.to_vec());
+    }
+    if resolve_cue(history, thread, cache).is_empty() {
+        // No cue → no recall → nothing to fold against.
+        return FoldOutcome::Unchanged(history.to_vec());
+    }
+    let (older, tail) = split_tail_safe(history, tail_count);
+    if older.is_empty() {
+        return FoldOutcome::Unchanged(history.to_vec());
+    }
+    let cached = cache.stable_prefix(thread).cloned();
+    let chosen = match cached {
+        Some(p) => p,
+        None => match prefix {
+            Some(p) => {
+                cache.set_stable_prefix(thread, p.clone());
+                p
+            }
+            // INVARIANT 3: never drop `older` without a replacement.
+            None => return FoldOutcome::Unchanged(history.to_vec()),
+        },
+    };
+    FoldOutcome::Folded {
+        prefix: chosen,
+        tail,
+    }
+}
+
+/// The provider-`Message` adapter for [`HistoryItem`], behind the default-off `provider-msg`
+/// feature so `jack-dynmem` stays independent of the concrete message type by default. `jack-core`
+/// enables the feature when it wires the fold (slice 2).
+#[cfg(feature = "provider-msg")]
+impl HistoryItem for jack_provider::Message {
+    fn tool_use_ids(&self) -> Vec<&str> {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                jack_provider::ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_result_ids(&self) -> Vec<&str> {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                jack_provider::ContentBlock::ToolResult { tool_use_id, .. } => {
+                    Some(tool_use_id.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_user_turn(&self) -> bool {
+        self.role == jack_provider::Role::User
+    }
+
+    fn user_text(&self) -> Cow<'_, str> {
+        let mut texts = self.content.iter().filter_map(|b| match b {
+            jack_provider::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        match (texts.next(), texts.next()) {
+            (None, _) => Cow::Borrowed(""),
+            (Some(one), None) => Cow::Borrowed(one),
+            (Some(first), Some(second)) => {
+                let mut s = String::from(first);
+                for t in std::iter::once(second).chain(texts) {
+                    s.push(' ');
+                    s.push_str(t);
+                }
+                Cow::Owned(s)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,5 +722,367 @@ mod tests {
             chunk_candidate("id", "  a long enough message  "),
             Some(("id", "a long enough message"))
         );
+    }
+
+    // ---- the fold core (#220) ------------------------------------------------------------------
+
+    /// A stand-in history item exercising the [`HistoryItem`] contract without the provider crate.
+    #[derive(Clone, Debug, PartialEq)]
+    enum TItem {
+        UserText(&'static str),
+        AssistantText(&'static str),
+        ToolUse(&'static str),
+        ToolResult(&'static str),
+    }
+
+    impl HistoryItem for TItem {
+        fn tool_use_ids(&self) -> Vec<&str> {
+            match self {
+                TItem::ToolUse(id) => vec![*id],
+                _ => vec![],
+            }
+        }
+        fn tool_result_ids(&self) -> Vec<&str> {
+            match self {
+                TItem::ToolResult(id) => vec![*id],
+                _ => vec![],
+            }
+        }
+        fn is_user_turn(&self) -> bool {
+            matches!(self, TItem::UserText(_) | TItem::ToolResult(_))
+        }
+        fn user_text(&self) -> Cow<'_, str> {
+            match self {
+                TItem::UserText(t) => Cow::Borrowed(*t),
+                _ => Cow::Borrowed(""),
+            }
+        }
+    }
+
+    fn main_thread() -> ThreadKey {
+        ThreadKey::main("sess-1")
+    }
+
+    #[test]
+    fn last_user_text_skips_textless_user_turns() {
+        let h = [
+            TItem::UserText("the intent"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+        ];
+        assert_eq!(last_user_text(&h), "the intent");
+        let no_text = [TItem::AssistantText("x"), TItem::ToolResult("t1")];
+        assert_eq!(last_user_text(&no_text), "");
+        let multiple = [TItem::UserText("old"), TItem::UserText("new")];
+        assert_eq!(last_user_text(&multiple), "new", "the most recent wins");
+    }
+
+    #[test]
+    fn split_tail_safe_moves_a_cut_landing_between_tool_use_and_result() {
+        let h = [
+            TItem::AssistantText("a0"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::AssistantText("a3"),
+            TItem::ToolUse("t2"),
+            TItem::ToolResult("t2"),
+        ];
+        // The naive count cut (keep 4) lands at index 2: the tail would start on the `t1` result,
+        // orphaned from its `t1` use in `older`.
+        let (older, tail) = split_tail_safe(&h, 4);
+        assert_eq!(
+            tail[0],
+            TItem::ToolUse("t1"),
+            "the cut moved left so the tool_use joins its tool_result in the tail"
+        );
+        assert_eq!(older, vec![TItem::AssistantText("a0")]);
+        // Every tool_result in the tail has its tool_use in the tail.
+        let use_ids: Vec<&str> = tail.iter().flat_map(|m| m.tool_use_ids()).collect();
+        for r in tail.iter().flat_map(|m| m.tool_result_ids()) {
+            assert!(use_ids.contains(&r), "orphaned tool_result {r}");
+        }
+    }
+
+    #[test]
+    fn split_tail_safe_retains_the_final_user_turn() {
+        let h = [
+            TItem::AssistantText("old1"),
+            TItem::AssistantText("old2"),
+            TItem::AssistantText("old3"),
+            TItem::UserText("the request"),
+            TItem::AssistantText("working"),
+            TItem::AssistantText("working2"),
+        ];
+        // keep 2 → the naive cut at index 4 would evict the final user turn ("the request" at
+        // index 3).
+        let (older, tail) = split_tail_safe(&h, 2);
+        assert!(
+            tail.contains(&TItem::UserText("the request")),
+            "the final user turn must stay in the tail"
+        );
+        assert!(!older.contains(&TItem::UserText("the request")));
+        assert_eq!(tail[0], TItem::UserText("the request"));
+    }
+
+    #[test]
+    fn resolve_cue_prefers_fresh_user_text_then_the_cache() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let h1 = [
+            TItem::UserText("hello"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+        ];
+        assert_eq!(resolve_cue(&h1, &thread, &mut cache), "hello");
+        assert_eq!(
+            cache.cue(&thread),
+            Some("hello"),
+            "fresh cue refreshes the cache"
+        );
+        // After a fold the tail is pure tool traffic: no text-bearing user turn remains.
+        let h2 = [
+            TItem::AssistantText("attachment-prefix"),
+            TItem::ToolUse("t9"),
+            TItem::ToolResult("t9"),
+        ];
+        assert_eq!(last_user_text(&h2), "");
+        assert_eq!(
+            resolve_cue(&h2, &thread, &mut cache),
+            "hello",
+            "falls back to the per-thread cue cache"
+        );
+    }
+
+    #[test]
+    fn fold_twice_keeps_the_cue_alive_zero_failopen() {
+        // The exact sequence from the issue: FOLD, then the tail has no text → the fold must NOT
+        // fail open, because resolve_cue falls back to the cache. Before the fix: FOLD, FOLD, then
+        // 10x FAILOPEN no-cue.
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let budget = DEFAULT_BUDGET;
+
+        // The request is behind a wall of tool traffic; the count cut evicts it into `older`.
+        let h1 = [
+            TItem::UserText("build the thing"),
+            TItem::AssistantText("ok"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::AssistantText("more"),
+            TItem::ToolUse("t2"),
+            TItem::ToolResult("t2"),
+        ];
+        let prefix1 = TItem::AssistantText("attachment-1");
+        let out1 = fold_history(
+            &thread,
+            &h1,
+            budget + 1,
+            budget,
+            2,
+            Some(prefix1.clone()),
+            &mut cache,
+        );
+        let (folded_prefix, folded_tail) = match out1 {
+            FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+            other => panic!("first fold should fold, got {other:?}"),
+        };
+        assert_eq!(folded_prefix, prefix1);
+
+        // The folded request the next turn sees: [attachment, ...tail].
+        let mut h2 = vec![folded_prefix.clone()];
+        h2.extend(folded_tail.iter().cloned());
+        // ... plus this turn's tool traffic (no text-bearing user message).
+        h2.push(TItem::ToolUse("t9"));
+        h2.push(TItem::ToolResult("t9"));
+        assert_eq!(
+            last_user_text(&h2),
+            "",
+            "reproduces the no-cue precondition"
+        );
+
+        let prefix2 = TItem::AssistantText("attachment-2");
+        let out2 = fold_history(
+            &thread,
+            &h2,
+            budget + 1,
+            budget,
+            2,
+            Some(prefix2),
+            &mut cache,
+        );
+        match out2 {
+            FoldOutcome::Folded { prefix, .. } => {
+                assert_eq!(
+                    prefix, prefix1,
+                    "the stable prefix is reused VERBATIM between folds (cache-hot), ignoring the freshly built one"
+                );
+            }
+            other => panic!("second fold must not fail open, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fold_is_byte_identical_below_budget() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let h = [TItem::UserText("hi"), TItem::AssistantText("hello")];
+        let out = fold_history(
+            &thread,
+            &h,
+            DEFAULT_BUDGET,
+            DEFAULT_BUDGET,
+            2,
+            None,
+            &mut cache,
+        );
+        assert_eq!(out, FoldOutcome::Unchanged(h.to_vec()));
+    }
+
+    #[test]
+    fn fold_keeps_full_history_when_recall_is_empty_invariant_3() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        // `older` is non-empty here (the assistant text is evictable); the cue resolves.
+        let h = [TItem::AssistantText("a"), TItem::UserText("hi")];
+        // Above budget and cue resolvable, but NO attachment to replace `older` with.
+        let out = fold_history(
+            &thread,
+            &h,
+            DEFAULT_BUDGET + 1,
+            DEFAULT_BUDGET,
+            1,
+            None,
+            &mut cache,
+        );
+        assert_eq!(out, FoldOutcome::Unchanged(h.to_vec()));
+    }
+
+    #[test]
+    fn fold_refuses_a_non_main_thread_by_construction() {
+        let sub = ThreadKey::sub_agent("sess-1", "agent-7");
+        assert!(!sub.is_main());
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let h = [TItem::UserText("hi"), TItem::AssistantText("hello")];
+        let out = fold_history(
+            &sub,
+            &h,
+            DEFAULT_BUDGET + 1,
+            DEFAULT_BUDGET,
+            1,
+            Some(TItem::AssistantText("attach")),
+            &mut cache,
+        );
+        assert_eq!(
+            out,
+            FoldOutcome::Refused {
+                reason: FoldRefusal::NonMainThread
+            }
+        );
+        // None of the caches were touched.
+        assert!(cache.stable_prefix(&sub).is_none());
+        assert!(cache.cue(&sub).is_none());
+    }
+
+    #[test]
+    fn fold_cache_refuses_a_non_main_thread() {
+        let main = main_thread();
+        let sub = ThreadKey::sub_agent("sess-1", "agent-7");
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        assert!(cache.set_stable_prefix(&main, TItem::AssistantText("m")));
+        assert!(cache.set_cue(&main, "m-cue"));
+        assert!(
+            !cache.set_stable_prefix(&sub, TItem::AssistantText("s")),
+            "a sub-agent write is refused"
+        );
+        assert!(!cache.set_cue(&sub, "s-cue"));
+        assert!(cache.stable_prefix(&sub).is_none());
+        assert!(cache.cue(&sub).is_none());
+        // ... and the main thread's entries survive the refused writes.
+        assert!(cache.stable_prefix(&main).is_some());
+        assert_eq!(cache.cue(&main), Some("m-cue"));
+    }
+
+    #[test]
+    fn thread_key_carries_the_agent_id_and_shares_the_session_id() {
+        let main = main_thread();
+        let a = ThreadKey::sub_agent("sess-1", "agent-a");
+        let b = ThreadKey::sub_agent("sess-1", "agent-b");
+        assert_ne!(main, a);
+        assert_ne!(a, b, "two sub-agents of one session are distinct threads");
+        assert_eq!(a.session_id(), "sess-1");
+        assert_eq!(a.agent_id(), Some("agent-a"));
+        assert_eq!(main.session_id(), "sess-1");
+        assert_eq!(main.agent_id(), None);
+    }
+
+    #[cfg(feature = "provider-msg")]
+    mod provider_msg {
+        use super::*;
+        use jack_provider::{ContentBlock, Message, Role};
+
+        fn user_text(text: &str) -> Message {
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: text.into() }],
+            }
+        }
+        fn assistant_tool_use(id: &str) -> Message {
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "Bash".into(),
+                    input: serde_json::json!({}),
+                }],
+            }
+        }
+        fn user_tool_result(id: &str) -> Message {
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    content: serde_json::json!("ok"),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+            }
+        }
+
+        #[test]
+        fn real_message_adapts_to_history_item() {
+            let u = user_text("hi there");
+            assert!(u.is_user_turn());
+            assert_eq!(u.user_text(), "hi there");
+            assert!(!u.is_tool_use() && !u.is_tool_result());
+
+            let t = assistant_tool_use("t1");
+            assert!(!t.is_user_turn());
+            assert_eq!(t.tool_use_ids(), vec!["t1"]);
+
+            let r = user_tool_result("t1");
+            assert!(r.is_user_turn());
+            assert_eq!(r.user_text(), "");
+            assert_eq!(r.tool_result_ids(), vec!["t1"]);
+        }
+
+        #[test]
+        fn split_tail_safe_is_exact_on_real_messages() {
+            let h = vec![
+                user_text("intent"),
+                assistant_tool_use("t1"),
+                user_tool_result("t1"),
+                assistant_tool_use("t2"),
+                user_tool_result("t2"),
+            ];
+            // keep 3 → the naive cut at index 2 starts the tail on the `t1` result; the cut moves
+            // left so the `t1` use joins it.
+            let (older, tail) = split_tail_safe(&h, 3);
+            assert_eq!(older, vec![user_text("intent")]);
+            assert_eq!(tail[0], assistant_tool_use("t1"));
+            let tail_uses: Vec<&str> = tail.iter().flat_map(|m| m.tool_use_ids()).collect();
+            for r in tail.iter().flat_map(|m| m.tool_result_ids()) {
+                assert!(tail_uses.contains(&r), "orphaned tool_result {r}");
+            }
+        }
     }
 }

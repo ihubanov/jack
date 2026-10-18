@@ -15,6 +15,10 @@ description = "Jack's dynamic-memory transcript tier (spec §5 / the operator's 
 # The live embedding transport (`POST /v1/embeddings`). Off by default so the core stays
 # dependency-light; enable it to embed through a real `JACK_EMBED_URL`.
 live-transport = ["dep:reqwest", "dep:tokio"]
+# The concrete `impl HistoryItem for jack_provider::Message` (#220). Off by default so the fold
+# core stays independent of the provider's message type; `jack-core` enables it when it wires the
+# fold. (The fold still refuses a non-main thread regardless of this feature.)
+provider-msg = ["dep:jack-provider"]
 
 [dependencies]
 # The env knobs (`JACK_EMBED_URL` / `JACK_EMBED_MODEL`) are read through the shared chains.
@@ -23,6 +27,8 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest = { workspace = true, optional = true }
 tokio = { version = "1", features = ["rt", "time"], optional = true }
+# Only for the `provider-msg` adapter impl; the fold core itself never names the provider type.
+jack-provider = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
