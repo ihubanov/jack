@@ -212,7 +212,10 @@ fn sigkill_still_kills_the_node() {
 
     // SIGKILL runs NO handler: only PR_SET_PDEATHSIG on the node can save us.
     signal(jack_pid, libc::SIGKILL);
-    assert!(wait_child_exit(&mut child, 5), "jack did not die on SIGKILL");
+    assert!(
+        wait_child_exit(&mut child, 5),
+        "jack did not die on SIGKILL"
+    );
 
     assert!(
         wait_gone(node_pid, 8),
