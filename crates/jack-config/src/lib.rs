@@ -154,6 +154,16 @@ pub const SAGE_URL_KEYS: &[&str] = &["JACK_SAGE_URL"];
 pub const EMBED_URL_KEYS: &[&str] = &["JACK_EMBED_URL"];
 /// The env name for the **embedding model**: `JACK_EMBED_MODEL` (Jack's own name, #153 class 2).
 pub const EMBED_MODEL_KEYS: &[&str] = &["JACK_EMBED_MODEL"];
+/// The env name for the **dynmem debug-sink master switch** (#225): `JACK_DYN_MEM_DEBUG`. Jack's
+/// own name (#153 class 2). Any explicit truthy value (`1`/`true`/`yes`/`on`, case-insensitive)
+/// turns the sink on; absent, falsy, or unrecognized is off. The switch is inert **without** a
+/// file ([`DYN_MEM_DEBUG_FILE_KEYS`]) — Jack's sink is a file or nothing, never stdout/stderr,
+/// because a diagnostic on a TUI-owned terminal is either swallowed or painted into the screen.
+pub const DYN_MEM_DEBUG_KEYS: &[&str] = &["JACK_DYN_MEM_DEBUG"];
+/// The env name for the **dynmem debug-sink file** (#225): `JACK_DYN_MEM_DEBUG_FILE`. When set to
+/// a non-empty path, diagnostics are **appended** to it through the sink's own handle and
+/// stdout/stderr are never written (the TUI-immune property). Jack's own name (#153 class 2).
+pub const DYN_MEM_DEBUG_FILE_KEYS: &[&str] = &["JACK_DYN_MEM_DEBUG_FILE"];
 
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
 /// [`first_set`]. Thin convenience over the pure function: the *shape* (which key wins, and that
