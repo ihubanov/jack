@@ -1,16 +1,16 @@
-//! A minimal blocking HTTP/1.1 client for the SAGE node (spec `docs/spec/beast/sage-client.md` §7).
+//! A minimal blocking HTTP/1.1 client for the SAGE node (spec `docs/spec/sage/sage-client.md` §7).
 //!
 //! The recall wire is a plain REST call (`POST /v1/embed`, `POST /v1/memory/query`), but
-//! `jack-beast`'s [`SageTransport`](crate::SageTransport) is **synchronous** and is called from
+//! `jack-sage`'s [`SageTransport`](crate::SageTransport) is **synchronous** and is called from
 //! within the live turn's async task. A `reqwest` *blocking* client starts its own runtime and
 //! panics inside an existing one, and an async client would force an async transport. So this
 //! module speaks just enough HTTP/1.1 over [`std::net`] for the node: request line + headers +
 //! body in, status + headers + (content-length or chunked) body out. No TLS — the observed
 //! endpoint is `http://`, and `https://` is refused explicitly rather than half-supported.
 //!
-//! This is transport plumbing, not observed reference behavior: the node's framing
+//! This is transport plumbing, not observed behavior: the node's framing
 //! (`Transfer-Encoding: chunked`, `Content-Length`, `Content-Type: application/problem+json`) is
-//! pinned by the capture (`conformance/fixtures/beast/sage-recall-wire.log`).
+//! pinned by the capture (`sage-recall-wire.log`).
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

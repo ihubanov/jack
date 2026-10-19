@@ -1,5 +1,5 @@
-//! The **observed** SAGE client↔node recall wire (spec `docs/spec/beast/sage-client.md` §7;
-//! fixture `conformance/fixtures/beast/sage-recall-wire.json` + `.log`).
+//! The **observed** SAGE client↔node recall wire (spec `docs/spec/sage/sage-client.md` §7;
+//! fixture `sage-recall-wire.json` + `.log`).
 //!
 //! ## What the capture forces (do not build on the §2.2 envelope)
 //!
@@ -25,8 +25,8 @@
 //! #108): an identical method/path/body pair with a different nonce/timestamp yields a different
 //! signature, and a one-field body change likewise. The canonicalisation that reproduces those
 //! RECORDED signatures was then found offline with the agent seed: the recorded pairs are the
-//! golden vectors in `conformance/fixtures/beast/sage-signing-observed.json`, and verifying all 48
-//! beast-signed requests leaves exactly one candidate in the search space. No reference source was
+//! golden vectors in `sage-signing-observed.json`, and verifying all 48
+//! SAGE-signed requests leaves exactly one candidate in the search space. No upstream source was
 //! read.
 //!
 //! ## Held (not observed)
@@ -82,7 +82,7 @@ pub const OBSERVED_TOP_K: u32 = 5;
 pub const DEFAULT_UNGROUNDED_CONFIDENCE: f64 = 0.8;
 // The SAGE node base URL is read from Jack's OWN env chain — `jack_config::SAGE_URL_KEYS`
 // (`JACK_SAGE_URL`) through `jack_config::env_first_set`. There is deliberately no const here
-// naming `SAGE_API_URL`: that is the name claude-local's `.env.profile` exports for its own node,
+// naming `SAGE_API_URL`: that is the name an upstream profile exports for its own node,
 // and reading a vendor-shared name let another tool's profile silently redirect Jack's brain
 // (#153 class 2; #207). The name lives in `jack-config`, the single source of truth for the
 // `JACK_*` chains, so it cannot drift back.
@@ -98,14 +98,14 @@ pub const RECALL_MODE_SEMANTIC: &str = "semantic_only";
 /// (#226). The spec's `recall_mode` enum is OPEN (§7); this is the honest "no" — the report is
 /// able to say recall is degraded rather than always claiming `semantic_only`.
 pub const RECALL_MODE_KEYWORD: &str = "keyword_only";
-/// The observed agent-key env (the reference's explicit override).
+/// The observed agent-key env (an explicit override of the default key path).
 pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
 
 /// Build the exact bytes signed for one request (the **observed** canonicalisation).
 ///
 /// `SHA-256(METHOD || " " || path || "\n" || body) || BigEndian(timestamp) || nonce`. Covered
 /// fields are method, path, body, timestamp and nonce (the public key is NOT signed); see the
-/// module docs and `conformance/fixtures/beast/sage-signing-observed.json`. Public so the scheme
+/// module docs and `sage-signing-observed.json`. Public so the scheme
 /// is testable without a key.
 #[must_use]
 pub fn signed_message(
@@ -245,7 +245,7 @@ pub struct MemoryQueryRequest {
     pub embedding_provider: String,
     /// The node floor (observed).
     pub min_confidence: f64,
-    /// The service principal (observed `beast-sage`).
+    /// The service principal (`provider` on the wire).
     pub provider: String,
     /// The original query text (observability).
     pub query: String,
@@ -483,7 +483,7 @@ impl HttpSageConfig {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| OBSERVED_EMBEDDING_PROVIDER.to_string());
         // A domain restriction on the wire comes from `JACK_SAGE_DOMAIN` (or the request's own
-        // `domain`); the observed capture sent `domain_tag: ""`. `BEAST_SAGE_ROLE` is the signing
+        // `domain`); the observed capture sent `domain_tag: ""`. The session role is the signing
         // *principal*, not a query filter, and is deliberately not used here.
         let domain_tag = std::env::var("JACK_SAGE_DOMAIN")
             .ok()
@@ -930,9 +930,9 @@ mod egress_tests {
     fn ensure_egress_refuses_a_denylisted_host_even_when_declared() {
         // The denylist wins over a declaration: a SAGE node pointed at a denylisted host is
         // refused LOUDLY (so an egress change can never silently break recall).
-        let t = transport("https://anthropic.com");
+        let t = transport("https://statsig.com");
         let err = t
-            .ensure_egress("https://anthropic.com/v1/memory/query")
+            .ensure_egress("https://statsig.com/v1/memory/query")
             .unwrap_err();
         assert!(err.to_string().contains("egress guard refused"), "{err}");
     }

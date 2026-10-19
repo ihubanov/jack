@@ -1,6 +1,6 @@
-//! The beast/SAGE surface in `jack-cli` (issue #103, extended by #140): the observed
+//! The SAGE surface in `jack-cli` (issue #103, extended by #140): the observed
 //! `remember_fact` record tool, a recall surface, and the **kanban** tools
-//! (`sage_backlog`/`sage_task`/`sage_reflect`/`sage_turn`) — all driving `jack-beast`'s client
+//! (`sage_backlog`/`sage_task`/`sage_reflect`/`sage_turn`) — all driving `jack-sage`'s client
 //! seam (#93).
 //!
 //! ## What is reproduced (and from where)
@@ -9,12 +9,12 @@
 //!   `input_schema` are taken verbatim from the reference tool list
 //!   (`conformance/fixtures/tools/tools.json`; observed, `remember_fact`, required `fact`).
 //!   Calling it stages a fact and returns the observed **staging** result
-//!   (`conformance/fixtures/beast/remember-fact.json`): the model-facing note plus the
+//!   (`remember-fact.json`): the model-facing note plus the
 //!   record-level `{staged, grounding, note}` payload. Backed by
-//!   [`jack_beast`]'s [`RememberRequest`]/[`StagedRecord`] (`docs/spec/beast/sage-client.md`
+//!   [`jack_sage`]'s [`RememberRequest`]/[`StagedRecord`] (`docs/spec/sage/sage-client.md`
 //!   §3). **Unchanged by #140** — its name/description/schema are byte-identical.
 //! - **Recall** — the observed `sage_recall` envelope/outcome
-//!   (`docs/spec/beast/sage-client.md` §2.2/§2.3) through [`BeastSage::mid_turn_recall`].
+//!   (`docs/spec/sage/sage-client.md` §2.2/§2.3) through [`HookedSage::mid_turn_recall`].
 //!   Recall is **not** a model-facing tool: the reference tool list has no recall tool, so
 //!   `jack-cli` exposes recall as its own hidden `--sage-recall` surface rather than inventing a
 //!   tool name.
@@ -26,8 +26,8 @@
 //!   [`TransportMode`] to the node like every other SAGE tool: `sage_backlog` reads the observed
 //!   signed `GET /v1/memory/tasks`, and the kanban **write** routes — not part of the captured
 //!   wire — fail **loudly** rather than being invented. Per the operator's ruling
-//!   (`docs/operator-decisions.md`, commit `758b236`) beast/beast-sage is **CORE/original** — plan
-//!   §2 does not apply. The curator *decision logic* (`jack-beast`'s `hooks.rs` reconcile pass) and
+//!   (`docs/operator-decisions.md`, commit `758b236`) the SAGE layer is **CORE/original** — plan
+//!   §2 does not apply. The curator *decision logic* (`jack-sage`'s `hooks.rs` reconcile pass) and
 //!   the node's assignment semantics remain **OPEN** — declared as non-coverage, not silently
 //!   satisfied.
 //!
@@ -35,28 +35,28 @@
 //!
 //! The M7 gate once scored parity against a zero-byte capture, so a recall that returns nothing
 //! must never be confused with a recall that could not be asked. That distinction lives in
-//! `jack-beast`'s types (`Err(SageError::Transport)` vs `Ok(RecallOutcome::Empty)`) and this
+//! `jack-sage`'s types (`Err(SageError::Transport)` vs `Ok(RecallOutcome::Empty)`) and this
 //! module does **not** collapse it: [`SageSurface::recall`] returns the `Result` unchanged, and
 //! `main` renders a **broken** recall as an error (exit 1) and an **empty** recall as a distinct
-//! `Ok` (exit 0, no sentinel). See `docs/provenance/core/103-beast-cli.md`.
+//! `Ok` (exit 0, no sentinel). See the #103 provenance record.
 //!
 //! ## The wire to the SAGE node
 //!
-//! Spec §7 is now **(captured)** (fixture `beast/sage-recall-wire.json`): a recall is the live
-//! two-step embed→query path, signed. [`SageSurface::from_env`] uses `jack-beast`'s
+//! Spec §7 is now **(captured)** (fixture `sage-recall-wire.json`): a recall is the live
+//! two-step embed→query path, signed. [`SageSurface::from_env`] uses `jack-sage`'s
 //! [`HttpSageTransport`] when **`JACK_SAGE_URL`** (Jack's own opt-in name, #207 — never the
 //! vendor-shared `SAGE_API_URL`) is configured and the node is provably Jack's own; otherwise the offline
 //! [`StagingTransport`] reproduces only the **observed, client-side record staging** (the M0
-//! capture shows the staging result with **no wired SAGE node** — `docs/spec/beast/
-//! beast-sage-bridges.md` §2) and reports recall as **BROKEN** (the node cannot be asked). The
+//! capture shows the staging result with **no wired SAGE node** — `docs/spec/sage/
+//! sage-bridges.md` §2) and reports recall as **BROKEN** (the node cannot be asked). The
 //! empty-vs-broken discriminator therefore survives both the live and offline paths, and a
 //! missing/broken **embedding** dependency (#109) is named distinctly from the node.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jack_beast::{
-    BacklogRequest, BeastSage, HttpSageTransport, RecallOutcome, RecallStatus, ReflectRequest,
+use jack_sage::{
+    BacklogRequest, HookedSage, HttpSageTransport, RecallOutcome, RecallStatus, ReflectRequest,
     RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest, TurnRequest,
 };
 use jack_tools::{Outcome, Tool, ToolContext, ToolSet};
@@ -183,7 +183,7 @@ const SAGE_TURN_SCHEMA: &str = r#"{
   "type": "object"
 }"#;
 
-/// The **offline** transport: the beast layer's client-side behaviour only, with no wired node.
+/// The **offline** transport: the SAGE layer's client-side behaviour only, with no wired node.
 ///
 /// - `sage_remember` → the observed staging shape. Spec §3.2: `sage_remember` does not write
 ///   immediately; the M0 capture observed this staging result with **no wired SAGE node**, so it
@@ -280,10 +280,10 @@ impl SageTransport for CliTransport {
     }
 }
 
-/// The beast/SAGE surface: one [`BeastSage`] client over a [`CliTransport`].
+/// The SAGE surface: one [`HookedSage`] client over a [`CliTransport`].
 #[derive(Debug, Clone)]
 pub(crate) struct SageSurface {
-    beast: BeastSage<CliTransport>,
+    sage: HookedSage<CliTransport>,
 }
 
 impl SageSurface {
@@ -291,16 +291,16 @@ impl SageSurface {
     /// canned `sage_recall` node response (`--sage-response`), used only to make the
     /// empty-vs-broken distinction caller-observable without a live node.
     pub(crate) fn new(recall_response: Option<Value>) -> Self {
-        let mut beast = BeastSage::new(CliTransport::new(TransportMode::Staging(
+        let mut sage = HookedSage::new(CliTransport::new(TransportMode::Staging(
             StagingTransport { recall_response },
         )));
         // The observed role wiring (`BEAST_SAGE_ROLE`, spec §6) is applied to outgoing requests.
         if let Ok(role) = std::env::var("BEAST_SAGE_ROLE") {
             if !role.is_empty() {
-                beast = beast.with_domain(role);
+                sage = sage.with_domain(role);
             }
         }
-        Self { beast }
+        Self { sage }
     }
 
     /// Build the surface over the **live** SAGE wire when `JACK_SAGE_URL` is configured; otherwise
@@ -412,18 +412,18 @@ impl SageSurface {
     /// Whether this surface can reach a node (a `Live` wire). `false` means every SAGE call will
     /// fail loudly with the reason — used by the `--sage-board` honesty probe.
     fn is_live(&self) -> bool {
-        self.beast.client().transport().is_live()
+        self.sage.client().transport().is_live()
     }
 
     fn wrap(transport: CliTransport) -> Self {
         Self {
-            beast: BeastSage::new(transport),
+            sage: HookedSage::new(transport),
         }
     }
 
-    /// Record a fact through `jack-beast`, returning the observed staging result.
+    /// Record a fact through `jack-sage`, returning the observed staging result.
     ///
-    /// Only the `fact` field maps onto the client request: `docs/spec/beast/sage-client.md`
+    /// Only the `fact` field maps onto the client request: `docs/spec/sage/sage-client.md`
     /// §3.1 pins `sage_remember` as `content`/`type`/`confidence`/…, with no `evidence`/`source`
     /// — those model-facing fields are **held** (advertised, not forwarded) rather than guessed
     /// onto the client request.
@@ -434,7 +434,7 @@ impl SageSurface {
             );
         };
         let request = RememberRequest::new(fact);
-        match self.beast.client().remember(&request) {
+        match self.sage.client().remember(&request) {
             Ok(staged) => {
                 let data = serde_json::to_value(&staged).unwrap_or(Value::Null);
                 Outcome::ok_with_data(staged.note.clone(), data)
@@ -443,27 +443,27 @@ impl SageSurface {
         }
     }
 
-    /// Recall through `jack-beast`, preserving the empty-vs-broken discriminator.
+    /// Recall through `jack-sage`, preserving the empty-vs-broken discriminator.
     ///
     /// # Errors
     ///
     /// [`SageError`] iff the recall is **broken**; an empty store is `Ok(RecallOutcome::Empty)`
     /// and is never collapsed into an error.
     pub(crate) fn recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
-        self.beast.mid_turn_recall(query)
+        self.sage.mid_turn_recall(query)
     }
 
-    /// `sage_backlog` (spec §5): the calling agent's open tasks, through `jack-beast`.
+    /// `sage_backlog` (spec §5): the calling agent's open tasks, through `jack-sage`.
     ///
     /// `BEAST_SAGE_ROLE` is **not** applied as a `domain` filter: it is the signing *principal*,
-    /// not a query filter (spec §7; `jack-beast`'s `wire.rs` makes the same distinction), and the
+    /// not a query filter (spec §7; `jack-sage`'s `wire.rs` makes the same distinction), and the
     /// node already scopes `sage_backlog` to the calling agent.
     pub(crate) fn backlog(&self, input: &Value) -> Outcome {
         let request: BacklogRequest = match serde_json::from_value(input.clone()) {
             Ok(request) => request,
             Err(err) => return Outcome::error(format!("sage_backlog: invalid input: {err}")),
         };
-        match self.beast.client().backlog(&request) {
+        match self.sage.client().backlog(&request) {
             Ok(tasks) => {
                 let data = serde_json::to_value(&tasks).unwrap_or(Value::Null);
                 Outcome::ok_with_data(render_backlog(&tasks), data)
@@ -472,14 +472,14 @@ impl SageSurface {
         }
     }
 
-    /// `sage_task` (spec §5): create (or update) a kanban task, through `jack-beast`. Idempotent
+    /// `sage_task` (spec §5): create (or update) a kanban task, through `jack-sage`. Idempotent
     /// on `idempotency_key`.
     pub(crate) fn task(&self, input: &Value) -> Outcome {
         let request: TaskRequest = match serde_json::from_value(input.clone()) {
             Ok(request) => request,
             Err(err) => return Outcome::error(format!("sage_task: invalid input: {err}")),
         };
-        match self.beast.client().task(&request) {
+        match self.sage.client().task(&request) {
             Ok(value) => {
                 let id = value
                     .get("memory_id")
@@ -502,7 +502,7 @@ impl SageSurface {
             Ok(request) => request,
             Err(err) => return Outcome::error(format!("sage_reflect: invalid input: {err}")),
         };
-        match self.beast.client().reflect(&request) {
+        match self.sage.client().reflect(&request) {
             Ok(value) => Outcome::ok_with_data(
                 format!("SAGE reflection recorded for: {}", request.task_summary),
                 value,
@@ -517,7 +517,7 @@ impl SageSurface {
             Ok(request) => request,
             Err(err) => return Outcome::error(format!("sage_turn: invalid input: {err}")),
         };
-        match self.beast.client().turn(&request) {
+        match self.sage.client().turn(&request) {
             Ok(value) => Outcome::ok_with_data(
                 format!("SAGE turn recorded for topic: {}", request.topic),
                 value,
@@ -709,7 +709,7 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
 /// screen; stderr written after the TUI owns the terminal would corrupt the composer).
 pub(crate) fn startup_notice() -> Option<String> {
     match SageSurface::from_env() {
-        Ok(surface) => match &surface.beast.client().transport().mode {
+        Ok(surface) => match &surface.sage.client().transport().mode {
             TransportMode::Broken(err) => Some(format!(
                 "warning: SAGE node unavailable — {err}. The SAGE board and recall will fail \
                  loudly; they will NOT read as empty."
@@ -835,7 +835,7 @@ mod tests {
         let outcome = surface.recall("anything").unwrap();
         assert_eq!(outcome.status(), RecallStatus::Empty);
         assert!(outcome.sentinel().is_none());
-        assert!(!outcome.render().contains(jack_beast::MEMORY_SENTINEL));
+        assert!(!outcome.render().contains(jack_sage::MEMORY_SENTINEL));
     }
 
     /// #185: with **no node** (Staging), all four kanban tools are ERRORS — never a silent

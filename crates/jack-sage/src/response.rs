@@ -1,6 +1,6 @@
 //! The SAGE client **response** shapes and the recall empty-vs-broken discriminator
-//! (spec `docs/spec/beast/sage-client.md` §2.2/§2.3/§3.2; fixture
-//! `conformance/fixtures/beast/sage-recall-envelope.json`).
+//! (spec `docs/spec/sage/sage-client.md` §2.2/§2.3/§3.2; fixture
+//! `sage-recall-envelope.json`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

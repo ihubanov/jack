@@ -1,4 +1,4 @@
-//! Offline contract tests for the beast/SAGE client (#93).
+//! Offline contract tests for the SAGE client (#93).
 //!
 //! Everything here runs against a **scripted** transport — the node RPC is unobserved (spec
 //! §7), so no test reaches a network. The load-bearing assertions are the empty-vs-broken
@@ -7,8 +7,8 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 
-use jack_beast::{
-    BacklogRequest, BeastSage, MemoryType, RecallRequest, RecallStatus, ReflectRequest,
+use jack_sage::{
+    BacklogRequest, HookedSage, MemoryType, RecallRequest, RecallStatus, ReflectRequest,
     RememberRequest, SageClient, SageError, SageTransport, StagedRecord, TaskRequest, TaskStatus,
     MEMORY_SENTINEL,
 };
@@ -98,7 +98,7 @@ fn recall_request_carries_the_optional_fields_observed() {
     let mut req = RecallRequest::new("q");
     req.top_k = Some(2);
     req.min_confidence = Some(0.5);
-    req.scope = Some(jack_beast::RecallScope::Federated);
+    req.scope = Some(jack_sage::RecallScope::Federated);
     req.federate_chains = Some(vec!["chain-a".into()]);
     let v = serde_json::to_value(&req).unwrap();
     assert_eq!(v["top_k"], 2);
@@ -153,7 +153,7 @@ fn reflect_and_task_requests_match_the_spec_fields() {
 
 #[test]
 fn recall_envelope_deserializes_the_observed_shape() {
-    let env: jack_beast::RecallEnvelope =
+    let env: jack_sage::RecallEnvelope =
         serde_json::from_value(envelope(vec![record("hello")], 0)).unwrap();
     assert_eq!(env.memories.len(), 1);
     assert_eq!(env.memories[0].memory_type, "observation");
@@ -167,7 +167,7 @@ fn recall_envelope_deserializes_the_observed_shape() {
         "total_count": 0,
         "confidence_floor": 0.7
     });
-    let env: jack_beast::RecallEnvelope = serde_json::from_value(minimal).unwrap();
+    let env: jack_sage::RecallEnvelope = serde_json::from_value(minimal).unwrap();
     assert!(env.filter_note.is_none());
     assert_eq!(env.hidden_by_confidence_floor, 0);
 }
@@ -255,8 +255,8 @@ fn malformed_envelope_is_an_error_not_empty() {
 
 #[test]
 fn session_start_is_warm_and_carries_the_sentinel_when_memories_exist() {
-    let beast = BeastSage::new(Scripted::new(vec![Ok(envelope(vec![record("m")], 0))]));
-    let ctx = beast.session_start("recent").unwrap();
+    let sage =HookedSage::new(Scripted::new(vec![Ok(envelope(vec![record("m")], 0))]));
+    let ctx = sage.session_start("recent").unwrap();
     assert!(ctx.starts_with("SAGE: recent committed memories (direct-write SessionStart hook)"));
     assert!(
         ctx.contains(MEMORY_SENTINEL),
@@ -266,76 +266,76 @@ fn session_start_is_warm_and_carries_the_sentinel_when_memories_exist() {
 
 #[test]
 fn session_start_on_empty_store_has_no_sentinel_and_no_error() {
-    let beast = BeastSage::new(Scripted::new(vec![Ok(envelope(vec![], 0))]));
-    let ctx = beast.session_start("recent").unwrap();
+    let sage =HookedSage::new(Scripted::new(vec![Ok(envelope(vec![], 0))]));
+    let ctx = sage.session_start("recent").unwrap();
     assert!(!ctx.contains(MEMORY_SENTINEL));
     assert!(ctx.contains("no committed memories to prefetch"));
 }
 
 #[test]
 fn session_start_propagates_the_broken_signal() {
-    let beast = BeastSage::new(Down);
-    assert!(beast.session_start("recent").unwrap_err().is_transport());
+    let sage =HookedSage::new(Down);
+    assert!(sage.session_start("recent").unwrap_err().is_transport());
 }
 
 #[test]
 fn dispatch_maps_the_hook_events_to_the_observed_calls() {
     // SessionStart -> sage_recall
     let t = Scripted::new(vec![Ok(envelope(vec![record("m")], 0))]);
-    let beast = BeastSage::new(t);
-    let out = beast
+    let sage =HookedSage::new(t);
+    let out = sage
         .dispatch(
             "SessionStart",
             &json!({"source": "startup", "query": "recent"}),
         )
         .unwrap();
     assert!(out.unwrap().contains(MEMORY_SENTINEL));
-    assert_eq!(beast.client().transport().calls()[0].0, "sage_recall");
+    assert_eq!(sage.client().transport().calls()[0].0, "sage_recall");
 
     // UserPromptSubmit with an empty store -> no context injected, still no error.
     let t = Scripted::new(vec![Ok(envelope(vec![], 0))]);
-    let beast = BeastSage::new(t);
-    let out = beast
+    let sage =HookedSage::new(t);
+    let out = sage
         .dispatch("UserPromptSubmit", &json!({"prompt": "hi"}))
         .unwrap();
     assert_eq!(out, None, "a cold store injects nothing");
-    assert_eq!(beast.client().transport().calls()[0].0, "sage_recall");
+    assert_eq!(sage.client().transport().calls()[0].0, "sage_recall");
 
     // Stop -> sage_reflect then sage_backlog (curator).
     let t = Scripted::new(vec![
         Ok(json!({"ok": true})),
         Ok(json!([{"task": "t1"}, {"task": "t2"}])),
     ]);
-    let beast = BeastSage::new(t);
-    let out = beast
+    let sage =HookedSage::new(t);
+    let out = sage
         .dispatch("Stop", &json!({"last_assistant_message": "done"}))
         .unwrap()
         .unwrap();
     assert!(out.contains("2 open task(s)"));
-    let calls = beast.client().transport().calls();
+    let calls = sage.client().transport().calls();
     assert_eq!(calls[0].0, "sage_reflect");
     assert_eq!(calls[0].1["task_summary"], "done");
     assert_eq!(calls[1].0, "sage_backlog");
 
     // An unwired event does nothing.
-    let beast = BeastSage::new(Down);
-    assert_eq!(beast.dispatch("PreToolUse", &json!({})).unwrap(), None);
+    let sage =HookedSage::new(Down);
+    assert_eq!(sage.dispatch("PreToolUse", &json!({})).unwrap(), None);
 }
 
 #[test]
 fn stop_reports_the_open_task_count_from_the_curator_pass() {
     let t = Scripted::new(vec![Ok(json!({})), Ok(json!([{"id": 1}]))]);
-    let report = BeastSage::new(t).stop("summary", None, None).unwrap();
+    let report = HookedSage::new(t).stop("summary", None, None).unwrap();
     assert_eq!(report.open_tasks, 1);
 }
 
 #[test]
 fn with_domain_applies_the_role_to_outgoing_requests() {
     let t = Scripted::new(vec![Ok(envelope(vec![], 0))]);
-    let beast = BeastSage::new(t).with_domain("jack-dev");
-    let _ = beast.mid_turn_recall("q").unwrap();
+    let sage =HookedSage::new(t).with_domain("jack-dev");
+    let _ = sage.mid_turn_recall("q").unwrap();
     assert_eq!(
-        beast.client().transport().calls()[0].1["domain"],
+        sage.client().transport().calls()[0].1["domain"],
         "jack-dev"
     );
 }

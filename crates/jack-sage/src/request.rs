@@ -1,4 +1,4 @@
-//! The SAGE client **request** shapes (spec `docs/spec/beast/sage-client.md` §1–§5).
+//! The SAGE client **request** shapes (spec `docs/spec/sage/sage-client.md` §1–§5).
 //!
 //! Every field here is one the spec tables for the corresponding `sage_*` tool; a field the
 //! spec marks optional serializes only when the caller set it (`skip_serializing_if`), so a
