@@ -1182,7 +1182,7 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
         }
         let line = lines[i];
         if let Some(heading) = heading_text(line) {
-            // §6.1: a heading is bold **and** underlined (the reference's own emphasis pair).
+            // §6.1: a heading is bold **and** underlined (both emphasis modifiers).
             out.push(Line::from(Span::styled(
                 heading,
                 Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
@@ -1673,7 +1673,7 @@ mod tests {
         assert_eq!(joined, "array[0] = 1");
     }
 
-    /// §6.1 markdown: a heading is bold **and** underlined (the reference's own emphasis pair).
+    /// §6.1 markdown: a heading is bold **and** underlined (both emphasis modifiers).
     #[test]
     fn markdown_headings_are_bold_and_underlined() {
         let lines = render_markdown("## Title");
