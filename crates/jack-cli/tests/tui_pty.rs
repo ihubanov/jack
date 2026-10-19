@@ -149,7 +149,11 @@ fn report_blocked(what: &str) {
          live read.\n"
     );
     unsafe {
-        libc::write(libc::STDERR_FILENO, line.as_ptr() as *const c_void, line.len());
+        libc::write(
+            libc::STDERR_FILENO,
+            line.as_ptr() as *const c_void,
+            line.len(),
+        );
     }
 }
 
