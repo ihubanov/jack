@@ -298,7 +298,8 @@ impl FileHistory {
             // What to do with `path`: rewrite it, remove it, or leave it untouched.
             let act = match self.version_at(path, turn) {
                 Some(FileVersion {
-                    content: Some(hash), ..
+                    content: Some(hash),
+                    ..
                 }) => RestoreAct::Write(hash),
                 // No captured content at `turn` (a `None` version, or none at all). Remove the path
                 // ONLY when the session created it at or after `turn`; otherwise leave it — either
@@ -1189,7 +1190,10 @@ mod tests {
 
         // Rewind to turn 1: `old` had no version then, but it was NOT created by us — leave it.
         let report = sh.restore(t1).unwrap();
-        assert!(report.removed.is_empty(), "a pre-existing file is never deleted");
+        assert!(
+            report.removed.is_empty(),
+            "a pre-existing file is never deleted"
+        );
         assert!(
             old.exists(),
             "a file that existed before the session must survive a rewind"
@@ -1221,7 +1225,10 @@ mod tests {
         assert!(!p.exists());
         std::fs::write(&p, b"made-again").unwrap();
         let report = sh.restore(t3).unwrap();
-        assert!(report.removed.is_empty(), "created at t2, exists at t3: keep");
+        assert!(
+            report.removed.is_empty(),
+            "created at t2, exists at t3: keep"
+        );
         assert!(p.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
