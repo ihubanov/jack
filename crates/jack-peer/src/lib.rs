@@ -76,13 +76,8 @@ mod tests {
                 };
                 PeerInbox::handle_stream(stream, &on_message).unwrap();
             });
-            let reply = send_message(
-                &addr,
-                "peerA-zz",
-                "HELLO-E2E",
-                "uds:/tmp/jack-1000/1.sock",
-            )
-            .unwrap();
+            let reply =
+                send_message(&addr, "peerA-zz", "HELLO-E2E", "uds:/tmp/jack-1000/1.sock").unwrap();
             assert!(reply.is_delivered(), "got {reply:?}");
         });
 
