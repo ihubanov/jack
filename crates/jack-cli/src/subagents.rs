@@ -319,6 +319,8 @@ mod tests {
         assert!(system.contains(" - You are powered by the model named jack-1."));
         // The sub-agent runs on its own prompt, never the lead's.
         assert!(!system.contains(jack_core::JACK_SYSTEM_PROMPT));
+    }
+
     /// A provider scripted to ask the child to run `command` through `Bash`, then finish.
     fn bash_write_provider(command: &str) -> StubProvider {
         StubProvider::new(Quirks::VANILLA)
