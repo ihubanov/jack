@@ -285,6 +285,53 @@ fn serve_bodies_counted(first: Option<String>, rest: Option<String>) -> (String,
     (format!("http://{addr}"), hits)
 }
 
+/// Serve `bodies` by connection index (the last repeats) on a real TCP round-trip — a per-turn
+/// script the fixed `(first, rest)` pair cannot express (e.g. a `Write` on EACH of two turns, so
+/// `/rewind` has two checkpoints to move between, #247).
+fn serve_seq(bodies: Vec<String>) -> String {
+    assert!(!bodies.is_empty(), "serve_seq needs at least one body");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    std::thread::spawn(move || {
+        let mut n = 0usize;
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let mut request = [0u8; 65536];
+            let _ = sock.read(&mut request);
+            let body = bodies[n.min(bodies.len() - 1)].clone();
+            n += 1;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// The SSE bytes of an assistant turn carrying ONE `tool_use` block (`stop_reason: tool_use`). The
+/// call after the tool result is answered by any text body ([`text_turn_body`]).
+fn tool_use_turn_body(tool_id: &str, tool_name: &str, input: &str) -> String {
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{tool_name}\",\"input\":{{}}}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{input_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n",
+        input_json = serde_json::to_string(input).expect("input is JSON-encodable"),
+    )
+}
+
 /// As [`serve_bodies`], but also returns the raw bytes of every request it RECEIVES, so a gate can
 /// assert on what the **request** carried (T-15: the expanded blob, not the placeholder). Reads
 /// headers + `Content-Length` bytes so the whole prompt is captured even when it spans reads.
@@ -662,6 +709,23 @@ impl Session {
     /// As [`Session::start`], but appends `extra` args to the `jack` invocation (e.g.
     /// `--continue`), so a restored-session gate (#149) can be driven the way the user does.
     fn start_with(base_url: &str, home: &std::path::Path, extra: &[&str]) -> Self {
+        Self::start_full(base_url, home, extra, true, &[])
+    }
+
+    /// #247: like [`Session::start_with`], but WITHOUT `--no-guardrails` — so the permission engine
+    /// actually runs — and with `child_env` set in the forked `jack` (the gate's `JACK_PERM_ASK`).
+    fn start_perm(base_url: &str, home: &std::path::Path, child_env: &[(&str, &str)]) -> Self {
+        Self::start_full(base_url, home, &[], false, child_env)
+    }
+
+    /// The full constructor: `extra` args, whether to pass `--no-guardrails`, and extra child env.
+    fn start_full(
+        base_url: &str,
+        home: &std::path::Path,
+        extra: &[&str],
+        guardrails: bool,
+        child_env: &[(&str, &str)],
+    ) -> Self {
         // #188: the TUI is a live session; a fresh config home holds no trust record, and the trust
         // gate REFUSES there by design. Opt in exactly as a user does — record THIS test's cwd (the
         // forked child inherits it) with the config home at `home` — so the gate is exercised, not
@@ -702,11 +766,16 @@ impl Session {
             std::env::set_var("JACK_API_KEY", "placeholder");
             std::env::set_var("JACK_CONFIG_DIR", home);
             std::env::set_var("HOME", home);
+            for (k, v) in child_env {
+                std::env::set_var(k, v);
+            }
+            let no_guard = if guardrails { "--no-guardrails" } else { "" };
             let script = format!(
                 "i=0; while [ $i -lt 30 ]; do printf '%s\\n' '{}'; i=$((i+1)); done; \
-                 exec '{}' --no-guardrails {}",
+                 exec '{}' {} {}",
                 PREEXISTING,
                 env!("CARGO_BIN_EXE_jack"),
+                no_guard,
                 extra.join(" ")
             );
             let sh = std::ffi::CString::new("/bin/sh").unwrap();
@@ -2849,4 +2918,226 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
         "the model ran for a `!` shell command (T-42):\n{}",
         sess.grid_text()
     );
+}
+
+// -----------------------------------------------------------------------------------------------
+// #247 — MODAL KEY ROUTING. The live TUI rendered a permission prompt / `/rewind` picker but never
+// delivered a keystroke to it, so the dialogs were unreachable. These gates drive each modal by real
+// keystrokes through the pty and ASSERT ON THE RENDERED OUTPUT, so a regression in the key divert
+// fails them (a bare `--test tui_pty` without the feature runs zero of these — the CI floor guards
+// that).
+
+/// The `Bash` tool-turn body answer for the permission gates: the first model call proposes
+/// `echo PERMPROBE_OK`, and — if the tool is allowed to run — Jack's follow-up renders `final_text`.
+fn perm_bash_turn() -> String {
+    serve_turn_shape(
+        "",
+        "call_perm",
+        "Bash",
+        "{\"command\":\"echo PERMPROBE_OK\"}",
+        "PERM_TURN_DONE_QQ",
+    )
+}
+
+/// GATE 39 (#247) — with the engine ASKING (`JACK_PERM_ASK=Bash`, no `--no-guardrails`), the
+/// permission dialog RENDERS, `Enter` (allow) reaches the caller, and the tool RUNS.
+#[test]
+fn gate39_a_permission_prompt_answered_allow_runs_the_tool() {
+    let _serial = pty_lock();
+    let base = perm_bash_turn();
+    let home = temp_home();
+    let sess = Session::start_perm(&base, &home, &[("JACK_PERM_ASK", "Bash")]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"run it");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+                      // The dialog RENDERS — the prompt the user could previously never answer.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("Bash command")
+            || s.grid_text().contains("Do you want to proceed?")),
+        "the permission dialog never rendered (#247):\n{}",
+        sess.grid_text()
+    );
+    // `Enter` confirms the `❯`-selected option (1 = Yes) → the tool runs.
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("PERMPROBE_OK")),
+        "the ALLOWED Bash call did not execute (#247):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 40 (#247) — the SAME prompt answered `Esc` (deny) reaches the caller: the tool does NOT run
+/// and the denial surfaces. This is the "allow vs deny changes behavior" half.
+#[test]
+fn gate40_a_permission_prompt_answered_deny_blocks_the_tool() {
+    let _serial = pty_lock();
+    let base = perm_bash_turn();
+    let home = temp_home();
+    let sess = Session::start_perm(&base, &home, &[("JACK_PERM_ASK", "Bash")]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"run it");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("Bash command")
+            || s.grid_text().contains("Do you want to proceed?")),
+        "the permission dialog never rendered (#247):\n{}",
+        sess.grid_text()
+    );
+    // `Esc` = cancel/deny.
+    sess.send(&[0x1b]);
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("denied")),
+        "the denial never surfaced (#247):\n{}",
+        sess.grid_text()
+    );
+    // The decisive assertion: a denied tool never ran.
+    assert!(
+        !sess.grid_text().contains("PERMPROBE_OK"),
+        "the DENIED Bash call executed anyway (#247):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 41 (#247) — `/rewind` opens the graphical picker; `Down` moves the `❯` cursor to the second
+/// checkpoint and `Enter` restores it. Two file-editing turns give the picker two rows to move
+/// between, so the arrow routing is asserted, not assumed.
+#[test]
+fn gate41_the_rewind_picker_moves_with_arrows_and_restores_on_enter() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let dir = home.join("rewind-move");
+    std::fs::create_dir_all(&dir).expect("rewind scratch dir");
+    let w1 = serde_json::json!({
+        "file_path": dir.join("a.txt").display().to_string(),
+        "content": "one",
+    })
+    .to_string();
+    let w2 = serde_json::json!({
+        "file_path": dir.join("b.txt").display().to_string(),
+        "content": "two",
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        tool_use_turn_body("c1", "Write", &w1),
+        text_turn_body("T1_DONE_QQ"),
+        tool_use_turn_body("c2", "Write", &w2),
+        text_turn_body("T2_DONE_QQ"),
+    ]);
+    let sess = Session::start(&base, &home);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // Turn 1 edits a file → checkpoint 1.
+    sess.send(b"w1");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("T1_DONE_QQ")),
+        "turn 1 did not finish:\n{}",
+        sess.grid_text()
+    );
+    // Turn 2 edits another → checkpoint 2.
+    sess.send(b"w2");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("T2_DONE_QQ")),
+        "turn 2 did not finish:\n{}",
+        sess.grid_text()
+    );
+    // Open the picker.
+    for b in b"/rewind" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("Rewind to a checkpoint")),
+        "the /rewind picker never rendered (#247):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("1. turn 1") && sess.grid_text().contains("2. turn 2"),
+        "the picker must list both checkpoints (#247):\n{}",
+        sess.grid_text()
+    );
+    // `Down` moves the `❯` cursor onto the second checkpoint.
+    sess.send(b"\x1b[B");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("\u{276f} 2. turn 2")),
+        "`Down` did not move the picker cursor (#247):\n{}",
+        sess.grid_text()
+    );
+    // `Enter` restores the SELECTED (second) checkpoint → the notice names turn 2.
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("/rewind 2")),
+        "`Enter` did not apply the picker's choice (#247):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 42 (#247) — `/rewind` opens the picker and `Esc` CANCELS it (no restore), the second half of
+/// the picker's key contract.
+#[test]
+fn gate42_the_rewind_picker_esc_cancels_without_restoring() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let dir = home.join("rewind-cancel");
+    std::fs::create_dir_all(&dir).expect("rewind scratch dir");
+    let w1 = serde_json::json!({
+        "file_path": dir.join("a.txt").display().to_string(),
+        "content": "one",
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        tool_use_turn_body("c1", "Write", &w1),
+        text_turn_body("T1_DONE_QQ"),
+    ]);
+    let sess = Session::start(&base, &home);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"w1");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("T1_DONE_QQ")),
+        "turn 1 did not finish:\n{}",
+        sess.grid_text()
+    );
+    for b in b"/rewind" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("Rewind to a checkpoint")),
+        "the /rewind picker never rendered (#247):\n{}",
+        sess.grid_text()
+    );
+    sess.send(&[0x1b]); // Esc cancels
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("cancelled")),
+        "`Esc` did not cancel the picker (#247):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
 }

@@ -41,10 +41,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{Agent, AgentConfig, NotificationChannel, ToolOutput, ToolRunner, TurnOutcome};
-use jack_perm::{PermissionEngine, WorkspaceTrust};
+use jack_perm::{Decision, PermissionContext, PermissionEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
-use jack_tui::{InputEvent, Key, MenuKey, MouseHint, ScrollCmd, StopReason, TuiUi, Ui, UiEvent};
+use jack_tui::{
+    Checkpoint, InputEvent, Key, MenuKey, MouseHint, PermissionDecision, RewindChoice, ScrollCmd,
+    StopReason, TuiUi, Ui, UiEvent,
+};
 use serde_json::Value;
 
 /// How long two `Ctrl-C` presses may be apart and still count as the exit double-press (§9.5:
@@ -494,10 +497,17 @@ pub async fn run_interactive(
     // wires no runner for it), built in `surface` so the builtin loop lives in exactly one place.
     // The `Agent` runner is wired to the real dispatcher below.
     let mut tools = crate::surface::advertised_tool_definitions_interactive(&set);
-    let engine: Arc<dyn PermissionEngine> = Arc::new(crate::turn::engine_from_env(
+    // #247: the policy engine, wrapped so a `Decision::Ask` escalates to the open TUI instead of
+    // failing closed. The ask channel is serviced by the driver loop below (`ask_rx`).
+    let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<AskRequest>();
+    let policy: Arc<dyn PermissionEngine> = Arc::new(crate::turn::engine_from_env(
         skip_permissions,
         allowed_tools,
     ));
+    let engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
+        inner: policy,
+        asks: ask_tx,
+    });
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
@@ -682,6 +692,7 @@ pub async fn run_interactive(
     let mouse_ui = Arc::clone(&ui);
     let scroll_ui = Arc::clone(&ui);
     let menu_ui = Arc::clone(&ui);
+    let modal_ui = Arc::clone(&ui);
     spawn_key_reader(
         tx,
         Arc::clone(&turn_active),
@@ -717,10 +728,58 @@ pub async fn run_interactive(
                 }
             }
         },
+        move |code, mods| -> ModalRoute {
+            // #247: a MODAL owns the keyboard while it is open. `Up`/`Down` navigate, `Enter`
+            // confirms, `Esc` cancels; anything else is swallowed so it cannot leak into the composer
+            // behind the overlay. Esc always gets the user out. Resolution is reported to the driver
+            // as an `InputEvent`.
+            if modal_ui.modal_is_permission() {
+                match code {
+                    crossterm::event::KeyCode::Up => {
+                        modal_ui.dialog_move(-1);
+                        return ModalRoute::Consumed;
+                    }
+                    crossterm::event::KeyCode::Down => {
+                        modal_ui.dialog_move(1);
+                        return ModalRoute::Consumed;
+                    }
+                    _ => {}
+                }
+                if let Some(k) = to_keymap_key(code, mods) {
+                    if let Some(decision) = modal_ui.apply_dialog_key(k) {
+                        return ModalRoute::Resolved(InputEvent::PermissionResolved { decision });
+                    }
+                }
+                return ModalRoute::Consumed;
+            }
+            if modal_ui.modal_is_rewind() {
+                match code {
+                    crossterm::event::KeyCode::Up => {
+                        modal_ui.rewind_move(-1);
+                        return ModalRoute::Consumed;
+                    }
+                    crossterm::event::KeyCode::Down => {
+                        modal_ui.rewind_move(1);
+                        return ModalRoute::Consumed;
+                    }
+                    _ => {}
+                }
+                if let Some(k) = to_keymap_key(code, mods) {
+                    if let Some(choice) = modal_ui.apply_rewind_key(k) {
+                        return ModalRoute::Resolved(InputEvent::RewindResolved { choice });
+                    }
+                }
+                return ModalRoute::Consumed;
+            }
+            ModalRoute::NotOpen
+        },
     );
 
     // 5. One agent turn per submitted prompt.
     let mut turn: u64 = 0;
+    // #247: the checkpoint list backing an OPEN /rewind picker, if any. Set when the picker is
+    // rendered; consumed when the key reader resolves it (`RewindResolved`).
+    let mut rewind_open: Option<Vec<Checkpoint>> = None;
     while let Some(event) = rx.recv().await {
         match event {
             InputEvent::Submit { text } => {
@@ -774,18 +833,12 @@ pub async fn run_interactive(
                 // impersonate a command; `/help` and `/effort` are the operator's asks.
                 if let Some(cmd) = text.trim_start().strip_prefix('/') {
                     let word = cmd.split_whitespace().next().unwrap_or("");
-                    // #232: `/rewind` — list the session's file-edit checkpoints, or restore the
-                    // CODE to an earlier turn. Handled here (not in the `match` below) because it
-                    // can emit several lines, and the renderer builds one row per event — an
-                    // embedded `\n` would be welded into a single row (the #186 defect).
+                    // #247/#232: `/rewind` opens the graphical picker (Up/Down move, Enter
+                    // restores, Esc cancels) and restores the chosen checkpoint; `/rewind <n>`
+                    // restores that turn directly, no picker. Handled out of the match below
+                    // because it can emit several lines and it drives a modal.
                     if word == "rewind" {
-                        for line in rewind_lines(file_history.as_ref(), cmd) {
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message: line,
-                            })
-                            .await;
-                        }
+                        rewind_begin(&ui, file_history.as_ref(), cmd, &mut rewind_open).await;
                         continue;
                     }
                     let reply = match word {
@@ -905,6 +958,11 @@ pub async fn run_interactive(
                 // them (no double print). A turn that streamed nothing (the `NonStream` quirk)
                 // renders whole below.
                 let mut streamed_live = false;
+                // #247: the reply channel for an in-flight permission ask, if the dialog is open.
+                // Parked by the ask arm, answered by the `rx` arm when the user's keystroke resolves
+                // the dialog.
+                let mut pending_ask: Option<tokio::sync::oneshot::Sender<PermissionDecision>> =
+                    None;
                 turn_active.store(true, std::sync::atomic::Ordering::Relaxed);
                 let outcome = loop {
                     tokio::select! {
@@ -926,8 +984,32 @@ pub async fn run_interactive(
                                 streamed_live = true;
                             }
                         }
+                        // #247: the policy asked. Render the dialog now the terminal is ours and
+                        // PARK the reply on `pending_ask`; the key reader (which the modal now owns)
+                        // resolves it, and the `rx` arm below answers. Only ONE branch borrows `rx`,
+                        // so the reply rides the existing input channel rather than a second read.
+                        // The refutable pattern keeps a closed ask channel from spinning the loop.
+                        Some(ask) = ask_rx.recv(), if pending_ask.is_none() => {
+                            ui.render_permission(&ask.request);
+                            pending_ask = Some(ask.reply);
+                        }
                         ev = rx.recv() => match ev {
-                            Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => break None,
+                            Some(InputEvent::Interrupt) | Some(InputEvent::Quit) | None => {
+                                // Fail CLOSED if the session ends with a prompt unanswered, so the
+                                // blocked turn thread is released instead of leaked.
+                                if let Some(reply) = pending_ask.take() {
+                                    ui.clear_dialog();
+                                    let _ = reply.send(PermissionDecision::Deny { feedback: None });
+                                }
+                                break None
+                            }
+                            // #247: the permission dialog was answered — release the asking turn.
+                            Some(InputEvent::PermissionResolved { decision }) => {
+                                if let Some(reply) = pending_ask.take() {
+                                    ui.clear_dialog();
+                                    let _ = reply.send(decision);
+                                }
+                            }
                             // Other input while a turn runs is ignored (no queueing yet).
                             Some(_) => {}
                         },
@@ -1066,6 +1148,30 @@ pub async fn run_interactive(
                 .await;
             }
             InputEvent::Quit => break,
+            // #247: the key reader resolved the OPEN /rewind picker. Restore the chosen checkpoint,
+            // or report the cancel. A resolution with no picker open is stray.
+            InputEvent::RewindResolved { choice } => {
+                if let Some(checkpoints) = rewind_open.take() {
+                    match choice {
+                        RewindChoice::Restore { checkpoint, .. } => {
+                            if let Some(h) = file_history.as_ref() {
+                                // The choice names a 0-based index into the slice we handed the
+                                // picker; its `turn_index` is the turn to restore.
+                                let turn = checkpoints
+                                    .get(checkpoint)
+                                    .map_or(checkpoint as u64 + 1, |c| c.turn_index);
+                                rewind_restore(&ui, h, turn).await;
+                            }
+                        }
+                        RewindChoice::Cancel => {
+                            rewind_notice(&ui, "/rewind — cancelled").await;
+                        }
+                    }
+                }
+            }
+            // A permission resolution is only meaningful inside the ask arm, which reads it directly;
+            // one arriving at the top of the loop is stray (the dialog was not open).
+            InputEvent::PermissionResolved { .. } => {}
         }
     }
 
@@ -1247,6 +1353,87 @@ fn to_keymap_key(
     }
 }
 
+/// How the key reader routed one keystroke with respect to an open modal (#247).
+///
+/// Mirrors the [`MenuKey`] divert: while a modal is open it owns the arrow/Enter/Esc keys, and the
+/// driver is told when the modal RESOLVED so it can act on the human's answer.
+enum ModalRoute {
+    /// No modal is open — fall through to the composer key handling (the normal path).
+    NotOpen,
+    /// A modal was open and consumed the key (navigation, or a non-terminal intent). No event.
+    Consumed,
+    /// A modal was open and the key resolved it — carry the resolution to the driver.
+    Resolved(InputEvent),
+}
+
+/// One permission escalation (#247): policy returned [`Decision::Ask`], so the UI loop must render
+/// the dialog, collect the human's keystroke, and answer. The loop replies over `reply`.
+struct AskRequest {
+    /// The dialog payload (tool, input, why it is being asked).
+    request: jack_tui::PermissionRequest,
+    /// The channel the resolved [`PermissionDecision`] travels back on.
+    reply: tokio::sync::oneshot::Sender<PermissionDecision>,
+}
+
+/// The interactive permission engine (#247): wraps the policy engine and turns a policy
+/// [`Decision::Ask`] into a **human** answer — escalating to the open TUI over a channel and mapping
+/// the [`PermissionDecision`] back to allow/deny. `Allow`/`Deny` pass through untouched, so the
+/// wrapped engine is behaviorally identical everywhere except the ask.
+///
+/// The bridge is a plain unbounded channel + oneshot (no lock the UI loop would contend for): the
+/// ask is sent from a turn thread and awaited there, while `run_interactive`'s loop renders and
+/// answers. A dropped/failed channel fails CLOSED (deny), never open.
+struct UiEngine {
+    inner: Arc<dyn PermissionEngine>,
+    asks: tokio::sync::mpsc::UnboundedSender<AskRequest>,
+}
+
+#[async_trait]
+impl PermissionEngine for UiEngine {
+    async fn evaluate(
+        &self,
+        request: &jack_perm::PermissionRequest,
+        ctx: &PermissionContext,
+    ) -> Decision {
+        match self.inner.evaluate(request, ctx).await {
+            Decision::Ask { reason } => {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let ask = AskRequest {
+                    request: jack_tui::PermissionRequest {
+                        call_id: String::new(),
+                        tool: request.tool.clone(),
+                        input: request.input.clone(),
+                        reason,
+                    },
+                    reply,
+                };
+                if self.asks.send(ask).is_err() {
+                    return Decision::Deny {
+                        reason: "no interface to answer the prompt".into(),
+                    };
+                }
+                match answer.await {
+                    Ok(decision) if decision.permits() => Decision::Allow,
+                    Ok(decision) => Decision::Deny {
+                        reason: decision
+                            .feedback()
+                            .unwrap_or("denied in the permission dialog")
+                            .to_string(),
+                    },
+                    Err(_) => Decision::Deny {
+                        reason: "the permission dialog was dismissed".into(),
+                    },
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn dangerous_patterns(&self) -> &[jack_perm::DangerousPattern] {
+        self.inner.dangerous_patterns()
+    }
+}
+
 /// Read terminal keys on a blocking thread, translating them into [`InputEvent`]s.
 ///
 /// The composer is edited through [`jack_tui::Composer`] — a real **caret model** (T-10), not a
@@ -1280,18 +1467,20 @@ fn to_keymap_key(
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K>(
+fn spawn_key_reader<F, M, S, K, D>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     on_edit: F,
     on_mouse: M,
     on_scroll: S,
     on_menu: K,
+    on_modal: D,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
     S: Fn(ScrollCmd) + Send + 'static,
     K: Fn(MenuKey) -> Option<String> + Send + 'static,
+    D: Fn(crossterm::event::KeyCode, crossterm::event::KeyModifiers) -> ModalRoute + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::time::Instant;
@@ -1354,6 +1543,20 @@ fn spawn_key_reader<F, M, S, K>(
                     // On Unix reads are presses; ignore any release/repeat delivery.
                     if key.kind == KeyEventKind::Release {
                         continue;
+                    }
+                    // #247: a MODAL owns the keyboard while it is open. Before any composer
+                    // handling, offer the key to the open permission dialog / rewind picker; it
+                    // absorbs arrow/Enter/Esc (and reports a resolution). A closed modal is a
+                    // no-op, so the composer paths below are unaffected.
+                    match on_modal(key.code, key.modifiers) {
+                        ModalRoute::NotOpen => {}
+                        ModalRoute::Consumed => continue,
+                        ModalRoute::Resolved(event) => {
+                            if tx.send(event).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                     }
                     // The pure keymap (#77) is the authority on the interrupt/exit keys; the
                     // timing/policy for each intent lives in the arms below. Everything the map
@@ -1613,6 +1816,110 @@ fn display_content(content: &Value) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// Map a `jack-tools` file-history checkpoint into the picker's [`Checkpoint`] (#247): the tracked
+/// paths and the untracked (non-restorable) ones. The store carries no human label, so the picker's
+/// label is left empty — its `turn_index` is the meaningful anchor.
+fn checkpoint_of(h: &jack_tools::SessionHistory, turn: u64) -> Checkpoint {
+    let ck = h.checkpoint(turn);
+    Checkpoint {
+        turn_index: turn,
+        label: String::new(),
+        files: ck.files.keys().cloned().collect(),
+        untracked: ck.untracked.clone(),
+    }
+}
+
+/// Restore the working tree to `turn` and report the outcome (#232/#247), as a notice (one row per
+/// event — the renderer welds an embedded `\n`, so each line is its own emit).
+async fn rewind_restore(ui: &TuiUi, h: &jack_tools::SessionHistory, turn: u64) {
+    match h.restore(turn) {
+        Ok(report) => {
+            ui.emit(UiEvent::Notice {
+                level: jack_tui::NoticeLevel::Info,
+                message: format!(
+                    "/rewind {turn} — restored {} file(s); removed {} created after the turn",
+                    report.written.len(),
+                    report.removed.len()
+                ),
+            })
+            .await;
+        }
+        Err(err) => {
+            ui.emit(UiEvent::Error {
+                message: format!("/rewind {turn} — restore failed: {err}"),
+            })
+            .await;
+        }
+    }
+}
+
+/// The `/rewind` slash command (#247/#232). No argument opens the **graphical picker** — the modal
+/// the key reader drives — and records the checkpoint list in `open` so the driver's outer loop can
+/// apply the choice; a turn number (`/rewind <n>`) skips the picker and restores that turn directly.
+///
+/// The picker is a MODAL the driver does not block on: after `render_rewind` the loop returns to the
+/// top, the key reader routes keys into the overlay, and the resolved [`RewindChoice`] arrives as an
+/// [`InputEvent::RewindResolved`] handled in the outer match. `h.restore` writes the **working tree**
+/// (rewrites tracked files, deletes ones created later); the code half is jack-tools'.
+async fn rewind_begin(
+    ui: &TuiUi,
+    history: Option<&Arc<jack_tools::SessionHistory>>,
+    cmd: &str,
+    open: &mut Option<Vec<Checkpoint>>,
+) {
+    let Some(h) = history else {
+        rewind_notice(
+            ui,
+            "/rewind — no file history for this session (the store did not open).",
+        )
+        .await;
+        return;
+    };
+    let current = h.current_turn();
+    if current == 0 {
+        rewind_notice(
+            ui,
+            "/rewind — no checkpoints yet (no turn has recorded a file edit).",
+        )
+        .await;
+        return;
+    }
+    // A turn number: restore directly, no picker.
+    if let Some(arg) = cmd.split_whitespace().nth(1) {
+        let turn = match arg.parse::<u64>() {
+            Ok(t) => t,
+            Err(_) => {
+                rewind_notice(ui, &format!("/rewind {arg} — not a turn number")).await;
+                return;
+            }
+        };
+        if turn == 0 || turn > current {
+            rewind_notice(
+                ui,
+                &format!("/rewind {turn} — no such checkpoint (valid 1..={current})"),
+            )
+            .await;
+            return;
+        }
+        rewind_restore(ui, h, turn).await;
+        return;
+    }
+    // No argument: open the picker and let the key reader drive it.
+    let checkpoints: Vec<Checkpoint> = (1..=current).map(|t| checkpoint_of(h, t)).collect();
+    ui.render_rewind(&checkpoints);
+    *open = Some(checkpoints);
+}
+
+/// Emit one `/rewind` info line (one `Notice` per line — the renderer welds an embedded `\n` into a
+/// single row, so multi-line output must go out as separate notices).
+async fn rewind_notice(ui: &TuiUi, message: &str) {
+    ui.emit(UiEvent::Notice {
+        level: jack_tui::NoticeLevel::Info,
+        message: message.to_string(),
+    })
+    .await;
 }
 
 /// The built-in + MCP tool dispatcher for the interactive session (the `-p` `McpRunner` shape).

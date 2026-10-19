@@ -284,6 +284,19 @@ pub enum InputEvent {
     Interrupt,
     /// The user wants to quit.
     Quit,
+    /// A **modal was resolved by a keystroke** (#247): the open permission dialog was answered.
+    /// Carries the human's [`PermissionDecision`] to the driver, which feeds it back to the tool
+    /// that asked. Emitted by the key reader while the dialog is open — not by the composer.
+    PermissionResolved {
+        /// The decision the user chose (allow / allow-always / deny).
+        decision: PermissionDecision,
+    },
+    /// The open **/rewind picker** was resolved by a keystroke (#247): carries the chosen
+    /// [`RewindChoice`] to the driver.
+    RewindResolved {
+        /// The checkpoint to restore, or `Cancel`.
+        choice: RewindChoice,
+    },
 }
 
 /// A request for the user to approve or deny an action before it runs.
