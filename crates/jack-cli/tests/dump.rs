@@ -211,3 +211,61 @@ fn dump_tools_reports_the_launchers_the_turn_advertises() {
         "`SendMessage` (#104) missing from --dump-tools: {names:?}"
     );
 }
+
+#[test]
+fn dump_system_prompt_appends_through_the_assembler() {
+    // #230 residual: `--append-system-prompt` was folded in `main` into a flat
+    // `JACK_SYSTEM_PROMPT + append` string, which never reached the assembler — so the appended
+    // session lost every conditional section (`# Environment` among them). The append now rides
+    // through `session_facts::compose` and is applied AFTER assembly. Asserted at the SHIPPED
+    // binary's `--dump-system-prompt` wire seam, the same composition the live turn sends.
+    let s = Scratch::new("append-system-prompt");
+    let (code, stdout, stderr) = s.jack(&[
+        "--dump-system-prompt",
+        "--model",
+        "jack-test",
+        "--append-system-prompt",
+        "APPEND-MARKER",
+    ]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    // The append did NOT replace the assembled prompt: the conditional section survives.
+    assert!(
+        stdout.contains("# Environment"),
+        "appending dropped the assembled `# Environment` section:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("APPEND-MARKER"),
+        "the appended text is missing:\n{stdout}"
+    );
+    // ...and the append lands AFTER the assembled body, not instead of it.
+    let env_at = stdout.find("# Environment").unwrap();
+    let marker_at = stdout.find("APPEND-MARKER").unwrap();
+    assert!(
+        marker_at > env_at,
+        "the append must follow the assembled body:\n{stdout}"
+    );
+}
+
+#[test]
+fn dump_system_prompt_replace_replaces_rather_than_appends() {
+    // #155 S1: `--system-prompt` REPLACES the prompt, so the assembled body (and its `# Environment`
+    // section) is deliberately absent. This is the contrast that keeps the append fix honest — the
+    // two flags must NOT behave the same — pinned at the shipped wire seam.
+    let s = Scratch::new("replace-system-prompt");
+    let (code, stdout, stderr) = s.jack(&[
+        "--dump-system-prompt",
+        "--model",
+        "jack-test",
+        "--system-prompt",
+        "REPLACE-ONLY-BODY",
+    ]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(
+        stdout.contains("REPLACE-ONLY-BODY"),
+        "the replace text is missing:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("# Environment"),
+        "`--system-prompt` REPLACES the prompt; the assembled section must be gone:\n{stdout}"
+    );
+}
