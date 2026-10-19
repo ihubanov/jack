@@ -408,7 +408,11 @@ mod tests {
         // #221 slice 8: the head check is the operator's HEAD_CHECK wording (binary objective vs
         // referent), and it names the referent near-miss in no_if.
         let hc = head_check();
-        assert!(hc.question.contains("OBJECTIVE/GOAL to pursue"), "{}", hc.question);
+        assert!(
+            hc.question.contains("OBJECTIVE/GOAL to pursue"),
+            "{}",
+            hc.question
+        );
         assert!(hc.no_if.contains("referent"), "{}", hc.no_if);
         assert_ne!(hc.question, pin_check().question);
     }

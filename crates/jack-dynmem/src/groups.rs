@@ -113,15 +113,12 @@ impl GroupCursor {
         }
         let Some(active_id) = self.active.clone() else {
             // No active head: elect the highest-scoring, ties to the newest.
-            let best = heads
-                .iter()
-                .copied()
-                .max_by(|a, b| {
-                    score(a)
-                        .partial_cmp(&score(b))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(a.turn.cmp(&b.turn))
-                });
+            let best = heads.iter().copied().max_by(|a, b| {
+                score(a)
+                    .partial_cmp(&score(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.turn.cmp(&b.turn))
+            });
             if let Some(b) = best {
                 self.active = Some(b.id.clone());
                 self.active_score = score(b);

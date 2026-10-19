@@ -66,15 +66,15 @@ pub use debug::{
 };
 pub use done::{append_done, restore_done, DoneLog, DoneRecord, DONE_FILE_NAME, DONE_TEXT_CAP};
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
+pub use groups::{
+    head_line, render_groups, GroupCursor, GROUP_HANDLES_HEADER, HEAD_LINE_LEN, MAX_GROUP_REFS,
+    MAX_OBJECTIVES, REFERENT_OVERLAP_TH, SUPPRESS_TURNS, SWITCH_MARGIN,
+};
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use judge::{
     is_unsure, judge_config, judge_config_with, judge_request_body, judge_yes_no,
     parse_yes_no_results, Effort, JudgeConfig, YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS,
     DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
-};
-pub use groups::{
-    head_line, render_groups, GroupCursor, GROUP_HANDLES_HEADER, HEAD_LINE_LEN, MAX_GROUP_REFS,
-    MAX_OBJECTIVES, REFERENT_OVERLAP_TH, SUPPRESS_TURNS, SWITCH_MARGIN,
 };
 pub use thread::{
     done_ledger, falsy, format_resolved, groups_enabled, groups_enabled_from, inject_heads_first,
