@@ -618,7 +618,12 @@ pub fn standing_ledger(standing: &[Pin]) -> Option<RecalledItem> {
     }
     let body = standing
         .iter()
-        .map(|p| format!("- {}", p.text.split_whitespace().collect::<Vec<_>>().join(" ")))
+        .map(|p| {
+            format!(
+                "- {}",
+                p.text.split_whitespace().collect::<Vec<_>>().join(" ")
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     Some(RecalledItem {
