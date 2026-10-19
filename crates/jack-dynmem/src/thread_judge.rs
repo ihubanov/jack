@@ -26,9 +26,9 @@
 //!
 //! - [`pin_check`] — does this turn **define the objective / referent**? A yes pins the turn verbatim.
 //! - [`switch_check`] — is this a **clean switch** to unrelated work? A yes lets the tier retire the
-//!   stale objectives the reference could not evict.
+//!   stale objectives left by work that has moved on.
 //! - [`retire_check`] — does this turn **resolve or complete** an existing objective? A yes (bar
-//!   [`JUDGE_BAR`], the reference's `0.7`) retires that pin. Asked once **per pin**, all in one
+//!   [`JUDGE_BAR`], `0.7`) retires that pin. Asked once **per pin**, all in one
 //!   request so a full set rides one cached prefix.
 //!
 //! **AWAITING OPERATOR — the exact wording.** The tier's source (`threadState.ts`) is not readable
@@ -48,7 +48,7 @@ use serde_json::{json, Value};
 use crate::judge::{Effort, JudgeConfig, YesNoCheck};
 use crate::thread::{Objective, Pin, ThreadJudge};
 
-/// The probability a check must reach to act: the reference's pin/retire bar (ledger #228 row
+/// The probability a check must reach to act: the pin/retire bar (ledger #228 row
 /// `441614b0`, "retire a pin when the reply resolves it (bar 0.7)").
 pub const JUDGE_BAR: f64 = 0.7;
 
@@ -77,9 +77,9 @@ pub fn pin_check() -> YesNoCheck {
     )
 }
 
-/// Check 1b — is this a **clean switch** to unrelated work? The reference could not evict the old
-/// objectives on a switch, which is the dilution defect the tier exists to avoid; this check is the
-/// signal that lets [`crate::thread`] retire them.
+/// Check 1b — is this a **clean switch** to unrelated work? Left un-evicted, old objectives survive
+/// a switch — the dilution defect the tier exists to avoid; this check is the signal that lets
+/// [`crate::thread`] retire them.
 #[must_use]
 pub fn switch_check() -> YesNoCheck {
     YesNoCheck::new(

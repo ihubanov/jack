@@ -79,8 +79,7 @@ impl ScopeMode {
 }
 
 /// Resolve the recall scope from the process environment (`JACK_DYNMEM_SCOPE`, the deployment
-/// opt-out). Absent → the session-scoped default. Jack's own env name (#153 class 2); the operator's
-/// original `BEAST_SAGE_RECALL_SCOPE=project` opt-out is renamed to Jack's namespace on the port.
+/// opt-out). Absent → the session-scoped default. Jack's own env name (#153 class 2).
 #[must_use]
 pub fn scope_mode_from_env() -> ScopeMode {
     ScopeMode::from_config(jack_config::env_first_set(jack_config::DYNMEM_SCOPE_KEYS).as_deref())
