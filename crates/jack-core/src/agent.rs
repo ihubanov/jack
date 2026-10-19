@@ -870,15 +870,11 @@ impl Agent {
             // from doubling an item).
             let merged = match self.thread_state.as_ref() {
                 Some(state) => {
-                    let st = state.lock().expect("thread tier poisoned");
-                    jack_dynmem::inject_pins_first(
-                        &cue,
-                        st.standing(),
-                        st.pins(),
-                        st.resolved(),
-                        &recalled,
-                        opts.cap,
-                    )
+                    let mut st = state.lock().expect("thread tier poisoned");
+                    // #221 slice 8: the tier's own groups-aware entry point — identical to
+                    // `inject_pins_first` when groups are off (or no head is classified), and the
+                    // active-group render (advancing the read-time cursor) when they are on.
+                    st.inject(&cue, &recalled, opts.cap)
                 }
                 None => recalled,
             };

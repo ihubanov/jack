@@ -165,6 +165,14 @@ pub const DYN_MEM_DEBUG_FILE_KEYS: &[&str] = &["JACK_DYN_MEM_DEBUG_FILE"];
 /// off. An empty value is treated as unset (still on). The tier is **fail-open** — with no
 /// reachable judge it is a quiet no-op, never an error on the turn path.
 pub const DYN_MEM_THREAD_KEYS: &[&str] = &["JACK_DYN_MEM_THREAD"];
+/// The env name for the **working-memory groups** switch (#221 slice 8, ledger #228 trio
+/// `13d31e79`/`00e3795e`/`e7c20c97`): `JACK_DYN_MEM_THREAD_GROUPS`. Jack's own name (#153 class 2),
+/// the counterpart of the operator's `BEAST_SAGE_THREAD_GROUPS`. Like [`DYN_MEM_THREAD_KEYS`] it is
+/// **default ON**: absent counts as enabled, and only an explicit falsy value (`0`/`false`/`no`/
+/// `off`, case-insensitive) opts out; an empty value is treated as unset (still on). Groups act only
+/// when the thread tier itself is on, and fall back to the flat tier when no head has been
+/// classified — so with the flag off the injection is **byte-identical** to the flat tier.
+pub const DYN_MEM_THREAD_GROUPS_KEYS: &[&str] = &["JACK_DYN_MEM_THREAD_GROUPS"];
 /// The env name for the **judge endpoint** (#221/#224): `JACK_JUDGE_URL`. The judge is Jack's own
 /// client for a local calibrated-yes/no service; Jack uses its own name (#153 class 2) rather than
 /// the service's `HUNCH_URL`, and defaults to the service's loopback address when unset.

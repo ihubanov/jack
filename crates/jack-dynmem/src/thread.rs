@@ -117,6 +117,15 @@ pub trait ThreadJudge {
     /// judge could not be reached (fail-open: no completion-supersede this turn; the pure
     /// topic-switch / abandonment rules still apply).
     fn supersedes(&self, turn_text: &str, existing: &[Pin]) -> Option<Vec<String>>;
+
+    /// Check 3 (groups mode, #221 slice 8) — the binary **objective-head vs referent** classify of an
+    /// already-pinnable turn. `Some(true)` = an objective/goal; `Some(false)` = a referent the
+    /// conversation binds; `None` **fails toward objective** (the default), so a judge that does not
+    /// implement it, or is unreachable, leaves the pin an objective — exactly the flat tier's
+    /// behaviour. The default implementation returns `None`, so existing judges need no change.
+    fn classify_head(&self, _turn_text: &str) -> Option<bool> {
+        None
+    }
 }
 
 /// A judge that is **never reachable** — every call returns `None`. This is the fail-open floor: a
@@ -135,6 +144,22 @@ impl ThreadJudge for UnreachableJudge {
     }
 }
 
+/// The **kind** of a pin (#221 slice 8; the ledger #228 trio `13d31e79`/`00e3795e`/`e7c20c97`):
+/// whether the turn is itself an **objective** to pursue or merely a **referent** (a term/entity)
+/// the rest of the conversation binds. Written once at pin time by the binary `HEAD_CHECK` classify
+/// ([`ThreadJudge::classify_head`]), which **fails toward objective** — so an unclassified or
+/// unreachable-judge pin behaves exactly as the flat tier's (an objective), and the flat tier never
+/// depends on the classify being available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PinKind {
+    /// A goal to build/find/fix/answer — the thing to DO. The default, and the fail-toward value.
+    #[default]
+    Objective,
+    /// A term/entity the conversation will refer to ("my table", "the blocker"), bound to the
+    /// objective it supports.
+    Referent,
+}
+
 /// One **verbatim** pin: the user's own objective-defining turn text, exactly as they wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pin {
@@ -144,6 +169,9 @@ pub struct Pin {
     pub text: String,
     /// The topic key this objective is about (from [`Objective::topic`]).
     pub topic: String,
+    /// Whether this turn is an objective-head or a referent ([`PinKind`]; #221 slice 8). Defaults to
+    /// [`PinKind::Objective`] — the fail-toward value, so the flat tier is unaffected.
+    pub kind: PinKind,
     /// The turn at which the pin was inserted (the recency anchor for eviction).
     pub turn: u64,
     /// The last turn at which this pin's topic was cued (the relevance anchor for abandonment).
@@ -217,6 +245,25 @@ pub fn thread_enabled() -> bool {
     thread_enabled_from(jack_config::env_first_set)
 }
 
+/// Resolve the **working-memory groups** switch (#221 slice 8) through a caller-supplied key getter —
+/// the pure core of [`groups_enabled`]. **Default ON**, mirroring the operator's
+/// `threadGroupsEnabled() = !isEnvDefinedFalsy(BEAST_SAGE_THREAD_GROUPS)`: absent/empty enables
+/// groups, only an explicit falsy value opts out. Groups only ever act inside [`ThreadState`] when
+/// the thread tier is itself on.
+#[must_use]
+pub fn groups_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
+    match get(jack_config::DYN_MEM_THREAD_GROUPS_KEYS) {
+        Some(v) if !v.trim().is_empty() => !falsy(Some(v.as_str())),
+        _ => true,
+    }
+}
+
+/// Resolve the working-memory groups switch from the process environment (default ON).
+#[must_use]
+pub fn groups_enabled() -> bool {
+    groups_enabled_from(jack_config::env_first_set)
+}
+
 /// The per-thread **active-thread tier state**: the live pin set, the cap, the abandonment window,
 /// the **done ledger** of resolved asks, and the per-session **seen-set** that makes each turn
 /// judged at most once.
@@ -226,6 +273,13 @@ pub fn thread_enabled() -> bool {
 #[derive(Debug, Clone)]
 pub struct ThreadState {
     enabled: bool,
+    /// #221 slice 8: the **working-memory groups** switch (default ON; `=0` opts out). Groups only
+    /// act when `enabled` too; when off, injection is byte-identical to the flat tier.
+    groups: bool,
+    /// #221 slice 8: the read-time group **cursor** — the active objective and its hysteresis
+    /// ([`crate::groups`]). Cursor, suppression and classify state live here so the tier stays
+    /// self-contained; the flat tier never reads it.
+    cursor: crate::groups::GroupCursor,
     max_pins: usize,
     stale_turns: u64,
     max_resolved: usize,
@@ -261,6 +315,8 @@ impl ThreadState {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            groups: groups_enabled(),
+            cursor: crate::groups::GroupCursor::default(),
             max_pins: MAX_PINS,
             stale_turns: DEFAULT_STALE_TURNS,
             max_resolved: MAX_RESOLVED,
@@ -323,6 +379,55 @@ impl ThreadState {
     pub fn with_stale_turns(mut self, stale_turns: u64) -> Self {
         self.stale_turns = stale_turns;
         self
+    }
+
+    /// Override the **working-memory groups** switch (#221 slice 8); builder form of the field read
+    /// from [`groups_enabled`] at construction. Used by callers that resolve the flag themselves and
+    /// by tests that pin the flat tier.
+    #[must_use]
+    pub fn with_groups(mut self, groups: bool) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    /// Are **working-memory groups** on for this session (#221 slice 8)? Groups only act when the
+    /// tier is also [`Self::enabled`].
+    #[must_use]
+    pub fn groups(&self) -> bool {
+        self.groups
+    }
+
+    /// The read-time group **cursor** ([`crate::groups::GroupCursor`]; #221 slice 8) — the active
+    /// objective, its hysteresis score, and the suppression map. Exposed so the caller can log the
+    /// cursor line (#225) and tests can assert the switch/suppress behaviour.
+    #[must_use]
+    pub fn cursor(&self) -> &crate::groups::GroupCursor {
+        &self.cursor
+    }
+
+    /// Build the attachment for this state — the groups-aware entry point (#221 slice 8). It reads
+    /// this session's own groups switch, pins, standing slots, done ledger and cursor, so the wiring
+    /// site passes only the cue, the recall tail and the cap. With groups off (or the tier off, or no
+    /// classified head) it is the flat [`inject_pins_first`].
+    #[must_use]
+    pub fn inject(
+        &mut self,
+        cue: &str,
+        recalled: &[RecalledItem],
+        cap: usize,
+    ) -> Vec<RecalledItem> {
+        inject_heads_first(
+            cue,
+            self.groups && self.enabled,
+            ThreadParts {
+                standing: &self.standing,
+                pins: &self.pins,
+                resolved: &self.resolved,
+            },
+            &mut self.cursor,
+            recalled,
+            cap,
+        )
     }
 
     /// Is the tier on?
@@ -462,10 +567,24 @@ impl ThreadState {
         self.pins = live;
 
         // 5. pin verbatim, then evict down to the cap.
+        //
+        // #221 slice 8: when groups are on, classify the pinnable turn objective-vs-referent ONCE,
+        // at write time, by the binary HEAD_CHECK. `None` (unreachable judge) and any judge that
+        // does not implement the classify **fail toward objective** — an explicit `Some(false)` is
+        // the only path to a referent, so the flat tier's behaviour is preserved exactly.
+        let kind = if self.groups {
+            match judge.classify_head(turn_text) {
+                Some(false) => PinKind::Referent,
+                _ => PinKind::Objective,
+            }
+        } else {
+            PinKind::Objective
+        };
         let pin = Pin {
             id: turn_id.to_string(),
             text: turn_text.to_string(), // VERBATIM — nothing generated
             topic: obj.topic,
+            kind,
             turn: now,
             touched: now,
         };
@@ -660,6 +779,56 @@ pub fn inject_pins_first(
     combine_recall(&head, recalled, cap)
 }
 
+/// The three pin collections the tier injects, bundled so the groups-aware injector stays within the
+/// argument-count lint and the injection ORDER (standing, then the live thread, then the done ledger)
+/// is named in one place.
+#[derive(Debug, Clone, Copy)]
+pub struct ThreadParts<'a> {
+    /// The standing slots (`thread://standing`) — injected first of all.
+    pub standing: &'a [Pin],
+    /// The live pins — the active thread.
+    pub pins: &'a [Pin],
+    /// The done ledger (`thread://done`) — injected last.
+    pub resolved: &'a [Pin],
+}
+
+/// Build the recalled-memory attachment through the tier, **groups-aware** (#221 slice 8): the same
+/// standing-first / pins / done ordering as [`inject_pins_first`], but when working-memory groups are
+/// on and the pins carry at least one objective-head, the live thread is rendered as groups — the
+/// active objective in full with its referents, then the other objectives as one-line handles — and
+/// the read-time cursor is advanced in the same step. Groups off, tier off, or no classified head all
+/// fall back to the **flat** ranked pins, so those paths are byte-identical to [`inject_pins_first`].
+#[must_use]
+pub fn inject_heads_first(
+    cue: &str,
+    groups: bool,
+    parts: ThreadParts<'_>,
+    cursor: &mut crate::groups::GroupCursor,
+    recalled: &[RecalledItem],
+    cap: usize,
+) -> Vec<RecalledItem> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut head: Vec<RecalledItem> = Vec::new();
+    if let Some(slots) = standing_ledger(parts.standing) {
+        head.push(slots);
+    }
+    let rendered = if groups {
+        crate::groups::render_groups(cue, parts.pins, cursor)
+    } else {
+        None
+    };
+    match rendered {
+        Some(items) => head.extend(items),
+        None => head.extend(rank_pins(parts.pins, cue).iter().map(Pin::as_recalled)),
+    }
+    if let Some(done) = done_ledger(parts.resolved) {
+        head.push(done);
+    }
+    combine_recall(&head, recalled, cap)
+}
+
 /// Emit the pin **count and every pin's text together** under the one debug gate (#225). The earlier
 /// harness gated the count and the text on two different flags, so a session could log `pins=8` while
 /// the contents stayed dark — a diluted, stale set looked healthy. Here both ride the same sink, so the
@@ -742,6 +911,47 @@ mod tests {
                 "{v:?} turns it off"
             );
         }
+    }
+
+    #[test]
+    fn groups_flag_is_default_on_and_only_explicit_falsy_turns_it_off() {
+        // #221 slice 8: the operator's `threadGroupsEnabled() = !isEnvDefinedFalsy(...)` — default ON.
+        assert!(groups_enabled_from(|_| None));
+        assert!(groups_enabled_from(|_| Some(String::new())));
+        assert!(groups_enabled_from(|_| Some("yes".into())));
+        for v in ["0", "false", "FALSE", " no ", "off"] {
+            assert!(!groups_enabled_from(|_| Some(v.into())), "{v:?} opts out");
+        }
+    }
+
+    #[test]
+    fn groups_on_falls_back_to_flat_without_objective_heads() {
+        // With groups on but every pin a referent, the render declines and the injection is the flat
+        // tier's — the byte-identical guarantee.
+        let mut st = ThreadState::new(true).with_groups(true);
+        let mut c = crate::groups::GroupCursor::default();
+        let recalled = vec![RecalledItem {
+            id: "r".into(),
+            text: "recalled".into(),
+            source: RecallSource::Transcript,
+        }];
+        let out = inject_heads_first(
+            "cue",
+            true,
+            ThreadParts {
+                standing: &[],
+                pins: &[],
+                resolved: &[],
+            },
+            &mut c,
+            &recalled,
+            8,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "r");
+        // And the state's own entry point agrees.
+        let out2 = st.inject("cue", &recalled, 8);
+        assert_eq!(out2.len(), 1);
     }
 
     #[test]
@@ -958,6 +1168,7 @@ mod tests {
             id: id.into(),
             text: text.into(),
             topic: id.into(),
+            kind: PinKind::Objective,
             turn: 0,
             touched: 0,
         }
@@ -1048,6 +1259,7 @@ mod tests {
             id: "t1".into(),
             text: "build the widget".into(),
             topic: "widget".into(),
+            kind: PinKind::Objective,
             turn: 1,
             touched: 1,
         }];
@@ -1074,6 +1286,7 @@ mod tests {
             id: id.into(),
             text: text.into(),
             topic: "t".into(),
+            kind: PinKind::Objective,
             turn: 1,
             touched: 1,
         }
