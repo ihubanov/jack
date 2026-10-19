@@ -6,12 +6,12 @@
 //! the **startup preconnect**.
 //!
 //! Observed (`docs/spec/sandbox/egress-guard.md` §1/§3; `conformance/fixtures/egress/`): with the
-//! provider base URL pointed at a denylisted host, the reference emits
+//! provider base URL pointed at a denylisted host, the guard emits
 //!
 //! 1. the startup preconnect short form `[local-only] Blocked egress <url> (apiPreconnect:HEAD)`,
 //!    then
 //! 2. the inference long form `[local-only] Blocked outbound call to <url>
-//!    (purpose: inference:anthropic-sdk-client). Jack refuses to connect to denylisted hosts. Set
+//!    (purpose: the inference purpose label). Jack refuses to connect to denylisted hosts. Set
 //!    JACK_EGRESS_OVERRIDE=1 to override.`
 //!
 //! An allowed host is **not** refused (fetch-otherwise; `provider-allowed.log`). The guard opens
@@ -26,10 +26,10 @@ use crate::ProviderError;
 use jack_sandbox::egress;
 
 /// Refuse `base_url` when the egress denylist names it, tagged for the **model/inference** call
-/// site (`inference:anthropic-sdk-client`).
+/// site (the inference purpose label).
 ///
-/// This is the guard for [`AnthropicWire::stream`](crate::AnthropicWire::stream): it decides
-/// against the base URL — the host the reference's refusal names — before any request is encoded
+/// This is the guard for the adapter's `stream` call site: it decides
+/// against the base URL — the host the refusal names — before any request is encoded
 /// or sent.
 ///
 /// # Errors
@@ -48,7 +48,7 @@ pub fn check_inference(base_url: &str) -> Result<(), ProviderError> {
 /// The **startup preconnect** notice for `base_url`: the short-form refusal (spec §3) when the
 /// denylist names it, or `None` when the host is allowed.
 ///
-/// The reference performs a preconnect against the base URL at startup; Jack's guard decides
+/// The observed client performs a preconnect against the base URL at startup; Jack's guard decides
 /// before opening a socket, so this returns the observed line without connecting.
 #[must_use]
 pub fn preconnect_notice(base_url: &str) -> Option<String> {

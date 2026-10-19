@@ -3,13 +3,13 @@
 //! JSON body — into wire-neutral [`Event`] frames.
 //!
 //! This is a SECOND adapter behind the same [`Provider`] trait, deliberately **not** extra branches
-//! in the Anthropic encoder ([`crate::wire`]). The wire format is pinned by the observed captures
+//! in the Messages encoder ([`crate::wire`]). The wire format is pinned by the observed captures
 //! in `conformance/fixtures/provider/openai/` (execution captures of a real OpenAI-compatible
 //! `llama-server`, `vintage.json`), never the OpenAI specification or any reference source.
 //!
-//! ## What differs from the Anthropic wire
+//! ## What differs from the Messages wire
 //!
-//! | | anthropic-wire | openai-compat |
+//! | | messages-wire | openai-compat |
 //! |---|---|---|
 //! | path | [`crate::wire::MESSAGES_PATH`] | [`CHAT_COMPLETIONS_PATH`] |
 //! | auth | `x-api-key: <key>` | `authorization: Bearer <key>` |
@@ -125,7 +125,7 @@ fn encode_messages(request: &Request) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
     if let Some(system) = &request.system {
         // The observed tool captures send the system prompt as a `{"role":"system"}` MESSAGE, not
-        // a top-level `system` field (the Anthropic shape).
+        // a top-level `system` field (the Messages shape).
         out.push(json!({ "role": "system", "content": system }));
     }
     for message in &request.messages {
@@ -673,7 +673,7 @@ impl Provider for OpenAiCompat {
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
-        // Same client-level egress guard as the Anthropic path (#102): refuse a denylisted host
+        // Same client-level egress guard as the Messages path (#102): refuse a denylisted host
         // before encoding or sending, tagged for the inference call site.
         crate::egress::check_inference(&self.base_url)?;
         let wire = encode_request(&self.base_url, &request)?;

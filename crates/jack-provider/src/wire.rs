@@ -1,13 +1,13 @@
-//! The **anthropic-wire** adapter: encode a [`Request`] to the Anthropic Messages request,
+//! The **Messages-wire** adapter: encode a [`Request`] to the Messages request,
 //! and decode the response **SSE** stream into wire-neutral [`Event`] frames.
 //!
 //! The wire format is pinned by `docs/spec/provider/wire-format.md` (#8) and its captured
 //! fixtures (`conformance/fixtures/provider/`). This module speaks that format: the endpoint
 //! and headers (§1), the request body (§2, `system` as a list of text blocks), and the SSE
-//! event/block shapes (§3–§4). Nothing here reads the reference source — the behavior is
+//! event/block shapes (§3–§4). Nothing here reads any reference source — the behavior is
 //! reproduced from the observed fixtures.
 //!
-//! The HTTP transport itself is a seam ([`Transport`]): [`AnthropicWire`] encodes the request
+//! The HTTP transport itself is a seam ([`Transport`]): the adapter encodes the request
 //! and decodes whatever body the transport returns, so the decoder is exercised offline by
 //! replaying the captured `.sse` fixtures, and a live transport drops in behind the trait.
 
@@ -32,7 +32,7 @@ pub const ANTHROPIC_BETA: &str =
 
 /// Resolve the gateway base URL from the plan §4.4 chain — `JACK_BASE_URL` — never a hardcoded
 /// host. Routed through [`jack_config::env_first_set`] so the name is Jack's own; the legacy
-/// `CLAUDE_BASE_URL` / `ANTHROPIC_BASE_URL` fallbacks were removed (#153 class 2). The wire
+/// vendor-prefixed fallbacks were removed (#153 class 2). The wire
 /// vocabulary is untouched.
 ///
 /// # Errors
@@ -54,13 +54,13 @@ pub struct WireRequest {
     pub method: &'static str,
     /// Absolute URL (`base_url` + [`MESSAGES_PATH`]).
     pub url: String,
-    /// Request headers, in the order the reference sends them (§1).
+    /// Request headers, in the observed order (§1).
     pub headers: Vec<(String, String)>,
     /// JSON request body (§2).
     pub body: String,
 }
 
-/// Encode a wire-neutral [`Request`] as an Anthropic Messages HTTP request.
+/// Encode a wire-neutral [`Request`] as a Messages HTTP request.
 ///
 /// `system` is emitted as a **list of text blocks**, not a bare string (§2). The
 /// reference-only gateway knobs (`thinking`, `context_management`, `reasoning_effort`,
@@ -162,10 +162,10 @@ fn tool_json(def: &ToolDefinition) -> Value {
     })
 }
 
-/// Refuse a neutral request field the Anthropic Messages wire cannot express, naming it.
+/// Refuse a neutral request field the Messages wire cannot express, naming it.
 ///
 /// `logprobs`/`top_logprobs` (#206/#208) are an OpenAI-wire feature; the Messages API has no
-/// counterpart, so an `anthropic-wire` turn that requests them is refused rather than having the
+/// counterpart, so a Messages-wire turn that requests them is refused rather than having the
 /// knob silently dropped.
 fn refuse_unmappable(request: &Request) -> Result<(), ProviderError> {
     if request.logprobs || request.top_logprobs.is_some() {
@@ -178,7 +178,7 @@ fn refuse_unmappable(request: &Request) -> Result<(), ProviderError> {
     Ok(())
 }
 
-/// Map an Anthropic `stop_reason` string to the neutral [`StopReason`].
+/// Map a `stop_reason` string to the neutral [`StopReason`].
 fn stop_reason(raw: &str) -> StopReason {
     match raw {
         "end_turn" => StopReason::EndTurn,
@@ -197,7 +197,7 @@ enum Block {
     Tool { id: String },
 }
 
-/// Parse an Anthropic Messages **SSE** stream into wire-neutral [`Event`] frames.
+/// Parse a Messages **SSE** stream into wire-neutral [`Event`] frames.
 ///
 /// Implements `Iterator`; each item is one [`Event`] or a [`ProviderError`] on malformed
 /// input. Unknown event names and blocks Jack does not model (`thinking`) are skipped, so a
@@ -413,7 +413,7 @@ impl Transport for ReplayTransport {
     }
 }
 
-/// The **anthropic-wire** [`Provider`] adapter (plan §5).
+/// The **Messages-wire** [`Provider`] adapter (plan §5).
 pub struct AnthropicWire {
     base_url: String,
     quirks: Quirks,
@@ -451,8 +451,7 @@ impl AnthropicWire {
     /// (apiPreconnect:HEAD)` when [`Self::base_url`] is denylisted, or `None` when it is allowed.
     /// The guard decides before any socket is opened, so Jack's preconnect does not connect.
     ///
-    /// The live constructor [`AnthropicWire::live_from_env`](crate::AnthropicWire::live_from_env)
-    /// emits this line at startup, matching the reference's ordering (preconnect, then the
+    /// The live constructor emits this line at startup, matching the observed ordering (preconnect, then the
     /// inference refusal from [`Self::stream`]).
     #[must_use]
     pub fn preconnect(&self) -> Option<String> {
@@ -471,10 +470,10 @@ impl Provider for AnthropicWire {
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
         // The client-level egress guard on the model/inference path (#102): refuse the denylist
-        // with the observed sentence, tagged `inference:anthropic-sdk-client`, before encoding or
+        // with the observed sentence, tagged for the inference call site, before encoding or
         // sending anything. An allowed host falls through to the transport (fetch-otherwise).
         crate::egress::check_inference(&self.base_url)?;
-        // The Anthropic Messages wire has no per-token logprobs; rather than silently dropping a
+        // The Messages wire has no per-token logprobs; rather than silently dropping a
         // requested knob (#206's judge path is OpenAI-only), refuse by name.
         refuse_unmappable(&request)?;
         let wire = encode_request(&self.base_url, &request);
@@ -524,10 +523,10 @@ mod tests {
         let msg = err.to_string();
         // Build the forbidden tokens from parts: this test guards the emitted-vendor-name gate,
         // and a literal here would itself trip that gate (it flags any non-comment Rust line).
-        let anthropic = concat!("An", "thropic");
-        let claude = concat!("Cl", "aude");
+        let vendor_a = concat!("An", "thropic");
+        let vendor_b = concat!("Cl", "aude");
         assert!(
-            !msg.contains(anthropic) && !msg.contains(claude),
+            !msg.contains(vendor_a) && !msg.contains(vendor_b),
             "the refusal must not name the vendor, got: {msg}"
         );
         assert!(
