@@ -1,0 +1,82 @@
+{
+  "_note": "Observed on-disk format of the session rewind / checkpoint store. Read-only inspection of the observed CLI's own config home plus a controlled -p negative (S7). No reference source was read. Paths are redacted; every other byte is as observed. Companion to docs/spec/session/rewind.md.",
+  "store": {
+    "path_template": "<config-home>/file-history/<session-id>/<hash>@v<version>",
+    "layout": "flat (one file per (path, version); no nested directories)",
+    "hash_rule": "first 16 hex chars of sha256(absolute path)",
+    "hash_rule_verifications": [
+      {
+        "path": "<config-home>/projects/…/memory/MEMORY.md (absolute path redacted)",
+        "sha256_16_of_absolute_path": "ff9e4dab4b22a7c7",
+        "store_entry_seen": "ff9e4dab4b22a7c7@v1"
+      },
+      {
+        "path": "…/crates/jack-tui/src/tui.rs (absolute path redacted; a different session)",
+        "sha256_16_of_absolute_path": "030d44f0a8bef320",
+        "store_entry_seen": "030d44f0a8bef320@v1"
+      }
+    ],
+    "version_rule": "per-file edit counter, 1..N; hash is constant across a path's versions (MEMORY.md observed at ff9e4dab4b22a7c7@v1 .. @v12)",
+    "entry_content": "the file's full bytes at that version (snapshot, not a diff)",
+    "retention_observed": {
+      "all_versions": "one session store held @v1..@vN for each path",
+      "latest_only": "another session store held only the latest @vN per path",
+      "status": "OPEN — the rule deciding which is not established (rewind.md §5)"
+    },
+    "session_store_file_count_observed": [54, 411]
+  },
+  "record": {
+    "where": "the transcript projects/<slug>/<session-id>.jsonl (session-store.md §3 lists the other record types)",
+    "type": "file-history-snapshot",
+    "sample_redacted": {
+      "type": "file-history-snapshot",
+      "messageId": "305cf019-5b04-4e80-b6ce-06689b381d4c",
+      "snapshot": {
+        "messageId": "3812f45d-b019-49ea-9ec4-3b13c14c12aa",
+        "trackedFileBackups": {
+          "/redacted/cwd/note.md": {
+            "backupFileName": "ff9e4dab4b22a7c7@v1",
+            "version": 1,
+            "backupTime": "2026-10-12T10:38:39.037Z"
+          }
+        },
+        "timestamp": "2026-10-12T10:38:10.051Z"
+      },
+      "isSnapshotUpdate": true
+    },
+    "field_notes": {
+      "messageId": "the conversation message the checkpoint hangs off",
+      "snapshot.messageId": "a second id; NOT always equal to the top-level messageId (see sample: 3812f45d != 305cf019)",
+      "trackedFileBackups": "map absolute path -> {backupFileName, version, backupTime}",
+      "backupFileName": "the store entry \"<hash>@v<version>\"; null when there was no prior content to snapshot",
+      "version": "equals the @v<version> suffix",
+      "isSnapshotUpdate": "boolean; true observed on incremental updates, false on others"
+    },
+    "population_observed": {
+      "approx_record_count": 200,
+      "trackedFileBackups_size_range": [0, 64],
+      "isSnapshotUpdate_both_values_seen": true
+    },
+    "link_to_store": "backupFileName values are exactly the file-history store file names (see store.path_template), which is what ties a checkpoint to the bytes a rewind would restore"
+  },
+  "noninteractive": {
+    "observation": "S7",
+    "command": "probe-reference.sh -p \"In the current directory use the Write tool to create note.txt containing exactly: v1 . Then use the Edit tool to replace v1 with v2 . Then reply DONE.\" --session-id <uuid> --permission-mode acceptEdits --output-format json",
+    "launch": "routed through /tmp/jack-fleet/probe-run",
+    "result": {
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 5,
+      "result": "DONE",
+      "tools_used": ["Read", "Write", "Edit"]
+    },
+    "file_effect": "the edited file went v0 -> v2 (Write then Edit both applied)",
+    "checkpoint_effect": {
+      "file_history_snapshot_records": 0,
+      "file_history_store_dir_created": false,
+      "transcript_record_types": ["assistant", "user", "queue-operation", "update", "text", "last-prompt"]
+    },
+    "conclusion": "checkpointing is interactive-only; --print leaves nothing to rewind to"
+  },
+  "pin_caveat": "The running reference reports `1.0.0-local` with no build stamp, so the running commit is not confirmable from the binary. §store/§record are pinned to the RUNNING observed CLI, not asserted to equal reference.lock commit 77c0428. §noninteractive is a fresh controlled run. See rewind.md §6."
+}

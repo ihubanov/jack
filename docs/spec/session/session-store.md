@@ -202,7 +202,9 @@ Observed alongside the transcript under the config home:
 - `projects/<slug>/<session-id>/tool-results/<tool>-<epoch-ms>.txt` — large tool outputs spilled
   to disk (e.g. `mcp-sage-sage_backlog-<epoch-ms>.txt`).
 - `file-history/<session-id>/<file-hash>@vN` — per-session file-edit version history: each edited
-  file's successive contents, versioned `@v1`, `@v2`, …
+  file's successive contents, versioned `@v1`, `@v2`, …. The full format — the hash rule
+  (`sha256(path)[:16]`), the `file-history-snapshot` checkpoint record, and why it is
+  interactive-only — is pinned in `rewind.md`.
 - `projects/<slug>/memory/` — per-project memory directory (created even when empty on a fresh run).
 - `backups/.claude.json.backup.<epoch-ms>` — main-config backup (see `config-resolution.md` §5).
 
