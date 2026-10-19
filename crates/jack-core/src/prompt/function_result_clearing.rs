@@ -7,7 +7,9 @@
 //! (`docs/HARNESS_AGENT_PROMPTS.md` §2.12).
 //!
 //! It pairs with the closing summarize-tool-results reminder (P-19): this section is what makes
-//! clearing **safe** rather than lossy, so a session with clearing off renders neither.
+//! clearing **safe** rather than lossy. The reminder, though, is **always** present (§2.12 names it
+//! "always", not conditional) — turning clearing off drops **this** section only; the reminder
+//! remains.
 //!
 //! **Dynamic** — the clearing policy is a per-session configuration fact.
 

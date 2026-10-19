@@ -109,6 +109,7 @@ mod mcp_instructions;
 mod memory;
 mod output_style;
 mod scratchpad;
+mod summarize_reminder;
 
 /// A named, ordered section of the assembled prompt.
 pub struct Section {
@@ -167,7 +168,8 @@ pub fn registry() -> Vec<Section> {
         },
         // --- dynamic: per-session, below the cache boundary (P-02) -----------------------------
         // Order follows the spec's assembly (§1): # Session-specific guidance, then MEMORY, then
-        // # Environment, then the conditional tail sections P-14..P-18.
+        // # Environment, then the conditional tail sections P-14..P-18, then the always-on closing
+        // summarize reminder (P-19) last.
         Section {
             name: "session_guidance",
             side: Side::Dynamic,
@@ -207,6 +209,13 @@ pub fn registry() -> Vec<Section> {
             name: "function_result_clearing",
             side: Side::Dynamic,
             render: function_result_clearing::render,
+        },
+        // P-19: the closing reminder is ALWAYS present and always LAST (§2.12 "always, near the
+        // end"). Positioned below the boundary, so it is `Dynamic` even though its text is fixed.
+        Section {
+            name: "summarize_reminder",
+            side: Side::Dynamic,
+            render: summarize_reminder::render,
         },
     ]
 }
@@ -666,6 +675,17 @@ mod tests {
         apply_voice(&spec_fence(anchor))
     }
 
+    /// The document's fence with the two-column markdown list-nesting indent stripped — what a
+    /// reader sees as the text. §2.12's tail rows are nested under bullets, so their fences carry
+    /// that indent; it is not prompt text (the shipped reminder has none).
+    fn spec_fence_dedented(anchor: &str) -> String {
+        spec_fence(anchor)
+            .lines()
+            .map(|l| l.strip_prefix("  ").unwrap_or(l).to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// The static sections, in the spec's assembly order (§1), each anchored to its §2 fence.
     const ANCHORS: [(&str, &str); 8] = [
         ("§2.1", "### 2.1 "),
@@ -681,14 +701,14 @@ mod tests {
     /// THE GOLDEN TEST. The assembled bytes equal the operator's document **with the voice rename
     /// applied**: each §2 section is its fence byte-for-byte except the stand-ins, in the spec's
     /// assembly order (§1) — the eight static sections, then the §2.9 `# Session-specific guidance`
-    /// section, then the `# Environment` block. `want` is READ from the document, so the two can
-    /// never drift, and a section that stops tracking the document — or a stray section added to the
-    /// registry — is caught here.
+    /// section, then the `# Environment` block, then the always-on §2.12 summarize reminder (P-19).
+    /// `want` is READ from the document, so the two can never drift, and a section that stops
+    /// tracking the document — or a stray section added to the registry — is caught here.
     #[test]
     fn golden_assembled_prompt_bytes() {
         let got = assemble(&facts());
         let want = format!(
-            "{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\n{}\n\n{}",
             ANCHORS
                 .iter()
                 .map(|(_, anchor)| spec_fence_voiced(anchor))
@@ -696,11 +716,34 @@ mod tests {
                 .join("\n\n"),
             spec_fence_voiced("### 2.9 "),
             apply_voice(&environment(&facts())),
+            apply_voice(&spec_fence_dedented(
+                "- **summarize-tool-results reminder**"
+            )),
         );
         assert_eq!(
             got, want,
             "the assembled prompt drifted from docs/HARNESS_AGENT_PROMPTS.md"
         );
+    }
+
+    /// P-19 (§2.12, "always, near the end"): the summarize-tool-results reminder is carried by the
+    /// assembled prompt for **both** a bare session and a fully-populated one — it is not gated on
+    /// any feature — and it is the **last** thing in the prompt, byte-for-byte the document's fence
+    /// (de-indented).
+    #[test]
+    fn the_summarize_reminder_is_always_present_and_last() {
+        let fence = spec_fence_dedented("- **summarize-tool-results reminder**");
+        for facts in [facts(), Facts::default()] {
+            let got = assemble(&facts);
+            assert!(
+                got.contains(&fence),
+                "the always-on summarize reminder (P-19) is missing from:\n{got}"
+            );
+            assert!(
+                got.ends_with(&fence),
+                "the summarize reminder must be the LAST section (\"near the end\"):\n{got}"
+            );
+        }
     }
 
     /// Each section constant IS its fence, byte-for-byte — so a paraphrase (or an edit to the Rust
@@ -965,6 +1008,8 @@ mod tests {
             "## sage",
             "# Scratchpad Directory",
             "# Function Result Clearing",
+            // P-19 is always on and always last (§2.12 "always, near the end").
+            "When working with tool results",
         ];
         let mut last = 0usize;
         for marker in order {
