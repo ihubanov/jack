@@ -1,0 +1,17 @@
+[beast-sage] adaptive mid-turn recall ON (sparse when memory cold, aggressive when warm; disable: BEAST_SAGE_MIDTURN_RECALL=0)
+[beast-sage] capability telemetry + ratchet ON (fitness journal + start-higher/beat-baseline; report: beast-sage/hooks/telemetry-report.py; disable: BEAST_SAGE_TELEMETRY=0)
+[beast-sage] board curator ON — a Stop sub-agent reconciles the SAGE kanban with each turn (board: sage_backlog · disable: BEAST_SAGE_BOARD=0)
+[beast-sage] SAGE memory wired → http://127.0.0.1:8099 (ours, pid 95346) · dashboard: http://127.0.0.1:8099/ui/
+[beast-sage] 6 verification agent(s) on the MAIN model — cross-model judge OFF (unproven; enable: BEAST_SAGE_JUDGE=1 + BEAST_JUDGE_MODEL=…)
+[beast-sage] parallel agents ON — up to 5 distinct-identity worker(s) at once on the shared sage-team board (spawn beast-sage-worker-1..5 in parallel; cap: BEAST_SAGE_MAX_PARALLEL_AGENTS, 0=off)
+[beast-sage] enabled — effort=high, verification overlay + Stop gate + SAGE memory (disable: --no-beast-sage)
+[beast-sage] model thinking: off (off|on|subagents) — reasoning OFF by default (enable: BEAST_SAGE_THINK=on)
+[beast-sage] vision bridge OFF — decided by BEAST_SAGE_VISION_OFF=1. Images go to nvidia/DeepSeek-V4.1-Flash-NVFP4 as-is; if this endpoint refuses images, they are replaced with a 'vision is off' note from then on. To use the bridge, unset BEAST_SAGE_VISION_OFF.
+[recipe-wire] recall domain=beast-sage.v2.recipes rKeys=[confidence_floor,filter_note,hidden_by_confidence_floor,index_status,memories,recall_mode,semantic_degraded,total_count] memN=0 recall_mode=semantic_only semantic_degraded=false degraded_reason=
+[recipe-wire] recall domain=beast-sage.v2.tools rKeys=[confidence_floor,filter_note,hidden_by_confidence_floor,memories,recall_mode,semantic_degraded,total_count] memN=25 recall_mode=semantic_only semantic_degraded=false degraded_reason=
+2026-10-19T19:19:16.384Z [preload] key=main shortlist=12 judged=yes → none
+[recipe-wire] seed key=de0e3cb3-b4a9-4236-b224-712876846e4e imperativeLen=31 imperative="Reply with exactly the word: ok" recipeId=none ranked=25
+[recipe-wire] catalog: synced null
+2026-10-19T19:20:48.239Z [defer] key=main total=125 active=64 deferred=61 loaded=0
+2026-10-19T19:20:50.483Z [defer] key=main total=125 active=64 deferred=61 loaded=0
+[recipe-wire] record key=de0e3cb3-b4a9-4236-b224-712876846e4e — no tools used, no recipe
