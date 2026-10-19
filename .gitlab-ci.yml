@@ -594,7 +594,7 @@ m7-crown-jewels-selftest:
   image: rust:1-bookworm
   stage: lint
   rules:
-    - changes: ["conformance/gates/m7-crown-jewels/**/*", "crates/jack-beast/**/*", "crates/jack-hooks/**/*"]
+    - changes: ["conformance/gates/m7-crown-jewels/**/*", "crates/jack-sage/**/*", "crates/jack-hooks/**/*"]
   script:
     - bash conformance/gates/m7-crown-jewels/run.sh --self-test
 
