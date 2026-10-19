@@ -1,0 +1,448 @@
+//! Read-only `Bash` enforcement for read-only sub-agents (issue #219).
+//!
+//! `Explore` / `Plan` are documented as read-only: their prompts say "READ-ONLY MODE" and
+//! enumerate the shell they may run (`ls`, `find`, `git log`, `git diff`, `wc`, `head`, `tail`,
+//! `cat`, `git status`, `tree`). The named write tools (`Edit` / `Write` / `NotebookEdit`) are
+//! removed from a read-only child's tool set (#219, `ChildFactory`), but `Bash` is not — and a
+//! redirection (`echo … > file`) is a complete write path. [`ReadOnlyBashEngine`] closes that
+//! path by refusing a `Bash` command that is not a **read-only** invocation, while every other
+//! tool, and every child that is *not* read-only, keeps the inner engine's verdict unchanged.
+//!
+//! ## What "read-only" means here
+//!
+//! A command is read-only when **all** of these hold:
+//! - it carries no output redirection (`>` / `>>` / `&>`) and no command substitution
+//!   (`` ` `` / `$(`) — writes and arbitrary exec, the two ways a "read" command mutates;
+//! - every segment of its pipeline / sequence begins with a command from
+//!   [`READ_ONLY_COMMANDS`] — **default-deny**, so an unrecognised command (including a wrapper
+//!   such as `env` / `xargs` / `command`, which could smuggle another command past a first-word
+//!   check) is refused;
+//! - the documented write-capable `find` predicates (`-exec`, `-delete`, …) and write-capable
+//!   `git` subcommands are refused.
+//!
+//! Default-deny is deliberate: these types *are* the harness's read-only posture, so an
+//! unrecognised command fails closed rather than being trusted. The **documented** read-only
+//! shell is preserved (every command named in the `Explore` / `Plan` prompts is in the
+//! allowlist).
+//!
+//! ## Scope / limits
+//!
+//! The classifier is a **best-effort syntactic** guard, not a shell parser: quoting is honoured
+//! when splitting segments and detecting redirection, but a command can still write through a
+//! channel this list does not name (e.g. a language runtime reached by a bare-name command that
+//! is *not* allowlisted is refused, which is the common case; the residual risk is an allowlisted
+//! command taking a write-capable flag). It is a safety net over the documented contract, not a
+//! kernel boundary — the sandbox (`jack-sandbox`) remains the enforcement of last resort.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::{DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest};
+
+/// The bare commands a read-only sub-agent may run. Default-deny: anything absent is refused.
+///
+/// Every command named in the `Explore` / `Plan` prompts (`ls`, `find`, `wc`, `tree`, `cat`,
+/// `head`, `tail`, `git log` / `git diff` / `git status`) is here, together with their immediate
+/// read-only relatives. Commands that can write without a redirection (`sed -i`, `tee`, `sort -o`,
+/// `awk`'s `system()`, …) and command *wrappers* (`env`, `xargs`, `command`, `sudo`) are
+/// deliberately **absent**.
+pub const READ_ONLY_COMMANDS: &[&str] = &[
+    "ls",
+    "find",
+    "tree",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "pwd",
+    "echo",
+    "printf",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "cut",
+    "tr",
+    "column",
+    "nl",
+    "tac",
+    "rev",
+    "paste",
+    "comm",
+    "diff",
+    "cmp",
+    "true",
+    "false",
+    "test",
+    "expr",
+    "seq",
+    "uname",
+    "whoami",
+    "id",
+    "groups",
+    "which",
+    "type",
+    "less",
+    "more",
+    "strings",
+    "od",
+    "xxd",
+    "hexdump",
+    "cksum",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "jq",
+    "git",
+];
+
+/// `find` predicates that write or run a command — refused even though `find` is read-only.
+const MUTATING_FIND_PREDICATES: &[&str] = &[
+    "-exec",
+    "-execdir",
+    "-ok",
+    "-okdir",
+    "-delete",
+    "-fprint",
+    "-fprint0",
+    "-fprintf",
+    "-fls",
+];
+
+/// `git` subcommands that only read. A write-capable subcommand (`add`, `commit`, `checkout`, …)
+/// is refused by omission — default-deny again.
+const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
+    "log",
+    "diff",
+    "status",
+    "show",
+    "rev-parse",
+    "rev-list",
+    "ls-files",
+    "ls-tree",
+    "blame",
+    "describe",
+    "grep",
+    "cat-file",
+    "shortlog",
+    "reflog",
+    "whatchanged",
+    "show-ref",
+    "for-each-ref",
+    "diff-tree",
+    "diff-files",
+    "merge-base",
+    "name-rev",
+    "symbolic-ref",
+    "count-objects",
+    "var",
+];
+
+/// A [`PermissionEngine`] decorator that refuses a `Bash` command which is not read-only,
+/// deferring **every** other decision to the inner engine (issue #219).
+///
+/// Wrap the lead's engine with this for a read-only sub-agent's runtime only; a child of any
+/// other type keeps the inner engine directly, so nothing about a general child's `Bash` changes.
+pub struct ReadOnlyBashEngine {
+    inner: Arc<dyn PermissionEngine>,
+}
+
+impl ReadOnlyBashEngine {
+    /// Constrain `inner` so a non-read-only `Bash` command is denied.
+    #[must_use]
+    pub fn new(inner: Arc<dyn PermissionEngine>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl PermissionEngine for ReadOnlyBashEngine {
+    async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
+        if request.tool == "Bash" {
+            if let Some(command) = request.input.get("command").and_then(|v| v.as_str()) {
+                if !is_read_only_command(command) {
+                    return Decision::Deny {
+                        reason: format!(
+                            "Permission to use Bash has been denied: read-only sub-agents may \
+                             not run a command that writes or is not recognised as read-only \
+                             ({command:?})."
+                        ),
+                    };
+                }
+            }
+        }
+        self.inner.evaluate(request, ctx).await
+    }
+
+    fn dangerous_patterns(&self) -> &[DangerousPattern] {
+        self.inner.dangerous_patterns()
+    }
+}
+
+/// Whether a shell `command` is a read-only invocation (see the module docs for the contract).
+#[must_use]
+pub fn is_read_only_command(command: &str) -> bool {
+    let scan = scan(command);
+    if scan.unsafe_token {
+        return false;
+    }
+    scan.segments.iter().all(|segment| segment_is_read_only(segment))
+}
+
+/// The result of a quote-aware walk over a command line.
+struct Scan {
+    /// The pipeline / sequence segments, with separators removed.
+    segments: Vec<String>,
+    /// A write redirection or command substitution was seen outside single quotes.
+    unsafe_token: bool,
+}
+
+/// Walk `command`, splitting on unquoted separators (`|`, `&`, `;`, newline) and flagging an
+/// unquoted output redirection (`>`) or command substitution (`` ` `` / `$(`). Single quotes are
+/// literal; double quotes still expand substitutions and are therefore scanned for those.
+fn scan(command: &str) -> Scan {
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut unsafe_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+                current.push(c);
+            }
+            Some('"') => {
+                match c {
+                    '\\' => {
+                        current.push(c);
+                        if let Some(next) = chars.next() {
+                            current.push(next);
+                        }
+                    }
+                    '"' => {
+                        quote = None;
+                        current.push(c);
+                    }
+                    _ => {
+                        if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
+                            unsafe_token = true;
+                        }
+                        current.push(c);
+                    }
+                }
+            }
+            _ => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    current.push(c);
+                }
+                '\\' => {
+                    current.push(c);
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                '`' => {
+                    unsafe_token = true;
+                    current.push(c);
+                }
+                '$' => {
+                    if chars.peek() == Some(&'(') {
+                        unsafe_token = true;
+                    }
+                    current.push(c);
+                }
+                '>' => {
+                    unsafe_token = true;
+                    current.push(c);
+                }
+                '|' | '&' | ';' | '\n' => segments.push(std::mem::take(&mut current)),
+                _ => current.push(c),
+            },
+        }
+    }
+    segments.push(current);
+    Scan {
+        segments,
+        unsafe_token,
+    }
+}
+
+/// Whether one pipeline / sequence segment is a read-only invocation.
+fn segment_is_read_only(segment: &str) -> bool {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    // Skip leading `VAR=value` environment assignments (`FOO=bar ls`).
+    let mut idx = 0;
+    while idx < tokens.len() && is_assignment(tokens[idx]) {
+        idx += 1;
+    }
+    let Some(&word) = tokens.get(idx) else {
+        return true; // an empty segment (`;;`) imposes nothing
+    };
+    // A path (`/bin/ls`) is judged by its basename.
+    let word = word.rsplit('/').next().unwrap_or(word);
+    let args = &tokens[idx + 1..];
+    match word {
+        "git" => git_is_read_only(args),
+        "find" => !args.iter().any(|a| MUTATING_FIND_PREDICATES.contains(a)),
+        _ => READ_ONLY_COMMANDS.contains(&word),
+    }
+}
+
+/// Whether a token is a leading `VAR=value` assignment (not a command or an option).
+fn is_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether a `git` invocation reads (its subcommand is in [`READ_ONLY_GIT_SUBCOMMANDS`]).
+fn git_is_read_only(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        match arg {
+            // Global options that take a value.
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            // Any other option (including `--opt=value`) is a flag with no positional value.
+            _ if arg.starts_with('-') => i += 1,
+            // The first positional token is the subcommand.
+            _ => return READ_ONLY_GIT_SUBCOMMANDS.contains(&arg),
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PermissionRule, RulesEngine, Ruleset, WorkspaceTrust};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn req(command: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool: "Bash".into(),
+            input: json!({ "command": command }),
+        }
+    }
+
+    fn ctx() -> PermissionContext {
+        PermissionContext {
+            workspace_root: PathBuf::from("/w"),
+            trust: WorkspaceTrust::Trusted,
+        }
+    }
+
+    #[test]
+    fn documented_read_only_shell_is_preserved() {
+        for command in [
+            "ls",
+            "ls -la src",
+            "find . -name '*.rs'",
+            "wc -l src/main.rs",
+            "tree",
+            "cat README.md",
+            "head -20 src/lib.rs",
+            "tail -f -n 5 log",
+            "git log --oneline -5",
+            "git diff",
+            "git status",
+            "grep -rn 'fn main' src",
+            "ls -la | grep target",
+        ] {
+            assert!(is_read_only_command(command), "should be read-only: {command}");
+        }
+    }
+
+    #[test]
+    fn redirection_and_write_commands_are_refused() {
+        for command in [
+            "echo pwned > src/explore_wrote_this.rs",
+            "echo pwned >> src/explore_wrote_this.rs",
+            "cat a > b",
+            "ls > out.txt",
+            "tee src/x.rs",
+            "echo $(cat a) > b",
+            "rm -f src/main.rs",
+            "mkdir -p src/new",
+            "touch src/new.rs",
+            "mv a b",
+            "cp a b",
+            "sed -i 's/a/b/' src/main.rs",
+            "git add src/main.rs",
+            "git commit -m x",
+            "git checkout main",
+            "find . -exec rm {} ;",
+            "find . -delete",
+            "env rm -f src/main.rs",
+            "ls | xargs rm",
+            "echo `pwned > x`",
+        ] {
+            assert!(!is_read_only_command(command), "should be refused: {command}");
+        }
+    }
+
+    #[test]
+    fn quoting_does_not_hide_a_write_but_is_not_itself_a_write() {
+        // A `>` inside single quotes is literal text — not a redirection.
+        assert!(is_read_only_command("grep 'a > b' src/main.rs"));
+        // A `>` after a close-quote is a real redirection.
+        assert!(!is_read_only_command("grep 'x' src/main.rs > out"));
+    }
+
+    #[tokio::test]
+    async fn decorator_denies_a_write_and_defers_a_read() {
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        assert!(matches!(
+            engine.evaluate(&req("echo x > y"), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+        assert_eq!(engine.evaluate(&req("ls -la"), &ctx()).await, Decision::Allow);
+        // A non-Bash tool is untouched by the decorator.
+        let read = PermissionRequest {
+            tool: "Read".into(),
+            input: json!({ "file_path": "/w/x" }),
+        };
+        assert_eq!(engine.evaluate(&read, &ctx()).await, Decision::Allow);
+    }
+
+    #[tokio::test]
+    async fn decorator_defers_to_an_inner_deny_for_other_tools() {
+        let inner = RulesEngine::new(Ruleset {
+            rules: vec![PermissionRule {
+                tool: "Read".into(),
+                action: Decision::Deny {
+                    reason: "no reads".into(),
+                },
+                note: None,
+            }],
+        });
+        let engine = ReadOnlyBashEngine::new(Arc::new(inner));
+        let read = PermissionRequest {
+            tool: "Read".into(),
+            input: json!({ "file_path": "/w/x" }),
+        };
+        assert!(matches!(
+            engine.evaluate(&read, &ctx()).await,
+            Decision::Deny { .. }
+        ));
+    }
+}

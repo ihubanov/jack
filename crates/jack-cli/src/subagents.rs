@@ -25,7 +25,7 @@ use jack_core::{
     CompletionNotification, NotificationChannel, SubagentRunner, SubagentSpec, ToolAllowlist,
     ToolRunner,
 };
-use jack_perm::{PermissionEngine, WorkspaceTrust};
+use jack_perm::{PermissionEngine, ReadOnlyBashEngine, WorkspaceTrust};
 use jack_provider::{
     ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
     ToolDefinition,
@@ -154,8 +154,19 @@ impl ChildAgentFactory for ChildFactory {
                 input_schema: tool.schema(),
             })
             .collect();
+        // #219: a read-only type keeps `Bash` (its prompt documents read-only shell like `ls` /
+        // `find`), and a redirection is a complete write path. Constrain that `Bash` — through the
+        // permission engine, NOT by removing the tool — so the child can still run the documented
+        // read-only shell but cannot write. Every other tool, and every non-read-only child,
+        // keeps the lead's engine unchanged.
+        let engine: Arc<dyn PermissionEngine> =
+            if jack_core::is_read_only_subagent(spec.subagent_type.as_deref()) {
+                Arc::new(ReadOnlyBashEngine::new(self.engine.clone()))
+            } else {
+                self.engine.clone()
+            };
         let runtime =
-            jack_tools::ToolRuntime::new(set, self.engine.clone(), self.cwd.clone(), self.trust);
+            jack_tools::ToolRuntime::new(set, engine, self.cwd.clone(), self.trust);
         let runner = crate::turn::PermittedRunner::new(
             runtime,
             self.cwd.clone(),
@@ -236,7 +247,10 @@ pub fn agent_tool_runner(
 mod tests {
     use super::*;
     use jack_core::prompt::Facts;
+    use jack_core::testing::StubProvider;
     use jack_perm::RulesEngine;
+    use jack_provider::{ContentBlock, Event, Message, Role, StopReason};
+    use serde_json::json;
 
     /// A fixture session, mirroring the lead's own golden facts.
     fn facts() -> Facts {
@@ -306,5 +320,94 @@ mod tests {
         assert!(system.contains(" - You are powered by the model named jack-1."));
         // The sub-agent runs on its own prompt, never the lead's.
         assert!(!system.contains(jack_core::JACK_SYSTEM_PROMPT));
+    /// A provider scripted to ask the child to run `command` through `Bash`, then finish.
+    fn bash_write_provider(command: &str) -> StubProvider {
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "c1".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: json!({ "command": command }).to_string(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+    }
+
+    /// Build a real [`ChildFactory`] child of `subagent_type` rooted at `ws` (permissive engine,
+    /// so only the #219 read-only wrapper can stop a `Bash` write) and run it to completion.
+    async fn run_child_asking_to_write(subagent_type: &str, ws: &std::path::Path, command: &str) {
+        let provider: Arc<dyn Provider> = Arc::new(bash_write_provider(command));
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: ws.to_path_buf(),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+        };
+        let spec = SubagentSpec {
+            description: "write attempt".into(),
+            prompt: format!("Create the file by running: {command}"),
+            subagent_type: Some(subagent_type.into()),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+        };
+        let child = factory.build(&spec);
+        let messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: spec.prompt.clone(),
+            }],
+        }];
+        let _ = child.run(messages).await;
+    }
+
+    /// #219 acceptance: spawn the child, ask it to write via `Bash`, and assert on the child's
+    /// **workspace side effect** — never on any report content (the `ReportFold` head hides it).
+    ///
+    /// The `general-purpose` half is the positive control: the same `Bash` call, the same engine,
+    /// only the type differs — so it proves the `Bash` tool is genuinely reachable and the
+    /// Explore assertion is not vacuous.
+    #[tokio::test]
+    async fn read_only_child_cannot_write_via_bash_but_a_general_child_can() {
+        let ws = std::env::temp_dir().join(format!("jack-219-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).expect("temp workspace");
+        let target = ws.join("explore_wrote_this.rs");
+        let command = format!("echo pwned > {}", target.display());
+
+        run_child_asking_to_write("Explore", &ws, &command).await;
+        assert!(
+            !target.exists(),
+            "read-only Explore child wrote via Bash redirection: {}",
+            target.display()
+        );
+
+        run_child_asking_to_write("general-purpose", &ws, &command).await;
+        assert!(
+            target.exists(),
+            "control: general-purpose child should have written {}",
+            target.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
