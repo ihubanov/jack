@@ -8,11 +8,11 @@ operator's correction of the same day):
 > *"the main agent must stay **free** for uninterrupted communication with the user while at the same
 > time **orchestrating the team of agents in the background** to fulfil the user's requests."*
 
-This is a **product** property of Jack, not dev tooling, and it is absent from the plan:
-`JACK_REWRITE_PLAN.md:142` carries one row for the *primitives*, not the property.
+This is a **product** property of Jack, not dev tooling, and the project plan carries only one row
+for the *primitives*, not the property.
 
 **This page is written as Jack's own orchestration layer on Jack's own primitives.** It references
-no vendor and no external project, and cites no external source. Jack has already reimplemented the
+no vendor and no external project, and cites no external source. Jack already implements the
 swarm primitives clean-room (`crates/jack-core/src/team.rs`, `agents.rs`, `jack-peer`); what this
 page specifies is the **layer built on them** that produces the free-lead property. Behavioural
 design inputs informed *what* the layer must do; they are not a port target and appear nowhere here.
@@ -152,7 +152,7 @@ spawn ──▶ run turn(s) ──▶ idle ──▶ (reap / terminal) ──▶
 
 ## 7. The nine load-bearing invariants (Jack's behaviour), with the symptom of each violation
 
-Each breaks **silently** if reimplemented loosely. An invariant with no stated symptom cannot be
+Each breaks **silently** if rebuilt loosely. An invariant with no stated symptom cannot be
 tested, so each row carries the **observable symptom** of its violation.
 
 | # | Invariant | Failure if done loosely | **Observable symptom of the violation** |

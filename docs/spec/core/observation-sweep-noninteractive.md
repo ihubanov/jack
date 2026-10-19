@@ -5,7 +5,7 @@
 `1.0.0-local+g77c04285d.dirty.20261005 (Claude Code)` (see *§5 Revision* for the date-suffix note).
 **Oracle:** the entrypoint `node dist/cli.mjs …`, executed directly — **not** the `run.sh`
 launcher. Every row below is an **execution** of the running reference; no reference source was
-read (`JACK_REWRITE_PLAN.md` §2).
+read (the project's clean-room methodology).
 
 > **Scope.** This page is the **non-interactive** half of the surface sweep. The rendered-frame /
 > TUI half is `jack-tools`'s; the two halves share ONE table (format proposed in *§4*).
@@ -220,7 +220,7 @@ The numeric fold stays in `conformance/surface-gaps.txt` (declared) + `ops/surfa
 
 > **Artifact note.** No **current** Jack artifact was handy *when this table was first written*:
 > the newest local build (`target-core*/debug/jack`) was **stale** — `jack 0.1.0`, no subcommands,
-> and the pre-#146 `Jack, a fork of Claude Code` banner. The `jack behaviour` column is therefore
+> and the pre-#146 banner that named the vendor. The `jack behaviour` column is therefore
 > taken from the **declared ledger** (`conformance/surface-gaps.txt`) and marked `artifact needed`
 > where the binary's behaviour (not its presence) is the claim.
 >

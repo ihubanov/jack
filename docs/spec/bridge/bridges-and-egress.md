@@ -107,7 +107,7 @@ ON (§5).
 > Consolidated from `docs/spec/tools/webfetch.md` (§2–§5); the egress guard is exercised through the
 > `WebFetch` tool.
 
-The fork does **not** refuse *all* egress. It **refuses a denylist** and fetches other hosts
+The reference does **not** refuse *all* egress. It **refuses a denylist** and fetches other hosts
 normally. For `anthropic.com` / `statsig` / `sentry`:
 
 ```

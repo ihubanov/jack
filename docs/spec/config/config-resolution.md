@@ -223,6 +223,6 @@ is pinned in the CLI-surface spec; the override effect is not separately probed 
 - **`--settings` / `--setting-sources` interaction** with the four layers — not probed.
 - **`settings.json` schema** (which keys exist, their merge semantics) — a separate spec.
 - **`~/.claude.json` vs `<config-home>/.claude.json`** — only the config-home file was observed;
-  whether the fork also reads an upstream `~/.claude.json` is not established.
+  whether the reference also reads an upstream `~/.claude.json` is not established.
 - **`.env.profile` contents / bare-`.env` avoidance** (§7) — not reproduced.
 - **XDG full surface** — only `~/.cache/claude-cli-nodejs` and `~/.local/share` were observed.
