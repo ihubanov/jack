@@ -51,6 +51,7 @@
 #![deny(missing_docs)]
 
 pub mod debug;
+pub mod done;
 pub mod embed;
 pub mod hybrid;
 pub mod judge;
@@ -62,6 +63,7 @@ pub mod virtualize;
 pub use debug::{
     emit, fold_line, recalled_line, sink, sink_from, sufficiency_line, thread_line, truthy, TAG,
 };
+pub use done::{append_done, restore_done, DoneLog, DoneRecord, DONE_FILE_NAME, DONE_TEXT_CAP};
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use judge::{
