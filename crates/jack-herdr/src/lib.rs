@@ -28,7 +28,7 @@
 //!
 //! ## Not reproduced (spec §9)
 //!
-//! The reference **producer** is not reproduced (a claude-local run created no stream socket); the
+//! The upstream **producer** is not reproduced (an upstream run created no stream socket); the
 //! wire is pinned from herdr-web + captured frames. The HITL timeout (`by:"timeout"`) and the
 //! `error` frame are **spec-only** (not exercised) — modeled to the spec, marked here, not inferred.
 

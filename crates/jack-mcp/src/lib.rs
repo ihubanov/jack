@@ -51,9 +51,9 @@ pub const PROTOCOL_VERSION: &str = "2025-11-25";
 
 /// The client name Jack identifies itself as in `initialize` (§2).
 ///
-/// **Design, not observed:** the reference sends `claude-code`; Jack's own client-info branding
-/// is a decision (the spec leaves it to the Architect). The **protocolVersion**, the capability
-/// set, the ids, and the list order are the observed parts and are reproduced as such.
+/// **Design, not observed:** the upstream tool sends its own product name; Jack's own client-info
+/// branding is a decision (the spec leaves it to the Architect). The **protocolVersion**, the
+/// capability set, the ids, and the list order are the observed parts and are reproduced as such.
 pub const CLIENT_NAME: &str = "jack";
 
 /// The tool-name prefix for an MCP tool bridged to the model: `mcp__<server>__<tool>` (§5).

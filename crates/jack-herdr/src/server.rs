@@ -14,7 +14,7 @@
 //!
 //! ## Not reproduced (spec §9)
 //!
-//! The reference producer is not reproduced (a claude-local run served nothing); this is built to
+//! The upstream producer is not reproduced (an upstream run served nothing); this is built to
 //! herdr-web's spec + captured frames. The HITL timeout and the `error` frame remain spec-only.
 //!
 //! ## Socket path
