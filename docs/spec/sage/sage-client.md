@@ -8,7 +8,7 @@ surface, its request schemas and its actual responses — plus the launcher bann
 
 > Clean-room. The beast/SAGE **client only exists at runtime**, inside a wired session; every claim
 > here is from RUNNING it (invoking the tools and reading the responses), never from the reference
-> source tree. Companion: `docs/spec/beast/beast-sage-bridges.md` (#11 — the *bridges*: banner,
+> source tree. Companion: `docs/spec/sage/sage-bridges.md` (#11 — the *bridges*: banner,
 > toggles, PDF/vision). This page pins the **client contract** `jack-beast` (#93) must reproduce.
 
 ---
