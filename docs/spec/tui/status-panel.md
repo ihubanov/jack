@@ -3,7 +3,7 @@
 **Area:** `area::tui` · **Issue:** #134 (slash dispatch)
 **Status:** M-observation — **PARTIAL**: the panel's *content* is observed; a full cell-exact grid
 was not retained (see §4).
-**Reference under test:** `claude-local` @ `77c0428` (`dist/cli.mjs`, run interactively)
+**Observed build:** the CLI @ `77c0428` (`dist/cli.mjs`, run interactively)
 **Oracle:** the phase-1 PTY enumeration (pyte grids, 120×40), output `ref_enum2.out` §`slash-status`.
 
 > Clean-room reference material. Every claim is an **observation** of the running binary; no
@@ -58,7 +58,7 @@ right now** — reference launches are suspended (a launch was observed to activ
 ## 5. Jack design (NOT an observation — stated separately)
 Whether Jack ships a `/status` panel, and which of these rows it shows, is a **product call** —
 **AWAITING OPERATOR**, and it is on the same footing as the day-one command set in
-`docs/spec/tui/slash-commands.md` §6. This page is only the observation of what the reference shows.
+`docs/spec/tui/slash-commands.md` §6. This page is only the observation of what the observed CLI shows.
 
 ## 6. Non-coverage
 Does not establish the `Config`/`Usage` tabs, the tab-switch key, the panel's exact layout, or the

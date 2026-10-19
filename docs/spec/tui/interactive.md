@@ -1,8 +1,8 @@
 # Spec: Interactive TUI (M5 grading target) — PTY capture
 
 **Area:** `area::tui` · **Issue:** #72 · **Status:** M5 observation
-**Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the reference CLI run **interactively under a pseudo-terminal** via
+**Observed build:** the CLI @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
+**Oracle:** the observed CLI CLI run **interactively under a pseudo-terminal** via
 `conformance/tools/capture_tui.py`, which captures the raw ANSI stream and writes a
 **stripped-text** rendering. This closes the §7 gap flagged in `tui/stream-json.md`
 ("interactive — not reproduced; needs a PTY-driven capture harness").
@@ -28,7 +28,7 @@ than inferred.
 
 ## 2. First-run onboarding *(observed)*
 
-With a fresh config home (no `hasCompletedOnboarding`), the reference shows an onboarding screen.
+With a fresh config home (no `hasCompletedOnboarding`), the observed CLI shows an onboarding screen.
 Stripped text (spacing collapsed by the renderer):
 
 ```

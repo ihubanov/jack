@@ -2,7 +2,7 @@
 
 **Area:** `area::tui` · **Issue:** #202 · **Status:** M-observation (observed; implementation is
 jack-tui + jack-tools under #202)
-**Reference under test:** `claude-local` @ `77c0428` (`dist/cli.mjs`, run interactively)
+**Observed build:** the CLI @ `77c0428` (`dist/cli.mjs`, run interactively)
 **Oracle:** the PTY harness `conformance/tools/capture_tui.py` (120×40, pyte cell-exact frames), run
 in an **untrusted** directory. Fixture: `conformance/fixtures/tui/pty/workspace-trust.txt`.
 
@@ -12,9 +12,9 @@ in an **untrusted** directory. Fixture: `conformance/fixtures/tui/pty/workspace-
 
 ---
 
-## 1. What the reference renders (observed)
+## 1. What the observed CLI renders (observed)
 
-Run in a directory it has not seen, **after** onboarding (theme chosen), the reference shows a framed,
+Run in a directory it has not seen, **after** onboarding (theme chosen), the observed CLI shows a framed,
 centred overlay — captured verbatim:
 
 ```
@@ -69,13 +69,13 @@ keypress left the selection on option 1), whether **↑ wraps**, and the exact e
 ## 2. How this differs from the other two frames
 `pty/onboarding.txt` (the theme picker) and this dialog are the **same shape**: a framed, centred,
 **numbered** selector with a `❯` chevron, answered with **Enter**. They differ in content, not in
-mechanism — the reference asks **pre-session** questions through one framed-selector pattern.
+mechanism — the observed CLI asks **pre-session** questions through one framed-selector pattern.
 
 ---
 
 ## 3. Jack design (NOT an observation — stated separately)
 
-This is Jack's intent under #202; it is **not** evidence about the reference:
+This is Jack's intent under #202; it is **not** evidence about the observed CLI:
 
 - Jack should render the trust question with the **same dialog component** as the permission
   prompt (`crates/jack-tui/src/permission_dialog.rs`), not the bare `read_line` teletype prompt it
@@ -83,16 +83,16 @@ This is Jack's intent under #202; it is **not** evidence about the reference:
   came from observation in #75.
 - **Why it is a `read_line` today:** Jack resolves trust at `main.rs:447`, while
   `interactive::run_interactive` is at `:504` — **the TUI does not exist yet** when the question is
-  asked. The reference evidently has no such problem. **Reordering that is jack-tui + jack-tools work
+  asked. The observed CLI evidently has no such problem. **Reordering that is jack-tui + jack-tools work
   under #202, not this page's.**
 - **#188 behaviour is unchanged:** non-interactive still **FAILS** rather than hanging; the refusal
   stays **loud and named**; first run defaults to **not trusted**; there is **no bypass**. This page
-  observes the reference's *dialog*; it does not alter #188's resolution rules.
+  observes the observed CLI's *dialog*; it does not alter #188's resolution rules.
 
 ---
 
 ## 4. Non-coverage
-Observes the reference's trust **dialog** (framing, wording, options, default, three keys). It does
+Observes the observed CLI's trust **dialog** (framing, wording, options, default, three keys). It does
 **not** establish the unobserved keys (§1.2), the exact ANSI styling/colour, the `Security guide`
-affordance, or how the reference persists the answer. It does not change #188, and it does not decide
+affordance, or how the observed CLI persists the answer. It does not change #188, and it does not decide
 Jack's reordering.

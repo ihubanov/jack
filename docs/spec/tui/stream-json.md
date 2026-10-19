@@ -1,8 +1,8 @@
 # Spec: `--output-format stream-json` payload shape
 
 **Area:** `area::tui` · **Issue:** #20 · **Status:** M0 observation
-**Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the sanctioned probe `tasks/probe-reference.sh` — it **executes** the reference
+**Observed build:** the CLI @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
+**Oracle:** the sanctioned probe `tasks/probe-reference.sh` — it **executes** the observed CLI
 `run.sh` (the clean-room behavioral oracle). Parser diagnostics are additionally captured by
 executing the entrypoint directly (`node dist/cli.mjs …`), per `core/cli-surface.md` §7.
 
@@ -108,14 +108,14 @@ form). `plugins` entries carry `name`/`path`/`source`. `messaging_socket_path` w
 non-`--bare` run and `null` in `--bare`.
 
 **INTENTIONAL DIVERGENCE — the version key (#153 class 5, operator ruling 2026-10-13).** The
-reference's OBSERVED key is `claude_code_version` (value `1.0.0-local+g77c04285d.20261004`); Jack
+the observed CLI's OBSERVED key is `claude_code_version` (value `1.0.0-local+g77c04285d.20261004`); Jack
 emits the key **`jack_code_version`** (value `jack <version>`, already Jack-stamped — only the key
 was vendored). The observed reference key/value is retained in the capture
 `conformance/fixtures/tui/stream-json.jsonl` (evidence); this page pins Jack's emitted spelling.
-A consumer still parsing the reference's `claude_code_version` field will see **no such key** in
+A consumer still parsing the observed CLI's `claude_code_version` field will see **no such key** in
 Jack's stream-JSON and must read `jack_code_version`.
 
-**Absent vs empty — Jack's deliberate divergence (#155.2).** The reference always emits arrays.
+**Absent vs empty — Jack's deliberate divergence (#155.2).** The observed CLI always emits arrays.
 Jack emits **`null`** for a capability that is **absent / not implemented**, and **`[]`** for one
 that is **present but empty** (configured, nothing in it). The six capability lists (`tools`,
 `mcp_servers`, `slash_commands`, `agents`, `skills`, `plugins`) are `Option` in `SessionInit`:
@@ -139,7 +139,7 @@ the subsystem", never as "empty".** Key names and order are unchanged (a `null` 
  "uuid":"<uuid>"}
 ```
 
-The assistant content is an Anthropic-style **content-block array** (`{"type":"text","text":…}`).
+The assistant content is a provider-style **content-block array** (`{"type":"text","text":…}`).
 `stop_reason` inside `message` was `null` while the enclosing `result.stop_reason` was `"end_turn"`.
 
 ### 4.3 `result` (subtype `success`)
@@ -198,7 +198,7 @@ is emitted **`null`** and `modelUsage` is **omitted**, because Jack has no prici
 (plan §7 M1). Tool-lifecycle frames were not pinned by M0 (§7 below) and are folded into the
 assistant/result frames rather than invented.
 
-**Conformance status:** the reference fixtures here remain `pending` until the `-p` CLI path
+**Conformance status:** the observed CLI fixtures here remain `pending` until the `-p` CLI path
 (#28/#29/#33, jack-core) drives this renderer end-to-end; the emit shape is covered meanwhile by
 `crates/jack-tui` unit tests (`stream_json_emits_vocabulary`).
 
@@ -214,7 +214,7 @@ headless renderer must satisfy, which is a different thing.
   line on stderr and empty stdout (§1); the launcher path likewise exits `1` (stderr suppressed).
   (An earlier note here called it "undetermined": the first probe left stdin open, so the process
   did not exit promptly and a local `timeout` cut it — with stdin closed the exit is clean.)
-- **Interactive TUI rendering (no `-p`).** Running the reference with no args starts an
+- **Interactive TUI rendering (no `-p`).** Running the observed CLI with no args starts an
   interactive session (`core/cli-surface.md` §1) but renders to a **TTY**; without a terminal
   attached there is no observable frame output. Interactive rendering (streaming render, diffs,
   permission dialogs, status line, keybindings) is **not reproduced (undetermined by observation

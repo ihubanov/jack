@@ -1,7 +1,7 @@
 # Spec: Slash-command dispatch (the `/` menu)
 
 **Area:** `area::tui` · **Issue:** #134 (the slash-dispatch gap) · **Status:** M-observation
-**Reference under test:** `claude-local` @ `77c0428` (`dist/cli.mjs`, run interactively)
+**Observed build:** the CLI @ `77c0428` (`dist/cli.mjs`, run interactively)
 **Oracle:** the PTY harness `conformance/tools/capture_tui.py` (pyte cell-exact grids, 120×40).
 Fixtures: `conformance/fixtures/tui/pty/20261014-05-slash-*.txt`, `…-06-slash-help.txt`.
 
@@ -67,7 +67,7 @@ highlighted, Enter opened the **MCP-server manager** — the command ran, it was
 ## 4. The status-line surface (observed)
 
 `/effort` is **surfaced in the status line**, right of the shortcut hint, on every frame:
-`● high · /effort`. That is the reference advertising a slash command as the way to change the
+`● high · /effort`. That is the observed CLI advertising a slash command as the way to change the
 value next to it.
 
 **Observation:** every `20261014-0*-*.txt` frame; e.g. `20261014-01-composer-at-rest.txt`.
@@ -91,8 +91,8 @@ composer still reads `❯ /` and the menu is gone (the status row drops the menu
 ```
 
 and returns to the composer (`? for shortcuts`) — it **does not exit** and is **not sent to the
-model**. So the reference does **not** treat an unmatched `/name` as text. (Contrast: a **`//zzz`**
-— a doubled slash — *is* sent to the model as a turn; the reference uses `//` as the escape for a
+model**. So the observed CLI does **not** treat an unmatched `/name` as text. (Contrast: a **`//zzz`**
+— a doubled slash — *is* sent to the model as a turn; the observed CLI uses `//` as the escape for a
 literal leading slash. Both observed.)
 
 **Observation:** fixture `tui/pty/20261014-08-slash-unknown-skill.txt` (the `/zzz` frames; the
@@ -110,9 +110,9 @@ The bar is the operator's first minute and a **capture-backed** reason, never ta
 | command | why it is on the list | evidence |
 |---|---|---|
 | **`/help`** | the operator's own stated first-minute command | operator; **no capture yet** — §5 |
-| **`/effort`** | the operator's own; and the reference **surfaces it in the status line** beside the value it changes | §4 (`20261014-01-…`) |
+| **`/effort`** | the operator's own; and the observed CLI **surfaces it in the status line** beside the value it changes | §4 (`20261014-01-…`) |
 
-**Nothing else is on the list.** The reference's menu *lists* many commands (`/init`, `/mcp`,
+**Nothing else is on the list.** The observed CLI's menu *lists* many commands (`/init`, `/mcp`,
 `/model`, `/memory`, `/mobile`, `/plugin`, `/peers`, `/add-dir`, `/takeover`, `/ntfy-notify`,
 `/update-config`) — but **listing a command is not a reason Jack must have it on day one.** Each
 would need a capture showing it is needed, and none is cited here. Adding one is a **product call**:

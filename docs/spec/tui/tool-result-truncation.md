@@ -1,8 +1,8 @@
 # Spec: tool-result truncation in the transcript
 
 **Area:** `area::tui` · **Issue:** #199 · **Status:** M-observation (one axis observed, one Jack bug)
-**Reference under test:** `claude-local` @ `77c0428` (`dist/cli.mjs`, run directly)
-**Oracle:** a reference `-p` turn driven through `conformance/tools/wire_capture_proxy.py` (8890 →
+**Observed build:** the CLI @ `77c0428` (`dist/cli.mjs`, run directly)
+**Oracle:** an observed `-p` turn driven through `conformance/tools/wire_capture_proxy.py` (8890 →
 the local gateway); the model-facing `tool_result` is read from the NEXT request's `messages`.
 Fixture: `conformance/fixtures/tui/199-tool-result-truncation.json`.
 
@@ -11,9 +11,9 @@ Fixture: `conformance/fixtures/tui/199-tool-result-truncation.json`.
 
 ---
 
-## 1. What the reference does (observed)
+## 1. What the observed CLI does (observed)
 
-A tool result is **never** handed on whole. The reference caps it, and how it caps depends on the
+A tool result is **never** handed on whole. The observed CLI caps it, and how it caps depends on the
 tool. Two shapes were driven and captured:
 
 ### 1.1 A large **Bash** result → a persisted-output block
@@ -49,7 +49,7 @@ A `Read` **within** the cap is returned in full (observed: 4 000 lines / 38 KB, 
 
 ## 2. Jack design (NOT an observation — stated separately)
 
-This is **Jack's** intent, derived from §1; it is not evidence about the reference:
+This is **Jack's** intent, derived from §1; it is not evidence about the observed CLI:
 
 - Jack's transcript renderer must **cap** a rendered tool result and **name the remainder**, instead
   of pushing one transcript `Line` per output line with no bound (#199 §1, `tui.rs`).
@@ -62,6 +62,6 @@ This is **Jack's** intent, derived from §1; it is not evidence about the refere
 
 ## 3. Non-coverage
 
-Observes the **model-facing** truncation (what the reference sends the model). It does **not** observe
-the reference's TUI rendering of these strings (a pty capture), and it does **not** decide Jack's final
+Observes the **model-facing** truncation (what the observed CLI sends the model). It does **not** observe
+the observed CLI's TUI rendering of these strings (a pty capture), and it does **not** decide Jack's final
 cap sizes — those follow the fixture. §2 is design, not evidence.
