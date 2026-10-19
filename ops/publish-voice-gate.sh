@@ -99,10 +99,14 @@ scan_history() {
 
 judge() {  # stdin: hits (path:line:content) ; stdout: the hits whose path:line is NOT allowlisted
   local keyf; keyf="$(mktemp)"; allow_keys > "$keyf"
-  # one awk pass: strip the trailing `:content`, drop a line iff its `path:line` is allowlisted.
-  awk -v kf="$keyf" '
+  # one awk pass: the key is the FIRST TWO colon fields (`path:line`). A hit line whose CONTENT
+  # itself contains a colon (e.g. `egress.rs:23:  DENYLIST: x`) must still key on `path:line`; a
+  # trailing-field strip would key on a truncated line and could never be excused. History hits
+  # (`commit:path:line:content`) key on `commit:path`, which is never a `path:line` allowlist
+  # entry — history violations stay unexcusable, as intended.
+  awk -F: -v kf="$keyf" '
     BEGIN { while ((getline k < kf) > 0) if (k != "") allow[k] = 1 }
-    { pl = $0; sub(/:[^:]*$/, "", pl); if (!(pl in allow)) print }
+    { pl = $1 ":" $2; if (!(pl in allow)) print }
   '
   rm -f "$keyf"
 }
@@ -147,11 +151,13 @@ do_self_test() {
   elif printf '%s' "$out" | grep -q 'wire.rs:1'; then ok "vendor at an UNLISTED line -> RED"
   else bad "unlisted-line: RED for the WRONG reason: $out"; fi
 
-  # 4. the vendor word AT the allowlisted exact path:line -> excused (GREEN)
-  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version";\n'; } \
+  # 4. the vendor word AT the allowlisted exact path:line -> excused (GREEN). The line CONTENT
+  # itself carries a colon, so this pins judge's key to `path:line` — NOT a truncated
+  # `path:line:<content-up-to-last-colon>`, which would make a colon-bearing hit unexcusable.
+  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version: 2023-06-01";\n'; } \
      > "$tmp/tree/crates/jack-provider/src/wire.rs"
-  if out="$(run "$tmp/tree")"; then ok "allowlisted exact path:line -> GREEN (excused)"
-  else bad "allowlist: a listed path:line was still RED: $out"; fi
+  if out="$(run "$tmp/tree")"; then ok "allowlisted exact path:line (colon in content) -> GREEN (excused)"
+  else bad "allowlist: a listed path:line with colon-bearing content was still RED: $out"; fi
 
   # 5. the SAME token at a DIFFERENT line -> RED (per-line, not per-token)
   printf 'let v = "anthropic-version";\n// extra\n' > "$tmp/tree/crates/jack-provider/src/wire.rs"
@@ -193,7 +199,7 @@ do_self_test() {
   rm -f "$tmp/tree/crates/jack-anthropic-turn.rs"
 
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; the copy is exercised."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; the copy is exercised."
   exit 0
 }
 
