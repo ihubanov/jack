@@ -38,6 +38,7 @@ hand-written index over those rollups.
 | `peer` | [`provenance/peer.md`](provenance/peer.md) |
 | `perm` | [`provenance/perm.md`](provenance/perm.md) |
 | `provider` | [`provenance/provider.md`](provenance/provider.md) |
+| `sage` | [`provenance/sage.md`](provenance/sage.md) |
 | `session` | [`provenance/session.md`](provenance/session.md) |
 | `tools` | [`provenance/tools.md`](provenance/tools.md) |
 | `tui` | [`provenance/tui.md`](provenance/tui.md) |
