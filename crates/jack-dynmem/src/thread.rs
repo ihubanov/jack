@@ -280,7 +280,11 @@ impl ThreadState {
         self.resolved = restored;
         debug::emit(
             sink,
-            &debug::thread_line(&sid, "main", &format!("done-restore: {n} finished objectives")),
+            &debug::thread_line(
+                &sid,
+                "main",
+                &format!("done-restore: {n} finished objectives"),
+            ),
         );
         n
     }

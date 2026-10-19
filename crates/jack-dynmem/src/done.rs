@@ -203,8 +203,12 @@ mod tests {
     #[test]
     fn another_sessions_entries_are_never_restored() {
         let dir = scratch("scope");
-        DoneLog::new(&dir, "s1").append(&pin("a", "session one work")).unwrap();
-        DoneLog::new(&dir, "s2").append(&pin("b", "session two work")).unwrap();
+        DoneLog::new(&dir, "s1")
+            .append(&pin("a", "session one work"))
+            .unwrap();
+        DoneLog::new(&dir, "s2")
+            .append(&pin("b", "session two work"))
+            .unwrap();
 
         let for_s1 = DoneLog::new(&dir, "s1").restore(MAX);
         assert_eq!(for_s1.len(), 1);
@@ -217,7 +221,8 @@ mod tests {
         let dir = scratch("cap");
         let log = DoneLog::new(&dir, "s1");
         for i in 0..20 {
-            log.append(&pin(&format!("u{i}"), &format!("objective {i}"))).unwrap();
+            log.append(&pin(&format!("u{i}"), &format!("objective {i}")))
+                .unwrap();
         }
         let restored = log.restore(12);
         assert_eq!(restored.len(), 12, "capped to the newest 12");
