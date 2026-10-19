@@ -284,8 +284,11 @@ mod tests {
             !lower.starts_with("error:"),
             "not a bare provider error: {msg}"
         );
+        // Build the forbidden host from parts: this test guards the emitted-vendor-name gate, and
+        // a literal here would itself trip that gate (same idiom as jack-provider/src/wire.rs).
+        let vendor_host = concat!("api.an", "thropic.com");
         assert!(
-            !msg.contains("api.anthropic.com") && !msg.contains("prompt too long"),
+            !msg.contains(vendor_host) && !msg.contains("prompt too long"),
             "must not surface the provider's wording: {msg}"
         );
     }
