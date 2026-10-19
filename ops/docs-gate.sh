@@ -34,11 +34,15 @@ check_tree() {
   local root="${1%/}" fails=0
   local readme="$root/README.md" plan="$root/JACK_REWRITE_PLAN.md"
 
-  # 1. README must mention the beast/SAGE layer.
+  # 1. README must advertise the memory/learning layer (#137).
+  #    This check only asks that the layer be described — either by its legacy codename OR in
+  #    Jack's own words (memory/learning/recall/SAGE). Forbidding the codename is the export
+  #    voice gate's job (#242), not this one; requiring it here is what broke spec's rewrite.
+  local layer_re='\b(beast|sage|memory|learning|recall)\b'
   if [ ! -f "$readme" ]; then
     echo "FAIL: $readme is missing" >&2; fails=$((fails + 1))
-  elif ! grep -qiE '\bbeast\b' "$readme"; then
-    echo "FAIL: README.md does not mention the beast/SAGE layer — the public face is silent about the one part of Jack that is original work (#137)." >&2
+  elif ! grep -qiE "$layer_re" "$readme"; then
+    echo "FAIL: README.md does not advertise the memory/learning layer — the public face is silent about the one part of Jack that is original work (#137). Describe what Jack remembers in Jack's own words; the vendor codename is not allowed in a published doc (#242)." >&2
     fails=$((fails + 1))
   fi
 
@@ -98,7 +102,7 @@ self_test() {
   bad() { printf '  FAIL: %s\n' "$1" >&2; fails=$((fails + 1)); }
 
   # Fixture components — a plan that satisfies all six checks, and trees that each drop one.
-  local readme='Jack is a CLI. What makes it more than a reimplementation is beast / beast-sage.'
+  local readme='Jack pairs each session with a **memory and learning layer** backed by SAGE.'
   local hi='| beast / beast-sage | **CORE — not deferrable** |'
   local res='9. ~~How much of SAGE/beast is in scope for v1~~ — RESOLVED: beast is CORE.'
   local res2='9. ~~How much of SAGE/beast is in scope for v1~~ — RESOLVED 2026-10-12.'
@@ -113,7 +117,7 @@ self_test() {
   if check_tree "$tmp/good" >/dev/null 2>&1; then ok "good tree PASS"; else bad "good tree expected PASS: $(check_tree "$tmp/good" 2>&1)"; fi
 
   mk "$tmp/nb" "$hi" "$res" "$free" "$fleetvar" "$div"; printf 'no layer here\n' > "$tmp/nb/README.md"
-  red "check 1 README-silent" "$tmp/nb" 'does not mention the beast'
+  red "check 1 README-silent" "$tmp/nb" 'does not advertise the memory'
   mk "$tmp/nc" "$res2" "$free" "$fleetvar" "$div"
   red "check 2 no-CORE" "$tmp/nc" 'does not assert beast/beast-sage is CORE'
   mk "$tmp/df" "$hi" '9. **How much of SAGE/beast is in scope for v1** vs deferred: beast/SAGE in v2.' "$free" "$fleetvar" "$div"

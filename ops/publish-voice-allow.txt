@@ -1,0 +1,62 @@
+# Publish-VOICE allowlist (#242 ruling 2) — the wire names that MAY appear in the export.
+#
+#   exact path:line<TAB>reason
+#
+# Consumed by ops/publish-voice-gate.sh. A denylist hit is excused ONLY when its EXACT path:line is
+# listed here — never a token-substring, never a path glob. Ruling 2: "the wire names stay, as
+# protocol identifiers in code only (anthropic-version, anthropic-beta in wire.rs, plus the egress
+# DENYLIST and PURPOSE_INFERENCE). No prose around them."
+#
+# The reason is REQUIRED. An entry that no longer matches a live hit is a STALE allowlist: line
+# drift makes the gate RED again on purpose, and it is re-landed here only after a human re-reads
+# the line. `ops/publish-voice-gate.sh --list` prints the live path:line to refresh this file.
+#
+# If a piece of code ever needs the host/value not as THIS exact identifier (a test fixture, a doc
+# comment), fix the code — build the value from the constant — do not widen this list.
+crates/jack-provider/src/wire.rs:96	The `anthropic-version` request-header name — the Messages API wire format (ruling 2)
+crates/jack-provider/src/wire.rs:97	The `anthropic-beta` request-header name — the Messages API wire format (ruling 2)
+crates/jack-sandbox/src/egress.rs:23	EGRESS DENYLIST entry `anthropic.com` — the host the string exists to BLOCK (ruling 2)
+crates/jack-sandbox/src/egress.rs:36	EGRESS PURPOSE_INFERENCE label `inference:anthropic-sdk-client` (ruling 2)
+crates/jack-cli/src/main.rs:98	The `ADAPTER_ANTHROPIC` provider-id constant — the Messages API wire identifier (ruling 2)
+# ---------------------------------------------------------------------------------------------
+# jack-provider — the `AnthropicWire` adapter: protocol identifiers (#130 keep-list). Ruling 2
+# authorises the wire NAMES in code and in the crate's own tests; no prose is excused here.
+crates/jack-provider/src/wire.rs:27	Doc line for the `ANTHROPIC_VERSION` wire-header value (Messages API protocol identifier)
+crates/jack-provider/src/wire.rs:28	`ANTHROPIC_VERSION` const — the Messages API `anthropic-version` header value
+crates/jack-provider/src/wire.rs:29	Doc line for the `ANTHROPIC_BETA` wire-header value (Messages API protocol identifier)
+crates/jack-provider/src/wire.rs:30	`ANTHROPIC_BETA` const — the Messages API `anthropic-beta` header value
+crates/jack-provider/src/wire.rs:417	The `AnthropicWire` adapter struct definition — Messages-API wire identifier
+crates/jack-provider/src/wire.rs:423	`impl AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/wire.rs:462	`impl Provider for AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/wire.rs:464	The `AnthropicWire::name` return value `"anthropic-wire"` — the adapter id
+crates/jack-provider/src/wire.rs:600	Test: asserts the `anthropic-version` request header (§1) — wire identifier
+crates/jack-provider/src/wire.rs:744	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/wire.rs:748	Test: asserts the `AnthropicWire` adapter name
+crates/jack-provider/src/wire.rs:804	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
+crates/jack-provider/src/wire.rs:811	Test: expected egress-refusal message text
+crates/jack-provider/src/wire.rs:812	Test: expected `inference:anthropic-sdk-client` purpose label
+crates/jack-provider/src/wire.rs:824	Test: `AnthropicWire` with `https://api.anthropic.com`
+crates/jack-provider/src/wire.rs:830	Test: asserts the `inference:anthropic-sdk-client` purpose label
+crates/jack-provider/src/wire.rs:837	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
+crates/jack-provider/src/wire.rs:840	Test: expected egress-refusal message text
+crates/jack-provider/src/wire.rs:844	Test: `AnthropicWire` egress pass-through with a non-denylisted host
+crates/jack-provider/src/wire.rs:851	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/live.rs:36	`use crate::wire::AnthropicWire` — the Messages-API wire adapter
+crates/jack-provider/src/live.rs:272	`impl AnthropicWire` — the live transport half of the Messages-API adapter
+crates/jack-provider/src/live.rs:358	Test: `use crate::wire::AnthropicWire`
+crates/jack-provider/src/live.rs:390	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/live.rs:433	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/live.rs:495	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/live.rs:551	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/lib.rs:45	`pub use … AnthropicWire` — re-exports the Messages-API wire adapter
+crates/jack-provider/src/lib.rs:50	`ADAPTER_ANTHROPIC` const — the Messages API wire identifier
+crates/jack-provider/src/lib.rs:54	`ADAPTER_NAMES` lists `ADAPTER_ANTHROPIC` — the adapter registry
+crates/jack-provider/src/lib.rs:71	Match arm on `ADAPTER_ANTHROPIC` building the `AnthropicWire` adapter
+crates/jack-provider/src/lib.rs:93	Match arm on `ADAPTER_ANTHROPIC` — the Messages-API adapter dispatch
+# ---------------------------------------------------------------------------------------------
+# jack-sage — the reference's OBSERVED SAGE-client values (#130-class observed identifiers).
+crates/jack-sage/src/wire.rs:65	`OBSERVED_PROVIDER = "beast-sage"` — the reference's captured SAGE-client provider value (#130-class observed identifier)
+crates/jack-sage/src/wire.rs:68	`OBSERVED_AGENT_DOMAIN = "beast-sage.v2.agents"` — the reference's captured SAGE-client domain (#130-class observed identifier)
+crates/jack-sage/src/wire.rs:526	The `~/.sage-beast` key directory — the reference's observed SAGE-client key path (#130-class observed identifier)
+crates/jack-sage/src/wire.rs:527	The `beast-agent.key` filename — observed in conformance/fixtures/beast/sage-signing-observed.json; ops/sage-url-ownership-gate.sh plants the key at this path, so renaming breaks the gate
+crates/jack-sage/src/wire.rs:532	The `~/.sage-beast/beast-agent.key` error message string — the reference's observed SAGE-client key path (#130-class observed identifier)

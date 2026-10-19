@@ -285,6 +285,10 @@ ip-publication:
     - bash conformance/gates/ip-fixtures/run.sh --self-test
     - bash conformance/gates/ip-fixtures/run.sh
     - bash ops/publish-gate.sh --self-test
+    # #242 B: the vendor-and-wording gate (#242) — the exclusion list alone was why vendor names
+    # slipped through. Self-test only: it proves the copy can go RED on each denied token and is
+    # exercised; the LIVE scan runs on the EXPORT at publish time (ops/publish-sync.sh), not here.
+    - bash ops/publish-voice-gate.sh --self-test
 
 # Anthropic-trace keep-list gate (#130 script; job wired by #131). Operator request 2026-10-12:
 # "we don't want anthropic trace in jack" — but "remove all Anthropic traces" is HALF WRONG: the

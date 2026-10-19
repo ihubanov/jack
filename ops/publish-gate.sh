@@ -15,7 +15,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-LIST="$HERE/publish-exclude.txt"
+LIST="${PUBLISH_EXCLUDE:-$HERE/publish-exclude.txt}"   # PUBLISH_EXCLUDE: self-test override only
 
 [ -f "$LIST" ] || { echo "missing exclusion list: $LIST" >&2; exit 1; }
 
@@ -65,24 +65,44 @@ case "${1:-}" in
     run "$empty_home" || { echo "SELF-TEST FAIL: a clean tree with no credential was RED (belt not redundant)."; exit 1; }
 
     # CONTENT-SCAN exemptions (#201): per-FILE, reason-required, never a blanket.
-    mkdir -p "$out/conformance/gates/ip-fixtures" "$out/conformance/other"
-    echo "peer gl-internal.example" > "$out/conformance/gates/ip-fixtures/scan.py"  # an EXEMPT path
-    run "$fhome" || { echo "SELF-TEST FAIL: an EXEMPT scanner file was flagged (exemption not applied)."; exit 1; }
-    echo "peer gl-internal.example" > "$out/conformance/other/mod.py"               # the SAME value, NOT exempt
-    run "$fhome" && { echo "SELF-TEST FAIL: a NON-exempt file with the same value stayed GREEN (blanket exemption)."; exit 1; }
-    rm -rf "$out/conformance"
-    printf 'conformance/gates/ip-fixtures/scan.py\n' > "$tmp/badexempt.txt"         # an entry with NO reason
+    # #242 A excludes ops/** and conformance/** from the export, so the exempt fixtures are planted
+    # at a NEUTRAL path outside both: the exemption MECHANISM must be exercised without colliding
+    # with the PATH-exclusion mechanism (a conformance path here would be flagged as an EXCLUDED
+    # path, not judged on its content). The default content-scan-exempt.txt is overridden below, so
+    # the assertion is about this synthetic entry, not the repo's own list.
+    mkdir -p "$out/src/selfref" "$out/src/other"
+    echo "peer gl-internal.example" > "$out/src/selfref/scan.py"                 # the EXEMPT path
+    printf 'src/selfref/scan.py  # synthetic self-referential fixture for this self-test\n' > "$tmp/exempt.txt"
+    CONTENT_SCAN_EXEMPT="$tmp/exempt.txt" HOME="$fhome" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1 \
+      || { echo "SELF-TEST FAIL: an EXEMPT file was flagged (exemption not applied)."; exit 1; }
+    echo "peer gl-internal.example" > "$out/src/other/mod.py"                    # the SAME value, NOT exempt
+    CONTENT_SCAN_EXEMPT="$tmp/exempt.txt" HOME="$fhome" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1 \
+      && { echo "SELF-TEST FAIL: a NON-exempt file with the same value stayed GREEN (blanket exemption)."; exit 1; }
+    rm -rf "$out/src"
+    printf 'src/selfref/scan.py\n' > "$tmp/badexempt.txt"                        # an entry with NO reason
     if CONTENT_SCAN_EXEMPT="$tmp/badexempt.txt" HOME="$fhome" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
       echo "SELF-TEST FAIL: a reason-less exemption entry did NOT fail the gate."; exit 1
     fi
-    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; internal-host shape RED with NO credential; clean+no-credential GREEN; exempt file GREEN; same value non-exempt RED; reason-less exemption RED."
+
+    # stale-entry check (#242): an exact entry matching NOTHING in the source is rot -> RED.
+    # The real list is GREEN against the real source; append one bogus exact path and it must refuse.
+    { cat "$LIST"; printf 'docs/no-such-file-xyz.md\n'; } > "$tmp/stalelist.txt"
+    if PUBLISH_EXCLUDE="$tmp/stalelist.txt" HOME="$fhome" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1; then
+      echo "SELF-TEST FAIL: a stale exclusion entry (matches nothing in the source) did NOT fail the gate."; exit 1
+    fi
+    # and the real list, unmodified, still passes the stale check (no false RED from the addition)
+    PUBLISH_EXCLUDE="$LIST" HOME="$fhome" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1 \
+      || { echo "SELF-TEST FAIL: the unmodified exclusion list was RED on the stale-entry check."; exit 1; }
+
+    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; internal-host shape RED with NO credential; clean+no-credential GREEN; exempt file GREEN; same value non-exempt RED; reason-less exemption RED; a stale exclusion entry RED; the unmodified list GREEN on the stale check."
     exit 0
     ;;
 esac
 
 TREE="${1:-}"
 TMP=""
-cleanup() { if [ -n "$TMP" ]; then rm -rf "$TMP"; fi; }
+MANIFEST=""
+cleanup() { if [ -n "$TMP" ]; then rm -rf "$TMP"; fi; if [ -n "$MANIFEST" ]; then rm -f "$MANIFEST"; fi; }
 trap cleanup EXIT
 
 if [ -z "$TREE" ]; then
@@ -113,6 +133,42 @@ if [ "$found" -ne 0 ]; then
   exit 1
 fi
 echo "publish-gate GREEN: no excluded path in the publish tree."
+
+# ---------------------------------------------------------------------------
+# STALE-ENTRY check (#242). The loop above only proves that excluded paths are ABSENT from the
+# tree — an entry that matches nothing (because a lane RENAMED the file and left the old name
+# here) is trivially "absent" too, so the renamed path SHIPS unpruned and un-scanned. That leak
+# shipped twice: `docs/anthropic-trace-triage.md` -> `provider-trace-triage.md` (67 hits) and
+# `crates/jack-beast/tests/wire.rs` -> `jack-sage` (2 hits). A glob-less entry must match at least
+# one path in the SOURCE; one that matches none is rot and refuses the publish.
+# Source = HEAD by default; PUBLISH_SOURCE_MANIFEST overrides it (self-test only).
+if [ "${PUBLISH_SKIP_STALE_CHECK:-}" != "1" ]; then
+  MANIFEST="${PUBLISH_SOURCE_MANIFEST:-}"
+  if [ -z "$MANIFEST" ]; then
+    MANIFEST="$(mktemp)"
+    git -C "$ROOT" ls-tree -r --name-only HEAD > "$MANIFEST" 2>/dev/null || : > "$MANIFEST"
+  fi
+  if [ -s "$MANIFEST" ]; then
+    stale=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in ''|\#*) continue ;; esac
+      case "$line" in *'*'*|*'?'*|*'['*) continue ;; esac   # a glob is allowed to match nothing
+      if [ "${line%/}" != "$line" ]; then
+        grep -q -- "^${line}" "$MANIFEST" \
+          || { echo "FAIL: stale exclusion entry (no such dir in source): $line"; stale=1; }
+      else
+        grep -qxF -- "$line" "$MANIFEST" \
+          || { echo "FAIL: stale exclusion entry (no such file in source): $line"; stale=1; }
+      fi
+    done < "$LIST"
+    if [ "$stale" -ne 0 ]; then
+      echo "publish-gate RED: ops/publish-exclude.txt names path(s) absent from the source — a" >&2
+      echo "  rename most likely stranded them, so the renamed path now SHIPS unpruned. Update the list." >&2
+      exit 1
+    fi
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # CONTENT scan. The path check above enforces ops/publish-exclude.txt; it says nothing about
