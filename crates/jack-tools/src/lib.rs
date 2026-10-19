@@ -280,7 +280,9 @@ mod write;
 
 pub use bash::Bash;
 pub use edit::Edit;
-pub use file_history::{Checkpoint, ContentHash, FileHistory, FileVersion, SessionHistory};
+pub use file_history::{
+    Checkpoint, ContentHash, FileHistory, FileVersion, RestoreReport, SessionHistory,
+};
 pub use glob::Glob;
 #[cfg(feature = "grep-tool")]
 pub use grep::Grep;

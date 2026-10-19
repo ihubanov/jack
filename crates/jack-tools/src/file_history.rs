@@ -118,6 +118,28 @@ pub struct Checkpoint {
     pub untracked: Vec<PathBuf>,
 }
 
+/// The outcome of a code restore ([`FileHistory::restore`] / [`SessionHistory::restore`]): which
+/// tracked paths were written back to their pre-`turn` bytes, and which were **removed** because
+/// they did not exist at `turn`. Paths changed outside the edit tools are neither written nor
+/// removed — they carry no snapshot, so a restore cannot touch them (the picker warns first).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct RestoreReport {
+    /// Paths rewritten to the content current at the restored turn (sorted).
+    pub written: Vec<PathBuf>,
+    /// Paths deleted because they did not exist before the restored turn (sorted).
+    pub removed: Vec<PathBuf>,
+}
+
+/// What [`FileHistory::restore`] does to one tracked path.
+enum RestoreAct {
+    /// Rewrite the path to the bytes stored under this address.
+    Write(ContentHash),
+    /// Remove the path — the session created it at or after the restored turn.
+    Delete,
+    /// Touch nothing — the path pre-existed, or was created before the restored turn.
+    Leave,
+}
+
 /// The per-session file-edit history. One instance per session, rooted at the session's
 /// `file-history/<session-id>/` directory.
 #[derive(Debug)]
@@ -238,6 +260,76 @@ impl FileHistory {
             files,
             untracked: self.untracked(turn),
         }
+    }
+
+    /// **Restore the working tree** to how it looked before user turn `turn` — the CODE half of
+    /// `/rewind` (#232). For every path this session has ever tracked (not only those present at
+    /// `turn`), apply the version current at `turn` ([`Self::version_at`]):
+    ///
+    /// * a path with a captured version at or before `turn` is **rewritten** to those bytes;
+    /// * a file the session **created** — its *earliest* version is `content == None`, the write
+    ///   that found no file to snapshot — is **removed** when rewinding to **at or before** its
+    ///   creation turn, and left in place (kept) when rewinding to a LATER turn, where it existed;
+    /// * a PRE-EXISTING file merely first *edited* after `turn` is left alone: it was always on
+    ///   disk, so a restore must not delete it.
+    ///
+    /// Iterating the *tracked* set rather than [`Self::checkpoint`]'s `files` map is what lets a
+    /// rewind delete a file created after `turn`: `checkpoint(turn)` omits paths first tracked
+    /// after `turn`, so such a file would otherwise survive the rewind.
+    ///
+    /// A path changed outside the edit tools has no snapshot, hence no `FileVersion`, so it is
+    /// neither written nor removed here — its fate is *reported* (see [`Checkpoint::untracked`]),
+    /// never silently overwritten. This method deliberately touches only the session's own tracked
+    /// paths; the store still never scans the working tree.
+    ///
+    /// # Errors
+    ///
+    /// Propagates an IO error if a stored blob cannot be read or a write/remove fails.
+    pub fn restore(&self, turn: u64) -> io::Result<RestoreReport> {
+        let mut report = RestoreReport::default();
+        for (path, versions) in &self.files {
+            // The turn the session CREATED this path, if it did: the earliest version recorded
+            // "no file to snapshot". `None` means the path pre-existed the session's first edit.
+            let created_at = versions
+                .first()
+                .filter(|v| v.content.is_none())
+                .map(|v| v.turn);
+
+            // What to do with `path`: rewrite it, remove it, or leave it untouched.
+            let act = match self.version_at(path, turn) {
+                Some(FileVersion {
+                    content: Some(hash),
+                    ..
+                }) => RestoreAct::Write(hash),
+                // No captured content at `turn` (a `None` version, or none at all). Remove the path
+                // ONLY when the session created it at or after `turn`; otherwise leave it — either
+                // it pre-existed, or it was created earlier and so existed at `turn`.
+                _ => match created_at {
+                    Some(created) if turn <= created => RestoreAct::Delete,
+                    _ => RestoreAct::Leave,
+                },
+            };
+            match act {
+                RestoreAct::Write(hash) => {
+                    let bytes = self.content(hash)?;
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    std::fs::write(path, &bytes)?;
+                    report.written.push(path.clone());
+                }
+                RestoreAct::Delete => {
+                    if path.exists() {
+                        std::fs::remove_file(path)?;
+                        report.removed.push(path.clone());
+                    }
+                }
+                RestoreAct::Leave => {}
+            }
+        }
+        Ok(report)
     }
 
     /// Record paths a workspace scan reports as changed, keeping only those the edit tools did
@@ -541,6 +633,23 @@ impl SessionHistory {
     #[must_use]
     pub fn checkpoint(&self, turn: u64) -> Checkpoint {
         self.lock().store.checkpoint(turn)
+    }
+
+    /// **Restore the working tree** to before user turn `turn` — the CODE half of `/rewind`,
+    /// applying [`FileHistory::restore`] under the session lock. Returns which tracked paths were
+    /// written back and which were removed (a file created after `turn`). Paths changed outside the
+    /// edit tools are untouched (no snapshot) and remain reported via [`Self::untracked`].
+    ///
+    /// The external-change baseline ([`Session::seen`]) is **cleared** afterward: a restore rewrites
+    /// the very bytes that baseline tracks, so leaving it stale would make the next
+    /// [`Self::end_turn`] mis-flag every restored file as changed outside the tools. An absent
+    /// baseline re-establishes itself silently on the next turn.
+    pub fn restore(&self, turn: u64) -> io::Result<RestoreReport> {
+        let mut session = self.lock();
+        let report = session.store.restore(turn)?;
+        session.seen.clear();
+        save_seen(session.store.root(), &session.seen)?;
+        Ok(report)
     }
 
     /// The paths flagged as changed outside the edit tools at `turn` (see
@@ -991,6 +1100,151 @@ mod tests {
         let sh = SessionHistory::open(dir.clone()).unwrap();
         let t2 = sh.begin_turn();
         assert_eq!(sh.end_turn(t2).unwrap(), vec![p.clone()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #232 acceptance: edit a file twice across two turns, then rewind to before the first — the
+    /// contents are **byte-identical to the ORIGINAL**, and the report says what was written.
+    #[test]
+    fn restore_brings_a_file_back_to_its_pre_turn_bytes() {
+        let dir = scratch("restore-bytes");
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let p = dir.join("src").join("a.rs");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"original").unwrap();
+
+        // Turn 1: the tool captures the pre-edit bytes, then writes its edit.
+        let t1 = sh.begin_turn();
+        sh.snapshot(&p, Some(b"original"));
+        std::fs::write(&p, b"edit-one").unwrap();
+        sh.end_turn(t1).unwrap();
+
+        // Turn 2: another edit.
+        let t2 = sh.begin_turn();
+        sh.snapshot(&p, Some(b"edit-one"));
+        std::fs::write(&p, b"edit-two").unwrap();
+        sh.end_turn(t2).unwrap();
+
+        // Rewind to BEFORE turn 1: the file is byte-identical to the original.
+        let report = sh.restore(t1).unwrap();
+        assert_eq!(report.written, vec![p.clone()]);
+        assert!(report.removed.is_empty());
+        assert_eq!(std::fs::read(&p).unwrap(), b"original");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #232 acceptance: a file **created by Write** is removed on a rewind to before its creation —
+    /// even though `checkpoint(turn)` does not list it (it was tracked only *after* the turn).
+    #[test]
+    fn restore_removes_a_file_created_after_the_turn() {
+        let dir = scratch("restore-created");
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let p = dir.join("new.rs");
+
+        let t1 = sh.begin_turn();
+        sh.end_turn(t1).unwrap();
+
+        // Turn 2 creates the file (`None` == did not exist before the write).
+        let t2 = sh.begin_turn();
+        sh.snapshot(&p, None);
+        std::fs::write(&p, b"fresh").unwrap();
+        sh.end_turn(t2).unwrap();
+
+        // The checkpoint at t1 does not list it — but the restore must still delete it.
+        assert!(!sh.checkpoint(t1).files.contains_key(&p));
+        let report = sh.restore(t1).unwrap();
+        assert_eq!(report.removed, vec![p.clone()]);
+        assert!(report.written.is_empty());
+        assert!(!p.exists(), "a file created after the turn must be removed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A restore touches only the session's tracked paths: a file the shell wrote and the tools
+    /// never touched is left exactly as the shell left it, while a tracked file is rewritten.
+    #[test]
+    fn restore_leaves_a_never_tracked_shell_file_alone() {
+        let dir = scratch("restore-scope");
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let edited = dir.join("src.rs");
+        let stranger = dir.join("shell-only.rs");
+        std::fs::write(&edited, b"v0").unwrap();
+
+        let t1 = sh.begin_turn();
+        sh.snapshot(&edited, Some(b"v0"));
+        std::fs::write(&edited, b"v1").unwrap();
+        std::fs::write(&stranger, b"outside").unwrap();
+        sh.end_turn(t1).unwrap();
+
+        let report = sh.restore(t1).unwrap();
+        assert_eq!(report.written, vec![edited.clone()]);
+        assert!(report.removed.is_empty());
+        assert_eq!(std::fs::read(&edited).unwrap(), b"v0");
+        assert_eq!(std::fs::read(&stranger).unwrap(), b"outside");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// NEGATIVE CONTROL for the deletion rule: a file that PRE-EXISTED and was merely first *edited*
+    /// after the target turn has no version at that turn — but it must NOT be deleted (it was always
+    /// on disk). Only a file the session **created** is removed. Without this distinction the
+    /// delete-on-rewind rule would erase every older file the session happened to edit later.
+    #[test]
+    fn restore_does_not_delete_a_preexisting_file_first_edited_later() {
+        let dir = scratch("restore-preexisting");
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let old = dir.join("old.rs");
+        std::fs::write(&old, b"has-always-been-here").unwrap();
+
+        let t1 = sh.begin_turn();
+        sh.end_turn(t1).unwrap();
+
+        // Turn 2 is the FIRST time an edit tool touches `old` — it snapshots the pre-existing bytes.
+        let t2 = sh.begin_turn();
+        sh.snapshot(&old, Some(b"has-always-been-here"));
+        std::fs::write(&old, b"edited").unwrap();
+        sh.end_turn(t2).unwrap();
+
+        // Rewind to turn 1: `old` had no version then, but it was NOT created by us — leave it.
+        let report = sh.restore(t1).unwrap();
+        assert!(
+            report.removed.is_empty(),
+            "a pre-existing file is never deleted"
+        );
+        assert!(
+            old.exists(),
+            "a file that existed before the session must survive a rewind"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file the session created at turn 2 and never edited again is KEPT by a rewind to turn 3
+    /// (it existed by then) — the creation-turn rule is not "any `None` version ⇒ always delete".
+    #[test]
+    fn restore_keeps_a_created_file_when_rewinding_past_its_creation() {
+        let dir = scratch("restore-created-kept");
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let p = dir.join("made.rs");
+
+        let t1 = sh.begin_turn();
+        sh.end_turn(t1).unwrap();
+
+        // Turn 2 creates it; turn 3 is a later, unrelated turn.
+        let t2 = sh.begin_turn();
+        sh.snapshot(&p, None);
+        std::fs::write(&p, b"made").unwrap();
+        sh.end_turn(t2).unwrap();
+        let t3 = sh.begin_turn();
+        sh.end_turn(t3).unwrap();
+
+        // Rewind to t2 (before creation) removes it; recreate, then rewind to t3 keeps it.
+        assert_eq!(sh.restore(t2).unwrap().removed, vec![p.clone()]);
+        assert!(!p.exists());
+        std::fs::write(&p, b"made-again").unwrap();
+        let report = sh.restore(t3).unwrap();
+        assert!(
+            report.removed.is_empty(),
+            "created at t2, exists at t3: keep"
+        );
+        assert!(p.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
