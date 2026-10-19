@@ -6,7 +6,7 @@
 //! ## What is reproduced (and from where)
 //!
 //! - **`remember_fact`** — the model-facing **record** tool. Its name, description and
-//!   `input_schema` are taken verbatim from the reference tool list
+//!   `input_schema` are taken verbatim from the observed tool list
 //!   (`conformance/fixtures/tools/tools.json`; observed, `remember_fact`, required `fact`).
 //!   Calling it stages a fact and returns the observed **staging** result
 //!   (`remember-fact.json`): the model-facing note plus the
@@ -15,7 +15,7 @@
 //!   §3). **Unchanged by #140** — its name/description/schema are byte-identical.
 //! - **Recall** — the observed `sage_recall` envelope/outcome
 //!   (`docs/spec/sage/sage-client.md` §2.2/§2.3) through [`HookedSage::mid_turn_recall`].
-//!   Recall is **not** a model-facing tool: the reference tool list has no recall tool, so
+//!   Recall is **not** a model-facing tool: the observed tool list has no recall tool, so
 //!   `jack-cli` exposes recall as its own hidden `--sage-recall` surface rather than inventing a
 //!   tool name.
 //! - **Kanban** (#140, re-aimed by #185) — the SAGE board client (`sage_backlog`/`sage_task`/
@@ -308,7 +308,7 @@ impl SageSurface {
     /// back to a loud broken surface when even that is unavailable.
     ///
     /// #207: the opt-in is Jack's OWN env name (`JACK_SAGE_URL`, via `jack_config::env_first_set`).
-    /// `SAGE_API_URL` is **never** read — it is a name claude-local's `.env.profile` exports for its
+    /// `SAGE_API_URL` is **never** read — it is a name another agent's `.env.profile` exports for its
     /// own node, and a shared name let another tool's profile silently redirect Jack's brain
     /// (#153 class 2). And the ownership check runs on **every** path, including this explicit
     /// opt-in: a configured node we cannot prove is Jack's own is refused **loudly, naming the
@@ -320,7 +320,7 @@ impl SageSurface {
     /// missing/invalid.
     pub(crate) fn from_env() -> Result<Self, SageError> {
         // The ONLY node knobs jack-cli consults. A stray `SAGE_API_URL` in the environment (e.g.
-        // every claude-local session's `.env.profile`) is invisible here.
+        // another agent's session `.env.profile`) is invisible here.
         let explicit = jack_config::env_first_set(jack_config::SAGE_URL_KEYS)
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());

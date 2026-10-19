@@ -61,7 +61,7 @@ clap.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
 # `signal` (unix) lets the held session unlink its peer socket/registry on SIGTERM, reproducing
-# the reference's observed exit behavior (the M6 gate teardown asserts the socket is gone).
+# the observed exit behavior (the M6 gate teardown asserts the socket is gone).
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
 
 [dev-dependencies]
