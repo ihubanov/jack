@@ -90,7 +90,7 @@ empty recall) and has regressed toward agreement-on-absence.
 ## Dependencies (honest flags — checked at run time)
 
 - **#91 / #92** — the M7 beast + bridge specs. *Landed.*
-- **#93** — `jack-beast` (SAGE client: record/staging + recall). *Landed.*
+- **#93** — `jack-sage` (SAGE client: record/staging + recall). *Landed.*
 - **#95** — the egress guard. *Implemented* (`crates/jack-sandbox/src/egress.rs`, MR !106); check 1
   asserts its byte-exact refusal.
 - **#94** — the image path (check 3). *Landed (jack-tui); check 3 **PASSes**.*
@@ -139,7 +139,7 @@ gate's input (#107).
   denylist tightened — which would break recall **silently** and read as a SAGE outage. That is no
   longer the case: the recall client now **declares** its host via
   `egress::check_allowing(url, [node_host, embed_host])` before every outbound SAGE request
-  (`crates/jack-beast/src/wire.rs`; guard in `crates/jack-sandbox/src/egress.rs`; spec
+  (`crates/jack-sage/src/wire.rs`; guard in `crates/jack-sandbox/src/egress.rs`; spec
   `beast/sage-client.md` §2.4). The denylist still wins, so a future tightening surfaces as a
   **reasoned egress refusal**, not a silent outage. The earlier *by-omission* contingency is
   therefore **retired** on `main`.

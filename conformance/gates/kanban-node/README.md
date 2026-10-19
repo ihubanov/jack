@@ -43,10 +43,10 @@ run.sh --tool-result FILE --node-reachable 0        # assert reachability direct
 ## What this gate does NOT cover
 
 - **The live SAGE board READ** (`GET /v1/memory/tasks`). A live node is not stood up in CI; the
-  read is exercised by `jack-beast`'s `backlog_reads_the_tasks_envelope_from_the_node` unit test
+  read is exercised by `jack-sage`'s `backlog_reads_the_tasks_envelope_from_the_node` unit test
   against a mock listener.
 - **The kanban write routes** (`sage_task`/`sage_reflect`/`sage_turn`). Not part of the captured
-  wire; they fail loudly by design (unit-tested in `jack-beast`), read-only here.
+  wire; they fail loudly by design (unit-tested in `jack-sage`), read-only here.
 
 ## CI wiring — an ASSIGNED item (jack-architect owns `.gitlab-ci.yml`)
 

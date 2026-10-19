@@ -16,7 +16,7 @@ WHAT IT PROVES (the five steps in the issue)
   2. **A task really exists on that node.** A seed task is created through the NODE'S OWN API (see
      step 3 below) — never a process-local store.
   3. **Which write path created the task.** Jack has NO task-write route: `sage_task` fails loudly
-     naming the missing write RPC (`crates/jack-beast/src/wire.rs`, `HttpSageTransport::call`). So
+     naming the missing write RPC (`crates/jack-sage/src/wire.rs`, `HttpSageTransport::call`). So
      the harness seeds the task through **the node's own auto-import** — a `pending-import.json`
      under Jack's SAGE data root, which the node signs and submits with its OWN key at startup
      (`cmd/sage-gui`, `autoImport`; `memory_type=task`, `task_status=planned`). This is the node's
