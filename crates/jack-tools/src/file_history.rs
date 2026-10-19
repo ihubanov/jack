@@ -1,7 +1,7 @@
 //! The per-session **file-edit history** (#232) — the store behind `/rewind`'s CODE half.
 //!
-//! claude-local keeps a version history of every file it edits and can restore the code to the
-//! state it was in before any earlier user turn; Jack had none. This module is the storage layer:
+//! Jack keeps a version history of every file it edits, so it can restore the code to the state it
+//! was in before any earlier user turn. This module is the storage layer:
 //! a content-addressed store, kept under the session dir
 //! (`<config home>/file-history/<session-id>/`, `docs/spec/session/session-store.md` §9), that
 //! snapshots each tracked file **before the first edit to it in a turn**.
