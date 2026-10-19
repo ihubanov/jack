@@ -1,0 +1,50 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local (direct `node dist/cli.mjs`; the launcher would append +g77c04285d)",
+  "issue": "#157",
+  "_note": "Observed built-in MCP roster of the running observed CLI. Every launch went through /tmp/jack-fleet/probe-run, one at a time, with CLAUDE_CONFIG_DIR + HOME pointed at EMPTY scratch dirs and CLAUDE_LOCAL_NO_AUTO_UPDATE=1. The model call was answered by the capture gateway (conformance/tools/capture_gateway.py) so no network was needed. No reference source was read. Paths are redacted as <scratch>.",
+  "oracle": "node <reference>/dist/cli.mjs -p 'say hi' --output-format stream-json --verbose, with ANTHROPIC_BASE_URL=http://127.0.0.1:8788, CLAUDE_CONFIG_DIR=<scratch>/cfg, HOME=<scratch>/home, cwd=<scratch>/cwd; read the `system`/`init` stream record's `mcp_servers` and `plugins` fields.",
+  "question": "Which MCP servers are BUILT IN to the observed CLI (present without the user wiring them up), and how does it expose or refuse each?",
+
+  "run_A_empty_config": {
+    "why": "No mcpServers anywhere in the scratch config home, no --mcp-config, no cwd .mcp.json.",
+    "argv": ["-p", "say hi", "--output-format", "stream-json", "--verbose"],
+    "init_mcp_servers": [],
+    "init_plugins": [],
+    "init_other_capability_lists_populated": {
+      "tools": ["Task", "AskUserQuestion", "Bash", "DeepExplore", "Edit", "EnterPlanMode", "EnterWorktree", "ExitPlanMode", "ExitWorktree", "find_tools", "Glob", "Grep", "ListPeers", "Monitor", "NotebookEdit", "Read", "recall_result", "remember_fact", "SendMessage", "Skill", "TaskOutput", "TaskStop", "TeamCreate", "TeamDelete", "TodoWrite", "WebFetch", "WebSearch", "Write"],
+      "slash_commands": ["update-config", "debug", "skillify", "orchestrate", "scaffold", "takeover", "board", "team", "simplify", "batch", "open-brain", "peers", "web-driving", "compact", "context", "cost", "heapdump", "init", "pr-comments", "release-notes", "review", "security-review", "insights", "x402"],
+      "agents": ["general-purpose", "statusline-setup", "claude-takeover", "Explore", "Plan", "claude-code-guide"],
+      "skills": ["update-config", "debug", "skillify", "orchestrate", "scaffold", "takeover", "board", "team", "simplify", "batch", "open-brain", "peers", "web-driving"]
+    }
+  },
+
+  "run_B_configured_names": {
+    "why": "The four server names that claude-local's own config home carries (appium-mcp = the Squire package, claude-code-explorer, numberbox) plus a hypothetical `sage`, each supplied via --mcp-config pointing at the working probe stdio server.",
+    "argv": ["-p", "say hi", "--output-format", "stream-json", "--verbose", "--mcp-config", "<json: mcpServers {appium-mcp, claude-code-explorer, numberbox, sage -> probe server}>"],
+    "init_mcp_servers": [
+      {"name": "appium-mcp", "status": "connected"},
+      {"name": "claude-code-explorer", "status": "connected"},
+      {"name": "numberbox", "status": "connected"},
+      {"name": "sage", "status": "connected"}
+    ],
+    "init_plugins": []
+  },
+
+  "run_C_unreachable": {
+    "why": "One configured name whose command does not exist — to observe the failure path (what the reference does when a server cannot be reached).",
+    "argv": ["-p", "say hi", "--output-format", "stream-json", "--verbose", "--mcp-config", "<json: mcpServers {claude-code-explorer -> /nonexistent/no-such-binary}>"],
+    "init_mcp_servers": [
+      {"name": "claude-code-explorer", "status": "failed"}
+    ],
+    "init_plugins": []
+  },
+
+  "conclusions": [
+    "NO MCP server is built in to the observed CLI: with an empty config home the init record's `mcp_servers` (and `plugins`) are both `[]` (run A). The observed CLI ships built-in TOOLS, slash_commands, agents and skills, but zero built-in MCP servers.",
+    "The roster is entirely config-supplied and keyed by the `mcpServers` name (run B): whatever names are present in `--mcp-config` / settings `mcpServers` / a cwd `.mcp.json` appear, one entry each.",
+    "`appium-mcp` is the Squire package (`@sniffski/squire`, repo github.com/ihubanov/appium-mcp) as the claude-local config home names it; `claude-code-explorer` is the third-party explorer of issue #157. Neither is built in — both appear only because they are in the user's `mcpServers`.",
+    "There is NO `sage` MCP server in evidence; the name appears in the roster only when supplied from config (run B). SAGE-as-a-built-in is #147, not an observed behavior.",
+    "The observed CLI applies NO ownership/licence/policy check on a server: it accepts any name and, per reachability, reports status `connected` or `failed` (run C). It does not refuse a server by provenance — the refusal of the third-party explorer is Jack's #157 policy decision, not an observed behavior."
+  ]
+}
