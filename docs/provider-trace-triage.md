@@ -47,7 +47,7 @@ git ls-files -z | xargs -0 grep -il 'anthropic' | wc -l
 
 - **105** at the supervisor's dispatch (2026-10-12).
 - **110** at this MR's head. The +5 are exactly the five files this sweep and the #130 gate add —
-  `docs/anthropic-trace-triage.md`, `docs/provenance/ci/130-anthropic-trace-gate.md`,
+  `docs/provider-trace-triage.md`, `docs/provenance/ci/130-anthropic-trace-gate.md`,
   `docs/provenance/ci/131-anthropic-trace-triage.md`, `ops/anthropic-trace-gate.sh`, and
   `.gitlab-ci.yml` — every one a **keep** (classified below).
 
@@ -199,7 +199,7 @@ is #127's call, not a trace in Jack's shipped surface.
 
 | file | verdict | reason |
 |---|---|---|
-| `docs/anthropic-trace-triage.md` | keep | this doc — the judgement itself |
+| `docs/provider-trace-triage.md` | keep | this doc — the judgement itself |
 | `docs/provenance/ci/130-anthropic-trace-gate.md` | keep | provenance fragment for the #130 gate |
 | `docs/provenance/ci/131-anthropic-trace-triage.md` | keep | provenance fragment for this sweep |
 | `ops/anthropic-trace-gate.sh` | keep | the #130 gate script; its `env::var("ANTHROPIC_…")` mentions are the *pattern it detects*, not a trace Jack consumes |
