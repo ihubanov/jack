@@ -129,7 +129,7 @@ pub const MODEL_KEYS: &[&str] = &["JACK_MODEL"];
 /// removed, #153 class 2).
 pub const CONFIG_DIR_KEYS: &[&str] = &["JACK_CONFIG_DIR"];
 /// The env name for the provider **adapter** (#206 MR2): `JACK_PROVIDER`, one of the adapter
-/// names (`anthropic-wire`, `openai-compat`). The default when unset is `anthropic-wire`. Jack's
+/// names (the Messages-wire adapter is the default when unset). Jack's
 /// own name, like every other knob.
 pub const PROVIDER_KEYS: &[&str] = &["JACK_PROVIDER"];
 /// The env name for the **SAGE node URL opt-in** (plan §4.4; #207): `JACK_SAGE_URL`. Pointing

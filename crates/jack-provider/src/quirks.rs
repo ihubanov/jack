@@ -3,7 +3,7 @@
 //! Jack's whole reason for existing includes treating known gateway bugs as *supported
 //! adapters* rather than hacks (plan §1, §3). A [`Quirks`] descriptor is how an adapter
 //! tells the core which deviations it must compensate for; the default is the vanilla
-//! Claude wire, with every flag `false`.
+//! wire, with every flag `false`.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,7 @@ pub struct Quirks {
 }
 
 impl Quirks {
-    /// The vanilla Claude wire: no deviations.
+    /// The vanilla wire: no deviations.
     pub const VANILLA: Quirks = Quirks {
         no_stream_toolcalls: false,
         narrates_instead_of_calling: false,

@@ -1,7 +1,7 @@
-//! The **live HTTP transport** for [`AnthropicWire`](crate::AnthropicWire) (issue #27; plan §6.1).
+//! The **live HTTP transport** for the wire adapter (issue #27; plan §6.1).
 //!
 //! [`ReqwestTransport`] implements [`Transport`] over `reqwest` + `rustls`, so the adapter
-//! streams a real turn against the gateway at `JACK_BASE_URL` (the legacy `ANTHROPIC_BASE_URL`
+//! streams a real turn against the gateway at `JACK_BASE_URL` (the legacy vendor-prefixed
 //! fallback was removed — #153 class 2).
 //!
 //! ## Why a dedicated thread
@@ -41,7 +41,7 @@ use crate::ProviderError;
 /// [`jack_config::env_first_set`], never a vendor-shared one.
 pub const MODEL_TIMEOUT_KEYS: &[&str] = &["JACK_MODEL_TIMEOUT_SECS"];
 
-/// The default request deadline, in seconds: `600`. This matches the reference SDK's own request
+/// The default request deadline, in seconds: `600`. This matches the observed client's own request
 /// timeout (`x-stainless-timeout: 600000` ms, `docs/spec/provider/wire-format.md` §1) and is sized
 /// **above** a model's tail latency (plan §15.4, §17: a budget is sized above the tail, not the
 /// median) — long enough not to cut a slow-but-alive call, finite so an accepted-and-silent socket
@@ -105,7 +105,7 @@ fn model_stalled_midstream(deadline: Duration, produced: usize) -> String {
     )
 }
 
-/// A [`Transport`] that speaks HTTP to the Anthropic Messages endpoint via `reqwest`.
+/// A [`Transport`] that speaks HTTP to the Messages endpoint via `reqwest`.
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
@@ -276,8 +276,8 @@ impl AnthropicWire {
     /// This is the **startup preconnect** call site of the client-level egress guard (#102): when
     /// the base URL is denylisted, the observed short-form refusal
     /// `[local-only] Blocked egress <url> (apiPreconnect:HEAD)` is written to stderr — then the
-    /// constructor still succeeds, so the inference call reaches [`AnthropicWire::stream`] and is
-    /// refused in turn with the long form (the reference emits both, in this order). The guard
+    /// constructor still succeeds, so the inference call reaches the stream path and is
+    /// refused in turn with the long form (the guard emits both, in this order). The guard
     /// opens no socket; an allowed host emits nothing here.
     ///
     /// # Errors

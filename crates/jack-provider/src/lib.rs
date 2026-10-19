@@ -1,14 +1,14 @@
 //! # jack-provider — the model-provider seam
 //!
 //! Jack talks to models through one trait, [`Provider`], and never sees a
-//! provider-specific wire shape. Each adapter (`anthropic-wire`, `openai-compat`, …)
+//! provider-specific wire shape. Each adapter (one per wire format, e.g. `openai-compat`)
 //! owns the translation between its wire format and the wire-neutral types in
 //! [`event`], and publishes a [`Quirks`] descriptor describing how it deviates from
 //! the vanilla behavior. The core reads the quirks and compensates (plan §5).
 //!
 //! This crate is the **seam**, not an implementation: at M1 it gains the
-//! `anthropic-wire` adapter that speaks to the local gateway via `JACK_BASE_URL` (the legacy
-//! `ANTHROPIC_BASE_URL` fallback was removed, #153 class 2).
+//! Messages-wire adapter that speaks to the local gateway via `JACK_BASE_URL` (the legacy
+//! vendor-prefixed fallback was removed, #153 class 2).
 //!
 //! ## Clean-room note
 //!
@@ -46,7 +46,7 @@ pub use wire::{
     Transport, WireRequest,
 };
 
-/// The stable adapter name for the Anthropic Messages wire (the default).
+/// The stable adapter name for the Messages wire (the default).
 pub const ADAPTER_ANTHROPIC: &str = "anthropic-wire";
 /// The stable adapter name for the OpenAI Chat Completions wire (#206 MR2).
 pub const ADAPTER_OPENAI: &str = "openai-compat";
@@ -83,7 +83,7 @@ pub fn build_provider(
 /// # Errors
 ///
 /// [`ProviderError::Unsupported`] for an unknown name, or for a neutral field that adapter cannot
-/// map (e.g. `logprobs` on `anthropic-wire`).
+/// map (e.g. `logprobs` on the Messages-wire adapter).
 pub fn encode_for(
     name: &str,
     base_url: &str,
@@ -91,7 +91,7 @@ pub fn encode_for(
 ) -> Result<WireRequest, ProviderError> {
     match name {
         ADAPTER_ANTHROPIC => {
-            // Mirror `AnthropicWire::stream`'s refusal so the dump surface agrees with the send path.
+            // Mirror the adapter's `stream` refusal so the dump surface agrees with the send path.
             if request.logprobs || request.top_logprobs.is_some() {
                 return Err(ProviderError::Unsupported(
                     "`logprobs`/`top_logprobs` are not supported by the native wire: it has no \
@@ -170,10 +170,10 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<Event, ProviderError>> +
 /// Object-safe: the core holds an `Arc<dyn Provider>` / `Box<dyn Provider>` and calls
 /// it without knowing which adapter is in play.
 pub trait Provider: Send + Sync {
-    /// Stable adapter name, e.g. `"anthropic-wire"` or `"openai-compat"`.
+    /// Stable adapter name (one of [`ADAPTER_NAMES`]).
     fn name(&self) -> &str;
 
-    /// This adapter's behavioral deviations. A vanilla Claude-wire adapter reports
+    /// This adapter's behavioral deviations. A vanilla wire adapter reports
     /// [`Quirks::VANILLA`].
     fn quirks(&self) -> Quirks;
 

@@ -1,6 +1,6 @@
 //! Wire-neutral domain types for the provider seam.
 //!
-//! These are **Jack's own** types — deliberately *not* Anthropic's wire structs. Each
+//! These are **Jack's own** types — deliberately *not* a vendor's wire structs. Each
 //! adapter translates its wire format to and from these, so the agent core never sees a
 //! provider-specific shape (plan §5). The encoding of these types over the wire is the
 //! adapter's private business.
@@ -48,7 +48,7 @@ pub enum ContentBlock {
         /// Id of the [`ContentBlock::ToolUse`] this answers.
         tool_use_id: String,
         /// The result payload the **model** receives: a plain string, or an array of content
-        /// blocks -- the Anthropic wire accepts either (section 2). The array form carries
+        /// blocks -- the Messages wire accepts either (section 2). The array form carries
         /// non-text blocks (e.g. a Read tool's as-is `image` block, #94); a string stays a string.
         content: serde_json::Value,
         /// **Transcript-only** payload, never sent to the model: a document Read's binary
@@ -92,14 +92,14 @@ pub struct Request {
     /// (see [`crate::Quirks::no_stream_toolcalls`]).
     pub stream: bool,
     /// Resolved session **effort level** (#167): one of `low`, `medium`, `high`, `max` (default
-    /// `high`). `None` means "not set" — an adapter emits no effort field; the reference always
+    /// `high`). `None` means "not set" — an adapter emits no effort field; the observed client always
     /// resolves a level (its default is `high`), so the CLI sets `Some(..)` on every run.
     #[serde(default)]
     pub effort: Option<String>,
     /// Request **per-token log probabilities** (#206/#208). This is a first-class neutral knob,
     /// not an adapter extension: the `openai-compat` adapter emits it as `logprobs` and surfaces
     /// the returned array as [`Event::Logprobs`]. An adapter whose wire has no counterpart
-    /// (e.g. `anthropic-wire`) **refuses loudly** rather than silently dropping it.
+    /// (e.g. the Messages-wire adapter) **refuses loudly** rather than silently dropping it.
     #[serde(default)]
     pub logprobs: bool,
     /// The number of most-likely alternative tokens to return per position (`top_logprobs` on the
