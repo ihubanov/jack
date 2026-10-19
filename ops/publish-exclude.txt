@@ -43,15 +43,16 @@ ci/
 # product, and some carry vendor wire tokens verbatim.
 conformance/
 
-# Product TEST files that `include_str!` a recording under conformance/ — they cannot COMPILE
-# without an excluded path, and exclusion cannot rewrite a file. An integration test (crates/*/tests/)
-# is a separate cargo target, so dropping it breaks no build. The `#[cfg(test)]` pins inside LIBRARY
-# src modules (jack-provider/src/{wire,live,openai}.rs, jack-tui/src/headless.rs) cannot be dropped
-# this way and are a follow-up (feature-gate the pin); flagged in #242, not fixed here.
+# Product TEST files that `include_str!` a path under an EXCLUDED tree (conformance/, docs/spec/) —
+# they cannot COMPILE without an excluded path, and exclusion cannot rewrite a file. An integration
+# test (crates/*/tests/) is a separate cargo target, so dropping it breaks no build. The `#[cfg(test)]`
+# pins inside LIBRARY src modules (jack-provider/src/{wire,live,openai}.rs, jack-tui/src/headless.rs)
+# cannot be dropped this way and are a follow-up (feature-gate the pin); flagged in #242, not fixed here.
 crates/jack-sage/tests/wire.rs
 crates/jack-cli/tests/held_session.rs
 crates/jack-cli/tests/m1_gate.rs
 crates/jack-cli/tests/sage_turn.rs
+crates/jack-cli/tests/cli_disposition.rs
 crates/jack-core/tests/provider_wire_turn.rs
 
 # The provenance corpus and milestone evidence — observation records that pin Jack's behaviour
