@@ -327,11 +327,26 @@ mod tests {
         let d = PermissionDialog::from_request(&req);
         assert_eq!(d.header, "● Edit(jack-edit-probe.txt)");
         // The path is still shown.
-        assert!(d.body.iter().any(|l| l.trim() == "/tmp/jack-edit-probe.txt"));
+        assert!(d
+            .body
+            .iter()
+            .any(|l| l.trim() == "/tmp/jack-edit-probe.txt"));
         // Each replaced line is marked `-`, each replacement line `+` (the repo's diff idiom).
-        assert!(d.body.iter().any(|l| l.trim() == "-let x = 1;"), "{:?}", d.body);
-        assert!(d.body.iter().any(|l| l.trim() == "-let y = 2;"), "{:?}", d.body);
-        assert!(d.body.iter().any(|l| l.trim() == "+let x = 3;"), "{:?}", d.body);
+        assert!(
+            d.body.iter().any(|l| l.trim() == "-let x = 1;"),
+            "{:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.trim() == "-let y = 2;"),
+            "{:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.trim() == "+let x = 3;"),
+            "{:?}",
+            d.body
+        );
         // It is a diff, not the numbered new-file preview a `Write` renders.
         assert!(
             !d.body.iter().any(|l| l.starts_with("  1 ")),
