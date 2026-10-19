@@ -224,6 +224,28 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
     }
 }
 
+/// The named write tools a **read-only** sub-agent may not use. A type is read-only exactly when
+/// its allowlist excludes all of these (see [`is_read_only_subagent`]).
+const READ_ONLY_WRITE_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+
+/// Whether a subagent type is **read-only** — it must not modify the workspace.
+///
+/// A read-only type's allowlist removes the named write tools ([`READ_ONLY_WRITE_TOOLS`]), but the
+/// remaining `Bash` is still a complete write path (its redirection). The caller must therefore
+/// constrain that `Bash` through the permission engine (`jack-perm::ReadOnlyBashEngine`, #219).
+///
+/// Derived from [`tool_allowlist`] — the one source of truth — so this classification can never
+/// drift from the allowlist it describes.
+#[must_use]
+pub fn is_read_only_subagent(subagent_type: Option<&str>) -> bool {
+    match tool_allowlist(subagent_type) {
+        ToolAllowlist::AllExcept(excluded) => READ_ONLY_WRITE_TOOLS
+            .iter()
+            .all(|write| excluded.iter().any(|name| name == write)),
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sub-agent definitions and their OWN system prompts (harness spec §1, §9) — P-21 / P-22.
 // ---------------------------------------------------------------------------------------------
@@ -1394,6 +1416,25 @@ mod tests {
                 assert!(names.contains(&"Write".to_string()));
             }
             other => panic!("expected AllExcept, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_only_types_are_derived_from_their_allowlist() {
+        // The documented read-only types (#219).
+        for ty in ["Explore", "Plan", "verification"] {
+            assert!(is_read_only_subagent(Some(ty)), "{ty} is read-only");
+        }
+        // A type that keeps a write tool is not read-only — the classification tracks the
+        // allowlist, so it cannot drift.
+        for ty in [
+            None,
+            Some("general-purpose"),
+            Some("statusline-setup"), // holds Edit
+            Some("session-takeover"), // holds Edit/Write
+            Some("unknown-type"),
+        ] {
+            assert!(!is_read_only_subagent(ty), "{ty:?} is not read-only");
         }
     }
 
