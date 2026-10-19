@@ -17,7 +17,7 @@ rest of #134's gaps still wait on the operator's separate §2 decision for user-
 ## What exists today (the ground truth this roadmap ranks against)
 
 `jack-beast` is the SAGE **client** seam (1,983 lines, M7 closed 12/12). It reproduces the *observed*
-client contract (`docs/spec/beast/sage-client.md`): recall, record staging, fitness, curator fetch,
+client contract (`docs/spec/sage/sage-client.md`): recall, record staging, fitness, curator fetch,
 and the hook lifecycle — plus the one wire that was actually captured, the **recall** RPC
 (`crates/jack-beast/src/wire.rs`, `HttpSageTransport`, #108). What is *not* there is the behaviour a
 person would experience: a session that starts warm, memory injected into a turn, a fact that commits,
