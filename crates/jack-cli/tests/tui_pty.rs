@@ -2931,7 +2931,7 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
 /// `echo PERMPROBE_OK`, and — if the tool is allowed to run — Jack's follow-up renders `final_text`.
 fn perm_bash_turn() -> String {
     serve_turn_shape(
-        "",
+        "let me run that",
         "call_perm",
         "Bash",
         "{\"command\":\"echo PERMPROBE_OK\"}",
