@@ -99,6 +99,10 @@ each case **individually**, so the ones Jack reproduces are `active` and the res
   payload's documented `<see file>` indirection to a named file in the fixture directory.
 * A diverging active case is a **hard failure** with a unified diff (proved by the stub runs in
   #37).
+* A `cli-cases` manifest may carry the same `setup` scratch tree as a single-case `cli` manifest
+  (#251): it is materialized **once** and shared by every activated case — each runs with
+  `JACK_CONFIG_DIR`/`HOME` pointing at the scratch `cfg`/`home` and (when a `cwd` entry is present)
+  that `cwd`. Without it a config-dependent case cannot be activated.
 
 ### Tool cases — `kind: "tool"` (issue #46)
 
