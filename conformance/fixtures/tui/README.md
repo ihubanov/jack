@@ -8,6 +8,7 @@ Golden captures for the TUI/renderer surface — issue **#20**
 | `stream-json.jsonl` | `stream-json.meta.json` | `--print --verbose --bare --output-format stream-json` on a trivial prompt → 3 JSONL lines (`system/init` → `assistant` → `result/success`) |
 | `stream-json-session-hooks.jsonl` | `stream-json-session-hooks.meta.json` | Same command, no `--bare`, SessionStart hooks active → 9 lines (adds 3 `hook_started` + 3 `hook_response` before `init`) |
 | `stream-json-requires-verbose.txt` | `stream-json-requires-verbose.meta.json` | The byte-exact stderr when `--verbose` is omitted |
+| `workspace-trust-record.json` | — | The **workspace-trust on-disk record** (register row **H-08S**, #202): `<config-home>/.claude.json` → `projects["<abs cwd>"].hasTrustDialogAccepted`, its distribution (31 trusted / 29 untrusted of 60), the `-p` non-persistence negative, and the inconclusive `-p` hook/deny capability probes. See `docs/spec/tui/workspace-trust.md` §4–§5 |
 
 ## How they were captured
 

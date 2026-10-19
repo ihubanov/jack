@@ -1,0 +1,83 @@
+{
+  "_note": "Observed on-disk shape of the workspace-trust decision (register row H-08S, #202). Read-only inspection of the observed CLI's own config home, plus a controlled -p run through /tmp/jack-fleet/probe-run. No reference source was read. Paths are redacted; every other byte is as observed. Companion to docs/spec/tui/workspace-trust.md.",
+  "record": {
+    "where": "<config-home>/.claude.json",
+    "shape": "top-level object; the trust decision lives under its `projects` map, one entry per directory the CLI has seen",
+    "key_rule": "projects[<absolute path of the cwd>] — the key IS the absolute directory path (verbatim)",
+    "trust_field": "hasTrustDialogAccepted (boolean) — true = trusted, false = seen but NOT trusted (a real persisted state, see distribution_observed)",
+    "sibling_fields": [
+      "allowedTools",
+      "disabledMcpjsonServers",
+      "enabledMcpjsonServers",
+      "hasClaudeMdExternalIncludesApproved",
+      "hasClaudeMdExternalIncludesWarningShown",
+      "mcpServers",
+      "mcpContextUris",
+      "exampleFiles",
+      "lastModelUsage",
+      "lastSessionId",
+      "lastSessionMetrics",
+      "lastCost",
+      "lastDuration",
+      "lastFpsAverage",
+      "lastFpsLow1Pct",
+      "lastLinesAdded",
+      "lastLinesRemoved",
+      "lastToolDuration",
+      "lastTotalInputTokens",
+      "lastTotalOutputTokens",
+      "lastAPIDuration",
+      "lastTotalCacheCreationInputTokens",
+      "lastTotalCacheReadInputTokens",
+      "lastTotalWebSearchRequests"
+    ],
+    "sibling_field_note": "the entry is a per-project record, not a bare boolean: the trust flag sits alongside tool/MCP + last-* usage telemetry. Sibling set varies per entry (e.g. exampleFiles present on some).",
+    "example_trusted_redacted": {
+      "key": "/redacted/trusted-project",
+      "hasTrustDialogAccepted": true
+    },
+    "example_untrusted_redacted": {
+      "key": "/redacted/untrusted-project",
+      "hasTrustDialogAccepted": false
+    },
+    "distribution_observed": {
+      "source": "<config-home>/.claude.json of the running CLI",
+      "projects_entries": 60,
+      "hasTrustDialogAccepted_true": 31,
+      "hasTrustDialogAccepted_false": 29
+    }
+  },
+  "persistence_scope": {
+    "claim": "trust is an INTERACTIVE-path artifact: a non-interactive (-p) run neither consults nor writes it",
+    "evidence_clean_p_run": {
+      "setup": "fresh EMPTY CLAUDE_CONFIG_DIR, fresh cwd, the cwd's projects entry NOT pre-seeded",
+      "command": "-p \"say ok\" --output-format json (via /tmp/jack-fleet/probe-run)",
+      "observed_top_level_keys": [
+        "firstStartTime",
+        "migrationVersion",
+        "opusProMigrationComplete",
+        "sonnet1m45MigrationComplete",
+        "userID"
+      ],
+      "observed_projects": "ABSENT — no `projects` key, hence no trust record written for that cwd",
+      "rc": 0
+    },
+    "interpretation": "matches workspace-trust.md §1: the trust question is asked only on the interactive path (in a PTY). -p skips the dialog and records nothing."
+  },
+  "untrusted_capability_probe": {
+    "question": "does trust gate a project-scoped capability (hooks / permission rules) under -p?",
+    "design": "same cwd, pre-seed hasTrustDialogAccepted=false vs true, project-scoped config in the cwd, compare tool_result",
+    "run_a_project_hook": {
+      "config": "<cwd>/.claude/settings.json -> a PreToolUse hook echoing a sentinel",
+      "observed": "sentinel NOT present for EITHER trust state",
+      "reading": "INCONCLUSIVE for trust-gating: the project hook did not fire under -p in either case"
+    },
+    "run_b_project_deny": {
+      "config": "<cwd>/.claude/settings.json -> {\"permissions\":{\"deny\":[\"Bash\"]}}",
+      "modes": ["default", "bypassPermissions"],
+      "observed": "Bash ran, permission_denials empty, result='hello-h08s' for BOTH trust states in BOTH modes",
+      "reading": "INCONCLUSIVE for trust-gating: the project deny rule did not activate under -p in either case"
+    },
+    "conclusion": "under -p this build exposes NO trust-gated capability difference in the probed axes; the trust gate is the interactive dialog, which blocks ALL work until answered (workspace-trust.md §1). Not a licence to claim 'trust is inert' — project settings may simply not load under -p; only the interactive path was not tested for the same axes."
+  }
+}

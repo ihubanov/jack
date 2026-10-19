@@ -1,10 +1,13 @@
 # Spec: Workspace-trust dialog (the pre-session trust question)
 
-**Area:** `area::tui` · **Issue:** #202 · **Status:** M-observation (observed; implementation is
-jack-tui + jack-tools under #202)
+**Area:** `area::tui` · **Issue:** #202 (register row **H-08S**) · **Status:** M-observation (observed;
+implementation is jack-tui + jack-tools under #202)
 **Observed build:** the CLI @ `77c0428` (`dist/cli.mjs`, run interactively)
 **Oracle:** the PTY harness `conformance/tools/capture_tui.py` (120×40, pyte cell-exact frames), run
-in an **untrusted** directory. Fixture: `conformance/fixtures/tui/pty/workspace-trust.txt`.
+in an **untrusted** directory. Fixtures: `conformance/fixtures/tui/pty/workspace-trust.txt` (the
+dialog) and `conformance/fixtures/tui/workspace-trust-record.json` (the persisted record §4 + the `-p`
+capability probes §5). The §4/§5 evidence is a read-only inspection of the observed CLI's own config
+home plus controlled `-p` runs through `/tmp/jack-fleet/probe-run`.
 
 > Clean-room reference material. Every claim is an **observation** of the running binary; no
 > reference source was read. Companion to the permission dialog (`docs/spec/tui/interactive.md` §5)
@@ -91,8 +94,74 @@ This is Jack's intent under #202; it is **not** evidence about the observed CLI:
 
 ---
 
-## 4. Non-coverage
-Observes the observed CLI's trust **dialog** (framing, wording, options, default, three keys). It does
-**not** establish the unobserved keys (§1.2), the exact ANSI styling/colour, the `Security guide`
-affordance, or how the observed CLI persists the answer. It does not change #188, and it does not decide
-Jack's reordering.
+## 4. The persisted trust record (observed)
+
+The answer to the trust question is persisted in the config home's **`.claude.json`**, under a
+`projects` map keyed by directory:
+
+```
+<config-home>/.claude.json
+└── projects
+    └── "<absolute path of the cwd>"   ← the key IS the directory path, verbatim
+        ├── hasTrustDialogAccepted: true|false   ← the trust decision
+        └── …a per-project record (allowedTools, mcpServers, last* telemetry, …)
+```
+
+| part | observed rule |
+|---|---|
+| container | top-level `projects` object in `<config-home>/.claude.json` |
+| key | the **absolute path** of the directory the CLI was run in — one entry per directory *seen* |
+| trust field | `hasTrustDialogAccepted` (boolean): `true` = trusted; `false` = **seen but not trusted** (a real, persisted state) |
+| siblings | the trust flag is **not** a bare boolean — it sits inside a per-project record that also carries `allowedTools`, `disabledMcpjsonServers`, `enabledMcpjsonServers`, `hasClaudeMdExternalIncludesApproved`/`…WarningShown`, `mcpServers`/`mcpContextUris`, `exampleFiles`, and a block of `last*` usage telemetry (`lastModelUsage`, `lastCost`, `lastSessionId`, `lastSessionMetrics`, …). The sibling set varies per entry. |
+
+**Observation (distribution, verified):** in one config home's `.claude.json`, `projects` held **60**
+entries — **31** with `hasTrustDialogAccepted: true` and **29** with `false`. So `false` is a durable
+state the CLI writes, not a transient: a directory can be *seen* without being trusted.
+
+**Observation:** fixture `tui/workspace-trust-record.json` §`record`.
+
+### 4.1 Trust is an interactive-path artifact (observed)
+
+A clean non-interactive run in a **fresh, un-seeded** config home and cwd wrote **no** `projects`
+entry at all:
+
+- **S-H08S-a** `-p "say ok" --output-format json` (via `/tmp/jack-fleet/probe-run`), empty
+  `CLAUDE_CONFIG_DIR`, cwd not previously seen → rc 0; top-level keys were only
+  `firstStartTime, migrationVersion, opusProMigrationComplete, sonnet1m45MigrationComplete, userID`
+  — **`projects` absent**.
+
+This matches §1: the trust question is asked only on the **interactive** path (in a PTY). `-p` skips
+the dialog (§`perm/permission-model.md` §1) and therefore records nothing. The trust record is written
+by a **dialog acceptance**, not by merely running a command in the directory.
+
+---
+
+## 5. Untrusted capability under `--print` (probed — inconclusive on the axes tested)
+
+The register row asks what an **untrusted** workspace *can do* differently. Two project-scoped
+mechanisms were probed under `-p`, pre-seeding the cwd's `hasTrustDialogAccepted` to **false vs true**
+and comparing the tool result:
+
+| probe | project-scoped config in the cwd | observed |
+|---|---|---|
+| **S-H08S-b (hook)** | `<cwd>/.claude/settings.json` with a `PreToolUse` hook echoing a sentinel | sentinel **absent for either** trust state |
+| **S-H08S-c (permission rule)** | `<cwd>/.claude/settings.json` = `{"permissions":{"deny":["Bash"]}}`, under `--permission-mode default` **and** `bypassPermissions` | `Bash` **ran** (result `hello-h08s`), `permission_denials: []` **for either** trust state, in **both** modes |
+
+**Reading (honest, negative):** under `-p` this build exposed **no** trust-gated capability difference
+in either probed axis — the project hook and the project deny rule did not activate for *either* trust
+state. This is recorded as an **inconclusive** probe, not as "trust gates nothing": project-scoped
+settings may simply not load under `-p` (the axis would then be vacuous). The trust gate that *is*
+observed is the **interactive dialog**, which blocks **all** work until answered (§1) — there is no
+"untrusted session" to compare against.
+
+**Observation:** fixture `tui/workspace-trust-record.json` §`untrusted_capability_probe`.
+
+---
+
+## 6. Non-coverage
+Observes the observed CLI's trust **dialog** (framing, wording, options, default, three keys) and the
+**persisted record** (§4). It does **not** establish the unobserved keys (§1.2), the exact ANSI
+styling/colour, the `Security guide` affordance, **which** of the dialog answers writes
+`hasTrustDialogAccepted: false` vs leaving the entry absent, or a genuine trust-gated capability
+difference on the **interactive** path (§5 tested only `-p`). It does not change #188, and it does not
+decide Jack's reordering.
