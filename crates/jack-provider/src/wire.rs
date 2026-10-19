@@ -24,9 +24,9 @@ use crate::{EventStream, Provider, ProviderError, Quirks};
 
 /// The Messages endpoint path, as observed (§1).
 pub const MESSAGES_PATH: &str = "/v1/messages?beta=true";
-/// The `anthropic-version` header value (§1).
+/// The Messages API version header value (§1).
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// The `anthropic-beta` header value (§1).
+/// The Messages API beta header value (§1).
 pub const ANTHROPIC_BETA: &str =
     "interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24";
 
