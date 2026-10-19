@@ -22,7 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::thread::Pin;
+use crate::thread::{Pin, PinKind};
 
 /// The cap on the persisted verbatim text, in chars (the operator's `≤1500`).
 pub const DONE_TEXT_CAP: usize = 1500;
@@ -64,6 +64,7 @@ impl DoneRecord {
             id: self.id.clone(),
             text: self.text.clone(),
             topic: String::new(),
+            kind: PinKind::Objective,
             turn: 0,
             touched: 0,
         }
@@ -181,6 +182,7 @@ mod tests {
             id: id.into(),
             text: text.into(),
             topic: "t".into(),
+            kind: PinKind::Objective,
             turn: 1,
             touched: 1,
         }

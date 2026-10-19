@@ -89,6 +89,23 @@ pub fn switch_check() -> YesNoCheck {
     )
 }
 
+/// Check 3 (groups mode, #221 slice 8) — the binary **objective-head vs referent** classify of an
+/// already-pinnable turn. Binary is far more reliable on the local model than an N-way clustering
+/// judgement, so groups read a single boolean rather than asking "which objective does this belong
+/// to?". Wording is the operator's `HEAD_CHECK`, quoted verbatim in the issue notes. `Some(true)`
+/// pins an objective-head; `Some(false)` a referent; unreachable/below-bar **fails toward objective**.
+#[must_use]
+pub fn head_check() -> YesNoCheck {
+    YesNoCheck::new(
+        "Is this user message itself an OBJECTIVE/GOAL to pursue — something to build, find, fix, or \
+         answer — as opposed to merely naming or binding a TERM/referent the conversation will refer \
+         to?",
+        "it states a goal, a deliverable, or a question-to-resolve — the thing to DO",
+        "it mainly introduces or names a referent/entity ('my table', 'the blocker') rather than \
+         being the goal",
+    )
+}
+
 /// Check 2 — does this turn **resolve or complete** the objective carried by `old`? The retired pin's
 /// verbatim text is named in the question so one batched request can ask about every pin.
 ///
@@ -227,6 +244,19 @@ impl ThreadJudge for HttpThreadJudge {
             .transport
             .judge(&context, &checks, None, RETIRE_TIMEOUT_MS)?;
         Some(retired_from_verdicts(&r, existing))
+    }
+
+    /// Check 3 (groups mode, #221 slice 8): one binary classify of the pinnable turn. `Some(true)`
+    /// when the head check reaches [`JUDGE_BAR`], `Some(false)` when it is answered below the bar, and
+    /// `None` — fail toward objective — when the judge is unreachable or does not answer the check.
+    fn classify_head(&self, turn_text: &str) -> Option<bool> {
+        let mut checks = BTreeMap::new();
+        checks.insert("head".to_string(), head_check());
+        let context = json!({ "turn": turn_text });
+        let r = self
+            .transport
+            .judge(&context, &checks, Some(Effort::High), PIN_TIMEOUT_MS)?;
+        Some(*r.get("head")? >= JUDGE_BAR)
     }
 }
 
@@ -375,6 +405,16 @@ mod tests {
         );
         // The pin and switch questions are distinct — they answer different checks.
         assert_ne!(pin_check().question, switch_check().question);
+        // #221 slice 8: the head check is the operator's HEAD_CHECK wording (binary objective vs
+        // referent), and it names the referent near-miss in no_if.
+        let hc = head_check();
+        assert!(
+            hc.question.contains("OBJECTIVE/GOAL to pursue"),
+            "{}",
+            hc.question
+        );
+        assert!(hc.no_if.contains("referent"), "{}", hc.no_if);
+        assert_ne!(hc.question, pin_check().question);
     }
 
     #[test]

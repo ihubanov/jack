@@ -53,6 +53,7 @@
 pub mod debug;
 pub mod done;
 pub mod embed;
+pub mod groups;
 pub mod hybrid;
 pub mod judge;
 pub mod thread;
@@ -65,6 +66,10 @@ pub use debug::{
 };
 pub use done::{append_done, restore_done, DoneLog, DoneRecord, DONE_FILE_NAME, DONE_TEXT_CAP};
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
+pub use groups::{
+    head_line, render_groups, GroupCursor, GROUP_HANDLES_HEADER, HEAD_LINE_LEN, MAX_GROUP_REFS,
+    MAX_OBJECTIVES, REFERENT_OVERLAP_TH, SUPPRESS_TURNS, SWITCH_MARGIN,
+};
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use judge::{
     is_unsure, judge_config, judge_config_with, judge_request_body, judge_yes_no,
@@ -72,15 +77,16 @@ pub use judge::{
     DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
 };
 pub use thread::{
-    done_ledger, falsy, format_resolved, inject_pins_first, log_pins, rank_pins, standing_ledger,
-    thread_enabled, thread_enabled_from, Objective, Pin, ThreadJudge, ThreadState, ThreadUpdate,
-    UnreachableJudge, DEFAULT_STALE_TURNS, MAX_PINS, MAX_RESOLVED, RESOLVED_HEADER, RESOLVED_WIDTH,
-    STANDING_HEADER, THREAD_PIN_HEADER,
+    done_ledger, falsy, format_resolved, groups_enabled, groups_enabled_from, inject_heads_first,
+    inject_pins_first, log_pins, rank_pins, standing_ledger, thread_enabled, thread_enabled_from,
+    Objective, Pin, PinKind, ThreadJudge, ThreadParts, ThreadState, ThreadUpdate, UnreachableJudge,
+    DEFAULT_STALE_TURNS, MAX_PINS, MAX_RESOLVED, RESOLVED_HEADER, RESOLVED_WIDTH, STANDING_HEADER,
+    THREAD_PIN_HEADER,
 };
 pub use thread_judge::{
-    live_thread_judge, objective_from_verdict, pin_check, retire_check, retired_from_verdicts,
-    switch_check, topic_key, HttpThreadJudge, JudgeTransport, NoTransport, JUDGE_BAR,
-    PIN_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
+    head_check, live_thread_judge, objective_from_verdict, pin_check, retire_check,
+    retired_from_verdicts, switch_check, topic_key, HttpThreadJudge, JudgeTransport, NoTransport,
+    JUDGE_BAR, PIN_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
 };
 pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
 pub use virtualize::{
