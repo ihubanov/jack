@@ -246,9 +246,8 @@ pub fn thread_enabled() -> bool {
 }
 
 /// Resolve the **working-memory groups** switch (#221 slice 8) through a caller-supplied key getter —
-/// the pure core of [`groups_enabled`]. **Default ON**, mirroring the operator's
-/// `threadGroupsEnabled() = !isEnvDefinedFalsy(BEAST_SAGE_THREAD_GROUPS)`: absent/empty enables
-/// groups, only an explicit falsy value opts out. Groups only ever act inside [`ThreadState`] when
+/// the pure core of [`groups_enabled`]. **Default ON**: absent/empty enables groups, only an
+/// explicit falsy value opts out. Groups only ever act inside [`ThreadState`] when
 /// the thread tier is itself on.
 #[must_use]
 pub fn groups_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
