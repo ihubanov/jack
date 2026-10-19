@@ -26,6 +26,13 @@ serde_json.workspace = true
 # Version is pinned in the workspace root to the 1.87-safe upper bound (#80).
 uuid.workspace = true
 
+[features]
+# The live HTTP transport for the active-thread tier's judge (#221): enables jack-dynmem's
+# `live-transport`, the real judge client. OFF by default so the fleet's rustc-1.87 default build
+# stays green (reqwest's tree needs ≥1.88); jack-cli forwards its own `live-transport` feature here
+# for a release/CI build. Without it the judge is the fail-open floor — the tier is a quiet no-op.
+live-transport = ["jack-dynmem/live-transport"]
+
 [dev-dependencies]
 # Drives the async agent loop in tests; the lib itself stays runtime-agnostic.
 tokio = { version = "1", features = ["macros", "rt"] }

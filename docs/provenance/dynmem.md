@@ -143,6 +143,7 @@ the first commit, not retrofits.
 | 2026-10-18 | **The tier update runs OFF the turn path, on a dedicated OS thread.** `record_tier` spawns a `std::thread` (`jack-core` is runtime-agnostic — no `tokio` in its dependencies, so `spawn_blocking` is unavailable) to run `observe_turn`; the live judge `block_on`s its own private runtime, which would **panic** inside the session's async runtime. The pre-check on the seen-set avoids spawning for a turn already judged. | Contract from issue #221 ("fire-and-forget off the turn path") + the `live_thread_judge` runtime warning; graded by `agent::tests::record_tier_pins_the_objective_turn_off_the_turn_path`. | — | — (unit fixtures) |
 | 2026-10-19 | **A finished objective survives a restart (slice 6) — the done ledger is persisted to a per-project file.** `done.rs` appends one line per **retired-as-done** objective (`DoneRecord {sid, id, text, at}`; text capped verbatim at `DONE_TEXT_CAP = 1500` chars) to `<dir>/done.jsonl`, written from `ThreadState::record_resolved` — the completion-supersede path only — on the (already off-turn) retire path. Best-effort: a filesystem failure never errors. On cold start `ThreadState::restore_done` loads the newest `MAX_RESOLVED` records **for this session** into the resolved set before any new turn is judged, and emits `done-restore: N finished objectives`. | Upstream `53a1cd0` (claude-local !204, merged `5b40aa39`), issued as the #221 note "finished objectives survive a restart"; graded by `done::tests::a_finished_objective_survives_a_restart_verbatim`, `done::tests::a_superseded_pin_is_written_and_restored_through_threadstate`, and `done::tests::the_persisted_text_is_capped_verbatim`. | — (operator-authored port) | — (unit fixtures) |
 | 2026-10-19 | **Restore is session-scoped and keeps only the newest entries.** `restore_done` skips every record whose `sid` differs from the live session (so a second session in the same directory restores none of the first's entries, matching session-scoped recall, ledger #228 row 21) and keeps the newest `n`, oldest dropped. A missing file, or an unreadable line, is an empty restore — never an error. | The #221 note (other sessions' entries are never restored) + row 21; graded by `done::tests::another_sessions_entries_are_never_restored`, `done::tests::restore_keeps_only_the_newest_n`, and `done::tests::a_missing_file_restores_nothing_not_an_error`. | — | — (unit fixtures) |
+| 2026-10-19 | **The tier is ARMED at the CLI seam (slice 7) — the wire that slice 5 lacked a caller for.** `Agent::with_thread_tier_for_session(config_home, session_id)` builds the `ThreadState` with its per-project done file beside the dynmem store (`<config_home>/dynmem`), restores this session's finished objectives into the done ledger **before** the first turn is judged, builds the live judge, and calls `with_thread_tier` in one step — hiding `jack-dynmem` types so the CLI names only jack-core. Both `Agent` construction sites in `jack-cli` (`turn.rs`, the `-p` turn; `interactive.rs`, the TUI loop) now call it beside `with_dynmem_store`. An empty session id, or a disabled tier (`JACK_DYN_MEM_THREAD` falsy), arms nothing. The judge reaches the wire only under `live-transport`: `jack-core` gains a `live-transport` feature forwarding `jack-dynmem/live-transport`, and `jack-cli`'s own feature forwards it — off by default so the rustc-1.87 build stays green. | The #221 note (the arming "is the next increment and touches the CLI wiring"); graded by `agent::tests::with_thread_tier_for_session_arms_a_session_only` and the reused tier tests (`done::tests::*`, `thread::tests::*`, `thread_judge::tests::*`). | — (operator-authored port) | — (unit fixtures) |
 
 **Non-coverage (slice 2).** The judge client is **not yet wired to a `ThreadJudge`** by itself — that
 is slice 3, which supplies `HttpThreadJudge` (above). `HUNCH_REF` / `hunchProvision` (auto-starting
@@ -211,7 +212,19 @@ nowhere (no `with_thread_tier`/`with_done_log` call site outside tests), so a li
 yet persist or restore. The arming (build the `ThreadState` + `DoneLog` + live judge and call
 `with_thread_tier`) is the next increment and touches the CLI wiring. Only the verbatim `text` is
 read back on restore; `topic`/`turn` are reconstructed empty, which is sufficient for the done
-ledger (it injects the verbatim ask) but is not a full round-trip of the pin.
+ledger (it injects the verbatim ask) but is not a full round-trip of the pin. *(Superseded by slice
+7 above: the CLI now arms the tier at both `Agent` construction sites, so a live session persists
+on retire and restores on cold start.)*
+
+**Non-coverage (slice 7).** The arming wires the **state**, the **done file**, and the **judge**, but
+the tier still does not inject as one header-framed block (the pin-group framing from slice 4's
+non-coverage remains open, paired with the working-memory **groups** slice), and the retire/park
+**reason** distinction is still absent. The restore is a partial pin round-trip: only the verbatim
+`text` is read back (`topic`/`turn` reconstructed empty), per slice 6. The judge's live reach is
+gated on `live-transport`: under the default rustc-1.87 build the judge is the fail-open floor, so
+the tier is armed but a quiet no-op — the arming is wired, not yet exercised end-to-end until a
+`live-transport` build runs against a judge service. The three "Decision AWAITING OPERATOR" items
+(check wording, which retirements populate the done ledger, `DEFAULT_STALE_TURNS`) remain open.
 
 # Provenance — dynmem — the debug sink and the sufficiency measure (#225)
 

@@ -666,7 +666,11 @@ async fn prepare(
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so the
     // fold recalls what this session has written (#235). Fail-open — an empty store leaves the
     // request byte-identical until memory exists (invariant 3).
-    .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home));
+    .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
+    // #221 arming: build the active-thread tier (its done file beside the dynmem store, restored
+    // for this session) and the live judge, then arm it. Fail-open — an unreachable judge leaves
+    // the tier a quiet no-op.
+    .with_thread_tier_for_session(&config_home, &plan.id);
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).

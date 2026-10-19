@@ -18,6 +18,9 @@ default = []
 # release/CI build enables it. `--no-stream` (Request::stream = false) remains the escape.
 live-transport = [
     "jack-provider/live-transport",
+    # The active-thread tier's judge reaches the wire only when the dynmem live transport is on
+    # (#221); off by default with everything else here so the rustc-1.87 build stays green.
+    "jack-core/live-transport",
     "dep:jack-mcp",
     "jack-mcp/remote-transport",
 ]

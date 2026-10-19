@@ -579,6 +579,38 @@ impl Agent {
         self
     }
 
+    /// Arm the **active-thread tier** for a session from the environment (#221 arming): build the
+    /// [`ThreadState`](jack_dynmem::ThreadState) with its per-project **done file**
+    /// ([`DoneLog`](jack_dynmem::DoneLog)) beside the dynmem store (`<config_home>/dynmem`), restore
+    /// this session's finished objectives into the done ledger, and build the live judge — then arm
+    /// the tier in one call. This is the CLI's entry point; it hides `jack-dynmem` types so the CLI
+    /// names only jack-core.
+    ///
+    /// Restore runs **before** the first turn is judged, so a session that finished work before a
+    /// restart neither re-pins nor re-chases it (note 8305). The judge is the live client
+    /// ([`jack_dynmem::live_thread_judge`]) — fail-open, so an unreachable judge (or a build without
+    /// the `live-transport` feature) leaves the tier a quiet no-op, [`Self::with_thread_tier`]'s floor.
+    ///
+    /// Arms **nothing** when the tier is disabled (`JACK_DYN_MEM_THREAD` falsy) or the session id is
+    /// empty — the tier stays exactly as unarmed as a bare [`Self::new`].
+    pub fn with_thread_tier_for_session(
+        self,
+        config_home: impl AsRef<std::path::Path>,
+        session_id: impl AsRef<str>,
+    ) -> Self {
+        let sid = session_id.as_ref();
+        if sid.is_empty() || !jack_dynmem::thread_enabled() {
+            return self;
+        }
+        let done_log = jack_dynmem::DoneLog::new(config_home.as_ref().join("dynmem"), sid);
+        let mut state = jack_dynmem::ThreadState::new(true).with_done_log(done_log);
+        // Cold start: restore the newest finished objectives for this session before any new turn
+        // is judged (the done ledger, slice 6). No sink here — it is a diagnostics-only emit.
+        state.restore_done(None);
+        let judge = jack_dynmem::live_thread_judge(jack_dynmem::judge_config());
+        self.with_thread_tier(state, Some(Arc::new(judge)))
+    }
+
     /// #220 slice 4: the recall scope for this agent's fold — session-scoped (the default) when a
     /// session id is configured, else project scope. Only a main thread reaches recall
     /// ([`Self::main_thread`]), so a session-scoped recall can never be driven by a sub-agent.
@@ -2019,6 +2051,41 @@ mod tests {
         ) -> Option<Vec<String>> {
             Some(Vec::new())
         }
+    }
+
+    /// #221 arming: a session arms the tier (the state carries its done file + live judge); an empty
+    /// session id arms **nothing** — the tier stays exactly as unarmed as a bare `Agent::new`. The
+    /// tier switch is default **ON**, so a non-empty id arms unless the environment explicitly
+    /// disables it (the CI environment does not).
+    #[tokio::test]
+    async fn with_thread_tier_for_session_arms_a_session_only() {
+        let dir = std::env::temp_dir().join(format!("jack-221-arm-{}", std::process::id()));
+
+        let unarmed = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier_for_session(&dir, "");
+        assert!(
+            unarmed.thread_state.is_none(),
+            "an empty session id must arm no tier"
+        );
+
+        let armed = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier_for_session(&dir, "sess-arm");
+        assert!(
+            armed.thread_state.is_some(),
+            "a session id must arm the tier (default ON)"
+        );
     }
 
     /// The tier's READ side, wired into request assembly (#221): a pinned objective is injected in
