@@ -522,6 +522,21 @@ impl SessionHistory {
         Ok(flagged)
     }
 
+    /// Flag `changed` — paths a workspace scan reports as modified **outside** the edit tools (a
+    /// shell redirect, a `git checkout`) — against `turn`, so [`Self::untracked`] and the `/rewind`
+    /// picker can warn instead of silently clobbering them (see [`FileHistory::note_external`],
+    /// which drops the ones an edit tool snapshotted this turn). The caller supplies the scan: this
+    /// layer never touches the working tree (see the module note on "Not a VCS"). Returns the paths
+    /// newly flagged.
+    pub fn note_external<P: AsRef<Path>>(
+        &self,
+        turn: u64,
+        changed: impl IntoIterator<Item = P>,
+    ) -> io::Result<Vec<PathBuf>> {
+        let mut session = self.lock();
+        session.store.note_external(turn, changed)
+    }
+
     /// The checkpoint for user turn `turn` (see [`FileHistory::checkpoint`]).
     #[must_use]
     pub fn checkpoint(&self, turn: u64) -> Checkpoint {
