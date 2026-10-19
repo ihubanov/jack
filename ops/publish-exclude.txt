@@ -65,7 +65,7 @@ docs/release/
 # Internal working docs: plans of record, audits, triage, inventories, operator decisions.
 # None is product documentation. The PRODUCT spec ships (docs/spec/**), together with the three
 # operator design inputs kept below.
-docs/anthropic-trace-triage.md
+docs/provider-trace-triage.md
 docs/beast-sage-roadmap.md
 docs/claude-local-inventory.md
 docs/definition-of-complete.md
