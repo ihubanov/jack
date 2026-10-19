@@ -48,7 +48,7 @@ conformance/
 # is a separate cargo target, so dropping it breaks no build. The `#[cfg(test)]` pins inside LIBRARY
 # src modules (jack-provider/src/{wire,live,openai}.rs, jack-tui/src/headless.rs) cannot be dropped
 # this way and are a follow-up (feature-gate the pin); flagged in #242, not fixed here.
-crates/jack-beast/tests/wire.rs
+crates/jack-sage/tests/wire.rs
 crates/jack-cli/tests/held_session.rs
 crates/jack-cli/tests/m1_gate.rs
 crates/jack-cli/tests/sage_turn.rs
