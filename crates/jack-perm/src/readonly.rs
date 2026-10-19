@@ -18,7 +18,9 @@
 //!   such as `env` / `xargs` / `command`, which could smuggle another command past a first-word
 //!   check) is refused;
 //! - the documented write-capable `find` predicates (`-exec`, `-delete`, …) and write-capable
-//!   `git` subcommands are refused.
+//!   `git` subcommands are refused;
+//! - an allowlisted command is not invoked with one of its own write-capable options
+//!   ([`WRITE_OPTIONS`]: `git`'s `--output`, `xxd`'s `-r`) — the write-flag hole of issue #246.
 //!
 //! Default-deny is deliberate: these types *are* the harness's read-only posture, so an
 //! unrecognised command fails closed rather than being trusted. The **documented** read-only
@@ -31,8 +33,9 @@
 //! when splitting segments and detecting redirection, but a command can still write through a
 //! channel this list does not name (e.g. a language runtime reached by a bare-name command that
 //! is *not* allowlisted is refused, which is the common case; the residual risk is an allowlisted
-//! command taking a write-capable flag). It is a safety net over the documented contract, not a
-//! kernel boundary — the sandbox (`jack-sandbox`) remains the enforcement of last resort.
+//! command taking a write-capable flag **not** named in [`WRITE_OPTIONS`]). It is a safety net
+//! over the documented contract, not a kernel boundary — the sandbox (`jack-sandbox`) remains the
+//! enforcement of last resort.
 
 use std::sync::Arc;
 
@@ -139,6 +142,23 @@ const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "count-objects",
     "var",
 ];
+
+/// Write-capable options of otherwise-read-only commands, keyed by the command's basename
+/// (issue #246).
+///
+/// [`READ_ONLY_COMMANDS`] admits a command by *name*; a handful of those commands can still be
+/// turned into a write by an *argument* — `git diff` / `git log` accept `--output=<file>`, and
+/// `xxd -r` reverts a hex dump back to binary, writing `outfile`. A segment carrying one of these
+/// options is refused even though its command is allowlisted.
+///
+/// Spellings are taken from each tool's own documentation, not guessed:
+/// - `--output=<file>` — git-diff(1), git-log(1); also matched in the `--output <file>` form.
+/// - `-r` / `-revert` — xxd(1) (`xxd -r [options] [infile [outfile]]`).
+///
+/// This is deliberately a small allowlist of *known* write options, not a blanket `-o` / `-O`
+/// rule: `-o` is read-only for several allowlisted commands (`grep -o`, `ls -o`), so refusing it
+/// by name alone would break the documented read-only shell.
+const WRITE_OPTIONS: &[(&str, &[&str])] = &[("git", &["--output"]), ("xxd", &["-r", "-revert"])];
 
 /// A [`PermissionEngine`] decorator that refuses a `Bash` command which is not read-only,
 /// deferring **every** other decision to the inner engine (issue #219).
@@ -288,11 +308,37 @@ fn segment_is_read_only(segment: &str) -> bool {
     // A path (`/bin/ls`) is judged by its basename.
     let word = word.rsplit('/').next().unwrap_or(word);
     let args = &tokens[idx + 1..];
+    if has_write_option(word, args) {
+        return false;
+    }
     match word {
         "git" => git_is_read_only(args),
         "find" => !args.iter().any(|a| MUTATING_FIND_PREDICATES.contains(a)),
         _ => READ_ONLY_COMMANDS.contains(&word),
     }
+}
+
+/// Whether an otherwise-read-only `command` is invoked with one of its write-capable options
+/// ([`WRITE_OPTIONS`], issue #246).
+///
+/// An option matches both bare (`--output file`) and assigned (`--output=file`); the assigned form
+/// is matched by prefix of `option=` so a *different*, read-only option that merely shares the
+/// stem (`--output-indicator-new`) is left alone.
+fn has_write_option(command: &str, args: &[&str]) -> bool {
+    for &(cmd, options) in WRITE_OPTIONS {
+        if cmd != command {
+            continue;
+        }
+        for &option in options {
+            if args
+                .iter()
+                .any(|arg| *arg == option || arg.starts_with(&format!("{option}=")))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether a token is a leading `VAR=value` assignment (not a command or an option).
@@ -359,6 +405,11 @@ mod tests {
             "git status",
             "grep -rn 'fn main' src",
             "ls -la | grep target",
+            // Positive controls for the #246 write-option check: these must NOT be over-refused.
+            "git diff --output-indicator-new=+",
+            "grep -o 'pattern' src/main.rs",
+            "ls -o src",
+            "xxd src/main.rs",
         ] {
             assert!(
                 is_read_only_command(command),
@@ -385,6 +436,14 @@ mod tests {
             "git add src/main.rs",
             "git commit -m x",
             "git checkout main",
+            // Write-capable flags of allowlisted commands (issue #246). Each of these is approved
+            // by name alone on the pre-#246 classifier.
+            "git diff --output=/tmp/out.txt",
+            "git log --output /tmp/out.txt",
+            "git show --output=pwn.rs",
+            "xxd -r dump.hex out.bin",
+            "xxd -revert dump.hex out.bin",
+            "sort -o /tmp/out.txt /dev/null",
             "find . -exec rm {} ;",
             "find . -delete",
             "env rm -f src/main.rs",
