@@ -844,19 +844,17 @@ pub async fn run_interactive(
                 };
                 turn_active.store(false, std::sync::atomic::Ordering::Relaxed);
                 // #232: close the file-edit turn — scan the tracked files for changes the edit
-                // tools did not make (a shell `sed`, `git checkout`) and flag them untracked.
+                // tools did not make (a shell `sed`, `git checkout`) and flag them untracked. The
+                // external working-tree scan is DEFERRED to after the session write (below): it
+                // runs a synchronous `git` subprocess, and keeping it off the session-write path
+                // means a slow or stalled scan can never prevent the reply from being recorded.
+                let mut scan_turn: Option<u64> = None;
                 if let Some(h) = file_history.as_ref() {
                     let turn = h.current_turn();
                     if let Err(err) = h.end_turn(turn) {
                         eprintln!("error: file-history: {err}");
                     }
-                    // A file changed outside the edit tools — one Jack never snapshotted — is not in
-                    // the tracked set, so `end_turn` cannot see it. Flag the working tree's changes
-                    // too, so `/rewind` warns rather than clobbering them.
-                    let external = crate::git::external_changes(&cwd);
-                    if let Err(err) = h.note_external(turn, external) {
-                        eprintln!("error: file-history: {err}");
-                    }
+                    scan_turn = Some(turn);
                 }
                 // Forward anything the turn streamed just before it finished: `done_rx` can win the
                 // select race against the last deltas, which are still queued on the channel. We
@@ -952,6 +950,16 @@ pub async fn run_interactive(
                             stop_reason: StopReason::Error,
                         })
                         .await;
+                    }
+                }
+                // #232 (cont.): flag files changed outside the edit tools — one Jack never
+                // snapshotted, so `end_turn` cannot see it — so `/rewind` warns rather than
+                // clobbering them. Runs AFTER the session write (the outcome match just above), so
+                // the best-effort scan stays off the persistence path.
+                if let (Some(h), Some(turn)) = (file_history.as_ref(), scan_turn) {
+                    let external = crate::git::external_changes(&cwd);
+                    if let Err(err) = h.note_external(turn, external) {
+                        eprintln!("error: file-history: {err}");
                     }
                 }
             }
