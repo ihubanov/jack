@@ -86,9 +86,9 @@ pub fn write_entry(config_home: impl AsRef<Path>, entry: &RegistryEntry) -> io::
 
 /// Whether `pid` is a running process.
 ///
-/// Observed liveness signal (`peer/liveness.json`): the reference lists a peer iff its *process*
+/// Observed liveness signal (`peer/liveness.json`): the upstream tool lists a peer iff its *process*
 /// exists — a live socket with a dead pid is not listed. On Linux this is `/proc/<pid>`; the
-/// exact predicate the reference uses is not further pinned (held).
+/// exact predicate the upstream tool uses is not further pinned (held).
 #[must_use]
 pub fn pid_is_running(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
@@ -108,7 +108,7 @@ pub struct Peer {
 /// Discover live peers under `config_home`: scan `sessions/*.json`, keep entries whose **pid is
 /// running**, and return them as addressable [`Peer`]s.
 ///
-/// Ordering is by name then pid (the reference's ordering was not observed — held).
+/// Ordering is by name then pid (the upstream tool's ordering was not observed — held).
 pub fn list_peers(config_home: impl AsRef<Path>) -> io::Result<Vec<Peer>> {
     let dir = sessions_dir(config_home);
     let mut peers = Vec::new();
@@ -143,7 +143,7 @@ pub fn list_peers(config_home: impl AsRef<Path>) -> io::Result<Vec<Peer>> {
 
 /// Render the `ListPeers` text for `peers` (the observed format):
 /// `N session(s). Address one with SendMessage using its address field.` then one
-/// `  <name>  ->  send to: <addr>  <cwd>` line per peer. An empty list returns the reference's
+/// `  <name>  ->  send to: <addr>  <cwd>` line per peer. An empty list returns the upstream tool's
 /// no-peers sentence.
 #[must_use]
 pub fn render_list(peers: &[Peer]) -> String {
@@ -183,7 +183,7 @@ mod tests {
             started_at: 1,
             kind: "interactive".into(),
             entrypoint: "cli".into(),
-            messaging_socket_path: "/tmp/claude-local-1000/42.sock".into(),
+            messaging_socket_path: "/tmp/jack-1000/42.sock".into(),
             name: Some("peerX".into()),
             agent_id: Some("ab".into()),
         };
@@ -196,7 +196,7 @@ mod tests {
         ] {
             assert!(json.contains(key), "missing {key} in {json}");
         }
-        assert_eq!(entry.address(), "uds:/tmp/claude-local-1000/42.sock");
+        assert_eq!(entry.address(), "uds:/tmp/jack-1000/42.sock");
     }
 
     #[test]
@@ -217,7 +217,7 @@ mod tests {
             started_at: 1,
             kind: "interactive".into(),
             entrypoint: "cli".into(),
-            messaging_socket_path: format!("/tmp/claude-local-1000/{}.sock", std::process::id()),
+            messaging_socket_path: format!("/tmp/jack-1000/{}.sock", std::process::id()),
             name: Some("peerLiveNoSock".into()),
             agent_id: None,
         };
@@ -237,7 +237,7 @@ mod tests {
         let rendered = render_list(&peers);
         assert!(rendered.starts_with("1 session(s). Address one with SendMessage"));
         assert!(rendered.contains(&format!(
-            "  peerLiveNoSock  ->  send to: uds:/tmp/claude-local-1000/{}.sock  /tmp/peerD",
+            "  peerLiveNoSock  ->  send to: uds:/tmp/jack-1000/{}.sock  /tmp/peerD",
             std::process::id()
         )));
         let _ = std::fs::remove_dir_all(&home);

@@ -20,7 +20,7 @@ use std::io;
 
 /// A bound peer inbox at `path`.
 ///
-/// Removes its socket file on drop (the reference's socket disappears when the process exits).
+/// Removes its socket file on drop (the upstream tool's socket disappears when the process exits).
 pub struct PeerInbox {
     path: PathBuf,
     listener: UnixListener,
@@ -174,7 +174,7 @@ mod tests {
             })
         };
         let stream = UnixStream::connect(&path).unwrap();
-        let sent = Frame::message("peerA-zz", "hi", "uds:/tmp/claude-local-1000/1.sock");
+        let sent = Frame::message("peerA-zz", "hi", "uds:/tmp/jack-1000/1.sock");
         let reply = client::exchange(stream, &sent).unwrap();
         assert!(reply.is_delivered());
         assert_eq!(rx.recv().unwrap(), sent);

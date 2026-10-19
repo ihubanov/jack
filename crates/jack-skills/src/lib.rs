@@ -22,7 +22,7 @@
 //!
 //! This loader **tolerates** malformed/absent frontmatter: every `SKILL.md` under a skill dir is
 //! **loaded**, with `name` falling back to the directory name and the body falling back to the
-//! whole document. That is **parity** with the reference (spec §3), not a safety choice — a
+//! whole document. That is the upstream contract (spec §3), not a safety choice — a
 //! "malformed → skip + warn" policy would be a *divergence*. (An operator directive initially
 //! asked for skip-loud, on the assumption the spec recorded it; the observation refuted that.)
 //!
@@ -56,7 +56,7 @@ pub enum SkillSource {
 }
 
 impl SkillSource {
-    /// The lowercase label used in the reference's accounting line (§1.2).
+    /// The lowercase label used in the upstream accounting line (§1.2).
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
@@ -77,7 +77,7 @@ pub struct Skill {
     /// A one-line description (frontmatter `description`; empty if absent).
     pub description: String,
     /// The markdown **body** — after a well-formed frontmatter block, else the whole document
-    /// (the reference tolerates a missing/unterminated fence; §3).
+    /// (the upstream tool tolerates a missing/unterminated fence; §3).
     pub body: String,
     /// Which layer it came from.
     pub source: SkillSource,
@@ -191,7 +191,7 @@ impl SkillSet {
         self.skills.is_empty()
     }
 
-    /// The reference's accounting line shape (§1.2), e.g.
+    /// The upstream accounting line shape (§1.2), e.g.
     /// `Loaded N unique skills (N unconditional, …)`.
     #[must_use]
     pub fn accounting_line(&self) -> String {
@@ -213,8 +213,8 @@ impl fmt::Display for Skill {
 
 /// Discover skills under one root: every **immediate subdirectory** containing a `SKILL.md`
 /// is a skill (layout per `skill-loader.md` §1). **Every** such `SKILL.md` loads — malformed
-/// frontmatter is tolerated, not skipped (§3). A missing root contributes nothing (the reference
-/// logs a non-fatal `rg error` there).
+/// frontmatter is tolerated, not skipped (§3). A missing root contributes nothing (the upstream
+/// tool logs a non-fatal `rg error` there).
 #[must_use]
 pub fn discover_root(root: &Path, source: SkillSource) -> SkillSet {
     let mut set = SkillSet::default();
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(
             set.len(),
             3,
-            "all three load (tolerant), like the reference"
+            "all three load (tolerant), like the upstream tool"
         );
         assert_eq!(set.count_from(SkillSource::User), 3);
         assert!(set.accounting_line().contains("Loaded 3 unique skills"));
