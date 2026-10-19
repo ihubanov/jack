@@ -82,7 +82,6 @@ fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
         .env("HOME", dir)
         .env("JACK_CONFIG_DIR", dir)
         .env("JACK_SAGE_BIN", node)
-        .env("JACK239_DEBUG", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(

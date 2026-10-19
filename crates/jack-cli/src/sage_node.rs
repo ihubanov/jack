@@ -208,13 +208,6 @@ static SHUTDOWN_ARMED: AtomicBool = AtomicBool::new(false);
 /// block on it ([`await_signal_shutdown`]) instead of exiting out from under a teardown in progress.
 static SHUTDOWN_WATCHER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-/// TEMPORARY #239 diagnostic. Remove before merge. Gated on `JACK239_DEBUG` so no shipped stderr.
-fn probe(msg: &str) {
-    if std::env::var_os("JACK239_DEBUG").is_some() {
-        eprintln!("jack239: {msg}");
-    }
-}
-
 /// #239: the **async-signal-safe** half — record which fatal signal arrived and return.
 ///
 /// The teardown cannot run HERE: [`detach_on_exit`] takes a lock and touches the filesystem, and a
@@ -247,9 +240,7 @@ pub(crate) fn install_shutdown_teardown() {
     let watcher = std::thread::spawn(|| loop {
         let sig = FATAL_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
-            probe(&format!("watcher saw signal {sig}"));
             detach_on_exit();
-            probe("watcher returned from detach_on_exit");
             // Restore the default disposition and re-raise, so the process dies OF the signal
             // (status 128+sig) exactly as an unhandled signal would — but only after the node is
             // stopped and the sentinel removed.
@@ -549,36 +540,23 @@ fn into_object(v: serde_json::Value) -> serde_json::Map<String, serde_json::Valu
 /// attacher or by [`stop`].
 pub(crate) fn detach_on_exit() {
     if !ATTACHED.swap(false, Ordering::SeqCst) {
-        probe("detach early: ATTACHED was false");
         return;
     }
     let Some(home) = sage_home() else {
-        probe("detach early: no sage_home");
         return;
     };
     let lock = home.join("start.lock");
     let Ok(_held) = acquire_lock(&lock) else {
-        probe("detach early: could not acquire start lock");
         return; // best-effort: the age-out path still recovers a stuck node
     };
     let Some(v) = read_sentinel_json(&home) else {
-        probe(&format!(
-            "detach early: no sentinel at {}",
-            sentinel(&home).display()
-        ));
         return;
     };
     let me = self_attacher();
     let mut live = live_attachers(&v);
-    probe(&format!("detach: live={} me={me}", live.len()));
     live.retain(|a| a != &me);
-    probe(&format!(
-        "detach: after retain live={} (empty => stop_locked + remove sentinel)",
-        live.len()
-    ));
     if live.is_empty() {
         stop_locked(&home, &v);
-        probe("detach: stop_locked done");
     } else {
         let mut obj = into_object(v);
         obj.insert("attachers".into(), serde_json::Value::Array(live));
