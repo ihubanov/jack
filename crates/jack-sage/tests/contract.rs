@@ -255,7 +255,7 @@ fn malformed_envelope_is_an_error_not_empty() {
 
 #[test]
 fn session_start_is_warm_and_carries_the_sentinel_when_memories_exist() {
-    let sage =HookedSage::new(Scripted::new(vec![Ok(envelope(vec![record("m")], 0))]));
+    let sage = HookedSage::new(Scripted::new(vec![Ok(envelope(vec![record("m")], 0))]));
     let ctx = sage.session_start("recent").unwrap();
     assert!(ctx.starts_with("SAGE: recent committed memories (direct-write SessionStart hook)"));
     assert!(
@@ -266,7 +266,7 @@ fn session_start_is_warm_and_carries_the_sentinel_when_memories_exist() {
 
 #[test]
 fn session_start_on_empty_store_has_no_sentinel_and_no_error() {
-    let sage =HookedSage::new(Scripted::new(vec![Ok(envelope(vec![], 0))]));
+    let sage = HookedSage::new(Scripted::new(vec![Ok(envelope(vec![], 0))]));
     let ctx = sage.session_start("recent").unwrap();
     assert!(!ctx.contains(MEMORY_SENTINEL));
     assert!(ctx.contains("no committed memories to prefetch"));
@@ -274,7 +274,7 @@ fn session_start_on_empty_store_has_no_sentinel_and_no_error() {
 
 #[test]
 fn session_start_propagates_the_broken_signal() {
-    let sage =HookedSage::new(Down);
+    let sage = HookedSage::new(Down);
     assert!(sage.session_start("recent").unwrap_err().is_transport());
 }
 
@@ -282,7 +282,7 @@ fn session_start_propagates_the_broken_signal() {
 fn dispatch_maps_the_hook_events_to_the_observed_calls() {
     // SessionStart -> sage_recall
     let t = Scripted::new(vec![Ok(envelope(vec![record("m")], 0))]);
-    let sage =HookedSage::new(t);
+    let sage = HookedSage::new(t);
     let out = sage
         .dispatch(
             "SessionStart",
@@ -294,7 +294,7 @@ fn dispatch_maps_the_hook_events_to_the_observed_calls() {
 
     // UserPromptSubmit with an empty store -> no context injected, still no error.
     let t = Scripted::new(vec![Ok(envelope(vec![], 0))]);
-    let sage =HookedSage::new(t);
+    let sage = HookedSage::new(t);
     let out = sage
         .dispatch("UserPromptSubmit", &json!({"prompt": "hi"}))
         .unwrap();
@@ -306,7 +306,7 @@ fn dispatch_maps_the_hook_events_to_the_observed_calls() {
         Ok(json!({"ok": true})),
         Ok(json!([{"task": "t1"}, {"task": "t2"}])),
     ]);
-    let sage =HookedSage::new(t);
+    let sage = HookedSage::new(t);
     let out = sage
         .dispatch("Stop", &json!({"last_assistant_message": "done"}))
         .unwrap()
@@ -318,7 +318,7 @@ fn dispatch_maps_the_hook_events_to_the_observed_calls() {
     assert_eq!(calls[1].0, "sage_backlog");
 
     // An unwired event does nothing.
-    let sage =HookedSage::new(Down);
+    let sage = HookedSage::new(Down);
     assert_eq!(sage.dispatch("PreToolUse", &json!({})).unwrap(), None);
 }
 
@@ -332,10 +332,7 @@ fn stop_reports_the_open_task_count_from_the_curator_pass() {
 #[test]
 fn with_domain_applies_the_role_to_outgoing_requests() {
     let t = Scripted::new(vec![Ok(envelope(vec![], 0))]);
-    let sage =HookedSage::new(t).with_domain("jack-dev");
+    let sage = HookedSage::new(t).with_domain("jack-dev");
     let _ = sage.mid_turn_recall("q").unwrap();
-    assert_eq!(
-        sage.client().transport().calls()[0].1["domain"],
-        "jack-dev"
-    );
+    assert_eq!(sage.client().transport().calls()[0].1["domain"], "jack-dev");
 }
