@@ -106,9 +106,18 @@ sends an identity, and here is the wire capture".
 
 ## 6. Not reproduced / open questions
 
-* **No override surface.** The observed CLI exposes `--system-prompt` and `--append-system-prompt`
-  (`docs/spec/core/cli-surface.md` §3). Jack does not implement either flag; today the identity is
-  a fixed default with no CLI override. Whether Jack should grow these flags is open.
+* **Override surface — semantics not matched.** The observed CLI exposes `--system-prompt` and
+  `--append-system-prompt` (`docs/spec/core/cli-surface.md` §3). **Jack now ships both** (#163); the
+  former "does not implement either flag" claim is stale. The two flags differ in how they compose
+  with the assembler (`jack_core::prompt::assemble`):
+  * `--system-prompt` **replaces** the assembled prompt — it is pinned verbatim and the conditional
+    sections do not survive (#155 S1).
+  * `--append-system-prompt` is applied **after** assembly, so the conditional sections the
+    assembler emits (e.g. the `# Environment` model-identity trailer, P-13) are preserved and the
+    appended text lands after them (#249).
+  What remains **not reproduced**: how the observed CLI itself composes these flags — whether it
+  appends below its own conditional sections, and whether it pins them the same way. Only the
+  *presence* of the flags is observed, not their composition.
 * **Block count.** The observed CLI sends **4** system blocks (billing header + identity + prompt +
   session guidance) with `cache_control`; Jack sends **1** and emits no `cache_control`. Whether
   Jack should adopt the multi-block structure is not decided here.
