@@ -65,6 +65,8 @@ pub const GROUP_HANDLES_HEADER: &str = "[active thread — other objectives stil
 #[derive(Debug, Clone, Default)]
 pub struct GroupCursor {
     active: Option<String>,
+    /// The active head's score on the **current cue** (re-anchored each fold in
+    /// [`GroupCursor::advance`]); a stale election-time anchor would pin the cursor.
     active_score: f64,
     /// pin id → folds remaining before its handle reappears (the `SUPPRESS_TURNS` window).
     suppressed: HashMap<String, u64>,
@@ -125,7 +127,13 @@ impl GroupCursor {
             }
             return;
         };
-        // Hold unless a rival clearly beats the active head's held score.
+        // Hold unless a rival clearly beats the active head ON THE CURRENT CUE. Re-anchor the active
+        // head's held score to this cue first: a stale election-time anchor pins the cursor, because
+        // no rival can ever beat `1.0 + SWITCH_MARGIN` — so a cue clearly about the other work could
+        // never switch, which is the whole point of the hysteresis margin.
+        if let Some(head) = heads.iter().find(|h| h.id == active_id) {
+            self.active_score = score(head);
+        }
         let rival = heads
             .iter()
             .copied()
