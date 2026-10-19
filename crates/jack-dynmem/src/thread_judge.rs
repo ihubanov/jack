@@ -253,6 +253,26 @@ impl JudgeTransport for LiveTransport {
     }
 }
 
+/// A `tokio::runtime::Runtime` may **not** be dropped from within an async context: its
+/// blocking-pool shutdown cannot block there and tokio panics ("Cannot drop a runtime in a context
+/// where blocking is not allowed"). The judge lives on the `Agent`, which is dropped at process
+/// teardown *inside* the session's own `#[tokio::main]` runtime — so the private runtime must be
+/// handed off to a plain thread, where no runtime is ambient, to be dropped there. Off the async
+/// path (a unit test, the dedicated tier thread) the drop is direct.
+#[cfg(feature = "live-transport")]
+impl Drop for LiveTransport {
+    fn drop(&mut self) {
+        let Some(rt) = self.rt.take() else { return };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let _ = std::thread::Builder::new()
+                .name("jack-judge-rt-drop".to_string())
+                .spawn(move || drop(rt));
+        } else {
+            drop(rt);
+        }
+    }
+}
+
 /// The **live** judge wired to the real client: a [`HttpThreadJudge`] whose transport `block_on`s
 /// [`crate::judge::judge_yes_no`]. Returns `None`-safe results exactly like the client.
 ///
@@ -285,6 +305,18 @@ mod tests {
     use super::*;
     use crate::thread::{ThreadState, ThreadUpdate};
     use std::sync::{Arc, Mutex};
+
+    /// #221 arming regression (`held_session`, !431): the live judge owns a private `Runtime`, and
+    /// the `Agent` that holds it is dropped **inside** the session's async runtime at process
+    /// teardown. Dropping a `Runtime` from within an async context panics ("Cannot drop a runtime in
+    /// a context where blocking is not allowed") unless it is handed off — this asserts the hand-off.
+    /// Without the fix this test panics in `drop`.
+    #[cfg(feature = "live-transport")]
+    #[tokio::test]
+    async fn dropping_the_live_judge_inside_a_runtime_does_not_panic() {
+        let judge = live_thread_judge(crate::judge::judge_config());
+        drop(judge);
+    }
 
     /// A **fake HTTP**: a scripted response per check id, or `None` for an unreachable judge. Records
     /// the ids it was asked, so a test can assert the batched retire call carried one check per pin.

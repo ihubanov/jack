@@ -548,7 +548,10 @@ pub async fn run_interactive(
         .with_background_reports(channel)
         // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
         // the fold recalls what this session has written (#235). Fail-open until memory exists.
-        .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home)),
+        .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
+        // #221 arming: build the active-thread tier (its done file beside the dynmem store,
+        // restored for this session) and the live judge, then arm it. Fail-open.
+        .with_thread_tier_for_session(&config_home, &plan.id),
     );
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
