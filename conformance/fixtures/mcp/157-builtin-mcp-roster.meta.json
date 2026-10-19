@@ -1,0 +1,11 @@
+{
+  "name": "mcp-builtin-roster",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "157-builtin-mcp-roster.json",
+  "spec": "docs/spec/mcp/builtin-mcp-roster.md",
+  "reason": "Jack does not reproduce this yet: it has no plugin/MCP-subsystem for built-ins (#155), and its session init hardcodes empty capability lists, so `jack --output-format stream-json` cannot yet emit a populated `mcp_servers`. The observed CLI itself ships NO built-in MCP server (empty config -> `mcp_servers: []`), so the only thing Jack must eventually reproduce per #155 is emitting the configured roster; until #155 lands this capture stays a declared pending case (never silently skipped).",
+  "notes": "Observed via /tmp/jack-fleet/probe-run, one launch at a time, empty scratch CLAUDE_CONFIG_DIR + HOME, capture gateway for the model call. Three runs (empty config / four configured names / one unreachable command) are recorded in the payload. This case pins the observed CLI ROSTER behavior; it does not grade Jack's divergence on the _meta key (that is mcp-bridging)."
+}

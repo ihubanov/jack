@@ -21,6 +21,11 @@ third**. This page records the measured ownership/licence check and the ruling t
 A **built-in MCP** is a server **bundled with Jack at install**, pinned, and present **without the
 user wiring it up** — it appears in the session's init message (`mcp_servers` / `plugins`).
 
+> **Observed first (2026-10-19):** the observed CLI ships **no built-in MCP server** at all — its
+> init `mcp_servers` is `[]` with an empty config and equals whatever the user configures. The
+> roster and its exposure/refusal behavior are pinned in `docs/spec/mcp/builtin-mcp-roster.md`
+> (fixture `mcp/157-builtin-mcp-roster.json`).
+
 **Blocked: the mechanism does not exist.** Jack has no plugin subsystem — 0 of 8 subcommands, no
 `--plugin-dir`, and `marketplace` does not appear in the binary (`#155`). The init message currently
 hardcodes **six empty capability lists** (`crates/jack-tui/src/stream_json.rs`: `tools`,
