@@ -170,7 +170,9 @@ pub fn judge_config_with(get: impl Fn(&[&str]) -> Option<String>) -> JudgeConfig
         .unwrap_or_else(|| DEFAULT_JUDGE_URL.to_string());
     let model = get(JUDGE_MODEL_KEYS).filter(|m| !m.is_empty());
     let api_key = get(JUDGE_API_KEY_KEYS).filter(|k| !k.is_empty());
-    let mode = get(JUDGE_MODE_KEYS).map(|m| parse_judge_mode(&m)).unwrap_or_default();
+    let mode = get(JUDGE_MODE_KEYS)
+        .map(|m| parse_judge_mode(&m))
+        .unwrap_or_default();
     JudgeConfig {
         url,
         model,
@@ -353,7 +355,11 @@ mod tests {
         // Anything else — including a typo — is fail-safe to HTTP, never silently disabled.
         for v in ["http", "HTTP", "libary", "", "1"] {
             let cfg = judge_config_with(move |keys| (keys == JUDGE_MODE_KEYS).then(|| v.into()));
-            assert_eq!(cfg.mode, JudgeMode::Http, "value {v:?} must fall back to http");
+            assert_eq!(
+                cfg.mode,
+                JudgeMode::Http,
+                "value {v:?} must fall back to http"
+            );
         }
     }
 
