@@ -294,8 +294,8 @@ impl SageSurface {
         let mut sage = HookedSage::new(CliTransport::new(TransportMode::Staging(
             StagingTransport { recall_response },
         )));
-        // The observed role wiring (`BEAST_SAGE_ROLE`, spec §6) is applied to outgoing requests.
-        if let Ok(role) = std::env::var("BEAST_SAGE_ROLE") {
+        // The role wiring (`JACK_SAGE_ROLE`, spec §6) is applied to outgoing requests.
+        if let Ok(role) = std::env::var("JACK_SAGE_ROLE") {
             if !role.is_empty() {
                 sage = sage.with_domain(role);
             }
@@ -455,7 +455,7 @@ impl SageSurface {
 
     /// `sage_backlog` (spec §5): the calling agent's open tasks, through `jack-sage`.
     ///
-    /// `BEAST_SAGE_ROLE` is **not** applied as a `domain` filter: it is the signing *principal*,
+    /// `JACK_SAGE_ROLE` is **not** applied as a `domain` filter: it is the signing *principal*,
     /// not a query filter (spec §7; `jack-sage`'s `wire.rs` makes the same distinction), and the
     /// node already scopes `sage_backlog` to the calling agent.
     pub(crate) fn backlog(&self, input: &Value) -> Outcome {
