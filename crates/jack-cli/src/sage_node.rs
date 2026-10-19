@@ -283,7 +283,10 @@ pub(crate) fn await_signal_shutdown() {
     if FATAL_SIGNAL.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let watcher = SHUTDOWN_WATCHER.lock().ok().and_then(|mut slot| slot.take());
+    let watcher = SHUTDOWN_WATCHER
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
     if let Some(watcher) = watcher {
         let _ = watcher.join();
     }
