@@ -34,5 +34,4 @@ Interoperability note
 ---------------------
 Jack speaks several wire protocols (a Messages HTTP API, the Model Context
 Protocol, and `herdr-agent-stream/1`). Jack implements each one from its
-published specification. The specifications Jack was written against are
-credited in the corresponding `docs/spec/` pages.
+published specification.

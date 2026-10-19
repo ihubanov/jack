@@ -62,9 +62,15 @@ docs/gates/
 docs/ci/
 docs/release/
 
+# The behavior SPECIFICATIONS (#242 ruling 2026-10-20). Excluded from the public export: they are
+# observation records of the reference — they name it and carry its identifiers throughout — and
+# they are not product documentation in Jack's own voice. They stay on the internal GitLab repo;
+# the export ships the three operator design inputs instead (kept below). NOT renamed, NOT
+# allowlisted: exclusion is the lever the operator chose.
+docs/spec/
+
 # Internal working docs: plans of record, audits, triage, inventories, operator decisions.
-# None is product documentation. The PRODUCT spec ships (docs/spec/**), together with the three
-# operator design inputs kept below.
+# None is product documentation. The three operator design inputs are kept (below).
 docs/provider-trace-triage.md
 docs/beast-sage-roadmap.md
 docs/claude-local-inventory.md
@@ -103,9 +109,9 @@ run-jack-session.sh
 #                              ships under its new name with no "beast" trace. (The ONLY crates/**
 #                              entries are the conformance-pinning integration test files listed
 #                              above, which cannot compile against an excluded path.)
-#   * docs/spec/**           — the product specification, in Jack's own voice (#242 C).
 #   * docs/AGENTIC_HARNESS_SPEC.md, docs/HARNESS_AGENT_PROMPTS.md, docs/TUI_ARCHITECTURE_SPEC.md
 #                            — the operator's design inputs. Vendor-clean and the product's spec.
+#                              (docs/spec/** is the EXCLUDED half — see its block above.)
 #   * sage-version.lock      — pins Jack's own SAGE brain (#147); install.sh reads it.
 #   * README.md, LICENSE, NOTICE, CONTRIBUTING.md, CHANGELOG.md, Cargo.toml, Cargo.lock,
 #     install.sh, bootstrap.sh, .gitignore, .gitattributes — the product's public face.

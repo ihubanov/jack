@@ -65,11 +65,12 @@ deps' own 1.86 is why the plain floor sits one above it.
 ## Install (from a release artifact)
 
 Release builds publish a musl-static tarball (`jack-<version>-linux-x64.tar.gz`) with an
-`install.sh`; see [`docs/release/packaging.md`](docs/release/packaging.md).
+`install.sh`; unpack the tarball and run that script to install.
 
 ## Read in this order
 
-1. [`docs/spec/`](docs/spec/) — Jack's behavior specs.
+1. [`docs/AGENTIC_HARNESS_SPEC.md`](docs/AGENTIC_HARNESS_SPEC.md) — the harness design
+   specification.
 2. [`CONTRIBUTING.md`](CONTRIBUTING.md) — how to contribute, and the observation discipline that
    keeps Jack's behavior pinned to what is actually observed.
 
@@ -80,8 +81,4 @@ accepted under the project's licence (inbound = outbound), with DCO sign-off and
 
 ## License
 
-Licensed under the terms in [`LICENSE`](LICENSE); see [`NOTICE`](NOTICE) for attribution. Two
-candidates are pre-staged under [`licensing/`](licensing/) — **dual MIT OR Apache-2.0** and
-**Apache-2.0 only** — awaiting the final pick; `licensing/apply.sh <dual|apache>` installs the
-chosen variant at the repo root. Until then the `LICENSE`/`NOTICE`/`CONTRIBUTING.md` files land
-with the pick.
+Licensed under the terms in [`LICENSE`](LICENSE); see [`NOTICE`](NOTICE) for attribution.
