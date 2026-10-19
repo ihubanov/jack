@@ -30,7 +30,7 @@ authoritative, never the thing a reader consults for truth. And there is **no de
 **#140** (the SAGE kanban client `sage_task`/`sage_backlog`/`sage_reflect`/`sage_turn`, wired in
 `jack-cli/src/sage.rs` and advertised through the tool set) is a **prerequisite**, not a sibling:
 Jack's board reads and advances tasks through that surface. #175 **builds on** it and does not
-reimplement it.
+duplicate it.
 
 ---
 

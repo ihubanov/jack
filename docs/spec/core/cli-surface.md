@@ -6,7 +6,7 @@
 (`node dist/cli.mjs …`). See *Method* for why the launcher is not the oracle.
 
 > This page is clean-room reference material. Every claim below is backed by an **observation**
-> of the running binary — never by reading the reference source tree (`JACK_REWRITE_PLAN.md` §2).
+> of the running binary — never by reading the reference source tree (the project's clean-room methodology).
 > The cited fixtures live in `conformance/fixtures/core/`.
 
 ---
@@ -48,7 +48,7 @@ Fixture `cli-exit-codes.json` case `unknown-subcommand`.
 
 **Consequence for Jack:** do **not** implement "unknown subcommand → error". Unknown leading
 tokens fall through to the prompt. This is a deliberate behavioural requirement, not an
-oversight — reproducing it is required for drop-in parity.
+oversight: Jack's argument parser must reproduce it.
 
 ---
 
@@ -195,7 +195,7 @@ The **wire effect** is a request-body field: the resolved level is sent as
 `docs/spec/provider/wire-format.md`). Absent → the body carries `output_config.effort: "high"`
 (observed in the pinned `provider/request-wire.json`).
 
-**Observation:** the fork `claude-local` (the oracle; §1) — a direct `claude-local --help` at
+**Observation:** the reference binary (§1) — a direct `--help` at
 vintage `1.0.0-local+gfc2a543f4.20261014` prints the four-level string, and `--effort bogus` exits
 1 — plus `conformance/fixtures/core/cli-help.txt` (line 25),
 `docs/spec/core/observation-sweep-noninteractive.md` §3 #167 (the exit-1 rejection), and the
@@ -302,7 +302,7 @@ suppression for CLI behaviour.
   only as git metadata; no source read.)*
 
 **Consequence:** fixtures on this page were captured against **`77c0428`**, the binary that
-actually runs. Per `JACK_REWRITE_PLAN.md` §2 ("if claude-local advances, the fixtures must be
+actually runs. Per the project's fixture-pinning rule ("if the oracle advances, the fixtures must be
 re-captured … that is what 'stick to our current version' means"), `reference.lock` has been
 re-pinned to `77c0428` in this change so the lock matches the oracle. **Escalate to the
 Architect** — other sessions building against the old pin should know the oracle moved, and any
@@ -313,7 +313,7 @@ fixtures captured before this date need re-capture.
 ## 9. Open questions / not reproduced
 
 - **`claude` alias.** Must Jack answer to `claude`? *(Assumed no; Jack is `jack`. Needs a
-  decision if drop-in argv-compatibility with the name matters.)*
+  decision if argv compatibility under that name matters.)*
 - **Subcommand runtime behaviour** (`auth login`, `doctor`, `install`, `update`,
   `setup-token`, `mcp add`, `plugin install`, `agents`) — pinned only as *grammar + `--help`*
   here. Implementing vs stubbing each is a scoping decision for the Architect.

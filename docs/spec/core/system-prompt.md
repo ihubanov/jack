@@ -47,7 +47,7 @@ Jack sends a **non-null `system` block naming Jack**, on every turn.
   **Rewritten by #146.** The first version of this constant (#129) named the vendors in a negation
   — *"You are not Claude and you are not made by Anthropic"* — which put two vendor traces into
   the one string Jack sends every turn, and recited internal project vocabulary ("clean-room,
-  from-scratch reimplementation") that tells a model nothing about how to behave. #146 replaces it
+  from-scratch") that tells a model nothing about how to behave. #146 replaces it
   with a positive statement of who Jack is and how it works: **no vendor names, no negations, no
   project history**. A negative instruction keeps the negated entity in context and models latch
   onto the named thing rather than dropping it — see §5.

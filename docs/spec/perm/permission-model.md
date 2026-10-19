@@ -53,7 +53,7 @@ reproduced**.
 
 ### 2.1 Separator, repetition, and edge cases (#164)
 
-Observed by execution against the claude-local reference — the running fork reports
+Observed by execution against the reference — the running binary reports
 `1.0.0-local+gfc2a543f4.20261014 (Claude Code)` (note: advanced past the `g77c04285d` fixture
 pin), driven at its entrypoint `node dist/cli.mjs`. The `run.sh` launcher (reached via
 `probe-reference.sh`) is **NOT** the oracle — it mangles argv and suppresses stderr
@@ -65,8 +65,8 @@ pre-approves is still present. The `--tools` flag is **not** part of this table 
 available set wholesale (`""` = none, `default` = all) and is its own surface item.
 
 > Re-grounded 2026-10-14: this table was first observed against the wrong binary
-> (`~/.local/bin/claude`, the official 2.1.299 ELF, not the fork) and re-probed against the
-> claude-local fork above. All rows reproduced identically — the official and the fork agree on
+> (`~/.local/bin/claude`, the official 2.1.299 ELF, not the reference) and re-probed against the
+> reference above. All rows reproduced identically — the official and the reference agree on
 > these seven behaviors.
 
 | Case | Command shape | Observed | Semantics |
