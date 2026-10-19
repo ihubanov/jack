@@ -3,7 +3,9 @@
 # presents Jack as a reimplementation of "the reference".
 #
 #   ops/publish-voice-gate.sh [tree]                 # scan a tree (default: a fresh export)
-#   ops/publish-voice-gate.sh --history <repo> [rev] # scan EVERY commit of a git repo (default all refs)
+#   ops/publish-voice-gate.sh --history <repo> [rev] # scan EVERY commit of a git repo: its TREE
+#                                                     # (path names + contents, BINARY included) AND
+#                                                     # its MESSAGE — subject, body, author, committer
 #   ops/publish-voice-gate.sh --list [tree]          # print the hits, do not judge (for worklists)
 #   ops/publish-voice-gate.sh --self-test
 #
@@ -24,8 +26,10 @@
 # Line drift therefore makes the gate RED again — the correct behaviour for a publish gate: re-land
 # the allowlist on purpose. `--list` prints the live path:line to refresh it.
 #
-# SCOPE — the TREE (export) and, with --history, every commit of the export history. It never reads
-# the built binary (that is ops/vendor-voice-gate.sh's job) and it never reads docs/provenance/** or
+# SCOPE — the TREE (export) and, with --history, every commit of the export history: each commit's
+# TREE (path names AND contents, BINARY blobs included — #245) and each commit's MESSAGE (subject,
+# body, author, committer — #245: the public git LOG is a publish surface too). It never reads the
+# built binary (that is ops/vendor-voice-gate.sh's job) and it never reads docs/provenance/** or
 # conformance/** — those are excluded from the export (#242 A) and are EVIDENCE, never a place to
 # edit green.
 #
@@ -69,7 +73,9 @@ allow_keys() {
 # grep cannot see it, because `grep -r` matches line CONTENT, not names.
 scan_tree() {
   local tree="$1"
-  ( cd "$tree" && grep -rInE -i -- "$DENY" . 2>/dev/null ) \
+  # -a (NOT -I): a BINARY blob whose NAME carries no token is a leak that a text-only scan misses
+  # (#245). The path-NAME axis below stays distinct — it is a `find`+grep on names, not content.
+  ( cd "$tree" && grep -rnaE -i -- "$DENY" . 2>/dev/null ) \
     | sed 's|^\./||' | LC_ALL=C sort || true
   # path-name hits: never excusable by the file:line allowlist (you RENAME or EXCLUDE a path, you
   # do not allowlist it) — emitted as `<path>:0:<reason>` so `judge` reports them as survivors.
@@ -79,21 +85,33 @@ scan_tree() {
     | sed 's|$|:0:path-name matches the vendor denylist|' || true
 }
 
-# scan_history <repo> [rev] : "commit:path:line:content" over every commit reachable from rev.
+# scan_history <repo> [rev] : "commit:path:line:content" over every commit reachable from rev, plus
+# "commit:MSG:0:<line>" for a denylist hit in a commit MESSAGE (subject/body/author/committer #245).
 scan_history() {
-  local repo="$1" rev="${2:-}" g
+  local repo="$1" rev="${2:-}" g c line
   [ -d "$repo/.git" ] || refuse "not a git repo: $repo"
   local -a revs=()
   while IFS= read -r g; do [ -n "$g" ] && revs+=("$g"); done \
     < <(git -C "$repo" rev-list ${rev:+--all} ${rev:-HEAD} 2>/dev/null)
-  local c
   for c in "${revs[@]}"; do
-    # path-NAME hits in this commit (a filename that carries a token, contents clean).
+    # (a) path-NAME hits in this commit's TREE (a filename that carries a token, contents clean).
     git -C "$repo" ls-tree -r --name-only "$c" 2>/dev/null \
       | grep -iE -- "$DENY" \
       | sed "s|^|$c:ORD:0:path-name matches the vendor denylist|" || true
-    git -C "$repo" grep -InE -i -- "$DENY" "$c" -- . 2>/dev/null \
+    # (b) TREE CONTENT hits. --text so a BINARY blob in the commit is scanned too (#245): a vendored
+    #     binary whose name is clean is invisible to a text-only grep.
+    git -C "$repo" grep --text -nE -i -- "$DENY" "$c" -- . 2>/dev/null \
       | sed "s|^|$c:|" || true
+    # (c) the commit MESSAGE (#245): the public git LOG is a publish surface. subject, author and
+    #     committer each on their own tag line; the body may run over several lines. A hit is
+    #     emitted as `<commit>:MSG:0:<offending line>`; judge keys on `<commit>:MSG`, which is never
+    #     a path:line allowlist entry — a message violation is never excusable.
+    while IFS= read -r line; do
+      printf '%s\n' "$line" | grep -qiE -- "$DENY" || continue
+      printf '%s:MSG:0:%s\n' "$c" "$line"
+    done < <(git -C "$repo" show -s \
+               --format='subject%x09%s%x0aauthor%x09%an <%ae>%x0acommitter%x09%cn <%ce>%x0abody%x09%b' \
+               "$c" 2>/dev/null)
   done
 }
 
@@ -198,8 +216,53 @@ do_self_test() {
   else bad "path-name: RED for the WRONG reason: $out"; fi
   rm -f "$tmp/tree/crates/jack-anthropic-turn.rs"
 
+  # --- #245 additions. Each is a WATCHED NEGATIVE CONTROL: on the pre-#245 gate (content grep
+  # -I; history scanned trees only) the positive cases below come back GREEN, i.e. they FAIL. ---
+
+  # 9. a deny term in a commit MESSAGE only — subject, and separately author — with EVERY commit's
+  # TREE clean. Pre-#245 --history scanned trees only, so this leaked silently.
+  local hm="$tmp/histmsg"; mkdir -p "$hm"; git -C "$hm" init -q
+  printf 'clean\n' > "$hm/a.txt"
+  git -C "$hm" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$hm" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "clean subject"
+  printf 'more\n' > "$hm/a.txt"
+  git -C "$hm" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$hm" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "port the beast judge"
+  if out="$("$GATE" --history "$hm" 2>&1)"; then bad "history-msg: expected RED (a deny term in the commit SUBJECT), got GREEN"
+  elif printf '%s' "$out" | grep -q ':MSG:'; then ok "--history -> RED on a deny term in a commit MESSAGE (subject); every TREE is clean"
+  else bad "history-msg: RED for the WRONG reason: $out"; fi
+  # the AUTHOR field on its own (message clean, tree clean) must also be caught.
+  local ha="$tmp/histauthor"; mkdir -p "$ha"; git -C "$ha" init -q
+  printf 'clean\n' > "$ha/a.txt"
+  git -C "$ha" -c user.name='beast bot' -c user.email=b@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$ha" -c user.name='beast bot' -c user.email=b@t -c commit.gpgsign=false commit -qm "compilerident"
+  if out="$("$GATE" --history "$ha" 2>&1)"; then bad "history-author: expected RED (a deny term in the commit AUTHOR), got GREEN"
+  elif printf '%s' "$out" | grep -q ':MSG:'; then ok "--history -> RED on a deny term in a commit AUTHOR (name); message and tree clean"
+  else bad "history-author: RED for the WRONG reason: $out"; fi
+
+  # 10. a deny term inside a BINARY file in the TREE -> RED. Pre-#245 the content grep used -I,
+  # which SKIPS binary blobs, so a vendored binary whose NAME is clean passed both scans. Its own
+  # clean tree so the hit is unambiguous (the shared tree still carries case 5's wire.rs hit).
+  local bt="$tmp/tree-bin"; mkdir -p "$bt"
+  printf 'blob\0beast\0blob\n' > "$bt/blob.bin"
+  if out="$("$GATE" "$bt" 2>&1)"; then bad "binary-content: expected RED, got GREEN (grep still skips binary)"
+  elif printf '%s' "$out" | grep -q 'blob.bin:'; then ok "deny term inside a BINARY file -> RED (content scan is -a, not -I)"
+  else bad "binary-content: RED for the WRONG reason: $out"; fi
+
+  # 11. a deny term inside a BINARY blob in a commit's TREE -> RED via --history (git grep --text).
+  local hb="$tmp/histbin"; mkdir -p "$hb"; git -C "$hb" init -q
+  printf 'clean\n' > "$hb/a.txt"
+  git -C "$hb" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$hb" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm one
+  printf 'blob\0beast\0blob\n' > "$hb/blob.bin"
+  git -C "$hb" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$hb" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm two
+  if out="$("$GATE" --history "$hb" 2>&1)"; then bad "history-binary: expected RED (a binary blob in a commit tree leaks), got GREEN"
+  elif printf '%s' "$out" | grep -q 'blob.bin:'; then ok "--history -> RED on a deny term inside a BINARY blob in a commit TREE"
+  else bad "history-binary: RED for the WRONG reason: $out"; fi
+
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; the copy is exercised."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; the copy is exercised."
   exit 0
 }
 

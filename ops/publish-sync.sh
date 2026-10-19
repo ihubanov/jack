@@ -163,6 +163,12 @@ sync() {
   fi
   git -C "$repo" -c user.name="$AUTHOR_NAME" -c user.email="$AUTHOR_EMAIL" -c commit.gpgsign=false \
     commit -q -m "Sync published export"
+  # #245 — the VOICE half applies to the published HISTORY too, not just the tree: every commit's
+  # TREE (path names + contents, binary included) AND its MESSAGE (subject/body/author) is scanned.
+  # Run on the repo AS IT WILL BE PUBLISHED (the fetched tip + the commit just made), so a leak in
+  # history refuses the sync exactly as a leak in the tree does.
+  "$HERE/publish-voice-gate.sh" --history "$repo" >/dev/null \
+    || refuse voice-history-red "publish-voice-gate --history is RED on the published history (a vendor name or reimplementation wording in a commit's tree, message or author) — refusing; the published repo stays on the previous good tree"
   # NOTHING here forces: a plain push, which the remote will reject as non-fast-forward if the tip moved.
   git -C "$repo" push "$remote" "HEAD:refs/heads/$BRANCH"
   local new_sha src_sha
