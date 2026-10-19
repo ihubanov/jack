@@ -29,8 +29,9 @@ The oracle run is gated by the fleet interlock (`probe-run`), which serialises o
 
 ## Redaction
 
-The oracle's real user home is written as `~`. Paths, ports (`127.0.0.1:8099`), and the node pid are
-otherwise shown as observed. No signature/seed bytes are committed.
+The oracle's real user home is written as `~`, and the `w1sage` launcher path is `<path>/sage-gui`.
+Ports (`127.0.0.1:8099`) and the node pid are otherwise shown as observed. No signature/seed bytes are
+committed.
 
 Captured 2026-10-19 against the running oracle (`--version` = `1.0.0-local (Claude Code)`);
 `reference.lock` pins `77c0428` (2026-10-04).

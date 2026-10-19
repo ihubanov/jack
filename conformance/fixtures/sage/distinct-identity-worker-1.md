@@ -3,7 +3,7 @@ name: beast-sage-worker-1
 description: Team worker 1 — a distinct-identity SAGE agent for parallel work on the shared sage-team board. Spawn alongside the other workers to run different tasks SIMULTANEOUSLY; give it one self-contained task.
 mcpServers:
   - w1sage:
-      command: /media/data/fun-noSync/tools/claude-local/vendor/sage/bin/sage-gui
+      command: <path>/sage-gui
       args: ["mcp"]
       env:
         SAGE_HOME: ~/.sage-beast
