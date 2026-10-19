@@ -66,59 +66,76 @@ records what the help text states about each flag.
 > CLI surface only — wire formats, protocol shapes and tool-output contracts stay parity-bound, and
 > generic flag names (`--name`, `--add-dir`, `--model`, `--verbose`) are NOT renamed.
 
-| Flag (aliases) | Argument | Help-text semantics |
-|---|---|---|
-| `--add-dir` | `<directories...>` | Additional directories to allow tool access to |
-| `--agent` | `<agent>` | Agent for the current session. Overrides the `agent` setting |
-| `--agents` | `<json>` | JSON object defining custom agents |
-| `--allow-no-guardrails` | — | Enable bypassing all permission checks as an option, without it being enabled by default |
-| `--allowedTools`, `--allowed-tools` | `<tools...>` | Comma/space-separated list of tool names to allow |
-| `--append-system-prompt` | `<prompt>` | Append a system prompt to the default system prompt |
-| `--bare` | — | Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain reads, and CLAUDE.md auto-discovery. Sets `CLAUDE_CODE_SIMPLE=1` |
-| `--betas` | `<betas...>` | Beta headers to include in API requests (API key users only) |
-| `--chrome` / `--no-chrome` | — | Enable / disable Claude in Chrome integration |
-| `-c`, `--continue` | — | Continue the most recent conversation in the current directory |
-| `--no-guardrails` | — | Bypass all permission checks |
-| `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering |
-| `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) |
-| `--disable-slash-commands` | — | Disable all skills |
-| `--disallowedTools`, `--disallowed-tools` | `<tools...>` | Comma/space-separated list of tool names to deny |
-| `--effort` | `<level>` | Effort level (low, medium, high, max) |
-| `--fallback-model` | `<model>` | Auto fallback model when default is overloaded (only with `--print`) |
-| `--file` | `<specs...>` | File resources to download at startup (`file_id:relative_path`) |
-| `--fork-session` | — | When resuming, create a new session ID (with `--resume`/`--continue`) |
-| `--from-pr` | `[value]` | Resume a session linked to a PR by number/URL, or open picker |
-| `-h`, `--help` | — | Display help for command |
-| `--ide` | — | Auto-connect to IDE if exactly one valid IDE is available |
-| `--include-hook-events` | — | Include hook lifecycle events in the output stream (only with `--output-format=stream-json`) |
-| `--include-partial-messages` | — | Include partial message chunks (only with `--print` + `--output-format=stream-json`) |
-| `--input-format` | `<format>` | `text` (default) or `stream-json` (only with `--print`) |
-| `--json-schema` | `<schema>` | JSON Schema for structured output validation |
-| `--max-budget-usd` | `<amount>` | Max dollar spend on API calls (only with `--print`) |
-| `--mcp-config` | `<configs...>` | Load MCP servers from JSON files or strings |
-| `--mcp-debug` | — | **[DEPRECATED. Use `--debug` instead]** |
-| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server |
-| `--model` | `<model>` | Model alias (`sonnet`, `opus`) or full name |
-| `-n`, `--name` | `<name>` | Display name for this session |
-| `--no-session-persistence` | — | Disable session persistence (only with `--print`) |
-| `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced |
-| `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` |
-| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` |
-| `-p`, `--print` | — | Print response and exit. Workspace trust dialog skipped in this mode |
-| `--replay-user-messages` | — | Re-emit user messages from stdin (with `--input-format=stream-json` + `--output-format=stream-json`) |
-| `-r`, `--resume` | `[value]` | Resume by session ID, or open picker |
-| `--session-id` | `<uuid>` | Use a specific session ID (must be a valid UUID) |
-| `--setting-sources` | `<sources>` | Comma-separated setting sources to load (user, project, local) |
-| `--settings` | `<file-or-json>` | Path to a settings JSON file or a JSON string |
-| `--strict-mcp-config` | — | Only use MCP servers from `--mcp-config`, ignoring all others |
-| `--system-prompt` | `<prompt>` | System prompt to use for the session |
-| `--tmux` | — | Create a tmux session for the worktree (requires `--worktree`) |
-| `--tools` | `<tools...>` | List of available built-in tools (`""` = none, `default` = all, or names) |
-| `--verbose` | — | Override verbose mode setting from config |
-| `-v`, `--version` | — | Output the version number |
-| `-w`, `--worktree` | `[name]` | Create a new git worktree for this session (optional name) |
+| Flag (aliases) | Argument | Help-text semantics | Disposition | Grounding |
+|---|---|---|---|---|
+| `--add-dir` | `<directories...>` | Additional directories to allow tool access to | implemented | `main.rs:352` |
+| `--agent` | `<agent>` | Agent for the current session. Overrides the `agent` setting | gap | no parser field; declared `core-planned` — `surface-gaps.txt:36` (#155) |
+| `--agents` | `<json>` | JSON object defining custom agents | gap | no parser field; declared `core-planned` — `surface-gaps.txt:31` (#155) |
+| `--allow-no-guardrails` | — | Enable bypassing all permission checks as an option, without it being enabled by default | implemented | `main.rs:520` (Jack's own flag, #143) |
+| `--allowedTools`, `--allowed-tools` | `<tools...>` | Comma/space-separated list of tool names to allow | implemented | `main.rs:267` (kebab long + visible camelCase alias, #164) |
+| `--append-system-prompt` | `<prompt>` | Append a system prompt to the default system prompt | implemented | `main.rs:259` (#155 S1) |
+| `--bare` | — | Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain reads, and CLAUDE.md auto-discovery. Sets `CLAUDE_CODE_SIMPLE=1` | implemented | `main.rs:586` — accepted, no-op (#155 bucket A) |
+| `--betas` | `<betas...>` | Beta headers to include in API requests (API key users only) | implemented | `main.rs:578` — accepted, no-op (#155 bucket A) |
+| `--chrome` / `--no-chrome` | — | Enable / disable Claude in Chrome integration | implemented | `main.rs:557` / `main.rs:560` — accepted, no-op (#155 bucket A) |
+| `-c`, `--continue` | — | Continue the most recent conversation in the current directory | implemented | `main.rs:524` |
+| `--no-guardrails` | — | Bypass all permission checks | implemented | `main.rs:515` (Jack's own flag, #143) |
+| `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering | implemented | `main.rs:239` (#165) |
+| `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) | implemented | `main.rs:245` (#165) |
+| `--disable-slash-commands` | — | Disable all skills | gap | no parser field; declared `core-planned` — `surface-gaps.txt:33` (#155) |
+| `--disallowedTools`, `--disallowed-tools` | `<tools...>` | Comma/space-separated list of tool names to deny | implemented | `main.rs:280` (kebab long + visible camelCase alias, #164) |
+| `--effort` | `<level>` | Effort level (low, medium, high, max) | implemented | `main.rs:320` (#167) |
+| `--fallback-model` | `<model>` | Auto fallback model when default is overloaded (only with `--print`) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:32` (#155) |
+| `--file` | `<specs...>` | File resources to download at startup (`file_id:relative_path`) | implemented | `main.rs:582` — accepted, no-op (#155 bucket A) |
+| `--fork-session` | — | When resuming, create a new session ID (with `--resume`/`--continue`) | implemented | `main.rs:536` |
+| `--from-pr` | `[value]` | Resume a session linked to a PR by number/URL, or open picker | implemented | `main.rs:570` — accepted, no-op (#155 bucket A) |
+| `-h`, `--help` | — | Display help for command | implemented | `clap` built-in (`Cli` derive, `main.rs:206`) |
+| `--ide` | — | Auto-connect to IDE if exactly one valid IDE is available | implemented | `main.rs:563` — accepted, no-op (#155 bucket A) |
+| `--include-hook-events` | — | Include hook lifecycle events in the output stream (only with `--output-format=stream-json`) | implemented | `main.rs:294` (#166) |
+| `--include-partial-messages` | — | Include partial message chunks (only with `--print` + `--output-format=stream-json`) | implemented | `main.rs:304` (#166) |
+| `--input-format` | `<format>` | `text` (default) or `stream-json` (only with `--print`) | implemented | `main.rs:222` |
+| `--json-schema` | `<schema>` | JSON Schema for structured output validation | implemented | `main.rs:314` (#166) |
+| `--max-budget-usd` | `<amount>` | Max dollar spend on API calls (only with `--print`) | implemented | `main.rs:574` — accepted, no-op (#155 bucket A) |
+| `--mcp-config` | `<configs...>` | Load MCP servers from JSON files or strings | implemented | `main.rs:474` |
+| `--mcp-debug` | — | **[DEPRECATED. Use `--debug` instead]** | implemented | `main.rs:590` — accepted, no-op (#155 bucket A) |
+| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:502` (#168) |
+| `--model` | `<model>` | Model alias (`sonnet`, `opus`) or full name | implemented | `main.rs:249` |
+| `-n`, `--name` | `<name>` | Display name for this session | implemented | `main.rs:345` (#142; no `-n` alias, by ruling) |
+| `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:540` |
+| `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:218`; choice check `main.rs:700` |
+| `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:508`; choice check `main.rs:724` |
+| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | gap | no parser field; declared `core-planned` — `surface-gaps.txt:35` (#155) |
+| `-p`, `--print` | — | Print response and exit. Workspace trust dialog skipped in this mode | implemented | `main.rs:214` |
+| `--replay-user-messages` | — | Re-emit user messages from stdin (with `--input-format=stream-json` + `--output-format=stream-json`) | implemented | `main.rs:227` |
+| `-r`, `--resume` | `[value]` | Resume by session ID, or open picker | implemented | `main.rs:528` |
+| `--session-id` | `<uuid>` | Use a specific session ID (must be a valid UUID) | implemented | `main.rs:532` |
+| `--setting-sources` | `<sources>` | Comma-separated setting sources to load (user, project, local) | implemented | `main.rs:484`; validation `main.rs:793` (#168) |
+| `--settings` | `<file-or-json>` | Path to a settings JSON file or a JSON string | implemented | `main.rs:468` |
+| `--strict-mcp-config` | — | Only use MCP servers from `--mcp-config`, ignoring all others | implemented | `main.rs:495` (#168) |
+| `--system-prompt` | `<prompt>` | System prompt to use for the session | implemented | `main.rs:254` (#155 S1) |
+| `--tmux` | — | Create a tmux session for the worktree (requires `--worktree`) | implemented | `main.rs:566` — accepted, no-op (#155 bucket A) |
+| `--tools` | `<tools...>` | List of available built-in tools (`""` = none, `default` = all, or names) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:30` (#155) |
+| `--verbose` | — | Override verbose mode setting from config | implemented | `main.rs:232` |
+| `-v`, `--version` | — | Output the version number | implemented | `main.rs:356` (`-v`, `-V`, `--version`, §3.1) |
+| `-w`, `--worktree` | `[name]` | Create a new git worktree for this session (optional name) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:34` (#155) |
 
 **Observation for the whole table:** `--help` stdout. Fixture `cli-help.txt`.
+
+**Disposition column (H-05S).** Every cell is **grounded**, never assigned by judgement:
+
+- `main.rs:NNN` cites the `#[arg(...)]` attribute that defines the flag in Jack's parser
+  (`crates/jack-cli/src/main.rs`); the flag is parsed by the shipped binary.
+- **`implemented` (accept-and-ignore)** — ten flags parse and deliberately no-op; the disposition
+  is `implemented` because the parse is real and the surface gate counts them present
+  (`docs/surface-plan.md` bucket A, `docs/surface-scope.md` non-goal list). The `— accepted, no-op`
+  grounding names the ruling so the no-op is not mistaken for the reference behaviour.
+- **`gap`** — the reference has the flag, no parser field exists anywhere under `crates/`, and it is
+  declared item-by-item in `conformance/surface-gaps.txt` as `core-planned` (tracked under #155).
+  A flag that were neither in the parser nor declared would still be a `gap`; none is.
+- This page records no `dropped-with-ruling` **flag** row: the two reference flags Jack dropped by
+  ruling (`--dangerously-skip-permissions` / `--allow-dangerously-skip-permissions`) were *replaced*
+  in the surface by `--no-guardrails` / `--allow-no-guardrails` (§3 note above), so the ruling is
+  carried by the note rather than by a surviving row. `dropped-with-ruling` appears on the §4
+  command rows only.
 
 **`--name` / `--add-dir` divergence (jack's own, #142).** Both flags keep the reference's exact
 names, but Jack deliberately does **not** add the reference's `-n` short alias for `--name`
@@ -210,16 +227,23 @@ the exit-1 rejection, and emits `output_config.effort`; its resolved value is ob
 
 `--help` lists the subcommands. Each has its own `--help`:
 
-| Command | Purpose |
-|---|---|
-| `agents [options]` | List configured agents |
-| `auth` | Manage authentication (`login`, `logout`, `status`, `help`) |
-| `doctor` | Check the health of the auto-updater |
-| `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) |
-| `mcp` | Configure and manage MCP servers (`add`, …) |
-| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) |
-| `setup-token` | Set up a long-lived authentication token |
-| `update` \| `upgrade` | Check for updates and install if available |
+| Command | Purpose | Disposition | Grounding |
+|---|---|---|---|
+| `agents [options]` | List configured agents | gap | no `Subcommand` variant; declared `core-planned` — `surface-gaps.txt:39` (#155) |
+| `auth` | Manage authentication (`login`, `logout`, `status`, `help`) | dropped-with-ruling | operator ruling 2026-10-14 (`docs/surface-plan.md` §RULING); refused by name — `main.rs:614` |
+| `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:605` |
+| `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:601` |
+| `mcp` | Configure and manage MCP servers (`add`, …) | gap | no `Subcommand` variant; declared `core-planned` — `surface-gaps.txt:38` (#155) |
+| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | gap | no `Subcommand` variant; declared `core-planned` — `surface-gaps.txt:37` (#155) |
+| `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:607` |
+| `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:603` |
+
+**Disposition (commands).** `main.rs:NNN` cites the `RefusedCommand` variant that makes the shipped
+binary refuse the command **by name** (non-zero exit + a reason naming what Jack does instead,
+`#155` bucket D). `gap` names a command with no `Subcommand` variant at all, declared `core-planned`
+in `conformance/surface-gaps.txt`. The `auth` ruling is the operator's 2026-10-14 decision
+(`docs/surface-plan.md`): Jack fronts no LLM account, so login/logout/token flows are a permanent
+non-goal.
 
 **Observation:** each `<command> --help` executed and captured; exit 0 for all.
 Fixture `cli-subcommands-help.txt`. The top-level command list is in `cli-help.txt`.
