@@ -8,14 +8,14 @@ the **shared HTTP-client-level guard** beneath it.
 > Clean-room reference material. Every claim cites an **observation** of the running binary; no
 > reference source was read. Fixtures in `conformance/fixtures/egress/`.
 
-**Oracle:** run the reference with its **provider** base URL pointed at a denylisted host and at an
+**Oracle:** run the observed CLI with its **provider** base URL pointed at a denylisted host and at an
 allowed host, and read the refusal messages. No reference source read.
 
 ---
 
 ## 1. The guard is client-level (below any tool)
 
-Pointing the reference's **model** client at a denylisted host (`ANTHROPIC_BASE_URL=https://anthropic.com`)
+Pointing the observed CLI's **model** client at a denylisted host (`ANTHROPIC_BASE_URL=https://anthropic.com`)
 is refused the same way WebFetch is — proving the block sits at the **HTTP client**, not inside the
 WebFetch tool:
 

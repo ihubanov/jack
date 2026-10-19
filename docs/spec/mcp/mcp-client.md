@@ -2,7 +2,7 @@
 
 **Area:** `area::mcp` · **Issue:** #7 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the reference entrypoint `dist/cli.mjs` pointed at a tiny **stdio MCP server**
+**Oracle:** the observed CLI entrypoint `dist/cli.mjs` pointed at a tiny **stdio MCP server**
 (`conformance/tools/mcp_probe_server.py`) that logs every JSON-RPC line it receives, plus the
 capture gateway at `ANTHROPIC_BASE_URL` to read the model-facing tool surface.
 
@@ -31,13 +31,13 @@ Transport shapes observed:
 
 ## 1b. Where server config is discovered — `.mcp.json` / `.mcp-local.json` (#58)
 
-Besides `--mcp-config` and `mcpServers` in the settings layers, the reference discovers servers
+Besides `--mcp-config` and `mcpServers` in the settings layers, the observed CLI discovers servers
 from **two project files in the cwd**, both using the same `{"mcpServers":{…}}` shape:
 
 | File | Read? (observed) |
 |---|---|
-| `<cwd>/.mcp.json` | yes — the reference connects its servers |
-| `<cwd>/.mcp-local.json` | yes — the reference connects its servers |
+| `<cwd>/.mcp.json` | yes — the observed CLI connects its servers |
+| `<cwd>/.mcp-local.json` | yes — the observed CLI connects its servers |
 
 **Merge vs override (observed):** servers from all sources are **merged by name**; on a **name
 collision** the higher-precedence source wins.
@@ -171,10 +171,10 @@ The server's result `content` array is passed back to the model verbatim:
 **Observation:** fixture `mcp/bridging.json` (`call_translation`); the probe server logged the
 exact `tools/call` it received.
 
-**INTENTIONAL DIVERGENCE (#153 class 5, operator ruling 2026-10-13).** The reference's captured
+**INTENTIONAL DIVERGENCE (#153 class 5, operator ruling 2026-10-13).** The observed CLI's captured
 `_meta` key is `claudecode/toolUseId`; Jack emits `jack/toolUseId`. This is a deliberate interop
 break (Jack has no users yet). The capture `mcp/bridging.json` is EVIDENCE and is NOT edited; the
-divergence is declared in `mcp/bridging.meta.json`. An MCP server written against the reference
+divergence is declared in `mcp/bridging.meta.json`. An MCP server written against the observed CLI
 that keys on `claudecode/toolUseId` will not find Jack's tool-use id; it must key on
 `jack/toolUseId`.
 

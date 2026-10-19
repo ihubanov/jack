@@ -4,12 +4,12 @@
 
 Everything below is behaviour **observed by execution**:
 
-- the reference **entrypoint** run directly, `node <reference-tree>/dist/cli.mjs --debug -p "…"`,
+- the observed CLI **entrypoint** run directly, `node <reference-tree>/dist/cli.mjs --debug -p "…"`,
   with a controlled `CLAUDE_CONFIG_DIR` and cwd (the `run.sh` launcher suppresses stderr, so the
   entrypoint is the oracle for diagnostics — see `docs/spec/core/cli-surface.md` §7);
 - the **capture gateway** (`conformance/tools/capture_gateway.py`) at `ANTHROPIC_BASE_URL`, which
   records the `POST /v1/messages` body — the model-facing **tool definitions**;
-- the reference's own `--debug` log, written to `<config-home>/debug/<session>.txt` (and
+- the observed CLI's own `--debug` log, written to `<config-home>/debug/<session>.txt` (and
   `/debug/latest`).
 
 Fixtures: `conformance/fixtures/agents/tools-agents.json`, `…/agents/startup-log.txt`.
@@ -61,7 +61,7 @@ behind a condition — not exercised here), and broken down **per source** (mana
 getSkills returning: 1 skill dir commands, 0 plugin skills, 14 bundled skills, 1 builtin plugin skills
 ```
 
-The reference ships a built-in catalog — **14 bundled skills + 1 builtin plugin skill** here — plus
+The observed CLI ships a built-in catalog — **14 bundled skills + 1 builtin plugin skill** here — plus
 whatever is loaded from the directories above. `skill dir commands` is the category for
 directory-loaded skills. Plugin-provided skills are counted separately (`getPluginSkills:
 Processing N enabled plugins`, `Total plugin skills loaded: N`; 0 with no plugins).

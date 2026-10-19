@@ -7,7 +7,7 @@ surface, its request schemas and its actual responses — plus the launcher bann
 (`beast/startup-banner.txt`) and the M0 `remember_fact` capture (`beast/remember-fact.json`).
 
 > Clean-room. The beast/SAGE **client only exists at runtime**, inside a wired session; every claim
-> here is from RUNNING it (invoking the tools and reading the responses), never from the reference
+> here is from RUNNING it (invoking the tools and reading the responses), never from the observed CLI
 > source tree. Companion: `docs/spec/sage/sage-bridges.md` (#11 — the *bridges*: banner,
 > toggles, PDF/vision). This page pins the **client contract** `jack-beast` (#93) must reproduce.
 

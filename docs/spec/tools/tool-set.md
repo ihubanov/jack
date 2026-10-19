@@ -2,7 +2,7 @@
 
 **Area:** `area::tools` · **Issue:** #4 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the exact `POST /v1/messages` request body the reference sends to the model. A local
+**Oracle:** the exact `POST /v1/messages` request body the observed CLI sends to the model. A local
 **capture gateway** was placed at `ANTHROPIC_BASE_URL`; the request body carries the full
 `tools` array (name, description, `input_schema`) that defines the model's tool surface.
 

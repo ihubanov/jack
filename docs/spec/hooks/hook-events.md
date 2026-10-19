@@ -2,7 +2,7 @@
 
 **Area:** `area::hooks` · **Issue:** #6 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the reference entrypoint `dist/cli.mjs`, executed directly, with **command hooks**
+**Oracle:** the observed CLI entrypoint `dist/cli.mjs`, executed directly, with **command hooks**
 configured in a settings file passed via `--settings <file>`. Each hook command reads the event
 JSON on **stdin** and appends it to a log, capturing the exact bytes the CLI delivers.
 
@@ -151,12 +151,12 @@ without it the CLI exits `1` with stderr
 
 ## 5. Effect of a SessionStart hook (ties to the session store)
 
-The reference's own `SessionStart` hook is a **registration** step: the live-session registry entry
+The observed CLI's own `SessionStart` hook is a **registration** step: the live-session registry entry
 `<config-home>/sessions/<pid>.json` (observed in `session/session-store.md` §8) is produced by a
 `SessionStart` (register) / `SessionEnd` (deregister) command-hook pair. So hooks are a real,
 load-bearing part of the session lifecycle, not an add-on.
 
-**Observation:** the reference's live `settings.json` maps `SessionStart`→`register.sh` and
+**Observation:** the observed CLI's live `settings.json` maps `SessionStart`→`register.sh` and
 `SessionEnd`→`deregister.sh`; the corresponding `<pid>.json` registry entries exist for running
 sessions. (Behavioral linkage, not a source read.)
 

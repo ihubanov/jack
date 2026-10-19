@@ -2,7 +2,7 @@
 
 **Area:** `area::config` · **Issue:** #2 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see *Reference revision* in `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the reference CLI entrypoint `dist/cli.mjs`, executed directly with a **controlled
+**Oracle:** the observed CLI entrypoint `dist/cli.mjs`, executed directly with a **controlled
 environment** (`CLAUDE_CONFIG_DIR`, `HOME`, cwd). The CLI's own `--debug` log is the primary
 instrument — it prints the exact filesystem paths it reads.
 
@@ -30,8 +30,8 @@ and used `/tmp/probe/homeB/.claude-local/…` (note the dir name **`.claude-loca
 default, not `.claude`). Fixture `fixtures/config/config-home-layout.txt`.
 
 **Note:** the fork's default user config dir name is `.claude-local`. Jack's target is `.jack` /
-`~/.jack` with legacy read-through (plan §4.4) — that is **Jack's** design, not the reference's
-observed behaviour; the reference reads `.claude-local` only (see §4).
+`~/.jack` with legacy read-through (plan §4.4) — that is **Jack's** design, not the observed CLI's
+observed behaviour; the observed CLI reads `.claude-local` only (see §4).
 
 ---
 
@@ -66,7 +66,7 @@ Recorded because conformance will see this string.
 ### 2.1 Relative precedence — **established** (#57)
 
 **Observable key:** the resolved `model`. With the `ANTHROPIC_MODEL*` env vars **unset**, the model
-the reference sends is the one a settings layer sets; the layer whose `model` wins names the
+the observed CLI sends is the one a settings layer sets; the layer whose `model` wins names the
 highest-precedence layer. (Note: with `ANTHROPIC_MODEL` set, the **env var overrides every settings
 layer** — so precedence below is *within settings*, beneath env.)
 
@@ -119,9 +119,9 @@ observed:
   `/tmp/probe/projE/.claude-local/settings.json` and `.settings.local.json` and **never**
   `.claude/settings.json`. The legacy file was ignored. Fixture `fixtures/config/legacy-claude-not-read.txt`.
 
-**Consequence:** the reference reads `.claude-local` exclusively. Jack's planned *legacy
+**Consequence:** the observed CLI reads `.claude-local` exclusively. Jack's planned *legacy
 read-through* of `.claude-local`/`.claude` (plan §4.4) is a **superset** Jack adds; it is not
-required to match the reference here. Recorded so implementers do not assume the reference has a
+required to match the observed CLI here. Recorded so implementers do not assume the observed CLI has a
 fallback it does not.
 
 ---
@@ -162,14 +162,14 @@ Beyond the config home, the run touched XDG dirs under `$HOME` (observed with
 - `~/.cache/claude-cli-nodejs/<project-slug>/` — CLI cache.
 - `~/.local/share/claude-local/` — XDG data dir (name **`claude-local`**).
 
-Fixture `fixtures/config/config-home-layout.txt` records the reference-related `$HOME` paths
+Fixture `fixtures/config/config-home-layout.txt` records the observed CLI-related `$HOME` paths
 created (unrelated tooling dirs filtered out).
 
 ---
 
 ## 7. Launcher `.env` profiles (the `.env` in the issue title)
 
-The reference is normally started by `run.sh`, which loads an **env profile file** before exec'ing
+The observed CLI is normally started by `run.sh`, which loads an **env profile file** before exec'ing
 the entrypoint.
 
 **Observation (run.sh consumes `--profile`):**
@@ -189,7 +189,7 @@ require reading `run.sh` (contract-in-dispute); recorded as **not reproduced**.
 
 ## 8. Environment variables observed in effect
 
-From an inventory of the live environment in which the reference runs (values redacted; fixture
+From an inventory of the live environment in which the observed CLI runs (values redacted; fixture
 `fixtures/config/env-vars-present.txt`):
 
 - **Wire/auth (Anthropic Messages):** `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
@@ -203,9 +203,9 @@ From an inventory of the live environment in which the reference runs (values re
 
 **Not reproduced here:** the full env-var surface, the precedence between env vars and settings
 layers, and the `settings.json` `env` block. The plan's `JACK_*`-with-`CLAUDE_*`/`ANTHROPIC_*`
-fallback scheme is **Jack's target design** (plan §4.4), not reference behaviour — the reference
+fallback scheme is **Jack's target design** (plan §4.4), not reference behaviour — the observed CLI
 does not read `JACK_*` (the `JACK_*` vars in the environment are Jack's own launcher, not the
-reference).
+observed CLI).
 
 ---
 
@@ -223,6 +223,6 @@ is pinned in the CLI-surface spec; the override effect is not separately probed 
 - **`--settings` / `--setting-sources` interaction** with the four layers — not probed.
 - **`settings.json` schema** (which keys exist, their merge semantics) — a separate spec.
 - **`~/.claude.json` vs `<config-home>/.claude.json`** — only the config-home file was observed;
-  whether the reference also reads an upstream `~/.claude.json` is not established.
+  whether the observed CLI also reads an upstream `~/.claude.json` is not established.
 - **`.env.profile` contents / bare-`.env` avoidance** (§7) — not reproduced.
 - **XDG full surface** — only `~/.cache/claude-cli-nodejs` and `~/.local/share` were observed.

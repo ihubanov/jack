@@ -11,9 +11,9 @@ Pointing a client's `ANTHROPIC_BASE_URL` at it records the exact request body it
 
 ---
 
-## 1. What the reference sends
+## 1. What the observed CLI sends
 
-The reference sends a **non-empty `system`** on every turn: a **list of text blocks** — 4 in the
+The observed CLI sends a **non-empty `system`** on every turn: a **list of text blocks** — 4 in the
 captured environment. The blocks are, in order:
 
 | # | shape | content (observed) |
@@ -23,7 +23,7 @@ captured environment. The blocks are, in order:
 | 2 | `text`, 11692 chars, `cache_control: {type: ephemeral, scope: global}` | the main system prompt |
 | 3 | `text`, 24826 chars | session-specific guidance |
 
-**Observation:** re-captured 2026-10-12 by running the reference with
+**Observation:** re-captured 2026-10-12 by running the observed CLI with
 `ANTHROPIC_BASE_URL=http://127.0.0.1:8788` against `capture_gateway.py`; block shapes corroborated
 by fixture `provider/request-wire.json` (`system_block_count: 4`, lengths 94 / 62 / 11692 / 15249).
 
@@ -57,7 +57,7 @@ Jack sends a **non-null `system` block naming Jack**, on every turn.
   carries it. Setting `system: None` sends no block; `Some(..)` overrides it.
 
 * **Wire shape** — the `anthropic-wire` adapter encodes the string as a **one-element list of text
-  blocks**, matching the reference's `system` shape (§1):
+  blocks**, matching the observed CLI's `system` shape (§1):
 
   ```json
   "system": [ { "type": "text", "text": "You are Jack — a jack of all trades …" } ]
@@ -106,10 +106,10 @@ sends an identity, and here is the wire capture".
 
 ## 6. Not reproduced / open questions
 
-* **No override surface.** The reference exposes `--system-prompt` and `--append-system-prompt`
+* **No override surface.** The observed CLI exposes `--system-prompt` and `--append-system-prompt`
   (`docs/spec/core/cli-surface.md` §3). Jack does not implement either flag; today the identity is
   a fixed default with no CLI override. Whether Jack should grow these flags is open.
-* **Block count.** The reference sends **4** system blocks (billing header + identity + prompt +
+* **Block count.** The observed CLI sends **4** system blocks (billing header + identity + prompt +
   session guidance) with `cache_control`; Jack sends **1** and emits no `cache_control`. Whether
   Jack should adopt the multi-block structure is not decided here.
 * **Not established:** whether any specific model reply changes. The gate is about the request.

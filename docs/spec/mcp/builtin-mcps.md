@@ -11,8 +11,8 @@ The premise — *ours, so we can use freely* — holds for **two of the three** 
 third**. This page records the measured ownership/licence check and the ruling that follows.
 
 > **Clean-room note.** Every ownership/licence claim here was established by reading **package
-> metadata and local config** (outside the reference tree) or Jack's **own** source — no reference
-> source read. The reference tree is discussed, never read and never quoted.
+> metadata and local config** (outside the observed CLI tree) or Jack's **own** source — no reference
+> source read. The observed CLI tree is discussed, never read and never quoted.
 
 ---
 
@@ -79,7 +79,7 @@ implemented", scoped to Jack's `crates/`. Rooted at **Jack's repo**. Its refusal
 > - **built-in / MCP server id** — `jackdaw` (this is the id that must appear in the init message
 >   `mcp_servers`/`plugins`);
 > - **its own root config** — env var **`JACKDAW_ROOT`** (its own variable; never the third party's,
->   and never the reference tree).
+>   and never the observed CLI tree).
 
 ---
 
@@ -92,7 +92,7 @@ real damage. Three independent reasons, measured:
 |---|---|
 | **(a) Not ours** | `claude-code-explorer-mcp` @ `1.1.0`, whose repository is a **third party's** (not `ihubanov/*`; owner handle recorded in **#157**, deliberately not repeated in this shipped page — see §6). The premise *"developed by us"* does not hold. |
 | **(b) No licence** | `license: None` and no `LICENSE` file. Unlicensed third-party code **cannot be redistributed at all**, let alone bundled into a repo we are about to show testers. |
-| **(c) Its purpose is serving the reference's source** | its configured `CLAUDE_CODE_SRC_ROOT` is set to the **reference tree's `src`** directory. Its whole job is indexing the one tree this project is built not to use. |
+| **(c) Its purpose is serving the observed CLI's source** | its configured `CLAUDE_CODE_SRC_ROOT` is set to the **reference tree's `src`** directory. Its whole job is indexing the one tree this project is built not to use. |
 
 And the collision that makes (c) fatal: the **clean-room guard** (`clean-room-guard.sh`) sets its
 `REF` to that **same reference tree** and **denies** reads under it, with a CI self-test proving the
@@ -116,14 +116,14 @@ not repeated in this shipped page) over the shipped tree must return **zero**.
 ## 4. jackdaw's refusal behaviour (the security-critical part)
 
 The hard constraint is **what makes it safe to build our own**: its root is Jack's tree, and it must
-**refuse** any root that resolves inside the reference tree.
+**refuse** any root that resolves inside the observed CLI tree.
 
 **Required behaviour:**
 
 1. **Root** — comes from config, `JACKDAW_ROOT` (or a `--root` flag). The default is Jack's repo.
 2. **Resolve, then check** — before serving anything, **canonicalize** the configured root (resolve
-   `..`, follow symlinks) and compare it to the reference tree, **also canonicalized**. If the root
-   **is** or is **inside** the reference tree → **refuse**, loudly, with a non-zero exit / explicit
+   `..`, follow symlinks) and compare it to the observed CLI tree, **also canonicalized**. If the root
+   **is** or is **inside** the observed CLI tree → **refuse**, loudly, with a non-zero exit / explicit
    error. Never serve.
 3. **Why canonicalize both sides** — the clean-room guard's own history is the cautionary tale: it
    was once **inert** because it compared a literal `startswith` against an **unnormalized** path
@@ -132,9 +132,9 @@ The hard constraint is **what makes it safe to build our own**: its root is Jack
 
 **Test (required):**
 
-- a root configured to point **inside the reference tree** → **refusal** (paste it);
+- a root configured to point **inside the observed CLI tree** → **refusal** (paste it);
 - a root = **Jack's tree** → **serves** (the positive control);
-- the refusal fires on a **`..` spelling and a symlink** that resolve inside the reference tree — the
+- the refusal fires on a **`..` spelling and a symlink** that resolve inside the observed CLI tree — the
   normalized **and** unnormalized cases, both — so one env var cannot turn our own tool into the
   third-party one.
 
@@ -149,7 +149,7 @@ The operator's premise — *"these are developed by us"* — was checked for **t
 **`ai-colleague` and the official marketplace have NOT been checked.** Before anyone assumes a
 claude-local plugin is ours, run the same three checks: (i) **repo owner** (`ihubanov/*` vs a third
 party); (ii) **licence** — the `license` field **and** a `LICENSE` file present (a missing licence is
-an automatic **no**); (iii) **purpose** — does it serve the reference's source? Any plugin failing (i)
+an automatic **no**); (iii) **purpose** — does it serve the observed CLI's source? Any plugin failing (i)
 or (ii), or matching (iii), is **not** a bundle candidate.
 
 ---
@@ -159,7 +159,7 @@ or (ii), or matching (iii), is **not** a bundle candidate.
 - `jack --output-format stream-json` shows all three in the init message's `mcp_servers`/`plugins` —
   **non-empty** (fixes the hardcoded `[]`; #155);
 - **Squire driven end-to-end** through Jack (one real tool call), not merely listed;
-- **`jackdaw` refuses** a root inside the reference tree — paste the refusal;
+- **`jackdaw` refuses** a root inside the observed CLI tree — paste the refusal;
 - `ops/publish-gate.sh` **green** on the export with all three bundled, and a grep for the
   third-party repo owner's handle (**recorded in #157**, not repeated here) over the shipped tree →
   **zero**;
