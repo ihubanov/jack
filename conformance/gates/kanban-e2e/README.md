@@ -17,7 +17,7 @@ node; #191 fixed the delivery; the live path was never exercised. This gate stan
 2. **A task really exists on that node.** A seed task is created through the **node's own API** —
    never a process-local store (operator ruling `143cabe`).
 3. **Which write path.** Jack has **no** task-write route: `sage_task` fails loudly naming the
-   missing write RPC (`crates/jack-beast/src/wire.rs`, `HttpSageTransport::call`). So the seed goes
+   missing write RPC (`crates/jack-sage/src/wire.rs`, `HttpSageTransport::call`). So the seed goes
    through **the node's own auto-import**: a `pending-import.json` under Jack's SAGE data root,
    which the node signs and submits with its OWN key at startup (`cmd/sage-gui`, `autoImport`;
    `memory_type=task`, `task_status=planned`). The path used is printed either way.

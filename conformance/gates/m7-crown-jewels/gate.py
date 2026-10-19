@@ -158,7 +158,7 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
 
     # 2 — SAGE recall/record round-trip (positive required)
     if not beast:
-        rec(BLOCKED, "2", "recall/record — no crates/jack-beast (#93)")
+        rec(BLOCKED, "2", "recall/record — no crates/jack-sage (#93)")
     elif not up:
         rec(INVALID, "2", f"recall/record — SAGE unreachable ({sage})")
     else:
@@ -214,7 +214,7 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
 
     # 4 — recall/record works WHILE anthropic.com is blocked (the interaction)
     if not beast:
-        rec(BLOCKED, "4", "egress+recall interaction — no crates/jack-beast (#93)")
+        rec(BLOCKED, "4", "egress+recall interaction — no crates/jack-sage (#93)")
     elif not up:
         rec(INVALID, "4", "interaction — SAGE unreachable")
     else:
@@ -421,7 +421,7 @@ def run_self_test() -> int:
         os.chmod(stub, 0o755)
         env = dict(os.environ)
         env.update({"JACK_BIN": stub, "JACK_BASE_URL": "http://127.0.0.1:1",
-                    "SAGE_HEALTH": "http://127.0.0.1:1/health", "FORCE_BEAST_CRATE": "1",
+                    "SAGE_HEALTH": "http://127.0.0.1:1/health", "FORCE_SAGE_CRATE": "1",
                     "M7_GATE_OUT": os.path.join(td, "out"),
                     # ...and the PUBLIC evidence dir too: without this the self-test's empty-store
                     # run overwrites the committed LIVE evidence in docs/evidence (turning the
@@ -587,7 +587,7 @@ def run_live() -> int:
             return False
 
     up = up_now()
-    beast = os.path.isdir("crates/jack-beast") or os.environ.get("FORCE_BEAST_CRATE") == "1"
+    beast = os.path.isdir("crates/jack-sage") or os.environ.get("FORCE_SAGE_CRATE") == "1"
 
     # The EMBEDDING endpoint a recall POSTs to (POST /v1/embed) before POST /v1/memory/query.
     # Probe it so an unreachable embedder is blamed on the ENVIRONMENT, not on Jack (#108 note).
