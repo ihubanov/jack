@@ -400,7 +400,17 @@ pub async fn run_interactive(
 
     // The same built-in tools the `-p` turn advertises, gated by the permission engine. The
     // SAGE `remember_fact` record tool (#103) is advertised here too.
-    let mut set = jack_tools::default_set();
+    // #232: one session-scoped file-edit history, shared by the `Edit`/`Write` tools and closed by
+    // the turn loop below. Built here (before the tool set) so the tools can hold the same handle.
+    let history_home = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()))
+        .home()
+        .to_path_buf();
+    let file_history =
+        jack_tools::SessionHistory::open(history_home.join("file-history").join(&plan.id))
+            .ok()
+            .map(Arc::new);
+    let mut set = jack_tools::default_set_with_history(file_history.clone());
     crate::sage::register(&mut set);
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
     // the `-p` path applies), so the two launch paths cannot drift.
@@ -726,6 +736,11 @@ pub async fn run_interactive(
                     continue;
                 }
                 turn += 1;
+                // #232: open the file-edit turn before the tools run, so each Edit/Write snapshots
+                // against it; it is closed (scanned for external changes) once the turn settles.
+                if let Some(h) = file_history.as_ref() {
+                    h.begin_turn();
+                }
                 ui.emit(UiEvent::TurnStarted { turn }).await;
                 // Render the user's own turn before the reply (#145): without this the transcript
                 // showed only the assistant's text, so the user's message was invisible and nothing
@@ -826,6 +841,13 @@ pub async fn run_interactive(
                     }
                 };
                 turn_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                // #232: close the file-edit turn — scan the tracked files for changes the edit
+                // tools did not make (a shell `sed`, `git checkout`) and flag them untracked.
+                if let Some(h) = file_history.as_ref() {
+                    if let Err(err) = h.end_turn(h.current_turn()) {
+                        eprintln!("error: file-history: {err}");
+                    }
+                }
                 // Forward anything the turn streamed just before it finished: `done_rx` can win the
                 // select race against the last deltas, which are still queued on the channel. We
                 // hold the only remaining sender, so `recv` cannot spuriously close here.

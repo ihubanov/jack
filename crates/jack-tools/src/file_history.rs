@@ -17,6 +17,11 @@
 //!   it.
 //! * The index (`index.json`) is the durable record; the blobs are `blobs/<sha256-hex>`. History
 //!   therefore survives `--resume`/`--continue`: [`FileHistory::open`] reloads it.
+//! * Not every change is one of ours. A file the *edit tools* never touched — a `bash` redirect, a
+//!   `git checkout` — has no pre-change snapshot, so a rewind cannot restore it. [`FileHistory::note_external`]
+//!   records those paths per turn; [`FileHistory::untracked`] (and [`Checkpoint::untracked`]) surface
+//!   them so `/rewind` can warn "changed outside the edit tools — cannot be restored" rather than
+//!   silently clobber them. Only paths are remembered, never their bytes: there is nothing to restore.
 //!
 //! ## Not a VCS
 //!
@@ -31,10 +36,12 @@
 //! small, std-only SHA-256 — verified against the NIST test vectors in the tests below. It is an
 //! integrity/dedup hash, not a security boundary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +113,9 @@ pub struct Checkpoint {
     pub turn: u64,
     /// Every tracked path's content at `turn` (`None` for a file that did not yet exist).
     pub files: BTreeMap<PathBuf, Option<ContentHash>>,
+    /// Paths changed at this turn by something other than the edit tools (see
+    /// [`FileHistory::note_external`]). A rewind to `turn` cannot restore these — the picker warns.
+    pub untracked: Vec<PathBuf>,
 }
 
 /// The per-session file-edit history. One instance per session, rooted at the session's
@@ -114,6 +124,9 @@ pub struct Checkpoint {
 pub struct FileHistory {
     root: PathBuf,
     files: BTreeMap<PathBuf, Vec<FileVersion>>,
+    /// Per user turn, the paths flagged as changed outside the edit tools — recorded so the flag
+    /// survives `--resume` and the picker can still warn.
+    untracked: BTreeMap<u64, BTreeSet<PathBuf>>,
 }
 
 impl FileHistory {
@@ -121,12 +134,16 @@ impl FileHistory {
     /// subdir as needed. A reload is how history survives `--resume`.
     pub fn open(root: PathBuf) -> io::Result<Self> {
         std::fs::create_dir_all(root.join("blobs"))?;
-        let files = match std::fs::read_to_string(root.join(INDEX)) {
+        let loaded = match std::fs::read_to_string(root.join(INDEX)) {
             Ok(raw) => load_index(&raw)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Loaded::default(),
             Err(e) => return Err(e),
         };
-        Ok(Self { root, files })
+        Ok(Self {
+            root,
+            files: loaded.files,
+            untracked: loaded.untracked,
+        })
     }
 
     /// The session's history directory.
@@ -188,9 +205,26 @@ impl FileHistory {
         self.files.keys().map(PathBuf::as_path)
     }
 
+    /// The highest user turn this history has seen — the last snapshotted version turn or the last
+    /// turn that flagged an external change. `0` for an empty history. A resumed session seeds its
+    /// turn cursor from this so a new turn can never collide with a pre-resume one.
+    #[must_use]
+    pub fn last_turn(&self) -> u64 {
+        let from_files = self
+            .files
+            .values()
+            .flatten()
+            .map(|v| v.turn)
+            .max()
+            .unwrap_or(0);
+        let from_untracked = self.untracked.keys().copied().max().unwrap_or(0);
+        from_files.max(from_untracked)
+    }
+
     /// The checkpoint for user turn `turn`: every path tracked by then, mapped to its content at
     /// that turn (`None` = did not exist yet). Paths first tracked *after* `turn` are absent — a
-    /// rewind that created them deletes them.
+    /// rewind that created them deletes them. [`Checkpoint::untracked`] carries the paths flagged
+    /// by [`Self::note_external`] at that turn, which a rewind cannot restore.
     #[must_use]
     pub fn checkpoint(&self, turn: u64) -> Checkpoint {
         let mut files = BTreeMap::new();
@@ -199,7 +233,58 @@ impl FileHistory {
                 files.insert(path.clone(), v.content);
             }
         }
-        Checkpoint { turn, files }
+        Checkpoint {
+            turn,
+            files,
+            untracked: self.untracked(turn),
+        }
+    }
+
+    /// Record paths a workspace scan reports as changed, keeping only those the edit tools did
+    /// **not** snapshot at `turn` — i.e. changed by something else (`bash`, `git`) and therefore
+    /// **not** restorable. A path the tools already snapshotted at `turn` has its pre-turn bytes in
+    /// the store, so it is restorable and is not flagged. Idempotent per `(turn, path)`; returns
+    /// the paths newly flagged (already-known ones are not repeated).
+    ///
+    /// The caller supplies the scan (the store never touches the working tree — see the module note
+    /// on "Not a VCS"); this only classifies and remembers.
+    pub fn note_external<P: AsRef<Path>>(
+        &mut self,
+        turn: u64,
+        changed: impl IntoIterator<Item = P>,
+    ) -> io::Result<Vec<PathBuf>> {
+        // Classify first, without holding a borrow on `untracked` (a second `&self` field read via
+        // `versions_of` cannot overlap the `entry()` borrow — E0502).
+        let mut fresh: Vec<PathBuf> = Vec::new();
+        for p in changed {
+            let p = p.as_ref().to_path_buf();
+            let snapshotted_this_turn = self.versions_of(&p).last().is_some_and(|v| v.turn == turn);
+            if !snapshotted_this_turn {
+                fresh.push(p);
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(Vec::new());
+        }
+        let set = self.untracked.entry(turn).or_default();
+        let mut newly = Vec::new();
+        for p in fresh {
+            if set.insert(p.clone()) {
+                newly.push(p);
+            }
+        }
+        self.save()?;
+        Ok(newly)
+    }
+
+    /// The paths flagged as changed outside the edit tools at `turn` (see [`Self::note_external`]),
+    /// sorted and de-duplicated. Empty if none were flagged.
+    #[must_use]
+    pub fn untracked(&self, turn: u64) -> Vec<PathBuf> {
+        self.untracked
+            .get(&turn)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// The bytes stored under `hash`, if this session ever captured them.
@@ -221,7 +306,7 @@ impl FileHistory {
 
     fn save(&self) -> io::Result<()> {
         let index = Index {
-            v: 1,
+            v: 2,
             files: self
                 .files
                 .iter()
@@ -229,6 +314,18 @@ impl FileHistory {
                     let path = p.to_string_lossy().into_owned();
                     let versions = vs.iter().map(Entry::from).collect();
                     (path, versions)
+                })
+                .collect(),
+            untracked: self
+                .untracked
+                .iter()
+                .map(|(turn, paths)| {
+                    let turn = turn.to_string();
+                    let paths: Vec<String> = paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    (turn, paths)
                 })
                 .collect(),
         };
@@ -248,6 +345,10 @@ const INDEX: &str = "index.json";
 struct Index {
     v: u32,
     files: BTreeMap<String, Vec<Entry>>,
+    /// Turn → paths flagged as changed outside the edit tools. Absent in a v1 index (pre-#232
+    /// outside-change coverage), so it defaults empty and old sessions load unchanged.
+    #[serde(default)]
+    untracked: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -265,7 +366,16 @@ impl From<&FileVersion> for Entry {
     }
 }
 
-fn load_index(raw: &str) -> io::Result<BTreeMap<PathBuf, Vec<FileVersion>>> {
+/// The two maps [`FileHistory::open`] reloads from `index.json`: the per-file version history and
+/// the per-turn untracked flags. A named struct so the signature stays one line and the two maps
+/// cannot be silently swapped at the call site.
+#[derive(Default)]
+struct Loaded {
+    files: BTreeMap<PathBuf, Vec<FileVersion>>,
+    untracked: BTreeMap<u64, BTreeSet<PathBuf>>,
+}
+
+fn load_index(raw: &str) -> io::Result<Loaded> {
     let index: Index = serde_json::from_str(raw).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -294,7 +404,198 @@ fn load_index(raw: &str) -> io::Result<BTreeMap<PathBuf, Vec<FileVersion>>> {
             .collect::<io::Result<Vec<_>>>()?;
         files.insert(PathBuf::from(path), versions);
     }
-    Ok(files)
+    let mut untracked = BTreeMap::new();
+    for (turn, paths) in index.untracked {
+        let turn: u64 = turn.parse().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file-history index: malformed untracked turn {turn:?}"),
+            )
+        })?;
+        untracked.insert(turn, paths.into_iter().map(PathBuf::from).collect());
+    }
+    Ok(Loaded { files, untracked })
+}
+
+/// A **session-scoped** handle to the file-edit history: the store plus the turn cursor and the
+/// workspace scan that the pure [`FileHistory`] deliberately does not perform.
+///
+/// The edit tools hold one of these (behind an `Arc`) so they can capture a file's **pre-edit**
+/// bytes without knowing which turn they are in — [`Self::begin_turn`] advances the cursor. Once
+/// per user turn the driver also calls [`Self::end_turn`]: it re-reads every tracked path (the
+/// "workspace scan" the caller supplies to [`FileHistory::note_external`]), reports the ones whose
+/// bytes changed since the last turn boundary *and* were not written by an edit tool this turn, and
+/// remembers each tracked file's current bytes as the baseline for the next turn.
+///
+/// Kept separate from [`FileHistory`] so the store never touches the working tree; only this
+/// session layer reads files, and only the paths this session has edited.
+pub struct SessionHistory {
+    inner: Mutex<Session>,
+    /// The current 1-based user turn; 0 before the first [`Self::begin_turn`].
+    turn: AtomicU64,
+}
+
+/// The mutable state behind [`SessionHistory`]'s one lock: the store plus the per-path content
+/// baseline an external change is detected against.
+struct Session {
+    store: FileHistory,
+    /// Per tracked path, the content observed at the last turn boundary — persisted (see
+    /// [`SEEN`]) so the baseline survives `--resume`.
+    seen: BTreeMap<PathBuf, ContentHash>,
+}
+
+/// The baseline file next to the store's `index.json`, mapping each tracked path to the hex of the
+/// bytes seen at the last turn boundary.
+const SEEN: &str = "seen.json";
+
+impl SessionHistory {
+    /// Open the history rooted at `root` (the session's `file-history/<session-id>/` dir), loading
+    /// the store and the external-change baseline if present.
+    pub fn open(root: PathBuf) -> io::Result<Self> {
+        let store = FileHistory::open(root)?;
+        let seen = load_seen(store.root())?;
+        // Seed the cursor past any pre-resume turn, so a resumed session's first turn cannot
+        // collide with a turn already recorded in the store.
+        let last_turn = store.last_turn();
+        Ok(Self {
+            inner: Mutex::new(Session { store, seen }),
+            turn: AtomicU64::new(last_turn),
+        })
+    }
+
+    /// Advance to the next user turn (1-based) and return it. The edit tools' snapshots and the
+    /// turn's external-change flags are keyed to this value.
+    pub fn begin_turn(&self) -> u64 {
+        self.turn.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The current user turn, or 0 before the first [`Self::begin_turn`].
+    #[must_use]
+    pub fn current_turn(&self) -> u64 {
+        self.turn.load(Ordering::SeqCst)
+    }
+
+    /// Capture `path`'s **pre-edit** bytes at the current turn. Best-effort: called on the tool
+    /// path, so an IO failure must not fail the edit it is recording. A no-op before
+    /// [`Self::begin_turn`] (a tool used outside a session).
+    pub fn snapshot(&self, path: &Path, before: Option<&[u8]>) {
+        let turn = self.current_turn();
+        if turn == 0 {
+            return;
+        }
+        let mut session = self.lock();
+        let _ = session.store.snapshot(turn, path, before);
+    }
+
+    /// Close the turn: scan the tracked files for changes the edit tools did not make.
+    ///
+    /// A tracked path whose current bytes differ from the baseline recorded at the previous turn
+    /// boundary has changed since Jack last looked; [`FileHistory::note_external`] then drops the
+    /// ones an edit tool snapshotted this turn (those are restorable), and the rest are flagged
+    /// `untracked`. The baseline is updated to the current bytes afterward, so a change made while
+    /// the session sat idle between turns is caught on the next turn. Returns the newly flagged
+    /// paths.
+    pub fn end_turn(&self, turn: u64) -> io::Result<Vec<PathBuf>> {
+        let mut session = self.lock();
+        let tracked: Vec<PathBuf> = session.store.tracked().map(Path::to_path_buf).collect();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut updates: Vec<(PathBuf, Option<ContentHash>)> = Vec::with_capacity(tracked.len());
+        for path in tracked {
+            let current = std::fs::read(&path)
+                .ok()
+                .map(|bytes| ContentHash::of(&bytes));
+            if let Some(prev) = session.seen.get(&path).copied() {
+                if Some(prev) != current {
+                    candidates.push(path.clone());
+                }
+            }
+            updates.push((path, current));
+        }
+        let flagged = session.store.note_external(turn, candidates)?;
+        for (path, current) in updates {
+            match current {
+                Some(hash) => session.seen.insert(path, hash),
+                None => session.seen.remove(&path),
+            };
+        }
+        save_seen(session.store.root(), &session.seen)?;
+        Ok(flagged)
+    }
+
+    /// The checkpoint for user turn `turn` (see [`FileHistory::checkpoint`]).
+    #[must_use]
+    pub fn checkpoint(&self, turn: u64) -> Checkpoint {
+        self.lock().store.checkpoint(turn)
+    }
+
+    /// The paths flagged as changed outside the edit tools at `turn` (see
+    /// [`FileHistory::untracked`]).
+    #[must_use]
+    pub fn untracked(&self, turn: u64) -> Vec<PathBuf> {
+        self.lock().store.untracked(turn)
+    }
+
+    /// Every path this session has edited, for callers that enumerate the tracked set.
+    #[must_use]
+    pub fn tracked(&self) -> Vec<PathBuf> {
+        self.lock().store.tracked().map(Path::to_path_buf).collect()
+    }
+
+    /// The bytes stored under `hash`, if this session ever captured them.
+    pub fn content(&self, hash: ContentHash) -> io::Result<Vec<u8>> {
+        self.lock().store.content(hash)
+    }
+
+    /// The session's history directory.
+    #[must_use]
+    pub fn root(&self) -> PathBuf {
+        self.lock().store.root().to_path_buf()
+    }
+
+    /// Lock the session, recovering from a poisoned lock: a panicking tool call must not poison
+    /// the history for the rest of the session.
+    fn lock(&self) -> MutexGuard<'_, Session> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn load_seen(root: &Path) -> io::Result<BTreeMap<PathBuf, ContentHash>> {
+    let raw = match std::fs::read_to_string(root.join(SEEN)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e),
+    };
+    let hex: BTreeMap<String, String> = serde_json::from_str(&raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file-history seen: {e}"),
+        )
+    })?;
+    let mut seen = BTreeMap::new();
+    for (path, hash) in hex {
+        let hash = ContentHash::from_hex(&hash).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file-history seen: malformed content hash {hash:?}"),
+            )
+        })?;
+        seen.insert(PathBuf::from(path), hash);
+    }
+    Ok(seen)
+}
+
+fn save_seen(root: &Path, seen: &BTreeMap<PathBuf, ContentHash>) -> io::Result<()> {
+    let hex: BTreeMap<String, String> = seen
+        .iter()
+        .map(|(p, h)| (p.to_string_lossy().into_owned(), h.to_hex()))
+        .collect();
+    let raw = serde_json::to_string_pretty(&hex).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file-history seen: {e}"),
+        )
+    })?;
+    std::fs::write(root.join(SEEN), raw)
 }
 
 /// A std-only SHA-256 (FIPS 180-4). Integrity/dedup only — see the module note on why it is in-tree.
@@ -505,6 +806,176 @@ mod tests {
             Some(ContentHash::of(b"v2"))
         );
         assert_eq!(fh.content(ContentHash::of(b"v1")).unwrap(), b"v1");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_change_outside_the_tools_is_flagged_and_not_restorable() {
+        let dir = scratch("external");
+        let mut fh = FileHistory::open(dir.clone()).unwrap();
+        let edited = Path::new("src/a.rs");
+        let shelled = Path::new("src/b.rs");
+
+        // Turn 1: an edit tool snapshots `edited`; `shelled` changed via `bash`, so the scan
+        // reports both but only the shell-changed one lacks a snapshot.
+        fh.snapshot(1, edited, Some(b"a")).unwrap();
+        let flagged = fh
+            .note_external(1, [edited, shelled])
+            .expect("note_external");
+        assert_eq!(flagged, vec![shelled.to_path_buf()]);
+
+        // The picker reads it off the checkpoint: a rewind cannot restore `shelled`.
+        let cp = fh.checkpoint(1);
+        assert_eq!(cp.untracked, vec![shelled.to_path_buf()]);
+        assert!(cp.files.contains_key(edited));
+        assert!(
+            !cp.files.contains_key(shelled),
+            "no bytes were ever captured"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_path_already_snapshotted_this_turn_is_never_flagged() {
+        let dir = scratch("external-tracked");
+        let mut fh = FileHistory::open(dir.clone()).unwrap();
+        let p = Path::new("src/a.rs");
+        // The tools own this one this turn (pre-turn bytes are stored) → restorable, not flagged,
+        // even though the scan lists it.
+        fh.snapshot(4, p, Some(b"pre")).unwrap();
+        let flagged = fh.note_external(4, [p]).unwrap();
+        assert!(flagged.is_empty());
+        assert!(fh.untracked(4).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn note_external_is_idempotent_within_a_turn() {
+        let dir = scratch("external-idem");
+        let mut fh = FileHistory::open(dir.clone()).unwrap();
+        let p = Path::new("src/b.rs");
+        assert_eq!(fh.note_external(1, [p]).unwrap(), vec![p.to_path_buf()]);
+        // A second scan reporting the same path adds nothing.
+        assert!(fh.note_external(1, [p]).unwrap().is_empty());
+        assert_eq!(fh.untracked(1), vec![p.to_path_buf()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn untracked_flags_survive_a_resume() {
+        let dir = scratch("external-resume");
+        let p = Path::new("src/b.rs");
+        {
+            let mut fh = FileHistory::open(dir.clone()).unwrap();
+            fh.note_external(2, [p]).unwrap();
+        }
+        let fh = FileHistory::open(dir.clone()).unwrap();
+        assert_eq!(fh.untracked(2), vec![p.to_path_buf()]);
+        assert_eq!(fh.checkpoint(2).untracked, vec![p.to_path_buf()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_v1_index_without_untracked_still_loads() {
+        let dir = scratch("external-v1");
+        std::fs::create_dir_all(dir.join("blobs")).unwrap();
+        // A pre-#232 index: version 1, no `untracked` key at all.
+        std::fs::write(
+            dir.join("index.json"),
+            r#"{"v":1,"files":{"src/a.rs":[{"turn":1,"content":null}]}}"#,
+        )
+        .unwrap();
+        let fh = FileHistory::open(dir.clone()).unwrap();
+        assert_eq!(fh.versions_of(Path::new("src/a.rs")).len(), 1);
+        assert!(fh.untracked(1).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_history_flags_a_shell_change_between_turns() {
+        let dir = scratch("session-shell");
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let p = dir.join("src").join("a.rs");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"one").unwrap();
+
+        // Turn 1: the edit tool snapshots the file (pre-edit == current) and writes it back.
+        let t1 = sh.begin_turn();
+        assert_eq!(t1, 1);
+        sh.snapshot(&p, Some(b"one"));
+        assert!(sh.end_turn(t1).unwrap().is_empty());
+        assert!(sh.untracked(t1).is_empty());
+
+        // A shell `sed` changes the file between turns; the tools never touch it.
+        std::fs::write(&p, b"two").unwrap();
+
+        // Turn 2 closes with the change flagged — restorable by nothing.
+        let t2 = sh.begin_turn();
+        assert_eq!(t2, 2);
+        let flagged = sh.end_turn(t2).unwrap();
+        assert_eq!(flagged, vec![p.clone()]);
+        assert_eq!(sh.untracked(t2), vec![p.clone()]);
+        assert_eq!(sh.checkpoint(t2).untracked, vec![p.clone()]);
+        assert_eq!(sh.checkpoint(t1).untracked, Vec::<PathBuf>::new());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_history_does_not_flag_a_tool_edit() {
+        let dir = scratch("session-tool");
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let p = dir.join("a.rs");
+        std::fs::write(&p, b"one").unwrap();
+
+        let t1 = sh.begin_turn();
+        sh.snapshot(&p, Some(b"one"));
+        sh.end_turn(t1).unwrap();
+
+        // Turn 2: an edit tool snapshots the pre-edit bytes, then writes — the change is OURS.
+        let t2 = sh.begin_turn();
+        sh.snapshot(&p, Some(b"one"));
+        std::fs::write(&p, b"two").unwrap();
+        let flagged = sh.end_turn(t2).unwrap();
+        assert!(flagged.is_empty(), "a tool edit is restorable: {flagged:?}");
+        assert!(sh.untracked(t2).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_history_records_a_created_file_as_absent() {
+        let dir = scratch("session-created");
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let p = dir.join("new.rs");
+
+        let t1 = sh.begin_turn();
+        sh.end_turn(t1).unwrap();
+
+        // Turn 2: Write creates the file — `None` at its turn means "did not exist".
+        let t2 = sh.begin_turn();
+        sh.snapshot(&p, None);
+        std::fs::write(&p, b"fresh").unwrap();
+        assert!(sh.end_turn(t2).unwrap().is_empty());
+        assert_eq!(sh.checkpoint(t2).files.get(&p), Some(&None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_history_baseline_survives_a_resume() {
+        let dir = scratch("session-resume");
+        let p = dir.join("a.rs");
+        std::fs::write(&p, b"one").unwrap();
+        {
+            let sh = SessionHistory::open(dir.clone()).unwrap();
+            let t1 = sh.begin_turn();
+            sh.snapshot(&p, Some(b"one"));
+            sh.end_turn(t1).unwrap();
+        }
+        // The shell changes it while the session is gone; a fresh open (as after `--resume`)
+        // still has the baseline and flags it.
+        std::fs::write(&p, b"two").unwrap();
+        let sh = SessionHistory::open(dir.clone()).unwrap();
+        let t2 = sh.begin_turn();
+        assert_eq!(sh.end_turn(t2).unwrap(), vec![p.clone()]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

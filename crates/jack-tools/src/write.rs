@@ -11,10 +11,12 @@
 //! (spec §5); a best-effort patch is emitted for the update case.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::file_history::SessionHistory;
 use crate::ledger::{self, ReadLedger};
 use crate::{Outcome, Tool, ToolContext};
 
@@ -24,13 +26,26 @@ const NOT_READ: &str =
 /// The `Write` tool.
 pub struct Write {
     ledger: ReadLedger,
+    /// The session's file-edit history, if this tool set is wired to one. When present, the file's
+    /// pre-write bytes are captured before the write so `/rewind` can restore it (#232).
+    history: Option<Arc<SessionHistory>>,
 }
 
 impl Write {
     /// A new `Write` tool sharing the session read-ledger.
     #[must_use]
     pub fn new(ledger: ReadLedger) -> Self {
-        Self { ledger }
+        Self {
+            ledger,
+            history: None,
+        }
+    }
+
+    /// Attach the session file-edit history, so each write snapshots the file's pre-write bytes.
+    #[must_use]
+    pub fn with_history(mut self, history: Option<Arc<SessionHistory>>) -> Self {
+        self.history = history;
+        self
     }
 }
 
@@ -81,6 +96,13 @@ impl Tool for Write {
             }
             String::new()
         };
+        // #232: capture the pre-write bytes for `/rewind` BEFORE the write. A pre-existing file
+        // snapshots its old contents; a newly created one records `None` ("did not exist"), so a
+        // rewind to before its creation deletes it.
+        if let Some(history) = &self.history {
+            let before = existed.then_some(original.as_bytes());
+            history.snapshot(&path, before);
+        }
         if let Err(err) = std::fs::write(&path, content) {
             return Outcome::error(format!("Write: {file_path}: {err}"));
         }
