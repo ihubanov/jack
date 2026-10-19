@@ -16,8 +16,8 @@ contract for jack-core to implement against
 
 ## 1. The name — Jack's brain reads no vendor-shared variable
 
-`SAGE_API_URL` is **claude-local's** variable. Any process a claude-local session spawns inherits it,
-so a `jack` run from inside such a session silently pointed at **claude-local's** brain. That is
+`SAGE_API_URL` is **the observed CLI's** variable. Any process an observed-CLI session spawns inherits it,
+so a `jack` run from inside such a session silently pointed at **the observed CLI's** brain. That is
 exactly what #207 measured and the operator forbids.
 
 **Contract:**
