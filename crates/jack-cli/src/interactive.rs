@@ -297,6 +297,7 @@ pub async fn run_interactive(
     skip_permissions: bool,
     add_dir: &[PathBuf],
     system: Option<&str>,
+    system_append: Option<&str>,
     allowed_tools: &[String],
     disallowed_tools: &[String],
     trust: WorkspaceTrust,
@@ -510,6 +511,7 @@ pub async fn run_interactive(
     });
     agent_config.system = Some(crate::session_facts::compose(
         system,
+        system_append,
         &facts,
         &config_home,
         &cwd,

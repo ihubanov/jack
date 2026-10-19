@@ -578,6 +578,8 @@ pub async fn dump_system_prompt(
     mcp_config: Option<&str>,
     model: Option<&str>,
     add_dir: &[PathBuf],
+    system_override: Option<&str>,
+    system_append: Option<&str>,
 ) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
@@ -615,7 +617,13 @@ pub async fn dump_system_prompt(
         extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
         connected_mcp,
     });
-    let prompt = crate::session_facts::compose(None, &facts, &ctx.config_home, &ctx.cwd);
+    let prompt = crate::session_facts::compose(
+        system_override,
+        system_append,
+        &facts,
+        &ctx.config_home,
+        &ctx.cwd,
+    );
     if json_out {
         println!("{}", json!({ "system_prompt": prompt }));
     } else {

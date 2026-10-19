@@ -192,20 +192,31 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
 }
 
 /// Compose the full system prompt a turn sends: the **assembled** prompt (or an explicit
-/// `--system-prompt` override, #155 S1), with the discovered-skills section (#187) appended.
+/// `--system-prompt` override, #155 S1), with `--append-system-prompt` appended **after** assembly
+/// and the discovered-skills section (#187) last.
+///
+/// The append rides on top of the assembled prompt on purpose (#230 residual): folding it into a
+/// flat `JACK_SYSTEM_PROMPT + append` string — as `main`'s override once did — bypassed
+/// [`jack_core::prompt::assemble`] and dropped every conditional section (`# Environment` among
+/// them). Carrying it as its own argument forces every caller through the assembler.
 ///
 /// Both the live turn and the `--dump-system-prompt` surface call this, so the dumped bytes are the
 /// bytes a turn sends — the property that keeps the conditional sections from being dead code.
 pub(crate) fn compose(
     system_override: Option<&str>,
+    system_append: Option<&str>,
     facts: &Facts,
     config_home: &Path,
     cwd: &Path,
 ) -> String {
-    let base = match system_override {
+    let mut base = match system_override {
         Some(prompt) => prompt.to_string(),
         None => jack_core::prompt::assemble(facts),
     };
+    if let Some(extra) = system_append.filter(|extra| !extra.is_empty()) {
+        base.push_str("\n\n");
+        base.push_str(extra);
+    }
     let skills = crate::skills::skills_section(config_home, cwd);
     if skills.is_empty() {
         base

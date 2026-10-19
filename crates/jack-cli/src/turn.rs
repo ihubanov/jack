@@ -43,9 +43,14 @@ pub struct Launch<'a> {
     /// `None` uses Jack's per-uid `<tmp>/jack-<uid>/<pid>.sock`. Only the held session binds an
     /// inbox; a plain `-p` turn ignores this. The path is taken as given (never validated).
     pub messaging_socket_path: Option<&'a std::path::Path>,
-    /// The system-prompt OVERRIDE (#155 S1), already composed from `--system-prompt` /
-    /// `--append-system-prompt`. `None` keeps the default (`JACK_SYSTEM_PROMPT`, #129).
+    /// The system-prompt OVERRIDE (#155 S1) from `--system-prompt` — a REPLACE. `None` keeps the
+    /// default (`JACK_SYSTEM_PROMPT`, #129). The `--append-system-prompt` text rides separately in
+    /// [`Self::system_append`] so it cannot bypass the assembler.
     pub system: Option<&'a str>,
+    /// The `--append-system-prompt` text (#155 S1), appended by `session_facts::compose` **after**
+    /// the prompt is assembled (so the conditional sections, `# Environment` among them, survive).
+    /// `None` appends nothing; `--system-prompt` wins when both flags are given.
+    pub system_append: Option<&'a str>,
     /// `--permission-mode`.
     pub permission_mode: Option<&'a str>,
     /// `--name` (#142): the session's reported identity, used by the held session's discovery
@@ -117,6 +122,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         model,
         mcp_config,
         system,
+        system_append,
         plan,
         skip_permissions,
         add_dir,
@@ -135,6 +141,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         skip_permissions,
         add_dir,
         system,
+        system_append,
         allowed_tools,
         disallowed_tools,
         trust,
@@ -248,6 +255,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         mcp_config,
         messaging_socket_path,
         system,
+        system_append,
         permission_mode,
         name,
         plan,
@@ -269,6 +277,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         skip_permissions,
         add_dir,
         system,
+        system_append,
         allowed_tools,
         disallowed_tools,
         trust,
@@ -512,6 +521,7 @@ async fn prepare(
     skip_permissions: bool,
     add_dir: &[PathBuf],
     system: Option<&str>,
+    system_append: Option<&str>,
     allowed_tools: &[String],
     disallowed_tools: &[String],
     trust: WorkspaceTrust,
@@ -633,6 +643,7 @@ async fn prepare(
     });
     agent_config.system = Some(crate::session_facts::compose(
         system,
+        system_append,
         &facts,
         &config_home,
         &cwd,

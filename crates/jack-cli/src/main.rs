@@ -933,6 +933,8 @@ async fn run(cli: Cli) -> ExitCode {
             cli.mcp_config.as_deref(),
             cli.model.as_deref(),
             &cli.add_dir,
+            system_override(&cli).as_deref(),
+            system_append(&cli).as_deref(),
         )
         .await;
     }
@@ -1034,12 +1036,15 @@ async fn run(cli: Cli) -> ExitCode {
     let skip_permissions = cli.no_guardrails;
     let _ = cli.allow_no_guardrails;
 
-    // #155 S1: compose the system-prompt override ONCE, BEFORE `cli.prompt` is moved out of `cli`
-    // (a later `&cli` borrow is a borrow-after-partial-move) and before the branches that consume it.
-    // Gated on the features that consume it: with neither enabled, no branch reads `sys`, and
-    // `cargo clippy --workspace --all-targets -- -D warnings` refuses dead code.
+    // #155 S1: resolve the system-prompt flags ONCE, BEFORE `cli.prompt` is moved out of `cli`
+    // (a later `&cli` borrow is a borrow-after-partial-move) and before the branches that consume
+    // them. Gated on the features that consume them: with neither enabled, no branch reads
+    // `sys`/`sys_append`, and `cargo clippy --workspace --all-targets -- -D warnings` refuses dead
+    // code.
     #[cfg(any(feature = "live-transport", feature = "tui"))]
     let sys = system_override(&cli);
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    let sys_append = system_append(&cli);
 
     // #188: workspace trust resolves STRICTLY HERE — before `--no-guardrails` / `bypassPermissions`
     // is ever consulted, and before a provider or a tool set is built. `Untrusted` REFUSES the
@@ -1068,6 +1073,7 @@ async fn run(cli: Cli) -> ExitCode {
                     mcp_config: mcp_config.as_deref(),
                     messaging_socket_path: cli.messaging_socket_path.as_deref(),
                     system: sys.as_deref(),
+                    system_append: sys_append.as_deref(),
                     permission_mode: permission_mode.as_deref(),
                     name: cli.name.as_deref(),
                     plan: &plan,
@@ -1119,6 +1125,7 @@ async fn run(cli: Cli) -> ExitCode {
                 skip_permissions,
                 &cli.add_dir,
                 sys.as_deref(),
+                sys_append.as_deref(),
                 &cli.allowed_tools,
                 &cli.disallowed_tools,
                 trust,
@@ -1156,6 +1163,7 @@ async fn run(cli: Cli) -> ExitCode {
                 mcp_config: mcp_config.as_deref(),
                 messaging_socket_path: cli.messaging_socket_path.as_deref(),
                 system: sys.as_deref(),
+                system_append: sys_append.as_deref(),
                 permission_mode: permission_mode.as_deref(),
                 name: cli.name.as_deref(),
                 plan: &plan,
@@ -1249,21 +1257,28 @@ fn workspace_trust(cli: &Cli) -> Result<WorkspaceTrust, ExitCode> {
 
 /// The system-prompt OVERRIDE for this session (#155 S1).
 ///
-/// `--system-prompt P` REPLACES the default identity prompt (`JACK_SYSTEM_PROMPT`, #129);
-/// `--append-system-prompt A` appends to it; **neither → `None`**, so the default applies.
-/// `--system-prompt` wins when both are given. The result is `None` (not `Some("")`) when there is
+/// `--system-prompt P` REPLACES the default identity prompt (`JACK_SYSTEM_PROMPT`, #129) entirely;
+/// **absent → `None`**, so the default applies. The result is `None` (not `Some("")`) when there is
 /// nothing to override, so `AgentConfig::system` is left at its default.
 ///
-/// Gated on the features that call it — with neither `live-transport` nor `tui` there is no caller,
-/// and `cargo clippy --workspace --all-targets -- -D warnings` refuses dead code.
-#[cfg(any(feature = "live-transport", feature = "tui"))]
+/// `--append-system-prompt` is deliberately NOT folded in here (#230 residual): it is carried
+/// separately by [`system_append`] and applied by `session_facts::compose` **after** the prompt is
+/// assembled. Folding it into a flat `JACK_SYSTEM_PROMPT + append` string — as this function once
+/// did — bypassed [`jack_core::prompt::assemble`] and dropped the conditional sections.
 fn system_override(cli: &Cli) -> Option<String> {
-    if let Some(replace) = &cli.system_prompt {
-        return Some(replace.clone());
+    cli.system_prompt.clone()
+}
+
+/// The `--append-system-prompt` text for this session (#155 S1), or `None`.
+///
+/// `--system-prompt` REPLACES rather than appends, so an append given alongside it is intentionally
+/// ignored (the flags' documented precedence). Otherwise the raw text is returned for
+/// `session_facts::compose` to append **after** assembly, so the conditional sections survive.
+fn system_append(cli: &Cli) -> Option<String> {
+    if cli.system_prompt.is_some() {
+        return None;
     }
-    cli.append_system_prompt
-        .as_ref()
-        .map(|append| format!("{}\n\n{}", jack_core::JACK_SYSTEM_PROMPT, append))
+    cli.append_system_prompt.clone()
 }
 
 /// The four effort levels the pinned reference's `--effort` accepts (#167), read from its captured
