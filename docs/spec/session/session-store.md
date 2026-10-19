@@ -2,7 +2,7 @@
 
 **Area:** `area::session` · **Issue:** #3 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the reference CLI entrypoint `dist/cli.mjs`, executed directly with a **controlled
+**Oracle:** the observed CLI entrypoint `dist/cli.mjs`, executed directly with a **controlled
 environment** (`CLAUDE_CONFIG_DIR`, `HOME`, cwd). Sessions are observed by running `-p` turns and
 then listing/reading the files the process wrote under the config home.
 

@@ -10,7 +10,7 @@ reference implementation; (c) the herdr server's own pane API (`herdr pane list`
 advertises the stream.
 
 > Clean-room reference material. The protocol is pinned from a **prose spec + captured wire
-> frames**, not from the reference CLI's source (which we did not read). `herdr-web` is a separate
+> frames**, not from the observed CLI's source (which we did not read). `herdr-web` is a separate
 > project (the *consumer*), not the `claude-local` reference tree. Fixtures in
 > `conformance/fixtures/herdr/`.
 
@@ -57,7 +57,7 @@ re-check the pane still exists on each refresh (a *live but detached* agent is t
 **Observation (fixture `herdr/pane-metadata.json`):** on the live herdr 0.8.2 server, **no pane
 advertised** `stream_proto`/`stream_sock`/`stream_fmt`; a claude pane *did* carry an unrelated
 metadata scheme (`{attr_fmt,pane_session,pane_tui,stream_build}`) — **not** the stream advertising
-tokens. Board/plan tie-in: the reference producer is not present here (§9).
+tokens. Board/plan tie-in: the observed CLI producer is not present here (§9).
 
 ---
 
@@ -69,7 +69,7 @@ socket API). Socket file mode **`0600`**, created by the agent under a dir it ow
 allowed (every viewer of a shared session opens one).
 
 **Observation:** the mock-agent's socket was `srw------- 0600` at
-`/run/user/1000/herdr-agent-stream/mock-<pid>.sock`; the reference client's own hygiene check
+`/run/user/1000/herdr-agent-stream/mock-<pid>.sock`; the observed CLI client's own hygiene check
 passed: `socket=true symlink=false uid=true mode=600` (`herdr/handshake.log`).
 
 ---
@@ -132,7 +132,7 @@ mark** and **must not** advance a client's replay cursor.
 - client `from_seq=0` → `ready(seq=8)` then replayed **seq 1..8** (all held frames);
 - client `from_seq=6` → replayed only **seq 7,8** (frames with `seq > 6`).
 
-The reference client's own conformance run confirms: `ready.seq is HIGH-WATER, not a frame
+The observed CLI client's own conformance run confirms: `ready.seq is HIGH-WATER, not a frame
 position`; `replay monotonic, no duplicates`; `incremental replay honours from_seq+1`
 (`herdr/handshake.log`).
 
@@ -181,7 +181,7 @@ able to fall back to the terminal.
 
 ## 9. Not reproduced / open questions
 
-- **The reference PRODUCER (claude-local serving the stream): NOT reproduced.** A reference run
+- **The observed CLI PRODUCER (claude-local serving the stream): NOT reproduced.** A reference run
   with `HERDR_ENV=1 HERDR_PANE_ID=<pane> XDG_RUNTIME_DIR=/run/user/1000` created **no** socket
   under `herdr-agent-stream/` and emitted no stream/advertise lines; no live pane advertises
   `stream_proto`. So the running reference entrypoint does **not** implement the producer here.
@@ -262,5 +262,5 @@ Nothing depends on it.
 
 > **Observation basis:** consumer source read (herdr-web-jack, a *separate* project — the
 > interoperating client, not the `claude-local` reference tree); mock-producer emit; the frame
-> payloads in `herdr/agent-stream-frames.log`. The reference itself serves none of this (§9).
+> payloads in `herdr/agent-stream-frames.log`. The observed CLI itself serves none of this (§9).
 

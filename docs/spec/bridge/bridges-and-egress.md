@@ -3,11 +3,11 @@
 **Area:** `area::bridge` · **Issue:** #92 · **Status:** M7 observation
 **Reference under test:** `claude-local` @ `77c0428` (`1.0.0-local+g77c04285d.20261004`; see
 `docs/spec/core/cli-surface.md` §8).
-**Oracle:** **real-gateway runs through the logging forward-proxy** — the reference is pointed at the
+**Oracle:** **real-gateway runs through the logging forward-proxy** — the observed CLI is pointed at the
 proxy and the requests it actually sends (after each `Read`) are inspected byte-for-byte. No
 reference source read.
 
-> Clean-room. The bridges are **send-site behavior**: what the reference does to an image/document
+> Clean-room. The bridges are **send-site behavior**: what the observed CLI does to an image/document
 > between `Read` returning and the model API call. Fixtures in `conformance/fixtures/beast/`
 > (`document-bridge.json`, `vision-bridge.json`) and `conformance/fixtures/tools/webfetch.json`.
 
@@ -15,7 +15,7 @@ reference source read.
 
 ## 1. Document bridge — PDF → extracted text (reproduced)
 
-Reading a PDF against a **text-only** model: the reference **extracts the PDF text and injects it
+Reading a PDF against a **text-only** model: the observed CLI **extracts the PDF text and injects it
 as a sibling TEXT block at the API send site**, so the model receives text — the binary PDF is
 never sent to the model.
 
@@ -95,7 +95,7 @@ type and the model's capability. Pinned:
 Transcript-only (never sent to the model): PDF → `{"type":"pdf","file":{"filePath":…,"base64":…}}`;
 image → `{"type":"image","file":{"base64":…,"type":…,"originalSize":…}}`.
 
-**Open questions (explicit — NOT observed, do not infer):** the **rule** by which the reference
+**Open questions (explicit — NOT observed, do not infer):** the **rule** by which the observed CLI
 decides a document/image is "unreadable by this model" (we see the *effect*, not the decision log);
 the full set of media types the document bridge handles; and the image→caption strip when vision is
 ON (§5).
@@ -107,7 +107,7 @@ ON (§5).
 > Consolidated from `docs/spec/tools/webfetch.md` (§2–§5); the egress guard is exercised through the
 > `WebFetch` tool.
 
-The reference does **not** refuse *all* egress. It **refuses a denylist** and fetches other hosts
+The observed CLI does **not** refuse *all* egress. It **refuses a denylist** and fetches other hosts
 normally. For `anthropic.com` / `statsig` / `sentry`:
 
 ```

@@ -12,7 +12,7 @@ This page **resolves the open item** `peering.md` §6 / `peering-socket.json` le
 **Oracle:** two **live** reference sessions (A = sender, B = target) sharing one
 `CLAUDE_CONFIG_DIR`, with a `socat -v` UNIX-socket relay moved in front of B's inbox so the
 exact bytes A writes are logged. A fake registry entry alone is **insufficient** — the
-reference prunes dead-pid registrations and `ListPeers` reports no live peer (§1), so the
+observed CLI prunes dead-pid registrations and `ListPeers` reports no live peer (§1), so the
 capture needs two real processes.
 
 ---

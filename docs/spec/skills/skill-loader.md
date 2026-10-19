@@ -2,7 +2,7 @@
 
 **Area:** `area::skills` · **Issue:** #67 (feeds) · **Status:** M4 observation
 **Reference under test:** `claude-local` @ `77c0428`
-**Oracle:** the reference entrypoint `dist/cli.mjs --debug`, controlled `CLAUDE_CONFIG_DIR` +
+**Oracle:** the observed CLI entrypoint `dist/cli.mjs --debug`, controlled `CLAUDE_CONFIG_DIR` +
 cwd; the skill accounting prints to `<config-home>/debug/latest` — no source read.
 Fixture: `skills/skill-loader.json`. Load-path/accounting context: `docs/spec/agents/skills-subagents-teams.md` §1.
 
@@ -51,7 +51,7 @@ getSkills returning: 3 skill dir commands, 0 plugin skills, 14 bundled skills, 1
 
 **All three were loaded.** No `malformed` / `skip` / `warning` line appeared in the `--debug` log.
 
-**Consequence for Jack:** the reference **tolerates** malformed/absent frontmatter — it **loads the
+**Consequence for Jack:** the observed CLI **tolerates** malformed/absent frontmatter — it **loads the
 skill rather than skipping it with a warning**. So a "malformed → skip + warn" policy **diverges**.
 If Jack wants to skip, it must be recorded as an **explicit divergence**, not as parity.
 

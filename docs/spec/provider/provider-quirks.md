@@ -2,7 +2,7 @@
 
 **Area:** `area::provider` · **Issue:** #36 (spike) · **Status:** M1-prep observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** a **direct probe of the local gateway** (`ANTHROPIC_BASE_URL`) — NOT via the reference
+**Oracle:** a **direct probe of the local gateway** (`ANTHROPIC_BASE_URL`) — NOT via the observed CLI
 CLI — sending a byte-identical Anthropic Messages request twice and comparing the transports.
 
 > This page is a **dated probe record** for the plan-§3 provider landmines. Each entry states the

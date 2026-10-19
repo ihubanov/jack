@@ -2,7 +2,7 @@
 
 **Area:** `area::perm` · **Issue:** #5 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the reference entrypoint `dist/cli.mjs`, executed directly with a controlled
+**Oracle:** the observed CLI entrypoint `dist/cli.mjs`, executed directly with a controlled
 `CLAUDE_CONFIG_DIR` + cwd, `--output-format json`. The **observable permission surface** is:
 (a) whether the tool call ran, (b) the `tool_result` block (`is_error` + exact message) recorded
 in the session transcript, and (c) the top-level `permission_denials` array in the result JSON.
@@ -53,7 +53,7 @@ reproduced**.
 
 ### 2.1 Separator, repetition, and edge cases (#164)
 
-Observed by execution against the reference — the running binary reports
+Observed by execution against the observed CLI — the running binary reports
 `1.0.0-local+gfc2a543f4.20261014 (Claude Code)` (note: advanced past the `g77c04285d` fixture
 pin), driven at its entrypoint `node dist/cli.mjs`. The `run.sh` launcher (reached via
 `probe-reference.sh`) is **NOT** the oracle — it mangles argv and suppresses stderr
@@ -65,8 +65,8 @@ pre-approves is still present. The `--tools` flag is **not** part of this table 
 available set wholesale (`""` = none, `default` = all) and is its own surface item.
 
 > Re-grounded 2026-10-14: this table was first observed against the wrong binary
-> (`~/.local/bin/claude`, the official 2.1.299 ELF, not the reference) and re-probed against the
-> reference above. All rows reproduced identically — the official and the reference agree on
+> (`~/.local/bin/claude`, the official 2.1.299 ELF, not the observed CLI) and re-probed against the
+> observed CLI above. All rows reproduced identically — the official and the observed CLI agree on
 > these seven behaviors.
 
 | Case | Command shape | Observed | Semantics |
@@ -81,7 +81,7 @@ available set wholesale (`""` = none, `default` = all) and is its own surface it
 | camel ⇄ kebab | `--disallowedTools Bash` vs `--disallowed-tools Bash` | **byte-identical** `tools` array | the two spellings are one option |
 
 **Jack-side replay:** `--dump-tools` reproduces the *removal* rows (the available set) without a
-model: `conformance/fixtures/harness/jack-disallowed-tools-*.meta.json`. The reference-side
+model: `conformance/fixtures/harness/jack-disallowed-tools-*.meta.json`. The observed CLI-side
 captures for this table are the raw gateway requests described above.
 
 ---

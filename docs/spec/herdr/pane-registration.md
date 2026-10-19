@@ -1,4 +1,4 @@
-# Spec: herdr pane registration & the reference's herdr-facing protocol
+# Spec: herdr pane registration & the observed CLI's herdr-facing protocol
 
 **Area:** `area::herdr` · **Issue:** #84 · **Status:** M6 observation
 **Reference under test:** `claude-local` build `1.0.0-local+g1e0b65ffb.dirty.20261002` running in
@@ -6,17 +6,17 @@ live herdr panes; herdr **0.8.2** (socket protocol 20).
 **Companion page:** `docs/spec/herdr/pane-protocol.md` — the `herdr-agent-stream/1` *contract*
 (discovery tokens, framing, HITL) pinned from herdr-web's prose spec + its reference mock-agent.
 
-> Clean-room. Established by **running** the reference in a herdr pane and reading herdr's own
-> metadata for it, plus a socket probe of the reference process — never from the reference source
+> Clean-room. Established by **running** the observed CLI in a herdr pane and reading herdr's own
+> metadata for it, plus a socket probe of the observed CLI process — never from the observed CLI source
 > tree. `herdr`, `herdr-web`/`herdr-web-jack` are the *interoperating* projects (herdr-web is the
 > consumer), not the `claude-local` reference tree.
 
 ---
 
-## 1. How the reference registers with herdr
+## 1. How the observed CLI registers with herdr
 
 An agent in a herdr pane is discovered through **herdr's own pane metadata**, not a registry or
-config file. The reference writes it with herdr's socket API:
+config file. The observed CLI writes it with herdr's socket API:
 
 ```
 pane.report_metadata { pane_id, source, tokens: {…}, ttl_ms }
@@ -43,7 +43,7 @@ Note what is **absent**: no `stream_proto`, `stream_sock`, or `stream_fmt` (§5)
 ## 2. Two distinct token schemes
 
 herdr metadata keys are a **shared namespace**; two different schemes live in it and must not be
-conflated. The reference emits scheme **B**; only herdr-web's own mock producer emits scheme **A**.
+conflated. The observed CLI emits scheme **B**; only herdr-web's own mock producer emits scheme **A**.
 
 ### A. Stream-discovery tokens — advertise a `herdr-agent-stream/1` socket
 
@@ -55,7 +55,7 @@ conflated. The reference emits scheme **B**; only herdr-web's own mock producer 
 | `stream_session` | session id | optional |
 
 Read by herdr-web (`bridge.ts` → source `"live"`) to switch a pane from terminal rendering to
-**message-level chat**. Emitted by `tools/mock-agent.ts` — **not** by the reference (§5).
+**message-level chat**. Emitted by `tools/mock-agent.ts` — **not** by the observed CLI (§5).
 
 ### B. Pane-attribute tokens — how to *talk to* a plain TUI pane
 
@@ -95,7 +95,7 @@ an agent that does not understand it would read JSON where a sentence should be.
 the same fact do not disagree about its name; the envelope is unwrapped by the *harness*, so the
 model never sees it.
 
-**Observation:** the reference advertises `attr_fmt=json1` (`herdr/ref-pane-tokens.json`) — i.e. it
+**Observation:** the observed CLI advertises `attr_fmt=json1` (`herdr/ref-pane-tokens.json`) — i.e. it
 opts **into** the structured envelope for input delivered to its pane.
 
 ---
@@ -108,14 +108,14 @@ Rendering a pane as *chat* (rather than xterm bytes) requires the **scheme-A** t
 round-trips. The full frame vocabulary, `seq`/replay rules, and the `permission`/`question`
 patterns are in **`docs/spec/herdr/pane-protocol.md` §4–§7**; they are not restated here.
 
-The reference provides **none** of scheme A (§5), so herdr-web falls back to the terminal for a
-reference pane. What the reference *does* contribute to a chat view is the **scheme-B** identity
+The observed CLI provides **none** of scheme A (§5), so herdr-web falls back to the terminal for a
+reference pane. What the observed CLI *does* contribute to a chat view is the **scheme-B** identity
 and format hints in §2–§3: which conversation the pane is writing (`pane_session`), that it draws
 its own TUI (`pane_tui`), and how to attribute input (`attr_fmt`).
 
 ---
 
-## 5. The reference does **not** serve `herdr-agent-stream/1`
+## 5. The observed CLI does **not** serve `herdr-agent-stream/1`
 
 **Observation (`herdr/ref-socket-probe.log`).** For each live reference pane, enumerating the
 `claude` process's listening AF_UNIX sockets via `/proc` yields **exactly one**:
@@ -136,9 +136,9 @@ The `receipt` frame is the **peer-bus** protocol (see `docs/spec/peer/`), a *dif
 on the *same* socket kind — not `herdr-agent-stream/1`. No pane in this environment advertises
 `stream_proto`/`stream_sock`. So:
 
-- The reference's **only** listener is the peer bus at `/tmp/claude-local-<uid>/<pid>.sock`.
-- The reference is **not** an `herdr-agent-stream/1` producer here; the protocol's wire behaviour
-  is pinned from herdr-web's spec + mock producer (companion page §9), not from the reference.
+- The observed CLI's **only** listener is the peer bus at `/tmp/claude-local-<uid>/<pid>.sock`.
+- The observed CLI is **not** an `herdr-agent-stream/1` producer here; the protocol's wire behaviour
+  is pinned from herdr-web's spec + mock producer (companion page §9), not from the observed CLI.
 
 This is the disjoint boundary with the peer-protocol lane: the herdr stream and the peer bus are
 separate protocols; a client cannot reach one from the other.
@@ -147,12 +147,12 @@ separate protocols; a client cannot reach one from the other.
 
 ## 6. Not reproduced / open
 
-- **The reference as an `herdr-agent-stream/1` producer** — NOT reproduced (the reference version
+- **The observed CLI as an `herdr-agent-stream/1` producer** — NOT reproduced (the observed CLI version
   observed here does not implement it). If a later reference build advertises `stream_proto`, this
   page must be re-observed; the §5 probe is the re-check recipe.
-- **The reference's `pane.report_metadata` call itself** — not captured on the wire (herdr's socket
+- **The observed CLI's `pane.report_metadata` call itself** — not captured on the wire (herdr's socket
   is not tapped here); the tokens are read back via `pane.get`, which is the client's own route and
-  is authoritative for what herdr stored. The *refresh cadence* and the `ttl_ms` the reference
+  is authoritative for what herdr stored. The *refresh cadence* and the `ttl_ms` the observed CLI
   sends are not observed.
 - **`stream_build` semantics** — the value tracks the agent build string; herdr-web treats it as
   display only. Nothing depends on its format.
@@ -167,7 +167,7 @@ separate protocols; a client cannot reach one from the other.
 ```bash
 HB="$HERDR_BIN_PATH"                                   # herdr 0.8.2
 
-# 1. The reference's registration tokens (scheme B) for a live pane:
+# 1. The observed CLI's registration tokens (scheme B) for a live pane:
 $HB pane get w1:p2H | jq '.result.pane.tokens'
 
 # 2. Its ONLY listening socket, and the herdr-agent-stream refusal (scheme A = absent):

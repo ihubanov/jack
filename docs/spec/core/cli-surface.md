@@ -6,14 +6,14 @@
 (`node dist/cli.mjs …`). See *Method* for why the launcher is not the oracle.
 
 > This page is clean-room reference material. Every claim below is backed by an **observation**
-> of the running binary — never by reading the reference source tree (the project's clean-room methodology).
+> of the running binary — never by reading the observed CLI source tree (the project's clean-room methodology).
 > The cited fixtures live in `conformance/fixtures/core/`.
 
 ---
 
 ## 1. Invocation and program name
 
-The reference is a single Node entrypoint `dist/cli.mjs`. Its usage banner names the program
+The observed CLI is a single Node entrypoint `dist/cli.mjs`. Its usage banner names the program
 **`claude`** (not `claude-local`, not `jack`):
 
 ```
@@ -58,10 +58,10 @@ The full option list is captured verbatim in `conformance/fixtures/core/cli-help
 (`--help` stdout). It is reproduced here as the authoritative flag surface; the notes column
 records what the help text states about each flag.
 
-> **Intentional divergence from the reference (operator ruling 2026-10-12).** Two rows below are
-> **Jack's own**, not the reference's: `--no-guardrails` and `--allow-no-guardrails` replace the
-> reference's `--dangerously-skip-permissions` / `--allow-dangerously-skip-permissions`, which Jack
-> **removed** (not aliased). The ruling is recorded in `docs/operator-decisions.md`; the reference's
+> **Intentional divergence from the observed CLI (operator ruling 2026-10-12).** Two rows below are
+> **Jack's own**, not the observed CLI's: `--no-guardrails` and `--allow-no-guardrails` replace the
+> observed CLI's `--dangerously-skip-permissions` / `--allow-dangerously-skip-permissions`, which Jack
+> **removed** (not aliased). The ruling is recorded in `docs/operator-decisions.md`; the observed CLI's
 > verbatim names remain in git history and in `ops/shift-log.md`. The precedent covers Jack's own
 > CLI surface only — wire formats, protocol shapes and tool-output contracts stay parity-bound, and
 > generic flag names (`--name`, `--add-dir`, `--model`, `--verbose`) are NOT renamed.
@@ -127,8 +127,8 @@ records what the help text states about each flag.
 - **`implemented` (accept-and-ignore)** — ten flags parse and deliberately no-op; the disposition
   is `implemented` because the parse is real and the surface gate counts them present
   (`docs/surface-plan.md` bucket A, `docs/surface-scope.md` non-goal list). The `— accepted, no-op`
-  grounding names the ruling so the no-op is not mistaken for the reference behaviour.
-- **`gap`** — the reference has the flag, no parser field exists anywhere under `crates/`, and it is
+  grounding names the ruling so the no-op is not mistaken for the observed CLI behaviour.
+- **`gap`** — the observed CLI has the flag, no parser field exists anywhere under `crates/`, and it is
   declared item-by-item in `conformance/surface-gaps.txt` as `core-planned` (tracked under #155).
   A flag that were neither in the parser nor declared would still be a `gap`; none is.
 - This page records no `dropped-with-ruling` **flag** row: the two reference flags Jack dropped by
@@ -137,8 +137,8 @@ records what the help text states about each flag.
   carried by the note rather than by a surviving row. `dropped-with-ruling` appears on the §4
   command rows only.
 
-**`--name` / `--add-dir` divergence (jack's own, #142).** Both flags keep the reference's exact
-names, but Jack deliberately does **not** add the reference's `-n` short alias for `--name`
+**`--name` / `--add-dir` divergence (jack's own, #142).** Both flags keep the observed CLI's exact
+names, but Jack deliberately does **not** add the observed CLI's `-n` short alias for `--name`
 (operator ruling 2026-10-12, `docs/operator-decisions.md` commit `f7d000a`: generic flag names are
 shared vocabulary, not borrowed branding — but a *short alias* is an addition, not reproduced).
 Jack's `--add-dir` is a **scope** gate independent of the permission bypass (§3): it widens what a
@@ -212,7 +212,7 @@ The **wire effect** is a request-body field: the resolved level is sent as
 `docs/spec/provider/wire-format.md`). Absent → the body carries `output_config.effort: "high"`
 (observed in the pinned `provider/request-wire.json`).
 
-**Observation:** the reference binary (§1) — a direct `--help` at
+**Observation:** the observed CLI binary (§1) — a direct `--help` at
 vintage `1.0.0-local+gfc2a543f4.20261014` prints the four-level string, and `--effort bogus` exits
 1 — plus `conformance/fixtures/core/cli-help.txt` (line 25),
 `docs/spec/core/observation-sweep-noninteractive.md` §3 #167 (the exit-1 rejection), and the
@@ -298,7 +298,7 @@ library choice (the plan picks `clap`).
 
 ## 7. Method — why the entrypoint, not the launcher, is the oracle
 
-The sanctioned probe (`…/tasks/probe-reference.sh`) execs the reference `run.sh`, which sources
+The sanctioned probe (`…/tasks/probe-reference.sh`) execs the observed CLI `run.sh`, which sources
 an env profile and launches the entrypoint. `run.sh` **suppresses the CLI's stderr**: running
 `run.sh --badflag` yields exit `1` but **no** `error: unknown option` line, whereas
 `node dist/cli.mjs --badflag` yields the diagnostic.

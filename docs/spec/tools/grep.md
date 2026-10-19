@@ -2,7 +2,7 @@
 
 **Area:** `area::tools` · **Issue:** #40 (feeds) · **Status:** M2 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** real-gateway runs of the reference entrypoint reading back the transcript's
+**Oracle:** real-gateway runs of the observed CLI entrypoint reading back the transcript's
 `tool_use` / `tool_result` / record-level `toolUseResult`.
 
 > Clean-room reference material. Every claim cites an **observation** of the running binary; no

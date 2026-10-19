@@ -2,7 +2,7 @@
 
 **Area:** `area::tui` · **Issue:** #72 · **Status:** M5 observation
 **Observed build:** the CLI @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** the observed CLI CLI run **interactively under a pseudo-terminal** via
+**Oracle:** the observed CLI run **interactively under a pseudo-terminal** via
 `conformance/tools/capture_tui.py`, which captures the raw ANSI stream and writes a
 **stripped-text** rendering. This closes the §7 gap flagged in `tui/stream-json.md`
 ("interactive — not reproduced; needs a PTY-driven capture harness").

@@ -12,7 +12,7 @@ read (the project's clean-room methodology).
 
 ---
 
-## 1. Method — how the reference is driven
+## 1. Method — how the observed CLI is driven
 
 1. **Entrypoint, not launcher.** `run.sh` (reached via `probe-reference.sh`) **mangles argv and
    suppresses stderr** — `probe-reference.sh mcp --help` prints the *top-level* help, and bare words
@@ -248,7 +248,7 @@ same entrypoint (`node dist/cli.mjs`) observed **`1.0.0-local+gfc2a543f4.dirty.2
 suffix. So `reference.lock`'s `g77c04285d` is now **stale relative to the running reference**: the
 captures in this page were taken against `g77c04285d`, while the `--flag` captures in
 `docs/provenance/core/164-tool-flags.md` are against `gfc2a543f4`. Consequence for readers: the
-reference is a **moving local working tree**, so **every capture must name the vintage that produced
+observed CLI is a **moving local working tree**, so **every capture must name the vintage that produced
 it**, and any claim resting on the running reference must say which. (Raised to the architect — the
 pin/re-capture decision is theirs, not this note's.)
 

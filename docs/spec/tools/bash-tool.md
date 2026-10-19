@@ -2,7 +2,7 @@
 
 **Area:** `area::tools` · **Issue:** #35 (M1-prep; feeds #30) · **Status:** M0/M1 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** real-gateway runs of the reference entrypoint —
+**Oracle:** real-gateway runs of the observed CLI entrypoint —
 `node dist/cli.mjs -p "Use the Bash tool to run exactly: <cmd>" --permission-mode bypassPermissions`,
 controlled `CLAUDE_CONFIG_DIR` + cwd — reading the session transcript's `tool_use` / `tool_result` /
 record-level `toolUseResult`.

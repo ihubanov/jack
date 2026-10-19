@@ -5,7 +5,7 @@
 **Oracle:** real-gateway runs, reading the transcript's `tool_use` / `tool_result` /
 record-level `toolUseResult`. No reference source read. Fixture: `tools/webfetch.json`.
 
-> ⚠️ **Corrects a common assumption.** The reference does **not** refuse *all* network egress. It
+> ⚠️ **Corrects a common assumption.** The observed CLI does **not** refuse *all* network egress. It
 > **refuses a denylist** (`anthropic.com` / `statsig` / `sentry`) and **fetches other hosts
 > normally**. Observed directly: `https://example.com` returned `200 OK` with page content.
 

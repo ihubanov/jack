@@ -1,7 +1,7 @@
 # Spec: Sandbox escape-proof acceptance (M2 gate)
 
 **Area:** `area::sandbox` · **Issue:** #47 (threat model) · **Gate:** #45 (M2 acceptance; feeds #44 `jack-sandbox`) · **Status:** M2 design
-**Nature:** **Jack's own design**, not reference behavior. The reference CLI's sandbox is a
+**Nature:** **Jack's own design**, not reference behavior. The observed CLI's sandbox is a
 separate implementation (a *different* program); this page defines **Jack's** threat model, security
 acceptance contract, and the escape classes its suite must attempt. It owes no reference fixture
 (#47: "no fixture owed — design doc"); the scope/disclosure note is §4.

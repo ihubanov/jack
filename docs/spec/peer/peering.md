@@ -2,9 +2,9 @@
 
 **Area:** `area::peer` · **Issue:** #9 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** (a) the reference's own **peering artifacts** (the `sessions/<pid>.json` registry and
+**Oracle:** (a) the observed CLI's own **peering artifacts** (the `sessions/<pid>.json` registry and
 the peering export-log, read-only); (b) a **held reference session** whose UDS inbox is probed
-with raw JSON frames; (c) a **synthetic peer** the reference is asked to message.
+with raw JSON frames; (c) a **synthetic peer** the observed CLI is asked to message.
 
 > Clean-room reference material. Every claim cites an **observation** of the running binary; no
 > reference source was read. Fixtures in `conformance/fixtures/peer/`.

@@ -2,7 +2,7 @@
 
 **Area:** `area::beast` · **Issue:** #11 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** (a) the reference **launcher** `run.sh`, whose `[beast-sage]` / `[peering]` **startup
+**Oracle:** (a) the observed CLI **launcher** `run.sh`, whose `[beast-sage]` / `[peering]` **startup
 banner** (on stderr) enumerates the beast layer's features and their toggles; (b) reference
 **turns** through the capture/forward gateways (image and PDF reads), to observe the bridges.
 
@@ -65,7 +65,7 @@ env has no wired SAGE); adaptive mid-turn **recall** behavior (banner §1) is no
 ## 3. Document bridge — PDF → extracted text (reproduced)
 
 **Observed.** Reading a PDF with the `Read` tool against a **text-only** model gateway: the
-reference **extracts the PDF text and injects it at the API send site**, so the model gets text, not
+observed CLI **extracts the PDF text and injects it at the API send site**, so the model gets text, not
 the binary.
 
 Request after the `Read` (fixture `beast/document-bridge.json`):

@@ -1,11 +1,11 @@
-# Spec: Task board — SAGE-backed (the reference's on-disk `tasks/` shape is NOT reproduced)
+# Spec: Task board — SAGE-backed (the observed CLI's on-disk `tasks/` shape is NOT reproduced)
 
 **Area:** `area::core` · **Issue:** #175 · **Status:** RULED — operator ruling `143cabe`
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Observation oracle:** the reference's **on-disk artefacts** under a live config home
+**Observation oracle:** the observed CLI's **on-disk artefacts** under a live config home
 (`~/.claude-local/tasks`, 62 entries, observed 2026-10-12). No reference source was read (§2).
 
-> Clean-room reference material. §2 cites an observation of files the reference **wrote**. §1 and §3
+> Clean-room reference material. §2 cites an observation of files the observed CLI **wrote**. §1 and §3
 > record the **operator ruling** (`docs/operator-decisions.md`, 2026-10-13) that governs what Jack
 > builds. Everything is stated as *established* (observed) or *not established* (inference).
 
@@ -34,9 +34,9 @@ duplicate it.
 
 ---
 
-## 2. The reference's on-disk shape (observed — kept as background, NOT reproduced)
+## 2. The observed CLI's on-disk shape (observed — kept as background, NOT reproduced)
 
-The reference keeps a board under `<config-home>/tasks`, **one directory per entry**; the M0
+The observed CLI keeps a board under `<config-home>/tasks`, **one directory per entry**; the M0
 observation of 62 live entries established:
 
 - `.lock`: present in 62/62, **always 0 bytes** (never a pid or token — inference: an advisory
@@ -47,13 +47,13 @@ observation of 62 live entries established:
 - A **second, co-resident shape**: 5 directories carry numbered `N.json` item files; whether they
   belong to this subsystem is **not established**.
 
-This is recorded because it is what the reference *does*. It is **not** what Jack reproduces.
+This is recorded because it is what the observed CLI *does*. It is **not** what Jack reproduces.
 
 ---
 
 ## 3. Decision — the on-disk shape is DROPPED (with reasons)
 
-The ruling leaves the parity question open ("whether the reference's on-disk `tasks/<uuid>/` shape
+The ruling leaves the parity question open ("whether the observed CLI's on-disk `tasks/<uuid>/` shape
 must still be reproduced for conformance parity at all — as opposed to dropped — is not settled;
 jack-core is to state which it chose and why"). **Jack chooses: NOT reproduced (dropped).**
 
@@ -62,7 +62,7 @@ Reasons:
 1. **It is a store.** Reproducing `tasks/<id>/{.lock,.highwatermark}` as Jack's board is exactly the
    second store the ruling forbids. A faithful reproduction is therefore not neutral — it is the
    violation.
-2. **It is not a surface.** The shape is internal to the reference; the reference exposes no CLI
+2. **It is not a surface.** The shape is internal to the observed CLI; the observed CLI exposes no CLI
    that reads or writes it (no `--dump-tasks`). Jack's observable board *surface* is the CLI
    accounting (`--dump-tasks`) and the SAGE kanban tools (#140), both of which are preserved
    without the on-disk layout.

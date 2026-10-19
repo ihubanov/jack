@@ -2,7 +2,7 @@
 
 **Area:** `area::session` · **Issue:** #71 (feeds #69) · **Status:** M4 observation
 **Reference under test:** `claude-local` @ `77c0428`
-**Oracle:** the reference entrypoint, `--session-id` to create a session then `--resume <id>` to
+**Oracle:** the observed CLI entrypoint, `--session-id` to create a session then `--resume <id>` to
 continue it; a fact is planted in turn 1 and queried in turn 2. No source read.
 Fixture: `session/resume.json`. Layout/record shapes: `session/session-store.md`.
 

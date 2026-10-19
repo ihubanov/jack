@@ -2,7 +2,7 @@
 
 **Area:** `area::provider` · **Issue:** #8 · **Status:** M0 observation
 **Reference under test:** `claude-local` @ `77c0428` (see `docs/spec/core/cli-surface.md` §8)
-**Oracle:** a logging **forward-proxy** between the reference and the real local gateway
+**Oracle:** a logging **forward-proxy** between the observed CLI and the real local gateway
 (`conformance/tools/wire_capture_proxy.py`) records both directions byte-for-byte — the request
 (headers + body) and the raw SSE response stream.
 
