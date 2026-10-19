@@ -1117,9 +1117,10 @@ fn render_markdown(text: &str) -> Vec<Line<'static>> {
         }
         let line = lines[i];
         if let Some(heading) = heading_text(line) {
+            // §6.1: a heading is bold **and** underlined (the reference's own emphasis pair).
             out.push(Line::from(Span::styled(
                 heading,
-                Style::default().add_modifier(Modifier::BOLD),
+                Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             )));
         } else if line.trim().is_empty() {
             out.push(Line::from(""));
@@ -1292,19 +1293,19 @@ fn inline_spans(text: &str) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut rest = text;
     loop {
-        let next = match (rest.find("**"), rest.find('`')) {
-            (Some(b), Some(c)) => Some(if b <= c { (b, true) } else { (c, false) }),
-            (Some(b), None) => Some((b, true)),
-            (None, Some(c)) => Some((c, false)),
-            (None, None) => None,
-        };
-        let Some((idx, is_bold)) = next else {
+        // The next inline construct, whichever comes first: `**bold**`, `` `code` ``, or
+        // `[text](url)`. A `[` that does not open a well-formed link is treated as literal text.
+        let Some(idx) = [rest.find("**"), rest.find('`'), rest.find('[')]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
             break;
         };
         if idx > 0 {
             spans.push(Span::raw(rest[..idx].to_string()));
         }
-        if is_bold {
+        if rest[idx..].starts_with("**") {
             if let Some(end) = rest[idx + 2..].find("**") {
                 let bold = &rest[idx + 2..idx + 2 + end];
                 spans.push(Span::styled(
@@ -1312,19 +1313,39 @@ fn inline_spans(text: &str) -> Vec<Span<'static>> {
                     Style::default().add_modifier(Modifier::BOLD),
                 ));
                 rest = &rest[idx + 2 + end + 2..];
-                continue;
+            } else {
+                spans.push(Span::raw("**".to_string()));
+                rest = &rest[idx + 2..];
             }
-            spans.push(Span::raw("**".to_string()));
-            rest = &rest[idx + 2..];
-        } else if let Some(end) = rest[idx + 1..].find('`') {
-            let code = &rest[idx + 1..idx + 1 + end];
+        } else if rest[idx..].starts_with('`') {
+            if let Some(end) = rest[idx + 1..].find('`') {
+                let code = &rest[idx + 1..idx + 1 + end];
+                spans.push(Span::styled(
+                    code.to_string(),
+                    Style::default().fg(Color::Yellow),
+                ));
+                rest = &rest[idx + 1 + end + 1..];
+            } else {
+                spans.push(Span::raw("`".to_string()));
+                rest = &rest[idx + 1..];
+            }
+        } else if let Some((label, url, consumed)) = parse_link(&rest[idx..]) {
+            // A link renders as its (underlined) text; when the target differs from the text, the
+            // URL is appended dim in parentheses so the transcript keeps where it points — a
+            // terminal cannot click. §6.1 names "links", not the presentation (Jack-design).
             spans.push(Span::styled(
-                code.to_string(),
-                Style::default().fg(Color::Yellow),
+                label.to_string(),
+                Style::default().add_modifier(Modifier::UNDERLINED),
             ));
-            rest = &rest[idx + 1 + end + 1..];
+            if url != label {
+                spans.push(Span::styled(
+                    format!(" ({url})"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            rest = &rest[idx + consumed..];
         } else {
-            spans.push(Span::raw("`".to_string()));
+            spans.push(Span::raw("[".to_string()));
             rest = &rest[idx + 1..];
         }
     }
@@ -1335,6 +1356,21 @@ fn inline_spans(text: &str) -> Vec<Span<'static>> {
         spans.push(Span::raw(String::new()));
     }
     spans
+}
+
+/// Parse a Markdown inline link at the **start** of `s` (`[label](url)`) → `(label, url,
+/// bytes_consumed)`, or `None` if `s` does not begin with a well-formed link. `label` and `url` may
+/// be empty; a `]` must be immediately followed by `(`, so `[a] and (b)` is not a link.
+fn parse_link(s: &str) -> Option<(&str, &str, usize)> {
+    let s = s.strip_prefix('[')?;
+    let label_end = s.find(']')?;
+    let label = &s[..label_end];
+    let after_label = s[label_end + 1..].strip_prefix('(')?;
+    let url_end = after_label.find(')')?;
+    let url = &after_label[..url_end];
+    // 1 (`[`) + label_end + 1 (`]`) + 1 (`(`) + url_end + 1 (`)`).
+    let consumed = label_end + url_end + 4;
+    Some((label, url, consumed))
 }
 
 #[async_trait]
@@ -1533,6 +1569,44 @@ mod tests {
         assert!(
             !text.contains("? for shortcuts") && !text.contains("/effort"),
             "the footer must not advertise absent features: {text:?}"
+        );
+    }
+
+    /// §6.1 markdown: an inline link `[label](url)` renders as its **label** (underlined); when the
+    /// target differs from the label the URL is appended dim in parentheses, so the transcript keeps
+    /// where the link points (a terminal cannot click). A `[` that opens no well-formed link, and a
+    /// link whose label equals its URL, are handled without a spurious parenthetical.
+    #[test]
+    fn markdown_links_render_their_label_and_url() {
+        let spans = inline_spans("see [the docs](https://x.example/y) now");
+        let texts: Vec<String> = spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(
+            texts,
+            vec!["see ", "the docs", " (https://x.example/y)", " now"]
+        );
+        assert_eq!(spans[1].style.add_modifier, Modifier::UNDERLINED);
+
+        // label == url → the parenthetical would be a duplicate; it is omitted.
+        let same = inline_spans("[https://x.example](https://x.example)");
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].content.to_string(), "https://x.example");
+        assert_eq!(same[0].style.add_modifier, Modifier::UNDERLINED);
+
+        // A bare `[` is not a link — the text is preserved. (It may be split across spans at the
+        // `[`, but the concatenation is what renders, and it is unchanged.)
+        let bare = inline_spans("array[0] = 1");
+        let joined: String = bare.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(joined, "array[0] = 1");
+    }
+
+    /// §6.1 markdown: a heading is bold **and** underlined (the reference's own emphasis pair).
+    #[test]
+    fn markdown_headings_are_bold_and_underlined() {
+        let lines = render_markdown("## Title");
+        assert_eq!(lines[0].spans[0].content.to_string(), "Title");
+        assert_eq!(
+            lines[0].spans[0].style.add_modifier,
+            Modifier::BOLD | Modifier::UNDERLINED
         );
     }
 

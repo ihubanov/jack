@@ -107,7 +107,7 @@ Two limits still stand:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| T-27 | Markdown: headings, lists, block quotes, inline code, links, tables | `PARTIAL` | `render_markdown` (`tui.rs:488`) covers GFM pipe tables and ATX headings; lists, quotes, inline code and links absent |
+| T-27 | Markdown: headings, lists, block quotes, inline code, links, tables | `PRESENT` | `render_markdown` (`crates/jack-tui/src/tui.rs`) renders every §6.1 token: ATX headings (**bold + underline**), `-`/`*` and ordered lists (bullet / number glyphs), `>` block quotes, GFM pipe tables, and inline `**bold**` / `` `code` `` / `[label](url)` (`inline_spans`; a link's URL is appended dim when it differs from the label). The row was stale-`PARTIAL` — lists, quotes and inline code had all landed in #189. Verified by unit tests `tui::tests::markdown_links_render_their_label_and_url` + `::markdown_headings_are_bold_and_underlined`. **Non-coverage:** reference-style links, nested/indented lists, and italics (`*x*`/`_x_`) are not tokenised |
 | T-28 | Fast-path that skips the lexer for plain text | `ABSENT` | spec §6.1 |
 | T-29 | Parsed tokens cached by source string so an unchanged block is not re-lexed during streaming | `ABSENT` | matters most under T-19/T-22 |
 | T-30 | Fenced code blocks syntax-highlighted against the active theme | `ABSENT` | no highlighter in the tree |
