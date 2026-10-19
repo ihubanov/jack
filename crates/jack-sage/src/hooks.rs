@@ -1,5 +1,5 @@
-//! Hook wiring (spec `docs/spec/beast/sage-client.md` §6): the lifecycle points at which the
-//! beast layer drives SAGE, expressed in the `jack-hooks` event names.
+//! Hook wiring (spec `docs/spec/sage/sage-client.md` §6): the lifecycle points at which SAGE is
+//! driven, expressed in the `jack-hooks` event names.
 //!
 //! Observed wiring (§6):
 //!
@@ -9,8 +9,8 @@
 //! - **`Stop`** — submit the fitness reflection (`sage_reflect`) and reconcile the board
 //!   (the curator pass).
 //!
-//! [`BeastSage::dispatch`] maps a hook event name + payload onto these calls, using the
-//! [`jack_hooks`] event constants. The reference's *prefetch query*, the *curator's decision
+//! [`HookedSage::dispatch`] maps a hook event name + payload onto these calls, using the
+//! [`jack_hooks`] event constants. The *prefetch query*, the *curator's decision
 //! logic*, and the *commit trigger* ("what the turn verifying means") are **OPEN** (§6/§7);
 
 use serde_json::Value;
@@ -39,16 +39,15 @@ pub struct StopReport {
     pub open_tasks: usize,
 }
 
-/// The beast/SAGE client as driven from the hook lifecycle.
+/// The SAGE client as driven from the hook lifecycle.
 #[derive(Debug, Clone)]
-pub struct BeastSage<T> {
+pub struct HookedSage<T> {
     client: SageClient<T>,
-    /// The session's role/domain, applied to requests that leave it unset (spec §6
-    /// `BEAST_SAGE_ROLE`).
+    /// The session's role/domain, applied to requests that leave it unset (spec §6).
     domain: Option<String>,
 }
 
-impl<T: SageTransport> BeastSage<T> {
+impl<T: SageTransport> HookedSage<T> {
     /// Wrap a transport.
     pub fn new(transport: T) -> Self {
         Self {
@@ -73,7 +72,7 @@ impl<T: SageTransport> BeastSage<T> {
     /// (spec §6). Returns `Err` only if SAGE is **broken**; an empty store renders
     /// [`RECENT_MEMORIES_NONE`] and **no** sentinel.
     ///
-    /// **OPEN:** the reference's prefetch *query* is not observed — the caller supplies it.
+    /// **OPEN:** the prefetch *query* is not observed — the caller supplies it.
     ///
     /// # Errors
     ///
@@ -181,7 +180,7 @@ impl<T: SageTransport> BeastSage<T> {
     /// store); `Stop` → the reflection + curator pass. Any other event → `None` (not wired to
     /// SAGE).
     ///
-    /// For `SessionStart` the payload may carry `"query"`; **OPEN** — the reference's prefetch
+    /// For `SessionStart` the payload may carry `"query"`; **OPEN** — the prefetch
     /// query is not observed, so an absent query falls back to the empty string. For `Stop`
     /// the payload's `"last_assistant_message"` (the observed `Stop` payload field) is used as
     /// the task summary.
@@ -193,7 +192,7 @@ impl<T: SageTransport> BeastSage<T> {
     pub fn dispatch(&self, event: &str, payload: &Value) -> Result<Option<String>, SageError> {
         match event {
             SESSION_START => {
-                // OPEN: the reference's prefetch query is not observed.
+                // OPEN: the prefetch query is not observed.
                 let query = payload.get("query").and_then(Value::as_str).unwrap_or("");
                 Ok(Some(self.session_start(query)?))
             }

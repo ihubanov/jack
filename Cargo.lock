@@ -889,19 +889,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jack-beast"
-version = "0.2.0"
-dependencies = [
- "jack-config",
- "jack-hooks",
- "jack-sandbox",
- "ring",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "jack-bridge"
 version = "0.2.0"
 dependencies = [
@@ -915,13 +902,13 @@ dependencies = [
  "async-trait",
  "clap",
  "crossterm",
- "jack-beast",
  "jack-config",
  "jack-core",
  "jack-mcp",
  "jack-peer",
  "jack-perm",
  "jack-provider",
+ "jack-sage",
  "jack-skills",
  "jack-tasks",
  "jack-tools",
@@ -1025,6 +1012,19 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "jack-sage"
+version = "0.2.0"
+dependencies = [
+ "jack-config",
+ "jack-hooks",
+ "jack-sandbox",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

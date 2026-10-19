@@ -1,4 +1,4 @@
-//! The transport seam and the typed SAGE client (spec `docs/spec/beast/sage-client.md` §1–§5).
+//! The transport seam and the typed SAGE client (spec `docs/spec/sage/sage-client.md` §1–§5).
 //!
 //! ## Why the wire is a trait, not an HTTP call
 //!

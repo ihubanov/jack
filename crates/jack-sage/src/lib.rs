@@ -1,8 +1,8 @@
-//! # jack-beast — the beast/SAGE **client** seam (issue #93)
+//! # jack-sage — the SAGE **client** seam (issue #93)
 //!
-//! This crate reproduces the **client** half of the beast/SAGE contract pinned by
-//! `docs/spec/beast/sage-client.md` (#91), grounded in the M0 capture
-//! `docs/spec/beast/beast-sage-bridges.md` (#11):
+//! This crate reproduces the **client** half of the SAGE contract pinned by
+//! `docs/spec/sage/sage-client.md` (#91), grounded in the M0 capture
+//! `docs/spec/sage/sage-bridges.md` (#11):
 //!
 //! - **Recall** — [`RecallRequest`] / [`RecallEnvelope`] / [`MemoryRecord`], with the node's
 //!   confidence floor and the count it withheld (§2), plus an explicit
@@ -12,8 +12,8 @@
 //! - **Fitness** — [`ReflectRequest`], the per-task two-sided reflection (§4).
 //! - **Curator** — [`BacklogRequest`] / [`TaskRequest`] over the SAGE kanban (§5);
 //!   `sage_backlog` returns only the calling agent's tasks.
-//! - **Hook wiring** — [`BeastSage`] drives the client from the `jack-hooks` lifecycle
-//!   ([`BeastSage::dispatch`]): `SessionStart` prefetches committed memories (a session starts
+//! - **Hook wiring** — [`HookedSage`] drives the client from the `jack-hooks` lifecycle
+//!   ([`HookedSage::dispatch`]): `SessionStart` prefetches committed memories (a session starts
 //!   warm), the per-turn path recalls mid-turn, and `Stop` submits the reflection + reconciles
 //!   the board (§6).
 //!
@@ -22,7 +22,7 @@
 //! - **The wire to the SAGE node** is now implemented: [`HttpSageTransport`] reproduces the
 //!   captured recall RPC (two signed round-trips — `POST /v1/embed` then `POST /v1/memory/query`
 //!   — with the client-side rename onto the §2.2 envelope). See the crate module
-//!   [`wire`](crate) docs and fixture `beast/sage-recall-wire.json`. Any tool not on that wire
+//!   [`wire`](crate) docs and fixture `sage-recall-wire.json`. Any tool not on that wire
 //!   still reports the node as unreachable.
 //! - **The committed `sage_remember` response.** Only the *staging* shape is observed (§3); a
 //!   real commit mutates shared memory. [`StagedRecord`] is the authoritative client-side
@@ -60,7 +60,7 @@ mod submit_class;
 mod wire;
 
 pub use client::{SageClient, SageError, SageTransport};
-pub use hooks::{BeastSage, StopReport, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
+pub use hooks::{HookedSage, StopReport, RECENT_MEMORIES_HEADER, RECENT_MEMORIES_NONE};
 pub use request::{
     BacklogRequest, MemoryType, RecallRequest, RecallScope, ReflectRequest, RememberRequest,
     TaskRequest, TaskStatus, TurnRequest,

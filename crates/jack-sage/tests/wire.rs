@@ -1,5 +1,5 @@
 //! Offline contract tests for the observed SAGE recall wire (#108, fixture
-//! `beast/sage-recall-wire.json`): the two-step embed→query path, the request signing, the
+//! `sage-recall-wire.json`): the two-step embed→query path, the request signing, the
 //! client-side rename onto the §2.2 envelope, and the empty/broken/embedding error taxonomy.
 //!
 //! A std-only TCP mock stands in for the node so the wire framing is exercised end-to-end with
@@ -8,7 +8,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use jack_beast::{
+use jack_sage::{
     signed_message, HttpSageConfig, HttpSageTransport, RecallOutcome, RecallRequest, SageError,
     SageTransport,
 };
@@ -146,7 +146,7 @@ fn recall_round_trips_and_renames_the_wire_shape() {
     ]);
     let t = HttpSageTransport::new(config(endpoint)).unwrap();
     let value = call(&t, "jack-m7-gate-").unwrap();
-    let envelope: jack_beast::RecallEnvelope = serde_json::from_value(value).unwrap();
+    let envelope: jack_sage::RecallEnvelope = serde_json::from_value(value).unwrap();
     // The rename: wire `memory_type`/`domain_tag`/`confidence_score` → §2.2 `type`/`domain`/`confidence`.
     assert_eq!(envelope.memories.len(), 1);
     let r = &envelope.memories[0];
@@ -158,7 +158,7 @@ fn recall_round_trips_and_renames_the_wire_shape() {
     assert!(r.trust.is_empty());
     let outcome = RecallOutcome::from_envelope(envelope);
     assert!(outcome.has_data());
-    assert_eq!(outcome.sentinel(), Some(jack_beast::MEMORY_SENTINEL));
+    assert_eq!(outcome.sentinel(), Some(jack_sage::MEMORY_SENTINEL));
     assert!(outcome
         .render()
         .contains("jack-m7-gate-deadbeef the full value"));
@@ -179,10 +179,10 @@ fn empty_store_is_ok_empty_not_broken() {
         },
     ]);
     let t = HttpSageTransport::new(config(endpoint)).unwrap();
-    let envelope: jack_beast::RecallEnvelope =
+    let envelope: jack_sage::RecallEnvelope =
         serde_json::from_value(call(&t, "nothing").unwrap()).unwrap();
     let outcome = RecallOutcome::from_envelope(envelope);
-    assert_eq!(outcome.status(), jack_beast::RecallStatus::Empty);
+    assert_eq!(outcome.status(), jack_sage::RecallStatus::Empty);
     assert!(outcome.sentinel().is_none());
 }
 
@@ -201,7 +201,7 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
         },
     ]);
     let t = HttpSageTransport::new(config(endpoint)).unwrap();
-    let envelope: jack_beast::RecallEnvelope =
+    let envelope: jack_sage::RecallEnvelope =
         serde_json::from_value(call(&t, "nothing").unwrap()).unwrap();
     assert_eq!(envelope.hidden_by_confidence_floor, 1853);
     assert_eq!(envelope.confidence_floor, 0.7);
@@ -215,7 +215,7 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
     assert!(!envelope.semantic_degraded);
     assert_eq!(
         RecallOutcome::from_envelope(envelope).status(),
-        jack_beast::RecallStatus::Withheld
+        jack_sage::RecallStatus::Withheld
     );
 }
 
@@ -247,7 +247,7 @@ fn no_configured_embedder_is_reported_as_keyword_only() {
             },
         ])
     }
-    let envelope_for = |configured: bool| -> jack_beast::RecallEnvelope {
+    let envelope_for = |configured: bool| -> jack_sage::RecallEnvelope {
         let transport = HttpSageTransport::new(with_embedder(node(), configured)).unwrap();
         serde_json::from_value(call(&transport, "q").unwrap()).unwrap()
     };
