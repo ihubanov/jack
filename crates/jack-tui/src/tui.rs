@@ -23,6 +23,8 @@
 
 use crate::permission_dialog::PermissionDialog;
 use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
+use crate::status::{Row, TurnMetrics};
+use crate::theme::{Theme, Token};
 use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -37,6 +39,7 @@ use std::collections::VecDeque;
 use std::io::Stdout;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// Transcript attribution (#145): the label drawn before the user's own turn. Kept apart from the
 /// assistant's so a gate can assert the user's turn *with its own attribution* — a form the model
@@ -159,6 +162,16 @@ pub struct TuiUi<B: Backend> {
     transcript: Mutex<Vec<Line<'static>>>,
     /// The status line (turn / stop reason, for now).
     status: Mutex<String>,
+    /// The active turn, if one is in flight (#12, T-09/T-32): `(turn_id, live metrics)`. `None`
+    /// between turns, which is what selects the **idle** row. Pushed by the runner's turn loop —
+    /// the renderer cannot know a turn's id or its token count on its own — so this is the one
+    /// input that turns the bottom row from a stop label into a live spinner.
+    working: Mutex<Option<(u64, TurnMetrics)>>,
+    /// Wall-clock start of the active turn, so the working row's **elapsed** column ticks on every
+    /// redraw without a periodic timer task. Paired with [`TuiUi::working`]; cleared when the turn
+    /// ends. Elapsed is a *measurement* the renderer owns (it is the clock holder); token counts
+    /// are the runner's to push.
+    turn_started: Mutex<Option<Instant>>,
     /// `call_id` → tool name, so a result can be rendered per tool (Edit/Write → a diff, #74).
     tool_names: Mutex<HashMap<String, String>>,
     /// The permission dialog currently awaiting an answer, if any (#75) — drawn as an overlay.
@@ -188,6 +201,10 @@ pub struct TuiUi<B: Backend> {
     /// The information header (#190): `jack · <model> · ~/cwd · branch ✱`. Set once at session
     /// start by the runner ([`TuiUi::set_header`]) — the only code that knows the model and cwd.
     header: Mutex<String>,
+    /// The active colour theme (#12, T-02/T-34). The status row resolves every [`Segment`] token
+    /// through it ([`TuiUi::set_theme`]) instead of naming a literal colour at the call site.
+    /// Defaults to [`Theme::dark`] — the operator's one opinionated default (#190).
+    theme: Mutex<Theme>,
     /// The slash-command completion menu (#213, T-52/53): the fuzzy matches for the composer's
     /// current `/word`, and the selected row. Empty when the dropdown is closed — composer is not a
     /// slash word, or the user dismissed it.
@@ -227,6 +244,8 @@ impl<B: Backend> TuiUi<B> {
             terminal: Mutex::new(terminal),
             transcript: Mutex::new(Vec::new()),
             status: Mutex::new(String::new()),
+            working: Mutex::new(None),
+            turn_started: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
             pending_dialog: Mutex::new(None),
             scripted_decisions: Mutex::new(VecDeque::new()),
@@ -238,6 +257,7 @@ impl<B: Backend> TuiUi<B> {
             rewind_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
             header: Mutex::new(String::new()),
+            theme: Mutex::new(Theme::dark()),
             slash_matches: Mutex::new(Vec::new()),
             slash_sel: Mutex::new(0),
             cwd: Mutex::new(PathBuf::from(".")),
@@ -398,6 +418,26 @@ impl<B: Backend> TuiUi<B> {
     /// the model, the cwd or the git branch. Empty → no header row is drawn.
     pub fn set_header(&self, header: impl Into<String>) {
         *self.header.lock().unwrap() = header.into();
+        self.draw();
+    }
+
+    /// Swap the active colour theme (#12, T-02) and redraw. The status row resolves every segment
+    /// token through it, so changing the theme re-hues the row without touching a call site.
+    pub fn set_theme(&self, theme: Theme) {
+        *self.theme.lock().unwrap() = theme;
+        self.draw();
+    }
+
+    /// Push the active turn's live metrics (#12, T-09/T-32) and redraw — or pass `None` when no
+    /// turn is in flight, which selects the idle row. Called by the runner's turn loop, which is
+    /// the only code that knows the turn id and the token count.
+    ///
+    /// The **token** fields (`output_tokens`, `time_to_first_token_ms`) come from here; the
+    /// **elapsed** column is the renderer's own — it holds the wall-clock start and refreshes
+    /// `elapsed_ms` on every redraw, so both the elapsed cell and the derived `tok/s` are computed
+    /// from one clock and cannot disagree. A caller may leave `elapsed_ms` at 0.
+    pub fn set_working(&self, working: Option<(u64, TurnMetrics)>) {
+        *self.working.lock().unwrap() = working;
         self.draw();
     }
 
@@ -786,6 +826,9 @@ impl<B: Backend> TuiUi<B> {
         let mut term = self.terminal.lock().unwrap();
         let transcript = self.transcript.lock().unwrap().clone();
         let status = self.status.lock().unwrap().clone();
+        let working = *self.working.lock().unwrap();
+        let turn_started = *self.turn_started.lock().unwrap();
+        let theme = self.theme.lock().unwrap().clone();
         let dialog = self.pending_dialog.lock().unwrap().clone();
         let selected = *self.dialog_selected.lock().unwrap();
         let rewind = self.pending_rewind.lock().unwrap().clone();
@@ -906,26 +949,36 @@ impl<B: Backend> TuiUi<B> {
             let cursor_y = (chunks[3].y + caret_line as u16)
                 .min(chunks[3].y + chunks[3].height.saturating_sub(1));
             f.set_cursor_position((cursor_x, cursor_y));
-            // Status row: only real state. `? for shortcuts` and `/effort` were drawn here but
-            // neither worked — there is no slash-command dispatch anywhere — so drawing them
-            // advertised features that do not exist (#145). The status is the turn label during a
-            // turn and a plain-English stop label (or nothing, for a normal end) after it.
-            // #190: the status row stops being empty. Idle → the KEY HINTS, derived from the keymap
-            // table (`composer_hints`), so a hint can never advertise a key that does nothing (T-50;
-            // the #145 defect class). Working → the turn's own status (the footer label). Dimmed:
-            // it is chrome, not content.
-            let status_line = if status.is_empty() {
-                crate::keymap::composer_hints()
+            // Status row (#12, T-09/T-32/T-33). Three states, in precedence order:
+            //   1. a set `status` — the app's stop label after a turn, or an error — wins;
+            //   2. a turn is in flight → the live spinner row (`<verb>… <elapsed>`, plus tokens and
+            //      rate once the runner pushes them), the verb fixed for the life of the turn;
+            //   3. otherwise idle → the KEY HINTS from the keymap table (`composer_hints`), or a
+            //      blank row when the keymap exposes none — never a hint that advertises a dead key
+            //      (#145/T-50). `? for shortcuts` and `/effort` were drawn here but neither worked,
+            //      so they were dropped (#145).
+            // Every span is drawn in the colour its `Token` resolves to through the ACTIVE theme
+            // (T-02): the row names no literal colour, only meanings.
+            let spans: Vec<Span> = if !status.is_empty() {
+                vec![Span::styled(
+                    status.clone(),
+                    Style::default().fg(theme.resolve(Token::StatusText)),
+                )]
             } else {
-                status.clone()
+                // Elapsed ticks from the wall-clock start so the column stays honest between
+                // redraws; a token count arrives with the runner's push, not measured here.
+                let row = match working {
+                    Some((turn, mut metrics)) => {
+                        if let Some(started) = turn_started {
+                            metrics.elapsed_ms = started.elapsed().as_millis() as u64;
+                        }
+                        Row::working(turn, metrics)
+                    }
+                    None => Row::idle(&crate::keymap::composer_hints()),
+                };
+                row_spans(&row, &theme)
             };
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    status_line,
-                    Style::default().fg(Color::DarkGray),
-                )),
-                chunks[5],
-            );
+            f.render_widget(Paragraph::new(Line::from(spans)), chunks[5]);
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
@@ -983,6 +1036,18 @@ impl TuiUi<CrosstermBackend<Stdout>> {
     pub fn crossterm() -> std::io::Result<Self> {
         Ok(Self::new(CrosstermBackend::new(std::io::stdout())))
     }
+}
+
+/// Map a status [`Row`] to styled spans, resolving every [`crate::status::Segment`]'s token through
+/// `theme` (T-02). This is the **one** place the row's meanings become terminal colours: the row
+/// names no colour itself, and [`TuiUi::draw`] renders exactly this. Pure, so a test can render the
+/// same row under two themes and assert they differ only on the overridden tokens (the #12
+/// two-theme grid).
+fn row_spans(row: &Row, theme: &Theme) -> Vec<Span<'static>> {
+    row.segments()
+        .iter()
+        .map(|s| Span::styled(s.text.clone(), Style::default().fg(theme.resolve(s.token))))
+        .collect()
 }
 
 /// Map a composer caret (a **char** index) to its `(line, column)` — both char counts — for a
@@ -1378,7 +1443,12 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
     async fn emit(&self, event: UiEvent) {
         match event {
             UiEvent::TurnStarted { turn } => {
-                self.set_status(format!("turn {turn}"));
+                // #12: the bottom row becomes the live spinner for this turn's life. Clear any
+                // lingering stop label (from the previous turn) so `status` does not out-rank the
+                // working row, and record the wall-clock start so the elapsed column ticks.
+                self.set_status(String::new());
+                *self.working.lock().unwrap() = Some((turn, TurnMetrics::default()));
+                *self.turn_started.lock().unwrap() = Some(Instant::now());
                 self.seal_assistant_block();
             }
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
@@ -1469,6 +1539,10 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.seal_assistant_block();
             }
             UiEvent::TurnFinished { stop_reason, .. } => {
+                // The turn's spinner ends (#12): drop the working row so the bottom row falls back
+                // to the idle hints, then show the stop label as precedence when there is one.
+                *self.working.lock().unwrap() = None;
+                *self.turn_started.lock().unwrap() = None;
                 // A human label, or nothing at all (#145). The wire spelling (`end_turn`, …) is
                 // never drawn — `footer()` returns `None` for a normal end of turn, which the
                 // status row renders as an empty line.
@@ -1677,7 +1751,106 @@ mod tests {
         .await;
         let text = frame(&ui);
         assert!(text.contains("hello world"), "frame=\n{text}");
-        assert!(text.contains("turn 1"), "status line missing: \n{text}");
+        // #12: mid-turn the bottom row is the live spinner row, not the old `turn N` label. The
+        // verb is `spinner_verb(1)` (T-32) and the elapsed column follows it (grid 1).
+        assert!(
+            text.contains("Thinking\u{2026}"),
+            "working row / verb missing: \n{text}"
+        );
+    }
+
+    /// #12 grid 1/idle — the bottom row's three states, in precedence order. Idle draws the keymap
+    /// hints (never the working row); a turn in flight draws `Row::working`; once a stop label is
+    /// set (TurnFinished) it wins over the row. A pushed token count is drawn from the SAME clock as
+    /// the elapsed column, so the row can say `N tok` and `tok/s` without contradicting itself.
+    #[tokio::test]
+    async fn status_row_is_idle_then_working_then_the_stop_label() {
+        let ui = TuiUi::new(TestBackend::new(70, 8));
+        // Idle: the key hints (from `composer_hints`), never a spinner verb.
+        let idle = frame(&ui);
+        assert!(idle.contains("cmds"), "idle hints missing:\n{idle}");
+        assert!(
+            !idle.contains("Working\u{2026}") && !idle.contains("Thinking\u{2026}"),
+            "idle row must not show a verb:\n{idle}"
+        );
+        // In flight: the spinner row for `turn 0` (`spinner_verb(0)` = "Working").
+        ui.emit(UiEvent::TurnStarted { turn: 0 }).await;
+        assert!(
+            frame(&ui).contains("Working\u{2026}"),
+            "working row missing after TurnStarted"
+        );
+        // A pushed live metric: the token count is drawn from the row's own metrics (elapsed is the
+        // renderer's clock, so 40 tokens in ~0 ms shows the count but no tok/s yet — not a false `0`).
+        ui.set_working(Some((
+            0,
+            TurnMetrics {
+                elapsed_ms: 0,
+                output_tokens: 40,
+                time_to_first_token_ms: None,
+            },
+        )));
+        let working = frame(&ui);
+        assert!(
+            working.contains("40 tok"),
+            "token count missing:\n{working}"
+        );
+        // The stop label out-ranks the row.
+        ui.emit(UiEvent::TurnFinished {
+            turn: 0,
+            stop_reason: crate::StopReason::Interrupted,
+        })
+        .await;
+        let stopped = frame(&ui);
+        assert!(
+            stopped.contains("cancelled"),
+            "stop label missing:\n{stopped}"
+        );
+        assert!(
+            !stopped.contains("Working\u{2026}"),
+            "the working row must yield to the stop label:\n{stopped}"
+        );
+    }
+
+    /// #12 grid 3 — the same `Row` rendered under two themes: every span takes the colour its
+    /// segment's token resolves to, and the two renders differ **exactly** on the overridden tokens.
+    #[test]
+    fn the_same_row_renders_under_two_themes() {
+        let row = Row::working(
+            1,
+            TurnMetrics {
+                elapsed_ms: 2100,
+                output_tokens: 5,
+                time_to_first_token_ms: None,
+            },
+        );
+        let dark = Theme::dark();
+        let alt = Theme::new(
+            "alt",
+            &[
+                (Token::Spinner, crate::theme::Rgb::new(1, 2, 3)),
+                (Token::Hint, crate::theme::Rgb::new(4, 5, 6)),
+            ],
+        );
+        let a = row_spans(&row, &dark);
+        let b = row_spans(&row, &alt);
+        let segs = row.segments();
+        assert_eq!(a.len(), segs.len());
+        assert_eq!(a.len(), b.len());
+        for (i, seg) in segs.iter().enumerate() {
+            // The text is identical across themes…
+            assert_eq!(a[i].content, b[i].content);
+            // …and each span is drawn in the colour its token resolves to.
+            assert_eq!(a[i].style.fg, Some(dark.resolve(seg.token)));
+            assert_eq!(b[i].style.fg, Some(alt.resolve(seg.token)));
+            // The two renders differ on a span **iff** that segment's token was overridden.
+            let changed = a[i].style.fg != b[i].style.fg;
+            assert_eq!(
+                changed,
+                seg.token == Token::Spinner || seg.token == Token::Hint,
+                "span {i} (token {:?}) mismatch",
+                seg.token
+            );
+        }
     }
 
     /// T-18 (spec §4.2/§13.4): while streaming, the tail is clipped to its **last complete line** —
