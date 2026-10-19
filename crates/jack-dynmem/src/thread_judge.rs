@@ -283,6 +283,14 @@ impl Drop for LiveTransport {
 #[cfg(feature = "live-transport")]
 #[must_use]
 pub fn live_thread_judge(cfg: JudgeConfig) -> HttpThreadJudge {
+    // #224: the mode selects the transport. `Library` is the warm in-process judge child over
+    // stdio; its entry point and **managed config file** come from provisioning, which Jack does
+    // NOT do as a network side-door (docs/provenance/dynmem.md) — so with no child provisioned the
+    // library transport is absent, and absence is fail-open: the tier is a quiet no-op. The seam is
+    // live so the child transport can land without a second config change.
+    if cfg.mode == crate::judge::JudgeMode::Library {
+        return HttpThreadJudge::new(NoTransport);
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -446,5 +454,27 @@ mod tests {
             !asked.iter().any(|id| id.starts_with('t')),
             "no per-pin retire check was sent: {asked:?}"
         );
+    }
+
+    /// #224: selecting the library mode on a build with no provisioned judge child must be
+    /// **fail-open** — the transport is absent, the tier is a quiet no-op, the turn is never an
+    /// error. (The library child itself is not provisioned by a network side-door.)
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn library_mode_without_a_provisioned_child_is_fail_open() {
+        let cfg = JudgeConfig {
+            url: "http://unused".into(),
+            model: None,
+            api_key: None,
+            mode: crate::judge::JudgeMode::Library,
+        };
+        let j = live_thread_judge(cfg);
+        let mut st = ThreadState::new(true);
+        assert_eq!(
+            st.observe_turn("t1", "build the table", &j),
+            ThreadUpdate::Noop,
+            "absent library transport is fail-open"
+        );
+        assert!(st.pins().is_empty());
     }
 }
