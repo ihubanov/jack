@@ -873,6 +873,7 @@ impl Agent {
                     let st = state.lock().expect("thread tier poisoned");
                     jack_dynmem::inject_pins_first(
                         &cue,
+                        st.standing(),
                         st.pins(),
                         st.resolved(),
                         &recalled,
