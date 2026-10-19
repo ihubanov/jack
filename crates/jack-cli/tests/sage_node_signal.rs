@@ -1,0 +1,233 @@
+//! #239: a jack killed by a SIGNAL must not leave its SAGE node running.
+//!
+//! The operator's report: `timeout`, a killed tmux pane, or a closed tab terminates jack, whose
+//! DEFAULT disposition ran no cleanup — `sage_node::detach_on_exit` never fired, so the node jack
+//! started kept running (15 leaked nodes were the load-39 cause). Two mechanisms must hold, each
+//! asserted on its own:
+//!
+//! * a graceful `SIGTERM` runs the SAME teardown a clean exit does — the node is stopped AND the
+//!   sentinel removed ([`sigterm_runs_the_teardown`]);
+//! * a `SIGKILL`, which runs NO handler, is covered by `PR_SET_PDEATHSIG` on the node — the node
+//!   dies anyway ([`sigkill_still_kills_the_node`]).
+//!
+//! The node is a fake `sage-gui`: a python listener that binds jack's chosen REST port and HOLDS
+//! every connection open without answering, so jack's SAGE call blocks (it has a long read timeout)
+//! and jack stays alive, with a live node, long enough to be signalled. No real SAGE node is needed,
+//! and no provider/trust is involved — `--dump-tasks` attaches a node before either.
+
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// A `sage-gui serve` stand-in: bind the REST address jack chose and hold every connection open
+/// WITHOUT answering, so jack's SAGE call blocks and jack stays up.
+const FAKE_NODE: &str = r#"#!/usr/bin/env python3
+import os, socket
+addr = os.environ.get("REST_ADDR", "127.0.0.1:8097")
+host, _, port = addr.rpartition(":")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, int(port)))
+s.listen(16)
+held = []
+while True:
+    c, _ = s.accept()
+    held.append(c)  # keep it open, never respond -> the client waits
+"#;
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jack239-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir
+}
+
+fn write_fake_node(dir: &Path) -> PathBuf {
+    let bin = dir.join("sage-gui");
+    let mut f = std::fs::File::create(&bin).expect("write fake node");
+    f.write_all(FAKE_NODE.as_bytes()).expect("write fake node");
+    drop(f);
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    bin
+}
+
+fn sentinel(dir: &Path) -> PathBuf {
+    dir.join("sage").join("jack-node.json")
+}
+
+/// Spawn `jack --dump-tasks` (which starts/attaches Jack's node) and wait until the sentinel records
+/// a live node with THIS jack registered as an attacher — i.e. jack is attached and about to block
+/// on the SAGE call. Returns the child and the node's pid.
+// The spawned `Child` is either returned to the caller (which waits on it) or reaped on the
+// deadline path below; clippy's lint cannot see the handoff across the function boundary.
+#[allow(clippy::zombie_processes)]
+fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
+    // A readable agent key so the live HTTP transport is built (jack points SAGE_AGENT_KEY here).
+    // It MUST be exactly 32 bytes: `read_agent_seed` rejects any other length as a config error
+    // (`jack-beast/src/wire.rs:498`), which makes `SageSurface::for_session` build a `Broken`
+    // transport whose `backlog` errors WITHOUT dialing the node — jack then exits at once and
+    // `detach_on_exit` tears the node down before the test can signal it. A 32-byte seed is all the
+    // transport needs (`Ed25519KeyPair::from_seed_unchecked`); its value is irrelevant here.
+    std::fs::create_dir_all(dir.join("sage")).expect("sage dir");
+    std::fs::write(dir.join("sage").join("agent.key"), [0u8; 32]).expect("agent key");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--dump-tasks")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("JACK_CONFIG_DIR", dir)
+        .env("JACK_SAGE_BIN", node)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            std::fs::File::create(dir.join("jack.err")).expect("jack stderr file"),
+        ))
+        .spawn()
+        .expect("spawn jack");
+
+    let path = sentinel(dir);
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let pid = v.get("pid").and_then(serde_json::Value::as_u64);
+                let attached = v
+                    .get("attachers")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if let (Some(pid), true) = (pid, attached) {
+                    // Give ensure() the instant it needs to set ATTACHED after writing the claim.
+                    std::thread::sleep(Duration::from_millis(250));
+                    return (child, pid);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            // Reap on the failure path so no `Child` is dropped unwaited
+            // (clippy::zombie_processes).
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("jack never attached its node (no live sentinel with an attacher)");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn alive(pid: u64) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Poll until `pid` is gone, or the deadline passes. Returns whether it is gone.
+///
+/// Only correct for a pid that is NOT our `Child` (e.g. the node, whose real parent is jack): an
+/// exited-but-UNREAPED child is a zombie that still owns a `/proc/<pid>` entry, so this would call
+/// it alive for the whole window. Use [`wait_child_exit`] to test a direct child's exit.
+fn wait_gone(pid: u64, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    !alive(pid)
+}
+
+/// Wait for a direct `Child` to EXIT, REAPING it via `try_wait`, up to `secs`. Returns whether it
+/// exited.
+///
+/// [`wait_gone`] cannot be used for this: a child that exited but has not been reaped is a zombie
+/// that still has a `/proc/<pid>` entry, so it would read as "alive" for the entire deadline —
+/// failing the test against a jack that exited perfectly. `try_wait` reaps on exit, so a `false`
+/// here means jack genuinely did not exit.
+fn wait_child_exit(child: &mut Child, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    matches!(child.try_wait(), Ok(Some(_)))
+}
+
+fn signal(pid: u64, sig: libc::c_int) {
+    unsafe {
+        libc::kill(pid as libc::pid_t, sig);
+    }
+}
+
+#[test]
+fn sigterm_runs_the_teardown() {
+    let dir = scratch("term");
+    let node = write_fake_node(&dir);
+    let (mut child, node_pid) = spawn_attached(&dir, &node);
+    let jack_pid = u64::from(child.id());
+
+    // The node must be up first, or "gone after" would prove nothing.
+    assert!(alive(node_pid), "precondition: the node should be running");
+
+    signal(jack_pid, libc::SIGTERM);
+    if !wait_child_exit(&mut child, 8) {
+        // Distinguish "did not exit" from "exited but unreaped": report jack's process state and
+        // whether the node + sentinel survived — BEFORE reaping, or the state would be moot.
+        let status =
+            std::fs::read_to_string(format!("/proc/{jack_pid}/status")).unwrap_or_default();
+        let state = status
+            .lines()
+            .find(|l| l.starts_with("State:"))
+            .unwrap_or("State: (no /proc entry)");
+        let node_alive = alive(node_pid);
+        let sentinel_left = sentinel(&dir).exists();
+        // Reap before failing so no `Child` is dropped unwaited (clippy::zombie_processes).
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "jack did not exit on SIGTERM ({state}; node alive={node_alive}; sentinel={sentinel_left})"
+        );
+    }
+
+    let jack_err = std::fs::read_to_string(dir.join("jack.err")).unwrap_or_default();
+    assert!(
+        wait_gone(node_pid, 5),
+        "SIGTERMed jack left its SAGE node (pid {node_pid}) running — #239 regression; jack.err:\n{jack_err}"
+    );
+    let sentinel_now = std::fs::read_to_string(sentinel(&dir)).unwrap_or_default();
+    assert!(
+        !sentinel(&dir).exists(),
+        "the teardown must also remove the node sentinel (detach_on_exit did not run); \
+         sentinel:\n{sentinel_now}\njack.err:\n{jack_err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sigkill_still_kills_the_node() {
+    let dir = scratch("kill");
+    let node = write_fake_node(&dir);
+    let (mut child, node_pid) = spawn_attached(&dir, &node);
+    let jack_pid = u64::from(child.id());
+
+    assert!(alive(node_pid), "precondition: the node should be running");
+
+    // SIGKILL runs NO handler: only PR_SET_PDEATHSIG on the node can save us.
+    signal(jack_pid, libc::SIGKILL);
+    assert!(
+        wait_child_exit(&mut child, 5),
+        "jack did not die on SIGKILL"
+    );
+
+    assert!(
+        wait_gone(node_pid, 8),
+        "PR_SET_PDEATHSIG must kill the node even when no handler can run (pid {node_pid}) — \
+         #239 backstop regression"
+    );
+    // A SIGKILLed jack runs no cleanup, so the sentinel legitimately remains; it ages out on the
+    // next attach (see sage_node's live_attachers). We assert only that the NODE is gone.
+    let _ = std::fs::remove_dir_all(&dir);
+}

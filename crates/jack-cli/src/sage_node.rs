@@ -36,11 +36,24 @@
 //! Getting the age-out the OTHER way round (a crashed Jack leaving the node *unstoppable*) would
 //! just reproduce the original bug with extra steps, so the "is any attacher live?" test is the
 //! load-bearing part and is deliberately exact (identity, not a timeout).
+//!
+//! ## A SIGTERMed Jack must still tear down (#239)
+//!
+//! `detach_on_exit` only runs when `run` RETURNS, which a terminating signal does not let it do —
+//! so a `timeout`, a killed tmux pane, or a closed tab (which deliver `SIGTERM`/`SIGHUP`) left the
+//! node running. Two independent mechanisms now cover it:
+//!
+//! - [`install_shutdown_teardown`] arms `SIGTERM`/`SIGHUP`/`SIGINT`: an async-signal-safe handler
+//!   RECORDS the signal and a watcher thread runs the SAME [`detach_on_exit`] a clean exit runs,
+//!   then re-raises so the exit status still reflects the signal.
+//! - [`arm_parent_death_signal`] sets `PR_SET_PDEATHSIG` on the child, so the node dies when Jack
+//!   does even if NO handler runs (a `SIGKILL`, the OOM killer).
 
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -179,6 +192,96 @@ static ATTACHED: AtomicBool = AtomicBool::new(false);
 /// it lets the starter `kill` + `wait` (reap) instead of reparenting on exit (#218 item 3). A
 /// process that only *attached* has no child and stops the node by pid signal.
 static NODE_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+
+// --- #239 lifecycle: shut the node down on a TERMINATING SIGNAL, not only on a clean exit. ---
+
+/// The fatal signal (`SIGTERM`/`SIGHUP`/`SIGINT`) that asked this process to stop, recorded by the
+/// async-signal-safe handler and consumed by the watcher thread [`install_shutdown_teardown`]
+/// starts. An atomic because a signal handler must not lock or allocate.
+static FATAL_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Whether [`install_shutdown_teardown`] has armed the handler + watcher, so a second call is a
+/// no-op (the guard also keeps a second watcher thread from being spawned).
+static SHUTDOWN_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// The watcher thread [`install_shutdown_teardown`] started, kept so the process's own exit can
+/// block on it ([`await_signal_shutdown`]) instead of exiting out from under a teardown in progress.
+static SHUTDOWN_WATCHER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// #239: the **async-signal-safe** half — record which fatal signal arrived and return.
+///
+/// The teardown cannot run HERE: [`detach_on_exit`] takes a lock and touches the filesystem, and a
+/// signal handler may call neither. It runs in the watcher thread that [`install_shutdown_teardown`]
+/// starts. Also called by the TUI's own signal path (which restores the terminal in its handler and
+/// must not re-raise before the node is down).
+pub(crate) extern "C" fn record_fatal_signal(sig: libc::c_int) {
+    FATAL_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+/// #239: run the SAME teardown on a terminating signal that a clean exit runs — arm
+/// `SIGTERM`/`SIGHUP`/`SIGINT` and start the watcher that performs it. Idempotent.
+///
+/// A `SIGTERM`ed jack (a `timeout`, a killed tmux pane, a closed terminal tab — the last two arrive
+/// as `SIGTERM`/`SIGHUP` to the process group) used to die by the DEFAULT disposition, which runs
+/// **no** cleanup at all: [`detach_on_exit`] never fired, so the node Jack started kept running (15
+/// such orphans were the load-39 cause). Here the handler only RECORDS the signal and a watcher
+/// thread then calls [`detach_on_exit`] and RE-RAISES with the default disposition, so the exit
+/// status still reflects the signal — just after the node is down. The backstop for a jack that runs
+/// no handler at all (a `SIGKILL`) is [`arm_parent_death_signal`] on the child.
+pub(crate) fn install_shutdown_teardown() {
+    if SHUTDOWN_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        for sig in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            libc::signal(sig, record_fatal_signal as *const () as libc::sighandler_t);
+        }
+    }
+    let watcher = std::thread::spawn(|| loop {
+        let sig = FATAL_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 {
+            detach_on_exit();
+            // Restore the default disposition and re-raise, so the process dies OF the signal
+            // (status 128+sig) exactly as an unhandled signal would — but only after the node is
+            // stopped and the sentinel removed.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+            // Reached only if `sig` is blocked on this thread: still die, with the conventional code.
+            std::process::exit(128 + sig);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    });
+    if let Ok(mut slot) = SHUTDOWN_WATCHER.lock() {
+        *slot = Some(watcher);
+    }
+}
+
+/// #239: block this thread until the signal-watcher's teardown has FINISHED, so the process does not
+/// exit out from under it. A no-op when no terminating signal was recorded.
+///
+/// The watcher's teardown **kills the node**, and that kill is what resets the main thread's
+/// blocking SAGE call: the main thread then unblocks, reaches the end of `main`, and — absent this
+/// join — the process exits, tearing down every other thread **including the watcher, mid-teardown**.
+/// Observed as the #239 failure where the node was killed (the board read got ECONNRESET) yet the
+/// sentinel survived: `stop_locked` had signalled the node but had not yet reached
+/// `remove_file(sentinel)` when the process died. Joining here makes the process's exit WAIT for the
+/// teardown to complete; the watcher then re-raises the signal and the process dies of it, as
+/// intended. On a normal (unsignalled) exit the watcher loops forever waiting for a signal, so this
+/// returns immediately rather than blocking.
+pub(crate) fn await_signal_shutdown() {
+    if FATAL_SIGNAL.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let watcher = SHUTDOWN_WATCHER
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
+}
 
 // --- Process identity: pid AND start time, so a recycled pid is never mistaken for the original. ---
 
@@ -623,7 +726,43 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
         .env("SAGE_NO_BROWSER", "1");
+    arm_parent_death_signal(&mut cmd);
     cmd
+}
+
+/// #239: make the node die with Jack even when Jack dies running NO hook.
+///
+/// `PR_SET_PDEATHSIG` asks the kernel to deliver `SIGTERM` to the child when its parent *thread*
+/// dies — the backstop for a jack that is `SIGKILL`ed (or otherwise killed without a handler, e.g.
+/// the OOM killer). It must be set in the CHILD, after `fork` and before `exec`, which is what
+/// [`Command::pre_exec`] is for; only async-signal-safe calls may run there, so this closure
+/// allocates nothing.
+///
+/// The `getppid` check closes the fork/exec race: if Jack already died in the window between `fork`
+/// and `prctl`, the death signal would never be delivered and the child would orphan — so it exits
+/// instead.
+fn arm_parent_death_signal(cmd: &mut Command) {
+    let parent = std::process::id();
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGTERM as libc::c_ulong,
+                0,
+                0,
+                0,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent as libc::pid_t {
+                return Err(std::io::Error::other(
+                    "Jack exited before its node armed the parent-death signal",
+                ));
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Spawn `sage-gui serve` on `ports`, record the ownership sentinel, and wait for readiness. On a

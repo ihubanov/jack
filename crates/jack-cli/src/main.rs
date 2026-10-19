@@ -701,6 +701,11 @@ fn acknowledge_noop_flags(cli: &Cli) {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // #239: arm teardown for a TERMINATING SIGNAL before anything can attach a node. A SIGTERMed
+    // jack (a `timeout`, a killed pane, a closed tab) must run the SAME node teardown a clean exit
+    // does — the `detach_on_exit()` below only fires when `run` returns, which a signal does not let
+    // it do. Installed FIRST so it is active for every path, including the early refusals.
+    sage_node::install_shutdown_teardown();
     let code = match Cli::try_parse() {
         Ok(cli) => run(cli).await,
         Err(err) => report(err),
@@ -712,6 +717,12 @@ async fn main() -> ExitCode {
     // `run`, so it fires on EVERY exit path (a `-p` turn, the interactive session, a refused
     // subcommand, a `--dump-*` surface that attached a node to read the board).
     sage_node::detach_on_exit();
+    // #239: if a terminating signal was recorded, a watcher thread is running the SAME teardown — and
+    // its teardown is what unblocks the SAGE call above, so this thread can reach here while the
+    // watcher is only PART-WAY through it. Returning now would exit the process out from under the
+    // watcher and lose the rest of the teardown (the #239 sentinel leak). Wait for it to finish; the
+    // watcher then re-raises the signal and the process dies of it.
+    sage_node::await_signal_shutdown();
     code
 }
 
