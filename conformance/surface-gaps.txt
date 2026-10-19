@@ -24,14 +24,12 @@
 #
 # CORE 25 — must exist (docs/surface-scope.md; CORE items). Tracked under #155.
 # #165 landed `--debug` / `--debug-file`; #166 landed `--include-hook-events` /
-# `--include-partial-messages` / `--json-schema` (S4); #168 S6 landed `--setting-sources` /
-# `--strict-mcp-config` / `--messaging-socket-path` — 20 remain declared below (the count only
-# goes down).
+# `--include-partial-messages` / `--json-schema` (S4); #167 S5 landed `--fallback-model` /
+# `--worktree`; #168 S6 landed `--setting-sources` / `--strict-mcp-config` /
+# `--messaging-socket-path` — the count only goes down.
 flag|--tools|core-planned|#155
 flag|--agents|core-planned|#155
-flag|--fallback-model|core-planned|#155
 flag|--disable-slash-commands|core-planned|#155
-flag|--worktree|core-planned|#155
 flag|--plugin-dir|core-planned|#155
 flag|--agent|core-planned|#155
 command|plugin|core-planned|#155
