@@ -1430,8 +1430,8 @@ mod tests {
         for ty in [
             None,
             Some("general-purpose"),
-            Some("statusline-setup"),   // holds Edit
-            Some("session-takeover"),   // holds Edit/Write
+            Some("statusline-setup"), // holds Edit
+            Some("session-takeover"), // holds Edit/Write
             Some("unknown-type"),
         ] {
             assert!(!is_read_only_subagent(ty), "{ty:?} is not read-only");

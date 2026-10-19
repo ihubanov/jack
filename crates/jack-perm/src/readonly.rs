@@ -108,15 +108,7 @@ pub const READ_ONLY_COMMANDS: &[&str] = &[
 
 /// `find` predicates that write or run a command — refused even though `find` is read-only.
 const MUTATING_FIND_PREDICATES: &[&str] = &[
-    "-exec",
-    "-execdir",
-    "-ok",
-    "-okdir",
-    "-delete",
-    "-fprint",
-    "-fprint0",
-    "-fprintf",
-    "-fls",
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
 /// `git` subcommands that only read. A write-capable subcommand (`add`, `commit`, `checkout`, …)
@@ -196,7 +188,9 @@ pub fn is_read_only_command(command: &str) -> bool {
     if scan.unsafe_token {
         return false;
     }
-    scan.segments.iter().all(|segment| segment_is_read_only(segment))
+    scan.segments
+        .iter()
+        .all(|segment| segment_is_read_only(segment))
 }
 
 /// The result of a quote-aware walk over a command line.
@@ -225,26 +219,24 @@ fn scan(command: &str) -> Scan {
                 }
                 current.push(c);
             }
-            Some('"') => {
-                match c {
-                    '\\' => {
-                        current.push(c);
-                        if let Some(next) = chars.next() {
-                            current.push(next);
-                        }
-                    }
-                    '"' => {
-                        quote = None;
-                        current.push(c);
-                    }
-                    _ => {
-                        if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
-                            unsafe_token = true;
-                        }
-                        current.push(c);
+            Some('"') => match c {
+                '\\' => {
+                    current.push(c);
+                    if let Some(next) = chars.next() {
+                        current.push(next);
                     }
                 }
-            }
+                '"' => {
+                    quote = None;
+                    current.push(c);
+                }
+                _ => {
+                    if c == '`' || (c == '$' && chars.peek() == Some(&'(')) {
+                        unsafe_token = true;
+                    }
+                    current.push(c);
+                }
+            },
             _ => match c {
                 '\'' | '"' => {
                     quote = Some(c);
@@ -368,7 +360,10 @@ mod tests {
             "grep -rn 'fn main' src",
             "ls -la | grep target",
         ] {
-            assert!(is_read_only_command(command), "should be read-only: {command}");
+            assert!(
+                is_read_only_command(command),
+                "should be read-only: {command}"
+            );
         }
     }
 
@@ -396,7 +391,10 @@ mod tests {
             "ls | xargs rm",
             "echo `pwned > x`",
         ] {
-            assert!(!is_read_only_command(command), "should be refused: {command}");
+            assert!(
+                !is_read_only_command(command),
+                "should be refused: {command}"
+            );
         }
     }
 
@@ -415,7 +413,10 @@ mod tests {
             engine.evaluate(&req("echo x > y"), &ctx()).await,
             Decision::Deny { .. }
         ));
-        assert_eq!(engine.evaluate(&req("ls -la"), &ctx()).await, Decision::Allow);
+        assert_eq!(
+            engine.evaluate(&req("ls -la"), &ctx()).await,
+            Decision::Allow
+        );
         // A non-Bash tool is untouched by the decorator.
         let read = PermissionRequest {
             tool: "Read".into(),

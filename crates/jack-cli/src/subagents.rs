@@ -165,8 +165,7 @@ impl ChildAgentFactory for ChildFactory {
             } else {
                 self.engine.clone()
             };
-        let runtime =
-            jack_tools::ToolRuntime::new(set, engine, self.cwd.clone(), self.trust);
+        let runtime = jack_tools::ToolRuntime::new(set, engine, self.cwd.clone(), self.trust);
         let runner = crate::turn::PermittedRunner::new(
             runtime,
             self.cwd.clone(),
