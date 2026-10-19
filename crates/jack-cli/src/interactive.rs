@@ -115,9 +115,8 @@ fn rewind_lines(history: Option<&Arc<jack_tools::SessionHistory>>, cmd: &str) ->
         ];
     };
     let current = h.current_turn();
-    let no_checkpoints = || {
-        vec!["/rewind — no checkpoints yet (no turn has recorded a file edit).".to_string()]
-    };
+    let no_checkpoints =
+        || vec!["/rewind — no checkpoints yet (no turn has recorded a file edit).".to_string()];
     match cmd.split_whitespace().nth(1) {
         // No turn given: list the checkpoints.
         None => {
@@ -1642,7 +1641,8 @@ mod tests {
 
     /// A fresh scratch dir, unique per test process so parallel tests do not collide.
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("jack-cli-rewind-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("jack-cli-rewind-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
