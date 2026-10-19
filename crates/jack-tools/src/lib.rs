@@ -4,7 +4,7 @@
 //! the [`ToolContext`] it is given and the [`Outcome`] it returns. Every built-in tool
 //! (Read/Write/Edit/Grep/Glob/WebFetch/Bash/Todo) *and* every tool bridged from an MCP
 //! server implements this same trait, so built-ins, MCP tools, and subagents compose
-//! uniformly — see `JACK_REWRITE_PLAN.md` §5.
+//! uniformly.
 //!
 //! ## What is (and is not) here
 //!
@@ -241,7 +241,7 @@ impl ToolSet {
     /// This is the *removal* half of the tool-selection surface (`--disallowed-tools`, #164): a
     /// disallowed tool must become **unavailable** — not merely denied — so the model sees the
     /// observed "No such tool available" outcome and the tool is dropped from the advertised set.
-    /// A name that matches nothing is ignored (the reference silently ignores an unknown tool).
+    /// A name that matches nothing is ignored (an unknown tool name is silently ignored).
     pub fn disallow(&mut self, names: &BTreeSet<String>) {
         self.tools.retain(|name, _| !names.contains(name));
     }

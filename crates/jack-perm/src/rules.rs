@@ -3,7 +3,7 @@
 //! The `ToolRuntime` call path (issue #31) needs a concrete [`PermissionEngine`] so that a
 //! **real** model-issued tool call is actually gated (not just allowed by a test double).
 //! `RulesEngine` matches by exact tool name or the wildcard `"*"`, and among the matching rules
-//! **a `Deny` beats an `Allow`** — the one precedence relation observed on the reference
+//! **a `Deny` beats an `Allow`** — the one precedence relation observed in the captured contract
 //! (`docs/spec/perm/permission-model.md` §3.4, `perm/rule-precedence.json`). With no matching
 //! rule the default is [`Decision::Allow`].
 //!
@@ -56,8 +56,8 @@ impl PermissionEngine for RulesEngine {
     ///
     /// Matching is by exact tool name or the wildcard `"*"` (the scoped `Tool(pattern)` grammar
     /// is **not** reproduced — `docs/spec/perm/permission-model.md` §8). Among the matching rules,
-    /// **a `Deny` beats an `Allow`** — the one precedence relation observed on the reference
-    /// (§3.4, `perm/rule-precedence.json`). With no matching rule the default is
+    /// **a `Deny` beats an `Allow`** — the one precedence relation observed in the captured
+    /// contract (§3.4, `perm/rule-precedence.json`). With no matching rule the default is
     /// [`Decision::Allow`]. Ordering among same-kind rules, and where `Ask` sits, are **not**
     /// established (§8); first-declared wins there.
     async fn evaluate(&self, request: &PermissionRequest, _ctx: &PermissionContext) -> Decision {

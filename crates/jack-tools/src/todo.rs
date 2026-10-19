@@ -5,7 +5,7 @@
 //! The model-facing shape (name `TodoWrite`, `description`, `input_schema`) is the captured
 //! `tools` entry: `docs/spec/tools/tool-set.md` §2 and `conformance/fixtures/tools/tools.json`
 //! (authoritative). The description is embedded verbatim from that fixture
-//! (`descriptions/TodoWrite.txt`), so the definition Jack advertises matches the reference's.
+//! (`descriptions/TodoWrite.txt`), so the definition Jack advertises matches the pinned one.
 //!
 //! Schema: a single required `todos` array; each item is `{content, status, activeForm}` with
 //! `status ∈ {pending, in_progress, completed}` and `additionalProperties: false`.
@@ -30,7 +30,7 @@ use std::sync::Mutex;
 
 use crate::{Outcome, Tool, ToolContext};
 
-/// The reference description, verbatim from `conformance/fixtures/tools/tools.json`.
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json`.
 const DESCRIPTION: &str = include_str!("descriptions/TodoWrite.txt");
 
 /// One todo item, matching the pinned `TodoWrite.todos[]` item schema.

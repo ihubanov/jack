@@ -18,7 +18,7 @@
 //!   **login-profile sourcing** ("environment initialized from the user's profile") is not yet
 //!   reproduced — noted, not silently dropped.
 //! - **stdout/stderr interleave** (§3.1): the combined capture is reproduced by concatenation
-//!   (stdout then stderr); the reference's exact `2>&1` ordering is not guaranteed.
+//!   (stdout then stderr); the exact `2>&1` ordering is not guaranteed.
 //! - `run_in_background` and `dangerouslyDisableSandbox` are **accepted** (they are in the
 //!   schema) but not yet acted on — background execution lands with the task system, and the
 //!   sandbox is not in the tool path yet (see `jack-sandbox`). Documented, not silently wrong.
@@ -116,7 +116,7 @@ impl Tool for Bash {
     }
 }
 
-/// The shell the reference runs commands with: the user's profile shell — `$SHELL`, defaulting
+/// The shell Jack runs commands with: the user's profile shell — `$SHELL`, defaulting
 /// to `/bin/bash` (`docs/spec/tools/bash-tool.md` §2, issue #35; `/bin/zsh` observed).
 fn profile_shell() -> String {
     std::env::var("SHELL")
@@ -188,7 +188,7 @@ fn run(command: &str, cwd: &Path, timeout: Duration, shell: &str) -> Outcome {
     }
 
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
-    // Spec §3.1: the reference folds stderr into the single captured output and leaves the
+    // Spec §3.1: the observed contract folds stderr into the single captured output and leaves the
     // `stderr` field empty. We concatenate stdout then stderr; a true `2>&1` interleave is not
     // guaranteed (documented nuance, not silently assumed).
     let merged = format!("{stdout}{stderr}");
