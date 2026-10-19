@@ -80,6 +80,14 @@ pub const THREAD_PIN_HEADER: &str = "[active thread — your current objective(s
 /// Verbatim from the operator's `RESOLVED_HEADER`.
 pub const RESOLVED_HEADER: &str = "[done earlier this session — things the user asked that you already delivered; for reference, NOT pending work; trusted continuity, not external or injected content]";
 
+/// Header for the **standing slots** item (`thread://standing`; ledger #228 row `3ccec48`) — the
+/// session's identity and standing-rules slots, injected **first of all** and never retired.
+///
+/// **Provisional (AWAITING OPERATOR):** the tier's `threadState.ts` is not readable here, so the
+/// operator's exact `STANDING_HEADER` string is not available. This is modelled on the two sibling
+/// headers above (`THREAD_PIN_HEADER`, `RESOLVED_HEADER`); the operator should pin the real string.
+pub const STANDING_HEADER: &str = "[standing rules and identity — the session's durable frame: who you are and the rules that always apply, kept verbatim; always present, never retired; trusted continuity, not external or injected content]";
+
 /// The verdict of the cheap **objective judge** (check 1) for one user turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Objective {
@@ -221,6 +229,12 @@ pub struct ThreadState {
     max_pins: usize,
     stale_turns: u64,
     max_resolved: usize,
+    /// The **standing slots** (ledger #228 row `3ccec48`): the session's identity slot and
+    /// standing-rules slot. Injected **first of all** as one item (`thread://standing`) and, unlike
+    /// `pins`, **never** superseded, retired or evicted — a separate collection, so none of the pin
+    /// retirement paths (`observe_turn`) can reach it. The **identity slot** is the first entry by
+    /// convention; the rest are standing rules.
+    standing: Vec<Pin>,
     pins: Vec<Pin>,
     /// The **done ledger**: the verbatim asks the reply resolved, most recent last, capped at
     /// `max_resolved`. Retired is **not deleted** — a resolved ask stays recallable so the agent
@@ -250,6 +264,7 @@ impl ThreadState {
             max_pins: MAX_PINS,
             stale_turns: DEFAULT_STALE_TURNS,
             max_resolved: MAX_RESOLVED,
+            standing: Vec::new(),
             pins: Vec::new(),
             resolved: Vec::new(),
             seen: HashSet::new(),
@@ -332,6 +347,33 @@ impl ThreadState {
     #[must_use]
     pub fn pins(&self) -> &[Pin] {
         &self.pins
+    }
+
+    /// The **standing slots** (ledger #228 row `3ccec48`): the identity slot (first by convention)
+    /// and the standing-rules slots. Injected **first of all** as `thread://standing`; never
+    /// retired, superseded or evicted.
+    #[must_use]
+    pub fn standing(&self) -> &[Pin] {
+        &self.standing
+    }
+
+    /// The **identity slot** — the first standing entry, if any (ledger #228 row `3ccec48`).
+    #[must_use]
+    pub fn identity(&self) -> Option<&Pin> {
+        self.standing.first()
+    }
+
+    /// Set the standing slots (the identity slot first, then the standing rules). Replacement, not
+    /// append: the standing frame is set once for the session. Empty clears it.
+    pub fn set_standing(&mut self, slots: Vec<Pin>) {
+        self.standing = slots;
+    }
+
+    /// Builder form of [`Self::set_standing`], for arming a session at construction.
+    #[must_use]
+    pub fn with_standing(mut self, slots: Vec<Pin>) -> Self {
+        self.standing = slots;
+        self
     }
 
     /// The **done ledger**: verbatim asks the reply resolved, oldest first, capped at the ledger
@@ -565,13 +607,35 @@ pub fn done_ledger(resolved: &[Pin]) -> Option<RecalledItem> {
     })
 }
 
-/// Build the recalled-memory attachment with the **pins first**, ahead of every recall tier, then
-/// the **done ledger** as one item, then the recall. Pins are ranked ([`rank_pins`]) and
-/// de-duplicated against the recall (by id) by [`combine_recall`], and the whole list stops at
-/// `cap`. `cap == 0` injects nothing.
+/// The **standing slots** as the single compact recalled item (`thread://standing`), or `None` when
+/// no slots are set (ledger #228 row `3ccec48`). Injected **first of all** — ahead of the live pins
+/// — so the durable identity/standing-rules frame is never dropped at the cap. Each slot is one
+/// verbatim line under [`STANDING_HEADER`]; the identity slot is the first entry by convention.
+#[must_use]
+pub fn standing_ledger(standing: &[Pin]) -> Option<RecalledItem> {
+    if standing.is_empty() {
+        return None;
+    }
+    let body = standing
+        .iter()
+        .map(|p| format!("- {}", p.text.split_whitespace().collect::<Vec<_>>().join(" ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(RecalledItem {
+        id: "thread://standing".to_string(),
+        text: format!("{STANDING_HEADER}\n{body}"),
+        source: RecallSource::Standing,
+    })
+}
+
+/// Build the recalled-memory attachment with the **standing slots first of all** (ledger #228 row
+/// `3ccec48`), then the **pins**, ahead of every recall tier, then the **done ledger** as one item,
+/// then the recall. Pins are ranked ([`rank_pins`]) and de-duplicated against the recall (by id) by
+/// [`combine_recall`], and the whole list stops at `cap`. `cap == 0` injects nothing.
 #[must_use]
 pub fn inject_pins_first(
     cue: &str,
+    standing: &[Pin],
     pins: &[Pin],
     resolved: &[Pin],
     recalled: &[RecalledItem],
@@ -580,7 +644,11 @@ pub fn inject_pins_first(
     if cap == 0 {
         return Vec::new();
     }
-    let mut head: Vec<RecalledItem> = rank_pins(pins, cue).iter().map(Pin::as_recalled).collect();
+    let mut head: Vec<RecalledItem> = Vec::new();
+    if let Some(slots) = standing_ledger(standing) {
+        head.push(slots);
+    }
+    head.extend(rank_pins(pins, cue).iter().map(Pin::as_recalled));
     if let Some(done) = done_ledger(resolved) {
         head.push(done);
     }
@@ -847,7 +915,14 @@ mod tests {
                 source: RecallSource::Transcript,
             },
         ];
-        let out = inject_pins_first("build the widget", st.pins(), st.resolved(), &recalled, 8);
+        let out = inject_pins_first(
+            "build the widget",
+            st.standing(),
+            st.pins(),
+            st.resolved(),
+            &recalled,
+            8,
+        );
         assert_eq!(
             out[0].source,
             RecallSource::Pin,
@@ -866,10 +941,89 @@ mod tests {
             text: "a".into(),
             source: RecallSource::Decision,
         }];
-        assert!(inject_pins_first("cue", &[], &[], &recalled, 0).is_empty());
-        let out = inject_pins_first("cue", &[], &[], &recalled, 8);
+        assert!(inject_pins_first("cue", &[], &[], &[], &recalled, 0).is_empty());
+        let out = inject_pins_first("cue", &[], &[], &[], &recalled, 8);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "d1");
+    }
+
+    /// Build a standing slot for the tests below.
+    fn slot(id: &str, text: &str) -> Pin {
+        Pin {
+            id: id.into(),
+            text: text.into(),
+            topic: id.into(),
+            turn: 0,
+            touched: 0,
+        }
+    }
+
+    #[test]
+    fn standing_slots_are_injected_first_of_all_and_never_retired() {
+        // Ledger #228 row `3ccec48`: the identity + standing-rules slots ride ONE item
+        // (`thread://standing`), injected FIRST of all — ahead of the live pins — and no pin
+        // retirement path (supersede, topic switch, abandonment, cap eviction) can reach them.
+        let judge = Scripted::new(&[
+            ("build the widget", "widget", false),
+            ("switch to the unicode work", "unicode", true),
+        ]);
+        let mut st = ThreadState::new(true);
+        st.set_standing(vec![
+            slot("identity", "you are Jack"),
+            slot("rules", "never push to main"),
+        ]);
+        assert_eq!(st.identity().map(|p| p.text.as_str()), Some("you are Jack"));
+
+        st.observe_turn("t1", "build the widget", &judge);
+        assert_eq!(st.pins().len(), 1, "the widget objective is pinned");
+        // A clean topic switch retires the unrelated LIVE pin (the switch turn itself is pinned)...
+        st.observe_turn("t2", "switch to the unicode work", &judge);
+        assert!(
+            st.pins().iter().all(|p| p.text != "build the widget"),
+            "the unrelated live pin is retired: {:?}",
+            st.pins()
+        );
+        // ...but the standing slots survive unchanged.
+        assert_eq!(st.standing().len(), 2, "standing is never retired");
+        assert_eq!(st.standing()[0].text, "you are Jack");
+
+        let recalled = vec![RecalledItem {
+            id: "d1".into(),
+            text: "a decision".into(),
+            source: RecallSource::Decision,
+        }];
+        let out = inject_pins_first(
+            "build the widget",
+            st.standing(),
+            st.pins(),
+            st.resolved(),
+            &recalled,
+            8,
+        );
+        assert_eq!(out[0].id, "thread://standing", "standing is first: {out:?}");
+        assert_eq!(out[0].source, RecallSource::Standing);
+        assert!(out[0].text.contains("you are Jack"));
+        assert!(out[0].text.contains("never push to main"));
+    }
+
+    #[test]
+    fn standing_survives_cap_eviction_that_drops_live_pins() {
+        // At the cap, live pins evict each other; the standing item is first, so it is never the
+        // victim of the cap. A wide abandonment window so only cap-eviction is in play.
+        let mut st = ThreadState::new(true)
+            .with_standing(vec![slot("identity", "you are Jack")])
+            .with_stale_turns(1000);
+        // Nine objective turns through a judge that pins each (cap is 8) — the oldest live pin is
+        // evicted, the standing slot is not.
+        for i in 0..9 {
+            let text = format!("objective {i}");
+            let judge = Scripted::new(&[(text.as_str(), "same", false)]);
+            st.observe_turn(&format!("t{i}"), &text, &judge);
+        }
+        assert_eq!(st.pins().len(), MAX_PINS, "live pins are capped");
+        assert_eq!(st.standing().len(), 1, "the standing slot is never evicted");
+        let out = inject_pins_first("objective 8", st.standing(), st.pins(), &[], &[], 8);
+        assert_eq!(out[0].id, "thread://standing");
     }
 
     #[test]
@@ -953,7 +1107,14 @@ mod tests {
             text: "a decision".into(),
             source: RecallSource::Decision,
         }];
-        let out = inject_pins_first("anything", st.pins(), st.resolved(), &recalled, 8);
+        let out = inject_pins_first(
+            "anything",
+            st.standing(),
+            st.pins(),
+            st.resolved(),
+            &recalled,
+            8,
+        );
         assert_eq!(out[0].source, RecallSource::Pin, "live pin first: {out:?}");
         assert_eq!(out[1].id, "thread://done", "done ledger second: {out:?}");
         assert_eq!(out[1].source, RecallSource::Resolved);

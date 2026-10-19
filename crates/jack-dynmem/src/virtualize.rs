@@ -56,6 +56,11 @@ pub enum RecallSource {
     Decision,
     /// Tier A — a transcript slice (`vec://transcript`).
     Transcript,
+    /// The **active-thread tier's standing slots** (#221, ledger #228 row `3ccec48`) — the session's
+    /// identity and standing-rules slots. Injected **first of all**, ahead of the live pins, and
+    /// never superseded, retired or evicted: they are the durable frame the rest of the thread is
+    /// read against.
+    Standing,
     /// The **active-thread tier** (#221) — the user's own objective-defining turns, injected
     /// **first**, ahead of every recall tier, so the live thread is never diluted by stale memory.
     Pin,
