@@ -93,6 +93,79 @@ fn expand_pastes(text: &str, store: &HashMap<u32, String>) -> String {
     out
 }
 
+/// Handle the `/rewind [n]` slash command (#232): list the session's file-edit checkpoints, or
+/// restore the **code** to an earlier turn.
+///
+/// The store and the code-restore are **jack-tools'** (`SessionHistory`); this command is the CLI
+/// seam that makes them reachable interactively. The graphical picker is deliberately NOT wired
+/// here — the live TUI never diverts keys to a modal (the modal key-routing gap), so a picker would
+/// be unreachable; this command is the reachable form.
+///
+/// `cmd` is the text after the leading `/` (e.g. `"rewind 3"`). Returns **one line per entry**,
+/// because the renderer welds an embedded `\n` into a single row (the #186 defect), so a multi-line
+/// listing must be emitted as separate notices.
+///
+/// Restoring **writes the working tree**: each tracked file is rewritten to its content at `turn`
+/// and files created after it are deleted. The **conversation** half of a rewind is not in this
+/// slice (it is unimplemented across the workspace).
+fn rewind_lines(history: Option<&Arc<jack_tools::SessionHistory>>, cmd: &str) -> Vec<String> {
+    let Some(h) = history else {
+        return vec![
+            "/rewind — no file history for this session (the store did not open).".to_string(),
+        ];
+    };
+    let current = h.current_turn();
+    let no_checkpoints = || {
+        vec!["/rewind — no checkpoints yet (no turn has recorded a file edit).".to_string()]
+    };
+    match cmd.split_whitespace().nth(1) {
+        // No turn given: list the checkpoints.
+        None => {
+            if current == 0 {
+                return no_checkpoints();
+            }
+            let mut lines = vec![format!(
+                "/rewind — checkpoints (restore the code with `/rewind <n>`; valid 1..={current}):"
+            )];
+            for t in 1..=current {
+                let ck = h.checkpoint(t);
+                let mut line = format!("  turn {t} — {} tracked file(s)", ck.files.len());
+                if !ck.untracked.is_empty() {
+                    line.push_str(&format!(
+                        ", {} untracked (changed outside the edit tools — not restorable)",
+                        ck.untracked.len()
+                    ));
+                }
+                lines.push(line);
+            }
+            lines
+        }
+        // A turn given: restore the code to it.
+        Some(arg) => {
+            let t = match arg.parse::<u64>() {
+                Ok(t) => t,
+                Err(_) => return vec![format!("/rewind {arg} — not a turn number")],
+            };
+            if current == 0 {
+                return no_checkpoints();
+            }
+            if t == 0 || t > current {
+                return vec![format!(
+                    "/rewind {t} — no such checkpoint (valid 1..={current})"
+                )];
+            }
+            match h.restore(t) {
+                Ok(report) => vec![format!(
+                    "/rewind {t} — restored {} file(s); removed {} created after the turn",
+                    report.written.len(),
+                    report.removed.len()
+                )],
+                Err(err) => vec![format!("/rewind {t} — restore failed: {err}")],
+            }
+        }
+    }
+}
+
 /// Run `body` as a shell command in `cwd` — the `!`-prefix shell mode (T-42, spec §9.2),
 /// returning its combined stdout+stderr. Jack's **own** local execution: the model never sees the
 /// command or its output. A command that cannot be spawned (no `sh`, a bad cwd) is `Err`. A
@@ -697,6 +770,20 @@ pub async fn run_interactive(
                 // impersonate a command; `/help` and `/effort` are the operator's asks.
                 if let Some(cmd) = text.trim_start().strip_prefix('/') {
                     let word = cmd.split_whitespace().next().unwrap_or("");
+                    // #232: `/rewind` — list the session's file-edit checkpoints, or restore the
+                    // CODE to an earlier turn. Handled here (not in the `match` below) because it
+                    // can emit several lines, and the renderer builds one row per event — an
+                    // embedded `\n` would be welded into a single row (the #186 defect).
+                    if word == "rewind" {
+                        for line in rewind_lines(file_history.as_ref(), cmd) {
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Info,
+                                message: line,
+                            })
+                            .await;
+                        }
+                        continue;
+                    }
                     let reply = match word {
                         "quit" | "exit" => {
                             ui.emit(UiEvent::Notice {
@@ -711,7 +798,7 @@ pub async fn run_interactive(
                         // slash command is built yet" — was a lie the user could disprove in one
                         // keystroke. Name the implemented set AND the refusal the user will see.
                         "help" => Some(
-                            "/help — implemented: /help, /effort, /quit, /exit. Any other \
+                            "/help — implemented: /help, /effort, /rewind, /quit, /exit. Any other \
                              /word is refused by Jack (named unimplemented); it is never sent to \
                              the model."
                                 .to_string(),
@@ -1546,5 +1633,74 @@ impl ToolRunner for SessionRunner {
             return crate::turn::tool_output(mcp.call(input.clone(), &ctx).await);
         }
         crate::turn::tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh scratch dir, unique per test process so parallel tests do not collide.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-cli-rewind-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rewind_without_a_store_names_the_gap() {
+        let lines = rewind_lines(None, "rewind");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("no file history"), "{lines:?}");
+    }
+
+    #[test]
+    fn rewind_lists_no_checkpoints_before_any_turn() {
+        let dir = scratch("empty");
+        let h = Arc::new(jack_tools::SessionHistory::open(dir.clone()).unwrap());
+        // With no turn recorded, neither the listing nor a turn number has anything to act on.
+        assert!(rewind_lines(Some(&h), "rewind")[0].contains("no checkpoints"));
+        assert!(rewind_lines(Some(&h), "rewind 3")[0].contains("no checkpoints"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rewind_lists_a_checkpoint_then_restores_the_code_to_it() {
+        let dir = scratch("restore");
+        let h = Arc::new(jack_tools::SessionHistory::open(dir.clone()).unwrap());
+        let p = dir.join("a.rs");
+        std::fs::write(&p, b"original").unwrap();
+
+        // One turn edits the file (the tool snapshots the pre-edit bytes).
+        let t = h.begin_turn();
+        h.snapshot(&p, Some(b"original"));
+        std::fs::write(&p, b"edited").unwrap();
+        h.end_turn(t).unwrap();
+
+        let listed = rewind_lines(Some(&h), "rewind");
+        assert!(listed.iter().any(|l| l.contains("turn 1")), "{listed:?}");
+
+        // `<n>` restores the code to that turn's pre-edit bytes.
+        let out = rewind_lines(Some(&h), "rewind 1");
+        assert!(out[0].contains("restored 1 file(s)"), "{out:?}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"original");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rewind_rejects_a_non_numeric_and_an_out_of_range_turn() {
+        let dir = scratch("range");
+        let h = Arc::new(jack_tools::SessionHistory::open(dir.clone()).unwrap());
+        let p = dir.join("a.rs");
+        std::fs::write(&p, b"x").unwrap();
+        let t = h.begin_turn();
+        h.snapshot(&p, Some(b"x"));
+        h.end_turn(t).unwrap();
+
+        assert!(rewind_lines(Some(&h), "rewind soon")[0].contains("not a turn number"));
+        assert!(rewind_lines(Some(&h), "rewind 0")[0].contains("no such checkpoint"));
+        assert!(rewind_lines(Some(&h), "rewind 99")[0].contains("no such checkpoint"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
