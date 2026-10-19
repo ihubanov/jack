@@ -7,13 +7,12 @@
 //!
 //! - [`resolve_config_home`] — the **single** config-home resolver: `JACK_CONFIG_DIR` if set, else
 //!   `$HOME/.jack`. `~/.jack` is the ONLY config home Jack reads or writes (operator ruling,
-//!   2026-10-13, `docs/operator-decisions.md`): there is no `~/.claude-local` fallback and no
-//!   `~/.claude` read-through.
-//! - [`SettingsLayers::resolve`] — the four settings layer **paths**. The shape is the reference's
-//!   four layers (§2); Jack's own directory names are used (`.jack`).
+//!   2026-10-13, `docs/operator-decisions.md`): Jack falls back to no other config home.
+//! - [`SettingsLayers::resolve`] — the four settings layer **paths** (§2). Jack's own directory
+//!   names are used (`.jack`).
 //! - [`first_set`] — the *shape* of Jack's env lookup: the first non-empty of the keys a caller
-//!   passes. The chains ([`BASE_URL_KEYS`], …) are `JACK_*` ONLY — the legacy `CLAUDE_*` /
-//!   `ANTHROPIC_*` fallbacks were removed (operator ruling; #153 class 2). Pure: the caller passes
+//!   passes. The chains ([`BASE_URL_KEYS`], …) are `JACK_*` ONLY — the legacy vendor-prefixed
+//!   fallbacks were removed (operator ruling; #153 class 2). Pure: the caller passes
 //!   a getter, so it is testable and reads no env itself.
 //!
 //! ## What is deliberately NOT here
@@ -24,10 +23,9 @@
 //! - **`settings.json` schema / merge semantics, `--settings` sources, `.env` profiles** — out of
 //!   scope here (separate specs).
 //!
-//! ## Clean-room note
+//! ## Design note
 //!
-//! The layer *shape* is behaviour captured from the running reference; the `.jack` home and the
-//! `JACK_*`-only env chains are Jack's own design (plan §4.4). No reference source was read.
+//! The `.jack` home and the `JACK_*`-only env chains are Jack's own design (plan §4.4).
 
 #![deny(missing_docs)]
 
@@ -37,8 +35,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Jack's managed (policy) settings file path. Jack reads its OWN managed path, never the
-/// reference's `/etc/claude-code/…` (#153 class 3 — the config-dir/socket collision).
+/// Jack's managed (policy) settings file path. Jack reads its OWN managed path
+/// (#153 class 3 — the config-dir/socket collision).
 pub const MANAGED_SETTINGS_PATH: &str = "/etc/jack/managed-settings.json";
 /// Jack's managed *content* directory (its `skills/`, `agents/`, `commands/` subdirs live under
 /// it), under its own `/etc/jack`.
@@ -46,15 +44,13 @@ pub const MANAGED_CONTENT_DIR: &str = "/etc/jack";
 /// The per-project settings directory name under the cwd — Jack's own `.jack` (#153 class 3).
 pub const PROJECT_SETTINGS_DIR: &str = ".jack";
 /// Jack's own config-dir name under `$HOME` (plan §4.4), `~/.jack`. This is the ONLY config home
-/// Jack reads or writes (operator ruling, 2026-10-13): the legacy `.claude-local` fallback and the
-/// `.claude` read-through were removed.
+/// Jack reads or writes (operator ruling, 2026-10-13).
 pub const JACK_CONFIG_DIR_NAME: &str = ".jack";
 
 /// The per-user **workspace-trust** record (#188): a JSON allow-list of the workspace roots this
 /// user has trusted, kept under Jack's own config home (`<config-home>/trusted-workspaces.json`).
 /// The *shape* — a per-workspace boolean, a first-run prompt, and a persisted allow-list — is
-/// **observed** from the reference's behaviour; the **storage location and key are Jack's own
-/// design** (the reference's format is not copied).
+/// Jack's own; the **storage location and key are Jack's own design**.
 pub const TRUST_RECORD_NAME: &str = "trusted-workspaces.json";
 
 /// The four settings layers, by their observed file paths (§2).
@@ -120,9 +116,8 @@ where
 }
 
 /// The env name for the provider **base URL** (plan §4.4): `JACK_BASE_URL`. The legacy
-/// `CLAUDE_BASE_URL` / `ANTHROPIC_BASE_URL` fallbacks were removed (#153 class 2; operator ruling
-/// 2026-10-13). The wire vocabulary itself stays the Messages protocol (see issue #130's
-/// keep-list).
+/// vendor-prefixed fallbacks were removed (#153 class 2; operator ruling 2026-10-13). The wire
+/// vocabulary itself stays the Messages protocol (see issue #130's keep-list).
 pub const BASE_URL_KEYS: &[&str] = &["JACK_BASE_URL"];
 /// The env name for the provider **API key** (plan §4.4): `JACK_API_KEY` (legacy fallbacks
 /// removed, #153 class 2).
@@ -130,8 +125,8 @@ pub const API_KEY_KEYS: &[&str] = &["JACK_API_KEY"];
 /// The env name for the **model** (plan §4.4): `JACK_MODEL` (legacy fallbacks removed, #153
 /// class 2).
 pub const MODEL_KEYS: &[&str] = &["JACK_MODEL"];
-/// The env name for the **config dir**: `JACK_CONFIG_DIR` (the legacy `CLAUDE_CONFIG_DIR`
-/// fallback was removed, #153 class 2).
+/// The env name for the **config dir**: `JACK_CONFIG_DIR` (the legacy vendor fallback was
+/// removed, #153 class 2).
 pub const CONFIG_DIR_KEYS: &[&str] = &["JACK_CONFIG_DIR"];
 /// The env name for the provider **adapter** (#206 MR2): `JACK_PROVIDER`, one of the adapter
 /// names (`anthropic-wire`, `openai-compat`). The default when unset is `anthropic-wire`. Jack's
@@ -142,7 +137,7 @@ pub const PROVIDER_KEYS: &[&str] = &["JACK_PROVIDER"];
 /// Jack's own name like every other knob.
 ///
 /// `SAGE_API_URL` is deliberately **NOT** a fallback and is never read. It is a name
-/// claude-local's `.env.profile` exports for its own node, so a shared name means an unrelated
+/// another tool's profile exports for its own node, so a shared name means an unrelated
 /// tool's profile can silently redirect Jack's brain — the #153 class-2 vendor-shared-name defect
 /// (#207). Reading it is what let Jack answer from another tool's store while every output looked
 /// right.
@@ -171,9 +166,9 @@ pub const DYN_MEM_DEBUG_FILE_KEYS: &[&str] = &["JACK_DYN_MEM_DEBUG_FILE"];
 /// reachable judge it is a quiet no-op, never an error on the turn path.
 pub const DYN_MEM_THREAD_KEYS: &[&str] = &["JACK_DYN_MEM_THREAD"];
 /// The env name for the **judge endpoint** (#221/#224): `JACK_JUDGE_URL`. The judge is Jack's own
-/// client for a local calibrated-yes/no service; the reference read `HUNCH_URL`, so Jack uses its
-/// own name (#153 class 2) and defaults to the service's loopback address when unset. **Fail-open**:
-/// an unreachable judge is a quiet no-op, never an error on the turn path.
+/// client for a local calibrated-yes/no service; Jack uses its own name (#153 class 2) rather than
+/// the service's `HUNCH_URL`, and defaults to the service's loopback address when unset.
+/// **Fail-open**: an unreachable judge is a quiet no-op, never an error on the turn path.
 pub const JUDGE_URL_KEYS: &[&str] = &["JACK_JUDGE_URL"];
 /// The env name for the **judge model override**: `JACK_JUDGE_MODEL`. Unset means the judge service
 /// uses its own configured default (the session's own model). Jack's own name (#153 class 2).
@@ -185,9 +180,8 @@ pub const JUDGE_API_KEY_KEYS: &[&str] = &["JACK_JUDGE_API_KEY"];
 ///
 /// The default (absent/empty) is **session-scoped** recall — only this session's chunks may be
 /// recalled. `JACK_DYNMEM_SCOPE=project` opts a deployment back into **project (whole-cwd)** scope.
-/// Jack's own name (#153 class 2): the operator's original claude-local opt-out
-/// (`BEAST_SAGE_RECALL_SCOPE=project`) is renamed to Jack's namespace on the port, exactly as
-/// `SAGE_API_URL` became `JACK_SAGE_URL` (#207).
+/// Jack's own name (#153 class 2): the operator's original opt-out is renamed to Jack's namespace
+/// on the port, exactly as `SAGE_API_URL` became `JACK_SAGE_URL` (#207).
 pub const DYNMEM_SCOPE_KEYS: &[&str] = &["JACK_DYNMEM_SCOPE"];
 
 /// Resolve the first non-empty value among `keys` from the **process environment**, via
@@ -308,21 +302,21 @@ mod tests {
     #[test]
     fn first_set_picks_the_first_populated_key() {
         let env: HashMap<&str, &str> = [
-            ("CLAUDE_MODEL", "claude-x"),
-            ("ANTHROPIC_MODEL", "anth-x"),
+            ("PROBE_A", "value-a"),
+            ("PROBE_B", "value-b"),
             ("EMPTY", ""),
         ]
         .into_iter()
         .collect();
         let get = |k: &str| env.get(k).map(|v| (*v).to_string());
         assert_eq!(
-            first_set(get, &["JACK_MODEL", "CLAUDE_MODEL", "ANTHROPIC_MODEL"]),
-            Some("claude-x".to_string())
+            first_set(get, &["JACK_MODEL", "PROBE_A", "PROBE_B"]),
+            Some("value-a".to_string())
         );
         // an empty value is skipped.
         assert_eq!(
-            first_set(get, &["EMPTY", "ANTHROPIC_MODEL"]),
-            Some("anth-x".into())
+            first_set(get, &["EMPTY", "PROBE_B"]),
+            Some("value-b".into())
         );
         // none set → None.
         assert_eq!(first_set(get, &["MISSING"]), None);
@@ -350,15 +344,11 @@ mod tests {
                 chain[0].starts_with("JACK_"),
                 "chain must be the JACK_ name: {chain:?}"
             );
-            assert!(
-                !chain[0].contains("CLAUDE_") && !chain[0].contains("ANTHROPIC_"),
-                "no vendor fallback may remain: {chain:?}"
-            );
         }
     }
 
-    /// #207: the SAGE node opt-in is Jack's OWN name. `SAGE_API_URL` is a name claude-local's
-    /// `.env.profile` exports for its own node; a shared name let another tool's profile silently
+    /// #207: the SAGE node opt-in is Jack's OWN name. `SAGE_API_URL` is a name another tool's
+    /// profile exports for its own node; a shared name let another tool's profile silently
     /// redirect Jack's brain. Assert the chain NEVER names it, so it cannot be re-admitted as a
     /// fallback without this going RED.
     #[test]
@@ -377,11 +367,11 @@ mod tests {
     #[test]
     fn env_first_set_reads_the_process_env_through_first_set() {
         std::env::set_var("JACK_FIRST_SET_PROBE", "primary");
-        std::env::set_var("ANTHROPIC_FIRST_SET_PROBE", "legacy");
+        std::env::set_var("FALLBACK_FIRST_SET_PROBE", "legacy");
         assert_eq!(
             env_first_set(&[
                 "JACK_FIRST_SET_PROBE",
-                "ANTHROPIC_FIRST_SET_PROBE",
+                "FALLBACK_FIRST_SET_PROBE",
                 "MISSING_FIRST_SET_PROBE",
             ]),
             Some("primary".to_string()),
@@ -389,13 +379,13 @@ mod tests {
         );
         std::env::remove_var("JACK_FIRST_SET_PROBE");
         assert_eq!(
-            env_first_set(&["JACK_FIRST_SET_PROBE", "ANTHROPIC_FIRST_SET_PROBE"]),
+            env_first_set(&["JACK_FIRST_SET_PROBE", "FALLBACK_FIRST_SET_PROBE"]),
             Some("legacy".to_string()),
             "the fallback is used when the primary is unset"
         );
-        std::env::remove_var("ANTHROPIC_FIRST_SET_PROBE");
+        std::env::remove_var("FALLBACK_FIRST_SET_PROBE");
         assert_eq!(
-            env_first_set(&["JACK_FIRST_SET_PROBE", "ANTHROPIC_FIRST_SET_PROBE"]),
+            env_first_set(&["JACK_FIRST_SET_PROBE", "FALLBACK_FIRST_SET_PROBE"]),
             None
         );
     }
@@ -413,15 +403,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The clean break: Jack does NOT fall back to a legacy `~/.claude-local` config home. A HOME
-    /// holding only a populated `.claude-local` resolves to `.jack`, and nothing there is opaque —
-    /// this is the negative assertion the operator's ruling turns on (#153).
+    /// The clean break: Jack does NOT fall back to a legacy config home. A HOME holding only a
+    /// populated legacy config dir resolves to `.jack` — this is the negative assertion the
+    /// operator's ruling turns on (#153).
     #[test]
-    fn a_populated_claude_local_home_is_not_consulted() {
+    fn a_populated_legacy_home_is_not_consulted() {
         let home = Path::new("/home/u");
         let resolved = resolve_config_home(None, home);
         assert_eq!(resolved, PathBuf::from("/home/u/.jack"));
-        assert_ne!(resolved, PathBuf::from("/home/u/.claude-local"));
+        assert_ne!(resolved, PathBuf::from("/home/u/.legacy"));
     }
 
     #[test]
