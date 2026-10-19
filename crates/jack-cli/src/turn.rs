@@ -179,17 +179,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
     match prep.agent.run(messages).await {
         Ok(result) => {
-            if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
-                if let Err(err) = h.end_turn(turn) {
-                    eprintln!("error: file-history: {err}");
-                }
-                // A file changed outside the edit tools is not in the tracked set `end_turn`
-                // scans; flag the working tree's changes too so `/rewind` warns.
-                let external = crate::git::external_changes(&prep.cwd);
-                if let Err(err) = h.note_external(turn, external) {
-                    eprintln!("error: file-history: {err}");
-                }
-            }
+            // #232: persist the turn BEFORE the file-history scan. The external scan runs a
+            // synchronous `git` subprocess; keeping it off the session-write path means a slow or
+            // stalled scan can never prevent the reply from being recorded (a --continue/--resume
+            // would then reload the prompt but lose the reply). The scan stays best-effort.
             if let Some(session) = prep.session.as_mut() {
                 for message in &result.messages[initial_len..] {
                     if let Err(err) = session.record_message(message) {
@@ -200,6 +193,17 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 if let Err(err) = session.record_last_prompt(prompt) {
                     eprintln!("error: session: {err}");
                     return ExitCode::from(1);
+                }
+            }
+            if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
+                if let Err(err) = h.end_turn(turn) {
+                    eprintln!("error: file-history: {err}");
+                }
+                // A file changed outside the edit tools is not in the tracked set `end_turn`
+                // scans; flag the working tree's changes too so `/rewind` warns.
+                let external = crate::git::external_changes(&prep.cwd);
+                if let Err(err) = h.note_external(turn, external) {
+                    eprintln!("error: file-history: {err}");
                 }
             }
             // #193: a turn that produced ZERO content blocks is NOT a success. `verdict` names
@@ -403,17 +407,11 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
         match prep.agent.run(messages).await {
             Ok(result) => {
-                if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
-                    if let Err(err) = h.end_turn(turn) {
-                        eprintln!("error: file-history: {err}");
-                    }
-                    // A file changed outside the edit tools is not in the tracked set `end_turn`
-                    // scans; flag the working tree's changes too so `/rewind` warns.
-                    let external = crate::git::external_changes(&prep.cwd);
-                    if let Err(err) = h.note_external(turn, external) {
-                        eprintln!("error: file-history: {err}");
-                    }
-                }
+                // #232: persist the turn BEFORE the file-history scan. The external scan runs a
+                // synchronous `git` subprocess; keeping it off the session-write path means a slow
+                // or stalled scan can never prevent the reply from being recorded (a
+                // --continue/--resume would then reload the prompt but lose the reply). The scan
+                // stays best-effort.
                 if let Some(session) = prep.session.as_mut() {
                     for message in &result.messages[initial_len..] {
                         if let Err(err) = session.record_message(message) {
@@ -424,6 +422,17 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     if let Err(err) = session.record_last_prompt(&text) {
                         eprintln!("error: session: {err}");
                         return ExitCode::from(1);
+                    }
+                }
+                if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
+                    if let Err(err) = h.end_turn(turn) {
+                        eprintln!("error: file-history: {err}");
+                    }
+                    // A file changed outside the edit tools is not in the tracked set `end_turn`
+                    // scans; flag the working tree's changes too so `/rewind` warns.
+                    let external = crate::git::external_changes(&prep.cwd);
+                    if let Err(err) = h.note_external(turn, external) {
+                        eprintln!("error: file-history: {err}");
                     }
                 }
                 let final_text = final_text(&result.messages);
