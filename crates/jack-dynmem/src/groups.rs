@@ -191,7 +191,7 @@ pub fn render_groups(
         .copied()
         .filter(|h| h.id != active_id && cursor.suppression(&h.id) == 0)
         .collect();
-    others.sort_by(|a, b| b.turn.cmp(&a.turn));
+    others.sort_by_key(|a| std::cmp::Reverse(a.turn));
     let handles: Vec<String> = others
         .into_iter()
         .take(MAX_OBJECTIVES.saturating_sub(1))
