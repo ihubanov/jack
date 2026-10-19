@@ -9,7 +9,7 @@ live herdr panes; herdr **0.8.2** (socket protocol 20).
 > Clean-room. Established by **running** the observed CLI in a herdr pane and reading herdr's own
 > metadata for it, plus a socket probe of the observed CLI process — never from the observed CLI source
 > tree. `herdr`, `herdr-web`/`herdr-web-jack` are the *interoperating* projects (herdr-web is the
-> consumer), not the `claude-local` reference tree.
+> consumer), not the observed CLI's tree.
 
 ---
 

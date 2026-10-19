@@ -90,7 +90,7 @@ implemented", scoped to Jack's `crates/`. Rooted at **Jack's repo**. Its refusal
 
 ## 3. Ruling held: `code-explorer` is **NOT** bundled
 
-The server configured in claude-local today is a **third party's**, and this is the one that would do
+The server configured in the observed CLI today is a **third party's**, and this is the one that would do
 real damage. Three independent reasons, measured:
 
 | | |
@@ -152,7 +152,7 @@ The hard constraint is **what makes it safe to build our own**: its root is Jack
 
 The operator's premise — *"these are developed by us"* — was checked for **these three only**.
 **`ai-colleague` and the official marketplace have NOT been checked.** Before anyone assumes a
-claude-local plugin is ours, run the same three checks: (i) **repo owner** (`ihubanov/*` vs a third
+observed-CLI plugin is ours, run the same three checks: (i) **repo owner** (`ihubanov/*` vs a third
 party); (ii) **licence** — the `license` field **and** a `LICENSE` file present (a missing licence is
 an automatic **no**); (iii) **purpose** — does it serve the observed CLI's source? Any plugin failing (i)
 or (ii), or matching (iii), is **not** a bundle candidate.
@@ -177,5 +177,5 @@ or (ii), or matching (iii), is **not** a bundle candidate.
 - **Blocked on #155** — it does not decide how built-ins are discovered, installed or updated; that
   is #155's plugin milestone.
 - It does not re-open whether the captured reference corpus ships (`#106` / `#112`).
-- It says nothing about the *other* claude-local plugins beyond *"they need the same check"* (§5).
+- It says nothing about the *other* observed-CLI plugins beyond *"they need the same check"* (§5).
 - It does not restate #147's SAGE node lifecycle — only that SAGE is a **built-in**.

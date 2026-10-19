@@ -11,7 +11,7 @@ advertises the stream.
 
 > Clean-room reference material. The protocol is pinned from a **prose spec + captured wire
 > frames**, not from the observed CLI's source (which we did not read). `herdr-web` is a separate
-> project (the *consumer*), not the `claude-local` reference tree. Fixtures in
+> project (the *consumer*), not the observed CLI's tree. Fixtures in
 > `conformance/fixtures/herdr/`.
 
 ---
@@ -181,12 +181,12 @@ able to fall back to the terminal.
 
 ## 9. Not reproduced / open questions
 
-- **The observed CLI PRODUCER (claude-local serving the stream): NOT reproduced.** A reference run
+- **The observed CLI PRODUCER (the producer serving the stream): NOT reproduced.** A reference run
   with `HERDR_ENV=1 HERDR_PANE_ID=<pane> XDG_RUNTIME_DIR=/run/user/1000` created **no** socket
   under `herdr-agent-stream/` and emitted no stream/advertise lines; no live pane advertises
   `stream_proto`. So the running reference entrypoint does **not** implement the producer here.
   The protocol's wire behaviour is pinned from herdr-web's **reference implementation** + spec, and
-  the real frames captured from it — not from a real claude-local producer.
+  the real frames captured from it — not from a real observed-CLI producer.
 - **Discovery via `pane.get` against a live producer** — skipped (no advertising pane); the
   captured run used a direct `--sock` connection (`herdr/handshake.log` marks `a. discovery` as
   **skip**).
@@ -261,6 +261,6 @@ Advisory. The mock broadcasts `participants` when a **new `say` author** appears
 Nothing depends on it.
 
 > **Observation basis:** consumer source read (herdr-web-jack, a *separate* project — the
-> interoperating client, not the `claude-local` reference tree); mock-producer emit; the frame
+> interoperating client, not the observed CLI's tree); mock-producer emit; the frame
 > payloads in `herdr/agent-stream-frames.log`. The observed CLI itself serves none of this (§9).
 
