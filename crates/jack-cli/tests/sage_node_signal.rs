@@ -67,8 +67,8 @@ fn sentinel(dir: &Path) -> PathBuf {
 #[allow(clippy::zombie_processes)]
 fn spawn_attached(dir: &Path, node: &Path) -> (Child, u64) {
     // A readable agent key so the live HTTP transport is built (jack points SAGE_AGENT_KEY here).
-    // It MUST be exactly 32 bytes: `read_agent_seed` rejects any other length as a config error
-    // (`jack-beast/src/wire.rs:498`), which makes `SageSurface::for_session` build a `Broken`
+    // It MUST be exactly 32 bytes: `jack-sage`'s `read_agent_seed` rejects any other length as a
+    // config error, which makes `SageSurface::for_session` build a `Broken`
     // transport whose `backlog` errors WITHOUT dialing the node — jack then exits at once and
     // `detach_on_exit` tears the node down before the test can signal it. A 32-byte seed is all the
     // transport needs (`Ed25519KeyPair::from_seed_unchecked`); its value is irrelevant here.
