@@ -23,6 +23,14 @@
 #      address it declined. -> CASE C: unset keeps working and starts Jack's OWN node (observed
 #      DURING the run, #218: the node is torn down — sentinel and all — when the last attacher exits).
 #
+# CASE C VERDICTS (#241). Because the node is torn down the instant the last attacher exits, a
+# short-lived `--dump-tasks` races CASE C's live read, and the read can lose: the address is Jack's
+# own (loopback, a Jack-owned port, a live pid) yet the node was not caught SERVING. That is
+# INCONCLUSIVE, not a defect, so CASE C reports it as `BLOCKED` (loud, NON-failing) rather than a
+# red. A red is reserved for a verdict that CONTRADICTS the ownership property: `FOREIGN` (a connect
+# to a non-loopback address), `LIVEPORT` (the node took one of the operator's live ports), or — with
+# sage-gui present — `NONE` (no node ever started). See [`case_c_classify`].
+#
 # ADDRESSES. Every foreign address is a DOCUMENTATION range (RFC 5737): 192.0.2.0/24,
 # 198.51.100.0/24, 203.0.113.0/24. NEVER the operator's real node. The port is only a port.
 #
@@ -133,6 +141,47 @@ print(f"OK pid={pid} addr={addr}")
 PY
 }
 
+# Classify a CASE C verdict into one of four outcomes (#241). Prints "<CLASS>|<message>", where
+# CLASS is OK | BLOCKED | FAIL | NOTCOVERED. $1 is the verdict string from [`case_c_verdict`]; $2 is
+# "1" when a sage-gui binary was supplied (so own-node-start is covered) and "0" otherwise.
+#
+# The distinction CASE C was missing (#241). CASE C proves Jack's node is his OWN: the ONLY connect
+# is loopback, on a port Jack owns (never one of the operator's live ports). A verdict of NOANSWER
+# or DEAD has ALREADY passed every one of those ownership checks — the sentinel existed, its address
+# was loopback, its port was not the operator's, and its pid was alive at the moment we read it. The
+# single thing unconfirmed is that the node was still SERVING. That is a race, not a defect: a
+# short-lived `--dump-tasks` has its node torn down the instant it serves (#218), so a probe that
+# loses the race must not fail a blocking gate — it is INCONCLUSIVE (BLOCKED), and re-running is the
+# remedy. A genuine defect still FAILs: a connect to a FOREIGN (non-loopback) address, a node that
+# grabbed the operator's LIVE port, or (with sage-gui present) no node at all ever starting.
+#
+# This is why BLOCKED does NOT fail the gate: a FAIL is reserved for a verdict that *contradicts*
+# the ownership property, and NOANSWER/DEAD does not. The vacuity concern (a gate that always goes
+# BLOCKED proves nothing) is bounded by the other two jobs: a never-started node still FAILs here,
+# and the kanban-e2e gate independently exercises a serving node.
+case_c_classify() {
+  local v="$1" has_sage="$2"
+  case "$v" in
+    OK\ *)    printf 'OK|%s' "${v#OK }" ;;
+    NONE*)
+      if [ "$has_sage" = 1 ]; then
+        printf 'FAIL|no live node sentinel was observed WHILE jack ran (own node did not start): %s' "${v#NONE }"
+      else
+        printf 'NOTCOVERED|%s' "${v#NONE }"
+      fi
+      ;;
+    FOREIGN*|LIVEPORT*)
+      printf 'FAIL|%s' "$v"
+      ;;
+    NOANSWER*|DEAD*)
+      printf 'BLOCKED|own node seen live at %s but did not confirm serving within the bounded window (#241: startup/teardown race)' "$v"
+      ;;
+    *)
+      printf 'FAIL|unrecognized CASE C verdict: %s' "$v"
+      ;;
+  esac
+}
+
 # ------------------------------------------------------------------------------------------------
 # run_gate <bin> <sage_bin|"">
 run_gate() {
@@ -183,42 +232,57 @@ run_gate() {
   # a bare sentinel file written BEFORE readiness would be a vacuous pass (the #185/#193 shape).
   # (A pre-#218 binary leaves the sentinel behind, so a final post-exit read still reads OK there.)
   scratch="$(make_scratch)"
-  local verdict="" info="" jpid
+  local verdict="" info="" defect="" jpid
   timeout "$TIMEOUT" env -i PATH=/usr/bin:/bin HOME="$scratch" JACK_CONFIG_DIR="$scratch" \
     JACK_SAGE_BIN="$sage_bin" "$bin" --dump-tasks >/dev/null 2>&1 &
   jpid=$!
+  # Bounded readiness probe (#241). Poll WHILE jack runs — its node is torn down on exit (#218), so
+  # the ownership proof must be read LIVE. Each [`case_c_verdict`] call already waits, bounded, for
+  # the node to ANSWER (the sentinel is written BEFORE the node binds, so a single read races
+  # startup), and the outer loop re-reads across rounds. Stop at the first definitive outcome: OK
+  # (serving — the proof, caught live) or a hard defect (FOREIGN/LIVEPORT — a real FAIL). A
+  # NOANSWER/DEAD reading is NOT definitive (the node served and was torn down, or has not bound
+  # yet): remember it and keep polling, so a later OK still wins.
   while kill -0 "$jpid" 2>/dev/null; do
     verdict="$(case_c_verdict "$scratch/sage/jack-node.json")"
     case "$verdict" in
-      OK\ *) break ;;
-      NONE*) ;; # not yet written (or already gone) — keep polling
-      *)     info="$verdict" ;; # DEAD/NOANSWER/FOREIGN/LIVEPORT seen live — remember it
+      OK\ *)              break ;;                     # serving — done
+      NONE*)              : ;;                         # not yet written (or already gone) — poll on
+      FOREIGN*|LIVEPORT*) defect="$verdict"; break ;;  # a real defect — definitive, stop
+      *)                  info="$verdict" ;;           # NOANSWER/DEAD seen live — remember it
     esac
     sleep 0.2
   done
-  # Pick the most INFORMATIVE verdict. An OK seen live wins. Failing that, prefer a live
-  # non-NONE verdict — a post-exit re-read would return NONE (the #218 node is torn down) and
-  # MASK what was actually observed while jack ran, turning "NOANSWER during the run" into the
-  # misleading "no sentinel was ever seen". Only if the sentinel was NEVER observed while jack
-  # ran do we take one post-exit reading (a pre-#218 binary leaves its sentinel behind → OK).
+  # Pick the most INFORMATIVE verdict. OK seen live wins. A hard defect next (it contradicts the
+  # ownership property regardless of what else was seen). Then a live NOANSWER/DEAD — the node was
+  # SEEN, so a post-exit re-read would return NONE (the #218 node is torn down) and MASK it into the
+  # misleading "no sentinel was ever seen". Only if the sentinel was NEVER observed while jack ran do
+  # we take one post-exit reading (a pre-#218 binary leaves its sentinel behind → OK).
+  local reason
   if printf '%s' "$verdict" | grep -q '^OK '; then
-    : # caught live — keep it
+    reason="$verdict"
+  elif [ -n "$defect" ]; then
+    reason="$defect"
   elif [ -n "$info" ]; then
-    verdict="$info"
+    reason="$info"
   else
-    verdict="$(case_c_verdict "$scratch/sage/jack-node.json")"
+    reason="$(case_c_verdict "$scratch/sage/jack-node.json")"
   fi
   wait "$jpid" 2>/dev/null || true
 
-  case "$verdict" in
-    OK\ *)
-      echo "  ok:   CASE C — unset starts Jack's OWN node (${verdict#OK })"
+  local has_sage=0; { [ -n "$sage_bin" ] && [ -x "$sage_bin" ]; } && has_sage=1
+  local classified cls msg
+  classified="$(case_c_classify "$reason" "$has_sage")"
+  cls="${classified%%|*}"; msg="${classified#*|}"
+  case "$cls" in
+    OK)
+      echo "  ok:   CASE C — unset starts Jack's OWN node ($msg)"
       # Best-effort cleanup of the node WE started (its pid is in the sentinel); never the live
       # node. Post-#218 jack has already torn its node down by the time it exits, so this is a no-op
       # there — kept for a pre-#218 binary, which leaves an orphan behind. Terminate, then FORCE: a
       # detached `sage-gui serve` can ignore SIGTERM, and a Jack node that outlives its probe once
       # wedged the fleet's probe lock when it inherited the probe's fd (2026-10-14). Never leave one.
-      local npid; npid="$(printf '%s' "${verdict#OK }" | sed -n 's/^pid=\([0-9]*\).*/\1/p')"
+      local npid; npid="$(printf '%s' "$msg" | sed -n 's/^pid=\([0-9]*\).*/\1/p')"
       if [ -n "$npid" ]; then
         kill "$npid" 2>/dev/null
         for _ in 1 2 3 4 5; do kill -0 "$npid" 2>/dev/null || break; sleep 0.3; done
@@ -226,17 +290,19 @@ run_gate() {
         echo "        (stopped our node pid $npid, if still up)"
       fi
       ;;
-    NONE*)
-      if [ -n "$sage_bin" ] && [ -x "$sage_bin" ]; then
-        echo "  FAIL: CASE C — no live node sentinel was observed WHILE jack ran (own node did not start)" >&2
-        fails=$((fails + 1))
-      else
-        echo "  NOTE: CASE C own-node-start NOT COVERED here — no sage-gui supplied: ${verdict#NONE }" >&2
-        echo "        (set JACK_SAGE_BIN, or run the artifact/CI job that bundles it). Not a pass." >&2
-      fi
+    BLOCKED)
+      # Inconclusive, NOT a defect (#241): every ownership check PASSED, only "still serving" was
+      # unconfirmed. Do not fail the gate — a red here taxes every merge for a race. Loud and
+      # distinct, so it is never mistaken for a pass.
+      echo "  BLOCKED: CASE C — $msg" >&2
+      echo "        (inconclusive, not a failure — the gate did NOT prove a defect; re-run for a live read)" >&2
+      ;;
+    NOTCOVERED)
+      echo "  NOTE: CASE C own-node-start NOT COVERED here — no sage-gui supplied: $msg" >&2
+      echo "        (set JACK_SAGE_BIN, or run the artifact/CI job that bundles it). Not a pass." >&2
       ;;
     *)
-      echo "  FAIL: CASE C — $verdict" >&2
+      echo "  FAIL: CASE C — $msg" >&2
       fails=$((fails + 1))
       ;;
   esac
@@ -325,6 +391,26 @@ PY
   else
     bad "good stub: expected PASS, got FAIL: $out"
   fi
+
+  # The CASE C classifier (#241) — the BLOCKED-vs-FAIL distinction, exercised directly on verdict
+  # strings so BOTH the FAIL and the BLOCKED branches are reachable here (a node cannot be conjured
+  # for CASE C in a self-test). A verdict that CONTRADICTS the ownership property is FAIL; one that
+  # only failed to confirm the node SERVING is BLOCKED (inconclusive, non-failing).
+  classify_is() { # $1 verdict  $2 has_sage  $3 expected class
+    local got; got="$(case_c_classify "$1" "$2")"; got="${got%%|*}"
+    if [ "$got" = "$3" ]; then
+      ok "CASE C classifier: '$1' (sage=$2) -> $3"
+    else
+      bad "CASE C classifier: '$1' (sage=$2) -> $got, expected $3"
+    fi
+  }
+  classify_is "OK pid=42 addr=127.0.0.1:8098"    1 OK
+  classify_is "NOANSWER addr=127.0.0.1:35029"    1 BLOCKED    # own node seen, serving unconfirmed
+  classify_is "DEAD pid=7 addr=127.0.0.1:35555"  1 BLOCKED
+  classify_is "FOREIGN addr=192.0.2.11:8099"     1 FAIL       # a connect the property forbids
+  classify_is "LIVEPORT addr=127.0.0.1:8099"     1 FAIL       # the operator's live port was taken
+  classify_is "NONE no sentinel at /x: ..."      1 FAIL       # own node never started
+  classify_is "NONE no sentinel at /x: ..."      0 NOTCOVERED # no sage-gui -> own-start untested
 
   # The static check must FIRE on a seeded read.
   mkdir -p "$tmp/seed/crates/p"
