@@ -204,6 +204,10 @@ static FATAL_SIGNAL: AtomicI32 = AtomicI32::new(0);
 /// no-op (the guard also keeps a second watcher thread from being spawned).
 static SHUTDOWN_ARMED: AtomicBool = AtomicBool::new(false);
 
+/// The watcher thread [`install_shutdown_teardown`] started, kept so the process's own exit can
+/// block on it ([`await_signal_shutdown`]) instead of exiting out from under a teardown in progress.
+static SHUTDOWN_WATCHER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
 /// TEMPORARY #239 diagnostic. Remove before merge. Gated on `JACK239_DEBUG` so no shipped stderr.
 fn probe(msg: &str) {
     if std::env::var_os("JACK239_DEBUG").is_some() {
@@ -240,7 +244,7 @@ pub(crate) fn install_shutdown_teardown() {
             libc::signal(sig, record_fatal_signal as *const () as libc::sighandler_t);
         }
     }
-    std::thread::spawn(|| loop {
+    let watcher = std::thread::spawn(|| loop {
         let sig = FATAL_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
             probe(&format!("watcher saw signal {sig}"));
@@ -258,6 +262,31 @@ pub(crate) fn install_shutdown_teardown() {
         }
         std::thread::sleep(Duration::from_millis(50));
     });
+    if let Ok(mut slot) = SHUTDOWN_WATCHER.lock() {
+        *slot = Some(watcher);
+    }
+}
+
+/// #239: block this thread until the signal-watcher's teardown has FINISHED, so the process does not
+/// exit out from under it. A no-op when no terminating signal was recorded.
+///
+/// The watcher's teardown **kills the node**, and that kill is what resets the main thread's
+/// blocking SAGE call: the main thread then unblocks, reaches the end of `main`, and — absent this
+/// join — the process exits, tearing down every other thread **including the watcher, mid-teardown**.
+/// Observed as the #239 failure where the node was killed (the board read got ECONNRESET) yet the
+/// sentinel survived: `stop_locked` had signalled the node but had not yet reached
+/// `remove_file(sentinel)` when the process died. Joining here makes the process's exit WAIT for the
+/// teardown to complete; the watcher then re-raises the signal and the process dies of it, as
+/// intended. On a normal (unsignalled) exit the watcher loops forever waiting for a signal, so this
+/// returns immediately rather than blocking.
+pub(crate) fn await_signal_shutdown() {
+    if FATAL_SIGNAL.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let watcher = SHUTDOWN_WATCHER.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
 }
 
 // --- Process identity: pid AND start time, so a recycled pid is never mistaken for the original. ---

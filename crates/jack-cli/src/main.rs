@@ -717,6 +717,12 @@ async fn main() -> ExitCode {
     // `run`, so it fires on EVERY exit path (a `-p` turn, the interactive session, a refused
     // subcommand, a `--dump-*` surface that attached a node to read the board).
     sage_node::detach_on_exit();
+    // #239: if a terminating signal was recorded, a watcher thread is running the SAME teardown — and
+    // its teardown is what unblocks the SAGE call above, so this thread can reach here while the
+    // watcher is only PART-WAY through it. Returning now would exit the process out from under the
+    // watcher and lose the rest of the teardown (the #239 sentinel leak). Wait for it to finish; the
+    // watcher then re-raises the signal and the process dies of it.
+    sage_node::await_signal_shutdown();
     code
 }
 
