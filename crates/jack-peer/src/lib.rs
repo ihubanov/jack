@@ -1,7 +1,7 @@
 //! # jack-peer — the peer transport (wire-compatible unix-socket messaging)
 //!
-//! Issue #85 (M6). Jack's sessions speak the **same** unix-domain-socket wire as current
-//! `claude-local`, byte-for-byte, so a Jack session and a real reference session can message
+//! Issue #85 (M6). Jack's sessions speak the **same** unix-domain-socket wire as the upstream
+//! peer tool, byte-for-byte, so a Jack session and an upstream session can message
 //! each other (the M6 gate, #82).
 //!
 //! ## What this reproduces (observed)
@@ -44,8 +44,8 @@ pub use inbox::PeerInbox;
 pub use registry::{list_peers, render_list, Peer, RegistryEntry};
 
 /// The per-uid directory Jack binds its peer sockets under: `/tmp/jack-<uid>`. The socket is
-/// `<dir>/<pid>.sock`. Jack's own namespace (#153 class 3) — it does NOT share the reference
-/// tool's `/tmp/claude-local-<uid>`, so peer discovery cannot cross between the two.
+/// `<dir>/<pid>.sock`. Jack's own namespace (#153 class 3) — it does NOT share the upstream
+/// tool's own per-uid socket directory, so peer discovery cannot cross between the two.
 #[must_use]
 pub fn default_socket_dir(uid: u32) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/tmp/jack-{uid}"))
@@ -76,19 +76,14 @@ mod tests {
                 };
                 PeerInbox::handle_stream(stream, &on_message).unwrap();
             });
-            let reply = send_message(
-                &addr,
-                "peerA-zz",
-                "HELLO-E2E",
-                "uds:/tmp/claude-local-1000/1.sock",
-            )
-            .unwrap();
+            let reply =
+                send_message(&addr, "peerA-zz", "HELLO-E2E", "uds:/tmp/jack-1000/1.sock").unwrap();
             assert!(reply.is_delivered(), "got {reply:?}");
         });
 
         assert_eq!(
             rx.recv().unwrap(),
-            Frame::message("peerA-zz", "HELLO-E2E", "uds:/tmp/claude-local-1000/1.sock")
+            Frame::message("peerA-zz", "HELLO-E2E", "uds:/tmp/jack-1000/1.sock")
         );
     }
 }

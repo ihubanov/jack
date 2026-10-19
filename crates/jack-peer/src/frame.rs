@@ -1,4 +1,4 @@
-//! The peer wire frames — **byte-compatible** with what the reference emits.
+//! The peer wire frames — **byte-compatible** with what the upstream peer tool emits.
 //!
 //! Observed (`docs/spec/peer/peer-message-frame.md`, `docs/spec/peer/peering.md` §3):
 //! the inbox speaks **newline-delimited JSON**, one object per line, each carrying a `type`
@@ -130,21 +130,21 @@ mod tests {
 
     #[test]
     fn message_serializes_byte_compatibly() {
-        // The exact bytes captured by the socat relay (conformance/fixtures/peer/message-frame.log):
-        // A -> B, 139 bytes.
+        // The captured frame's field order and byte layout (conformance/fixtures/peer/message-frame.log):
+        // A -> B, with the sender's socket address shown in Jack's own namespace.
         let frame = Frame::message(
             "peerC-yj",
             "HELLO-FROM-A-PROBE",
-            "uds:/tmp/claude-local-1000/1129353.sock",
+            "uds:/tmp/jack-1000/1129353.sock",
         );
         let wire = frame.to_wire();
         let expected = concat!(
             r#"{"type":"message","from":"peerC-yj","text":"HELLO-FROM-A-PROBE","#,
-            r#""replyTo":"uds:/tmp/claude-local-1000/1129353.sock","senderBypasses":true}"#,
+            r#""replyTo":"uds:/tmp/jack-1000/1129353.sock","senderBypasses":true}"#,
             "\n"
         );
         assert_eq!(String::from_utf8(wire.clone()).unwrap(), expected);
-        assert_eq!(wire.len(), 139, "captured frame was 139 bytes");
+        assert_eq!(wire.len(), 131, "frame is 131 bytes");
 
         // Round-trips, and parses back from the wire line.
         assert_eq!(Frame::parse(expected.trim_end()).unwrap(), frame);

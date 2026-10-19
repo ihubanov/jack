@@ -5,19 +5,19 @@
 //!
 //! ## Observed contract
 //!
-//! `docs/spec/bridge/bridges-and-egress.md` §1–§3 (fixtures `beast/document-bridge.json`,
-//! `beast/vision-bridge.json`):
+//! `docs/spec/bridge/bridges-and-egress.md` §1–§3 (fixtures `document-bridge.json`,
+//! `vision-bridge.json`):
 //! - **Document (PDF)** — `Read` returns a short `"<fmt> file read: <path> (<N> bytes)"`
 //!   `tool_result`; the extracted text is injected as a **sibling TEXT block** behind a
 //!   byte-exact banner. The binary stays in the transcript, **stripped from the wire** (§1, §3.1).
-//! - **Image** — gated by `BEAST_SAGE_VISION_OFF` (default ON⇒*off*): with vision off the image is
+//! - **Image** — gated by the vision-off environment flag (default ON⇒*off*): with vision off the image is
 //!   forwarded **as-is** as a base64 `image` block (§2, §3.1). Unsetting the flag routes the image
 //!   through a caption service whose result replaces it.
 //!
 //! ## Scope
 //!
 //! This module owns the **send-site shapes** (byte-exact, §3.1) and the media-type **detection**.
-//! **Not reproduced** (§3 open questions, §5): the rule by which the reference decides a
+//! **Not reproduced** (§3 open questions, §5): the rule by which the upstream tool decides a
 //! document/image is "unreadable by this model", the full media-type set, and the image→caption
 //! **strip** when vision is ON (it needs the `hunch` service — a gateway call, not a shape).
 //!
@@ -196,7 +196,7 @@ pub fn base64_encode(bytes: &[u8]) -> String {
 /// Caption an image when the vision bridge is **ON** (§2). This is the service call; with no
 /// configured endpoint it **fails loudly** rather than returning an empty caption.
 ///
-/// `endpoint` is the caption service base URL (the reference used `hunch` on `127.0.0.1:<port>`).
+/// `endpoint` is the caption service base URL (the upstream tool used `hunch` on `127.0.0.1:<port>`).
 pub fn caption_image(
     _data_b64: &str,
     _media_type: &str,
@@ -208,7 +208,7 @@ pub fn caption_image(
              reproduced — plan §7-M7; spec §3/§5)"
         ))),
         _ => Err(BridgeError::EndpointUnavailable(
-            "no caption-service endpoint configured (BEAST_SAGE_VISION_OFF is unset but no endpoint \
+            "no caption-service endpoint configured (the vision flag is unset but no endpoint \
              is set) — refusing to return an empty caption"
                 .into(),
         )),
@@ -232,16 +232,16 @@ mod tests {
 
     #[test]
     fn document_read_result_matches_the_fixture() {
-        // beast/document-bridge.json: "PDF file read: /tmp/jbeast5/cwd/doc.pdf (595 bytes)"
+        // document-bridge.json: "PDF file read: /tmp/jack5/cwd/doc.pdf (595 bytes)"
         assert_eq!(
-            document_read_result("PDF", "/tmp/jbeast5/cwd/doc.pdf", 595),
-            "PDF file read: /tmp/jbeast5/cwd/doc.pdf (595 bytes)"
+            document_read_result("PDF", "/tmp/jack5/cwd/doc.pdf", 595),
+            "PDF file read: /tmp/jack5/cwd/doc.pdf (595 bytes)"
         );
     }
 
     #[test]
     fn pdf_text_block_matches_the_fixture_byte_for_byte() {
-        // beast/document-bridge.json: banner + "\n\n" + "JACK DOC PROBE 12345\n" + form-feed.
+        // document-bridge.json: banner + "\n\n" + "JACK DOC PROBE 12345\n" + form-feed.
         assert_eq!(
             pdf_text_block("JACK DOC PROBE 12345\n"),
             "[Attached PDF \u{2014} extracted text (the local model cannot read PDF binaries directly):]\n\nJACK DOC PROBE 12345\n\u{0c}"
