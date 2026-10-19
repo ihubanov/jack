@@ -1123,6 +1123,47 @@ mod egress_tests {
     /// The requests a scripted test server recorded.
     type Seen = Arc<Mutex<Vec<String>>>;
 
+    /// Read one whole request — the headers up to the blank line plus exactly `Content-Length`
+    /// bytes of body. The client writes the head and the body as separate `write_all` calls, so a
+    /// single `read()` can return the head alone; closing then would leave the body unread in the
+    /// socket's receive queue, and the kernel answers with an RST that the client's `read_to_end`
+    /// surfaces as `Connection reset by peer` instead of the canned response.
+    fn read_full_request(sock: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut want: Option<usize> = None;
+        loop {
+            match sock.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+            if want.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    // `\r\n\r\n` is past every header, so the length is already in `buf`.
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    want = Some(pos + 4 + len);
+                }
+            }
+            if let Some(total) = want {
+                if buf.len() >= total {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
     /// A server that serves each canned response in turn, one per connection, recording the raw
     /// request it saw. Returns the endpoint URL and the recorded requests.
     fn serve_scripted(responses: Vec<String>) -> (String, Seen) {
@@ -1131,16 +1172,13 @@ mod egress_tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         std::thread::spawn(move || {
-            use std::io::{Read, Write};
+            use std::io::Write;
             for response in responses {
                 let Ok((mut sock, _)) = listener.accept() else {
                     break;
                 };
-                let mut buf = [0u8; 8192];
-                let n = sock.read(&mut buf).unwrap_or(0);
-                sink.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let request = read_full_request(&mut sock);
+                sink.lock().unwrap().push(request);
                 let _ = sock.write_all(response.as_bytes());
                 let _ = sock.flush();
             }
