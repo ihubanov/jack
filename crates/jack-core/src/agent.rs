@@ -501,6 +501,16 @@ pub struct Agent {
     /// the user's store. Shares the recall source's memory, so a chunk written this session is
     /// recallable in the same process.
     sink: Option<crate::dynmem::DynmemStore>,
+    /// #221: the **active-thread tier** — the per-thread pin set that anchors the user's own
+    /// objective turns, injected FIRST into the recalled-memory attachment ahead of recall. `None`
+    /// until [`Self::with_thread_tier`] arms it. Interior-mutable because the tier updates on
+    /// `&self`. Main-thread only (invariant 1): a sub-agent never pins its task prompt as the
+    /// user's objective.
+    thread_state: Option<Arc<Mutex<jack_dynmem::ThreadState>>>,
+    /// #221: the judge the tier consults (check 1 pins an objective turn, check 2 supersedes
+    /// completed pins). `None`, or an unreachable judge, is fail-open — the tier is a quiet no-op,
+    /// never an error on the turn path.
+    thread_judge: Option<Arc<dyn jack_dynmem::ThreadJudge + Send + Sync>>,
 }
 
 impl Agent {
@@ -516,6 +526,8 @@ impl Agent {
             recall: None,
             fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
             sink: None,
+            thread_state: None,
+            thread_judge: None,
         }
     }
 
@@ -546,6 +558,24 @@ impl Agent {
     pub fn with_dynmem_store(mut self, store: crate::dynmem::DynmemStore) -> Self {
         self.recall = Some(store.recall_deps(self.recall_scope()));
         self.sink = Some(store);
+        self
+    }
+
+    /// Arm the **active-thread tier** (#221): the per-thread pin set that pins the user's own
+    /// objective turns **verbatim** and injects them FIRST into the recalled-memory attachment,
+    /// ahead of recall.
+    ///
+    /// The tier is main-thread only (invariant 1) and fully fail-open: an unreachable judge (or no
+    /// judge at all) is a quiet no-op — nothing pinned, nothing retired, never an error on the turn
+    /// path. The state updates at the turn seam ([`Self::record_tier`]) and is read during request
+    /// assembly ([`Self::request_messages`]), so a pin written this turn is injected on the next.
+    pub fn with_thread_tier(
+        mut self,
+        state: jack_dynmem::ThreadState,
+        judge: Option<Arc<dyn jack_dynmem::ThreadJudge + Send + Sync>>,
+    ) -> Self {
+        self.thread_state = Some(Arc::new(Mutex::new(state)));
+        self.thread_judge = judge;
         self
     }
 
@@ -681,6 +711,9 @@ impl Agent {
             // the cache holds the last text-bearing user turn (the user's prompt) even on turns that
             // did not fold. It is the fold's fallback cue.
             self.record_cue(&messages);
+            // #221 end-of-iteration seam: judge the user's objective turn and update the pin set, so
+            // the NEXT request's attachment anchors it (main thread only, fully fail-open).
+            self.record_tier(&messages);
 
             let calls = tool_calls(&turn.blocks);
             if !calls.is_empty() {
@@ -796,12 +829,30 @@ impl Agent {
             None
         } else {
             let deps: &dyn jack_dynmem::RecallDeps = &**recall;
-            let items =
-                jack_dynmem::recall_for_request(&cue, deps, jack_dynmem::RecallOptions::default());
-            if items.is_empty() {
+            let opts = jack_dynmem::RecallOptions::default();
+            let recalled = jack_dynmem::recall_for_request(&cue, deps, opts);
+            // #221: the active-thread tier injects the user's pinned objectives FIRST, ahead of
+            // recall, so the attachment anchors the live ask. With no tier armed `merged` is exactly
+            // the store recall; with one, pins and the done-ledger are prepended (strictly
+            // additive — they can never remove a recall hit, and a de-dupe by id keeps both tiers
+            // from doubling an item).
+            let merged = match self.thread_state.as_ref() {
+                Some(state) => {
+                    let st = state.lock().expect("thread tier poisoned");
+                    jack_dynmem::inject_pins_first(
+                        &cue,
+                        st.pins(),
+                        st.resolved(),
+                        &recalled,
+                        opts.cap,
+                    )
+                }
+                None => recalled,
+            };
+            if merged.is_empty() {
                 None
             } else {
-                Some(attachment_message(&items))
+                Some(attachment_message(&merged))
             }
         };
         match jack_dynmem::fold_history(
@@ -835,6 +886,55 @@ impl Agent {
         };
         let mut cache = self.fold_cache.lock().expect("dynmem fold cache poisoned");
         let _ = jack_dynmem::resolve_cue(messages, &thread, &mut cache);
+    }
+
+    /// #221 end-of-iteration seam: judge the user's objective turn and update the pin set, so the
+    /// NEXT request's attachment anchors it. A main-thread-only, **fail-open** no-op — no tier
+    /// armed, no judge, a sub-agent thread (invariant 1), no text-bearing user turn, or an
+    /// already-judged turn all return without touching the pins.
+    ///
+    /// The tier is judged **at most once per turn** (the state's own seen-set is the guard), so the
+    /// `turn` counter that drives abandonment advances once per user turn, not once per round.
+    ///
+    /// The update is **fire-and-forget off the turn path** (the #221 contract): the live judge
+    /// `block_on`s its own runtime, which would panic inside the session's async runtime, so the
+    /// work runs on a dedicated OS thread. jack-core is runtime-agnostic (no `tokio` in its
+    /// dependencies), so the primitive is [`std::thread`], not `spawn_blocking`.
+    fn record_tier(&self, messages: &[Message]) {
+        let Some(state) = self.thread_state.clone() else {
+            return;
+        };
+        let Some(judge) = self.thread_judge.clone() else {
+            return;
+        };
+        let Some(thread) = self.main_thread() else {
+            return;
+        };
+        // The objective candidate is the last TEXT-bearing user turn (the user's own ask) — the
+        // same turn the cue resolves from, so a trailing tool-result (text-less) turn is skipped.
+        let Some((index, text)) = messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.is_user_turn() && !m.user_text().is_empty())
+            .map(|(i, m)| (i, m.user_text().into_owned()))
+        else {
+            return;
+        };
+        let session = thread.session_id().to_string();
+        let turn_id = format!("{session}:u{index}");
+        // Cheap pre-check so a turn already judged never spawns a thread. The state re-checks under
+        // its lock in `observe_turn`, which is the authoritative guard against double-judging.
+        if state.lock().expect("thread tier poisoned").seen(&turn_id) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("jack-thread-tier".to_string())
+            .spawn(move || {
+                let mut st = state.lock().expect("thread tier poisoned");
+                let _ = st.observe_turn(&turn_id, &text, judge.as_ref());
+                jack_dynmem::log_pins(None, &session, "main", st.pins());
+            });
     }
 
     /// #220 slice 3 (#235): persist the live transcript into the dynmem store, **tagged with the
@@ -1902,6 +2002,186 @@ mod tests {
         assert!(
             history_tokens(&last.messages) > jack_dynmem::DEFAULT_BUDGET,
             "the sub-agent's history is past the budget, so 'no fold' is the guard, not a small history"
+        );
+    }
+
+    /// A scripted active-thread judge: check 1 always reads the turn as objective-defining (a pin),
+    /// check 2 never supersedes. Used to drive the tier without a model.
+    struct ObjectiveJudge;
+    impl jack_dynmem::ThreadJudge for ObjectiveJudge {
+        fn defines_objective(&self, turn_text: &str) -> Option<jack_dynmem::Objective> {
+            jack_dynmem::objective_from_verdict(1.0, 0.0, turn_text)
+        }
+        fn supersedes(
+            &self,
+            _turn_text: &str,
+            _existing: &[jack_dynmem::Pin],
+        ) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+    }
+
+    /// The tier's READ side, wired into request assembly (#221): a pinned objective is injected in
+    /// the recalled-memory attachment **FIRST, ahead of the store recall**. This is the acceptance
+    /// the merged tier library never met on the live path — before this wiring `request_messages`
+    /// built the attachment from `recall_for_request(cue, deps, opts)` with no pins at all.
+    #[tokio::test]
+    async fn the_active_thread_tier_injects_pins_first_ahead_of_recall() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem, ThreadState};
+
+        struct FixedRecall;
+        impl RecallDeps for FixedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                _query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                vec![RecalledItem {
+                    id: "m1".into(),
+                    text: "THE RECALLED MEMORY".into(),
+                    source: RecallSource::Transcript,
+                }]
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        // Seed one pin through the tier's own judge path (the read side is what this test exercises).
+        let mut state = ThreadState::new(true);
+        state.observe_turn("sess-221:u1", "add the export filter", &ObjectiveJudge);
+
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-221".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(FixedRecall))
+        .with_thread_tier(state, Some(Arc::new(jack_dynmem::UnreachableJudge)));
+
+        // A history past the fold budget whose LAST text-bearing user turn is the cue.
+        let mut history: Vec<Message> = Vec::new();
+        for i in 0..40u32 {
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: format!("assistant {i} ").repeat(200),
+                }],
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("user {i} ").repeat(200),
+                }],
+            });
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "add the export filter".into(),
+            }],
+        });
+
+        let out = agent.request_messages(&history);
+        assert!(
+            out.len() < history.len(),
+            "the fold must engage on a past-budget history (got {} of {})",
+            out.len(),
+            history.len()
+        );
+        let attachment = match &out[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("the fold prefix must be a text attachment, got {other:?}"),
+        };
+        let pin_at = attachment
+            .find("add the export filter")
+            .expect("the pinned objective must be injected into the attachment");
+        let recall_at = attachment
+            .find("THE RECALLED MEMORY")
+            .expect("the store recall must still be injected");
+        assert!(
+            pin_at < recall_at,
+            "pins must be injected FIRST, ahead of recall (pin@{pin_at}, recall@{recall_at})"
+        );
+    }
+
+    /// The tier's WRITE side (`record_tier`, the end-of-iteration seam): it judges the objective
+    /// turn and pins it — **off the turn path**, on a dedicated thread (the live judge `block_on`s
+    /// its own runtime and must not run inside the session's).
+    #[tokio::test]
+    async fn record_tier_pins_the_objective_turn_off_the_turn_path() {
+        use jack_dynmem::ThreadState;
+
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-t2".into()),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier(ThreadState::new(true), Some(Arc::new(ObjectiveJudge)));
+
+        agent.record_tier(&[Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "rename the crate".into(),
+            }],
+        }]);
+
+        let state = agent.thread_state.clone().expect("tier armed");
+        for _ in 0..200 {
+            if !state.lock().unwrap().pins().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pins = state.lock().unwrap().pins().to_vec();
+        assert_eq!(pins.len(), 1, "the objective turn must be pinned");
+        assert_eq!(pins[0].text, "rename the crate", "the pin is VERBATIM");
+    }
+
+    /// Invariant 1 on the tier: a **sub-agent** thread (a session id AND an agent id) never pins its
+    /// task prompt as the user's objective — `record_tier` refuses a non-main thread by construction.
+    #[tokio::test]
+    async fn a_subagent_thread_never_pins_an_objective() {
+        use jack_dynmem::ThreadState;
+
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-sub".into()),
+                agent_id: Some("agent-9".into()),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier(ThreadState::new(true), Some(Arc::new(ObjectiveJudge)));
+
+        agent.record_tier(&[Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "sub-agent task prompt".into(),
+            }],
+        }]);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            agent
+                .thread_state
+                .clone()
+                .expect("tier armed")
+                .lock()
+                .unwrap()
+                .pins()
+                .is_empty(),
+            "invariant 1: a sub-agent must never pin its task prompt as the user's objective"
         );
     }
 
