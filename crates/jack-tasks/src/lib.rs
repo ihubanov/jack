@@ -17,7 +17,7 @@
 //!
 //! ## Clean-room note
 //!
-//! The reference's on-disk `tasks/<id>/{.lock,.highwatermark}` shape was observed (spec
+//! The upstream tool's on-disk `tasks/<id>/{.lock,.highwatermark}` shape was observed (spec
 //! `docs/spec/core/task-board.md`) but is **deliberately not reproduced**: reproducing it would be
 //! exactly the second store the ruling forbids. What is kept is the *surface* — a board accounting
 //! view. The observed shape and the reason it is not reproduced are recorded in the spec.
