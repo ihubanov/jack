@@ -183,6 +183,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                 if let Err(err) = h.end_turn(turn) {
                     eprintln!("error: file-history: {err}");
                 }
+                // A file changed outside the edit tools is not in the tracked set `end_turn`
+                // scans; flag the working tree's changes too so `/rewind` warns.
+                let external = crate::git::external_changes(&prep.cwd);
+                if let Err(err) = h.note_external(turn, external) {
+                    eprintln!("error: file-history: {err}");
+                }
             }
             if let Some(session) = prep.session.as_mut() {
                 for message in &result.messages[initial_len..] {
@@ -399,6 +405,12 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             Ok(result) => {
                 if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
                     if let Err(err) = h.end_turn(turn) {
+                        eprintln!("error: file-history: {err}");
+                    }
+                    // A file changed outside the edit tools is not in the tracked set `end_turn`
+                    // scans; flag the working tree's changes too so `/rewind` warns.
+                    let external = crate::git::external_changes(&prep.cwd);
+                    if let Err(err) = h.note_external(turn, external) {
                         eprintln!("error: file-history: {err}");
                     }
                 }

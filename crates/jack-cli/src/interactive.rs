@@ -844,7 +844,15 @@ pub async fn run_interactive(
                 // #232: close the file-edit turn — scan the tracked files for changes the edit
                 // tools did not make (a shell `sed`, `git checkout`) and flag them untracked.
                 if let Some(h) = file_history.as_ref() {
-                    if let Err(err) = h.end_turn(h.current_turn()) {
+                    let turn = h.current_turn();
+                    if let Err(err) = h.end_turn(turn) {
+                        eprintln!("error: file-history: {err}");
+                    }
+                    // A file changed outside the edit tools — one Jack never snapshotted — is not in
+                    // the tracked set, so `end_turn` cannot see it. Flag the working tree's changes
+                    // too, so `/rewind` warns rather than clobbering them.
+                    let external = crate::git::external_changes(&cwd);
+                    if let Err(err) = h.note_external(turn, external) {
                         eprintln!("error: file-history: {err}");
                     }
                 }

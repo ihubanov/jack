@@ -49,6 +49,10 @@ mod skills;
 // Session facts — the resolved per-session values the conditional prompt sections render from
 // (P-12/14/15/16/17/18), and the ONE composer shared by the live turn and `--dump-system-prompt`.
 mod session_facts;
+// Read-only git queries for the #232 external-change scan (`/rewind` must not clobber a file changed
+// outside the edit tools). Compiled with the turn it serves.
+#[cfg(any(feature = "tui", feature = "live-transport"))]
+mod git;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
