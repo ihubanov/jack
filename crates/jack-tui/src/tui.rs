@@ -161,6 +161,17 @@ pub struct TuiUi<B: Backend> {
     terminal: Mutex<Terminal<B>>,
     /// The scrollback transcript, as styled ratatui lines.
     transcript: Mutex<Vec<Line<'static>>>,
+    /// Bumped on every transcript mutation (append / in-place re-render). Paired with the pane
+    /// width it keys [`TuiUi::line_heights`], so the wrapped-height cache is rebuilt only when the
+    /// content or the width actually changed (T-20/T-22).
+    transcript_version: Mutex<u64>,
+    /// `transcript_version` + pane width that [`TuiUi::line_heights`] was computed against. A
+    /// mismatch (an edit, a resize) triggers a rebuild, so the heights never go stale.
+    heights_key: Mutex<(u64, u16)>,
+    /// The wrapped height (in terminal rows) of each transcript line at `heights_key`'s width.
+    /// Lets [`TuiUi::draw`] build and measure only the lines inside the viewport instead of
+    /// re-wrapping the whole history every frame (T-20/T-22).
+    line_heights: Mutex<Vec<u16>>,
     /// The status line (turn / stop reason, for now).
     status: Mutex<String>,
     /// The active turn, if one is in flight (#12, T-09/T-32): `(turn_id, live metrics)`. `None`
@@ -261,6 +272,9 @@ impl<B: Backend> TuiUi<B> {
         let ui = Self {
             terminal: Mutex::new(terminal),
             transcript: Mutex::new(Vec::new()),
+            transcript_version: Mutex::new(0),
+            heights_key: Mutex::new((0, 0)),
+            line_heights: Mutex::new(Vec::new()),
             status: Mutex::new(String::new()),
             working: Mutex::new(None),
             turn_started: Mutex::new(None),
@@ -832,11 +846,18 @@ impl<B: Backend> TuiUi<B> {
             .lock()
             .unwrap()
             .push(Line::from(line.into()));
+        self.bump_transcript();
     }
 
     /// Append a styled line.
     fn push_styled(&self, spans: Vec<Span<'static>>) {
         self.transcript.lock().unwrap().push(Line::from(spans));
+        self.bump_transcript();
+    }
+
+    /// Invalidate the wrapped-height cache after a transcript edit (T-20/T-22).
+    fn bump_transcript(&self) {
+        *self.transcript_version.lock().unwrap() += 1;
     }
 
     /// Re-render the current assistant message into the transcript **in place** (#189), attributed
@@ -877,6 +898,8 @@ impl<B: Backend> TuiUi<B> {
             t.truncate(start);
         }
         t.extend(lines);
+        drop(t);
+        self.bump_transcript();
     }
 
     /// Seal the current assistant message block (#189). Any line that is **not** part of the
@@ -969,6 +992,28 @@ impl<B: Backend> TuiUi<B> {
         any
     }
 
+    /// The per-line wrapped heights at `width`, rebuilt only when the transcript (its version) or
+    /// the pane width changed (T-20/T-22). A frame that arrives with no content change — a spinner
+    /// tick, a keystroke redraw — recomputes nothing, so the redraw cost no longer tracks the
+    /// conversation length.
+    fn heights(&self, width: u16) -> Vec<u16> {
+        let width = width.max(1);
+        let version = *self.transcript_version.lock().unwrap();
+        if *self.heights_key.lock().unwrap() == (version, width) {
+            return self.line_heights.lock().unwrap().clone();
+        }
+        // Rebuild outside any nested lock (each guard is released before the next is taken).
+        let transcript = self.transcript.lock().unwrap();
+        let mut heights: Vec<u16> = Vec::with_capacity(transcript.len());
+        for line in transcript.iter() {
+            heights.push(wrapped_height(line, width));
+        }
+        drop(transcript);
+        *self.line_heights.lock().unwrap() = heights.clone();
+        *self.heights_key.lock().unwrap() = (version, width);
+        heights
+    }
+
     /// Redraw the frame: transcript pane (`Min(1)`) above a one-line status bar, with the
     /// pending permission dialog (#75) drawn as a centered overlay when one is open.
     fn draw(&self) {
@@ -1040,20 +1085,23 @@ impl<B: Backend> TuiUi<B> {
             // boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
             let body_block = Block::default().borders(Borders::TOP).title("jack");
             let inner = body_block.inner(chunks[1]);
-            let body = Paragraph::new(transcript).wrap(Wrap { trim: false });
-            // Auto-scroll to the newest content (#186). The pane is a fixed height with no manual
-            // scrollback, so a top-anchored paragraph silently *clips* everything past the bottom:
-            // the third turn of a real session ended mid-sentence and the tool call, its result and
-            // the final answer were all drawn below the fold — indistinguishable from a hang. Anchor
-            // the view to the tail instead, using the paragraph's own wrapped line count (the exact
-            // measure the renderer uses) so the last row of the turn is always on screen.
-            let lines = body.line_count(inner.width.max(1));
-            // Anchor to the tail, then let a wheel scroll BACK from it (#200): `scroll_back` is how
-            // many lines up from the newest content the view sits.
-            let tail = lines.saturating_sub(inner.height as usize);
-            let back = *self.scroll_back.lock().unwrap() as usize;
-            let offset = tail.saturating_sub(back) as u16;
-            f.render_widget(body.scroll((offset, 0)).block(body_block), chunks[1]);
+            // Auto-scroll to the newest content (#186), measured through the **cached** per-line
+            // wrapped heights (T-20/T-22) rather than by re-wrapping the whole history every frame.
+            // The pane is a fixed height; a top-anchored paragraph silently *clips* everything past
+            // the bottom, so the view is tail-anchored, then a wheel scrolls BACK from it (#200):
+            // `scroll_back` is how many rows up from the newest content the view sits. Only the
+            // logical lines the viewport actually shows are handed to the paragraph, and the
+            // measured prefix before them becomes the paragraph's own scroll offset, so the frame is
+            // byte-for-byte the same as wrapping everything — for a slice whose size is the pane,
+            // not the conversation.
+            let back = *self.scroll_back.lock().unwrap();
+            let heights = self.heights(inner.width);
+            let (start, end, inner_scroll) = viewport_window(&heights, inner.height, back);
+            let end = end.min(transcript.len());
+            let start = start.min(end);
+            let window: Vec<Line<'static>> = transcript[start..end].to_vec();
+            let body = Paragraph::new(window).wrap(Wrap { trim: false });
+            f.render_widget(body.scroll((inner_scroll, 0)).block(body_block), chunks[1]);
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
             // and skips blank cells, so a plain ASCII space after `❯` is never emitted (the row
@@ -1338,6 +1386,59 @@ fn tool_args_summary(name: &str, input: &Value) -> String {
         Value::Null => String::new(),
         other => compact(other),
     }
+}
+
+/// The wrapped height (in terminal rows) of one transcript line at `width` (T-20/T-22). Uses the
+/// same `Paragraph::wrap`/`line_count` measure the renderer draws with, at the same pane width, so
+/// the cached total matches the wrapped rows the paragraph would occupy. Always at least 1: an
+/// empty line still occupies a row.
+fn wrapped_height(line: &Line<'static>, width: u16) -> u16 {
+    let rows = Paragraph::new(line.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1));
+    rows.max(1) as u16
+}
+
+/// The logical-line slice the viewport shows, plus the wrapped-row scroll to apply inside it
+/// (T-20/T-22). `heights[i]` is the wrapped height of transcript line `i`, `view` the pane height
+/// in rows, `back` how many rows up from the tail the view sits. Returns `(start, end, scroll)`:
+/// render `transcript[start..end]` and scroll it by `scroll` rows.
+///
+/// This is the windowed form of the old `whole-transcript` computation (`tail = total - view;
+/// offset = tail - back`) — the returned slice begins exactly at the line containing wrapped row
+/// `offset`, and `scroll` is how far into that line the view starts, so the drawn frame is the
+/// same, built from O(viewport) lines instead of O(history).
+fn viewport_window(heights: &[u16], view: u16, back: u16) -> (usize, usize, u16) {
+    let view = view as usize;
+    if view == 0 || heights.is_empty() {
+        return (0, 0, 0);
+    }
+    let total: usize = heights.iter().map(|h| *h as usize).sum();
+    let tail = total.saturating_sub(view);
+    let offset = tail.saturating_sub(back as usize);
+    let mut cum = 0usize; // wrapped rows before line `idx`
+    let mut start = heights.len();
+    let mut start_cum = 0usize;
+    let mut end = heights.len();
+    for (idx, h) in heights.iter().enumerate() {
+        let h = *h as usize;
+        if start == heights.len() && cum + h > offset {
+            start = idx;
+            start_cum = cum;
+        }
+        if start != heights.len() {
+            end = idx + 1;
+            if cum + h >= offset + view {
+                break;
+            }
+        }
+        cum += h;
+    }
+    if start == heights.len() {
+        // `offset` is at or past the end (e.g. an empty-ish transcript): nothing to show.
+        return (heights.len(), heights.len(), 0);
+    }
+    (start, end, (offset - start_cum) as u16)
 }
 
 /// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
@@ -2630,6 +2731,62 @@ mod tests {
         assert!(
             !text.contains("MARK_00"),
             "the view did not scroll — it is still top-anchored (#186):\n{text}"
+        );
+    }
+
+    // --- T-20/T-22: the transcript is rendered through a viewport window ------------------------
+
+    /// With no scroll-back the window is exactly the tail: the last `view` rows.
+    #[test]
+    fn viewport_window_defaults_to_the_tail() {
+        let heights = [1u16; 30];
+        assert_eq!(viewport_window(&heights, 10, 0), (20, 30, 0));
+    }
+
+    /// A scroll-back of `back` rows slides the window up by that many rows.
+    #[test]
+    fn viewport_window_honours_the_scroll_back() {
+        let heights = [1u16; 30];
+        // total 30, tail = 20, offset = 20 - 5 = 15; 10 rows shown → lines 15..25.
+        assert_eq!(viewport_window(&heights, 10, 5), (15, 25, 0));
+    }
+
+    /// The slice handed to the paragraph is bounded by the viewport, not the history (T-20): a
+    /// ten-thousand-line transcript still yields a `view`-sized window.
+    #[test]
+    fn viewport_window_is_bounded_by_the_viewport_not_the_history() {
+        let heights = [1u16; 10_000];
+        let (start, end, scroll) = viewport_window(&heights, 20, 0);
+        assert_eq!(scroll, 0);
+        assert_eq!(end - start, 20, "the window must not grow with the history");
+        assert_eq!(start, 9_980);
+    }
+
+    /// A multi-row (word-wrapped) line is not cut in the middle of the window: the slice begins at
+    /// the line **containing** the target row, and the row offset inside it becomes the scroll.
+    #[test]
+    fn viewport_window_accounts_for_multi_row_lines() {
+        // rows: line0 = 0..5, line1 = 5..10. view 3 of 10 rows → offset 7, inside line1.
+        assert_eq!(viewport_window(&[5, 5], 3, 0), (1, 2, 2));
+        // A view landing exactly on a line boundary starts at that line with no inner scroll.
+        assert_eq!(viewport_window(&[3, 3, 3], 3, 0), (2, 3, 0));
+    }
+
+    /// Degenerate inputs are empty windows, never a panic.
+    #[test]
+    fn viewport_window_handles_empty_inputs() {
+        assert_eq!(viewport_window(&[], 10, 0), (0, 0, 0));
+        assert_eq!(viewport_window(&[1, 1, 1], 0, 0), (0, 0, 0));
+    }
+
+    /// An empty transcript line still occupies a row; a long line wraps to more at a narrow width.
+    #[test]
+    fn wrapped_height_counts_rows_at_the_pane_width() {
+        assert_eq!(wrapped_height(&Line::from(""), 40), 1);
+        assert_eq!(wrapped_height(&Line::from("short"), 40), 1);
+        assert!(
+            wrapped_height(&Line::from("x".repeat(200)), 40) > 1,
+            "a 200-column line must wrap to more than one row at width 40"
         );
     }
 
