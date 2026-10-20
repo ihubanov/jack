@@ -21,6 +21,7 @@
 //! diff body. This is the TUI *presentation* of an already-observed shape; the exact colors/layout
 //! are Jack's, pending #72.
 
+use crate::highlight::Kind;
 use crate::permission_dialog::PermissionDialog;
 use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
 use crate::status::{Row, TurnMetrics};
@@ -863,7 +864,7 @@ impl<B: Backend> TuiUi<B> {
             return;
         }
         let start = *self.assistant_start.lock().unwrap();
-        let mut lines = render_markdown(message);
+        let mut lines = render_markdown(message, &self.theme.lock().unwrap());
         if lines.is_empty() {
             return;
         }
@@ -1347,22 +1348,20 @@ fn tool_args_summary(name: &str, input: &Value) -> String {
 /// Clean-room: this renderer is Jack's own. The *shape* it targets — a table drawn as aligned
 /// columns with borders — was established from an observed side-by-side run (the operator's),
 /// never from source; the exact glyphs are Jack's choice.
-fn render_markdown(text: &str) -> Vec<Line<'static>> {
+fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         // A fenced code block (#189): a ``` opener … a ``` (or EOF) closer. Checked BEFORE the
         // table rule, because a fence body may itself contain `|` rows. The fence markers are
-        // dropped; the body is drawn indented and dim (no frame glyph — #173).
+        // dropped; the body is drawn indented (no frame glyph — #173) and, when the fence names a
+        // language, **syntax-highlighted against the theme** (T-30, `fence_language`/`code_line`).
         if is_fence(lines[i]) {
+            let lang = fence_language(lines[i]);
             i += 1; // the opening fence
             while i < lines.len() && !is_fence(lines[i]) {
-                let body = format!("{CODE_INDENT}{}", lines[i]);
-                out.push(Line::from(Span::styled(
-                    body,
-                    Style::default().fg(Color::Yellow),
-                )));
+                out.push(code_line(&lang, lines[i], theme));
                 i += 1;
             }
             i += 1; // the closing fence, or one past EOF when unterminated
@@ -1454,6 +1453,42 @@ fn list_item(line: &str) -> Option<&str> {
 /// line (``` or ```rust). A `~~~` fence is not recognised; GFM allows both but Jack renders ```` only.
 fn is_fence(line: &str) -> bool {
     line.trim_start().starts_with("```")
+}
+
+/// The info word after a fenced block's opening ``` (`"```rust"` → `"rust"`), lower-cased, or the
+/// empty string for a bare fence. Only the first word is used (```` ```rust,ignore ```` → `rust`).
+fn fence_language(line: &str) -> String {
+    line.trim_start()
+        .trim_start_matches('`')
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// One body line of a fenced code block (**T-30**): the indent, then the line split into
+/// [`crate::highlight::Kind`] runs, each mapped to a theme token (`theme.resolve`). A fence with
+/// **no** language keeps the pre-T-30 rendering — the whole body, indented, in one plain colour —
+/// since there is no info word to key the highlighter off.
+fn code_line(lang: &str, line: &str, theme: &Theme) -> Line<'static> {
+    if lang.is_empty() {
+        let body = format!("{CODE_INDENT}{line}");
+        return Line::from(Span::styled(body, Style::default().fg(Color::Yellow)));
+    }
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(CODE_INDENT.to_string())];
+    for (kind, text) in crate::highlight::tokens(lang, line) {
+        let style = match kind {
+            Kind::Comment => Style::default().fg(theme.resolve(Token::CodeComment)),
+            Kind::String => Style::default().fg(theme.resolve(Token::CodeString)),
+            Kind::Keyword => Style::default().fg(theme.resolve(Token::CodeKeyword)),
+            Kind::Number => Style::default().fg(theme.resolve(Token::CodeNumber)),
+            // Ordinary code keeps the one plain colour the fence body used before T-30.
+            Kind::Default => Style::default().fg(Color::Yellow),
+        };
+        spans.push(Span::styled(text.to_string(), style));
+    }
+    Line::from(spans)
 }
 
 /// A numbered-list item: its number and body (`"3. do it"` → `("3", "do it")`). Requires a `.`
@@ -1924,7 +1959,7 @@ mod tests {
     /// §6.1 markdown: a heading is bold **and** underlined (both emphasis modifiers).
     #[test]
     fn markdown_headings_are_bold_and_underlined() {
-        let lines = render_markdown("## Title");
+        let lines = render_markdown("## Title", &Theme::dark());
         assert_eq!(lines[0].spans[0].content.to_string(), "Title");
         assert_eq!(
             lines[0].spans[0].style.add_modifier,
@@ -2791,6 +2826,40 @@ mod tests {
             text.lines().any(|l| l.contains("  CODE_ONE_ZZZ")),
             "the code body must be indented (#189):\n{text}"
         );
+    }
+
+    /// **T-30:** a fenced body's keyword and number are coloured from the **active theme** — the
+    /// same source under two themes yields each theme's own colour, so re-hueing code is a theme
+    /// edit and never a renderer change.
+    #[test]
+    fn a_fenced_code_body_is_highlighted_against_the_active_theme() {
+        let text = "```rust\nlet x = 1; // c\n```";
+        let dark = render_markdown(text, &Theme::dark());
+        let body = dark.first().expect("a code body line");
+        let kw = body
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "let")
+            .expect("a `let` keyword span");
+        assert_eq!(kw.style.fg, Some(Theme::dark().resolve(Token::CodeKeyword)));
+        assert!(
+            body.spans.iter().any(|s| s.content.as_ref() == "1"),
+            "the numeric literal is present"
+        );
+
+        // A theme that re-hues the keyword token changes the span — no renderer edit.
+        let custom = Theme::new(
+            "t",
+            &[(Token::CodeKeyword, crate::theme::Rgb::new(1, 2, 3))],
+        );
+        let alt = render_markdown(text, &custom);
+        let kw2 = alt[0]
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "let")
+            .expect("a `let` keyword span");
+        assert_eq!(kw2.style.fg, Some(custom.resolve(Token::CodeKeyword)));
+        assert_ne!(kw.style.fg, kw2.style.fg, "the active theme drives the hue");
     }
 
     /// #189: an ordered-list item keeps its own number, distinct from a bullet.
