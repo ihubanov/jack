@@ -433,16 +433,22 @@ pub async fn run_interactive(
     // #247: the policy engine, wrapped so a `Decision::Ask` escalates to the open TUI instead of
     // failing closed. The ask channel is serviced by the driver loop below (`ask_rx`).
     let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<AskRequest>();
-    let policy: Arc<dyn PermissionEngine> = Arc::new(crate::turn::engine_from_env(
-        skip_permissions,
-        allowed_tools,
-    ));
+    // #255: the engine carries the launch's permission mode. The LIVE bypass (`shift+tab`, T-40)
+    // stays a separate OUTER toggle, so the inner engine is built with the requested NON-bypass
+    // mode — a bypass mode there would make the live toggle inert (both sides allow-all).
+    let base_mode = permission_mode
+        .and_then(jack_core::PermissionMode::parse)
+        .filter(|mode| *mode != jack_core::PermissionMode::BypassPermissions)
+        .unwrap_or(jack_core::PermissionMode::Default);
+    let policy: Arc<dyn PermissionEngine> =
+        Arc::new(crate::turn::engine_from_env(base_mode, allowed_tools));
     // T-40: the session's LIVE permission mode, shared between the permission engine (read on
     // every `evaluate`) and the key reader (`shift+tab` flips it). The initial value reflects
-    // `--permission-mode bypassPermissions`. The gated engine is OUTERMOST so a bypass short-circuits
-    // to allow-all BEFORE any ask escalation — the most permissive mode never prompts.
+    // `--permission-mode bypassPermissions` (or `--no-guardrails`). The gated engine is OUTERMOST
+    // so a bypass short-circuits to allow-all BEFORE any ask escalation — the most permissive mode
+    // never prompts.
     let bypass = Arc::new(std::sync::atomic::AtomicBool::new(
-        permission_mode == Some("bypassPermissions"),
+        skip_permissions || permission_mode == Some("bypassPermissions"),
     ));
     // T-41: the one-time confirmation state. Entering the most permissive mode asks ONCE per
     // session; a confirmed opt-in is remembered here so later `shift+tab` presses step straight into
@@ -630,10 +636,8 @@ pub async fn run_interactive(
     emit_messages(&*ui, &history, 0).await;
 
     // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
-    // (#76). Enforcement of the interactive ask/block semantics is #75's; every observed mode
-    // allows a safe command (spec `docs/spec/perm/permission-model.md` §1), so no mode-specific
-    // engine is wired here yet.
-    let _ = permission_mode;
+    // (#76). #255 wires it into the engine (`base_mode`, above) so the mode is a behavioural
+    // control, not just a label.
 
     // 4. Read keys on a blocking thread; submit on `Enter`. The driver picks them up below. Each
     //    edit echoes the composer through the shared renderer so the user sees what they type.

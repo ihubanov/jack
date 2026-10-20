@@ -17,8 +17,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
 use jack_core::{
-    Agent, AgentConfig, NotificationChannel, RunResult, SendMessageRunner, TeammateBus, ToolOutput,
-    ToolRunner, TurnOutcome, TurnVerdict, DEFAULT_SENDER, DEFAULT_TEAM,
+    Agent, AgentConfig, NotificationChannel, PermissionMode, RunResult, SendMessageRunner,
+    TeammateBus, ToolOutput, ToolRunner, TurnOutcome, TurnVerdict, DEFAULT_SENDER, DEFAULT_TEAM,
 };
 use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
@@ -132,6 +132,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         system,
         system_append,
         plan,
+        permission_mode,
         skip_permissions,
         add_dir,
         allowed_tools,
@@ -147,6 +148,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         model,
         mcp_config,
         plan,
+        permission_mode,
         skip_permissions,
         add_dir,
         system,
@@ -285,6 +287,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         model,
         mcp_config,
         plan,
+        permission_mode,
         skip_permissions,
         add_dir,
         system,
@@ -530,6 +533,7 @@ async fn prepare(
     model: Option<&str>,
     mcp_config: Option<&str>,
     plan: &SessionPlan,
+    permission_mode: Option<&str>,
     skip_permissions: bool,
     add_dir: &[PathBuf],
     system: Option<&str>,
@@ -582,8 +586,12 @@ async fn prepare(
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
     let mut tools: Vec<ToolDefinition> = crate::surface::advertised_tool_definitions(&set);
-    let engine: Arc<dyn PermissionEngine> =
-        Arc::new(engine_from_env(skip_permissions, allowed_tools));
+    // #255: the launch's permission mode is the behavioural control — resolved from
+    // `--permission-mode` (reconciled with `--no-guardrails`) and carried into the engine.
+    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(
+        resolve_mode(permission_mode, skip_permissions),
+        allowed_tools,
+    ));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
@@ -1204,28 +1212,32 @@ impl ToolRunner for PermittedRunner {
     }
 }
 
-/// The permission engine for this run — a [`RulesEngine`] whose deny rules come from the
-/// `JACK_PERM_DENY` environment variable: a comma-separated list of tool names, e.g.
-/// `JACK_PERM_DENY=Bash,Write`. Each name becomes a `Deny` rule (first match wins); when the
-/// variable is unset or empty the engine is allow-all — the permissive M1 posture.
+/// The permission engine for this run — a [`ModeEngine`] that carries the launch's
+/// [`PermissionMode`] and wraps a [`RulesEngine`] built from the environment.
 ///
-/// A denied tool is refused by the runtime **before** it runs
-/// (`docs/spec/perm/permission-model.md`): the call surfaces as a `tool_result` with
-/// `is_error: true`, and the tool never executes.
+/// The wrapped ruleset's deny rules come from `JACK_PERM_DENY` (a comma-separated list of tool
+/// names, e.g. `JACK_PERM_DENY=Bash,Write`); each name becomes a `Deny` rule. A denied tool is
+/// refused by the runtime **before** it runs (`docs/spec/perm/permission-model.md`): the call
+/// surfaces as a `tool_result` with `is_error: true`, and the tool never executes.
 ///
-/// `skip_permissions` (Jack's own `--no-guardrails`, §3) short-circuits to allow-all.
+/// `mode` is the launch's effective permission mode, already reconciled with `--no-guardrails`
+/// (see [`resolve_mode`]). **This is the behavioural control** (#255): the mode governs the
+/// default verdict for a tool that **no explicit rule names**, and `bypassPermissions` makes the
+/// engine allow-all. The earlier signature took a bare `skip_permissions` bool, which could only
+/// express allow-all-vs-not; the mode is the richer carrier.
 ///
 /// `allowed_tools` is the `--allowed-tools` / `--allowedTools` **pre-approval** list (#164): each
 /// named tool becomes an `Allow` rule. It is NOT a whitelist — a tool that is not named keeps the
-/// engine's default (`Allow`), so nothing is removed (matching the observed reference). With the
-/// default engine already allow-all this is a no-op in effect; it is recorded as a rule so the
-/// pre-approval is real, and the engine's `deny beats allow` still governs a tool that is also in
-/// `JACK_PERM_DENY` (§3.4).
-pub(crate) fn engine_from_env(skip_permissions: bool, allowed_tools: &[String]) -> RulesEngine {
-    // `--no-guardrails` bypasses every check, including `JACK_PERM_DENY`
+/// mode's default, so nothing is removed (matching the observed reference). The engine's
+/// `deny beats allow` still governs a tool that is also in `JACK_PERM_DENY` (§3.4).
+pub(crate) fn engine_from_env(mode: PermissionMode, allowed_tools: &[String]) -> ModeEngine {
+    // `--no-guardrails` / `bypassPermissions` bypasses every check, including `JACK_PERM_DENY`
     // (docs/spec/core/cli-surface.md §3: "Bypass all permission checks").
-    if skip_permissions {
-        return RulesEngine::allow_all();
+    if mode == PermissionMode::BypassPermissions {
+        return ModeEngine {
+            mode,
+            inner: RulesEngine::allow_all(),
+        };
     }
     let mut rules: Vec<PermissionRule> = std::env::var("JACK_PERM_DENY")
         .unwrap_or_default()
@@ -1269,11 +1281,156 @@ pub(crate) fn engine_from_env(skip_permissions: bool, allowed_tools: &[String]) 
                 note: None,
             }),
     );
-    if rules.is_empty() {
+    let inner = if rules.is_empty() {
         RulesEngine::allow_all()
     } else {
         RulesEngine::new(Ruleset { rules })
+    };
+    ModeEngine { mode, inner }
+}
+
+/// Resolve the launch's effective [`PermissionMode`] from the CLI (#255).
+///
+/// `--no-guardrails` (`skip_permissions`) forces [`PermissionMode::BypassPermissions`] — the
+/// allow-all posture — so the flag and the `bypassPermissions` **mode value** are ONE carrier,
+/// reconciled here rather than two independent switches (the mode then drives the allow-all
+/// engine inside [`engine_from_env`]). Otherwise the `--permission-mode` string decides, with any
+/// absent/unparseable value defaulting to [`PermissionMode::Default`]. (`main` validates the
+/// string against the five accepted spellings, so `parse` only fails on `None`.)
+pub(crate) fn resolve_mode(
+    permission_mode: Option<&str>,
+    skip_permissions: bool,
+) -> PermissionMode {
+    if skip_permissions {
+        return PermissionMode::BypassPermissions;
     }
+    permission_mode
+        .and_then(PermissionMode::parse)
+        .unwrap_or(PermissionMode::Default)
+}
+
+/// The tool names that MUTATE the workspace (the **edit class**). Used by the `plan` and
+/// `acceptEdits` arms of [`ModeEngine`].
+const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
+
+/// Whether `tool` is an edit-class tool (writes files).
+fn is_edit_tool(tool: &str) -> bool {
+    EDIT_TOOLS.contains(&tool)
+}
+
+/// Whether a request mutates state: an edit-class tool, or a `Bash` command that is not
+/// read-only (reusing the same classifier the read-only engine uses). A `Bash` call whose
+/// command is missing/not a string is treated as mutating (fail safe).
+fn is_mutating(request: &PermissionRequest) -> bool {
+    if is_edit_tool(&request.tool) {
+        return true;
+    }
+    if request.tool == "Bash" {
+        return match request.input.get("command").and_then(Value::as_str) {
+            Some(command) => !jack_perm::is_read_only_command(command),
+            None => true,
+        };
+    }
+    false
+}
+
+/// A [`PermissionEngine`] that makes the launch's [`PermissionMode`] a **behavioural control**
+/// (#255), not just a recorded attribute.
+///
+/// The mode governs the **default verdict** for a tool that **no explicit rule names** (§3.4:
+/// an explicit rule — deny, ask or allow — always wins; within the ruleset, deny still beats
+/// allow). With no matching rule the verdict is:
+///
+/// - `default` — `Allow` (the permissive M1 posture, unchanged);
+/// - `bypassPermissions` — `Allow` (allow-all; reconciled with `--no-guardrails`);
+/// - `acceptEdits` — `Allow`, and an **edit-class** tool that an explicit rule marked `Ask` is
+///   upgraded to `Allow` (auto-approve edits without prompting);
+/// - `dontAsk` — `Deny` (nothing is pre-approved → fail closed), and any `Ask` becomes `Deny`
+///   (the mode never prompts);
+/// - `plan` — `Deny` for a **mutating** request (an edit-class tool or a non-read-only `Bash`),
+///   `Allow` otherwise (read-only analysis is permitted).
+///
+/// **Declared non-coverage (§8).** The mode-specific effects are *unobserved*
+/// (`docs/spec/perm/permission-model.md` §8: "plan (no writes), acceptEdits (auto-approve
+/// edits)"). This mapping is therefore **Jack's own design**, named here, not claimed against any
+/// observed contract.
+pub(crate) struct ModeEngine {
+    mode: PermissionMode,
+    inner: RulesEngine,
+}
+
+#[async_trait]
+impl PermissionEngine for ModeEngine {
+    async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
+        // `bypassPermissions` short-circuits to allow-all, exactly like `--no-guardrails`.
+        if self.mode == PermissionMode::BypassPermissions {
+            return Decision::Allow;
+        }
+        // Did an explicit rule (deny/ask/allow) name this tool? If so its verdict wins; the mode
+        // only supplies the default for an *unnamed* tool.
+        let matched = self
+            .inner
+            .rules()
+            .rules
+            .iter()
+            .any(|rule| rule.tool == "*" || rule.tool == request.tool);
+        let verdict = self.inner.evaluate(request, ctx).await;
+        if matched {
+            // An explicit `Deny` wins in every mode (§3.4).
+            if matches!(verdict, Decision::Deny { .. }) {
+                return verdict;
+            }
+            match self.mode {
+                // auto-approve edits: an `Ask` on an edit tool becomes `Allow`.
+                PermissionMode::AcceptEdits
+                    if matches!(verdict, Decision::Ask { .. }) && is_edit_tool(&request.tool) =>
+                {
+                    return Decision::Allow;
+                }
+                // never prompt: an `Ask` becomes `Deny`.
+                PermissionMode::DontAsk => {
+                    if let Decision::Ask { reason } = verdict {
+                        return Decision::Deny {
+                            reason: format!("{reason} (denied: dontAsk mode)"),
+                        };
+                    }
+                }
+                // plan forbids mutations even when an explicit rule would have allowed them.
+                PermissionMode::Plan if is_mutating(request) => {
+                    return Decision::Deny {
+                        reason: plan_deny_reason(&request.tool),
+                    };
+                }
+                _ => {}
+            }
+            return verdict;
+        }
+        // No explicit rule — the mode's default verdict.
+        match self.mode {
+            PermissionMode::Default
+            | PermissionMode::AcceptEdits
+            | PermissionMode::BypassPermissions => Decision::Allow,
+            PermissionMode::DontAsk => Decision::Deny {
+                reason: format!(
+                    "Permission to use {} is not pre-approved (permission mode dontAsk).",
+                    request.tool
+                ),
+            },
+            PermissionMode::Plan if is_mutating(request) => Decision::Deny {
+                reason: plan_deny_reason(&request.tool),
+            },
+            PermissionMode::Plan => Decision::Allow,
+        }
+    }
+
+    fn dangerous_patterns(&self) -> &[DangerousPattern] {
+        self.inner.dangerous_patterns()
+    }
+}
+
+/// The refusal message for a mutation blocked by `plan` mode.
+fn plan_deny_reason(tool: &str) -> String {
+    format!("{tool} is not permitted in plan mode (read-only; no plan approver available).")
 }
 
 /// A [`PermissionEngine`] that consults the interactive session's **live permission mode** (**T-40**).
@@ -1332,28 +1489,42 @@ mod engine_tests {
         }
     }
 
-    /// `--no-guardrails` is allow-all, overriding `JACK_PERM_DENY` (§3: "Bypass
-    /// all permission checks"). Without the flag, the deny from the environment is in force.
+    /// Serializes the tests that touch process-global env (`JACK_PERM_DENY` / `JACK_PERM_ASK`).
+    /// `env` is process-wide and the harness runs tests on parallel threads, so without this a
+    /// sibling's `set_var` leaks into a test that asserts *no* rule is in force.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// `--no-guardrails` (resolved to `bypassPermissions`) is allow-all, overriding
+    /// `JACK_PERM_DENY` (§3: "Bypass all permission checks"). In `default` mode the deny from
+    /// the environment is in force.
     #[tokio::test]
-    async fn skip_permissions_overrides_jack_perm_deny() {
-        std::env::set_var("JACK_PERM_DENY", "Bash");
+    async fn bypass_mode_overrides_jack_perm_deny() {
+        // Build both engines while the process env is pinned — `engine_from_env` reads env at
+        // construction, and the guard is released BEFORE any `.await` (no lock held across await).
+        let (default_engine, bypass_engine) = {
+            let _guard = env_guard();
+            std::env::set_var("JACK_PERM_DENY", "Bash");
+            let a = engine_from_env(PermissionMode::Default, &[]);
+            let b = engine_from_env(PermissionMode::BypassPermissions, &[]);
+            std::env::remove_var("JACK_PERM_DENY");
+            (a, b)
+        };
         assert!(
             matches!(
-                engine_from_env(false, &[])
-                    .evaluate(&request("Bash"), &ctx())
-                    .await,
+                default_engine.evaluate(&request("Bash"), &ctx()).await,
                 Decision::Deny { .. }
             ),
-            "JACK_PERM_DENY must deny Bash when the flag is absent"
+            "JACK_PERM_DENY must deny Bash in default mode"
         );
         assert_eq!(
-            engine_from_env(true, &[])
-                .evaluate(&request("Bash"), &ctx())
-                .await,
+            bypass_engine.evaluate(&request("Bash"), &ctx()).await,
             Decision::Allow,
-            "the bypass flag must allow every check"
+            "the bypass mode must allow every check"
         );
-        std::env::remove_var("JACK_PERM_DENY");
     }
 
     /// #164: `--allowed-tools` is a **pre-approval list**, not a whitelist. A tool that is not
@@ -1362,20 +1533,183 @@ mod engine_tests {
     #[tokio::test]
     async fn allowed_tools_is_a_preapproval_list_not_a_whitelist() {
         let allowed = vec!["Read".to_string(), "Bash".to_string()];
+        let engine = {
+            // Pin "no env rules in force" while the engine reads env.
+            let _guard = env_guard();
+            engine_from_env(PermissionMode::Default, &allowed)
+        };
         // A tool NOT in the allow list keeps the default (Allow) — not a whitelist.
         assert_eq!(
-            engine_from_env(false, &allowed)
-                .evaluate(&request("Write"), &ctx())
-                .await,
+            engine.evaluate(&request("Write"), &ctx()).await,
             Decision::Allow,
             "an unnamed tool must not be removed by --allowed-tools"
         );
         // A tool in the allow list is allowed.
         assert_eq!(
-            engine_from_env(false, &allowed)
-                .evaluate(&request("Read"), &ctx())
-                .await,
+            engine.evaluate(&request("Read"), &ctx()).await,
             Decision::Allow,
+        );
+    }
+
+    fn bash(command: &str) -> PermissionRequest {
+        PermissionRequest {
+            tool: "Bash".into(),
+            input: json!({ "command": command }),
+        }
+    }
+
+    /// #255 — the acceptance gate. A mode flip changes a **real tool outcome**: the same request
+    /// under `default` is `Allow` but under `plan` is `Deny` (the runtime maps `Deny` to
+    /// `Outcome::Denied`, so the tool never runs — see `jack-tools::runtime`). This is the "at
+    /// least one of acceptEdits/dontAsk/plan" case, asserted for the edit class and for a
+    /// mutating `Bash`.
+    #[tokio::test]
+    async fn plan_mode_refuses_a_write_that_default_allows() {
+        let (default_engine, plan_engine) = {
+            let _guard = env_guard();
+            (
+                engine_from_env(PermissionMode::Default, &[]),
+                engine_from_env(PermissionMode::Plan, &[]),
+            )
+        };
+        // default permits the edit ...
+        assert_eq!(
+            default_engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow,
+        );
+        // ... plan refuses it (no plan approver non-interactively).
+        assert!(
+            matches!(
+                plan_engine.evaluate(&request("Write"), &ctx()).await,
+                Decision::Deny { .. }
+            ),
+            "plan mode must refuse a Write"
+        );
+        // a read-only Bash is still permitted under plan; a mutating one is refused.
+        assert_eq!(
+            plan_engine.evaluate(&bash("ls -la"), &ctx()).await,
+            Decision::Allow,
+            "a read-only command is analysis, permitted under plan"
+        );
+        assert!(
+            matches!(
+                plan_engine.evaluate(&bash("rm -rf /tmp/x"), &ctx()).await,
+                Decision::Deny { .. }
+            ),
+            "a mutating Bash command must be refused under plan"
+        );
+    }
+
+    /// #255 — `dontAsk` never prompts: an unnamed tool is denied rather than allowed, and an
+    /// explicit `Ask` (the interactive escalation) is downgraded to `Deny`.
+    #[tokio::test]
+    async fn dont_ask_denies_unapproved_and_downgrades_ask() {
+        let (dont_ask_plain, dont_ask_ask, default_ask) = {
+            let _guard = env_guard();
+            let a = engine_from_env(PermissionMode::DontAsk, &[]);
+            std::env::set_var("JACK_PERM_ASK", "WebFetch");
+            let b = engine_from_env(PermissionMode::DontAsk, &[]);
+            let c = engine_from_env(PermissionMode::Default, &[]);
+            std::env::remove_var("JACK_PERM_ASK");
+            (a, b, c)
+        };
+        assert!(
+            matches!(
+                dont_ask_plain.evaluate(&request("WebFetch"), &ctx()).await,
+                Decision::Deny { .. }
+            ),
+            "dontAsk must deny a tool that is not pre-approved"
+        );
+        // an explicit `Ask` (JACK_PERM_ASK) becomes a `Deny` rather than a prompt.
+        assert!(
+            matches!(
+                dont_ask_ask.evaluate(&request("WebFetch"), &ctx()).await,
+                Decision::Deny { .. }
+            ),
+            "dontAsk must not surface an Ask"
+        );
+        // under default the same rule IS an Ask (the interactive prompt).
+        assert!(matches!(
+            default_ask.evaluate(&request("WebFetch"), &ctx()).await,
+            Decision::Ask { .. }
+        ));
+    }
+
+    /// #255 — `acceptEdits` auto-approves edits: an explicit `Ask` on an edit-class tool is
+    /// upgraded to `Allow`, while a non-edit tool keeps the `Ask`.
+    #[tokio::test]
+    async fn accept_edits_upgrades_an_ask_on_edits_only() {
+        let engine = {
+            let _guard = env_guard();
+            std::env::set_var("JACK_PERM_ASK", "Write,WebFetch");
+            let e = engine_from_env(PermissionMode::AcceptEdits, &[]);
+            std::env::remove_var("JACK_PERM_ASK");
+            e
+        };
+        assert_eq!(
+            engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow,
+            "acceptEdits must auto-approve an Ask on an edit tool"
+        );
+        assert!(
+            matches!(
+                engine.evaluate(&request("WebFetch"), &ctx()).await,
+                Decision::Ask { .. }
+            ),
+            "acceptEdits must not auto-approve a non-edit tool"
+        );
+    }
+
+    /// #255 — an explicit `Deny` wins in EVERY mode (`JACK_PERM_DENY` beats acceptEdits' upgrade
+    /// and plan's read-only allowance): §3.4 deny > allow holds under the mode layer too.
+    #[tokio::test]
+    async fn explicit_deny_beats_every_mode() {
+        let engines: Vec<(PermissionMode, ModeEngine)> = {
+            let _guard = env_guard();
+            std::env::set_var("JACK_PERM_DENY", "Write");
+            let v = [
+                PermissionMode::Default,
+                PermissionMode::AcceptEdits,
+                PermissionMode::DontAsk,
+                PermissionMode::Plan,
+            ]
+            .into_iter()
+            .map(|mode| (mode, engine_from_env(mode, &[])))
+            .collect();
+            std::env::remove_var("JACK_PERM_DENY");
+            v
+        };
+        for (mode, engine) in engines {
+            assert!(
+                matches!(
+                    engine.evaluate(&request("Write"), &ctx()).await,
+                    Decision::Deny { .. }
+                ),
+                "JACK_PERM_DENY must win under {mode:?}"
+            );
+        }
+        // ... except bypassPermissions, which overrides every check (it reads no env).
+        let bypass = engine_from_env(PermissionMode::BypassPermissions, &[]);
+        assert_eq!(
+            bypass.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow,
+        );
+    }
+
+    /// #255 — `resolve_mode` reconciles `--no-guardrails` with the `bypassPermissions` mode
+    /// value: the flag is the sole bypass carrier, and an absent/blank mode defaults.
+    #[test]
+    fn resolve_mode_reconciles_flag_and_value() {
+        assert_eq!(resolve_mode(None, false), PermissionMode::Default);
+        assert_eq!(resolve_mode(Some("plan"), false), PermissionMode::Plan);
+        assert_eq!(
+            resolve_mode(Some("bypassPermissions"), false),
+            PermissionMode::BypassPermissions
+        );
+        // `--no-guardrails` forces bypass regardless of the mode string.
+        assert_eq!(
+            resolve_mode(Some("plan"), true),
+            PermissionMode::BypassPermissions
         );
     }
 }
