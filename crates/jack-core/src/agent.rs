@@ -894,8 +894,23 @@ impl Agent {
             None
         } else {
             let deps: &dyn jack_dynmem::RecallDeps = &**recall;
-            let opts = jack_dynmem::RecallOptions::default();
-            let recalled = jack_dynmem::recall_for_request(&cue, deps, opts);
+            let opts = jack_dynmem::RecallOptions::default()
+                .with_expansion(jack_dynmem::qexpand_enabled());
+            // #222: anchor the transcript recall on the **resolved** thread — the live cue PLUS each
+            // pinned objective the tier already computed. An ambiguous cue ("do that too") then
+            // recalls the pinned ask's slices, not just the literal last user text. Strictly
+            // additive; with no tier (or expansion off) this is the plain cue path.
+            let anchors: Vec<String> = match self.thread_state.as_ref() {
+                Some(state) => state
+                    .lock()
+                    .expect("thread tier poisoned")
+                    .pins()
+                    .iter()
+                    .map(|p| p.text.clone())
+                    .collect(),
+                None => Vec::new(),
+            };
+            let recalled = jack_dynmem::recall_for_request_anchored(&cue, &anchors, deps, opts);
             // #221: the active-thread tier injects the user's pinned objectives FIRST, ahead of
             // recall, so the attachment anchors the live ask. With no tier armed `merged` is exactly
             // the store recall; with one, pins and the done-ledger are prepended (strictly
@@ -2289,6 +2304,92 @@ mod tests {
         assert!(
             pin_at < recall_at,
             "pins must be injected FIRST, ahead of recall (pin@{pin_at}, recall@{recall_at})"
+        );
+    }
+
+    /// #222: `request_messages` anchors transcript recall on the tier's **pins**, not just the live
+    /// cue. A store that answers ONLY the pinned objective's text must still contribute a hit to the
+    /// attachment for an ambiguous cue — proving the caller passes the resolved pins as expansion
+    /// anchors. Asserted at the CHILD seam (the injected attachment text), not the lead's stream.
+    #[tokio::test]
+    async fn request_messages_anchors_recall_on_the_resolved_pins() {
+        use jack_dynmem::{RecallDeps, RecallSource, RecalledItem, ThreadState};
+
+        struct PinKeyedRecall;
+        impl RecallDeps for PinKeyedRecall {
+            fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _query_vec: Option<&[f32]>,
+                query_text: &str,
+                _k: usize,
+            ) -> Vec<RecalledItem> {
+                // The store holds ONLY the pinned objective's slice. The live cue ("do that too")
+                // matches nothing — so a hit here can only come from the pin anchoring the search.
+                if query_text.contains("the export filter") {
+                    vec![RecalledItem {
+                        id: "pin-chunk".into(),
+                        text: "PIN ANCHORED MEMORY".into(),
+                        source: RecallSource::Transcript,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+                Vec::new()
+            }
+        }
+
+        // Seed one pin through the tier's own judge path.
+        let mut state = ThreadState::new(true);
+        state.observe_turn("sess-222:u1", "add the export filter", &ObjectiveJudge);
+
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-222".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(PinKeyedRecall))
+        .with_thread_tier(state, Some(Arc::new(jack_dynmem::UnreachableJudge)));
+
+        // A past-budget history whose LAST text-bearing user turn is an ambiguous cue that matches
+        // nothing in the store.
+        let mut history: Vec<Message> = Vec::new();
+        for i in 0..40u32 {
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: format!("assistant {i} ").repeat(200),
+                }],
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("user {i} ").repeat(200),
+                }],
+            });
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "do that too".into(),
+            }],
+        });
+
+        let out = agent.request_messages(&history);
+        let attachment = match &out[0].content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("the fold prefix must be a text attachment, got {other:?}"),
+        };
+        assert!(
+            attachment.contains("PIN ANCHORED MEMORY"),
+            "the pinned objective must anchor transcript recall (#222) — attachment:\n{attachment}"
         );
     }
 

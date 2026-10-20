@@ -21,7 +21,7 @@
 //!    [`recall_for_request`] returned a non-empty list (see the caller's contract below).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// History-token budget above which the fold engages: 2x the tail cap, so a folded request still
 /// has room to regrow before the next fold.
@@ -133,6 +133,21 @@ pub struct RecallOptions {
     pub decisions_k: usize,
     /// Cap on the merged list.
     pub cap: usize,
+    /// **Query expansion** (#222, ledger row `BEAST_SAGE_QEXPAND`). When on, the transcript tier is
+    /// searched once per query — the live cue **plus each pinned objective** ([`recall_for_request_anchored`]'s
+    /// `anchors`) — and the hits are unioned, de-duped by id, best-first. Strictly **additive**: it
+    /// can only add transcript hits; decisions recall stays on the live cue. Off is byte-identical to
+    /// the pre-#222 path.
+    pub expansion: bool,
+}
+
+impl RecallOptions {
+    /// Set the query-expansion switch ([`RecallOptions::expansion`]).
+    #[must_use]
+    pub fn with_expansion(mut self, expansion: bool) -> Self {
+        self.expansion = expansion;
+        self
+    }
 }
 
 impl Default for RecallOptions {
@@ -141,8 +156,28 @@ impl Default for RecallOptions {
             transcript_k: DEFAULT_TRANSCRIPT_K,
             decisions_k: DEFAULT_DECISIONS_K,
             cap: DEFAULT_CAP,
+            // The shipped default is ON (the operator's flag is default ON); the wiring site reads
+            // the env switch ([`qexpand_enabled`]) so a deployment can opt out.
+            expansion: true,
         }
     }
+}
+
+/// Resolve the **query-expansion** switch (#222) through a caller-supplied key getter — the pure
+/// core of [`qexpand_enabled`]. **Default ON**, mirroring the operator's
+/// `BEAST_SAGE_QEXPAND`: absent/empty enables expansion, only an explicit falsy value opts out.
+#[must_use]
+pub fn qexpand_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
+    match get(jack_config::DYN_MEM_QEXPAND_KEYS) {
+        Some(v) if !v.trim().is_empty() => !crate::thread::falsy(Some(v.as_str())),
+        _ => true,
+    }
+}
+
+/// Resolve the query-expansion switch from the process environment (default ON).
+#[must_use]
+pub fn qexpand_enabled() -> bool {
+    qexpand_enabled_from(jack_config::env_first_set)
 }
 
 /// The injected dependencies of a recall — a trait so the pure policy is testable with no network,
@@ -176,13 +211,56 @@ pub fn recall_for_request(
     deps: &dyn RecallDeps,
     opts: RecallOptions,
 ) -> Vec<RecalledItem> {
+    recall_for_request_anchored(cues, &[], deps, opts)
+}
+
+/// Recall the memory to inject, **anchored** on the resolved thread (#222): the live cue, plus —
+/// when [`RecallOptions::expansion`] is on — each `anchors` entry (the active-thread tier's pinned
+/// objectives, the *resolved* objective, not just the literal last user text).
+///
+/// The transcript tier is searched once per query (the cue first, then each non-blank anchor that is
+/// not a duplicate of the cue), and the per-query hits are **unioned best-first and de-duped by id**
+/// — the live cue's own hits keep their ranking, and an anchor may only **add** a hit the cue would
+/// not have surfaced. Strictly additive: an empty `anchors` (or expansion off) is byte-identical to
+/// [`recall_for_request`], and decisions recall stays on the live cue. Still fail-open on every path.
+#[must_use]
+pub fn recall_for_request_anchored(
+    cues: &str,
+    anchors: &[String],
+    deps: &dyn RecallDeps,
+    opts: RecallOptions,
+) -> Vec<RecalledItem> {
     let q = cues.trim();
     if q.is_empty() {
         return Vec::new();
     }
+    // Decisions stay on the live cue — expansion is a transcript-tier concern only (#222).
     let decisions = deps.recall_decisions(q, opts.decisions_k);
-    let qv = deps.embed_one(q);
-    let transcript = deps.search_transcript(qv.as_deref(), q, opts.transcript_k);
+
+    // The query set: the live cue first, then each anchor (deduped, and never re-adding the cue).
+    let mut queries: Vec<&str> = vec![q];
+    if opts.expansion {
+        for a in anchors {
+            let a = a.trim();
+            if !a.is_empty() && !queries.contains(&a) {
+                queries.push(a);
+            }
+        }
+    }
+
+    // One transcript search per query; union the hits, de-duped by id, preserving first-seen order
+    // so the live cue's own ranking leads and anchors can only append.
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut transcript: Vec<RecalledItem> = Vec::new();
+    for query in queries {
+        let qv = deps.embed_one(query);
+        for it in deps.search_transcript(qv.as_deref(), query, opts.transcript_k) {
+            if !seen.insert(it.id.clone()) {
+                continue;
+            }
+            transcript.push(it);
+        }
+    }
     combine_recall(&decisions, &transcript, opts.cap)
 }
 
@@ -724,6 +802,158 @@ mod tests {
             out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["d1", "t1"]
         );
+    }
+
+    /// The transcript tier answers per **query text** — so an expansion test can prove a pinned
+    /// objective surfaced a hit the live cue alone would not have.
+    struct PerQueryDeps {
+        decisions: Vec<RecalledItem>,
+        by_query: Vec<(&'static str, Vec<RecalledItem>)>,
+        embed_ok: bool,
+    }
+    impl RecallDeps for PerQueryDeps {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            self.embed_ok.then(|| vec![1.0, 0.0])
+        }
+        fn search_transcript(&self, _qv: Option<&[f32]>, q: &str, k: usize) -> Vec<RecalledItem> {
+            self.by_query
+                .iter()
+                .find(|(key, _)| *key == q)
+                .map(|(_, v)| v.iter().take(k).cloned().collect())
+                .unwrap_or_default()
+        }
+        fn recall_decisions(&self, _cues: &str, k: usize) -> Vec<RecalledItem> {
+            self.decisions.iter().take(k).cloned().collect()
+        }
+    }
+
+    /// #222: an anchor (a pinned objective) surfaces a transcript hit the live cue alone misses, and
+    /// the live cue's own hit still leads (best-first). Strictly additive over the plain cue.
+    #[test]
+    fn query_expansion_adds_a_pin_hit_the_live_cue_misses() {
+        let deps = PerQueryDeps {
+            decisions: vec![],
+            by_query: vec![
+                ("do that too", vec![item("t_cue", RecallSource::Transcript)]),
+                (
+                    "ship the widget",
+                    vec![item("t_pin", RecallSource::Transcript)],
+                ),
+            ],
+            embed_ok: true,
+        };
+        // The plain cue (no anchors) sees only its own hit — the pin's slice is unreachable.
+        let plain = recall_for_request("do that too", &deps, RecallOptions::default());
+        assert_eq!(
+            plain.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["t_cue"],
+            "the live cue alone must not surface the pin's hit"
+        );
+        // Anchored on the pin, the same cue now ALSO recalls the pin's slice, cue-first.
+        let anchored = recall_for_request_anchored(
+            "do that too",
+            &["ship the widget".to_string()],
+            &deps,
+            RecallOptions::default(),
+        );
+        assert_eq!(
+            anchored.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["t_cue", "t_pin"],
+            "expansion must be additive and best-first (cue first, then the pin hit)"
+        );
+    }
+
+    /// #222: the union is de-duped by id — a hit both the cue and a pin return appears once.
+    #[test]
+    fn query_expansion_dedupes_by_id_across_queries() {
+        let deps = PerQueryDeps {
+            decisions: vec![],
+            by_query: vec![
+                ("cue", vec![item("shared", RecallSource::Transcript)]),
+                (
+                    "pin",
+                    vec![
+                        item("shared", RecallSource::Transcript),
+                        item("only_pin", RecallSource::Transcript),
+                    ],
+                ),
+            ],
+            embed_ok: true,
+        };
+        let out = recall_for_request_anchored(
+            "cue",
+            &["pin".to_string()],
+            &deps,
+            RecallOptions::default(),
+        );
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["shared", "only_pin"],
+            "a hit returned by both queries must appear exactly once"
+        );
+    }
+
+    /// #222: with the switch OFF the anchors are ignored — byte-identical to the plain cue path.
+    #[test]
+    fn query_expansion_off_is_the_plain_cue() {
+        let deps = PerQueryDeps {
+            decisions: vec![],
+            by_query: vec![
+                ("cue", vec![item("t_cue", RecallSource::Transcript)]),
+                ("pin", vec![item("t_pin", RecallSource::Transcript)]),
+            ],
+            embed_ok: true,
+        };
+        let plain = recall_for_request("cue", &deps, RecallOptions::default());
+        let off = recall_for_request_anchored(
+            "cue",
+            &["pin".to_string()],
+            &deps,
+            RecallOptions::default().with_expansion(false),
+        );
+        assert_eq!(plain, off, "expansion off must equal the plain cue path");
+        assert_eq!(
+            off.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["t_cue"]
+        );
+    }
+
+    /// #222: decisions recall stays on the live cue even when expansion adds transcript hits.
+    #[test]
+    fn query_expansion_leaves_decisions_on_the_live_cue() {
+        let deps = PerQueryDeps {
+            decisions: vec![item("d1", RecallSource::Decision)],
+            by_query: vec![
+                ("cue", vec![item("t_cue", RecallSource::Transcript)]),
+                ("pin", vec![item("t_pin", RecallSource::Transcript)]),
+            ],
+            embed_ok: true,
+        };
+        let out = recall_for_request_anchored(
+            "cue",
+            &["pin".to_string()],
+            &deps,
+            RecallOptions::default(),
+        );
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "t_cue", "t_pin"],
+            "decisions lead (highest salience); transcript expansion is additive behind them"
+        );
+    }
+
+    /// #222: the switch is default ON and only an explicit falsy value opts out.
+    #[test]
+    fn qexpand_switch_is_default_on_and_opts_out_on_a_falsy_value() {
+        assert!(qexpand_enabled_from(|_| None), "absent ⇒ on");
+        assert!(qexpand_enabled_from(|_| Some("".into())), "empty ⇒ on");
+        assert!(qexpand_enabled_from(|_| Some("1".into())), "truthy ⇒ on");
+        for v in ["0", "false", "no", "off", " OFF "] {
+            assert!(
+                !qexpand_enabled_from(|_| Some(v.into())),
+                "{v:?} must opt out"
+            );
+        }
     }
 
     #[test]

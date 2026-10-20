@@ -90,7 +90,8 @@ pub use thread_judge::{
 };
 pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
 pub use virtualize::{
-    chunk_candidate, combine_recall, fold_history, last_user_text, recall_for_request, resolve_cue,
+    chunk_candidate, combine_recall, fold_history, last_user_text, qexpand_enabled,
+    qexpand_enabled_from, recall_for_request, recall_for_request_anchored, resolve_cue,
     should_virtualize, split_tail, split_tail_safe, FoldCache, FoldOutcome, FoldRefusal,
     HistoryItem, RecallDeps, RecallOptions, RecallSource, RecalledItem, ThreadKey, DEFAULT_BUDGET,
     DEFAULT_CAP, DEFAULT_DECISIONS_K, DEFAULT_TAIL, DEFAULT_TOKEN_CAP, DEFAULT_TRANSCRIPT_K,
