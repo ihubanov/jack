@@ -103,7 +103,7 @@ subcommand|plugin/validate|core-planned|#172
 # its `subcommand|…` and `subsubcommand|…` rows — each row that outlives its landing is a STALE
 # DECLARATION the gate REDs. `auth/*` inherits the level-2 non-goal ruling (no account exists).
 subsubcommand|mcp/add|core-planned|#170
-subsubcommand|mcp/add-from-claude-desktop|core-planned|#170
+subsubcommand|mcp/add-from-claude-desktop|core-planned|#170 — ARCHITECT-RULED 2026-10-20: permanent DECLARED-MISSING (the level-3 twin of the level-2 `subcommand` row); do NOT wire, allowlist, or rename (see !489 description)
 subsubcommand|mcp/add-json|core-planned|#170
 subsubcommand|mcp/get|core-planned|#170
 subsubcommand|mcp/list|core-planned|#170
