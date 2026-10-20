@@ -913,7 +913,10 @@ mod tests {
             RecallOptions::default().with_expansion(false),
         );
         assert_eq!(plain, off, "expansion off must equal the plain cue path");
-        assert_eq!(off.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["t_cue"]);
+        assert_eq!(
+            off.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["t_cue"]
+        );
     }
 
     /// #222: decisions recall stays on the live cue even when expansion adds transcript hits.
