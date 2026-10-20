@@ -55,7 +55,7 @@ Jack implements all but **`SubagentStart`**.
 | `herdr-browser` | `herdrBrowser.ts` | herdr integration — fleet-facing |
 | `open-brain` | `openBrain.ts` | brain viewer — overlaps SAGE (#147) |
 | — | `openBrainUrl.ts` | helper for the above |
-| `scaffold` | `scaffold.ts` | scaffolding |
+| `scaffold` | `scaffold.ts` | scaffolding — **examined** (#176): wraps a companion `scaffold.sh`; writes agent/skill/command/hook stubs. See `docs/spec/skills/skill-loader.md` §6 |
 
 **VENDOR-DERIVED — clean-room only (18).** Present in the fork import. These may be
 **reimplemented from observed behaviour** under the existing provenance discipline; they may not
@@ -110,7 +110,7 @@ Recorded in full, with the supervisor's reasoning, in `docs/operator-decisions.m
 |---|---|
 | `SubagentStart` — the one missing hook event | **ADD.** Full 10/10 parity with claude-local. |
 | Task board (`tasks/<uuid>/`) | **CORE.** |
-| Which of the 8 ours-licensed bundled skills ship | **`board`, `team`, `peers` ship.** `takeover` and `herdr-browser` **nice-to-have**. `open-brain`/`openBrainUrl` fold into #147. `scaffold` still unexamined. |
+| Which of the 8 ours-licensed bundled skills ship | **`board`, `team`, `peers` ship.** `takeover` and `herdr-browser` **nice-to-have**. `open-brain`/`openBrainUrl` fold into #147. `scaffold` **examined** (#176, observed 2026-10-20): it is config-bound (writes `.claude-local/…`, names `/agents`, carries a companion `scaffold.sh`) and would need a companion-file mechanism the `bundled` layer lacks — **proposed nice-to-have, AWAITING the architect/operator**. Spec: `docs/spec/skills/skill-loader.md` §6. |
 | Any vendor-derived command worth a clean-room rebuild | **YES** — taken as the four proposed: `remember`, `verify`, `orchestrate`, `loop`. Each gated on its own provenance row citing an **execution** of the reference, never its source. The other 14 are **not** approved by this ruling. |
 
 **Plus a fifth requirement added by the same ruling:** *"jack must also have the same herdr-web
