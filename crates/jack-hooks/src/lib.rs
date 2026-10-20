@@ -271,7 +271,12 @@ pub fn stop_payload(
 /// `"other"` for a completed `-p` turn; the other reasons are **unobserved** and declared
 /// non-coverage.
 #[must_use]
-pub fn session_end_payload(session_id: &str, transcript_path: &str, cwd: &str, reason: &str) -> Value {
+pub fn session_end_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    reason: &str,
+) -> Value {
     serde_json::json!({
         "session_id": session_id,
         "transcript_path": transcript_path,
