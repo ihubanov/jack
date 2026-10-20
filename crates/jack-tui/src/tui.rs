@@ -1349,6 +1349,24 @@ fn tool_args_summary(name: &str, input: &Value) -> String {
 /// columns with borders — was established from an observed side-by-side run (the operator's),
 /// never from source; the exact glyphs are Jack's choice.
 fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+    // T-28 (spec §6.1 `hasMarkdownSyntax`): a fast path that skips the block lexer and the inline
+    // scanner entirely for plain text — no heading/list/quote/fence/table marker and no inline
+    // `**`/`` ` ``/link. The output is byte-identical to the general path over `inline_spans`
+    // (which, finding no marker, yields one raw span per line), so this is a pure speed-up of the
+    // streaming re-render and changes nothing that renders. Plain text carries no colour, so the
+    // path is theme-independent (T-30 only styles fenced code, which is a markdown marker).
+    if !has_markdown_syntax(text) {
+        return text
+            .lines()
+            .map(|line| {
+                if line.trim().is_empty() {
+                    Line::from("")
+                } else {
+                    Line::from(line.to_string())
+                }
+            })
+            .collect();
+    }
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut i = 0;
@@ -1413,6 +1431,30 @@ fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
         i += 1;
     }
     out
+}
+
+/// Whether `text` carries any Markdown Jack's renderer would treat specially (spec §6.1
+/// `hasMarkdownSyntax`) — a heading/list/quote/fence/table marker at a line start, or an inline
+/// `**`/`` ` ``/link. When it does **not**, [`render_markdown`] takes its plain-text fast path
+/// (T-28) and skips the lexer; when it does, the general path runs. The check is deliberately
+/// **over-inclusive** — a false *yes* only forgoes the fast path (the general path still renders
+/// correctly), never a false *no* that would draw a marked line as literal prose. The block
+/// predicates are the same ones the renderer matches with, so the two cannot drift.
+fn has_markdown_syntax(text: &str) -> bool {
+    // Inline markers: `**bold**`, `` `code` ``, `[label](url)`.
+    if text.contains("**") || text.contains('`') || text.contains("](") {
+        return true;
+    }
+    // Block markers, per line.
+    text.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with('#')
+            || t.starts_with('|')
+            || t.starts_with('>')
+            || t.starts_with("- ")
+            || t.starts_with("* ")
+            || numbered_item(t).is_some()
+    })
 }
 
 /// Clip the **in-flight** assistant text to its last complete line (T-18, spec §4.2/§13.4).
@@ -1965,6 +2007,41 @@ mod tests {
             lines[0].spans[0].style.add_modifier,
             Modifier::BOLD | Modifier::UNDERLINED
         );
+    }
+
+    /// §6.1 performance: `has_markdown_syntax` gates a plain-text fast path (T-28). It must never
+    /// say "no" for text with a real marker — or the marked line would be drawn as literal prose —
+    /// and a plain paragraph must take the fast path and render byte-for-byte unchanged.
+    #[test]
+    fn markdown_fast_path_skips_the_lexer_for_plain_text() {
+        // No marker → fast path.
+        assert!(!has_markdown_syntax("just a plain sentence, with punctuation."));
+        assert!(!has_markdown_syntax("line one\nline two\n\nline four"));
+
+        // A marker of each kind → general path (over-inclusive is safe; under-inclusive is a bug).
+        assert!(has_markdown_syntax("## Heading"));
+        assert!(has_markdown_syntax("- bullet"));
+        assert!(has_markdown_syntax("* bullet"));
+        assert!(has_markdown_syntax("1. numbered"));
+        assert!(has_markdown_syntax("> quote"));
+        assert!(has_markdown_syntax("```rust"));
+        assert!(has_markdown_syntax("| a | b |"));
+        assert!(has_markdown_syntax("has **bold** inline"));
+        assert!(has_markdown_syntax("has `code` inline"));
+        assert!(has_markdown_syntax("a [link](https://x) here"));
+
+        // Plain text renders unchanged: every line preserved, an empty line stays blank.
+        let lines = render_markdown("hello\n\nworld");
+        let joined: String = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(joined, "hello\n\nworld");
+
+        // A marked line still takes the general path — the `##` marker is stripped, not rendered.
+        let heading = render_markdown("## Heading");
+        assert_eq!(heading[0].spans[0].content.to_string(), "Heading");
     }
 
     /// #145: the user's turn is attributed on its own line, before the assistant's reply, in a
