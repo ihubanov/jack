@@ -263,6 +263,20 @@ struct Cli {
     #[arg(long = "append-system-prompt", value_name = "prompt")]
     append_system_prompt: Option<String>,
 
+    /// Agent for the current session. Overrides the `agent` setting (#169).
+    /// **Accepted and ignored:** an unknown agent name is NOT an error — the observed contract is
+    /// that the name is accepted and a turn still runs (the name is never resolved to a
+    /// definition).
+    #[arg(long = "agent", value_name = "agent")]
+    agent: Option<String>,
+
+    /// JSON object defining custom agents, e.g.
+    /// `'{"reviewer": {"description": "…", "prompt": "…"}}'` (#169). **Accepted and ignored:** a
+    /// non-JSON value is SILENTLY ignored (the observed contract — a bad value is not refused and a
+    /// turn still runs); the object is not registered.
+    #[arg(long = "agents", value_name = "json")]
+    agents: Option<String>,
+
     /// Pre-approve tools for this session (#164, surface parity S2). A **pre-approval list**,
     /// NOT a whitelist: a tool that is not named is **not** removed. The kebab and camelCase
     /// spellings are one option; the value is a comma- or space-separated list and the flag is
@@ -613,8 +627,9 @@ struct Cli {
 
 /// The top-level subcommand slot. Mostly commands Jack refuses by name (#155 bucket D) —
 /// argument-less, each prints a named reason (what Jack does INSTEAD) and exits non-zero; they are
-/// real subcommands so they appear in `--help` and the surface gate counts them present. The one
-/// exception is Jack's OWN hidden `sage` command (#218), which acts rather than refuses.
+/// real subcommands so they appear in `--help` and the surface gate counts them present. Two
+/// exceptions ACT rather than refuse: Jack's OWN hidden `sage` command (#218) and the visible
+/// `agents` roster (#169).
 #[derive(Debug, Subcommand)]
 enum TopSubcommand {
     /// Not supported: Jack ships a signed tarball; install it with `install.sh`, not an auto-updater.
@@ -643,6 +658,26 @@ enum TopSubcommand {
     Sage {
         #[command(subcommand)]
         cmd: SageCommand,
+    },
+    /// List configured agents (#169, surface parity S7). Jack's OWN command: it ACTS (renders the
+    /// User / Plugin / Built-in roster) rather than refuses. VISIBLE in `--help` — `agents` is
+    /// advertised as a top-level command, so it is a core surface item, not a #155 refusal. It
+    /// carries its OWN `--setting-sources`, validated *after* the subcommand (the top-level opt is
+    /// not global); see the dispatch in `run`.
+    Agents {
+        /// `agents` takes NO positional argument. A stray token is refused with the observed
+        /// `too many arguments` message (see `run`), so this hidden slot exists to CAPTURE the
+        /// token rather than let clap emit its own wording.
+        #[arg(value_name = "arguments", num_args = 0.., hide = true)]
+        extra: Vec<String>,
+        /// Comma-separated list of setting sources to load (user, project, local). Validated — an
+        /// unknown source is refused — because the top-level `--setting-sources` is not global.
+        #[arg(
+            long = "setting-sources",
+            value_name = "sources",
+            allow_hyphen_values = true
+        )]
+        setting_sources: Option<String>,
     },
 }
 
@@ -680,6 +715,12 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
             // rather than print a refusal for a command that is supposed to work.
             unreachable!("`sage` acts; refused_reason is never called with TopSubcommand::Sage")
+        }
+        TopSubcommand::Agents { .. } => {
+            // #169: `agents` is Jack's OWN command and it ACTS — `run()` handles it before this is
+            // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
+            // rather than print a refusal for a command that is supposed to work.
+            unreachable!("`agents` acts; refused_reason is never called with TopSubcommand::Agents")
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -768,6 +809,35 @@ async fn run(cli: Cli) -> ExitCode {
             },
         };
     }
+    // #169: Jack's OWN `agents` command ACTS — dispatch it BEFORE the refusal block, like `sage`.
+    if let Some(TopSubcommand::Agents {
+        extra,
+        setting_sources,
+    }) = &cli.command
+    {
+        // `agents` takes NO positional: a stray token is refused with the OBSERVED
+        // commander wording (not clap's), because that message is the byte contract.
+        if !extra.is_empty() {
+            eprintln!(
+                "error: too many arguments for 'agents'. Expected 0 arguments but got {}.",
+                extra.len()
+            );
+            return ExitCode::from(1);
+        }
+        // `agents` carries its OWN `--setting-sources` (the top-level opt is not global), so the
+        // #168 validation — an unknown source is refused, exit 1 — must run HERE too. Observed:
+        // `agents --setting-sources bogus` exits 1 with the same sentence as the top-level flag.
+        if let Some(sources) = setting_sources {
+            if let Some(bad) = invalid_setting_source(sources) {
+                eprintln!(
+                    "Error processing --setting-sources: Invalid setting source: {bad}. \
+                     Valid options are: user, project, local"
+                );
+                return ExitCode::from(1);
+            }
+        }
+        return dump::agent_roster();
+    }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.
     if let Some(cmd) = &cli.command {
@@ -782,6 +852,11 @@ async fn run(cli: Cli) -> ExitCode {
     // Jack accepts the flag and DEFERS worktree creation (its location + branch are unobserved and
     // Jack has no existing convention to reuse) — a declared non-coverage, not a silent no-op.
     let _ = cli.worktree.as_deref();
+    // #169: `--agent` / `--agents` are ACCEPTED AND IGNORED — the observed contract is that an
+    // unknown agent name AND a non-JSON `--agents` value are both silently accepted (no error) and
+    // a turn still runs. Reading them IS their whole behaviour; the values are deliberately unused.
+    let _ = cli.agent.as_deref();
+    let _ = cli.agents.as_deref();
     if let Some(format) = &cli.output_format {
         if !matches!(format.as_str(), "text" | "json" | "stream-json") {
             eprintln!(

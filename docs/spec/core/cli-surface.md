@@ -69,8 +69,8 @@ records what the help text states about each flag.
 | Flag (aliases) | Argument | Help-text semantics | Disposition | Grounding |
 |---|---|---|---|---|
 | `--add-dir` | `<directories...>` | Additional directories to allow tool access to | implemented | `main.rs:352` |
-| `--agent` | `<agent>` | Agent for the current session. Overrides the `agent` setting | gap | no parser field; declared `core-planned` — `surface-gaps.txt:36` (#155) |
-| `--agents` | `<json>` | JSON object defining custom agents | gap | no parser field; declared `core-planned` — `surface-gaps.txt:31` (#155) |
+| `--agent` | `<agent>` | Agent for the current session. Overrides the `agent` setting | implemented | `main.rs:270` — accepted, no-op (#169): an unknown agent name is NOT an error |
+| `--agents` | `<json>` | JSON object defining custom agents | implemented | `main.rs:277` — accepted, no-op (#169): a non-JSON value is silently ignored |
 | `--allow-no-guardrails` | — | Enable bypassing all permission checks as an option, without it being enabled by default | implemented | `main.rs:520` (Jack's own flag, #143) |
 | `--allowedTools`, `--allowed-tools` | `<tools...>` | Comma/space-separated list of tool names to allow | implemented | `main.rs:267` (kebab long + visible camelCase alias, #164) |
 | `--append-system-prompt` | `<prompt>` | Append a system prompt to the default system prompt | implemented | `main.rs:259` (#155 S1) |
@@ -229,7 +229,7 @@ the exit-1 rejection, and emits `output_config.effort`; its resolved value is ob
 
 | Command | Purpose | Disposition | Grounding |
 |---|---|---|---|
-| `agents [options]` | List configured agents | gap | no `Subcommand` variant; declared `core-planned` — `surface-gaps.txt:39` (#155) |
+| `agents [options]` | List configured agents | implemented | `main.rs:667` `Subcommand` variant + `dump.rs:741` roster (#169) — User/Plugin/Built-in groups |
 | `auth` | Manage authentication (`login`, `logout`, `status`, `help`) | dropped-with-ruling | operator ruling 2026-10-14 (`docs/surface-plan.md` §RULING); refused by name — `main.rs:614` |
 | `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:605` |
 | `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:601` |

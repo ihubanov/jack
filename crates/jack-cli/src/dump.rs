@@ -725,6 +725,63 @@ pub fn dump_agents(json_out: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `jack agents` (#169) — the `agents` subcommand: a roster of the configured agents in up to three
+/// groups (`User agents:` / `Plugin agents:` / `Built-in agents:`), each entry
+/// `  <name> · <model>` (middle dot U+00B7).
+///
+/// **A group's heading prints only when that group has entries** — the group lines are
+/// config-gated (`docs/provenance/core/250-subcommands-runtime-fixture.md`: with an EMPTY config
+/// only `Built-in agents:` prints; User/Plugin are omitted). So `<N> active agents` counts the
+/// entries actually listed.
+///
+/// **This is a visible subcommand, not a `--dump-*` surface** — it lives here beside
+/// [`dump_agents`] only because this is where the sub-agent surface is rendered.
+///
+/// Jack's Built-in group is [`jack_core::SUBAGENT_TYPES`] (its OWN set — which includes
+/// `verification` / `session-takeover`), NOT a literal name list copied from any other surface; the
+/// model label is the [`jack_core::ModelChoice`] mapping every sub-agent shares. The User and
+/// Plugin groups come from config (a `<config-home>/agents/` roster and installed plugins) and are
+/// **empty on a clean config** — reading those layers is not implemented here, a declared
+/// non-coverage until the runtime fixture `conformance/fixtures/core/cli-subcommands-runtime.json`
+/// is activated.
+pub fn agent_roster() -> ExitCode {
+    let model_label = |choice: jack_core::ModelChoice| match choice {
+        jack_core::ModelChoice::Inherit => "inherit".to_string(),
+        jack_core::ModelChoice::Named(name) => name.to_string(),
+    };
+    // User / Plugin groups are config-sourced and empty on a clean config (see the doc note).
+    let user: Vec<(String, String)> = Vec::new();
+    let plugin: Vec<(String, String)> = Vec::new();
+    let builtin: Vec<(String, String)> = jack_core::SUBAGENT_TYPES
+        .iter()
+        .map(|name| {
+            let model = model_label(jack_core::subagent_definition(Some(name)).model);
+            ((*name).to_string(), model)
+        })
+        .collect();
+
+    let groups = [
+        ("User agents:", &user),
+        ("Plugin agents:", &plugin),
+        ("Built-in agents:", &builtin),
+    ];
+    let total: usize = groups.iter().map(|(_, group)| group.len()).sum();
+    println!("{total} active agents");
+    for (heading, group) in groups {
+        // Config-gated: an empty group's heading is OMITTED (not printed empty).
+        if group.is_empty() {
+            continue;
+        }
+
+        println!();
+        println!("{heading}");
+        for (name, model) in group {
+            println!("  {name} · {model}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `jack --dump-tasks [--json]` (#175).
 ///
 /// Render the **SAGE-backed task board** (`docs/spec/core/task-board.md`): it asks SAGE

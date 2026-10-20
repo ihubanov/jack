@@ -236,6 +236,26 @@ the captured help text, **BLOCKED for live re-verification** until the ban lifts
 `--setting-sources` detail — the exact effect of a **padded** list element (`"user, project"`) — is
 left strict (no trimming): the raw token is named in the refusal.
 
+# Provenance — core — #169: the `agents` subcommand + `--agent` / `--agents`
+
+Observation-backed provenance for the S7 surface (Surface parity S7, #155; bucket B of
+`docs/surface-plan.md`) and the runtime fixture `core/cli-subcommands-runtime.json`. The behaviour
+below is the non-interactive sweep of the pinned bundle (`reference.lock` =
+`77c04285d2e48c3cc1f7aa08d6bd65918097e9d8`), re-stated from
+`docs/spec/core/observation-sweep-noninteractive.md` §#169 and the controlled variation in
+`docs/provenance/core/250-subcommands-runtime-fixture.md` — no reference source was read. Jack's
+column is the implementation in this MR.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-14 | `agents` exits **0** and prints a roster headed `<N> active agents`, then one group per non-empty source — `User agents:` / `Plugin agents:` / `Built-in agents:` — each entry two-space-indented `  <name> · <model>` (middle dot U+00B7). | pinned entrypoint; non-interactive sweep §#169 | `docs/spec/core/observation-sweep-noninteractive.md` §#169 | — |
+| 2026-10-20 | The group lines are **config-gated**: with an EMPTY config only `Built-in agents:` prints (User/Plugin omitted). The Built-in set is the host's own — its literal names are NOT portable, so Jack renders its OWN [`SUBAGENT_TYPES`]. | varied ONE config element at a time and re-ran `agents` (`250-subcommands-runtime-fixture.md`) | §#169 | `core/cli-subcommands-runtime.json` (`agents`) |
+| 2026-10-14 | `agents list` exits **1** with `error: too many arguments for 'agents'. Expected 0 arguments but got 1.` | pinned entrypoint; non-interactive sweep §#169 | `docs/spec/core/observation-sweep-noninteractive.md` §#169 | `core/cli-subcommands-runtime.json` (`agents-list`) |
+| 2026-10-14 | `agents --setting-sources bogus` exits **1** with the §#168 sentence `Error processing --setting-sources: Invalid setting source: bogus. Valid options are: user, project, local` — the flag is validated AFTER the subcommand. | pinned entrypoint; non-interactive sweep §#169 | `docs/spec/core/observation-sweep-noninteractive.md` §#168/#169 | — |
+| 2026-10-14 | `--agent nosuchagent -p hi` exits **0** — an unknown agent name is **ignored**; a turn runs. | pinned entrypoint; non-interactive sweep §#169 | `docs/spec/core/observation-sweep-noninteractive.md` §#169 | — |
+| 2026-10-14 | `--agents notjson -p hi` exits **0** — a non-JSON value is **silently ignored**; a turn runs. | pinned entrypoint; non-interactive sweep §#169 | `docs/spec/core/observation-sweep-noninteractive.md` §#169 | — |
+| 2026-10-14 | **jack-cli implements the S7 surface (#169):** the `agents` subcommand renders the roster — Jack's Built-in group from [`SUBAGENT_TYPES`] (`crates/jack-core/src/agents.rs`), the User/Plugin groups config-sourced and empty on a clean config, so on a clean config only `Built-in agents:` prints (the config-gated observation). `agents list` refuses with the observed commander wording (captured by a hidden positional, not clap's own message). `agents` carries its OWN `--setting-sources`, validated with the #168 sentence. `--agent` / `--agents` are parsed and **ignored** — an unknown name and a non-JSON value are both accepted-and-ignored (a declared non-coverage: the value is never resolved/registered). The three `core-planned` rows are **removed** from `conformance/surface-gaps.txt` (a declaration that outlives its landing is a stale row the surface-coverage gate REDs). | Realization of the sweep above; graded by `crates/jack-cli/tests/cli.rs` (`agents_renders_the_builtin_group_and_gates_empty_groups`, `agents_list_is_refused_with_the_observed_wording`, `agents_validates_its_own_setting_sources`, `agent_flags_are_accepted_and_ignored`, `agents_is_a_real_subcommand_in_help`) and `--help` presence via the surface-coverage gate | `docs/spec/core/cli-surface.md` §3/§4, `docs/spec/core/observation-sweep-noninteractive.md` §#169 | `conformance/fixtures/core/cli-subcommands-runtime.json` (cases `agents`, `agents-list`) — **PENDING** until jack-spec activates it |
+
 # Provenance — core / task board (#175)
 
 Observation-backed provenance for the task board (`docs/spec/core/task-board.md`). Two bases:

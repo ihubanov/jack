@@ -3,8 +3,8 @@
 # The DECLARED side of the ledger. It DERIVES from the surface-scope split (docs/surface-scope.md), but
 # its COUNTS are re-measured from the rows below, never asserted — a header that names a count is a
 # CLAIM, and this one had gone stale (it read "34 missing items (26 flags + 8 subcommands)" while the
-# file held 37 rows). Re-count with `grep -cE '^(flag|command|subcommand)\|'`. Current: 14 flag ·
-# 4 command · 19 subcommand = 37 declared. Rows LEAVE this file as items land (#164/#165 landed the
+# file held 37 rows). Re-count with `grep -cE '^(flag|command|subcommand)\|'`. Current: 3 flag ·
+# 3 command · 19 subcommand = 25 declared. Rows LEAVE this file as items land (#164/#165 landed the
 # tools + debug flags on main; #155 buckets A+D landed ten flags and four commands) — the count only
 # goes down, and a row that outlives its landing is a STALE DECLARATION the gate REDs.
 # LEVEL 2 (#164-#172): the 19 subcommands under mcp/plugin/auth are placed at the foot of this file
@@ -28,13 +28,10 @@
 # `--worktree`; #168 S6 landed `--setting-sources` / `--strict-mcp-config` /
 # `--messaging-socket-path` — the count only goes down.
 flag|--tools|core-planned|#155
-flag|--agents|core-planned|#155
 flag|--disable-slash-commands|core-planned|#155
 flag|--plugin-dir|core-planned|#155
-flag|--agent|core-planned|#155
 command|plugin|core-planned|#155
 command|mcp|core-planned|#155
-command|agents|core-planned|#155
 #
 # LANDED as ACCEPT-AND-IGNORE (#155 bucket A, docs/surface-plan.md): the ten flags below now PARSE
 # and do NOTHING, so they appear in Jack's --help and are no longer GAPS — their declarations were
@@ -88,3 +85,7 @@ subcommand|plugin/validate|core-planned|#172
 #   STALE (implemented by an earlier landing, still declared): --system-prompt --append-system-prompt
 # `auth` stays a non-goal (operator ruling 2026-10-14 — see docs/surface-plan.md); its reason and the
 # demonstration-by-execution land in the auth MR.
+#
+# LANDED by #169 (S7), so deleted from the ledger above: command `agents`, flags `--agent` /
+# `--agents` (crates/jack-cli/src/main.rs; the roster renders in crates/jack-cli/src/dump.rs) — a
+# declaration that outlives its landing is a STALE DECLARATION the gate REDs.
