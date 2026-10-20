@@ -3160,3 +3160,76 @@ fn gate42_the_rewind_picker_esc_cancels_without_restoring() {
     );
     sess.quit();
 }
+
+/// GATE 43 (T-40) — `shift+tab` cycles the permission mode **and the cycle is wired**: with
+/// `JACK_PERM_DENY=Bash` and no `--no-guardrails`, a Bash tool call is refused under `default` and
+/// RUNS once the mode flips to `bypassPermissions`. The composer's indicator names the mode.
+///
+/// The point is not that a key relabels a badge — it is that the key changes whether a tool is
+/// gated, which is why a mode cycle exists at all. A cycle that only redrew the label would be the
+/// dead-key class the status row bans (#145/T-50, T-50's "hint that advertises a dead key"). The
+/// marker is single-quoted inside the command (`DENIED_'PROBE'`) so it reaches the grid only via
+/// the tool's RESULT — never the echoed `● Bash(<cmd>)` call header, which would make the deny half
+/// pass vacuously (the gate39/40 lesson).
+#[test]
+fn gate43_shift_tab_cycles_the_permission_mode_and_the_cycle_gates_a_tool() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let base = serve_seq(vec![
+        tool_use_turn_body("c1", "Bash", "{\"command\":\"echo DENIED_'PROBE'\"}"),
+        text_turn_body("TURN1_DONE_QQ"),
+        tool_use_turn_body("c2", "Bash", "{\"command\":\"echo ALLOWED_'PROBE'\"}"),
+        text_turn_body("TURN2_DONE_QQ"),
+    ]);
+    // `start_perm` runs the REAL engine (no `--no-guardrails`) so `JACK_PERM_DENY` is in force.
+    let sess = Session::start_perm(&base, &home, &[("JACK_PERM_DENY", "Bash")]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    // The composer's indicator starts at `default`.
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("default")),
+        "the permission-mode indicator never showed 'default' (T-40):\n{}",
+        sess.grid_text()
+    );
+    // Turn 1 under `default`: `JACK_PERM_DENY` refuses the Bash call — its RESULT never appears.
+    sess.send(b"one");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("TURN1_DONE_QQ")),
+        "turn 1 did not finish:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("DENIED_PROBE"),
+        "the Bash call ran under `default` despite JACK_PERM_DENY=Bash — the engine is not gated \
+         (T-40):\n{}",
+        sess.grid_text()
+    );
+    // `shift+tab` → bypassPermissions: the indicator flips.
+    sess.send(b"\x1b[Z");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("bypass")),
+        "`shift+tab` did not flip the indicator to bypass (T-40):\n{}",
+        sess.grid_text()
+    );
+    // Turn 2 under bypass: the SAME kind of Bash call now runs — its result appears.
+    sess.send(b"two");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("TURN2_DONE_QQ")),
+        "turn 2 did not finish:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("ALLOWED_PROBE")),
+        "the Bash call did not run after `shift+tab` flipped to bypass — the key is not wired to \
+         the engine (T-40):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
