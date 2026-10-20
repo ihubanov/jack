@@ -1350,7 +1350,7 @@ fn is_mutating(request: &PermissionRequest) -> bool {
 /// - `plan` — `Deny` for a **mutating** request (an edit-class tool or a non-read-only `Bash`),
 ///   `Allow` otherwise (read-only analysis is permitted).
 ///
-/// **Declared non-coverage (§8).** The reference's mode-specific effects are *unobserved*
+/// **Declared non-coverage (§8).** The mode-specific effects are *unobserved*
 /// (`docs/spec/perm/permission-model.md` §8: "plan (no writes), acceptEdits (auto-approve
 /// edits)"). This mapping is therefore **Jack's own design**, named here, not claimed against any
 /// observed contract.
