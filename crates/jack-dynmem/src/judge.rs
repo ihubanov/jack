@@ -35,6 +35,54 @@ use serde_json::Value;
 /// per-machine service; a URL pointing at another host is somebody else's deployment.
 pub const DEFAULT_JUDGE_URL: &str = "http://127.0.0.1:8791";
 
+/// The env names selecting how the judge is reached (#224): Jack's own `JACK_JUDGE_MODE`, falling
+/// back to the harness name `HUNCH_MODE` the operator's `hunchMcp.ts` uses. A value other than
+/// `library` (case-insensitive) resolves to [`JudgeMode::Http`] — the mode is fail-safe to the path
+/// that is always available.
+pub const JUDGE_MODE_KEYS: &[&str] = &["JACK_JUDGE_MODE", "HUNCH_MODE"];
+
+/// How the judge is reached (#224).
+///
+/// [`JudgeMode::Http`] is the current path: one `POST /v1/judge` to the per-machine service. The
+/// judge must not become a central service — in claude-local it is **per instance** — so
+/// [`JudgeMode::Library`] is the warm **in-process** mode: one judge child per session, spoken to
+/// over JSON-RPC on stdin/stdout and kept warm — no daemon, no port, and it dies with the session.
+///
+/// **The trap, already paid for once (#224):** the library child must be spawned with a **managed
+/// config file**, never env-only. Env-only configuration falls back to a low-accuracy single-token
+/// mode *silently*, and the judge then looks like it is working while being much worse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JudgeMode {
+    /// `POST <url>/v1/judge` — the per-machine service (the default).
+    #[default]
+    Http,
+    /// A warm in-process judge child over stdio (#224): no daemon, no port, dies with the session.
+    Library,
+}
+
+impl JudgeMode {
+    /// The mode's wire/env spelling.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JudgeMode::Http => "http",
+            JudgeMode::Library => "library",
+        }
+    }
+}
+
+/// Parse a [`JudgeMode`] from its env value. Only an explicit `library` (case-insensitive,
+/// trimmed) selects the library mode; anything else — including a typo — is [`JudgeMode::Http`],
+/// so an unreadable mode never silently disables the judge.
+#[must_use]
+fn parse_judge_mode(s: &str) -> JudgeMode {
+    if s.trim().eq_ignore_ascii_case("library") {
+        JudgeMode::Library
+    } else {
+        JudgeMode::Http
+    }
+}
+
 /// Budget for one judgement, sized above the **tail** rather than the median. A slow judgement
 /// costs the caller's latency, and a timeout fails *open* to `None` — which is indistinguishable
 /// from "the judge said no" — so the call that lands in the tail is the one that must not be cut
@@ -107,6 +155,8 @@ pub struct JudgeConfig {
     pub model: Option<String>,
     /// The API key ([`JUDGE_API_KEY_KEYS`]); `None` sends no `authorization` header.
     pub api_key: Option<String>,
+    /// How the judge is reached ([`JUDGE_MODE_KEYS`], #224); defaults to [`JudgeMode::Http`].
+    pub mode: JudgeMode,
 }
 
 /// Resolve the judge config through a caller-supplied key getter — the pure, testable core of
@@ -120,10 +170,14 @@ pub fn judge_config_with(get: impl Fn(&[&str]) -> Option<String>) -> JudgeConfig
         .unwrap_or_else(|| DEFAULT_JUDGE_URL.to_string());
     let model = get(JUDGE_MODEL_KEYS).filter(|m| !m.is_empty());
     let api_key = get(JUDGE_API_KEY_KEYS).filter(|k| !k.is_empty());
+    let mode = get(JUDGE_MODE_KEYS)
+        .map(|m| parse_judge_mode(&m))
+        .unwrap_or_default();
     JudgeConfig {
         url,
         model,
         api_key,
+        mode,
     }
 }
 
@@ -266,11 +320,12 @@ mod tests {
 
     #[test]
     fn config_defaults_to_loopback_and_reads_jack_names() {
-        // Nothing set → the loopback default, no model, no key.
+        // Nothing set → the loopback default, no model, no key, HTTP mode.
         let cfg = judge_config_with(|_| None);
         assert_eq!(cfg.url, DEFAULT_JUDGE_URL);
         assert_eq!(cfg.model, None);
         assert_eq!(cfg.api_key, None);
+        assert_eq!(cfg.mode, JudgeMode::Http);
 
         // A trailing slash is trimmed; model/key come through.
         let cfg = judge_config_with(|keys| match keys {
@@ -288,6 +343,24 @@ mod tests {
             judge_config_with(|_| Some("   ".into())).url,
             DEFAULT_JUDGE_URL
         );
+    }
+
+    #[test]
+    fn mode_resolves_to_library_only_on_an_explicit_value() {
+        // Jack's own name wins; `library` (any case, padded) selects the in-process mode (#224).
+        let lib = " Library ";
+        let cfg = judge_config_with(|keys| (keys == JUDGE_MODE_KEYS).then(|| lib.into()));
+        assert_eq!(cfg.mode, JudgeMode::Library);
+        assert_eq!(cfg.mode.as_str(), "library");
+        // Anything else — including a typo — is fail-safe to HTTP, never silently disabled.
+        for v in ["http", "HTTP", "libary", "", "1"] {
+            let cfg = judge_config_with(move |keys| (keys == JUDGE_MODE_KEYS).then(|| v.into()));
+            assert_eq!(
+                cfg.mode,
+                JudgeMode::Http,
+                "value {v:?} must fall back to http"
+            );
+        }
     }
 
     #[test]
@@ -351,6 +424,7 @@ mod tests {
             url: "http://unused".into(),
             model: None,
             api_key: None,
+            mode: JudgeMode::Http,
         };
         let empty = BTreeMap::new();
         assert_eq!(
@@ -366,6 +440,7 @@ mod tests {
             url: "http://unused".into(),
             model: None,
             api_key: None,
+            mode: JudgeMode::Http,
         };
         assert_eq!(
             judge_yes_no(&json!({}), &checks(), &cfg, None, 1000).await,

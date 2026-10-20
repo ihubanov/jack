@@ -73,7 +73,7 @@ pub use groups::{
 pub use hybrid::{bm25_scores, build_index, rrf_fuse_scores, tokenize, Bm25Index};
 pub use judge::{
     is_unsure, judge_config, judge_config_with, judge_request_body, judge_yes_no,
-    parse_yes_no_results, Effort, JudgeConfig, YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS,
+    parse_yes_no_results, Effort, JudgeConfig, JudgeMode, YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS,
     DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
 };
 pub use thread::{

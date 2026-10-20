@@ -243,6 +243,27 @@ the tier is armed but a quiet no-op — the arming is wired, not yet exercised e
 (check wording, which retirements populate the done ledger, `DEFAULT_STALE_TURNS`) remain open.
 | 2026-10-19 | **Working-memory groups — the ledger #228 trio `13d31e79`/`00e3795e`/`e7c20c97`, behind the opt-in flag (slice 8).** The pinned turns are read as an **active group** at read time: the active objective in full, then the **referents** it binds oldest→newest (capped `MAX_GROUP_REFS = 4`), then up to `MAX_OBJECTIVES - 1 = 3` other objectives as one-line verbatim handles (`HEAD_LINE_LEN = 120`, word-boundary cut). A **gated cursor** (`GroupCursor`) holds the active head through a vague cue and switches only when a rival scores more than `SWITCH_MARGIN = 0.15` higher, at which point the just-left head's handle is suppressed for `SUPPRESS_TURNS = 2` folds. Only the active group's items carry `RecallSource::Pin`, so only it seeds qexpand (#222). The one **write-time** judgement is the binary objective-vs-referent classify (`ThreadJudge::classify_head`, `head_check()`), which **fails toward objective**; the switch is `JACK_DYN_MEM_THREAD_GROUPS`, **default ON**, `=0` opts out. **No classified head ⇒ `render_groups` returns `None` ⇒ the flat tier's injection byte-for-byte.** | The #221 issue notes (`e7c20c97` constant list + `HEAD_CHECK` wording; `13d31e79`/`00e3795e` group behaviour); graded by `groups::tests::constants_match_the_operator_notes`, `groups::tests::no_objective_heads_falls_back_to_flat`, `groups::tests::active_group_holds_objective_then_referents`, `groups::tests::a_rival_head_switches_only_with_the_margin`, `groups::tests::head_line_cuts_at_a_word_boundary`, `thread::tests::groups_flag_is_default_on_and_only_explicit_falsy_turns_it_off`, `thread::tests::groups_on_falls_back_to_flat_without_objective_heads`, and `thread_judge::tests::check_wording_carries_the_ledger_constraints`. | — (operator-authored port) | — (unit fixtures) |
 
+# Provenance — dynmem — the judge mode seam (#224)
+
+**Ported from the operator's own code, not from the running reference.** The judge is the
+operator-authored `judge/hunch.ts` / `hunchMcp.ts` in claude-local (operator-authored, not
+vendor-forked), so Jack's clean-room discipline is not engaged; there is no reference observation to
+pin. This fragment records the mode **seam**; the warm in-process child itself is not yet wired (see
+Non-coverage).
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-19 | **The judge has a mode, resolved from Jack's own name with the harness name as fallback.** `JudgeMode` is `Http` (one `POST <url>/v1/judge` to the per-machine service — the default) or `Library` (the warm in-process child over stdio, #224: no daemon, no port, dies with the session). It is resolved from `JACK_JUDGE_MODE`, falling back to the harness `HUNCH_MODE`; only an explicit `library` (case-insensitive, trimmed) selects the library mode — anything else, including a typo, is fail-safe to `Http`, so an unreadable mode never silently disables the judge. | Ported from the operator's `hunchMcp.ts` `HUNCH_MODE=library` flag (#224); graded by `judge::tests::mode_resolves_to_library_only_on_an_explicit_value`. | — (operator-authored port) | — (unit fixtures) |
+| 2026-10-19 | **Selecting `Library` with no provisioned child is fail-open.** `live_thread_judge` dispatches on the mode; the library branch is **absent** (there is no child to talk to), and absence is the same fail-open floor as every other unreachable judge — `observe_turn` is a quiet no-op, never an error. The mode seam is live so the child transport can land without a second config change. | The #224 note + the client's fail-open contract; graded by `thread_judge::tests::library_mode_without_a_provisioned_child_is_fail_open`. | — | — (unit fixtures) |
+
+**Non-coverage (#224).** The warm in-process library **child transport** is not yet wired: its entry
+point and **managed config file** come from provisioning, which Jack deliberately does **not** port
+as a network side-door (the reference's `hunchProvision` `git clone`s and `pip install`s a service
+into `$HOME` — the #202 launch-safety note). The trap #224 paid for once — a child spawned
+**env-only** silently falls back to a low-accuracy single-token mode — is recorded on `JudgeMode` so
+the transport that lands honours it: the child **must** be spawned with a managed config file. Until
+the child lands, `Library` resolves correctly but is fail-open absent.
+
 # Provenance — dynmem — the debug sink and the sufficiency measure (#225)
 
 **Ported from the operator's own code, not from the running reference.** The source is the
