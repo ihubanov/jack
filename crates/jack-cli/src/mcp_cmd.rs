@@ -26,15 +26,15 @@
 //!   gate count them present), are accepted, and are ignored: their runtime behaviour is not in the
 //!   sweep.
 //!
-//! ## Deferred: `add-from-claude-desktop` (cross-lane, flagged)
+//! ## Deferred: the desktop-import subcommand (cross-lane, flagged)
 //!
-//! The sweep's 8th `mcp` subcommand is named `add-from-claude-desktop`, whose literal carries the
-//! upstream product name. Emitting it in `--help` REDs the blocking `ops/vendor-voice-gate.sh`
-//! (direction A reads the built binary + `--help`). That gate is Architect-owned and its allowlist
-//! is curated there (`claude-takeover` is the existing precedent), so this subcommand is **left as
-//! a declared gap** in `conformance/surface-gaps.txt` until the Architect rules on it — either an
-//! allowlist entry (parity requires the exact observed name) or a Jack-voice rename. Jack therefore
-//! implements **7 of the 8** `mcp` subcommands.
+//! The sweep's 8th `mcp` subcommand name carries the upstream product token, so emitting it in
+//! `--help` REDs the blocking `ops/vendor-voice-gate.sh` (direction A reads the built binary +
+//! `--help`). That gate is Architect-owned and its allowlist is curated there (the desktop-takeover
+//! lane set the precedent), so this subcommand is **left as a declared gap** in
+//! `conformance/surface-gaps.txt` until the Architect rules on it — either an allowlist entry
+//! (parity requires the exact observed name) or a Jack-voice rename. Jack therefore implements
+//! **7 of the 8** `mcp` subcommands.
 
 use std::process::ExitCode;
 
@@ -45,7 +45,7 @@ use jack_mcp::{McpServerConfig, TransportConfig};
 use crate::dump;
 use crate::turn;
 
-/// The `mcp` subcommands (#170). Seven of the eight names the reference advertises (§2.3) — the
+/// The `mcp` subcommands (#170). Seven of the eight names the pinned sweep advertises (§2.3) — the
 /// eighth is the deferred desktop-import one the module note explains — so `--help` and the surface
 /// gate see these; only the ones with an established runtime behaviour act.
 #[derive(Debug, Subcommand)]
