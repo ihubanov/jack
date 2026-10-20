@@ -56,10 +56,10 @@ command|mcp|core-planned|#155
 # permanent non-goal. The auth story IS the bring-your-own-endpoint config: JACK_BASE_URL /
 # JACK_API_KEY / JACK_MODEL (crates/jack-config/src/lib.rs). Each row below refuses BY NAME (non-zero
 # exit + this reason) — a non-goal that is absent but SILENT is RED.
-command|auth|non-goal|Jack has no account: it uses openai/anthropic-compatible endpoints YOU supply — set JACK_BASE_URL / JACK_API_KEY / JACK_MODEL (operator ruling 2026-10-14)
-subcommand|auth/login|non-goal|no account to log in to: configure JACK_BASE_URL / JACK_API_KEY for your own endpoint (operator 2026-10-14)
-subcommand|auth/logout|non-goal|nothing to log out of: your endpoint config is the JACK_* env vars (operator 2026-10-14)
-subcommand|auth/status|non-goal|no subscription status exists: check JACK_BASE_URL reaches your gateway (operator 2026-10-14)
+command|auth|non-goal|Jack has no account: it uses openai/anthropic-compatible endpoints YOU supply — set JACK_BASE_URL / JACK_API_KEY / JACK_MODEL — OPERATOR-RULED 2026-10-14: permanent NON-GOAL; do NOT implement, wire, or rename (see #155 ruling note, docs/surface-plan.md §RULING, !306)
+subcommand|auth/login|non-goal|no account to log in to: configure JACK_BASE_URL / JACK_API_KEY for your own endpoint — OPERATOR-RULED 2026-10-14: permanent NON-GOAL; do NOT implement, wire, or rename (see #155 ruling note, !306)
+subcommand|auth/logout|non-goal|nothing to log out of: your endpoint config is the JACK_* env vars — OPERATOR-RULED 2026-10-14: permanent NON-GOAL; do NOT implement, wire, or rename (see #155 ruling note, !306)
+subcommand|auth/status|non-goal|no subscription status exists: check JACK_BASE_URL reaches your gateway — OPERATOR-RULED 2026-10-14: permanent NON-GOAL; do NOT implement, wire, or rename (see #155 ruling note, !306)
 #
 # LEVEL 2 — subcommands (#164-#172 observation sweep, docs/spec/core/observation-sweep-noninteractive.md).
 # 19 subcommands under mcp (8) / plugin (8) / auth (3); every one is measured as MISSING from Jack
@@ -122,6 +122,6 @@ subsubcommand|plugin/marketplace/add|core-planned|#172
 subsubcommand|plugin/marketplace/list|core-planned|#172
 subsubcommand|plugin/marketplace/remove|core-planned|#172
 subsubcommand|plugin/marketplace/update|core-planned|#172
-subsubcommand|auth/login|non-goal|no account to log in to: configure JACK_BASE_URL / JACK_API_KEY for your own endpoint (operator 2026-10-14)
-subsubcommand|auth/logout|non-goal|nothing to log out of: your endpoint config is the JACK_* env vars (operator 2026-10-14)
-subsubcommand|auth/status|non-goal|no subscription status exists: check JACK_BASE_URL reaches your gateway (operator 2026-10-14)
+subsubcommand|auth/login|non-goal|no account to log in to: configure JACK_BASE_URL / JACK_API_KEY for your own endpoint — OPERATOR-RULED 2026-10-14: permanent NON-GOAL (the level-3 twin of the level-2 row); do NOT implement, wire, or rename (see #155 ruling note, !306)
+subsubcommand|auth/logout|non-goal|nothing to log out of: your endpoint config is the JACK_* env vars — OPERATOR-RULED 2026-10-14: permanent NON-GOAL (the level-3 twin of the level-2 row); do NOT implement, wire, or rename (see #155 ruling note, !306)
+subsubcommand|auth/status|non-goal|no subscription status exists: check JACK_BASE_URL reaches your gateway — OPERATOR-RULED 2026-10-14: permanent NON-GOAL (the level-3 twin of the level-2 row); do NOT implement, wire, or rename (see #155 ruling note, !306)
