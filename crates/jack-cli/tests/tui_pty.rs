@@ -2928,13 +2928,20 @@ fn gate38_a_bang_prefix_runs_a_shell_command_in_the_session_and_never_reaches_th
 // that).
 
 /// The `Bash` tool-turn body answer for the permission gates: the first model call proposes
-/// `echo PERMPROBE_OK`, and — if the tool is allowed to run — Jack's follow-up renders `final_text`.
+/// `echo PERMPROBE_'OK'` (which prints `PERMPROBE_OK`), and — if the tool is allowed to run —
+/// Jack's follow-up renders `final_text`.
 fn perm_bash_turn() -> String {
+    // The command single-quotes around the marker so the invoked string does NOT itself contain
+    // `PERMPROBE_OK`: the call header renders args (`● Bash(<cmd>)`), so a raw literal here would
+    // put `PERMPROBE_OK` on screen from the ECHOED COMMAND alone. That makes the allow gate pass
+    // vacuously and the deny gate (`!contains("PERMPROBE_OK")`) fail regardless of behaviour —
+    // the marker must only reach the grid via the tool's RESULT. Mirrors gate24's
+    // `TOOLPROBE_'RESULT'`.
     serve_turn_shape(
         "let me run that",
         "call_perm",
         "Bash",
-        "{\"command\":\"echo PERMPROBE_OK\"}",
+        "{\"command\":\"echo PERMPROBE_'OK'\"}",
         "PERM_TURN_DONE_QQ",
     )
 }
