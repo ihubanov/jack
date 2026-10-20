@@ -654,6 +654,8 @@ pub async fn run_interactive(
     let mode_confirm_ui = Arc::clone(&ui);
     let bypass_driver = Arc::clone(&bypass);
     let mode_confirmed_driver = Arc::clone(&mode_confirmed);
+    // T-44: the key reader toggles the full-screen transcript view through this handle.
+    let transcript_ui = Arc::clone(&ui);
     // T-40: paint the initial indicator so the mode in force is visible before the first cycle.
     ui.set_permission_mode(
         jack_tui::PermMode::from_bypass(bypass.load(std::sync::atomic::Ordering::Relaxed)).label(),
@@ -765,6 +767,8 @@ pub async fn run_interactive(
         move |label| mode_ui.set_permission_mode(label),
         // T-41: the key reader opens the opt-in dialog before the mode ever flips.
         move || mode_confirm_ui.render_mode_confirm(),
+        // T-44: `ctrl+o` toggles the full-screen transcript scrollback view (renderer-owned state).
+        move || transcript_ui.toggle_transcript_screen(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -1351,6 +1355,7 @@ fn to_keymap_key(
         KeyCode::Char('q') if ctrl => Some(Key::CtrlQ),
         KeyCode::Char('t') if ctrl => Some(Key::CtrlT),
         KeyCode::Char('e') if ctrl => Some(Key::CtrlE),
+        KeyCode::Char('o') if ctrl => Some(Key::CtrlO),
         _ => None,
     }
 }
@@ -1469,7 +1474,7 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D, O, G>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -1481,6 +1486,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G>(
     on_modal: D,
     on_mode: O,
     on_mode_confirm: G,
+    on_transcript: T,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -1489,6 +1495,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G>(
     D: Fn(crossterm::event::KeyCode, crossterm::event::KeyModifiers) -> ModalRoute + Send + 'static,
     O: Fn(&'static str) + Send + 'static,
     G: Fn() + Send + 'static,
+    T: Fn() + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -1634,6 +1641,11 @@ fn spawn_key_reader<F, M, S, K, D, O, G>(
                                 on_mode(jack_tui::PermMode::from_bypass(entering_bypass).label());
                             }
                         }
+                        // T-44: `ctrl+o` toggles the full-screen transcript scrollback view. The
+                        // renderer owns the screen state, so the key reader just calls through; the
+                        // same key toggles it back. A dialog/rewind overlay still owns the keyboard
+                        // (routed earlier), so this never fires mid-answer.
+                        Some(Key::CtrlO) => on_transcript(),
                         Some(Key::CtrlC) => {
                             let now = std::time::Instant::now();
                             let is_double = last_ctrl_c

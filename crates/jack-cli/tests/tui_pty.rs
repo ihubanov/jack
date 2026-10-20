@@ -1731,6 +1731,68 @@ fn gate16_keyboard_scrollback_scrolls_the_transcript() {
     );
 }
 
+/// GATE 45 (T-44) — a key toggles the full-screen transcript scrollback view.
+///
+/// `ctrl+o` switches the **prompt** screen (header / transcript pane / composer / status) for a
+/// full-screen **transcript** view — the transcript alone, filling the frame, with the prompt's
+/// chrome hidden — so a long history can be read back without the prompt in the way; the same key
+/// toggles it back. This pins the toggle **wiring** end-to-end through a real pty.
+///
+/// **Non-coverage:** the toggle KEY is Jack's own. `docs/spec/tui/interactive.md` §6 pins only the
+/// observed bindings and §7 states the reference's `? for shortcuts` overlay was **never** opened —
+/// so the reference's exact key for this view is unobserved and is not inferred here.
+#[test]
+fn gate45_ctrl_o_toggles_the_full_screen_transcript_view() {
+    let _serial = pty_lock();
+    // 60 numbered lines so the transcript is longer than any view and the tail anchors.
+    let reply: String = (0..60).map(|n| format!("SCROLL_{n:02}\n")).collect();
+    let sess = boot_reply(&reply);
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("SCROLL_59")),
+        "the tail never rendered:\n{}",
+        sess.grid_text()
+    );
+    // Prompt screen: the composer prompt (`❯`, drawn ONLY by the composer — transcript rows use
+    // `▸`) is up and the transcript view's title is not.
+    assert!(
+        sess.grid_text().contains('\u{276f}'),
+        "the prompt screen's composer prompt is missing:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("ctrl+o to close"),
+        "the transcript view is up before it was toggled on:\n{}",
+        sess.grid_text()
+    );
+    // ctrl+o → the full-screen transcript view: its title appears, the composer is gone.
+    sess.send(&[0x0f]); // Ctrl+O
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ctrl+o to close")),
+        "ctrl+o did not open the full-screen transcript view (T-44):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains('\u{276f}'),
+        "the composer is still drawn in the transcript view:\n{}",
+        sess.grid_text()
+    );
+    // ctrl+o again → back to the prompt screen.
+    sess.send(&[0x0f]); // Ctrl+O
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains('\u{276f}')),
+        "ctrl+o did not close the full-screen transcript view:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("ctrl+o to close"),
+        "the transcript view is still up after toggling off:\n{}",
+        sess.grid_text()
+    );
+}
+
 /// GATE 17 (#200) — the EXACT set of DEC mouse modes Jack emits on enter and on leave.
 ///
 /// The #200 regression was not "no mouse": crossterm's `EnableMouseCapture` also sets 1002/1003

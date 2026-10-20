@@ -239,6 +239,13 @@ pub struct TuiUi<B: Backend> {
     /// force, drawn on the composer row. Set by the interactive key reader when `shift+tab`
     /// cycles the mode ([`TuiUi::set_permission_mode`]); defaults to `default`.
     perm_mode: Mutex<String>,
+    /// The full-screen transcript scrollback view (**T-44**). When `true`, [`TuiUi::draw`] renders
+    /// the transcript alone, filling the frame, instead of the prompt screen (header / transcript
+    /// pane / composer / status row) — so a long history can be read back without the prompt in the
+    /// way. Toggled by the interactive key reader on `Ctrl-O`
+    /// ([`TuiUi::toggle_transcript_screen`]); the same [`TuiUi::scroll_back`] offset drives both
+    /// screens, so PgUp/PgDn keep scrolling here. Defaults to `false` (the prompt screen).
+    transcript_screen: Mutex<bool>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -278,6 +285,7 @@ impl<B: Backend> TuiUi<B> {
             scroll_back: Mutex::new(0),
             composer_cursor: Mutex::new(0),
             perm_mode: Mutex::new("default".to_string()),
+            transcript_screen: Mutex::new(false),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -518,6 +526,26 @@ impl<B: Backend> TuiUi<B> {
             ScrollCmd::Home => self.scroll_up(u16::MAX),
             ScrollCmd::End => self.scroll_down(u16::MAX),
         }
+    }
+
+    /// Toggle the full-screen transcript scrollback view (**T-44**) and redraw. The interactive key
+    /// reader calls this on `Ctrl-O`. While the view is on, [`TuiUi::draw`] renders the transcript
+    /// alone — filling the frame, with the prompt screen's header, composer and status rows hidden
+    /// — so a long history can be read back without the prompt in the way; toggling again restores
+    /// the prompt screen. A pending dialog/rewind overlay is still drawn on top, so a decision the
+    /// user is mid-answer on is never hidden behind the transcript.
+    pub fn toggle_transcript_screen(&self) {
+        {
+            let mut on = self.transcript_screen.lock().unwrap();
+            *on = !*on;
+        }
+        self.draw();
+    }
+
+    /// Whether the full-screen transcript scrollback view is currently on (**T-44**).
+    #[must_use]
+    pub fn transcript_screen(&self) -> bool {
+        *self.transcript_screen.lock().unwrap()
     }
 
     /// Place the composer caret at terminal column `col` (#200). The composer text starts at column
@@ -956,7 +984,33 @@ impl<B: Backend> TuiUi<B> {
         let mode_confirm = self.pending_mode_confirm.lock().unwrap().clone();
         let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
+        let transcript_screen = *self.transcript_screen.lock().unwrap();
         let _ = term.draw(|f| {
+            // T-44: the full-screen transcript scrollback view. When on, the transcript fills the
+            // whole frame — the prompt screen's header, composer and status rows are hidden — so a
+            // long history can be read back without the prompt in the way. The SAME `scroll_back`
+            // offset drives this view as the prompt screen's pane, so PgUp/PgDn and Home/End keep
+            // scrolling here. A pending dialog/rewind is still drawn over it, so a decision the user
+            // is mid-answer on is never hidden.
+            if transcript_screen {
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title("transcript \u{b7} ctrl+o to close");
+                let inner = block.inner(f.area());
+                let body = Paragraph::new(transcript.clone()).wrap(Wrap { trim: false });
+                let lines = body.line_count(inner.width.max(1));
+                let tail = lines.saturating_sub(inner.height as usize);
+                let back = *self.scroll_back.lock().unwrap() as usize;
+                let offset = tail.saturating_sub(back) as u16;
+                f.render_widget(body.scroll((offset, 0)).block(block), f.area());
+                if let Some(dialog) = &dialog {
+                    render_dialog_overlay(f, dialog, selected);
+                }
+                if let Some(rewind) = &rewind {
+                    render_rewind_overlay(f, rewind, rewind_selected);
+                }
+                return;
+            }
             // Panes (#190): an information header, the transcript (fills), the composer between two
             // rules, and a status row. The header carries model/cwd/branch so the top row is not a
             // bare word.
@@ -1791,6 +1845,46 @@ mod tests {
         assert!(
             !text.contains("? for shortcuts") && !text.contains("/effort"),
             "the footer must not advertise absent features: {text:?}"
+        );
+    }
+
+    /// T-44: the full-screen transcript view is a **render mode**, not a second terminal —
+    /// toggling swaps the frame (the prompt chrome is replaced by the transcript view's title) and
+    /// toggling again restores the prompt screen. This is the renderer-level pin; the END-TO-END
+    /// keypress wiring is `crates/jack-cli/tests/tui_pty.rs::gate45`.
+    #[test]
+    fn toggling_the_transcript_screen_swaps_the_frame() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.push_line("hello-transcript");
+        let prompt = frame(&ui);
+        assert!(prompt.contains('\u{276f}'), "prompt screen shows the composer: {prompt:?}");
+        assert!(!ui.transcript_screen(), "the prompt screen is the default");
+        assert!(
+            !prompt.contains("ctrl+o to close"),
+            "no transcript title on the prompt screen: {prompt:?}"
+        );
+
+        ui.toggle_transcript_screen();
+        assert!(ui.transcript_screen(), "the toggle turns the view on");
+        let view = frame(&ui);
+        assert!(
+            view.contains("ctrl+o to close"),
+            "the transcript view titles the frame: {view:?}"
+        );
+        assert!(
+            view.contains("hello-transcript"),
+            "the transcript content is shown: {view:?}"
+        );
+        assert!(
+            !view.contains('\u{276f}'),
+            "the composer is hidden in the transcript view: {view:?}"
+        );
+
+        ui.toggle_transcript_screen();
+        assert!(!ui.transcript_screen(), "the toggle turns the view back off");
+        assert!(
+            !frame(&ui).contains("ctrl+o to close"),
+            "toggling back restores the prompt screen"
         );
     }
 

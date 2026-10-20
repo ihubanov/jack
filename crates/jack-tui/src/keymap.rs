@@ -51,6 +51,8 @@ pub enum Key {
     CtrlD,
     /// Ctrl+Q — a quit key; the same exit intent as `/quit` (§10 action table).
     CtrlQ,
+    /// Ctrl+O — toggle the full-screen transcript scrollback view (**T-44**).
+    CtrlO,
 }
 
 /// What a key means while the **permission dialog** is open (spec §6).
@@ -80,6 +82,8 @@ pub enum ComposerKey {
     Exit,
     /// `shift+tab` — cycle the interactive permission mode (**T-40**).
     CycleMode,
+    /// `Ctrl-O` — toggle the full-screen transcript scrollback view (**T-44**).
+    ToggleTranscript,
 }
 
 /// The interactive permission modes that have a **real engine meaning** in Jack today (**T-40**).
@@ -149,8 +153,8 @@ pub fn dialog_key(key: Key) -> Option<DialogKey> {
         // same intent as `Esc` (deny/cancel), so the one keymap owns both (spec §8.1).
         Key::CtrlC => Some(DialogKey::Cancel),
         // Not dialog bindings — the other interrupt/exit keys (§9.5/§10) are composer/global, not
-        // dialog: `Ctrl-T`/`Ctrl-D`/`Ctrl-Q` do nothing while a dialog is up.
-        Key::CtrlT | Key::CtrlD | Key::CtrlQ => None,
+        // dialog: `Ctrl-T`/`Ctrl-D`/`Ctrl-Q`/`Ctrl-O` do nothing while a dialog is up.
+        Key::CtrlT | Key::CtrlD | Key::CtrlQ | Key::CtrlO => None,
     }
 }
 
@@ -168,6 +172,8 @@ pub fn composer_key(key: Key) -> Option<ComposerKey> {
         // T-40: shift+tab cycles the permission mode. Plain `Tab` is the DROPDOWN completion
         // (T-54), routed through `MenuKey` while the menu is open, so it is not a composer binding.
         Key::ShiftTab => Some(ComposerKey::CycleMode),
+        // T-44: ctrl+o toggles the full-screen transcript scrollback view.
+        Key::CtrlO => Some(ComposerKey::ToggleTranscript),
         Key::Tab | Key::CtrlT | Key::CtrlE => None,
     }
 }
@@ -245,6 +251,15 @@ mod tests {
     fn ctrl_t_toggles_the_theme() {
         assert!(toggles_theme(Key::CtrlT));
         assert!(!toggles_theme(Key::Enter));
+    }
+
+    /// T-44: `ctrl+o` is the full-screen transcript-scrollback toggle on the composer, and — like
+    /// the other composer/global keys — it is **not** a dialog binding (a dialog owns the keyboard
+    /// while it is open).
+    #[test]
+    fn ctrl_o_toggles_the_transcript_screen() {
+        assert_eq!(composer_key(Key::CtrlO), Some(ComposerKey::ToggleTranscript));
+        assert_eq!(dialog_key(Key::CtrlO), None);
     }
 
     /// The interrupt/exit bindings are **operator-specified** (`TUI_ARCHITECTURE_SPEC` §9.5/§10),
