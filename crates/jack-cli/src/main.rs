@@ -672,7 +672,11 @@ enum TopSubcommand {
         extra: Vec<String>,
         /// Comma-separated list of setting sources to load (user, project, local). Validated — an
         /// unknown source is refused — because the top-level `--setting-sources` is not global.
-        #[arg(long = "setting-sources", value_name = "sources", allow_hyphen_values = true)]
+        #[arg(
+            long = "setting-sources",
+            value_name = "sources",
+            allow_hyphen_values = true
+        )]
         setting_sources: Option<String>,
     },
 }
@@ -806,7 +810,11 @@ async fn run(cli: Cli) -> ExitCode {
         };
     }
     // #169: Jack's OWN `agents` command ACTS — dispatch it BEFORE the refusal block, like `sage`.
-    if let Some(TopSubcommand::Agents { extra, setting_sources }) = &cli.command {
+    if let Some(TopSubcommand::Agents {
+        extra,
+        setting_sources,
+    }) = &cli.command
+    {
         // `agents` takes NO positional: a stray token is refused with the OBSERVED
         // commander wording (not clap's), because that message is the byte contract.
         if !extra.is_empty() {

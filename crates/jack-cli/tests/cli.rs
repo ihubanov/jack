@@ -582,7 +582,10 @@ fn agents_is_a_real_subcommand_in_help() {
     // "is this a subcommand, not the top-level help"). Both new flags must also be on the surface.
     let (code, stdout, _) = run(&["agents", "--help"]);
     assert_eq!(code, Some(0), "{stdout:?}");
-    assert!(stdout.contains("jack agents"), "usage names the subcommand: {stdout:?}");
+    assert!(
+        stdout.contains("jack agents"),
+        "usage names the subcommand: {stdout:?}"
+    );
 
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, Some(0));
