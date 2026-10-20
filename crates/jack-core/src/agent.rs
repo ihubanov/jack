@@ -268,6 +268,20 @@ pub struct CompletionNotification {
     pub is_error: bool,
 }
 
+/// The visible marker that prefixes the lead's tool result when a background child is dispatched
+/// (`SubagentRunner::spawn_background`). Shared with the resume scan
+/// ([`ended_teammates`]) so the producer and the consumer cannot drift apart.
+pub const SPAWNED_MARKER: &str = "Spawned background subagent";
+
+/// The visible marker that prefixes a background teammate's folded report
+/// ([`CompletionNotification::folded`]) — the counterpart [`ended_teammates`] looks for.
+pub const REPORT_MARKER: &str = "[background subagent";
+
+/// The visible marker that prefixes the resume note folded when a session's in-process teammates
+/// ended with a restart (#253). Its presence is also the idempotence guard: a history already
+/// carrying it is never re-notified.
+pub const TEAMS_ENDED_MARKER: &str = "[teams-ended]";
+
 impl CompletionNotification {
     /// The block the lead folds into its context: the spawn it is attributable to, then the
     /// **summarised** report — never the child's output at its original length.
@@ -275,7 +289,8 @@ impl CompletionNotification {
     pub fn folded(&self, fold: ReportFold) -> String {
         let status = if self.is_error { "failed" } else { "completed" };
         format!(
-            "[background subagent {} (\"{}\") {status}]\n{}",
+            "{} {} (\"{}\") {status}]\n{}",
+            REPORT_MARKER,
             self.handle.id,
             self.handle.description,
             fold.fold(&self.report)
@@ -706,6 +721,9 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
     ) -> Result<RunResult, ProviderError> {
         let mut messages = messages;
+        // #253: a resumed lead must learn its in-process teammates ended with the restart — folded
+        // once, before the first turn, from the **restored** history alone (see `fold_teams_ended`).
+        self.fold_teams_ended(&mut messages);
         let mut turns = 0u32;
 
         loop {
@@ -1075,6 +1093,144 @@ impl Agent {
             }),
         }
     }
+
+    /// #253: fold the resume note into a **resumed** lead's context, at most once per run.
+    ///
+    /// A history that already carries the note is left untouched — [`TEAMS_ENDED_MARKER`] is the
+    /// guard, so running the loop again over an accumulated history (a later turn of the same
+    /// process) does not re-notify. The ended set is derived from `messages` only, so a fresh
+    /// session — whose history carries no background spawn — is inert here. A fresh **process**
+    /// restart re-folds the note, the faithful behaviour: a resume note fires once per resume.
+    fn fold_teams_ended(&self, messages: &mut Vec<Message>) {
+        let already = messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text }
+                    if text.contains(TEAMS_ENDED_MARKER))
+            })
+        });
+        if already {
+            return;
+        }
+        let ended = ended_teammates(messages);
+        if ended.is_empty() {
+            return;
+        }
+        let block = ContentBlock::Text {
+            text: teams_ended_note(&ended),
+        };
+        match messages.last_mut() {
+            Some(last) if last.role == Role::User => last.content.push(block),
+            _ => messages.push(Message {
+                role: Role::User,
+                content: vec![block],
+            }),
+        }
+    }
+}
+
+/// A background teammate a resumed session had spawned whose attributed report never folded back:
+/// it ended with the process that spawned it (#253).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedTeammate {
+    /// The spawn id minted for it (the token its report would have carried).
+    pub id: String,
+    /// The short description carried from the `Agent` invocation.
+    pub description: String,
+}
+
+/// Derive the in-process teammates that ended with a restart from a **restored** transcript: every
+/// background spawn (`run_in_background`) whose attributed report never folded back (#253).
+///
+/// The transcript is the only durable record a fresh process has: a spawn marker and a report
+/// marker both embed the same spawn id, so a spawn with no matching report is a teammate that was
+/// still owed when the previous process ended. A fresh session's history carries no spawn marker,
+/// so this is inert there; the wrap in `run_with` computes it from the **initial** history only, so
+/// a spawn made *during* this run can never be mistaken for an ended one.
+#[must_use]
+pub fn ended_teammates(messages: &[Message]) -> Vec<EndedTeammate> {
+    let mut spawned: Vec<(String, String)> = Vec::new();
+    let mut reported: Vec<String> = Vec::new();
+    for message in messages {
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolResult { content, .. } => {
+                    let text = result_text(content);
+                    for (id, description) in marker_payloads(&text, SPAWNED_MARKER) {
+                        spawned.push((id.to_owned(), description.to_owned()));
+                    }
+                }
+                ContentBlock::Text { text } => {
+                    for (id, _) in marker_payloads(text, REPORT_MARKER) {
+                        reported.push(id.to_owned());
+                    }
+                }
+                ContentBlock::ToolUse { .. } => {}
+            }
+        }
+    }
+    spawned
+        .into_iter()
+        .filter(|(id, _)| !reported.contains(id))
+        .map(|(id, description)| EndedTeammate { id, description })
+        .collect()
+}
+
+/// The text of a tool result's payload: a bare string, or the concatenated `text` of its array
+/// form (the wire accepts either, `ContentBlock::ToolResult`).
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Every `{id} ("{description}")` pair that follows `marker` anywhere in `text`, in order.
+///
+/// Both the spawn marker and the report marker embed the pair in the same shape, so one parser
+/// serves the producer and the consumer (and cannot drift from either).
+fn marker_payloads<'a>(text: &'a str, marker: &str) -> Vec<(&'a str, &'a str)> {
+    let mut out = Vec::new();
+    for (pos, _) in text.match_indices(marker) {
+        let after = &text[pos + marker.len()..];
+        let Some(rest) = after.strip_prefix(' ') else {
+            continue;
+        };
+        let Some((id, tail)) = rest.split_once(" (\"") else {
+            continue;
+        };
+        let Some((description, _)) = tail.split_once("\")") else {
+            continue;
+        };
+        if !id.is_empty() {
+            out.push((id, description));
+        }
+    }
+    out
+}
+
+/// The note folded into a resumed lead's context when its in-process teammates ended with the
+/// restart (#253): it names each spawn so the lead recovers the branch and re-spawns rather than
+/// waiting on a report that will never come.
+fn teams_ended_note(ended: &[EndedTeammate]) -> String {
+    let mut note = String::new();
+    note.push_str(TEAMS_ENDED_MARKER);
+    note.push_str(
+        " In-process teammates you spawned before this session resumed ended when the process \
+         restarted and will not report:",
+    );
+    for teammate in ended {
+        note.push_str(&format!("\n  - {} (\"{}\")", teammate.id, teammate.description));
+    }
+    note.push_str(
+        "\nTheir work may be incomplete. Recover their branches and re-spawn them if it is still \
+         needed; do not wait for their reports.",
+    );
+    note
 }
 
 /// Whether a provider error is an **overload** signature that warrants the `--fallback-model`
@@ -1730,6 +1886,191 @@ mod tests {
             "the report is drained, not re-folded every turn"
         );
         assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    /// A resumed history: a lead that spawned one background teammate (`spawn-7`) that never
+    /// reported, then a fresh user prompt. `report` optionally adds the folded report the teammate
+    /// would have left had it finished before the restart.
+    fn resumed_history(report: bool) -> Vec<Message> {
+        let mut messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "spawn a helper".into(),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: "Agent".into(),
+                    input: serde_json::json!({
+                        "description": "find the bug",
+                        "prompt": "look at src/",
+                        "run_in_background": true
+                    }),
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call-1".into(),
+                    content: Value::String(format!(
+                        "{} {} (\"{}\"). It runs while you continue.",
+                        SPAWNED_MARKER, "spawn-7", "find the bug"
+                    )),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+            },
+        ];
+        if report {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!(
+                        "{} {} (\"{}\") completed]\nthe bug is on line 7",
+                        REPORT_MARKER, "spawn-7", "find the bug"
+                    ),
+                }],
+            });
+        }
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "any news?".into(),
+            }],
+        });
+        messages
+    }
+
+    fn end_turn_script(text: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta { text: text.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    /// Whether `message` is a user turn carrying the #253 resume note for `spawn-7`.
+    fn carries_teams_ended(message: &Message) -> bool {
+        message.role == Role::User
+            && message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text }
+                    if text.contains(TEAMS_ENDED_MARKER) && text.contains("spawn-7"))
+            })
+    }
+
+    #[tokio::test]
+    async fn a_resumed_lead_is_told_its_teammates_ended() {
+        // #253: a lead that spawned a background teammate, then restarted, resumes into a history
+        // where that spawn never reported. It must be told the teammate ended — not left waiting on
+        // a report that will never arrive.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("Ah — they're gone.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+
+        let result = agent.run(resumed_history(false)).await.unwrap();
+
+        let first = &provider.requests()[0];
+        assert!(
+            first.messages.iter().any(carries_teams_ended),
+            "a resumed lead must be told its in-process teammates ended"
+        );
+        let noted = result.messages.iter().filter(|m| carries_teams_ended(m)).count();
+        assert_eq!(noted, 1, "the note is folded exactly once");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    #[tokio::test]
+    async fn the_teams_ended_note_is_not_re_folded() {
+        // Re-running the loop over the already-folded history (a later turn of the same process)
+        // must not re-notify — `TEAMS_ENDED_MARKER` is the guard.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("first"))
+                .with_script(end_turn_script("second")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+
+        let first = agent.run(resumed_history(false)).await.unwrap();
+        // Feed the folded history straight back in: the spawn still has no report, but the note is
+        // already present, so it must not be folded a second time.
+        agent.run(first.messages).await.unwrap();
+
+        let second_turn_notes = provider.requests()[1]
+            .messages
+            .iter()
+            .filter(|m| carries_teams_ended(m))
+            .count();
+        assert_eq!(second_turn_notes, 1, "the note is not folded twice");
+    }
+
+    #[tokio::test]
+    async fn a_reported_teammate_is_not_declared_ended() {
+        // The teammate DID finish and its report folded back before the restart: nothing ended, so
+        // the resumed lead is told nothing.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("fine")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+
+        agent.run(resumed_history(true)).await.unwrap();
+
+        let first = &provider.requests()[0];
+        assert!(
+            !first.messages.iter().any(carries_teams_ended),
+            "a teammate that reported did not end early"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fresh_session_is_not_told_teams_ended() {
+        // No background spawn in the history: a fresh session must carry no note (the scan is inert).
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("hi")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        );
+
+        agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: "hi".into() }],
+            }])
+            .await
+            .unwrap();
+
+        let first = &provider.requests()[0];
+        assert!(
+            !first.messages.iter().any(carries_teams_ended),
+            "a fresh session must not be told teams ended"
+        );
     }
 
     #[tokio::test]
