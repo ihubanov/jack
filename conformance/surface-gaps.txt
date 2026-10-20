@@ -67,7 +67,7 @@ subcommand|auth/status|non-goal|no subscription status exists: check JACK_BASE_U
 # `conformance/fixtures/core/cli-subcommands-help.txt`; deleting one that lands as a stale
 # declaration is the "count can only go down" behaviour.
 subcommand|mcp/add|core-planned|#170
-subcommand|mcp/add-from-claude-desktop|core-planned|#170
+subcommand|mcp/add-from-claude-desktop|core-planned|#170 — ARCHITECT-RULED 2026-10-20: permanent DECLARED-MISSING; do NOT wire, allowlist, or rename (see !489 description)
 subcommand|mcp/add-json|core-planned|#170
 subcommand|mcp/get|core-planned|#170
 subcommand|mcp/list|core-planned|#170
