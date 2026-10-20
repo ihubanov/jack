@@ -21,11 +21,11 @@ pinned as cases the runner lists and counts today and activates when Jack's own 
 
 `docs/spec/sage/sage-setup.md` §5 names **four** assertions and titles them "measured, not
 described". Each is pinned as one `pending` case (source `jack-internal`: the gate is Jack's design,
-not a reference replay, so it cannot be graded against the oracle's bytes). Every case names the
-same **activation dependency: #147** (jack-core, in progress) — Jack has no first-run brain yet, so
-none is replayable against the built binary. They are listed and counted by the runner today, never
-dropped, and flip from counted to verified as #147 (and the onboarding slice after it) land — not by
-asserting a false PASS.
+not a reference replay, so it cannot be graded against the oracle's bytes). None is implemented or
+exercised on main as of `3433aa1b` (2026-10-20): #147, which every case named, closed on 2026-10-20
+(its node lifecycle landed; its per-session identity requirement was superseded by #238). They stay
+listed and counted by the runner, never dropped, and flip from counted to verified only when a test
+runs the behaviour — not by asserting a false PASS. Owed by jack-core.
 
 | Case manifest | §5 assertion |
 |---|---|
