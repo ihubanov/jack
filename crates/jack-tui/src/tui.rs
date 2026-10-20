@@ -195,6 +195,12 @@ pub struct TuiUi<B: Backend> {
     scripted_rewinds: Mutex<VecDeque<RewindChoice>>,
     /// The `❯` cursor position on the open rewind picker (1-based); #77 moves it.
     rewind_selected: Mutex<usize>,
+    /// The **permissive-mode opt-in** dialog (T-41), if any — drawn as an overlay. It reuses the
+    /// [`PermissionDialog`] frame but in its own slot, so an open tool-permission prompt and an open
+    /// mode confirmation can never be confused for one another (the #247 slot discipline).
+    pending_mode_confirm: Mutex<Option<PermissionDialog>>,
+    /// The `❯` cursor position on the open mode-confirm dialog (1-based).
+    mode_confirm_selected: Mutex<usize>,
     /// The composer line (the text after `❯ ` on the input row). The interactive key reader
     /// pushes each edit here via [`TuiUi::set_composer`] so the user sees what they type (#132).
     composer: Mutex<String>,
@@ -259,6 +265,8 @@ impl<B: Backend> TuiUi<B> {
             pending_rewind: Mutex::new(None),
             scripted_rewinds: Mutex::new(VecDeque::new()),
             rewind_selected: Mutex::new(1),
+            pending_mode_confirm: Mutex::new(None),
+            mode_confirm_selected: Mutex::new(1),
             composer: Mutex::new(String::new()),
             header: Mutex::new(String::new()),
             theme: Mutex::new(Theme::dark()),
@@ -680,6 +688,82 @@ impl<B: Backend> TuiUi<B> {
         Some(choice)
     }
 
+    /// Show the permissive-mode opt-in dialog (T-41) as the pending overlay, its selection reset to
+    /// option 1. The caller drives it with real keys ([`TuiUi::mode_confirm_move`] /
+    /// [`TuiUi::apply_mode_confirm_key`]) and closes it with [`TuiUi::clear_mode_confirm`]. Nothing
+    /// here answers by itself, so entering the most permissive mode is never granted without a
+    /// keypress.
+    pub fn render_mode_confirm(&self) {
+        *self.pending_mode_confirm.lock().unwrap() = Some(PermissionDialog::permissive_optin());
+        *self.mode_confirm_selected.lock().unwrap() = 1;
+        self.draw();
+    }
+
+    /// Whether the **permissive-mode opt-in** dialog is the pending overlay right now (T-41).
+    #[must_use]
+    pub fn modal_is_mode_confirm(&self) -> bool {
+        self.pending_mode_confirm.lock().unwrap().is_some()
+    }
+
+    /// Move the open mode-confirm dialog's selection by `delta` rows, clamped to its option count
+    /// (T-41).
+    pub fn mode_confirm_move(&self, delta: i32) {
+        let n = self
+            .pending_mode_confirm
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.options.len())
+            .unwrap_or(1)
+            .max(1);
+        let mut sel = self.mode_confirm_selected.lock().unwrap();
+        *sel = (*sel as i32 + delta).clamp(1, n as i32) as usize;
+        drop(sel);
+        self.draw();
+    }
+
+    /// The open mode-confirm dialog's selected option, **1-based** (T-41).
+    #[must_use]
+    pub fn mode_confirm_selected(&self) -> usize {
+        *self.mode_confirm_selected.lock().unwrap()
+    }
+
+    /// Close the open mode-confirm dialog and redraw (T-41).
+    pub fn clear_mode_confirm(&self) {
+        *self.pending_mode_confirm.lock().unwrap() = None;
+        self.draw();
+    }
+
+    /// Apply a key to the open mode-confirm dialog (T-41), mirroring [`TuiUi::apply_rewind_key`].
+    ///
+    /// Returns the human's answer — `Some(true)` when they accept option 1 (enter the most
+    /// permissive mode), `Some(false)` on a cancel (`Esc`) or the "keep asking" option — and clears
+    /// the dialog. `None` when the key has no terminal meaning here or no dialog is open.
+    /// `Ctrl-C` answers **no**, matching the T-38 rule for an open dialog.
+    pub fn apply_mode_confirm_key(&self, key: crate::Key) -> Option<bool> {
+        if key == crate::Key::CtrlC {
+            if !self.modal_is_mode_confirm() {
+                return None;
+            }
+            self.clear_mode_confirm();
+            return Some(false);
+        }
+        use crate::DialogKey;
+        let intent = crate::dialog_key(key)?;
+        // Only confirm/cancel are meaningful for a yes/no opt-in; `Tab`/`shift+tab`/`ctrl+e` are not.
+        if !matches!(intent, DialogKey::Confirm | DialogKey::Cancel) {
+            return None;
+        }
+        let selected = *self.mode_confirm_selected.lock().unwrap();
+        let mut pending = self.pending_mode_confirm.lock().unwrap();
+        pending.as_ref()?;
+        let accepted = matches!(intent, DialogKey::Confirm) && selected == 1;
+        *pending = None;
+        drop(pending);
+        self.draw();
+        Some(accepted)
+    }
+
     /// Apply a key from the observed map (spec §6) to the open permission dialog (#77 → #75).
     ///
     /// Returns the `PermissionDecision` when the key resolves the dialog (confirm/cancel),
@@ -869,6 +953,8 @@ impl<B: Backend> TuiUi<B> {
         let selected = *self.dialog_selected.lock().unwrap();
         let rewind = self.pending_rewind.lock().unwrap().clone();
         let rewind_selected = *self.rewind_selected.lock().unwrap();
+        let mode_confirm = self.pending_mode_confirm.lock().unwrap().clone();
+        let mode_confirm_selected = *self.mode_confirm_selected.lock().unwrap();
         let composer = self.composer.lock().unwrap().clone();
         let _ = term.draw(|f| {
             // Panes (#190): an information header, the transcript (fills), the composer between two
@@ -1043,6 +1129,9 @@ impl<B: Backend> TuiUi<B> {
             }
             if let Some(rewind) = &rewind {
                 render_rewind_overlay(f, rewind, rewind_selected);
+            }
+            if let Some(confirm) = &mode_confirm {
+                render_dialog_overlay(f, confirm, mode_confirm_selected);
             }
         });
     }
@@ -2221,6 +2310,67 @@ mod tests {
             ui.apply_rewind_key(crate::Key::Esc),
             Some(RewindChoice::Cancel)
         );
+    }
+
+    /// T-41: the opt-in overlay renders Jack's own question and the two options.
+    #[tokio::test]
+    async fn mode_confirm_overlay_renders_the_optin() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_mode_confirm();
+        assert!(ui.modal_is_mode_confirm());
+        let text = frame(&ui);
+        assert!(
+            text.contains("Enable bypass permissions"),
+            "the opt-in prompt did not render (T-41):\n{text}"
+        );
+        assert!(
+            text.contains("run everything without asking"),
+            "option 1 did not render (T-41):\n{text}"
+        );
+    }
+
+    /// T-41: Enter on the default selection (option 1) accepts the opt-in and clears the dialog.
+    #[tokio::test]
+    async fn mode_confirm_enter_accepts_then_closes() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_mode_confirm();
+        ui.mode_confirm_move(1); // → option 2
+        ui.mode_confirm_move(-1); // → back to option 1
+        assert_eq!(ui.mode_confirm_selected(), 1);
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::Enter), Some(true));
+        assert!(
+            !ui.modal_is_mode_confirm(),
+            "the dialog stayed open after Enter (T-41)"
+        );
+    }
+
+    /// T-41: choosing option 2 (keep asking) declines.
+    #[tokio::test]
+    async fn mode_confirm_second_option_declines() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_mode_confirm();
+        ui.mode_confirm_move(1);
+        assert_eq!(ui.mode_confirm_selected(), 2);
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::Enter), Some(false));
+    }
+
+    /// T-41: Esc and Ctrl-C both answer **no** (the T-38 rule for an open dialog), and only
+    /// confirm/cancel are terminal — `shift+tab`/`tab` are swallowed.
+    #[tokio::test]
+    async fn mode_confirm_escape_and_ctrl_c_decline_and_other_keys_do_not() {
+        let ui = TuiUi::new(TestBackend::new(90, 24));
+        ui.render_mode_confirm();
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::ShiftTab), None);
+        assert!(ui.modal_is_mode_confirm());
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::Esc), Some(false));
+        assert!(!ui.modal_is_mode_confirm());
+
+        ui.render_mode_confirm();
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::CtrlC), Some(false));
+        assert!(!ui.modal_is_mode_confirm());
+
+        // No dialog open ⇒ no answer.
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::Enter), None);
     }
 
     /// #77: queued input is drained in order by `next_input`; an empty queue quits.

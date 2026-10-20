@@ -93,6 +93,35 @@ impl PermissionDialog {
         }
     }
 
+    /// Build the **permissive-mode opt-in** question (T-41): the one-time confirmation asked when
+    /// `shift+tab` would enter the most permissive mode (`bypassPermissions`;
+    /// `docs/TUI_ARCHITECTURE_SPEC.md` §9.1: "entering the most permissive mode requires confirming
+    /// a one-time dialog").
+    ///
+    /// The reference never produced this dialog in any capture, so — like the trust prompt's body —
+    /// **every string here is Jack's own voice**, not a reproduced observation. The framing and the
+    /// `❯` selector reuse the observed shape ([`Self::workspace_trust`]). Option `1` accepts (the
+    /// session then runs tools without asking), option `2` keeps asking; `Esc` cancels.
+    pub fn permissive_optin() -> Self {
+        Self {
+            header: "Enable bypass permissions?".to_string(),
+            title: String::new(),
+            body: vec![
+                "In this mode Jack runs every tool without asking first \u{2014} file edits, shell \
+                 commands, and anything the ruleset would otherwise prompt for."
+                    .to_string(),
+                String::new(),
+                "Only enable this in a workspace you trust.".to_string(),
+            ],
+            question: String::new(),
+            options: vec![
+                "1. Yes, run everything without asking".to_string(),
+                "2. No, keep asking".to_string(),
+            ],
+            footer: "Enter to confirm \u{b7} Esc to cancel".to_string(),
+        }
+    }
+
     /// §5 — the `Write`/`Edit` "create file" dialog.
     fn write_like(req: &PermissionRequest) -> Self {
         let path = str_field(&req.input, "file_path").unwrap_or_default();
@@ -476,6 +505,31 @@ mod tests {
         assert!(
             all.contains("Jack will be able to read"),
             "Jack's own voice in the dialog: {all}"
+        );
+    }
+
+    /// T-41: the permissive-mode opt-in is a framed two-option yes/no — accept (index 1) or keep
+    /// asking (index 2) — with the shared Enter/Esc footer. No observed strings exist for it, so the
+    /// content is **Jack's own voice**.
+    #[test]
+    fn permissive_optin_dialog_is_a_two_option_yes_no() {
+        let d = PermissionDialog::permissive_optin();
+        assert_eq!(d.options.len(), 2);
+        assert_eq!(d.footer, "Enter to confirm \u{b7} Esc to cancel");
+        assert!(
+            d.options[0].starts_with("1. Yes"),
+            "option 1 accepts the opt-in: {:?}",
+            d.options
+        );
+        assert!(
+            d.options[1].starts_with("2. No"),
+            "option 2 keeps asking: {:?}",
+            d.options
+        );
+        let all = format!("{} {:?}", d.header, d.body);
+        assert!(
+            all.contains("without asking"),
+            "the dialog names what bypass means: {all}"
         );
     }
 }
