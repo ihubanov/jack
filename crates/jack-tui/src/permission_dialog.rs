@@ -20,6 +20,13 @@
 //!   `Do you want to proceed?`, options `Yes` / `Yes, and always allow access to <dir>/ from
 //!   this project` / `No`, footer `Esc to cancel · Tab to amend · ctrl+e to explain`.
 //!
+//! The **body preview** is tool-distinct (T-36, spec §8.1): a `Write` (a new file) shows the
+//! numbered new-file content preview the §5 capture pinned; an `Edit` (a replacement in an
+//! existing file) shows a **diff** — replaced lines `-`, replacement lines `+`. The §5 capture
+//! drove a `Write`, so an edit was never observed; only the preview is added and the title/
+//! question stay as observed. The diff marker idiom is the repo's own (`Edit`'s `structuredPatch`
+//! in `crates/jack-tools/src/edit.rs`; the transcript diff `push_diff_line`, #74).
+//!
 //! **Not reproduced** (§7): the live key capture that selects an option — that is the input
 //! loop of #77. This module owns the *presentation* and the choice→decision mapping; #77 wires
 //! keys to it.
@@ -95,11 +102,32 @@ impl PermissionDialog {
             .unwrap_or(&path);
 
         let mut body = vec![format!(" {path}")];
-        // New-file preview: each content line, numbered.
-        if let Some(content) = str_field(&req.input, "content") {
-            for (i, line) in content.lines().enumerate() {
-                body.push(format!("{:>3} {}", i + 1, line));
+        match (
+            str_field(&req.input, "content"),
+            str_field(&req.input, "old_string"),
+            str_field(&req.input, "new_string"),
+        ) {
+            // `Write`: a new-file preview — each content line, numbered (the observed §5 shape).
+            (Some(content), _, _) => {
+                for (i, line) in content.lines().enumerate() {
+                    body.push(format!("{:>3} {}", i + 1, line));
+                }
             }
+            // `Edit` (T-36, spec §8.1): a file-edit approval previews the change as a **diff** —
+            // the replaced lines marked `-`, their replacement marked `+`. Same idiom as the
+            // `Edit` tool's own `structuredPatch` (`crates/jack-tools/src/edit.rs`) and the
+            // transcript diff (`push_diff_line`, #74). **Operator-specified**: the observed §5
+            // capture drove a *Write* (create a new file), so an edit-of-an-existing-file was
+            // never observed; only the preview is added, and the title/question stay as observed.
+            (None, Some(old), Some(new)) => {
+                for line in old.lines() {
+                    body.push(format!(" -{line}"));
+                }
+                for line in new.lines() {
+                    body.push(format!(" +{line}"));
+                }
+            }
+            _ => {}
         }
 
         Self {
@@ -279,6 +307,55 @@ mod tests {
             "  2. Yes, allow all edits during this session (shift+tab)"
         );
         assert_eq!(opts[2], "  3. No");
+    }
+
+    /// T-36 (spec §8.1): an `Edit` (a replacement in an existing file) previews the change as a
+    /// **diff** — replaced lines `-`, replacement lines `+` — not the numbered new-file preview a
+    /// `Write` shows. The §5 capture drove a `Write`, so the title/question stay as observed.
+    #[test]
+    fn edit_dialog_previews_the_change_as_a_diff() {
+        let req = PermissionRequest {
+            call_id: "e1".into(),
+            tool: "Edit".into(),
+            input: json!({
+                "file_path": "/tmp/jack-edit-probe.txt",
+                "old_string": "let x = 1;\nlet y = 2;",
+                "new_string": "let x = 3;"
+            }),
+            reason: "not auto-approved".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert_eq!(d.header, "● Edit(jack-edit-probe.txt)");
+        // The path is still shown.
+        assert!(d
+            .body
+            .iter()
+            .any(|l| l.trim() == "/tmp/jack-edit-probe.txt"));
+        // Each replaced line is marked `-`, each replacement line `+` (the repo's diff idiom).
+        assert!(
+            d.body.iter().any(|l| l.trim() == "-let x = 1;"),
+            "{:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.trim() == "-let y = 2;"),
+            "{:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.trim() == "+let x = 3;"),
+            "{:?}",
+            d.body
+        );
+        // It is a diff, not the numbered new-file preview a `Write` renders.
+        assert!(
+            !d.body.iter().any(|l| l.starts_with("  1 ")),
+            "an edit is not a new-file preview: {:?}",
+            d.body
+        );
+        // The observed §5 title/question are unchanged (the Edit variant adds only the preview).
+        assert_eq!(d.title, "Create file");
+        assert_eq!(d.question, "Do you want to create jack-edit-probe.txt?");
     }
 
     #[test]
