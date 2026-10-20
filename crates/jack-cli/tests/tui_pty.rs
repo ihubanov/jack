@@ -1739,8 +1739,8 @@ fn gate16_keyboard_scrollback_scrolls_the_transcript() {
 /// toggles it back. This pins the toggle **wiring** end-to-end through a real pty.
 ///
 /// **Non-coverage:** the toggle KEY is Jack's own. `docs/spec/tui/interactive.md` §6 pins only the
-/// observed bindings and §7 states the reference's `? for shortcuts` overlay was **never** opened —
-/// so the reference's exact key for this view is unobserved and is not inferred here.
+/// observed bindings and §7 states the `? for shortcuts` overlay was **never** opened in the
+/// observed session — so its exact key for this view is unobserved and is not inferred here.
 #[test]
 fn gate45_ctrl_o_toggles_the_full_screen_transcript_view() {
     let _serial = pty_lock();
