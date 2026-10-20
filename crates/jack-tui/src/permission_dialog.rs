@@ -98,7 +98,7 @@ impl PermissionDialog {
     /// `docs/TUI_ARCHITECTURE_SPEC.md` §9.1: "entering the most permissive mode requires confirming
     /// a one-time dialog").
     ///
-    /// The reference never produced this dialog in any capture, so — like the trust prompt's body —
+    /// No capture ever produced this dialog, so — like the trust prompt's body —
     /// **every string here is Jack's own voice**, not a reproduced observation. The framing and the
     /// `❯` selector reuse the observed shape ([`Self::workspace_trust`]). Option `1` accepts (the
     /// session then runs tools without asking), option `2` keeps asking; `Esc` cancels.
