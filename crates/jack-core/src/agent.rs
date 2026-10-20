@@ -86,6 +86,14 @@ pub struct AgentConfig {
     /// The CLI sets this from `JACK_DYNMEM_SCOPE`. Only a main thread reaches recall, so the scope
     /// can never be driven by a sub-agent (invariant 1).
     pub dynmem_scope: crate::dynmem::ScopeMode,
+    /// Auto-fallback model (#167, `--fallback-model <model>`): when set, a model call that fails
+    /// with an **overload** provider error ([`is_overload_error`]) is retried ONCE against this
+    /// model. `None` disables fallback (the default). Only the `--print`/held-session path sets it;
+    /// Jack realises the documented behaviour ("automatic fallback to specified model when default
+    /// model is overloaded", `conformance/fixtures/core/cli-help.txt`). Jack does NOT validate the
+    /// model name — that is the observed contract (`--fallback-model nosuchmodel -p hi` → a turn
+    /// runs, `docs/spec/core/observation-sweep-noninteractive.md` §#167).
+    pub fallback_model: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -100,6 +108,7 @@ impl Default for AgentConfig {
             session_id: None,
             agent_id: None,
             dynmem_scope: crate::dynmem::ScopeMode::Session,
+            fallback_model: None,
         }
     }
 }
@@ -719,7 +728,25 @@ impl Agent {
                 StreamPlan::Stream
             );
 
-            let mut turn = self.stream_turn(&messages, streamed, observer).await?;
+            // #167: `--fallback-model` — a model call that fails with an OVERLOAD error is retried
+            // ONCE against the configured fallback model (the documented behaviour, realised here).
+            // A non-overload error, or no fallback configured, propagates exactly as before.
+            let mut turn = match self
+                .stream_turn(&messages, streamed, observer, &self.config.model)
+                .await
+            {
+                Ok(turn) => turn,
+                Err(err) if is_overload_error(&err) => {
+                    match self.config.fallback_model.as_deref() {
+                        Some(fallback) => {
+                            self.stream_turn(&messages, streamed, observer, fallback)
+                                .await?
+                        }
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             turns += 1;
 
             // The streaming path can drop a tool call that the non-streaming path returns
@@ -731,7 +758,9 @@ impl Agent {
                 && tool_calls(&turn.blocks).is_empty()
             {
                 lost_streamed_call = true;
-                turn = self.stream_turn(&messages, false, observer).await?;
+                turn = self
+                    .stream_turn(&messages, false, observer, &self.config.model)
+                    .await?;
                 turns += 1;
             }
 
@@ -791,17 +820,21 @@ impl Agent {
     }
 
     /// Stream one turn: build the request for the contexed messages and assemble the frames.
+    ///
+    /// `model` is the model id for THIS call — normally `self.config.model`, but the
+    /// `--fallback-model` retry (#167) passes the fallback for the one overload-recovery call.
     async fn stream_turn(
         &self,
         messages: &[Message],
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
+        model: &str,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
         // #220 slice 3 (#235): record the turns this request carries into the dynmem store BEFORE
         // the fold reads it, so the fold recalls what this session has written (main thread only).
         self.record_transcript(messages);
         let request = Request {
-            model: self.config.model.clone(),
+            model: model.to_string(),
             system: self.config.system.clone(),
             // #220 request-assembly seam: the fold shapes the REQUEST only. `messages` (the live
             // transcript) is untouched, so the cue — and the session — survive the fold.
@@ -1041,6 +1074,26 @@ impl Agent {
                 content: vec![block],
             }),
         }
+    }
+}
+
+/// Whether a provider error is an **overload** signature that warrants the `--fallback-model`
+/// retry (#167).
+///
+/// The wire reports a non-2xx response as [`ProviderError::Transport("HTTP <status>: <body>")`]
+/// (`crates/jack-provider/src/live.rs`). The overload statuses are the "try another model" family:
+/// `529` (Anthropic `overloaded_error`) and `503` (service unavailable). Jack's own classification
+/// — the reference only documents "when the default model is overloaded", never its exact trigger
+/// (`conformance/fixtures/core/cli-help.txt`).
+fn is_overload_error(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Transport(msg) => {
+            let msg = msg.trim_start();
+            ["HTTP 529", "HTTP 503"]
+                .iter()
+                .any(|prefix| msg.starts_with(prefix))
+        }
+        _ => false,
     }
 }
 
@@ -1520,6 +1573,69 @@ mod tests {
         let err = agent.run(vec![]).await.unwrap_err();
 
         assert!(matches!(err, ProviderError::Transport(_)));
+    }
+
+    #[tokio::test]
+    async fn fallback_model_recovers_an_overloaded_call() {
+        // #167: the primary model call is refused as OVERLOADED (HTTP 529). With a fallback
+        // configured, the loop retries the SAME turn once against the fallback model, which answers.
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![Err(ProviderError::Transport(
+                    "HTTP 529 Too Many Requests: overloaded_error".into(),
+                ))])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(
+            Box::new(stub.clone()),
+            AgentConfig {
+                model: "primary".into(),
+                fallback_model: Some("backup".into()),
+                ..Default::default()
+            },
+        );
+
+        let result = agent.run(vec![]).await.unwrap();
+
+        assert_eq!(result.turns, 1, "the fallback retry is the same turn");
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2, "one primary attempt, one fallback retry");
+        assert_eq!(requests[0].model, "primary");
+        assert_eq!(requests[1].model, "backup");
+    }
+
+    #[tokio::test]
+    async fn fallback_model_is_not_used_without_an_overload() {
+        // A NON-overload error must propagate unchanged even when a fallback is configured — the
+        // fallback is scoped to overloads, not to every failure.
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![Err(ProviderError::Transport("down".into()))]),
+        );
+        let agent = Agent::new(
+            Box::new(stub.clone()),
+            AgentConfig {
+                model: "primary".into(),
+                fallback_model: Some("backup".into()),
+                ..Default::default()
+            },
+        );
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        assert!(matches!(err, ProviderError::Transport(_)));
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "no retry for a non-overload error"
+        );
     }
 
     #[tokio::test]

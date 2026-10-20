@@ -83,6 +83,11 @@ pub struct Launch<'a> {
     /// `openai-compat`. Resolved in `main` from `--provider`/`JACK_PROVIDER`; the whole session —
     /// lead, background children, held turns — speaks this one adapter.
     pub provider: &'a str,
+    /// `--fallback-model` (#167 S5): the model to retry against when the primary model is
+    /// **overloaded**. `None` disables fallback. Accepted without validation (the observed contract
+    /// — `--fallback-model nosuchmodel -p hi` runs a turn,
+    /// `docs/spec/core/observation-sweep-noninteractive.md` §#167).
+    pub fallback_model: Option<&'a str>,
 }
 
 /// Build the live provider for `name` (the resolved adapter), reading the base URL from the
@@ -132,6 +137,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         trust,
         effort,
         provider,
+        fallback_model,
         ..
     } = launch;
     let mut prep = match prepare(
@@ -147,6 +153,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         trust,
         effort,
         provider,
+        fallback_model,
     )
     .await
     {
@@ -266,6 +273,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         trust,
         effort,
         provider,
+        fallback_model,
         ..
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
@@ -283,6 +291,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         trust,
         effort,
         provider,
+        fallback_model,
     )
     .await
     {
@@ -527,6 +536,7 @@ async fn prepare(
     trust: WorkspaceTrust,
     effort: &str,
     provider_name: &str,
+    fallback_model: Option<&str>,
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
     // `Arc` (a provider is not `Clone`; see `subagents::shared_provider`). #181. The adapter is the
@@ -620,6 +630,9 @@ async fn prepare(
     // #167: the resolved `--effort` level (default `high`) rides to the provider as
     // `output_config.effort`. Already validated in `main`, so it is a real level.
     agent_config.effort = Some(effort.to_string());
+    // #167 S5: `--fallback-model` — the loop retries an OVERLOADED primary call once against this
+    // model. Carried verbatim; no name validation (the observed contract). `None` = fallback off.
+    agent_config.fallback_model = fallback_model.map(str::to_string);
     // #220: this is the user-facing MAIN thread of the session; the dynmem fold's per-thread caches
     // are keyed to it (a sub-agent shares the id but carries its own agent id and is refused).
     agent_config.session_id = Some(plan.id.clone());

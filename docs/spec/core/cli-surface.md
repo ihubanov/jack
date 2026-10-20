@@ -84,7 +84,7 @@ records what the help text states about each flag.
 | `--disable-slash-commands` | — | Disable all skills | gap | no parser field; declared `core-planned` — `surface-gaps.txt:33` (#155) |
 | `--disallowedTools`, `--disallowed-tools` | `<tools...>` | Comma/space-separated list of tool names to deny | implemented | `main.rs:280` (kebab long + visible camelCase alias, #164) |
 | `--effort` | `<level>` | Effort level (low, medium, high, max) | implemented | `main.rs:320` (#167) |
-| `--fallback-model` | `<model>` | Auto fallback model when default is overloaded (only with `--print`) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:32` (#155) |
+| `--fallback-model` | `<model>` | Auto fallback model when default is overloaded (only with `--print`) | implemented | `main.rs` parser field, carried to the turn (#167) — an OVERLOADED primary call (`529`/`503`) is retried once against this model; the name is NOT validated (observed) |
 | `--file` | `<specs...>` | File resources to download at startup (`file_id:relative_path`) | implemented | `main.rs:582` — accepted, no-op (#155 bucket A) |
 | `--fork-session` | — | When resuming, create a new session ID (with `--resume`/`--continue`) | implemented | `main.rs:536` |
 | `--from-pr` | `[value]` | Resume a session linked to a PR by number/URL, or open picker | implemented | `main.rs:570` — accepted, no-op (#155 bucket A) |
@@ -116,7 +116,7 @@ records what the help text states about each flag.
 | `--tools` | `<tools...>` | List of available built-in tools (`""` = none, `default` = all, or names) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:30` (#155) |
 | `--verbose` | — | Override verbose mode setting from config | implemented | `main.rs:232` |
 | `-v`, `--version` | — | Output the version number | implemented | `main.rs:356` (`-v`, `-V`, `--version`, §3.1) |
-| `-w`, `--worktree` | `[name]` | Create a new git worktree for this session (optional name) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:34` (#155) |
+| `-w`, `--worktree` | `[name]` | Create a new git worktree for this session (optional name) | implemented | `main.rs` parser field (#167) — accepted; under `--print` NO worktree is created (observed). Worktree creation (location + branch) is unobserved and has no Jack convention to reuse → **declared non-coverage**, not a silent no-op |
 
 **Observation for the whole table:** `--help` stdout. Fixture `cli-help.txt`.
 

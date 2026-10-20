@@ -324,6 +324,21 @@ struct Cli {
     #[arg(long = "effort", value_name = "level")]
     effort: Option<String>,
 
+    /// Auto-fallback model (#167 S5): retry against this model when the default model is
+    /// **overloaded**. Jack implements the documented behaviour (a `529`/`503` primary call is
+    /// retried once against the fallback). The model name is **NOT validated** — the observed
+    /// contract keeps `--fallback-model nosuchmodel -p hi` a running turn
+    /// (`docs/spec/core/observation-sweep-noninteractive.md` §#167).
+    #[arg(long = "fallback-model", value_name = "model")]
+    fallback_model: Option<String>,
+
+    /// Create a new git worktree for this session (#167 S5), optionally named. **Observed: under
+    /// `--print` NO worktree is created** (`docs/spec/core/observation-sweep-noninteractive.md`
+    /// §#167), so the flag is accepted here and creation is a declared non-coverage — the worktree's
+    /// location and branch are unobserved and Jack has no existing convention to reuse.
+    #[arg(short = 'w', long = "worktree", value_name = "name", num_args = 0..=1, default_missing_value = "")]
+    worktree: Option<String>,
+
     /// Provider wire adapter (#206 MR2): `openai-compat`, or Jack's default Messages-API wire.
     /// Selection is **explicit** — never sniffed from the base URL. `--provider` wins over
     /// `JACK_PROVIDER`; an unknown name is refused, listing the accepted values.
@@ -762,6 +777,11 @@ async fn run(cli: Cli) -> ExitCode {
     // #155 bucket A: the ten accept-and-ignore flags. Parsing them is the whole contract; this read
     // is their entire behaviour.
     acknowledge_noop_flags(&cli);
+    // #167 S5: `-w, --worktree [name]` — accepted. The observed non-interactive contract is that
+    // `--worktree` under `-p` creates NO worktree (`observation-sweep-noninteractive.md` §#167);
+    // Jack accepts the flag and DEFERS worktree creation (its location + branch are unobserved and
+    // Jack has no existing convention to reuse) — a declared non-coverage, not a silent no-op.
+    let _ = cli.worktree.as_deref();
     if let Some(format) = &cli.output_format {
         if !matches!(format.as_str(), "text" | "json" | "stream-json") {
             eprintln!(
@@ -1085,6 +1105,7 @@ async fn run(cli: Cli) -> ExitCode {
                     trust,
                     effort: effort.as_str(),
                     provider: &provider_name,
+                    fallback_model: cli.fallback_model.as_deref(),
                 },
             )
             .await;
@@ -1101,6 +1122,7 @@ async fn run(cli: Cli) -> ExitCode {
                 &cli.add_dir,
                 &cli.allowed_tools,
                 &json_schema,
+                &cli.fallback_model,
             );
             eprintln!(
                 "error: this build was compiled without the live provider transport; \
@@ -1175,6 +1197,7 @@ async fn run(cli: Cli) -> ExitCode {
                 trust,
                 effort: effort.as_str(),
                 provider: &provider_name,
+                fallback_model: cli.fallback_model.as_deref(),
             },
         )
         .await
@@ -1193,6 +1216,7 @@ async fn run(cli: Cli) -> ExitCode {
             skip_permissions,
             &cli.add_dir,
             &json_schema,
+            &cli.fallback_model,
         );
         eprintln!(
             "error: this build was compiled without the live provider transport; \
