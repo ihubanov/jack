@@ -3,14 +3,15 @@
 # The DECLARED side of the ledger. It DERIVES from the surface-scope split (docs/surface-scope.md), but
 # its COUNTS are re-measured from the rows below, never asserted — a header that names a count is a
 # CLAIM, and this one had gone stale more than once. Re-count with
-# `grep -cE '^(flag|command|subcommand|subsubcommand)\|'`. Current: 3 flag · 3 command ·
-# 19 subcommand · 23 subsubcommand = 48 declared. Rows LEAVE this file as items land (#164/#165 landed
+# `grep -cE '^(flag|command|subcommand|subsubcommand)\|'`. Current: 3 flag · 2 command ·
+# 12 subcommand · 16 subsubcommand = 33 declared. Rows LEAVE this file as items land (#164/#165 landed
 # the tools + debug flags on main; #155 buckets A+D landed ten flags and four commands; #169 landed
-# `agents` + `--agent`/`--agents`) — the count only
+# `agents` + `--agent`/`--agents`; #170 landed the `mcp` command and 7 of its 8 subcommands; !489 landed
+# the 7 `mcp/*` level-3 twins that outlived that landing) — the count only
 # goes down, and a row that outlives its landing is a STALE DECLARATION the gate REDs.
-# LEVEL 2 (#164-#172): the 19 subcommands under mcp/plugin/auth are placed at the foot of this file
-# (kind `subcommand`), measured from the sibling capture `cli-subcommands-help.txt`.
-# LEVEL 3 (#250): the 23 sub-subcommands (kind `subsubcommand`), measured from the sibling capture
+# LEVEL 2 (#164-#172): the originally-19 subcommands under mcp/plugin/auth are placed at the foot of
+# this file (kind `subcommand`), measured from the sibling capture `cli-subcommands-help.txt`.
+# LEVEL 3 (#250): the originally-23 sub-subcommands (kind `subsubcommand`), measured from the sibling capture
 # `cli-subsubcommands-help.txt` — same names as level 2 seen one level deeper, plus the four
 # `plugin marketplace` children. See the LEVEL 3 note at the foot of the file.
 #
