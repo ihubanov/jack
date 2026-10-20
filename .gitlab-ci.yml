@@ -906,6 +906,13 @@ conformance:
   rules:
     - exists: ["conformance/**/*"]
   script:
+    # Prove the runner's OWN logic discriminates, before the (slow) build. Pure python, sub-second,
+    # and it carries a load-bearing negative control — #251: a `cli-cases` manifest `setup` tree
+    # must make a probe case PASS, and the SAME case must FAIL when `setup` is absent (so the pass
+    # is proven to come from the tree, not the environment). Every conformance GATE runs
+    # `run.sh --self-test` in this file; without this line the runner's self-test is the one
+    # negative-controlled check that nothing executes — #194's "gate exists, ran nowhere".
+    - python3 conformance/runner.py --self-test
     # Build the conformance binary WITH all features, so every built-in (incl. Grep + WebFetch,
     # feature-gated OFF in the local-1.87 default) is present for `jack --invoke-tool`.
     # `--all-features` (not hardcoded names) enables whatever gated features exist, so a
