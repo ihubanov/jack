@@ -311,7 +311,14 @@ publish-surface:
   image: rust:1-bookworm
   stage: lint
   variables:
-    PUBLISH_VOICE_BASELINE: "397"
+    # Tight ratchet (#242): main's export measured FIVE unlisted survivors on 2026-10-20 —
+    #   crates/jack-cli/src/session_facts.rs:147            ("the reference" prose)
+    #   crates/jack-config/src/lib.rs:176,178               (BEAST_SAGE_QEXPAND env name, #222)
+    #   crates/jack-dynmem/src/virtualize.rs:136,168        (BEAST_SAGE_QEXPAND env name, #222)
+    # It was 397 when the export still shipped docs/spec; !458 excluded that surface and #242's
+    # scrub landed the rest. From here the COUNT MUST NOT RISE — a new hit reds the MR that adds it.
+    # When the count reaches 0, drop the ratchet and run ops/publish-voice-gate.sh plain (blocking).
+    PUBLISH_VOICE_BASELINE: "5"
   rules:
     - changes:
         - "conformance/**/*"
