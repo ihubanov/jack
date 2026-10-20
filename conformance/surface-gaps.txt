@@ -97,14 +97,9 @@ subcommand|plugin/validate|core-planned|#172
 # overlap level 2 by construction (the same leaf seen from two depths), so a leaf that lands clears BOTH
 # its `subcommand|…` and `subsubcommand|…` rows — each row that outlives its landing is a STALE
 # DECLARATION the gate REDs. `auth/*` inherits the level-2 non-goal ruling (no account exists).
-subsubcommand|mcp/add|core-planned|#170
+# #170 landed 7 of the 8 `mcp` leaves, so their level-3 rows are deleted here TOO (same landing as
+# the level-2 block above; leaving the twin rows behind is what REDs the gate).
 subsubcommand|mcp/add-from-claude-desktop|core-planned|#170 — ARCHITECT-RULED 2026-10-20: permanent DECLARED-MISSING (the level-3 twin of the level-2 `subcommand` row); do NOT wire, allowlist, or rename (see !489 description)
-subsubcommand|mcp/add-json|core-planned|#170
-subsubcommand|mcp/get|core-planned|#170
-subsubcommand|mcp/list|core-planned|#170
-subsubcommand|mcp/remove|core-planned|#170
-subsubcommand|mcp/reset-project-choices|core-planned|#170
-subsubcommand|mcp/serve|core-planned|#170
 subsubcommand|plugin/disable|core-planned|#172
 subsubcommand|plugin/enable|core-planned|#172
 subsubcommand|plugin/install|core-planned|#172
