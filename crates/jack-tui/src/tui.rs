@@ -2032,12 +2032,16 @@ mod tests {
 
         // Plain text renders unchanged: every line preserved, an empty line stays blank.
         let lines = render_markdown("hello\n\nworld");
-        let joined: String = lines
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(joined, "hello\n\nworld");
+        assert_eq!(lines.len(), 3);
+        let joined = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        assert_eq!(joined(&lines[0]), "hello");
+        assert_eq!(joined(&lines[1]), "");
+        assert_eq!(joined(&lines[2]), "world");
 
         // A marked line still takes the general path — the `##` marker is stripped, not rendered.
         let heading = render_markdown("## Heading");
