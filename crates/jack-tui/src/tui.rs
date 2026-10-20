@@ -2848,7 +2848,10 @@ mod tests {
         );
 
         // A theme that re-hues the keyword token changes the span — no renderer edit.
-        let custom = Theme::new("t", &[(Token::CodeKeyword, crate::theme::Rgb::new(1, 2, 3))]);
+        let custom = Theme::new(
+            "t",
+            &[(Token::CodeKeyword, crate::theme::Rgb::new(1, 2, 3))],
+        );
         let alt = render_markdown(text, &custom);
         let kw2 = alt[0]
             .spans

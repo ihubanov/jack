@@ -133,7 +133,11 @@ fn push_plain<'a>(out: &mut Vec<(Kind, &'a str)>, line: &'a str, start: usize, e
 
 /// The lower-cased language word from a fence info string — `"rust  "` / `"Rust"` → `"rust"`.
 fn lang_base(lang: &str) -> String {
-    lang.trim().split_whitespace().next().unwrap_or("").to_ascii_lowercase()
+    lang.trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 /// The line-comment marker for a language, or `None` if it has none we recognise. Unknown languages
