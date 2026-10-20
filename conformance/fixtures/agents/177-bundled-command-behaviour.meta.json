@@ -1,0 +1,11 @@
+{
+  "name": "177-bundled-command-behaviour",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "177-bundled-command-behaviour.txt",
+  "spec": "docs/spec/agents/bundled-commands.md §2, §4, §5",
+  "reason": "Reference-side behaviour capture for #177: what the four operator-approved bundled commands DO when invoked. Jack ships none of the four yet, so there is no replay driver — this is the grading target for the future clean-room rebuilds (and, for three of the four, the evidence that a rebuild has no observable behaviour to match).",
+  "notes": "Oracle: the reference entrypoint, one `-p` turn per invocation, ANTHROPIC_BASE_URL pointed at conformance/tools/capture_gateway.py (records the sent request body), scratch CLAUDE_CONFIG_DIR, netns-isolated via `unshare -rn` under /tmp/jack-fleet/probe-run. Fresh empty config home; no plugins/MCP; cwd = empty scratch; `--print --output-format stream-json`. NON-COVERAGE (declared): (1) `remember`/`verify`/`loop` return `Unknown skill: <name>` with NO model request — their behaviour is UNREACHED, not observed-empty; nothing about what they would do is captured. (2) In section C the exploration steps ran in an EMPTY cwd, so `No files found`/`No matches found` reflect the empty scratch dir, not the command's logic. (3) The `Synthesis failed (SyntaxError: … \"event: mes\"…)` line is an ARTIFACT OF THE INSTRUMENT — capture_gateway.py answers with an Anthropic SSE stream, and `/orchestrate`'s synthesis sub-call tried to JSON-parse it; the synthesised narrative is therefore NOT observed, only the failure line. The command's injected TEMPLATE (section C) is observed and is stable; the synthesis CONTENT is not."
+}

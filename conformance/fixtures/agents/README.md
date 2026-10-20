@@ -8,6 +8,8 @@ the Skills / subagents / teams surface.
 | `tools-agents.json` | The agents/teams/skills tool **definitions** (`Agent`, `TeamCreate`, `TeamDelete`, `SendMessage`, `ListPeers`, `Skill`) with full `description` + `input_schema`, extracted from a captured `POST /v1/messages` body. |
 | `startup-log.txt` | Curated extract of the reference's own `--debug` startup log: skill/agent load paths, counts, teammate mode, inbox socket, hot-reload watch. |
 | `tools-agents.meta.json` | Runner manifest (pending) for `tools-agents.json`. |
+| `177-bundled-command-behaviour.txt` | **#177** — what the four operator-approved bundled commands DO when invoked (execution capture, no source read): `remember`/`verify`/`loop` return `Unknown skill: <name>` with no model request; `/orchestrate` injects a usage template (no args) or a `# Orchestrated Analysis:` block (with args). Manifest: `177-bundled-command-behaviour.meta.json`. |
+| `177-bundled-command-behaviour.meta.json` | Manifest for the above — records the capture conditions and the declared non-coverage (unreached three; empty-cwd step results; the `Synthesis failed` line is an instrument artifact). |
 
 ## How they were captured
 

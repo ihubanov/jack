@@ -1,0 +1,68 @@
+# #177 — behaviour of the four operator-approved bundled commands, captured from the
+# RUNNING reference (execution capture; the reference's SOURCE was never read).
+#
+# Oracle: the reference entrypoint, one `-p` turn per invocation, with ANTHROPIC_BASE_URL
+# pointed at conformance/tools/capture_gateway.py (which records the exact request body the
+# reference SENDS) and a scratch CLAUDE_CONFIG_DIR. Each launch ran netns-isolated
+# (`unshare -rn`) through /tmp/jack-fleet/probe-run. Captured against the held pin (see
+# docs/provenance.md). Text below is verbatim; `␣` marks nothing — blanks are real.
+#
+# Conditions (all three runs): fresh empty CLAUDE_CONFIG_DIR; no plugins, no MCP servers;
+# cwd = an empty scratch dir; model = the local one; `--print --output-format stream-json`.
+# The init event's arrays in THIS environment: slash_commands = 24, skills = 13.
+#
+# ----------------------------------------------------------------------------------------
+# A. REACHABILITY — `/remember`, `/verify`, `/loop` invoked as slash commands
+# ----------------------------------------------------------------------------------------
+# Each is accepted as a slash command; the turn ends WITHOUT a model request
+# (capture gateway recorded ZERO request bodies; `duration_api_ms: 0`). The `result`
+# string below is the reference's own text, verbatim. This is an UNREACHED behaviour:
+# the command resolves to no skill and does nothing.
+#
+#   /remember PROBE_MARKER  ->  result: "Unknown skill: remember"   (num_turns 2, no request)
+#   /verify   PROBE_MARKER  ->  result: "Unknown skill: verify"     (num_turns 2, no request)
+#   /loop     PROBE_MARKER  ->  result: "Unknown skill: loop"       (num_turns 2, no request)
+#
+# ----------------------------------------------------------------------------------------
+# B. `/orchestrate` with NO arguments — the injected user-message tail, verbatim
+# ----------------------------------------------------------------------------------------
+# The control turn (`hello`) injects the literal text `hello` and NO <command-message>
+# block — so the block below is attributable to the command, not the harness.
+#
+<command-message>orchestrate</command-message>
+<command-name>/orchestrate</command-name>
+Usage: /orchestrate <your request>
+
+Example: /orchestrate find all API endpoints and document their authentication methods
+# ----------------------------------------------------------------------------------------
+#
+# ----------------------------------------------------------------------------------------
+# C. `/orchestrate list the files in this repo` — the injected user-message tail, verbatim
+# ----------------------------------------------------------------------------------------
+# Same wrapper, plus <command-args>, followed by a SECOND injected block headed
+# `# Orchestrated Analysis:`. The exploration steps ran in the process cwd (empty scratch),
+# hence the empty results. See NON-COVERAGE in the .meta.json.
+#
+<command-message>orchestrate</command-message>
+<command-name>/orchestrate</command-name>
+<command-args>list the files in this repo</command-args>
+# Orchestrated Analysis: list the files in this repo
+
+*Executed 3 exploration steps (3 successful)*
+
+Synthesis failed (SyntaxError: Unexpected token 'e', "event: mes"... is not valid JSON). Raw evidence:
+
+### List top-level files
+```
+
+```
+
+### Find source files
+```
+No files found.
+```
+
+### Search for keywords
+```
+No matches found.
+```
