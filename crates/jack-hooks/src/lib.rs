@@ -151,6 +151,44 @@ pub fn subagent_start_payload(
     })
 }
 
+/// The **`SubagentStop`** payload (§3.1) — built when a subagent joins (jack-spec #174).
+///
+/// Observed from the same running-reference spawn that captured `SubagentStart`
+/// (fixture `hooks/subagent-start.json`): the **common** four fields, plus
+/// `permission_mode`, `agent_id`, `agent_type`, `stop_hook_active`,
+/// `agent_transcript_path` and `last_assistant_message`. `agent_id` is the **same** opaque id
+/// `SubagentStart` carried.
+///
+/// **Declared, not observed** (and therefore left out rather than invented):
+/// `agent_transcript_path` — Jack does not yet write a per-subagent transcript file, so there is
+/// no honest value to send. `permission_mode` is included **only** when the caller knows the
+/// child's resolved mode (`None` omits it), rather than fabricating the reference's default.
+#[must_use]
+pub fn subagent_stop_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    permission_mode: Option<&str>,
+    agent_id: &str,
+    agent_type: &str,
+    last_assistant_message: &str,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "agent_id": agent_id,
+        "agent_type": agent_type,
+        "hook_event_name": SUBAGENT_STOP,
+        "stop_hook_active": false,
+        "last_assistant_message": last_assistant_message,
+    });
+    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
+        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+    }
+    payload
+}
+
 /// The result of running one hook entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookOutcome {

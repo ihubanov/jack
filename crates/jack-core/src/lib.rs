@@ -33,6 +33,9 @@ pub mod agents;
 // The dynmem fold's live wiring (#220 slice 2): the request-side recall source the CLI arms the
 // agent with. The fold policy itself lives in `jack-dynmem`.
 pub mod dynmem;
+// The lifecycle-hook firing seam (#174 / umbrella #256): the call path from the agents runtime
+// into `jack-hooks`, which had no caller outside its own tests.
+pub mod hooks;
 pub mod prompt;
 pub mod session;
 mod stop;

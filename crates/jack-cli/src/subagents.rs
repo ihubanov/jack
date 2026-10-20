@@ -100,6 +100,11 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 Ok(result) => (crate::turn::final_text(&result.messages), false),
                 Err(err) => (format!("background subagent failed: {err}"), true),
             };
+            // #174 / umbrella #256: `SubagentStop` fires at the JOIN — here, where the background
+            // child actually completed — not where it was dispatched. Emission is fire-and-forget.
+            if let Some(hooks) = &job.hooks {
+                hooks.stop(&job.handle.id, &job.agent_type, None, &report);
+            }
             job.channel.notify(CompletionNotification {
                 handle: job.handle,
                 report,
@@ -226,6 +231,10 @@ pub fn agent_tool_runner(
     trust: WorkspaceTrust,
     facts: jack_core::prompt::Facts,
     channel: NotificationChannel,
+    /// #174 / umbrella #256: the armed lifecycle seam. `None` fires nothing — but the real binary
+    /// always arms it, because a seam that is never constructed is the same dead code this issue
+    /// exists to remove.
+    hooks: Option<jack_core::hooks::SubagentHookSeam>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
     let factory = ChildFactory {
@@ -238,7 +247,10 @@ pub fn agent_tool_runner(
         facts,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
-    let spawner = SubagentRunner::new(factory).with_background(Arc::new(dispatcher), channel);
+    let mut spawner = SubagentRunner::new(factory).with_background(Arc::new(dispatcher), channel);
+    if let Some(hooks) = hooks {
+        spawner = spawner.with_hooks(hooks);
+    }
     Box::new(AgentToolRunner::new(spawner, inner))
 }
 

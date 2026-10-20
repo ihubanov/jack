@@ -576,6 +576,13 @@ pub async fn run_interactive(
         // child carries the same §2.11 text the lead does.
         facts.clone(),
         channel.clone(),
+        // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with
+        // this session's id, transcript path and cwd.
+        Some(jack_core::hooks::open_session_seam(
+            &config_home,
+            &cwd,
+            &plan.id,
+        )),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
