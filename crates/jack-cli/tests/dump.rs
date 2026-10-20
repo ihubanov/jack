@@ -293,3 +293,25 @@ fn dump_system_prompt_carries_the_environment_section_to_the_lead() {
         "the `# Environment` section is missing the model-identity line:\n{stdout}"
     );
 }
+
+#[test]
+fn dump_system_prompt_emits_a_configured_knowledge_cutoff() {
+    // #248: `build_facts` set the cutoff fact empty unconditionally, so the renderer's
+    // `Your knowledge cutoff is …` sentence (`prompt::environment`) was unreachable from the
+    // shipped binary — no production path ever populated it. A configured model→cutoff map now
+    // supplies it, looked up by the resolved model id. This asserts the real `--dump-system-prompt`
+    // (the same `compose` a live turn sends) carries the sentence: the branch is reachable, not
+    // dead. A model the map does not name still leaves it absent (the honest unknown).
+    let s = Scratch::new("cutoff");
+    std::fs::write(
+        s.root.join("cfg").join("settings.json"),
+        r#"{"knowledge_cutoffs":{"jack-test":"2026-01"}}"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = s.jack(&["--dump-system-prompt", "--model", "jack-test"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(
+        stdout.contains("Your knowledge cutoff is 2026-01."),
+        "the `# Environment` section is missing the configured cutoff sentence:\n{stdout}"
+    );
+}
