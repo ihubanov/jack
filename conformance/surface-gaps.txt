@@ -2,13 +2,17 @@
 #
 # The DECLARED side of the ledger. It DERIVES from the surface-scope split (docs/surface-scope.md), but
 # its COUNTS are re-measured from the rows below, never asserted — a header that names a count is a
-# CLAIM, and this one had gone stale (it read "34 missing items (26 flags + 8 subcommands)" while the
-# file held 37 rows). Re-count with `grep -cE '^(flag|command|subcommand)\|'`. Current: 3 flag ·
-# 3 command · 19 subcommand = 25 declared. Rows LEAVE this file as items land (#164/#165 landed the
-# tools + debug flags on main; #155 buckets A+D landed ten flags and four commands) — the count only
+# CLAIM, and this one had gone stale more than once. Re-count with
+# `grep -cE '^(flag|command|subcommand|subsubcommand)\|'`. Current: 3 flag · 3 command ·
+# 19 subcommand · 23 subsubcommand = 48 declared. Rows LEAVE this file as items land (#164/#165 landed
+# the tools + debug flags on main; #155 buckets A+D landed ten flags and four commands; #169 landed
+# `agents` + `--agent`/`--agents`) — the count only
 # goes down, and a row that outlives its landing is a STALE DECLARATION the gate REDs.
 # LEVEL 2 (#164-#172): the 19 subcommands under mcp/plugin/auth are placed at the foot of this file
 # (kind `subcommand`), measured from the sibling capture `cli-subcommands-help.txt`.
+# LEVEL 3 (#250): the 23 sub-subcommands (kind `subsubcommand`), measured from the sibling capture
+# `cli-subsubcommands-help.txt` — same names as level 2 seen one level deeper, plus the four
+# `plugin marketplace` children. See the LEVEL 3 note at the foot of the file.
 #
 # The gate is:
 #   * RED if an item is missing from Jack's --help and is NOT declared here;
@@ -16,9 +20,10 @@
 #   * GREEN only when the measured gap and this file agree item by item.
 #
 # One item per line:   kind|name|status|ref-or-reason
-#   kind    flag | command | subcommand
+#   kind    flag | command | subcommand | subsubcommand
 #   name    the flag's long form (e.g. --mcp-config), the command name (e.g. mcp),
-#           or `cmd/sub` for a subcommand (e.g. mcp/add)
+#           `cmd/sub` for a subcommand (e.g. mcp/add), or `cmd/sub[/subsub]` for a
+#           sub-subcommand (e.g. plugin/marketplace/add)
 #   status  core-planned  -> requires an issue ref in the fourth field
 #           non-goal      -> requires a one-line reason in the fourth field
 #
@@ -89,3 +94,34 @@ subcommand|plugin/validate|core-planned|#172
 # LANDED by #169 (S7), so deleted from the ledger above: command `agents`, flags `--agent` /
 # `--agents` (crates/jack-cli/src/main.rs; the roster renders in crates/jack-cli/src/dump.rs) — a
 # declaration that outlives its landing is a STALE DECLARATION the gate REDs.
+#
+# LEVEL 3 — sub-subcommands (#250). The 23 `<cmd> <sub>[ <subsub>] --help` surfaces the level-3 capture
+# `conformance/fixtures/core/cli-subsubcommands-help.txt` records (mcp 8, plugin 8, plugin marketplace
+# 4, auth 3). This is a SEPARATE dimension from level 2: level 2 proves the NAME appears in the parent's
+# Commands block; level 3 proves the LEAF's own `--help` surface exists one level deeper. The names
+# overlap level 2 by construction (the same leaf seen from two depths), so a leaf that lands clears BOTH
+# its `subcommand|…` and `subsubcommand|…` rows — each row that outlives its landing is a STALE
+# DECLARATION the gate REDs. `auth/*` inherits the level-2 non-goal ruling (no account exists).
+subsubcommand|mcp/add|core-planned|#170
+subsubcommand|mcp/add-from-claude-desktop|core-planned|#170
+subsubcommand|mcp/add-json|core-planned|#170
+subsubcommand|mcp/get|core-planned|#170
+subsubcommand|mcp/list|core-planned|#170
+subsubcommand|mcp/remove|core-planned|#170
+subsubcommand|mcp/reset-project-choices|core-planned|#170
+subsubcommand|mcp/serve|core-planned|#170
+subsubcommand|plugin/disable|core-planned|#172
+subsubcommand|plugin/enable|core-planned|#172
+subsubcommand|plugin/install|core-planned|#172
+subsubcommand|plugin/list|core-planned|#172
+subsubcommand|plugin/marketplace|core-planned|#172
+subsubcommand|plugin/uninstall|core-planned|#172
+subsubcommand|plugin/update|core-planned|#172
+subsubcommand|plugin/validate|core-planned|#172
+subsubcommand|plugin/marketplace/add|core-planned|#172
+subsubcommand|plugin/marketplace/list|core-planned|#172
+subsubcommand|plugin/marketplace/remove|core-planned|#172
+subsubcommand|plugin/marketplace/update|core-planned|#172
+subsubcommand|auth/login|non-goal|no account to log in to: configure JACK_BASE_URL / JACK_API_KEY for your own endpoint (operator 2026-10-14)
+subsubcommand|auth/logout|non-goal|nothing to log out of: your endpoint config is the JACK_* env vars (operator 2026-10-14)
+subsubcommand|auth/status|non-goal|no subscription status exists: check JACK_BASE_URL reaches your gateway (operator 2026-10-14)
