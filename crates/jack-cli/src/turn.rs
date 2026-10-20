@@ -24,7 +24,10 @@ use jack_mcp::{
     connect, McpError, McpServerConfig, McpTransport, ServerSession, StdioTransport,
     TransportConfig,
 };
-use jack_perm::{Decision, PermissionEngine, PermissionRule, RulesEngine, Ruleset, WorkspaceTrust};
+use jack_perm::{
+    DangerousPattern, Decision, PermissionContext, PermissionEngine, PermissionRequest,
+    PermissionRule, RulesEngine, Ruleset, WorkspaceTrust,
+};
 use jack_provider::{ContentBlock, Message, Provider, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::stream_json::{AssistantEvent, ResultEvent, SessionInit};
@@ -1266,6 +1269,41 @@ pub(crate) fn engine_from_env(skip_permissions: bool, allowed_tools: &[String]) 
         RulesEngine::allow_all()
     } else {
         RulesEngine::new(Ruleset { rules })
+    }
+}
+
+/// A [`PermissionEngine`] that consults the interactive session's **live permission mode** (**T-40**).
+///
+/// While `bypass` is set the verdict is [`Decision::Allow`] — the same posture `--no-guardrails`
+/// produces; otherwise the wrapped engine (the ruleset [`engine_from_env`] builds) decides. The
+/// interactive key reader flips `bypass` when `shift+tab` cycles the mode, so the key changes
+/// whether a tool call is gated **mid-session** rather than only relabelling a mode (#145/T-50).
+pub(crate) struct ModeGatedEngine {
+    bypass: Arc<std::sync::atomic::AtomicBool>,
+    inner: Arc<dyn PermissionEngine>,
+}
+
+impl ModeGatedEngine {
+    pub(crate) fn new(
+        bypass: Arc<std::sync::atomic::AtomicBool>,
+        inner: Arc<dyn PermissionEngine>,
+    ) -> Self {
+        Self { bypass, inner }
+    }
+}
+
+#[async_trait]
+impl PermissionEngine for ModeGatedEngine {
+    /// Allow-all while bypass is on; otherwise defer to the wrapped ruleset.
+    async fn evaluate(&self, request: &PermissionRequest, ctx: &PermissionContext) -> Decision {
+        if self.bypass.load(std::sync::atomic::Ordering::Relaxed) {
+            return Decision::Allow;
+        }
+        self.inner.evaluate(request, ctx).await
+    }
+
+    fn dangerous_patterns(&self) -> &[DangerousPattern] {
+        self.inner.dangerous_patterns()
     }
 }
 
