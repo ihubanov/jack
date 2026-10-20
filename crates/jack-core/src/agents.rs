@@ -33,7 +33,7 @@ use serde_json::Value;
 use crate::agent::{
     Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutput, ToolRunner, SPAWNED_MARKER,
 };
-use crate::hooks::SubagentHookSeam;
+use crate::hooks::SessionHookSeam;
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -1079,7 +1079,7 @@ pub struct BackgroundJob {
     pub channel: NotificationChannel,
     /// The lifecycle-hook seam, carried so `SubagentStop` fires where the child actually **joins**
     /// (the dispatcher's completion), not where it was dispatched (#174 / umbrella #256).
-    pub hooks: Option<SubagentHookSeam>,
+    pub hooks: Option<SessionHookSeam>,
     /// The child's `agent_type`, carried for the same reason: `SubagentStop` names it.
     pub agent_type: String,
 }
@@ -1096,7 +1096,7 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     report_fold: ReportFold,
     /// The lifecycle-hook seam (#174 / umbrella #256). `None` fires nothing — the honest state
     /// for a runner built without session context (tests, embedders).
-    hooks: Option<SubagentHookSeam>,
+    hooks: Option<SessionHookSeam>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -1118,7 +1118,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
     /// The seam is fired **at the child boundary** — in `spawn`, immediately around `child.run`,
     /// and in the background completion path — never derived from the lead's stream.
     #[must_use]
-    pub fn with_hooks(mut self, hooks: SubagentHookSeam) -> Self {
+    pub fn with_hooks(mut self, hooks: SessionHookSeam) -> Self {
         self.hooks = Some(hooks);
         self
     }
@@ -1154,7 +1154,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         let agent_id = uuid::Uuid::new_v4().to_string();
         let agent_type = agent_type_of(&spec);
         if let Some(hooks) = &self.hooks {
-            hooks.start(&agent_id, agent_type);
+            hooks.subagent_start(&agent_id, agent_type);
         }
         let child = self.factory.build(&spec);
         // The child's own context: a single user message carrying the task prompt, no
@@ -1171,7 +1171,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Err(err) => subagent_error(err),
         };
         if let Some(hooks) = &self.hooks {
-            hooks.stop(
+            hooks.subagent_stop(
                 &agent_id,
                 agent_type,
                 spec.mode.map(PermissionMode::wire),
@@ -1218,7 +1218,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
         // The spawn identity `SubagentStart` and the eventual `SubagentStop` share
         // (observed, `hooks/subagent-start.json`).
         if let Some(hooks) = &self.hooks {
-            hooks.start(&handle.id, agent_type_of(&spec));
+            hooks.subagent_start(&handle.id, agent_type_of(&spec));
         }
         let child = self.factory.build(&spec);
         dispatcher.dispatch(BackgroundJob {
@@ -1576,7 +1576,7 @@ mod tests {
             )
         };
         let sink = Arc::new(RecordingEmitter::default());
-        let seam = SubagentHookSeam::new(
+        let seam = SessionHookSeam::new(
             sink.clone(),
             "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab",
             "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl",

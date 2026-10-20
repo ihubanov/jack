@@ -5,13 +5,14 @@
 //! config was parsed and dumped, and no event ever fired from a running binary. A constant with no
 //! caller is not a hook.
 //!
-//! This module is the call seam. It carries only what slice 1 needs — the subagent pair — and is
-//! shaped so the turn-loop events can reuse it without a second abstraction:
+//! This module is the call seam. One [`SessionHookSeam`] fixes the session facts once and builds
+//! every payload fired over it — the subagent pair (slice 1) and the turn-loop quartet
+//! `SessionStart` / `UserPromptSubmit` / `Stop` / `SessionEnd` (slice 2):
 //!
 //! - [`HookEmitter`] is where a fired event goes. It is a trait so the acceptance assertion can run
-//!   against a recording sink **at the child boundary** instead of scraping the lead's stream.
+//!   against a recording sink **at the seam** instead of scraping the lead's stream.
 //! - [`CommandHookEmitter`] is the real one: it hands the run to a detached thread and returns.
-//! - [`SubagentHookSeam`] fixes the session facts once and builds the two payloads.
+//! - [`SessionHookSeam`] fixes the session facts once and builds the payloads.
 //!
 //! ## Non-blocking, fail-open
 //!
@@ -23,7 +24,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use jack_hooks::{HooksConfig, SUBAGENT_START, SUBAGENT_STOP};
+use jack_hooks::{
+    HooksConfig, SESSION_END, SESSION_START, STOP, SUBAGENT_START, SUBAGENT_STOP,
+    USER_PROMPT_SUBMIT,
+};
 use serde_json::Value;
 
 /// Where a fired lifecycle event goes.
@@ -86,7 +90,7 @@ impl HookEmitter for CommandHookEmitter {
 /// `transcript_path` is the **parent** session's transcript (`<config-home>/projects/<slug>/
 /// <session-id>.jsonl`), as observed in both subagent payload fixtures.
 #[must_use]
-pub fn open_session_seam(config_home: &Path, cwd: &Path, session_id: &str) -> SubagentHookSeam {
+pub fn open_session_seam(config_home: &Path, cwd: &Path, session_id: &str) -> SessionHookSeam {
     let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
     let mut config = HooksConfig::default();
     for path in [&layers.user, &layers.project, &layers.local] {
@@ -104,7 +108,7 @@ pub fn open_session_seam(config_home: &Path, cwd: &Path, session_id: &str) -> Su
     let store = crate::session::SessionStore::new(config_home.to_path_buf(), cwd.to_path_buf());
     let transcript = store.transcript_path(session_id);
     let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf());
-    SubagentHookSeam::new(
+    SessionHookSeam::new(
         Arc::new(emitter),
         session_id,
         transcript.to_string_lossy(),
@@ -112,19 +116,20 @@ pub fn open_session_seam(config_home: &Path, cwd: &Path, session_id: &str) -> Su
     )
 }
 
-/// The fixed session facts a subagent hook payload carries, plus the sink to fire at.
+/// The fixed session facts a lifecycle-hook payload carries, plus the sink to fire at.
 ///
-/// Cloned into a background job's completion path so `SubagentStop` fires where the child actually
-/// joins, not where it was dispatched.
+/// One seam serves the whole session: the subagent pair is cloned into a background job's
+/// completion path so `SubagentStop` fires where the child actually joins, and the turn-loop
+/// quartet fires from the `-p` turn driver.
 #[derive(Clone)]
-pub struct SubagentHookSeam {
+pub struct SessionHookSeam {
     emitter: Arc<dyn HookEmitter>,
     session_id: String,
     transcript_path: String,
     cwd: String,
 }
 
-impl SubagentHookSeam {
+impl SessionHookSeam {
     /// Fix the session facts. `transcript_path` is the **parent** session's transcript — the same
     /// value `SessionStart` carries, not the child's own file (observed, `hooks/subagent-start.json`).
     #[must_use]
@@ -143,7 +148,7 @@ impl SubagentHookSeam {
     }
 
     /// Fire `SubagentStart` for a spawn that is about to run.
-    pub fn start(&self, agent_id: &str, agent_type: &str) {
+    pub fn subagent_start(&self, agent_id: &str, agent_type: &str) {
         let payload = jack_hooks::subagent_start_payload(
             &self.session_id,
             &self.transcript_path,
@@ -158,7 +163,7 @@ impl SubagentHookSeam {
     ///
     /// `permission_mode` is the child's **resolved** mode when the caller knows it; `None` omits
     /// the field rather than inventing a default (umbrella #256).
-    pub fn stop(
+    pub fn subagent_stop(
         &self,
         agent_id: &str,
         agent_type: &str,
@@ -175,5 +180,61 @@ impl SubagentHookSeam {
             last_assistant_message,
         );
         self.emitter.emit(SUBAGENT_STOP, &payload);
+    }
+
+    /// Fire `SessionStart` when a session begins.
+    ///
+    /// `source` is caller-supplied: the observed capture recorded `"startup"` for a fresh
+    /// session, and the resume/fork variants are unobserved (umbrella #256).
+    pub fn session_start(&self, source: &str) {
+        let payload = jack_hooks::session_start_payload(
+            &self.session_id,
+            &self.transcript_path,
+            &self.cwd,
+            source,
+        );
+        self.emitter.emit(SESSION_START, &payload);
+    }
+
+    /// Fire `UserPromptSubmit` when a user turn is submitted, carrying the prompt.
+    ///
+    /// `permission_mode` is the **effective** mode when the caller knows it; `None` omits the
+    /// field rather than inventing one.
+    pub fn user_prompt_submit(&self, permission_mode: Option<&str>, prompt: &str) {
+        let payload = jack_hooks::user_prompt_submit_payload(
+            &self.session_id,
+            &self.transcript_path,
+            &self.cwd,
+            permission_mode,
+            prompt,
+        );
+        self.emitter.emit(USER_PROMPT_SUBMIT, &payload);
+    }
+
+    /// Fire `Stop` when the session's turn ends, carrying the final assistant message.
+    ///
+    /// The caller fires this **after** the turn's messages are recorded, so the transcript the
+    /// payload points at is complete at the moment the hook observes it.
+    pub fn stop(&self, permission_mode: Option<&str>, last_assistant_message: &str) {
+        let payload = jack_hooks::stop_payload(
+            &self.session_id,
+            &self.transcript_path,
+            &self.cwd,
+            permission_mode,
+            last_assistant_message,
+        );
+        self.emitter.emit(STOP, &payload);
+    }
+
+    /// Fire `SessionEnd` when a session ends. The observed reason for a completed `-p` turn is
+    /// `"other"`; the other reasons are unobserved (umbrella #256).
+    pub fn session_end(&self, reason: &str) {
+        let payload = jack_hooks::session_end_payload(
+            &self.session_id,
+            &self.transcript_path,
+            &self.cwd,
+            reason,
+        );
+        self.emitter.emit(SESSION_END, &payload);
     }
 }
