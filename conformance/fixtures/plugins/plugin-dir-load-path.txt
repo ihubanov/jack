@@ -1,0 +1,87 @@
+# Source: execution of the pinned reference entrypoint
+#   CLAUDE_CONFIG_DIR=<scratch> CLAUDE_LOCAL_NO_AUTO_UPDATE=1 node dist/cli.mjs [--plugin-dir <dir>] agents
+# Fleet probe interlock (one launch at a time); scratch config home; no reference source read.
+# Spec page: docs/spec/plugins/plugin-load-path.md
+# Captured 2026-10-20. The bundle reports "1.0.0-local (Claude Code)" with no build stamp, so the
+# running commit is NOT confirmable from the binary; reference.lock's pin (g77c04285) is named in the
+# spec page as the nominal vintage, with that caveat.
+#
+# Plugin trees used (each written under one scratch root, never in the config home):
+#
+#   plugroot/                      <- passed as ONE --plugin-dir argument (E2)
+#     .claude-plugin/plugin.json   {"name":"dirplugin","version":"0.0.1",...}
+#     agents/dir-agent.md          frontmatter: name: dir-agent / model: inherit
+#
+#   p1/, p2/                       <- two plugin roots, one argument each (E3)
+#     .claude-plugin/plugin.json   {"name":"plugin-one"|"plugin-two",...}
+#     agents/agent-one.md | agent-two.md
+#
+#   parent/                        <- passed as ONE --plugin-dir argument (E4)
+#     plugin-one/  plugin-two/     <- copies of p1/p2: a directory CONTAINING plugin roots
+
+== E1: baseline — `agents`, no --plugin-dir, EMPTY scratch config ==
+6 active agents
+
+Built-in agents:
+  claude-code-guide · haiku
+  claude-takeover · inherit
+  Explore · haiku
+  general-purpose · inherit
+  Plan · inherit
+  statusline-setup · sonnet
+[exit 0; stderr empty]
+
+== E2: `--plugin-dir <plugin-root>` — the argument IS a plugin root ==
+7 active agents
+
+Plugin agents:
+  dirplugin:dir-agent · inherit
+
+Built-in agents:
+  claude-code-guide · haiku
+  claude-takeover · inherit
+  Explore · haiku
+  general-purpose · inherit
+  Plan · inherit
+  statusline-setup · sonnet
+[exit 0; stderr empty]
+
+== E3: repeatable — `--plugin-dir p1 --plugin-dir p2` ==
+8 active agents
+
+Plugin agents:
+  plugin-one:agent-one · inherit
+  plugin-two:agent-two · inherit
+
+Built-in agents:
+  claude-code-guide · haiku
+  claude-takeover · inherit
+  Explore · haiku
+  general-purpose · inherit
+  Plan · inherit
+  statusline-setup · sonnet
+[exit 0; stderr empty]
+
+== E4: `--plugin-dir <parent containing plugin-one/, plugin-two/>` ==
+6 active agents
+
+Built-in agents:
+  claude-code-guide · haiku
+  claude-takeover · inherit
+  Explore · haiku
+  general-purpose · inherit
+  Plan · inherit
+  statusline-setup · sonnet
+[exit 0; stderr empty — NO Plugin agents group: a parent of plugin roots loads NOTHING]
+
+== E5: config home after E2–E4 (same scratch home reused) ==
+<cfg>
+<cfg>/.claude.json
+<cfg>/backups
+<cfg>/backups/.claude.json.backup.<epoch-ms>
+[no plugins/known_marketplaces.json, no plugins/installed_plugins.json, no plugins/cache:
+ the flag registers NOTHING persistently]
+
+== E6: load order ==
+In E2/E3 the `Plugin agents:` group prints ABOVE `Built-in agents:`; within the plugin group the
+plugins appear in the order their --plugin-dir arguments were given (E3: plugin-one, then plugin-two).
