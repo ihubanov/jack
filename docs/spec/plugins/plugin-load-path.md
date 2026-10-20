@@ -61,9 +61,10 @@ Built-in agents:
   …
 ```
 
-**Observation (E4).** There is **no recursive discovery**: the flag does not scan a directory for
-plugins. The caller must name each plugin root. This is the load-path precedence answer #158 needs:
-nothing walks the tree.
+**Observation (E4).** In this shape there is **no recursive discovery**: the argument is not scanned
+for plugin roots and no error is reported. This is the load-path precedence answer #158 needs:
+nothing walks the tree in the tested shape (see §4 for what remains unestablished and §5 for the
+candidate-defect note).
 
 ### 2.3 The flag is repeatable; each occurrence is one plugin root
 
@@ -109,7 +110,7 @@ To reproduce the observation:
 2. Read `<root>/.claude-plugin/plugin.json`; the plugin name is its `name`.
 3. Load payload directories under the root (`agents/` observed; other payload kinds **not
    established** — §4).
-4. Do **not** recurse into subdirectories looking for plugins.
+4. Load each named root only — in the tested shape, a parent directory of roots loads nothing.
 5. Treat the flag as session-scoped: write no marketplace/install record into the config home.
 6. In the agent roster: `Plugin agents:` group first, `<plugin>:<agent> · <model>`, count includes
    plugin agents.
@@ -124,6 +125,9 @@ To reproduce the observation:
   refusal/ignore behaviour is unknown.
 - **Name collisions** — two plugin roots declaring the same `name`, or a `--plugin-dir` plugin
   colliding with an installed marketplace plugin, was not probed.
+- **Recursion beyond the tested shape** — E4 establishes that ONE parent directory containing two
+  valid roots loads nothing. Whether any other shape is walked (different depth, a manifest at the
+  parent, mixed layouts) is **unestablished, not established-absent**.
 - **Ordering** — plugin-group ordering matched argument order in one run; stability is not
   established.
 - **Interactive session** — every launch was a single subcommand (`agents`); behaviour inside the
@@ -133,7 +137,19 @@ To reproduce the observation:
 
 ---
 
-## 5. Revision
+## 5. Notes — candidate upstream defect (recorded, not ruled)
+
+The help advertises "Load plugins from a **directory**", but E4 shows the argument is **not scanned**:
+a directory holding two valid plugin roots loads nothing, silently (exit 0, no error). A plain reading
+of the help text would load both. Recorded here as a **candidate upstream defect**.
+
+This is **not** a ruling, **not** a Jack requirement, and **not** something Jack must fix. §3's
+contract states the *observed* load path; whether a directory scan is desirable is for the
+architect/operator, not this page. Do not read this note as "should".
+
+---
+
+## 6. Revision
 
 2026-10-20 — first observation of `--plugin-dir` behaviour. Earlier captures pinned only the flag's
 help text (`core/cli-help.txt`) and the *installed-marketplace* plugin path (the #169/#170/#172
