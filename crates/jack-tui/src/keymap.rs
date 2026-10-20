@@ -258,7 +258,10 @@ mod tests {
     /// while it is open).
     #[test]
     fn ctrl_o_toggles_the_transcript_screen() {
-        assert_eq!(composer_key(Key::CtrlO), Some(ComposerKey::ToggleTranscript));
+        assert_eq!(
+            composer_key(Key::CtrlO),
+            Some(ComposerKey::ToggleTranscript)
+        );
         assert_eq!(dialog_key(Key::CtrlO), None);
     }
 

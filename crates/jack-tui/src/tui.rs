@@ -1857,7 +1857,10 @@ mod tests {
         let ui = TuiUi::new(TestBackend::new(60, 12));
         ui.push_line("hello-transcript");
         let prompt = frame(&ui);
-        assert!(prompt.contains('\u{276f}'), "prompt screen shows the composer: {prompt:?}");
+        assert!(
+            prompt.contains('\u{276f}'),
+            "prompt screen shows the composer: {prompt:?}"
+        );
         assert!(!ui.transcript_screen(), "the prompt screen is the default");
         assert!(
             !prompt.contains("ctrl+o to close"),
@@ -1881,7 +1884,10 @@ mod tests {
         );
 
         ui.toggle_transcript_screen();
-        assert!(!ui.transcript_screen(), "the toggle turns the view back off");
+        assert!(
+            !ui.transcript_screen(),
+            "the toggle turns the view back off"
+        );
         assert!(
             !frame(&ui).contains("ctrl+o to close"),
             "toggling back restores the prompt screen"
