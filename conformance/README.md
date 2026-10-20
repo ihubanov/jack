@@ -102,7 +102,11 @@ each case **individually**, so the ones Jack reproduces are `active` and the res
 * A `cli-cases` manifest may carry the same `setup` scratch tree as a single-case `cli` manifest
   (#251): it is materialized **once** and shared by every activated case — each runs with
   `JACK_CONFIG_DIR`/`HOME` pointing at the scratch `cfg`/`home` and (when a `cwd` entry is present)
-  that `cwd`. Without it a config-dependent case cannot be activated.
+  that `cwd`. Without it a config-dependent case cannot be activated. File content is written
+  verbatim except for `$CONFIG_HOME`, which `materialize_setup` replaces with the scratch config
+  home actually created — so a fixture pins a config-home-relative path (e.g. a plugin's
+  `installPath`) as `$CONFIG_HOME/...` and replay anchors it to the tree written alongside it,
+  rather than to a bare relative string resolved against an unknown base.
 
 ### Tool cases — `kind: "tool"` (issue #46)
 

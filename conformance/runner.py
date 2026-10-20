@@ -180,14 +180,29 @@ def _validate_cli_cases(meta: dict, errs: list[str]) -> list[str]:
     return errs
 
 
+# `setup` files may embed these tokens; `materialize_setup` substitutes the real scratch path
+# before writing. A fixture that pins a config-home-relative path (rather than hard-coding an
+# absolute path that differs per machine) writes `$CONFIG_HOME/...` and lets the runner anchor it.
+def _setup_placeholders(dirs: dict[str, Path]) -> dict[str, str]:
+    return {"$CONFIG_HOME": str(dirs["config_home"])}
+
+
 def materialize_setup(setup: dict | None, env: dict) -> tuple[str | None, str | None]:
     """Materialize an optional `setup` scratch tree; return (tmp_dir, cwd).
 
     Creates a temp dir with ``<tmp>/{cfg,home,cwd}``, writes each ``setup`` entry's files
-    (string content verbatim, anything else JSON-serialized), and points ``env`` at it via
+    (string content, or the JSON serialization of a non-string), and points ``env`` at it via
     ``JACK_CONFIG_DIR``/``HOME``. Returns ``(None, None)`` when there is no setup. The caller
     owns cleanup of ``tmp_dir``. Shared by the single-case and multi-case drivers so both honour
     the same manifest `setup` tree.
+
+    File content is written verbatim EXCEPT for one placeholder: ``$CONFIG_HOME`` is replaced
+    with the scratch config home actually materialized here (see ``_setup_placeholders``). A
+    captured fixture uses it to express a path that must be anchored to whatever config home the
+    runner chooses — e.g. ``installed_plugins.json.installPath`` — instead of a bare relative
+    string the binary would resolve against an unknown base. Because the config home is a random
+    ``mkdtemp`` dir, capture and replay can only agree when the value is a placeholder resolved
+    at materialize time.
     """
     if not setup:
         return (None, None)
@@ -195,6 +210,7 @@ def materialize_setup(setup: dict | None, env: dict) -> tuple[str | None, str | 
     dirs = {"config_home": Path(tmp) / "cfg", "home": Path(tmp) / "home", "cwd": Path(tmp) / "cwd"}
     for d in dirs.values():
         d.mkdir(parents=True, exist_ok=True)
+    subst = _setup_placeholders(dirs)
     for which, files in setup.items():
         base = dirs.get(which)
         if base is None or not isinstance(files, dict):
@@ -202,7 +218,10 @@ def materialize_setup(setup: dict | None, env: dict) -> tuple[str | None, str | 
         for rel, content in files.items():
             p = base / rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content if isinstance(content, str) else json.dumps(content))
+            text = content if isinstance(content, str) else json.dumps(content)
+            for token, value in subst.items():
+                text = text.replace(token, value)
+            p.write_text(text)
     # Jack resolves its config home from JACK_CONFIG_DIR (the only name; #153 class 2). The
     # scratch tree points it here so a case can exercise config-home behavior in isolation.
     env["JACK_CONFIG_DIR"] = str(dirs["config_home"])
@@ -730,7 +749,44 @@ def self_test(root: Path) -> int:
         if passed2 or not fails2:
             print("self-test FAILED: cli-cases passed WITHOUT a setup tree (setup is not load-bearing)")
             return 1
-    print("self-test OK: matches pass, mismatches are caught, exact+normalisers behave, cli-cases honours setup")
+
+    # --- setup `$CONFIG_HOME` placeholder: a `setup` file (here a JSON entry, as a real
+    # `installed_plugins.json` would be) may embed `$CONFIG_HOME`; materialize_setup must
+    # substitute the scratch config home before writing. The probe extracts the value and checks
+    # the interpolated path names a real materialized file, so the case passes ONLY if
+    # interpolation happened (a literal `$CONFIG_HOME/...` would not exist on disk). -----------
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = Path(tmp)
+        probe = tdir / "probe.sh"
+        probe.write_text(
+            "#!/bin/sh\n"
+            "p=$(sed -n 's/.*\"p\": \"\\([^\"]*\\)\".*/\\1/p' \"$JACK_CONFIG_DIR/ref.json\")\n"
+            "if [ -f \"$p\" ]; then echo interp-ok; else echo \"interp-missing:$p\"; fi\n"
+        )
+        probe.chmod(0o755)
+        payload = tdir / "payload.json"
+        payload.write_text(json.dumps(
+            {"cases": [{"name": "probe", "args": [], "exit": 0, "stdout": "interp-ok\n"}]}
+        ))
+        ph_meta = {
+            "name": "selftest-setup-placeholder",
+            "kind": "cli-cases",
+            "status": "active",
+            "source": "jack-internal",
+            "captured_against_commit": "n/a (self-test)",
+            "payload": "payload.json",
+            "cases": {"probe": {"status": "active"}},
+            "setup": {"config_home": {
+                "ref.json": {"p": "$CONFIG_HOME/sub/leaf.txt"},
+                "sub/leaf.txt": "leaf\n",
+            }},
+        }
+        fails3, passed3, _ = evaluate_cli_cases(ph_meta, tdir / "ph.meta.json", str(probe))
+        if fails3 or passed3 != 1:
+            print(f"self-test FAILED: setup `$CONFIG_HOME` was not interpolated: fails={fails3}")
+            return 1
+    print("self-test OK: matches pass, mismatches are caught, exact+normalisers behave, "
+          "cli-cases honours setup + `$CONFIG_HOME`")
     return 0
 
 
