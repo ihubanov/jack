@@ -301,6 +301,13 @@ pub enum InputEvent {
         /// The checkpoint to restore, or `Cancel`.
         choice: RewindChoice,
     },
+    /// The **permissive-mode opt-in dialog** was resolved by a keystroke (T-41). `accepted: true`
+    /// means the human confirmed entering the most permissive mode (`bypassPermissions`); `false`
+    /// cancels and the session stays in its current mode.
+    ModeConfirmResolved {
+        /// Whether the human accepted the opt-in.
+        accepted: bool,
+    },
 }
 
 /// A request for the user to approve or deny an action before it runs.

@@ -444,6 +444,14 @@ pub async fn run_interactive(
     let bypass = Arc::new(std::sync::atomic::AtomicBool::new(
         permission_mode == Some("bypassPermissions"),
     ));
+    // T-41: the one-time confirmation state. Entering the most permissive mode asks ONCE per
+    // session; a confirmed opt-in is remembered here so later `shift+tab` presses step straight into
+    // bypass. A launch that already selects bypass (`--permission-mode bypassPermissions`) is an
+    // explicit opt-in at the command line, so it starts confirmed — the dialog guards the *key*, not
+    // an operator flag.
+    let mode_confirmed = Arc::new(std::sync::atomic::AtomicBool::new(
+        permission_mode == Some("bypassPermissions"),
+    ));
     let ui_engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
         inner: policy,
         asks: ask_tx,
@@ -641,6 +649,11 @@ pub async fn run_interactive(
     let menu_ui = Arc::clone(&ui);
     let modal_ui = Arc::clone(&ui);
     let mode_ui = Arc::clone(&ui);
+    // T-41: the key reader opens the opt-in dialog through this handle; the driver flips the mode
+    // from its own clones of the shared flags once the human answers.
+    let mode_confirm_ui = Arc::clone(&ui);
+    let bypass_driver = Arc::clone(&bypass);
+    let mode_confirmed_driver = Arc::clone(&mode_confirmed);
     // T-40: paint the initial indicator so the mode in force is visible before the first cycle.
     ui.set_permission_mode(
         jack_tui::PermMode::from_bypass(bypass.load(std::sync::atomic::Ordering::Relaxed)).label(),
@@ -649,6 +662,7 @@ pub async fn run_interactive(
         tx,
         Arc::clone(&turn_active),
         Arc::clone(&bypass),
+        Arc::clone(&mode_confirmed),
         move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
         move |cmd| scroll_ui.scroll(cmd),
@@ -724,10 +738,33 @@ pub async fn run_interactive(
                 }
                 return ModalRoute::Consumed;
             }
+            // T-41: the permissive-mode opt-in. Up/Down move, Enter confirms, Esc cancels (and
+            // Ctrl-C answers no) — the answer is carried to the driver, which flips the mode.
+            if modal_ui.modal_is_mode_confirm() {
+                match code {
+                    crossterm::event::KeyCode::Up => {
+                        modal_ui.mode_confirm_move(-1);
+                        return ModalRoute::Consumed;
+                    }
+                    crossterm::event::KeyCode::Down => {
+                        modal_ui.mode_confirm_move(1);
+                        return ModalRoute::Consumed;
+                    }
+                    _ => {}
+                }
+                if let Some(k) = to_keymap_key(code, mods) {
+                    if let Some(accepted) = modal_ui.apply_mode_confirm_key(k) {
+                        return ModalRoute::Resolved(InputEvent::ModeConfirmResolved { accepted });
+                    }
+                }
+                return ModalRoute::Consumed;
+            }
             ModalRoute::NotOpen
         },
         // T-40: the mode cycle reaches the renderer's indicator, so the badge follows the key.
         move |label| mode_ui.set_permission_mode(label),
+        // T-41: the key reader opens the opt-in dialog before the mode ever flips.
+        move || mode_confirm_ui.render_mode_confirm(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -1127,6 +1164,16 @@ pub async fn run_interactive(
             // A permission resolution is only meaningful inside the ask arm, which reads it directly;
             // one arriving at the top of the loop is stray (the dialog was not open).
             InputEvent::PermissionResolved { .. } => {}
+            // T-41: the human answered the permissive-mode opt-in. On an affirmative answer the
+            // engine flag flips (allow-all), the one-time state is remembered, and the badge follows;
+            // a cancel leaves the session exactly as it was — the badge never claimed `bypass`.
+            InputEvent::ModeConfirmResolved { accepted } => {
+                if accepted {
+                    bypass_driver.store(true, std::sync::atomic::Ordering::Relaxed);
+                    mode_confirmed_driver.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ui.set_permission_mode(jack_tui::PermMode::BypassPermissions.label());
+                }
+            }
         }
     }
 
@@ -1422,16 +1469,18 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D, O>(
+fn spawn_key_reader<F, M, S, K, D, O, G>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
+    mode_confirmed: Arc<std::sync::atomic::AtomicBool>,
     on_edit: F,
     on_mouse: M,
     on_scroll: S,
     on_menu: K,
     on_modal: D,
     on_mode: O,
+    on_mode_confirm: G,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -1439,8 +1488,10 @@ fn spawn_key_reader<F, M, S, K, D, O>(
     K: Fn(MenuKey) -> Option<String> + Send + 'static,
     D: Fn(crossterm::event::KeyCode, crossterm::event::KeyModifiers) -> ModalRoute + Send + 'static,
     O: Fn(&'static str) + Send + 'static,
+    G: Fn() + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     std::thread::spawn(move || {
@@ -1569,10 +1620,19 @@ fn spawn_key_reader<F, M, S, K, D, O>(
                         // T-40: `shift+tab` cycles the session's permission mode. The flag reaches
                         // the engine (bypass ⇒ allow-all) AND the renderer's indicator, so the badge
                         // names the mode actually in force — never a key that only relabels a mode.
+                        // T-41: ENTERING the most permissive mode requires a one-time confirmation —
+                        // the first time it would step into `bypass` (and only then), open the opt-in
+                        // dialog instead of flipping. A confirmed session (or a `--permission-mode
+                        // bypassPermissions` launch) steps straight in; leaving bypass never asks.
                         Some(Key::ShiftTab) => {
-                            let now = !bypass.load(std::sync::atomic::Ordering::Relaxed);
-                            bypass.store(now, std::sync::atomic::Ordering::Relaxed);
-                            on_mode(jack_tui::PermMode::from_bypass(now).label());
+                            let entering_bypass = !bypass.load(Ordering::Relaxed);
+                            let confirmed = mode_confirmed.load(Ordering::Relaxed);
+                            if entering_bypass && !confirmed {
+                                on_mode_confirm();
+                            } else {
+                                bypass.store(entering_bypass, Ordering::Relaxed);
+                                on_mode(jack_tui::PermMode::from_bypass(entering_bypass).label());
+                            }
                         }
                         Some(Key::CtrlC) => {
                             let now = std::time::Instant::now();

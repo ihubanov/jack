@@ -3274,11 +3274,20 @@ fn gate43_shift_tab_cycles_the_permission_mode_and_the_cycle_gates_a_tool() {
          (T-40):\n{}",
         sess.grid_text()
     );
-    // `shift+tab` → bypassPermissions: the indicator flips.
+    // `shift+tab` → the T-41 one-time opt-in dialog opens (the mode does NOT flip yet).
     sess.send(b"\x1b[Z");
     assert!(
-        sess.wait_until(|s| s.grid_text().contains("bypass")),
-        "`shift+tab` did not flip the indicator to bypass (T-40):\n{}",
+        sess.wait_until(|s| s.grid_text().contains("Enable bypass permissions")),
+        "`shift+tab` did not open the permissive-mode opt-in dialog (T-41):\n{}",
+        sess.grid_text()
+    );
+    // Enter confirms option 1 (yes): the dialog closes and the indicator flips to bypass.
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| {
+            s.grid_text().contains("bypass") && !s.grid_text().contains("Enable bypass permissions")
+        }),
+        "confirming the opt-in did not flip the indicator to bypass (T-41/T-40):\n{}",
         sess.grid_text()
     );
     // Turn 2 under bypass: the SAME kind of Bash call now runs — its result appears.
@@ -3294,6 +3303,118 @@ fn gate43_shift_tab_cycles_the_permission_mode_and_the_cycle_gates_a_tool() {
         sess.wait_until(|s| s.grid_text().contains("ALLOWED_PROBE")),
         "the Bash call did not run after `shift+tab` flipped to bypass — the key is not wired to \
          the engine (T-40):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// T-41: entering the most permissive mode requires a **one-time confirmation dialog**. A cancelled
+/// opt-in leaves the session in `default` (the engine stays gated); a confirmed one flips to bypass;
+/// and a session that has already confirmed is never asked again (the "one-time" in the spec).
+#[test]
+fn gate44_entering_bypass_requires_a_one_time_confirmation() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let base = serve_seq(vec![
+        tool_use_turn_body("c1", "Bash", "{\"command\":\"echo DENIED_'PROBE'\"}"),
+        text_turn_body("TURN1_DONE_QQ"),
+        tool_use_turn_body("c2", "Bash", "{\"command\":\"echo ALLOWED_'PROBE'\"}"),
+        text_turn_body("TURN2_DONE_QQ"),
+    ]);
+    let sess = Session::start_perm(&base, &home, &[("JACK_PERM_DENY", "Bash")]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("default")),
+        "the permission-mode indicator never showed 'default' (T-40):\n{}",
+        sess.grid_text()
+    );
+
+    // `shift+tab` opens the opt-in dialog and must NOT flip the mode yet.
+    sess.send(b"\x1b[Z");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("Enable bypass permissions")),
+        "`shift+tab` did not open the permissive-mode opt-in dialog (T-41):\n{}",
+        sess.grid_text()
+    );
+
+    // Esc CANCELS: the dialog closes and the session is still `default` — the badge never claimed
+    // bypass.
+    sess.send(b"\x1b"); // Esc
+    assert!(
+        sess.wait_until(|s| !s.grid_text().contains("Enable bypass permissions")),
+        "Esc did not dismiss the opt-in dialog (T-41):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("default") && !sess.grid_text().contains("bypass"),
+        "cancelling the opt-in changed the mode anyway (T-41):\n{}",
+        sess.grid_text()
+    );
+
+    // The mode is genuinely still `default`: JACK_PERM_DENY still refuses the Bash call.
+    sess.send(b"one");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("TURN1_DONE_QQ")),
+        "turn 1 did not finish:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("DENIED_PROBE"),
+        "the Bash call ran after a CANCELLED opt-in — the mode flipped anyway (T-41):\n{}",
+        sess.grid_text()
+    );
+
+    // Now CONFIRM: `shift+tab` → dialog → Enter (option 1 = yes) → bypass is in force.
+    sess.send(b"\x1b[Z");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("Enable bypass permissions")),
+        "the opt-in dialog did not re-open after a cancel (T-41):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r"); // confirm option 1
+    assert!(
+        sess.wait_until(|s| {
+            s.grid_text().contains("bypass") && !s.grid_text().contains("Enable bypass permissions")
+        }),
+        "confirming the opt-in did not flip the indicator to bypass (T-41):\n{}",
+        sess.grid_text()
+    );
+
+    // Turn 2 under bypass: the same kind of Bash call now runs — the engine truly flipped.
+    sess.send(b"two");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("TURN2_DONE_QQ")),
+        "turn 2 did not finish:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("ALLOWED_PROBE")),
+        "the Bash call did not run after confirming the opt-in (T-41):\n{}",
+        sess.grid_text()
+    );
+
+    // ONE-TIME: leaving bypass and pressing `shift+tab` again steps straight back in, with NO
+    // re-prompt — the confirmation was remembered for the session.
+    sess.send(b"\x1b[Z"); // bypass → default (never asks to leave)
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("default") && !s.grid_text().contains("bypass")),
+        "`shift+tab` did not step back to `default`:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\x1b[Z"); // default → bypass, no dialog this time
+    assert!(
+        sess.wait_until(|s| {
+            s.grid_text().contains("bypass") && !s.grid_text().contains("Enable bypass permissions")
+        }),
+        "re-entering bypass after a confirmed opt-in re-prompted — T-41 must be one-time:\n{}",
         sess.grid_text()
     );
     sess.quit();
