@@ -119,8 +119,11 @@ Each assertion is pinned as a tracked `pending` conformance case
 flipping from counted to verified only when a test runs the behaviour — never asserted as a false
 PASS. As of `3433aa1b` (2026-10-20) none is implemented or exercised: #147, which the cases named as
 their activation dependency, closed on 2026-10-20 (node lifecycle landed; its per-session identity
-requirement was superseded by #238). Assertion 4 additionally conflicts with #238's recorded
-"one key per user" ruling and needs a ruling itself before it can be implemented. Owed by jack-core.
+requirement was superseded by #238). The four cases are routed to jack-core as #259 (zero
+questions), #260 (later agent joins), #261 (wipe empties) and #262 (distinct identities). Assertion
+4 conflicts with #238's recorded "one key per user" ruling, so #262 is **DECLARED-CONTRADICTED**,
+not missing work: it needs an operator revision of this assertion or a reopening of #238 before it
+can be implemented.
 
 ---
 
