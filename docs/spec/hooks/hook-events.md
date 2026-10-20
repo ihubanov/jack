@@ -178,6 +178,11 @@ pinned here.
 
 - **`Notification` / `PreCompact` payloads** — configured but not triggered; their field sets are
   unknown. (`SubagentStart` / `SubagentStop` are now observed — §3.1.)
+- **`SubagentStart` firing on Jack's side (#174)** — the observed payload is pinned (§3.1), but
+  Jack's `jack-hooks` bus does not yet **FIRE** the event on a real subagent spawn: the constant +
+  payload landed (!264) with a payload test, but nothing asserts firing. That residual is owed by
+  #174 (jack-core) and is tracked here as the **pending** conformance case
+  `hooks/subagent-start.meta.json` (listed and counted by the runner, never dropped).
 - **Matcher semantics** — whether a `matcher` key on the outer element restricts a hook to specific
   tools (e.g. only `Bash`), and the match grammar.
 - **Hook output / control decisions** — whether a hook's **stdout** JSON can block, allow, or modify
