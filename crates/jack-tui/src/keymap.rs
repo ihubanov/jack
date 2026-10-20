@@ -84,7 +84,7 @@ pub enum ComposerKey {
 
 /// The interactive permission modes that have a **real engine meaning** in Jack today (**T-40**).
 ///
-/// The reference's mode set is `acceptEdits · bypassPermissions · default · dontAsk · plan`
+/// The observed mode set is `acceptEdits · bypassPermissions · default · dontAsk · plan`
 /// (`docs/spec/perm/permission-model.md` §1), but only two map to behaviour here: `default`
 /// consults the ruleset (e.g. `JACK_PERM_DENY`) and `bypassPermissions` is allow-all — the same
 /// posture `--no-guardrails` produces. `shift+tab` cycles between them. The other three are
