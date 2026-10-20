@@ -50,21 +50,28 @@ So of the four authorised targets, the reference exposes **`orchestrate` only**;
 `loop` appear in **neither** array — despite `docs/claude-local-inventory.md` §2 listing all four as
 vendor-derived command *files* in the source tree.
 
-**Recorded, not reconciled** (house style for a real discrepancy — see `conformance/fixtures/tui/pty/README.md`):
-the **file-based** inventory and the **runtime-exposed** surface disagree for **3 of the 4** approved
-targets. Plausible causes not yet distinguished: the commands are disabled by config, are not registered
-as slash-commands in this environment, or the inventory's file list is broader than what the running
-binary loads. **Non-coverage:** both captures ran with `--bare`; the arrays are reported exactly as
-captured, without asserting they are exhaustive for every environment.
+**Recorded, and now reconciled (§2.1):** the **file-based** inventory and the **runtime-exposed** surface
+disagree for **3 of the 4** approved targets. A **third** environment — a fresh scratch
+`CLAUDE_CONFIG_DIR`, no plugins, no MCP — reproduces the same arrays (`slash_commands` 24, `skills` 13,
+`orchestrate` present, the other three absent), and **invoking** the three returns `Unknown skill: <name>`
+with no model turn (§2.1). So the three are genuinely unreachable here; the file-based inventory lists
+command *files* the running binary does not load. **Non-coverage:** the underlying why (disabled by config
+vs. absent from the build) is not distinguished; the arrays are reported exactly as captured, without
+asserting they are exhaustive for every environment.
 
 **Observation:** fixtures `tui/stream-json.jsonl` and `tui/stream-json-session-hooks.jsonl` (`init` event).
 
-### 2.1 Why this matters before any rebuild
+### 2.1 Settled (2026-10-20): the three are genuinely unreachable
 
-A clean-room rebuild is of a **behaviour**. If three of the four commands are not reachable in the
-reference as captured, then *what is being rebuilt* is an open question for those three, not an
-implementation detail. Settling §2's discrepancy is therefore the **first** task of #177, ahead of
-writing any command text.
+A clean-room rebuild is of a **behaviour**. Invoking each of `remember`, `verify` and `loop` as a slash
+command in the reference (**a fresh scratch `CLAUDE_CONFIG_DIR`**, netns-isolated through the fleet
+interlock) ends the turn with `result: "Unknown skill: <name>"`, `num_turns: 2`, `duration_api_ms: 0`,
+and **no model request recorded** by the capture gateway — the command resolves to no skill and does
+nothing. So §2's absence is genuine, not a listing effect: for these three, *what is being rebuilt* has
+**no reference behaviour to match** (§4). `orchestrate`, which IS reachable, is the one target whose
+behaviour can be captured — and is (§5). This was §2.1's "first task"; it is done.
+
+**Observation:** `conformance/fixtures/agents/177-bundled-command-behaviour.txt` §A.
 
 ## 3. The clean-room gate (what a provenance row must cite)
 
@@ -88,27 +95,36 @@ same discipline #176 used to re-author `peers`/`team` from Jack's own surfaces
 
 | command | exposed by the reference (§2) | behaviour observed | in Jack today |
 |---|---|---|---|
-| `orchestrate` | **yes** — `slash_commands` **and** `skills` | **no** — behaviour capture pending (§5) | ABSENT |
-| `remember` | **no** — neither array at the pin | no | ABSENT |
-| `verify` | **no** — neither array at the pin | no | ABSENT |
-| `loop` | **no** — neither array at the pin | no | ABSENT |
+| `orchestrate` | **yes** — `slash_commands` **and** `skills` | **yes** — usage template (no args); `# Orchestrated Analysis:` block (with args) (§5) | ABSENT |
+| `remember` | **no** — neither array, and **`Unknown skill` when invoked** (§2.1) | no — unreached | ABSENT |
+| `verify` | **no** — neither array, and **`Unknown skill` when invoked** (§2.1) | no — unreached | ABSENT |
+| `loop` | **no** — neither array, and **`Unknown skill` when invoked** (§2.1) | no — unreached | ABSENT |
 
-`orchestrate` is the one target whose reachability is confirmed; the other three are **unreached**, not
-"missing" — an unreached state is recorded as such (see `conformance/fixtures/tui/pty/README.md`, which
-keeps `INCONCLUSIVE` distinct from `MISSING`).
+`orchestrate` is the one target whose reachability and behaviour are both confirmed. The other three are
+**unreached** — not "missing", and not merely unlisted: invoking each returns `Unknown skill: <name>`
+with no model turn (§2.1), so the observed state is recorded as such (see
+`conformance/fixtures/tui/pty/README.md`, which keeps `INCONCLUSIVE` distinct from `MISSING`). A rebuild
+of `remember`/`verify`/`loop` therefore has **no reference behaviour to match**; it would be a new
+feature, not a clean-room parity rebuild — an operator question, not a spec edit.
 
-## 5. How the remaining observations are made
+## 5. How the observations were made (and what remains)
 
-**To observe a command's behaviour** (the gate's requirement, §3):
+Behaviour is observed with the **capture gateway** (`conformance/tools/capture_gateway.py`): the
+reference is pointed at it via `ANTHROPIC_BASE_URL`, one `-p` turn is run, and the **request body it
+sends** is recorded — for a command, the expansion is what it injects into the turn.
 
-1. **Reachability first.** For `remember`/`verify`/`loop`, re-run the headless capture **without** `--bare`
-   and from a controlled `CLAUDE_CONFIG_DIR`, to settle whether §2's absence is a config/registration
-   effect or genuine. Record the resulting `slash_commands`/`skills` arrays as the fixture.
-2. **Behaviour.** Invoke the command and capture what it does. A file-based command typically injects an
-   instruction into the turn, so the observable is the **request body** the reference sends — captured
-   with `conformance/tools/capture_gateway.py` (the same oracle used for the system prompt, §"System
-   prompt / identity block"), which records the `system`/messages block. For a TUI-only surface, drive it
-   with `conformance/tools/capture_tui.py` (pyte grids).
+1. **Reachability (done — §2.1).** `-p "/<name> PROBE_MARKER"` for each of the four, in a fresh scratch
+   `CLAUDE_CONFIG_DIR`. `orchestrate` expands; `remember`/`verify`/`loop` return `Unknown skill: <name>`
+   with no model request. Fixture `agents/177-bundled-command-behaviour.txt` §A.
+2. **Behaviour — `orchestrate` (done).** `-p "/orchestrate"` (no args) injects the usage template;
+   `-p "/orchestrate <args>"` injects the `# Orchestrated Analysis: <args>` block. Both differ from a
+   plain `-p "hello"` control, which carries no `<command-message>`. Fixture §B / §C.
+3. **Remaining (not capturable as the reference stands).** The synthesis *content* `orchestrate` produces
+   (the §C `Synthesis failed` line is an **instrument** artifact — the gateway answers with an SSE
+   stream the synthesis sub-call cannot JSON-parse), and any behaviour of the three unreachable names.
+
+**Non-coverage:** §B/§C observe the **instruction** the command places in the turn, not what the model
+does with it — the gateway returns a canned turn, so no model output is observed.
 
 **Launch protocol (fleet rules; `conformance/fixtures/tui/pty/README.md`, §"2026-10-14 first-run").** A
 reference launch must be run under the fleet interlock and **network-isolated**, because a bare launch was
@@ -122,6 +138,3 @@ Use a scratch environment where onboarding must not interfere, and `CLAUDE_LOCAL
 launcher uses the prebuilt `dist/cli.mjs` rather than rebuilding. Route every observed-binary launch
 through `/tmp/jack-fleet/probe-run` (a launch outside it is a fleet-policy violation, not just a style
 one).
-
-**Interlock + budget:** one reference execution at a time, fleet-wide. The four behaviour captures are
-serialised; `orchestrate` (§4) is the unblocked one to take first.
