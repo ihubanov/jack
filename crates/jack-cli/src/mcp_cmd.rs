@@ -220,10 +220,28 @@ fn describe(server: &dump::DiscoveredServer) -> String {
 /// supplied name is accepted-and-ignored: Jack does not persist servers (declared non-coverage).
 ///
 /// The options (`-t/--transport`, `-s/--scope`, `-e/--env`, `-H/--header`, `--client-id`,
-/// `--client-secret`, `--callback-port`) are part of the surface but carry no established runtime,
-/// so a value starting with `-` is skipped when deciding whether a name was supplied.
+/// `--client-secret`, `--callback-port`) are part of the surface but carry no established runtime.
+/// Each takes a value (per the observed `--help`), so parsing mirrors clap: an option consumes the
+/// next token as its value unless it is inline (`--transport=http`), and `--` ends the options. The
+/// name is the first positional reached; an option's value is never mistaken for it.
 fn add(extra: &[String]) -> ExitCode {
-    let has_name = extra.iter().any(|tok| !tok.starts_with('-'));
+    let mut has_name = false;
+    let mut iter = extra.iter();
+    while let Some(tok) = iter.next() {
+        if tok == "--" {
+            // Everything after the separator is positional; the first is the name.
+            has_name = iter.next().is_some();
+            break;
+        }
+        if tok.starts_with('-') {
+            if !tok.contains('=') {
+                let _ = iter.next(); // skip the option's value
+            }
+        } else {
+            has_name = true;
+            break;
+        }
+    }
     if !has_name {
         eprintln!("error: missing required argument 'name'");
         return ExitCode::from(1);
