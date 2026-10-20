@@ -1393,7 +1393,9 @@ fn tool_args_summary(name: &str, input: &Value) -> String {
 /// the cached total matches the wrapped rows the paragraph would occupy. Always at least 1: an
 /// empty line still occupies a row.
 fn wrapped_height(line: &Line<'static>, width: u16) -> u16 {
-    let rows = Paragraph::new(line.clone()).wrap(Wrap { trim: false }).line_count(width.max(1));
+    let rows = Paragraph::new(line.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(width.max(1));
     rows.max(1) as u16
 }
 
