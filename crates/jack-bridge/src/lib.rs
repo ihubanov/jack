@@ -97,7 +97,7 @@ pub fn image_block(data_b64: &str, media_type: &str) -> Value {
 /// OFF ⇒ images are forwarded **as-is**; unsetting it enables the caption path.
 #[must_use]
 pub fn vision_bridge_off() -> bool {
-    match std::env::var("BEAST_SAGE_VISION_OFF") {
+    match std::env::var("JACK_SAGE_VISION_OFF") {
         Ok(v) => v != "0" && !v.is_empty(),
         // Absent ⇒ the banner default is OFF (images forwarded raw).
         Err(_) => true,

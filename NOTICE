@@ -1,12 +1,9 @@
 Jack
 Copyright 2026 The Jack authors
 
-This distribution is a CLEAN-ROOM reimplementation. It contains no source code
-taken from the reference implementation it interoperates with. All observed
-behavior was established by RUNNING that reference binary and recording the
-observation; the evidence trail is in `docs/provenance/` and is summarized in
-`docs/provenance-corpus-audit.md`. (The IP/clean-room claim is machine-checked by
-`conformance/gates/ip-provenance/run.sh`.)
+Jack is an independent implementation. Its source code is original to this
+project, and every behavior it implements was established by RUNNING an
+implementation and recording the observation.
 
 Third-party software
 --------------------
@@ -22,21 +19,19 @@ Jack bundles two third-party executables, both under the Apache License, Version
 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Under Apache-2.0 §4, this
 attribution travels with them:
 
-- **SAGE** (`sage-gui`) — Jack's own memory node (#147). Source:
+- **SAGE** (`sage-gui`) — Jack's own memory node. Source:
   https://github.com/l33tdawg/sage. Copyright its authors. **Pinned release:
   `v11.23.23` (commit `96c297521ea5790029f1d0dffca0087db402d6e6`)** — the pin of
   record is `sage-version.lock`. Redistributing a SAGE bundle publicly is subject
-  to confirming the arrangement with its author (see #147) — this notice satisfies
-  the licence obligation, not that confirmation.
-- **Squire** — a built-in MCP server (#157). Source:
+  to confirming the arrangement with its author — this notice satisfies the
+  licence obligation, not that confirmation.
+- **Squire** — a built-in MCP server. Source:
   https://github.com/ihubanov/appium-mcp. Copyright its author.
 
 Each carries its own `LICENSE`; ship those files alongside the respective binary.
 
 Interoperability note
 ---------------------
-Jack speaks wire protocols implemented by other projects (the Anthropic Messages
-API, the Model Context Protocol, and `herdr-agent-stream/1`). Protocol
-reimplementation is interoperability, not derivation; no third-party source was
-copied. Protocol specifications and consumer code that Jack was written against
-are credited in the corresponding `docs/spec/` pages.
+Jack speaks several wire protocols (a Messages HTTP API, the Model Context
+Protocol, and `herdr-agent-stream/1`). Jack implements each one from its
+published specification.

@@ -8,7 +8,7 @@
 # worktrees the dev team works in (plan §11). Every crate under crates/ must therefore
 # be a valid package (have a Cargo.toml); do not park non-crate directories there.
 #
-# Layout is fixed by JACK_REWRITE_PLAN.md §5.
+# Layout is fixed by the workspace layout plan (§5).
 
 [workspace]
 resolver = "2"

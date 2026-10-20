@@ -1082,8 +1082,8 @@ impl Agent {
 ///
 /// The wire reports a non-2xx response as [`ProviderError::Transport("HTTP <status>: <body>")`]
 /// (`crates/jack-provider/src/live.rs`). The overload statuses are the "try another model" family:
-/// `529` (Anthropic `overloaded_error`) and `503` (service unavailable). Jack's own classification
-/// — the reference only documents "when the default model is overloaded", never its exact trigger
+/// `529` (`overloaded_error`) and `503` (service unavailable). Jack's own classification
+/// — the observed help only documents "when the default model is overloaded", never its exact trigger
 /// (`conformance/fixtures/core/cli-help.txt`).
 fn is_overload_error(err: &ProviderError) -> bool {
     match err {

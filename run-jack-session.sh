@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch a Jack dev session.
 #  - names it (CLAUDE_CODE_SESSION_NAME + --name) so /peers and herdr show the role
-#  - gives it its OWN SAGE principal via BEAST_SAGE_ROLE. Without this every session in this
+#  - gives it its OWN SAGE principal via JACK_SAGE_ROLE. Without this every session in this
 #    folder signs as the default 'orchestrator' (recipeClientFromAppState.ts:72), so all five
 #    share ONE signing lane and contend on the fence ("Signing key temporarily held").
 #  - attaches to the already-running shared SAGE node instead of booting its own
@@ -33,7 +33,7 @@ if [ -d "$WT" ]; then
 fi
 
 export CLAUDE_CODE_SESSION_NAME="$NAME"
-export BEAST_SAGE_ROLE="$NAME"          # distinct SAGE principal => own signing lane
+export JACK_SAGE_ROLE="$NAME"          # distinct SAGE principal => own signing lane
 export JACK_SESSION="$NAME"
 export BEAST_SAGE_MSG_BUS=1
 # NORMALIZED on purpose. This used to be "$ROOT/../claude-local", which expands to
