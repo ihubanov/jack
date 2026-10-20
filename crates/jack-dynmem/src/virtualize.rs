@@ -21,7 +21,7 @@
 //!    [`recall_for_request`] returned a non-empty list (see the caller's contract below).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// History-token budget above which the fold engages: 2x the tail cap, so a folded request still
 /// has room to regrow before the next fold.
@@ -250,15 +250,14 @@ pub fn recall_for_request_anchored(
 
     // One transcript search per query; union the hits, de-duped by id, preserving first-seen order
     // so the live cue's own ranking leads and anchors can only append.
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut transcript: Vec<RecalledItem> = Vec::new();
     for query in queries {
         let qv = deps.embed_one(query);
         for it in deps.search_transcript(qv.as_deref(), query, opts.transcript_k) {
-            if seen.contains(&it.id.as_str()) {
+            if !seen.insert(it.id.clone()) {
                 continue;
             }
-            seen.push(it.id.as_str());
             transcript.push(it);
         }
     }
