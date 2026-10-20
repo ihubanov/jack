@@ -1833,7 +1833,11 @@ fn checkpoint_of(h: &jack_tools::SessionHistory, turn: u64) -> Checkpoint {
 
 /// Restore the working tree to `turn` and report the outcome (#232/#247), as a notice (one row per
 /// event — the renderer welds an embedded `\n`, so each line is its own emit).
-async fn rewind_restore<B: Backend + Send>(ui: &TuiUi<B>, h: &jack_tools::SessionHistory, turn: u64) {
+async fn rewind_restore<B: Backend + Send>(
+    ui: &TuiUi<B>,
+    h: &jack_tools::SessionHistory,
+    turn: u64,
+) {
     match h.restore(turn) {
         Ok(report) => {
             ui.emit(UiEvent::Notice {
