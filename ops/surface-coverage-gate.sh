@@ -233,6 +233,11 @@ gate() {
   done
   # declared & no longer missing -> RED (stale)
   for k in "${!DECL[@]}"; do
+    # A declared NON-GOAL is not stale when its path PARSES: #155 requires it to refuse BY NAME
+    # (a real clap leaf that exits non-zero naming JACK_*), which the --help axis measures as
+    # "implemented". Its validity is proven below BY EXECUTION, and a genuine implementation is
+    # caught there as SILENT NON-GOAL, so the --help axis must not double-count it as stale.
+    [ "${DECL[$k]%%|*}" = non-goal ] && continue
     if [ -z "${MEASURED[$k]:-}" ]; then
       echo "  STALE DECLARATION: $k is declared (${DECL[$k]}) but Jack NOW implements it — delete the entry" >&2
       bad=$((bad + 1))
@@ -265,21 +270,23 @@ gate() {
   done
   # THE THREE COUNTS (#155): implemented | missing | non-goal. `missing` EXCLUDES declared non-goals —
   # a non-goal is a deliberate absence, not a gap — and `non-goal` is its own column, DEMONSTRATED by
-  # execution above. A declared non-goal the binary actually implements already REDs as STALE.
+  # execution above. `missing` subtracts only the non-goals that ARE missing: a non-goal whose path
+  # parses is not a gap at all (it is counted in neither column's numerator, only as non-goal).
   nong_f=0; nong_c=0; nong_s=0; nong_ss=0
+  nong_f_m=0; nong_c_m=0; nong_s_m=0; nong_ss_m=0
   for k in "${!DECL[@]}"; do
     [ "${DECL[$k]%%|*}" = non-goal ] || continue
     case "${k%%:*}" in
-      flag)          nong_f=$((nong_f + 1)) ;;
-      command)       nong_c=$((nong_c + 1)) ;;
-      subcommand)    nong_s=$((nong_s + 1)) ;;
-      subsubcommand) nong_ss=$((nong_ss + 1)) ;;
+      flag)          nong_f=$((nong_f + 1));   if [ -n "${MEASURED[$k]:-}" ]; then nong_f_m=$((nong_f_m + 1)); fi ;;
+      command)       nong_c=$((nong_c + 1));   if [ -n "${MEASURED[$k]:-}" ]; then nong_c_m=$((nong_c_m + 1)); fi ;;
+      subcommand)    nong_s=$((nong_s + 1));   if [ -n "${MEASURED[$k]:-}" ]; then nong_s_m=$((nong_s_m + 1)); fi ;;
+      subsubcommand) nong_ss=$((nong_ss + 1)); if [ -n "${MEASURED[$k]:-}" ]; then nong_ss_m=$((nong_ss_m + 1)); fi ;;
     esac
   done
-  echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(( $(wc -l < "$tmp/miss_f") - nong_f )) | non-goal $nong_f | extra $(wc -l < "$tmp/extra_f")"
-  echo "  commands:  implemented $(wc -l < "$tmp/impl_c") | missing $(( $(wc -l < "$tmp/miss_c") - nong_c )) | non-goal $nong_c | extra $(wc -l < "$tmp/extra_c")"
-  echo "  subcmds:   implemented $(wc -l < "$tmp/impl_s") | missing $(( $(wc -l < "$tmp/miss_s") - nong_s )) | non-goal $nong_s"
-  echo "  subsubcmds: implemented $(wc -l < "$tmp/impl_ss") | missing $(( $(wc -l < "$tmp/miss_ss") - nong_ss )) | non-goal $nong_ss"
+  echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(( $(wc -l < "$tmp/miss_f") - nong_f_m )) | non-goal $nong_f | extra $(wc -l < "$tmp/extra_f")"
+  echo "  commands:  implemented $(wc -l < "$tmp/impl_c") | missing $(( $(wc -l < "$tmp/miss_c") - nong_c_m )) | non-goal $nong_c | extra $(wc -l < "$tmp/extra_c")"
+  echo "  subcmds:   implemented $(wc -l < "$tmp/impl_s") | missing $(( $(wc -l < "$tmp/miss_s") - nong_s_m )) | non-goal $nong_s"
+  echo "  subsubcmds: implemented $(wc -l < "$tmp/impl_ss") | missing $(( $(wc -l < "$tmp/miss_ss") - nong_ss_m )) | non-goal $nong_ss"
 
   # extra is informational only — Jack's own flags (--no-guardrails, --dump-config) are legitimate.
   {
@@ -580,12 +587,143 @@ SSCAP
   else
     bad "level-3 visibility (visible): expected GREEN, got: $out"
   fi
+
+  # 10. a declared NON-GOAL whose path PARSES is not stale (#155 vs #250): the refusal stubs are
+  #    real clap leaves, so the --help axis measures them as implemented — but the non-goal axis
+  #    requires them to REFUSE by name, and that is proven by execution below. The same declaration
+  #    against a SILENT implementation still REDs (as SILENT NON-GOAL), so the exemption cannot hide
+  #    a real implementation.
+  cat > "$tmp/cli-subsubcommands-help.txt" <<'SSCAP'
+===== auth login --help =====
+Usage: claude auth login [options]
+
+Log in to an account.
+SSCAP
+  local AUTHHELP='Usage: jack auth login [options]
+
+Options:
+      --alpha <x>                                   Alpha
+      --beta                                        Beta
+      --gamma                                       Gamma'
+  make_bin "$tmp/bin-refuse" "$AUTHHELP"
+  make_silent_bin "$tmp/bin-refuse-silent" "$AUTHHELP"
+  # bin-refuse SHIPS the three flags, so --gamma is NOT declared here (that would be genuinely stale).
+  cat > "$tmp/decl-nong-impl.txt" <<'DECL'
+# kind|name|status|ref-or-reason
+command|mcp|core-planned|#155
+command|plugin|non-goal|plugin management is out of v1 scope
+subsubcommand|auth/login|non-goal|refused by name (JACK_*)
+DECL
+  if out="$(run "$tmp/bin-refuse" "$tmp/decl-nong-impl.txt")"; then
+    if printf '%s' "$out" | grep -q 'STALE DECLARATION'; then
+      bad "non-goal that parses: GREEN but still printed STALE: $out"
+    else
+      ok "declared non-goal whose path parses -> GREEN, not stale (it refuses by name)"
+    fi
+  else
+    bad "non-goal that parses: expected GREEN (it refuses by name), got: $out"
+  fi
+  if out="$(run "$tmp/bin-refuse-silent" "$tmp/decl-nong-impl.txt")"; then
+    bad "non-goal silently implemented: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'SILENT NON-GOAL: subsubcommand:auth/login'; then
+    ok "non-goal silently implemented -> RED as SILENT NON-GOAL (the exemption cannot hide it)"
+  else
+    bad "non-goal silently implemented: RED for the WRONG reason: $out"
+  fi
+  rm -f "$tmp/cli-subsubcommands-help.txt"
+
+  # 11. NEGATIVE CONTROL for the FILTERED subtraction (#250): the one arrangement where the filtered
+  #    and unfiltered counts DIFFER. Two declared non-goals whose paths PARSE are not in miss_ss at
+  #    all, so the unfiltered form (`missing - non-goal`) subtracts two items the count never
+  #    contained and drives it negative; the filter subtracts only non-goals that ARE missing.
+  #    The parent's `Commands:` block advertises the leaves and each leaf's own --help names its
+  #    full path, so this control holds under both the pre- and post-!521 level-3 visibility paths.
+  #    Assertions: GREEN, no STALE, no SILENT NON-GOAL, and `missing` exactly 1 — not negative.
+  cat > "$tmp/cli-subsubcommands-help.txt" <<'SSCAP'
+===== auth login --help =====
+Usage: claude auth login [options]
+
+Log in to an account.
+===== auth logout --help =====
+Usage: claude auth logout [options]
+
+Log out of the current account.
+===== auth saml --help =====
+Usage: claude auth saml [options]
+
+Log in with SAML.
+SSCAP
+  local TREE_TOP="$FULL
+  auth                                              Authenticate"
+  local AUTH_TREE='Usage: jack auth [options] [command]
+
+Options:
+  -h, --help  Display help for command
+
+Commands:
+  login   Log in to an account
+  logout  Log out of the current account'
+  # A real little tree: top-level help, `auth --help` advertising BOTH leaves, each leaf naming its
+  # own path, and a non-goal REFUSING by name (the #155 execution check). `auth saml --help` falls
+  # through to the top-level help — an ancestor's Usage does not name the path, so it stays missing.
+  cat > "$tmp/bin-tree" <<STUB
+#!/usr/bin/env bash
+top() { cat <<'HELPEOF'
+$TREE_TOP
+HELPEOF
+}
+authtree() { cat <<'HELPEOF'
+$AUTH_TREE
+HELPEOF
+}
+case "\$*" in
+  --help) top ;;
+  "auth --help") authtree ;;
+  "auth login --help") printf 'Usage: jack auth login [options]\n\nLog in to an account.\n' ;;
+  "auth logout --help") printf 'Usage: jack auth logout [options]\n\nLog out of the current account.\n' ;;
+  "auth login"|"auth logout") echo "jack: '\$2' auth is not supported — set JACK_BASE_URL / JACK_API_KEY" >&2; exit 1 ;;
+  *) top ;;
+esac
+STUB
+  chmod +x "$tmp/bin-tree"
+  # Exactly ONE genuinely missing leaf (auth/saml) — undeclared gaps would mask the counting axis.
+  cat > "$tmp/decl-nong-filter.txt" <<'DECL'
+# kind|name|status|ref-or-reason
+subsubcommand|auth/login|non-goal|v1 scope excludes accounts; refuses by name (JACK_*)
+subsubcommand|auth/logout|non-goal|v1 scope excludes accounts; refuses by name (JACK_*)
+subsubcommand|auth/saml|core-planned|#250
+DECL
+  if out="$(run "$tmp/bin-tree" "$tmp/decl-nong-filter.txt")"; then
+    if printf '%s' "$out" | grep -q 'STALE DECLARATION'; then
+      bad "filtered counts: GREEN but printed STALE: $out"
+    elif printf '%s' "$out" | grep -q 'SILENT NON-GOAL'; then
+      bad "filtered counts: GREEN but printed SILENT NON-GOAL: $out"
+    elif printf '%s' "$out" | grep -q 'subsubcmds: implemented 2 | missing 1 | non-goal 2'; then
+      ok "filtered counts: two parsing non-goals are NOT subtracted from a miss set they were never in (missing 1, not negative)"
+    else
+      bad "filtered counts: the count line is not the expected one: $out"
+    fi
+  else
+    bad "filtered counts: expected GREEN, got: $out"
+  fi
+  # 11b. That control's FAIL PATH, watched: revert ONLY the subtraction operand in the COPY and
+  #      require the negative count the unfiltered form produces. If this ever passes with `missing 1`,
+  #      the filter is no longer what makes case 11 green.
+  sed 's/- nong_ss_m ))/- nong_ss ))/' "$GATE" > "$tmp/ops/surface-coverage-gate-unfiltered.sh"
+  chmod +x "$tmp/ops/surface-coverage-gate-unfiltered.sh"
+  if out="$("$tmp/ops/surface-coverage-gate-unfiltered.sh" "$tmp/bin-tree" --capture "$tmp/capture.txt" --declared "$tmp/decl-nong-filter.txt" 2>&1)"; then
+    printf '%s' "$out" | grep -q 'subsubcmds: implemented 2 | missing -1 | non-goal 2' \
+      && ok "unfiltered revert control: subtracting ALL non-goals drives missing to -1 (the filter is load-bearing)" \
+      || bad "unfiltered revert control: expected 'missing -1', got: $out"
+  else
+    bad "unfiltered revert control: expected GREEN (only the count changed), got RED: $out"
+  fi
   rm -f "$tmp/cli-subsubcommands-help.txt"
 
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: full GREEN; undeclared / dropped-declaration / stale-declaration RED; extra flags reported not failed; the level-2 subcommand and level-3 sub-subcommand passes fire; the copy is exercised; the C collation is asserted."
+  echo "SELF-TEST PASS: full GREEN; undeclared / dropped-declaration / stale-declaration RED; extra flags reported not failed; the level-2 subcommand and level-3 sub-subcommand passes fire; a refused non-goal that parses is GREEN while a silent one REDs; the non-goal subtraction is filtered (missing 1, not -1) and its unfiltered revert control prints -1; the copy is exercised; the C collation is asserted."
   exit 0
 }
 
