@@ -1023,6 +1023,12 @@ sage-node:
   # NOT interruptible (artifact-chain evidence, #156/#154): `build` needs this job, so a cancel here
   # takes the whole chain — build and the artifact gates are never created downstream.
   interruptible: false
+  # `needs: []` — start at t=0, not after lint+test+conformance. Being non-interruptible protects a
+  # job from a supersede only once it has STARTED. Sitting in the build stage, this job waited out
+  # every earlier stage while main merges landed every ~1-2 min: p5190 and p5194 both had their lint
+  # jobs canceled and this job never created, so `interruptible: false` protected nothing. With
+  # `needs: []` the protected chain begins the moment the pipeline exists.
+  needs: []
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
   cache: { key: "sage-node", paths: [] }
