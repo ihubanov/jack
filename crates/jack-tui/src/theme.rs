@@ -72,12 +72,20 @@ pub enum Token {
     Hint,
     /// The status row's ordinary foreground (elapsed, tokens, tok/s, cwd, branch).
     StatusText,
+    /// A comment inside a fenced code block (**T-30**).
+    CodeComment,
+    /// A string literal inside a fenced code block (**T-30**).
+    CodeString,
+    /// A keyword inside a fenced code block (**T-30**).
+    CodeKeyword,
+    /// A numeric literal inside a fenced code block (**T-30**).
+    CodeNumber,
 }
 
 impl Token {
     /// Every token, in a fixed order — so a theme is a total function over the vocabulary and a
     /// missing arm is a compile error, not a silent fall-back.
-    pub const ALL: [Token; 7] = [
+    pub const ALL: [Token; 11] = [
         Token::RoleLabel,
         Token::ToolLine,
         Token::DimDetail,
@@ -85,6 +93,10 @@ impl Token {
         Token::Spinner,
         Token::Hint,
         Token::StatusText,
+        Token::CodeComment,
+        Token::CodeString,
+        Token::CodeKeyword,
+        Token::CodeNumber,
     ];
 }
 
@@ -172,6 +184,10 @@ impl std::ops::Index<Token> for ThemeLookup {
             Token::Spinner => 4,
             Token::Hint => 5,
             Token::StatusText => 6,
+            Token::CodeComment => 7,
+            Token::CodeString => 8,
+            Token::CodeKeyword => 9,
+            Token::CodeNumber => 10,
         }]
     }
 }
@@ -182,7 +198,7 @@ impl std::ops::Index<Token> for ThemeLookup {
 /// every widget depends only on the *token*, so re-hueing the product is an edit to this table and
 /// nothing else. Values are chosen for a dark terminal: labels bright, tool lines and detail
 /// receding, errors warm, hints quiet.
-const DARK_TABLE: [Rgb; 7] = [
+const DARK_TABLE: [Rgb; 11] = [
     Rgb::new(0xC0, 0xC0, 0xC0), // RoleLabel   — present but not loud
     Rgb::new(0x8A, 0xB0, 0xD8), // ToolLine    — cool, distinct from prose
     Rgb::new(0x80, 0x80, 0x80), // DimDetail   — recedes
@@ -190,6 +206,10 @@ const DARK_TABLE: [Rgb; 7] = [
     Rgb::new(0xE0, 0xC0, 0x70), // Spinner     — the one thing that moves
     Rgb::new(0x70, 0x70, 0x70), // Hint        — quietest text on screen
     Rgb::new(0xB0, 0xB0, 0xB0), // StatusText  — ordinary
+    Rgb::new(0x6A, 0x99, 0x55), // CodeComment — muted green, recedes in code
+    Rgb::new(0xCE, 0x91, 0x78), // CodeString  — tan
+    Rgb::new(0x56, 0x9C, 0xD6), // CodeKeyword — blue, the structural words
+    Rgb::new(0xD1, 0x9A, 0x66), // CodeNumber  — orange
 ];
 
 #[cfg(test)]
