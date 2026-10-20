@@ -1,0 +1,40 @@
+ ▐▛███▜▌   Claude Code v1.0.0-local+ge737d8bf8.20261020                                                                 
+▝▜█████▛▘  nvidia/DeepSeek-V4.1-Flash-NVFP4 · Local model                                                               
+  ▘▘ ▝▝    <repo>                                                               
+                                                                                                                        
+❯ /model                                                                                                                
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Select model                                                                                                          
+  Switch between Claude models. Applies to this session and future Claude Code sessions. For other/previous model       
+  names, specify with --model.                                                                                          
+                                                                                                                        
+    1. Default (recommended)               Use the default model (currently nvidia/DeepSeek-V4.1-Flash-NVFP4)           
+    2. nvidia/Gemma-4-31B-IT-NVFP4         Endpoint model · <endpoint>                                            
+  ❯ 3. nvidia/DeepSeek-V4.1-Flash-NVFP4 ✔  Endpoint model · <endpoint>                                            
+    4. nvidia/Qwen3.8-Flash-Next-NVFP4     Endpoint model · <endpoint>                                            
+                                                                                                                        
+  ● High effort (default) ← → to adjust                                                                                 
+                                                                                                                        
+  Use /fast to turn on Fast mode (Opus 4.6 only).                                                                       
+                                                                                                                        
+  Enter to confirm · Esc to exit                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        

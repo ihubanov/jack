@@ -62,3 +62,28 @@ completed. The load-bearing keys are `hasCompletedOnboarding: true` and
 `projects.<workspace>.hasTrustDialogAccepted: true`; the exact minimal subset was **not** tested
 (only the full file was observed), so the file records the observation and names the two keys as the
 gates, rather than asserting an untested two-key minimum.
+
+## The 2026-10-20 S9 slash-command dispatch (a THIRD vintage)
+
+Captured for #171 (`docs/spec/core/slash-dispatch.md`). Every grid header reads
+**`1.0.0-local+ge737d8bf8.20261020`** — a newer, **build-uncertain** bundle than the two vintages
+above and **not** the held pin; recorded as observed, no pin advanced.
+
+| capture | what the frame SHOWS | status |
+|---|---|---|
+| `20261020-01-slash-help` | `/help` + Enter → the **tabbed help panel**: `general` (shown; a keyboard-shortcut grid + docs link + `Esc to cancel`), `commands`, `custom-commands` | **ACTIVE** — supersedes the 2026-10-14 `06-slash-help` INCONCLUSIVE (whose reason was harness readiness, below) |
+| `20261020-02-slash-model` | `/model` + Enter → the **model picker** (`Select model`; numbered list with `❯ … ✔`; effort row `← → to adjust`; `Enter to confirm · Esc to exit`) | **ACTIVE** — internal endpoint scrubbed to `<endpoint>` |
+| `20261020-03-slash-clear` | `/clear` + Enter → `❯ /clear` + `⎿ (no content)`; composer reset | **ACTIVE** — at rest; clearing a non-empty transcript NOT observed |
+| `20261020-04-slash-quit-not-a-command` | `/quit` → **no `quit` command**; the menu's top entry is `/exit (quit) — Exit the REPL` | **ACTIVE** — the finding: the command is `/exit`, `(quit)` is its displayed label |
+| `20261020-05-slash-exit-menu` | `/exit` → exact-name menu entry `/exit — Exit the REPL` | **ACTIVE** (dispatch); the **exit transition is NOT observed** — one Enter did not terminate the process, matching the INCONCLUSIVE Ctrl-C rows above |
+
+**Readiness sentinel (the 2026-10-14 `06-slash-help` reason).** `capture_tui.py` types only after it
+sees `? for shortcuts` (or `? for help`) on the status line. Under this vintage's default
+**`bypass permissions on`** banner that hint is absent, so input never reaches the composer and the
+capture is a false "nothing happened". These runs pass **`--permission-mode default`**, where the
+hint is present. The harness was not changed; the launch mode was.
+
+**Scrubbing.** Host paths → `<repo>`; the internal model endpoint → `<endpoint>`. Model names are the
+observed build's config and are left verbatim (content, not contract). Two later grids for `/quit`
+and `/exit` gained a stray `u` after Enter (a PTY rendering artifact, not app state); the committed
+fixtures use the clean pre-Enter frame and do not interpret it.
