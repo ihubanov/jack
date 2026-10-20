@@ -44,7 +44,7 @@ pub const JUDGE_MODE_KEYS: &[&str] = &["JACK_JUDGE_MODE", "HUNCH_MODE"];
 /// How the judge is reached (#224).
 ///
 /// [`JudgeMode::Http`] is the current path: one `POST /v1/judge` to the per-machine service. The
-/// judge must not become a central service — in claude-local it is **per instance** — so
+/// judge must not become a central service — it is **per instance** — so
 /// [`JudgeMode::Library`] is the warm **in-process** mode: one judge child per session, spoken to
 /// over JSON-RPC on stdin/stdout and kept warm — no daemon, no port, and it dies with the session.
 ///
