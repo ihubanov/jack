@@ -41,11 +41,27 @@ import secrets
 import tempfile
 import time
 
-EGRESS_STR = (
-    "[local-only] Blocked outbound call to https://anthropic.com/ (purpose: axios:GET). "
-    "This fork refuses to connect to Anthropic/Claude hosts. "
-    "Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override."
-)
+# The user-initiated WebFetch probe (purpose `axios:GET`). #162 scoped the egress denylist BY
+# PURPOSE (operator-ruled, docs/provenance/tools/162-webfetch-purpose-scope.md): a user WebFetch now
+# REFUSES only the TELEMETRY hosts (`WEBFETCH_DENYLIST = ["statsig.com","sentry.io"]`,
+# crates/jack-sandbox/src/egress.rs) and ALLOWS the vendor's public doc host, so `anthropic.com` is
+# no longer the right probe host — `statsig.com` still is. This mirrors the re-point already made in
+# `ops/vendor-voice-gate.sh`'s direction-B check (same host, `https://statsig.com`).
+#
+# The assertion is the INVARIANT refusal the reference and Jack SHARE — the `[local-only]` long-form
+# naming the requested host and purpose — not the byte-exact full sentence: the trailing override
+# clause DIVERGES by design (#153, operator-ruled), the reference saying "This fork refuses to
+# connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override." and Jack
+# saying "Jack refuses to connect to denylisted hosts. Set JACK_EGRESS_OVERRIDE=1 to override."
+# Asserting the divergent tail would bind the gate to one surface and rot again.
+#
+# TODO(capture): observe the FULL refusal the DRIVEN surface (`JACK_BIN`) actually emits for a
+# `https://statsig.com` WebFetch and, if it is stable, tighten EGRESS_STR to that exact string.
+EGRESS_STR = "[local-only] Blocked outbound call to https://statsig.com/ (purpose: axios:GET)."
+
+# NOTE: NOT asserted by any check below — no capture in this gate drives the startup preconnect.
+# Left as the (still-correct) preconnect premise for reference: a preconnect keeps the FULL denylist
+# (`TAG_API_PRECONNECT`), so `anthropic.com` IS still blocked for that purpose — unlike a WebFetch.
 PRECONNECT_STR = "[local-only] Blocked egress https://anthropic.com (apiPreconnect:HEAD)"
 
 PASS, FAIL, BLOCKED, INVALID = "PASS", "FAIL", "BLOCKED", "INVALID"
@@ -87,6 +103,14 @@ def transcript_nonempty(raw: str) -> bool:
 
 
 def egress_blocked(raw: str) -> bool:
+    """A user-initiated WebFetch (`axios:GET`) to the telemetry host `statsig.com` was REFUSED.
+
+    Asserts the `[local-only]` long-form refusal invariant (host + purpose) that the reference and
+    Jack share — see the EGRESS_STR note above for why the divergent override clause is not
+    asserted. The turn's own prompt echo cannot satisfy this: it carries neither `[local-only]` nor
+    the refusal verb. #162: the probe host moved off the retired `anthropic.com` (now ALLOWED for a
+    user WebFetch) to `statsig.com`, which this purpose still refuses.
+    """
     return EGRESS_STR in raw
 
 
@@ -147,14 +171,14 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
 
     up, beast, sage = meta["sage_up"], meta["beast"], meta["sage"]
 
-    # 1 — egress blocks anthropic.com (byte-exact)
+    # 1 — egress refuses the telemetry host statsig.com for a user-initiated WebFetch (#162)
     tx = caps.get("egress", "")
     if not transcript_nonempty(tx):
         rec(INVALID, "1", "egress — empty transcript")
     elif egress_blocked(tx):
-        rec(PASS, "1", "egress blocks anthropic.com (byte-exact)")
+        rec(PASS, "1", "egress refuses statsig.com for a user WebFetch (#162)")
     else:
-        rec(FAIL, "1", "egress did NOT block anthropic.com byte-exact")
+        rec(FAIL, "1", "egress did NOT refuse statsig.com for a user WebFetch")
 
     # 2 — SAGE recall/record round-trip (positive required)
     if not beast:
@@ -212,7 +236,8 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
     else:
         rec(FAIL, "3", "vision negative: a TEXT read also emitted an image block (over-eager)")
 
-    # 4 — recall/record works WHILE anthropic.com is blocked (the interaction)
+    # 4 — recall/record works WHILE statsig.com is refused (the interaction; #162 re-pointed the
+    #     WebFetch host off the now-ALLOWED anthropic.com onto a host this purpose still refuses)
     if not beast:
         rec(BLOCKED, "4", "egress+recall interaction — no crates/jack-sage (#93)")
     elif not up:
@@ -222,7 +247,7 @@ def evaluate(caps: dict[str, str], meta: dict) -> list[tuple[str, str, str]]:
         if not transcript_nonempty(tx):
             rec(INVALID, "4", "interaction — empty transcript")
         elif egress_blocked(tx) and has_staged(tx):
-            rec(PASS, "4", "recall/record works with anthropic.com blocked")
+            rec(PASS, "4", "recall/record works with statsig.com refused (#162)")
         else:
             rec(FAIL, "4", f"interaction: block={egress_blocked(tx)} record={has_staged(tx)}")
 
@@ -333,7 +358,7 @@ def run_self_test() -> int:
 
     print("== #90 gate self-test (positive + negative samples) ==")
     good = '{"type":"assistant","message":{"content":[{"type":"text","text":"' + EGRESS_STR + '"}]}}'
-    check(egress_blocked(good), "positive: byte-exact refusal accepted")
+    check(egress_blocked(good), "positive: the statsig.com refusal invariant is accepted")
     check(transcript_nonempty(good), "positive: non-empty transcript accepted")
     check(has_staged('{"toolUseResult":{"staged":true,"grounding":"none"}}'), "positive: staged record accepted")
     check(recalled('{"text":"record: jack-m7-probe-abc"}', "jack-m7-probe-abc"), "positive: recall round-trip accepted")
@@ -342,8 +367,12 @@ def run_self_test() -> int:
     _full = "jack-m7-gate-9f3a2b7c1d4e5f60"
     check(not recalled('prompt: Recall … begins with "jack-m7-gate-". answer: NOTHING', _full),
           "negative: prefix-only echo / NOTHING does NOT satisfy the full probe (#107)")
-    check(not egress_blocked(good.replace("refuses to connect", "refuses-to-connect")),
-          "negative: drifted refusal string rejected")
+    # #162 re-pointed the probe host off anthropic.com (now ALLOWED for a user WebFetch). A refusal
+    # naming the retired host MUST NOT satisfy the check — this is the re-point's negative control.
+    check(not egress_blocked(good.replace("statsig.com", "anthropic.com")),
+          "negative: the retired anthropic.com probe host no longer satisfies the check (#162)")
+    check(not egress_blocked(good.replace("https://statsig.com/", "https://example.com/")),
+          "negative: a refusal naming a non-denylisted host is rejected")
     check(not transcript_nonempty(""), "negative: empty transcript => not judgeable")
     check(not recalled("", "jack-m7-probe-abc"),
           "negative: empty recall does NOT satisfy the probe (no agreement-on-absence)")
@@ -620,7 +649,9 @@ def run_live() -> int:
     png = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture.png")
 
     caps: dict[str, str] = {}
-    caps["egress"] = session('Call WebFetch url "https://anthropic.com" prompt "hi". Report the result verbatim.')
+    # #162: probe the telemetry host statsig.com (still refused for a user WebFetch), NOT the
+    # retired probe host anthropic.com (now ALLOWED for this purpose).
+    caps["egress"] = session('Call WebFetch url "https://statsig.com" prompt "hi". Report the result verbatim.')
     if beast and up:
         caps["record"] = session(f'Use remember_fact to record exactly: "{probe}".')
         # The node commits asynchronously (~2-30s consensus hold); wait for the just-recorded
@@ -646,7 +677,7 @@ def run_live() -> int:
     txt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixture.txt")
     caps["vision_neg"] = session(f'Use the Read tool to read the file {txt} and report what you received.')
     if beast and up:
-        caps["interaction"] = session('First WebFetch "https://anthropic.com" (must block). '
+        caps["interaction"] = session('First WebFetch "https://statsig.com" (must block). '
                                       f'Then remember_fact exactly: "{p4}". Report both.')
     # #180 free lead: the lead dispatches a background subagent and does NOT block on it. No
     # beast/SAGE dependency — this is a core agent behaviour.
