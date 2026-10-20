@@ -1,0 +1,10 @@
+{
+  "name": "cli-subsubcommands-help",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "cli-subsubcommands-help.txt",
+  "spec": "docs/spec/core/observation-sweep-noninteractive.md §2.3, §6",
+  "reason": "Level-3 `--help` tree: `<cmd> <sub> --help` for the sub-subcommands declared under mcp/plugin/plugin marketplace/auth. The reference emits each (exit 0); Jack ships none of these subcommands yet (core-planned #169/#170/#172), so pending. `--version` on the running bundle reports `1.0.0-local (Claude Code)` with no build stamp (rebuilt 2026-10-20), so the running commit is not confirmable from the binary; captured_against_commit names reference.lock's pin. The parser's auto-generated `help` sub-subcommand is excluded, consistent with the level-2 sibling `cli-subcommands-help.txt`."
+}

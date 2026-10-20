@@ -9,6 +9,7 @@ Golden CLI-surface fixtures for issue **#1** (`docs/spec/core/cli-surface.md`).
 | `cli-help.txt` | Byte-exact `--help` stdout of the reference entrypoint |
 | `cli-version.txt` | Byte-exact `--version` stdout |
 | `cli-subcommands-help.txt` | `<command> --help` for each subcommand, delimited by `===== <cmd> --help =====` |
+| `cli-subsubcommands-help.txt` | `<command> <sub> --help` for each sub-subcommand (mcp/plugin/plugin marketplace/auth), delimited by `===== <cmd> <sub> --help =====` |
 | `cli-exit-codes.json` | Every parser-surface case: argv, exit code, stdout (or file ref), stderr |
 
 ## How they were captured
