@@ -189,6 +189,103 @@ pub fn subagent_stop_payload(
     payload
 }
 
+/// The **`SessionStart`** payload (§3) — built when a session begins.
+///
+/// Observed from the running reference (fixture `hooks/hook-payloads.json`, `-p` one-tool turn):
+/// the **common** four fields plus `source`. The capture recorded a fresh session, so `source` is
+/// `"startup"`; the resume/fork variants are **unobserved** and are declared non-coverage rather
+/// than invented (umbrella #256).
+#[must_use]
+pub fn session_start_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    source: &str,
+) -> Value {
+    serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "hook_event_name": SESSION_START,
+        "source": source,
+    })
+}
+
+/// The **`UserPromptSubmit`** payload (§3) — built when a user turn is submitted.
+///
+/// Observed from the same capture: the common four fields plus `permission_mode` and `prompt`.
+/// `permission_mode` is included **only** when the effective mode is known (`None` omits the
+/// field rather than fabricating a value), matching the `SubagentStop` precedent.
+#[must_use]
+pub fn user_prompt_submit_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    permission_mode: Option<&str>,
+    prompt: &str,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "hook_event_name": USER_PROMPT_SUBMIT,
+        "prompt": prompt,
+    });
+    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
+        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+    }
+    payload
+}
+
+/// The **`Stop`** payload (§3) — built when the session's turn ends.
+///
+/// Observed from the same capture: the common four fields plus `permission_mode`,
+/// `stop_hook_active` and `last_assistant_message`. `stop_hook_active` is `false` in the
+/// observation (not a hook-triggered continuation); Jack emits `false` and declares the
+/// `true` case non-coverage.
+#[must_use]
+pub fn stop_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    permission_mode: Option<&str>,
+    last_assistant_message: &str,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "hook_event_name": STOP,
+        "stop_hook_active": false,
+        "last_assistant_message": last_assistant_message,
+    });
+    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
+        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+    }
+    payload
+}
+
+/// The **`SessionEnd`** payload (§3) — built when a session ends.
+///
+/// Observed from the same capture: the common four fields plus `reason`. The capture recorded
+/// `"other"` for a completed `-p` turn; the other reasons are **unobserved** and declared
+/// non-coverage.
+#[must_use]
+pub fn session_end_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    reason: &str,
+) -> Value {
+    serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "hook_event_name": SESSION_END,
+        "reason": reason,
+    })
+}
+
 /// The result of running one hook entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookOutcome {

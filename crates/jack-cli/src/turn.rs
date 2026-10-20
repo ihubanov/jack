@@ -116,6 +116,67 @@ pub fn live_provider(name: &str) -> Result<Arc<dyn Provider>, jack_provider::Pro
     Ok(provider)
 }
 
+/// Begin a `-p` turn: fire `SessionStart`, record the user prompt, then fire
+/// `UserPromptSubmit`.
+///
+/// # Errors
+///
+/// The session write error, surfaced to the caller as its `error: session:` line.
+fn begin_turn(
+    session: Option<&mut Session>,
+    hooks: &jack_core::hooks::SubagentHookSeam,
+    permission_mode: Option<&str>,
+    prompt: &str,
+    plan: &SessionPlan,
+) -> Result<(), String> {
+    // The observed `source` is `"startup"` for a fresh session (fixture
+    // `hooks/hook-payloads.json`). The resume/fork spellings are unobserved, so a resumed session
+    // emits no `SessionStart` rather than inventing one (umbrella #256).
+    if plan.resume_from.is_none() && !plan.fork {
+        hooks.session_start("startup");
+    }
+    if let Some(session) = session {
+        session
+            .record_prompt(prompt)
+            .map_err(|err| err.to_string())?;
+    }
+    hooks.user_prompt_submit(permission_mode, prompt);
+    Ok(())
+}
+
+/// Finish a `-p` turn: record its messages and last prompt, **then** fire `Stop`.
+///
+/// The order is load-bearing, not incidental: `Stop` carries `transcript_path`, and the
+/// observation records the event at the end of a completed turn — the transcript the hook reads
+/// must already contain the reply. The acceptance test asserts the file's contents at the emit
+/// instant, so moving this call ahead of the recording fails it.
+///
+/// # Errors
+///
+/// The session write error, surfaced to the caller as its `error: session:` line.
+fn finish_turn(
+    session: Option<&mut Session>,
+    hooks: &jack_core::hooks::SubagentHookSeam,
+    permission_mode: Option<&str>,
+    messages: &[Message],
+    initial_len: usize,
+    prompt: &str,
+    last_assistant_message: &str,
+) -> Result<(), String> {
+    if let Some(session) = session {
+        for message in &messages[initial_len..] {
+            session
+                .record_message(message)
+                .map_err(|err| err.to_string())?;
+        }
+        session
+            .record_last_prompt(prompt)
+            .map_err(|err| err.to_string())?;
+    }
+    hooks.stop_turn(permission_mode, last_assistant_message);
+    Ok(())
+}
+
 /// Run one turn against the live gateway, printing its transcript.
 ///
 /// When `launch.mcp_config` is given (`--mcp-config`), its `mcpServers` are connected (stdio, #55)
@@ -186,11 +247,22 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     });
     let initial_len = messages.len();
 
-    if let Some(session) = prep.session.as_mut() {
-        if let Err(err) = session.record_prompt(prompt) {
-            eprintln!("error: session: {err}");
-            return ExitCode::from(1);
-        }
+    // The payload's `permission_mode` is the EFFECTIVE mode when known: `--no-guardrails`
+    // resolves to bypass, otherwise the value as given. Unknown mode omits the field.
+    let hook_permission_mode = if skip_permissions {
+        Some("bypassPermissions".to_owned())
+    } else {
+        permission_mode.map(str::to_owned)
+    };
+    if let Err(err) = begin_turn(
+        prep.session.as_mut(),
+        &prep.hooks,
+        hook_permission_mode.as_deref(),
+        prompt,
+        plan,
+    ) {
+        eprintln!("error: session: {err}");
+        return ExitCode::from(1);
     }
 
     // #232: open the user turn before the tools run (so each edit snapshots against it) and close
@@ -202,17 +274,17 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // synchronous `git` subprocess; keeping it off the session-write path means a slow or
             // stalled scan can never prevent the reply from being recorded (a --continue/--resume
             // would then reload the prompt but lose the reply). The scan stays best-effort.
-            if let Some(session) = prep.session.as_mut() {
-                for message in &result.messages[initial_len..] {
-                    if let Err(err) = session.record_message(message) {
-                        eprintln!("error: session: {err}");
-                        return ExitCode::from(1);
-                    }
-                }
-                if let Err(err) = session.record_last_prompt(prompt) {
-                    eprintln!("error: session: {err}");
-                    return ExitCode::from(1);
-                }
+            if let Err(err) = finish_turn(
+                prep.session.as_mut(),
+                &prep.hooks,
+                hook_permission_mode.as_deref(),
+                &result.messages,
+                initial_len,
+                prompt,
+                &final_text(&result.messages),
+            ) {
+                eprintln!("error: session: {err}");
+                return ExitCode::from(1);
             }
             if let (Some(h), Some(turn)) = (prep.history.as_ref(), history_turn) {
                 if let Err(err) = h.end_turn(turn) {
@@ -243,6 +315,9 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             if let Some(reason) = verdict.empty_reason() {
                 eprintln!("error: {reason}");
             }
+            // The observed reason for a completed `-p` turn. The other reasons (and the
+            // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
+            prep.hooks.session_end("other");
             ExitCode::from(verdict.exit_code())
         }
         Err(err) => {
@@ -524,6 +599,9 @@ struct Prepared {
     /// This session's peering identity, set once the inbox binds (run_held); read by the
     /// outbound `SendMessage to:"uds:…"` transport.
     peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>>,
+    /// This session's lifecycle-hook seam (#256). Armed once here and shared: the `Agent` runner
+    /// gets a clone for the subagent pair, the `-p` driver fires the turn-loop quartet over this.
+    hooks: jack_core::hooks::SubagentHookSeam,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -678,6 +756,10 @@ async fn prepare(
     // Wrapping the existing runner in an `AgentToolRunner` intercepts `Agent` calls and dispatches
     // them; every other tool still falls through to `SendMessageRunner`.
     let channel = NotificationChannel::new();
+    // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
+    // cwd, once for the whole session. The `Agent` runner gets a clone for the subagent pair; the
+    // `-p` driver fires the turn-loop quartet over this one.
+    let hooks = jack_core::hooks::open_session_seam(&config_home, &cwd, &plan.id);
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -690,13 +772,9 @@ async fn prepare(
         // carries the same §2.11 text the lead does — no empty block is passed here.
         facts.clone(),
         channel.clone(),
-        // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
-        // cwd, so a real `Agent` spawn fires `SubagentStart`/`SubagentStop` — not just the unit test.
-        Some(jack_core::hooks::open_session_seam(
-            &config_home,
-            &cwd,
-            &plan.id,
-        )),
+        // The same seam, cloned into the `Agent` runner: a real spawn fires
+        // `SubagentStart`/`SubagentStop` — not just the unit test.
+        Some(hooks.clone()),
         Box::new(runner),
     );
     let agent = Agent::new(
@@ -744,6 +822,7 @@ async fn prepare(
         tool_names,
         history: file_history,
         peer_identity,
+        hooks,
     })
 }
 
@@ -2042,5 +2121,247 @@ mod schema_tests {
         assert!(schema_check(&json!({"type": "integer"}), "3").is_ok());
         assert!(schema_check(&json!({"type": "integer"}), "3.5").is_err());
         assert!(schema_check(&json!({"type": "number"}), "3.5").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod hook_event_tests {
+    //! Slice 2 of umbrella #256: the turn-loop quartet fired from the **production** call sites
+    //! ([`begin_turn`] / [`finish_turn`] / `session_end`), asserted against the observation record
+    //! `conformance/fixtures/hooks/hook-payloads.json`.
+    //!
+    //! Every payload asserted here is read off a recording [`HookEmitter`] — it is what the seam
+    //! actually emitted, not what a payload builder returns when called directly. The session
+    //! facts (`session_id`, `transcript_path`, `cwd`) come from a real [`SessionStore`], so a seam
+    //! armed with made-up strings fails the assertions.
+    //!
+    //! `Stop` is additionally checked **against the transcript at its emit instant**: the recorder
+    //! reads the file when `Stop` arrives, and the test requires the reply marker to already be on
+    //! disk. Moving the `stop` call ahead of `record_message` in [`finish_turn`] makes that read
+    //! miss the marker and the test fails — the ordering is the thing asserted, not a comment.
+
+    use super::*;
+    use jack_core::hooks::{HookEmitter, SubagentHookSeam};
+    use serde_json::Value;
+    use std::sync::Mutex;
+
+    const SESSION_ID: &str = "11111111-2222-4333-8444-555555555555";
+    const PROMPT: &str = "Use the Bash tool to run exactly: echo hook6. Then reply done.";
+    /// Deliberately absent from [`PROMPT`], so its presence in the transcript can only come from
+    /// `record_message` — the `Stop` ordering probe.
+    const REPLY_MARKER: &str = "hook-reply-marker-7f3a";
+
+    /// Records fired events in order; on `Stop`, snapshots the transcript file as it is at that
+    /// instant (the non-vacuity hinge for the emit-point ordering).
+    struct RecordingEmitter {
+        fired: Mutex<Vec<(String, Value)>>,
+        transcript: PathBuf,
+        transcript_at_stop: Mutex<Option<String>>,
+    }
+
+    impl HookEmitter for RecordingEmitter {
+        fn emit(&self, event: &str, payload: &Value) {
+            if event == "Stop" {
+                let text = std::fs::read_to_string(&self.transcript).unwrap_or_default();
+                *self.transcript_at_stop.lock().unwrap() = Some(text);
+            }
+            self.fired
+                .lock()
+                .unwrap()
+                .push((event.to_owned(), payload.clone()));
+        }
+    }
+
+    fn fixture() -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/hooks/hook-payloads.json"
+        );
+        let raw = std::fs::read_to_string(path)
+            .expect("the hook-payload observation record must be present on this base");
+        serde_json::from_str(&raw).expect("hook-payloads.json must parse")
+    }
+
+    /// The fixture's full field set for `event`: the common four plus that event's extra fields.
+    fn fixture_fields(fixture: &Value, event: &str) -> Vec<String> {
+        let spec = &fixture["events_fired"][event];
+        assert!(
+            spec.is_object(),
+            "fixture must carry an events_fired entry for {event}"
+        );
+        let mut fields: Vec<String> = fixture["common_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(spec["extra_fields"].as_array().unwrap())
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        fields.sort();
+        fields
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-256-hooks-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn turn_loop_fires_the_observed_quartet_with_the_fixture_payloads() {
+        let fixture = fixture();
+        let home = temp_dir("home");
+        let cwd = temp_dir("cwd");
+        let store = SessionStore::new(home.clone(), cwd.clone());
+        let mut session = store.create(SESSION_ID).unwrap();
+        let transcript = store.transcript_path(SESSION_ID);
+
+        let emitter = std::sync::Arc::new(RecordingEmitter {
+            fired: Mutex::new(Vec::new()),
+            transcript: transcript.clone(),
+            transcript_at_stop: Mutex::new(None),
+        });
+        let seam = SubagentHookSeam::new(
+            emitter.clone(),
+            SESSION_ID,
+            transcript.to_string_lossy(),
+            cwd.to_string_lossy(),
+        );
+        let plan = SessionPlan {
+            id: SESSION_ID.to_owned(),
+            resume_from: None,
+            fork: false,
+            persist: true,
+        };
+
+        // The production sequence `run_turn` drives.
+        begin_turn(
+            Some(&mut session),
+            &seam,
+            Some("bypassPermissions"),
+            PROMPT,
+            &plan,
+        )
+        .unwrap();
+        let messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: PROMPT.to_owned(),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: REPLY_MARKER.to_owned(),
+                }],
+            },
+        ];
+        finish_turn(
+            Some(&mut session),
+            &seam,
+            Some("bypassPermissions"),
+            &messages,
+            1,
+            PROMPT,
+            REPLY_MARKER,
+        )
+        .unwrap();
+        seam.session_end("other");
+
+        let fired = emitter.fired.lock().unwrap().clone();
+        let names: Vec<&str> = fired.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"],
+            "the observed firing order (fixture firing_conditions) must be preserved"
+        );
+
+        for (event, payload) in &fired {
+            let mut keys: Vec<String> = payload
+                .as_object()
+                .expect("every payload is a JSON object")
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                fixture_fields(&fixture, event),
+                "{event} must carry exactly the fixture's field set"
+            );
+            assert_eq!(payload["session_id"], SESSION_ID);
+            assert_eq!(payload["cwd"], cwd.to_string_lossy().as_ref());
+            assert_eq!(
+                payload["transcript_path"],
+                transcript.to_string_lossy().as_ref(),
+                "{event} must point at THIS session's transcript, not a constructed path"
+            );
+            assert_eq!(payload["hook_event_name"], *event);
+        }
+
+        // `SessionStart` — the observed fresh-session source.
+        let session_start = &fired[0].1;
+        assert_eq!(session_start["source"], "startup");
+
+        // `UserPromptSubmit` — the prompt as submitted, and the effective mode.
+        let prompt_submit = &fired[1].1;
+        assert_eq!(prompt_submit["prompt"], PROMPT);
+        assert_eq!(prompt_submit["permission_mode"], "bypassPermissions");
+
+        // `Stop` — the final reply and the observation's inactive flag.
+        let stop = &fired[2].1;
+        assert_eq!(stop["last_assistant_message"], REPLY_MARKER);
+        assert_eq!(stop["stop_hook_active"], false);
+
+        // THE ORDERING ASSERTION: at the instant `Stop` was emitted the transcript already held
+        // the reply. `finish_turn` is the emitter's call site; move `hooks.stop_turn` above the
+        // `record_message` loop and this read loses the marker.
+        let at_stop = emitter.transcript_at_stop.lock().unwrap().clone().unwrap();
+        assert!(
+            at_stop.contains(REPLY_MARKER),
+            "Stop fired before the reply reached the transcript: {at_stop:?}"
+        );
+        assert!(
+            at_stop.contains(PROMPT),
+            "Stop fired before the prompt was recorded: {at_stop:?}"
+        );
+
+        // `SessionEnd` — the observed reason.
+        let session_end = &fired[3].1;
+        assert_eq!(session_end["reason"], "other");
+    }
+
+    /// A resumed session must NOT invent a `SessionStart` source: the resume/fork spellings are
+    /// unobserved, so the event is declared non-coverage there (umbrella #256) and no longer
+    /// trusted silently.
+    #[test]
+    fn resumed_session_emits_no_session_start() {
+        let home = temp_dir("resume-home");
+        let cwd = temp_dir("resume-cwd");
+        let store = SessionStore::new(home, cwd.clone());
+        let mut session = store.create(SESSION_ID).unwrap();
+        let transcript = store.transcript_path(SESSION_ID);
+        let emitter = std::sync::Arc::new(RecordingEmitter {
+            fired: Mutex::new(Vec::new()),
+            transcript: transcript.clone(),
+            transcript_at_stop: Mutex::new(None),
+        });
+        let seam = SubagentHookSeam::new(
+            emitter.clone(),
+            SESSION_ID,
+            transcript.to_string_lossy(),
+            cwd.to_string_lossy(),
+        );
+        let plan = SessionPlan {
+            id: SESSION_ID.to_owned(),
+            resume_from: Some("99999999-8888-4777-8666-555555555555".to_owned()),
+            fork: false,
+            persist: true,
+        };
+        begin_turn(Some(&mut session), &seam, None, PROMPT, &plan).unwrap();
+        let fired = emitter.fired.lock().unwrap();
+        let names: Vec<&str> = fired.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["UserPromptSubmit"]);
     }
 }
