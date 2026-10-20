@@ -558,6 +558,23 @@ impl<B: Backend> TuiUi<B> {
         *self.dialog_selected.lock().unwrap()
     }
 
+    /// Whether a **permission dialog** is the pending overlay right now (#247).
+    ///
+    /// The live key reader asks this to decide whether to divert a keystroke to the modal instead
+    /// of the composer. The workspace-trust prompt uses the same `pending_dialog` slot, but it is
+    /// answered BEFORE `run_interactive` starts the key-reader loop, so during the loop this is
+    /// true only while a tool's permission prompt is on screen.
+    #[must_use]
+    pub fn modal_is_permission(&self) -> bool {
+        self.pending_dialog.lock().unwrap().is_some()
+    }
+
+    /// Whether the **/rewind picker** is the pending overlay right now (#247).
+    #[must_use]
+    pub fn modal_is_rewind(&self) -> bool {
+        self.pending_rewind.lock().unwrap().is_some()
+    }
+
     /// Close the open dialog and redraw (#202/#77).
     pub fn clear_dialog(&self) {
         *self.pending_dialog.lock().unwrap() = None;

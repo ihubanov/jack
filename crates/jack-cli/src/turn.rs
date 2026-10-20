@@ -1233,6 +1233,25 @@ pub(crate) fn engine_from_env(skip_permissions: bool, allowed_tools: &[String]) 
             note: None,
         })
         .collect();
+    // #247: tools that must PROMPT — `JACK_PERM_ASK=<tool>[,...]` yields `Ask` rules, so the
+    // interactive path escalates to the permission dialog (a deny still wins, §3.4). Placed before
+    // the allow list so an explicit ask beats a pre-approval for the same tool.
+    rules.extend(
+        std::env::var("JACK_PERM_ASK")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| PermissionRule {
+                tool: name.to_string(),
+                action: Decision::Ask {
+                    reason: format!(
+                        "Permission to use {name} requires confirmation (JACK_PERM_ASK)."
+                    ),
+                },
+                note: None,
+            }),
+    );
     // #164: record the pre-approval list as `Allow` rules (deny still wins — see doc above).
     rules.extend(
         crate::toolsel::split_names(allowed_tools)
