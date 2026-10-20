@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# CI freshness guard (#257). An MR pipeline runs the .gitlab-ci.yml AT THE BRANCH POINT, so a branch
-# cut before a gate was wired cannot create that job — the change merges without the gate ever
-# running, and the gate's first run is the post-merge `main` pipeline.
+# CI freshness guard (#257). An MR pipeline runs the branch tree's own .gitlab-ci.yml — the config
+# that branch forked with — so a branch cut before a gate was wired cannot create that job: the
+# change merges without the gate ever running, and its first run is the post-merge `main` pipeline.
 #
 # Measured (2026-10-20): !506's branch point a2cd70d5 predates `publish-surface` entirely
 # (`git show a2cd70d5:.gitlab-ci.yml | grep -c publish-surface` = 0; main = 2), so pipeline 5103 was
@@ -45,8 +45,8 @@ check_mr() {
 
   if [ "$base" != "$tip" ]; then
     echo "ERROR: this branch point predates CI changes on '$target'." >&2
-    echo "       The MR pipeline runs the .gitlab-ci.yml at the BRANCH POINT, so gates added since" >&2
-    echo "       then were never created — this change would merge without running them (#257)." >&2
+    echo "       The MR pipeline runs the branch tree's own .gitlab-ci.yml — the config it forked with —" >&2
+    echo "       so gates added since then were never created; this change would merge without them (#257)." >&2
     echo "       branch-point config: $base" >&2
     echo "       target-tip    config: $tip" >&2
     echo "       Fix: rebase or merge origin/$target, then push. There is no other remedy." >&2
