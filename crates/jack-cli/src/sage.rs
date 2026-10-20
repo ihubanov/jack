@@ -383,13 +383,27 @@ impl SageSurface {
     }
 
     /// Make sure a readable agent key is available to the wire: if `SAGE_AGENT_KEY` is unset or
-    /// empty, point it at Jack's own key file for this process only (`sage_node::agent_key_path`).
+    /// empty, point it at Jack's own key file for this process only (`sage_node::agent_key_path`)
+    /// and MINT that identity when the file does not exist yet.
+    ///
+    /// #259 (§5.1 zero questions): a fresh install has no identity, and setup must not ask. Minting
+    /// here means the first run reaches a LIVE transport instead of a `SageError::Config` — the
+    /// where-withal the wire needs to sign its very first request. An existing file is never
+    /// overwritten (see [`jack_sage::ensure_agent_key`]).
     fn ensure_key() {
         let key_unset = std::env::var("SAGE_AGENT_KEY")
             .map(|s| s.trim().is_empty())
             .unwrap_or(true);
         if key_unset {
             if let Some(key) = crate::sage_node::agent_key_path() {
+                if let Err(err) = jack_sage::ensure_agent_key(&key) {
+                    // The wire will refuse an absent identity loudly; name WHY the mint failed so
+                    // the user can fix the filesystem instead of hunting a config knob.
+                    eprintln!(
+                        "warning: could not create the SAGE agent key at {}: {err}",
+                        key.display()
+                    );
+                }
                 std::env::set_var("SAGE_AGENT_KEY", key);
             }
         }
