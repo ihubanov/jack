@@ -45,9 +45,9 @@ use jack_mcp::{McpServerConfig, TransportConfig};
 use crate::dump;
 use crate::turn;
 
-/// The `mcp` subcommands (#170). Seven of the eight names the reference advertises (§2.3) — see the
-/// module note on `add-from-claude-desktop` — so `--help` and the surface gate see them; only the
-/// ones with an established runtime behaviour act.
+/// The `mcp` subcommands (#170). Seven of the eight names the reference advertises (§2.3) — the
+/// eighth is the deferred desktop-import one the module note explains — so `--help` and the surface
+/// gate see these; only the ones with an established runtime behaviour act.
 #[derive(Debug, Subcommand)]
 pub enum McpCommand {
     /// List MCP servers and their connection health (`Checking MCP server health...`).
