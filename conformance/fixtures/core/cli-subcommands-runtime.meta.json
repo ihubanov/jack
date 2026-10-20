@@ -6,7 +6,7 @@
   "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
   "payload": "cli-subcommands-runtime.json",
   "spec": "docs/spec/core/observation-sweep-noninteractive.md §#169/#170/#172, §6",
-  "notes": "Runtime outputs of the S7/S8/S10 subcommands (agents / mcp / plugin), owed by sweep §6 and listed once for #169/#170/#172. Captured against a CONTROLLED scratch config (the `setup` tree): one user agent, one plugin installed from a directory marketplace, a project `.mcp.json` with one stdio server. Every case is PENDING: Jack ships no `agents`/`mcp`/`plugin` subcommand yet (all core-planned, #169/#170/#172), so activating a case flips it from counted to verified as its issue lands. `--version` on the running bundle reports `1.0.0-local (Claude Code)` with no build stamp (rebuilt 2026-10-20), so the running commit is not confirmable from the binary; captured_against_commit names reference.lock's pin. ACTIVATION NOTE: the multi-case (`cli-cases`) driver now honours a manifest `setup` tree (#251, runner.py `materialize_setup`, shared with the single-case driver), so activation needs no driver change. `installed_plugins.json.installPath` is written as `$CONFIG_HOME/plugins/cache/...` and `materialize_setup` interpolates `$CONFIG_HOME` to the scratch config home at materialize time, so the plugin resolves to the tree written alongside it on every replay.",
+  "notes": "Runtime outputs of the S7/S8/S10 subcommands (agents / mcp / plugin), owed by sweep §6 and listed once for #169/#170/#172. Captured against a CONTROLLED scratch config (the `setup` tree): one user agent, one plugin installed from a directory marketplace, a project `.mcp.json` with one stdio server. S7 (#169) landed in !477: the config-independent `agents list` case is ACTIVE (Jack reproduces the observed refusal byte-for-byte); the `agents` roster case stays PENDING as a declared divergence — Jack's Built-in group is its own `jack_core::SUBAGENT_TYPES`, and its User/Plugin groups are a declared non-coverage (see the case reason). `mcp`/`plugin` cases stay PENDING: Jack ships no such subcommand yet (#170/#172). Activating a case flips it from counted to verified as its issue lands. `--version` on the running bundle reports `1.0.0-local (Claude Code)` with no build stamp (rebuilt 2026-10-20), so the running commit is not confirmable from the binary; captured_against_commit names reference.lock's pin. ACTIVATION NOTE: the multi-case (`cli-cases`) driver now honours a manifest `setup` tree (#251, runner.py `materialize_setup`, shared with the single-case driver), so activation needs no driver change. `installed_plugins.json.installPath` is written as `$CONFIG_HOME/plugins/cache/...` and `materialize_setup` interpolates `$CONFIG_HOME` to the scratch config home at materialize time, so the plugin resolves to the tree written alongside it on every replay.",
   "setup": {
     "config_home": {
       "agents/demo-user-agent.md": "---\nname: demo-user-agent\ndescription: A demo user agent captured for the S7 runtime fixture.\nmodel: inherit\n---\nDemo user agent prompt.\n",
@@ -58,11 +58,10 @@
   "cases": {
     "agents": {
       "status": "pending",
-      "reason": "Jack has no `agents` subcommand yet (S7, #169); this pins the three-group roster (User/Plugin/Built-in)."
+      "reason": "DECLARED DIVERGENCE (#169 landed in !477). Jack's `agents` roster does NOT reproduce this reference capture. (a) Built-in set: Jack renders its OWN `jack_core::SUBAGENT_TYPES` (general-purpose / Explore / Plan / verification / statusline-setup / session-takeover, every model `· inherit`), not the reference's six (claude-code-guide / claude-takeover / Explore / general-purpose / Plan / statusline-setup with per-agent haiku/sonnet models). (b) User/Plugin groups are a declared NON-COVERAGE: Jack's `agent_roster` reads no config layers yet, so even with this fixture's one user agent + one plugin agent it prints ONLY `Built-in agents:` and counts 6, not the capture's 8. The capture (cli-subcommands-runtime.json) is EVIDENCE and is NOT edited; the case stays pending by-design (cf. core/cli-exit-codes.meta.json help-long, mcp/bridging.meta.json)."
     },
     "agents-list": {
-      "status": "pending",
-      "reason": "Jack has no `agents` subcommand yet (S7, #169)."
+      "status": "active"
     },
     "mcp-list": {
       "status": "pending",
