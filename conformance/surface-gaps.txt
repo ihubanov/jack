@@ -48,8 +48,8 @@ command|mcp|core-planned|#155
 # and refuse with a named reason, so the gate counts them present as commands. Their declarations
 # were deleted here for the same reason.
 #
-# STILL A NON-GOAL (AWAITING OPERATOR, #155): `auth` — a local gateway may need none of it; the
-# operator has not placed it (C or D). Its subcommands inherit that, below.
+# PLACED: `auth` is a NON-GOAL — operator ruling 2026-10-14, recorded in full below and in
+# docs/surface-plan.md ("RULING — auth is a permanent non-goal", 2026-10-14).
 # RULED NON-GOAL, operator 2026-10-14 (his words): Jack "is designed to use openai and anthropic
 # compatible llm endpoints ... not user/pass product for accessing llms we provide ... users will use
 # their own llm endpoints". So there is NO account to log in to — auth and every account flow is a

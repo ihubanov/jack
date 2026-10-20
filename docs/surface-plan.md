@@ -79,7 +79,7 @@ protocol), so the MR count below is the floor, not the ceiling.
 | **plugin** | `plugin` (cmd) · `--plugin-dir` · `plugin/{disable,enable,install,list,marketplace,uninstall,update,validate}` | **load the dev fleet's own plugin** from `--plugin-dir` — the one plugin the operator actually touches — before marketplace/install exist |
 | **mcp** | `mcp` (cmd) · `--strict-mcp-config` · `mcp/{add,add-from-claude-desktop,add-json,get,list,remove,reset-project-choices,serve}` | `mcp/list` + `mcp/add` over the config Jack already reads (`--mcp-config`), since `jack-mcp` (the client) exists |
 | **agents** | `agents` (cmd) · `--agent` · `--agents` | list the agents Jack already has; `--agent` selects one |
-| **auth** | `auth` (cmd) · `auth/{login,logout,status}` | **AWAITING OPERATOR** — my reading is a local-gateway build needs **none** of it (see D); if so, the whole `auth` family is a NON-GOAL and this subsystem has *no* MRs. I will not place it in D unilaterally. |
+| **auth** | `auth` (cmd) · `auth/{login,logout,status}` | **RULED 2026-10-14 — permanent NON-GOAL** (see the RULING below): there is no account to log in to. Bucket-C entry withdrawn; no implementation MRs. Still work in one narrow sense — each surface must refuse BY NAME (non-zero + a `JACK_*` pointer), because a silent non-goal is RED. |
 
 ## D — NOT OURS (4)
 
@@ -93,9 +93,10 @@ with a named reason); the surface gate declares it a deliberate non-goal.
 | `doctor` | health-checks the **auto-updater** — a subsystem Jack does not have |
 | `setup-token` | mints a long-lived token for the reference's **subscription** login; Jack has no subscription |
 
-`auth` *lives in C, not D*, per the operator's grouping — but if his reading (and mine) is that a local
-gateway needs no subscription login, its correct home is D and its MR count is zero. **AWAITING
-OPERATOR.**
+`auth` was listed in C above only until the operator placed it. Ruled 2026-10-14 (RULING, below):
+its home is **D** — a permanent non-goal, zero implementation MRs — and it remains work only in the
+narrow sense that each surface must refuse BY NAME (non-zero exit + a `JACK_*` pointer); a silent
+non-goal is RED.
 
 ## Effort — MRs and fleet-days
 
@@ -119,11 +120,13 @@ everything that is not a subsystem — is **21 MRs ≈ 1.3 fleet-days**.
 - **Nothing reclassified into A to shrink the count.** A is exactly the ten flags already ruled
   deliberate non-goals; no CORE flag was moved there. An A entry asserts "ignoring this is CORRECT" —
   the surface gate will count it as implemented — so each carries its own reason.
-- **If one could not be classified it went to C** with what to observe. (The only such item is `auth`:
-  observe whether a local gateway ever needs a login; it is in C and flagged AWAITING OPERATOR.)
-- **Nothing here is an operator decision.** The two calls that are his — whether `auth` is C or D, and
-  whether Jack should *accept* the A flags versus merely declare them — are marked **AWAITING
-  OPERATOR**, not asserted.
+- **If one could not be classified it went to C** with what to observe. (The only such item was
+  `auth`; it has since been placed — ruled 2026-10-14 as a permanent non-goal in D, see the RULING
+  below.)
+- **Nothing here is an operator decision.** The two calls that were his are recorded as settled:
+  whether `auth` is C or D — **D**, permanent non-goal, ruled 2026-10-14 (see the RULING below) — and
+  whether Jack should *accept* the A flags versus merely declare them (landed as bucket A, !298; see
+  the LEDGER below), not asserted here.
 
 ## Non-coverage
 
