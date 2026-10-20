@@ -22,9 +22,14 @@ workflow:
   # DISABLED so a main commit is never left unverified (the 3930/3931/3933/3941 window).
   #
   # `interruptible` (default `true`) must be set on the jobs for this to bite. `publish` and `arm-mrs`
-  # already carry `interruptible: false` — EXACTLY the set that must survive a cancel: a half-cancelled
-  # publish half-ships a tag; a cancelled arm-mrs half-merges other MRs. That is a happy accident, not
-  # an oversight — do NOT "tidy" those two to `true`. Lint-verified on this instance (CE 18.9.2) and
+  # carry `interruptible: false` — they are the jobs that must survive a cancel because a half-cancelled
+  # publish half-ships a tag and a cancelled arm-mrs half-merges other MRs. That is a happy accident, not
+  # an oversight — do NOT "tidy" those two to `true`. A SECOND reason now joins them: the artifact chain
+  # `sage-node` → `build` → {`surface-coverage-gate`, `vendor-voice-gate`} is also `interruptible: false`,
+  # because a canceled job is not a gate (#156/#154). Main took a push every few minutes while that build
+  # ran ~9 min, so on every release-inputs merge the gates were created and then canceled with the build
+  # — never RUN. That chain exists only when a release input changes; a docs-only push still cancels.
+  # Lint-verified on this instance (CE 18.9.2) and
   # ci-needs-coherence-checked before push; `workflow:` runs before any job, so a mistake here creates
   # ZERO pipelines everywhere (#204) — a strictly worse failure than a red one.
   auto_cancel:
@@ -47,7 +52,8 @@ default:
   # superseded push ran a full ~18-job pipeline for a commit nobody will merge (jack-tui pushed 4x
   # and jack-core 2x in one hour). A job is interruptible by default; the FEW jobs where a mid-run
   # cancel leaves something INCONSISTENT set `interruptible: false` — named individually below
-  # (`publish`, `arm-mrs`), never applied wholesale.
+  # (`publish`, `arm-mrs`), never applied wholesale. The artifact chain is the same list for the same
+  # reason one step removed: a cancel leaves NO verdict at all, and an unrun gate is not evidence.
   interruptible: true
   before_script:
     - |
@@ -999,6 +1005,9 @@ conformance:
 # CGO_ENABLED=0), so a plain golang image builds it. SAGE has no vendor/, so `go build` fetches
 # modules (network). ops/sage-vendor.sh embeds the pinned tag + FULL sha and verifies against the lock.
 sage-node:
+  # NOT interruptible (artifact-chain evidence, #156/#154): `build` needs this job, so a cancel here
+  # takes the whole chain — build and the artifact gates are never created downstream.
+  interruptible: false
   # No compilation here: do not restore or save the heavy target/ + registry cache
   # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
   cache: { key: "sage-node", paths: [] }
@@ -1016,6 +1025,13 @@ build:
   extends: .cargo-job
   stage: build
   needs: [sage-node]
+  # NOT interruptible (artifact-chain evidence, #156/#154): a superseded main pipeline must still
+  # FINISH its build. Marking only the gates non-interruptible would not help — they `needs: [build]`,
+  # so a canceled build cancels them before they start. Main pushes every few minutes and the build
+  # is ~9 min; before this line every release-inputs merge lost that race and the gates were created
+  # and then canceled, never RUN. This job exists only when a release input changes, so a docs-only
+  # push still cancels freely.
+  interruptible: false
   # The musl release build is a PACKAGING artifact and the heaviest job (~9 min). Run it on a TAG
   # (a release always builds) and whenever a packaging/dependency/crate input changes — NOT on a
   # docs-only or ops-only merge, even on the default branch: the supervisor measured ~96 jobs of
@@ -1162,6 +1178,10 @@ openai-adapter-gate:
 
 surface-coverage-gate:
   extends: .artifact-gate
+  # NOT interruptible (artifact-chain evidence, #156): a canceled gate is indistinguishable from an
+  # absent one. The issue's closing evidence IS this job reaching a terminal status on a main
+  # release-inputs pipeline, so it must outlive a cancel of the rest of the pipeline.
+  interruptible: false
   script:
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
     - 'echo "surface-coverage-gate artifact $ART"'
@@ -1171,6 +1191,8 @@ surface-coverage-gate:
 
 vendor-voice-gate:
   extends: .artifact-gate
+  # NOT interruptible (artifact-chain evidence, #154) — same reason as surface-coverage-gate above.
+  interruptible: false
   script:
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
     - 'echo "vendor-voice-gate artifact $ART"'
