@@ -48,15 +48,15 @@ use jack_config::{read_layer, read_mcp_servers, resolve_config_home, SettingsLay
 use serde_json::{json, Value};
 
 /// The cwd, config home, and resolved settings-layer paths every dump surface needs.
-struct Context {
-    cwd: PathBuf,
-    config_home: PathBuf,
-    layers: SettingsLayers,
+pub(crate) struct Context {
+    pub(crate) cwd: PathBuf,
+    pub(crate) config_home: PathBuf,
+    pub(crate) layers: SettingsLayers,
 }
 
 /// Resolve the cwd, `$HOME`, and the four settings-layer paths. `None` (with a diagnostic) when
 /// the environment is unusable — a harness error, so the caller exits 2.
-fn context() -> Option<Context> {
+pub(crate) fn context() -> Option<Context> {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
@@ -168,29 +168,27 @@ pub fn dump_config(key: &str, settings: Option<&str>, setting_sources: Option<&s
 }
 
 /// One discovered MCP server, flattened to the dump shape `{name, source, command, args}`.
-struct DiscoveredServer {
-    name: String,
-    source: &'static str,
-    command: Option<String>,
-    args: Vec<String>,
+pub(crate) struct DiscoveredServer {
+    pub(crate) name: String,
+    pub(crate) source: &'static str,
+    pub(crate) command: Option<String>,
+    pub(crate) args: Vec<String>,
 }
 
-/// `jack --dump-mcp [--json] [--mcp-config <json-or-file>]`.
+/// Discover `mcpServers` from the spec-established locations (shared by `--dump-mcp` and the `mcp`
+/// subcommand, #170), sorted by name. `Err(code)` reproduces `--dump-mcp`'s diagnostics unchanged.
 ///
-/// Discover `mcpServers` from the spec-established locations and print them. With `--json` the
-/// output is a JSON array of `{name, source, command, args}`; without it, one tab-separated line
-/// per server. Exit 2 on a malformed `--mcp-config`.
-pub fn dump_mcp(json_out: bool, mcp_config: Option<&str>, strict: bool) -> ExitCode {
-    let Some(ctx) = context() else {
-        return ExitCode::from(2);
-    };
-
-    // Discovery order — **provisional pending #58**. It uses the established settings precedence
-    // (local > project > user, §2.1) and treats `--mcp-config` as highest (CLI input, §1); the
-    // rank of a project `.mcp.json` relative to the settings layers is *not* established.
-    //
-    // #168 S6: `--strict-mcp-config` restricts discovery to `--mcp-config` alone, ignoring the
-    // settings layers and `.mcp.json`. The file sources are dropped; `--mcp-config` is still read.
+/// Discovery order — **provisional pending #58**. It uses the established settings precedence
+/// (local > project > user, §2.1) and treats `--mcp-config` as highest (CLI input, §1); the rank of
+/// a project `.mcp.json` relative to the settings layers is *not* established.
+///
+/// #168 S6: `--strict-mcp-config` restricts discovery to `--mcp-config` alone, ignoring the
+/// settings layers and `.mcp.json`. The file sources are dropped; `--mcp-config` is still read.
+pub(crate) fn discover_servers(
+    ctx: &Context,
+    mcp_config: Option<&str>,
+    strict: bool,
+) -> Result<Vec<DiscoveredServer>, ExitCode> {
     let sources: Vec<(&'static str, PathBuf)> = if strict {
         Vec::new()
     } else {
@@ -213,7 +211,7 @@ pub fn dump_mcp(json_out: bool, mcp_config: Option<&str>, strict: bool) -> ExitC
                 eprintln!(
                     "error: --mcp-config is neither valid JSON nor a readable JSON file: {err}"
                 );
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         };
         append_servers(&mut found, &mut seen, "cli", servers_map(&root));
@@ -227,13 +225,29 @@ pub fn dump_mcp(json_out: bool, mcp_config: Option<&str>, strict: bool) -> ExitC
                     "error: cannot read MCP servers from {}: {err}",
                     path.display()
                 );
-                return ExitCode::from(2);
+                return Err(ExitCode::from(2));
             }
         };
         append_servers(&mut found, &mut seen, source, map);
     }
 
     found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+/// `jack --dump-mcp [--json] [--mcp-config <json-or-file>]`.
+///
+/// Discover `mcpServers` from the spec-established locations and print them. With `--json` the
+/// output is a JSON array of `{name, source, command, args}`; without it, one tab-separated line
+/// per server. Exit 2 on a malformed `--mcp-config`.
+pub fn dump_mcp(json_out: bool, mcp_config: Option<&str>, strict: bool) -> ExitCode {
+    let Some(ctx) = context() else {
+        return ExitCode::from(2);
+    };
+    let found = match discover_servers(&ctx, mcp_config, strict) {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
 
     if json_out {
         let array: Vec<Value> = found

@@ -1015,7 +1015,10 @@ fn load_mcp_servers(cfg: &str) -> Result<Vec<McpServerConfig>, String> {
 }
 
 /// Spawn a stdio server and run the handshake/discovery. (SSE/HTTP land with #52.)
-async fn spawn_and_connect(server: &McpServerConfig) -> Result<ServerSession, McpError> {
+///
+/// Shared with the `mcp list` subcommand (#170), which connects every discovered server to report
+/// its health — so it is `pub(crate)` rather than private to the turn loop.
+pub(crate) async fn spawn_and_connect(server: &McpServerConfig) -> Result<ServerSession, McpError> {
     match &server.transport {
         TransportConfig::Stdio { command, args } => {
             let transport: Arc<dyn McpTransport> = Arc::new(StdioTransport::spawn(command, args)?);

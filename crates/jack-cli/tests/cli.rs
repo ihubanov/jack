@@ -652,3 +652,118 @@ fn agent_flags_are_accepted_and_ignored() {
         assert_eq!(err, verr, "{extra:?} wrote to stderr: {err:?}");
     }
 }
+
+#[test]
+fn bad_mcp_config_file_is_refused_with_the_observed_diagnostic() {
+    // #170 (S8): `--mcp-config` naming a file that does not exist is refused with the observed
+    // two-line diagnostic and exit 1, BEFORE any provider work. This is a pure path check, so it
+    // holds in the default (no `live-transport`) build too.
+    let (code, stdout, stderr) = run(&["--mcp-config", "/nonexistent-xyz.json", "-p", "hi"]);
+    assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "Error: Invalid MCP configuration:\nMCP config file not found: /nonexistent-xyz.json\n"
+    );
+}
+
+#[cfg(feature = "live-transport")]
+#[test]
+fn mcp_add_without_a_name_is_refused_with_the_observed_wording() {
+    // #170: `mcp add` with no name exits 1 with commander's wording, not clap's own message.
+    let (code, stdout, stderr) = run(&["mcp", "add"]);
+    assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "error: missing required argument 'name'\n");
+}
+
+#[cfg(feature = "live-transport")]
+#[test]
+fn mcp_get_unknown_is_refused_with_the_observed_wording() {
+    // #170: `mcp get <unknown>` exits 1 with the observed sentence on stderr and empty stdout.
+    let (code, stdout, stderr) = run(&["mcp", "get", "nosuch"]);
+    assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(stdout, "");
+    assert_eq!(stderr, "No MCP server found with name: nosuch\n");
+}
+
+#[cfg(feature = "live-transport")]
+#[test]
+fn mcp_reset_project_choices_prints_the_confirmation() {
+    // #170: two-line confirmation, exit 0. The observed sentence names the upstream product; Jack
+    // renders its own name (the same voice rename `about`/`--version` apply).
+    let (code, stdout, stderr) = run(&["mcp", "reset-project-choices"]);
+    assert_eq!(code, Some(0), "stderr={stderr:?}");
+    assert_eq!(
+        stdout,
+        "All project-scoped (.mcp.json) server approvals and rejections have been reset.\n\
+         You will be prompted for approval next time you start Jack.\n"
+    );
+}
+
+#[cfg(feature = "live-transport")]
+#[test]
+fn mcp_is_a_real_subcommand_in_help() {
+    // #170: `mcp` advertises its own subtree, so it is a real subcommand on the top-level surface.
+    let (code, stdout, _) = run(&["mcp", "--help"]);
+    assert_eq!(code, Some(0), "{stdout:?}");
+    assert!(
+        stdout.contains("jack mcp"),
+        "usage names the subcommand: {stdout:?}"
+    );
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains("mcp"),
+        "the `mcp` command must appear in the top-level help: {stdout:?}"
+    );
+}
+
+#[cfg(feature = "live-transport")]
+#[test]
+fn mcp_list_reports_a_connected_stdio_server() {
+    // #170: `mcp list` spawns each discovered stdio server and runs the REAL handshake, so the
+    // `✓ Connected` line is a measurement. Point it at the clean-room probe server (#7) via a
+    // project `.mcp.json`, with a scratch config home so only that one server is discovered.
+    let probe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance/tools/mcp_probe_server.py");
+    if !probe.is_file() {
+        eprintln!("skipping: probe server absent at {}", probe.display());
+        return;
+    }
+    let home = scratch("s8-mcp-list");
+    let cwd = scratch("s8-mcp-list-cwd");
+    std::fs::write(
+        cwd.join(".mcp.json"),
+        format!(
+            "{{\"mcpServers\":{{\"probe\":{{\"command\":\"python3\",\"args\":[\"{}\"]}}}}}}",
+            probe.display()
+        ),
+    )
+    .unwrap();
+
+    let out = jack()
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .env("MCP_PROBE_LOG", cwd.join("probe.log"))
+        .current_dir(&cwd)
+        .arg("mcp")
+        .arg("list")
+        .output()
+        .expect("run jack");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(stderr, "", "{stdout:?}");
+    assert_eq!(
+        stdout,
+        format!(
+            "Checking MCP server health...\n\nprobe: python3 {} - \u{2713} Connected\n",
+            probe.display()
+        ),
+        "health line shape"
+    );
+
+    std::fs::remove_dir_all(&home).ok();
+    std::fs::remove_dir_all(&cwd).ok();
+}

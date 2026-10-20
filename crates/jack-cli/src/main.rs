@@ -60,6 +60,10 @@ mod interactive;
 mod peer;
 #[cfg(feature = "live-transport")]
 mod turn;
+// The `mcp` subcommand (#170, S8). Gated with `turn` because `mcp list` spawns stdio servers and
+// runs the real handshake through the MCP client, which is a `live-transport` dependency.
+#[cfg(feature = "live-transport")]
+mod mcp_cmd;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
@@ -659,6 +663,15 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: SageCommand,
     },
+    /// Inspect and manage MCP servers (#170, surface parity S8). Jack's OWN command: it ACTS
+    /// (`mcp list` reports server health) rather than refuses. VISIBLE in `--help` — `mcp` is
+    /// advertised as a top-level command with its own subtree, a core surface item, not a #155
+    /// refusal; see the dispatch in `run`.
+    #[cfg(feature = "live-transport")]
+    Mcp {
+        #[command(subcommand)]
+        cmd: crate::mcp_cmd::McpCommand,
+    },
     /// List configured agents (#169, surface parity S7). Jack's OWN command: it ACTS (renders the
     /// User / Plugin / Built-in roster) rather than refuses. VISIBLE in `--help` — `agents` is
     /// advertised as a top-level command, so it is a core surface item, not a #155 refusal. It
@@ -721,6 +734,13 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
             // rather than print a refusal for a command that is supposed to work.
             unreachable!("`agents` acts; refused_reason is never called with TopSubcommand::Agents")
+        }
+        #[cfg(feature = "live-transport")]
+        TopSubcommand::Mcp { .. } => {
+            // #170: `mcp` is Jack's OWN command and it ACTS — `run()` handles it before this is
+            // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
+            // rather than print a refusal for a command that is supposed to work.
+            unreachable!("`mcp` acts; refused_reason is never called with TopSubcommand::Mcp")
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -837,6 +857,11 @@ async fn run(cli: Cli) -> ExitCode {
             }
         }
         return dump::agent_roster();
+    }
+    // #170: Jack's OWN `mcp` command ACTS — dispatch it BEFORE the refusal block, like `agents`.
+    #[cfg(feature = "live-transport")]
+    if let Some(TopSubcommand::Mcp { cmd }) = &cli.command {
+        return mcp_cmd::run(cmd, cli.mcp_config.as_deref(), cli.strict_mcp_config).await;
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.
@@ -1109,6 +1134,18 @@ async fn run(cli: Cli) -> ExitCode {
 
     if let Some(name) = cli.invoke_tool.clone() {
         return invoke_tool(&name, cli.input.as_deref(), &cli.add_dir).await;
+    }
+
+    // #170 S8: an `--mcp-config` that names a file which does not exist is refused with the
+    // observed two-line diagnostic and exit 1, BEFORE any session or provider work (the sweep's
+    // `--mcp-config /nonexistent-xyz.json -p hi` case). A value beginning with `{` is inline JSON
+    // (`parse_json_or_file`), not a path, so it is left to the MCP loader.
+    if let Some(raw) = cli.mcp_config.as_deref() {
+        if !raw.trim_start().starts_with('{') && !std::path::Path::new(raw).exists() {
+            eprintln!("Error: Invalid MCP configuration:");
+            eprintln!("MCP config file not found: {raw}");
+            return ExitCode::from(1);
+        }
     }
 
     // Resolve the session *before* any model call, so the observed argument-error contract
