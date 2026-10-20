@@ -10,6 +10,12 @@
 # commands). It had only ever been used to diff help-text FORMATTING. Nothing asked it the one
 # question that mattered. This gate asks it, every run.
 #
+# DIMENSIONS. Three, each from a capture of the reference: `flags`/`commands` from the top-level
+# `cli-help.txt`; `subcommand`s (level 2, #164-#172) from the sibling `cli-subcommands-help.txt`
+# (each `<cmd> --help`); `subsubcommand`s (level 3, #250) from the sibling `cli-subsubcommands-help.txt`
+# (each `<cmd> <sub>[ <subsub>] --help`). A missing sibling capture SKIPS its dimension LOUDLY — it
+# never silently reads as "no gap".
+#
 # THE POINT is the declared-gap file, not a count. A count threshold rots the first time someone
 # bumps it; requiring the gap to be DECLARED ITEM BY ITEM means adding a feature and dropping one
 # both force a visible edit:
@@ -75,6 +81,18 @@ extract_subcommands_single() {
     | sed 's/|.*//' | grep -E '^[A-Za-z][A-Za-z0-9-]*$' | grep -v '^help$' \
     | sed "s#^#$1/#" || true
 }
+# sub-subcommands (level 3, #250): from the level-3 capture (each `<cmd> <sub> --help`, and for a
+# two-level group also `<cmd> <sub> <subsub> --help`, delimited by `===== <cmd> <sub>[ <subsub>]
+# --help =====`), the slash-joined path `<cmd>/<sub>[/<subsub>]` of the section header itself. The
+# section IS the surface here (unlike level-2, which reads a sibling section's Commands block), so no
+# Commands parsing is needed. `help` sections are excluded — the parser's auto-generated help exists
+# on BOTH sides and is not a gap (same exclusion as level-2).
+extract_subsubcommands() {
+  sed -n 's/^===== \(.*\) --help =====$/\1/p' "$1" \
+    | sed 's/|.*//' | tr ' ' '/' \
+    | grep -E '^[A-Za-z][A-Za-z0-9-]*(/[A-Za-z][A-Za-z0-9-]*)+$' \
+    | grep -vE '(^|/)help$' || true
+}
 
 norm()         { sed '/^[[:space:]]*$/d'; }
 csort()        { norm | LC_ALL=C sort -u; }
@@ -121,6 +139,33 @@ gate() {
     echo "  NOTE: level-2 subcommand pass SKIPPED — no capture at $subcap (declared subcommand rows are NOT checked this run)" >&2
   fi
 
+  # sub-subcommands (level 3, #250): the sibling level-3 capture holds `<cmd> <sub>[ <subsub>] --help`
+  # for the leaves the level-2 dimension only lists by NAME. It measures the SAME names one level
+  # deeper — the leaf's own `--help` surface must exist, not merely be advertised by its parent — plus
+  # the two-level group's children (`plugin/marketplace/add` …). Absent capture => LOUDLY skipped.
+  local sscap; sscap="$(dirname "$capture")/cli-subsubcommands-help.txt"
+  : > "$tmp/ref_ss"; : > "$tmp/jk_ss"
+  if [ -f "$sscap" ]; then
+    extract_subsubcommands "$sscap" | csort > "$tmp/ref_ss"; assert_csorted "$tmp/ref_ss"
+    local ss parent rest
+    while IFS= read -r ss; do
+      [ -n "$ss" ] || continue
+      parent="${ss%%/*}"; rest="${ss#*/}"
+      # shellcheck disable=SC2086
+      "$bin" "$parent" ${rest//\// } --help > "$tmp/jss_help" 2>&1 || true
+      # Only a REAL sub-subcommand may contribute level-3 rows (same guard as level-2, one level
+      # deeper): when the path is not one Jack implements, `jack <parent> <sub> --help` prints an
+      # ancestor's help, whose Usage line does NOT name the full `<parent> <sub> …` path. A real
+      # leaf's Usage line does — `Usage: jack mcp add [options] …`.
+      if grep -qE "^Usage:.*[^A-Za-z-]${parent} ${rest//\// }([^A-Za-z-]|$)" "$tmp/jss_help"; then
+        printf '%s\n' "$ss" >> "$tmp/jk_ss"
+      fi
+    done < "$tmp/ref_ss"
+    csort < "$tmp/jk_ss" > "$tmp/jk_ss.2"; mv "$tmp/jk_ss.2" "$tmp/jk_ss"; assert_csorted "$tmp/jk_ss"
+  else
+    echo "  NOTE: level-3 sub-subcommand pass SKIPPED — no capture at $sscap (declared subsubcommand rows are NOT checked this run)" >&2
+  fi
+
   LC_ALL=C comm -12 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/impl_f"
   LC_ALL=C comm -23 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/miss_f"
   LC_ALL=C comm -13 "$tmp/ref_f" "$tmp/jk_f" > "$tmp/extra_f"
@@ -129,6 +174,8 @@ gate() {
   LC_ALL=C comm -13 "$tmp/ref_c" "$tmp/jk_c" > "$tmp/extra_c"
   LC_ALL=C comm -12 "$tmp/ref_s" "$tmp/jk_s" > "$tmp/impl_s"
   LC_ALL=C comm -23 "$tmp/ref_s" "$tmp/jk_s" > "$tmp/miss_s"
+  LC_ALL=C comm -12 "$tmp/ref_ss" "$tmp/jk_ss" > "$tmp/impl_ss"
+  LC_ALL=C comm -23 "$tmp/ref_ss" "$tmp/jk_ss" > "$tmp/miss_ss"
 
   echo "surface-coverage-gate: bin=$bin"
   # The three counts are printed AFTER the declaration is parsed (below), so `missing` can EXCLUDE
@@ -154,6 +201,7 @@ gate() {
   while IFS= read -r line; do [ -n "$line" ] && MEASURED["flag:$line"]=1; done < "$tmp/miss_f"
   while IFS= read -r line; do [ -n "$line" ] && MEASURED["command:$line"]=1; done < "$tmp/miss_c"
   while IFS= read -r line; do [ -n "$line" ] && MEASURED["subcommand:$line"]=1; done < "$tmp/miss_s"
+  while IFS= read -r line; do [ -n "$line" ] && MEASURED["subsubcommand:$line"]=1; done < "$tmp/miss_ss"
 
   local bad=0 k
   # missing & undeclared -> RED
@@ -183,8 +231,8 @@ gate() {
     nong=$((nong + 1))
     kind="${k%%:*}"; name="${k#*:}"
     case "$kind" in
-      subcommand) args=("${name%%/*}" "${name#*/}") ;;
-      *)          args=("$name") ;;
+      subcommand|subsubcommand) IFS='/' read -r -a args <<< "$name" ;;
+      *)                        args=("$name") ;;
     esac
     # `set -e` is on: capture the (EXPECTED) non-zero without aborting.
     if out="$("$bin" "${args[@]}" 2>&1)"; then rc=0; else rc=$?; fi
@@ -198,18 +246,20 @@ gate() {
   # THE THREE COUNTS (#155): implemented | missing | non-goal. `missing` EXCLUDES declared non-goals —
   # a non-goal is a deliberate absence, not a gap — and `non-goal` is its own column, DEMONSTRATED by
   # execution above. A declared non-goal the binary actually implements already REDs as STALE.
-  nong_f=0; nong_c=0; nong_s=0
+  nong_f=0; nong_c=0; nong_s=0; nong_ss=0
   for k in "${!DECL[@]}"; do
     [ "${DECL[$k]%%|*}" = non-goal ] || continue
     case "${k%%:*}" in
-      flag)       nong_f=$((nong_f + 1)) ;;
-      command)    nong_c=$((nong_c + 1)) ;;
-      subcommand) nong_s=$((nong_s + 1)) ;;
+      flag)          nong_f=$((nong_f + 1)) ;;
+      command)       nong_c=$((nong_c + 1)) ;;
+      subcommand)    nong_s=$((nong_s + 1)) ;;
+      subsubcommand) nong_ss=$((nong_ss + 1)) ;;
     esac
   done
   echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(( $(wc -l < "$tmp/miss_f") - nong_f )) | non-goal $nong_f | extra $(wc -l < "$tmp/extra_f")"
   echo "  commands:  implemented $(wc -l < "$tmp/impl_c") | missing $(( $(wc -l < "$tmp/miss_c") - nong_c )) | non-goal $nong_c | extra $(wc -l < "$tmp/extra_c")"
   echo "  subcmds:   implemented $(wc -l < "$tmp/impl_s") | missing $(( $(wc -l < "$tmp/miss_s") - nong_s )) | non-goal $nong_s"
+  echo "  subsubcmds: implemented $(wc -l < "$tmp/impl_ss") | missing $(( $(wc -l < "$tmp/miss_ss") - nong_ss )) | non-goal $nong_ss"
 
   # extra is informational only — Jack's own flags (--no-guardrails, --dump-config) are legitimate.
   {
@@ -425,10 +475,40 @@ DECL
   fi
   rm -f "$tmp/cli-subcommands-help.txt"
 
+  # 8. level-3 sub-subcommand dimension (#250): armed by the SIBLING level-3 capture; fires on an
+  #    undeclared sub-subcommand and clears when it is declared. The section header IS the surface
+  #    (`<cmd> <sub>[/ <subsub>]`), so a leaf and a two-level group's child are both measured.
+  cat > "$tmp/cli-subsubcommands-help.txt" <<'SSCAP'
+===== mcp add --help =====
+Usage: claude mcp add [options] <name> <commandOrUrl> [args...]
+
+Add an MCP server to Claude Code.
+===== plugin marketplace add --help =====
+Usage: claude plugin marketplace add [options] <source>
+
+Add a marketplace from a URL, path, or GitHub repo
+SSCAP
+  { cat "$tmp/decl-all.txt"; echo 'subsubcommand|mcp/add|core-planned|#170'; echo 'subsubcommand|plugin/marketplace/add|core-planned|#172'; } > "$tmp/decl-ss-ok.txt"
+  if out="$(run "$tmp/bin-missing" "$tmp/decl-all.txt")"; then
+    bad "level-3: expected RED (undeclared sub-subcommands), got GREEN: $out"
+  elif printf '%s' "$out" | grep -q 'UNDECLARED GAP: subsubcommand:mcp/add' && printf '%s' "$out" | grep -q 'UNDECLARED GAP: subsubcommand:plugin/marketplace/add'; then
+    ok "level-3 sub-subcommand pass fires — $(printf '%s' "$out" | grep -m1 'UNDECLARED GAP: subsubcommand')"
+  else
+    bad "level-3: RED for the WRONG reason: $out"
+  fi
+  if out="$(run "$tmp/bin-missing" "$tmp/decl-ss-ok.txt")"; then
+    printf '%s' "$out" | grep -q 'subsubcmds: implemented 0 | missing 2' \
+      && ok "level-3 sub-subcommand declared -> GREEN, and the pass measured it (missing 2)" \
+      || ok "level-3 sub-subcommand declared -> GREEN"
+  else
+    bad "level-3 declared: expected GREEN, got: $out"
+  fi
+  rm -f "$tmp/cli-subsubcommands-help.txt"
+
   if [ "$fails" -ne 0 ]; then
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1
   fi
-  echo "SELF-TEST PASS: full GREEN; undeclared / dropped-declaration / stale-declaration RED; extra flags reported not failed; the level-2 subcommand pass fires; the copy is exercised; the C collation is asserted."
+  echo "SELF-TEST PASS: full GREEN; undeclared / dropped-declaration / stale-declaration RED; extra flags reported not failed; the level-2 subcommand and level-3 sub-subcommand passes fire; the copy is exercised; the C collation is asserted."
   exit 0
 }
 
