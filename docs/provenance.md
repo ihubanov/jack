@@ -37,6 +37,7 @@ hand-written index over those rollups.
 | `mcp` | [`provenance/mcp.md`](provenance/mcp.md) |
 | `peer` | [`provenance/peer.md`](provenance/peer.md) |
 | `perm` | [`provenance/perm.md`](provenance/perm.md) |
+| `plugins` | [`provenance/plugins.md`](provenance/plugins.md) |
 | `provider` | [`provenance/provider.md`](provenance/provider.md) |
 | `sage` | [`provenance/sage.md`](provenance/sage.md) |
 | `session` | [`provenance/session.md`](provenance/session.md) |
