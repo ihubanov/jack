@@ -30,7 +30,9 @@ use async_trait::async_trait;
 use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition};
 use serde_json::Value;
 
-use crate::agent::{Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutput, ToolRunner};
+use crate::agent::{
+    Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutput, ToolRunner, SPAWNED_MARKER,
+};
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -1159,9 +1161,9 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
         });
         ToolOutput {
             content: format!(
-                "Spawned background subagent {} (\"{}\"). It runs while you continue; its report \
+                "{} {} (\"{}\"). It runs while you continue; its report \
                  will arrive as a teammate notification, attributed to this spawn.",
-                handle.id, handle.description
+                SPAWNED_MARKER, handle.id, handle.description
             ),
             blocks: None,
             transcript: None,
