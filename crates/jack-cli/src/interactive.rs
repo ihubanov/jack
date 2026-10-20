@@ -625,7 +625,10 @@ pub async fn run_interactive(
         .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
         // #221 arming: build the active-thread tier (its done file beside the dynmem store,
         // restored for this session) and the live judge, then arm it. Fail-open.
-        .with_thread_tier_for_session(&config_home, &plan.id),
+        .with_thread_tier_for_session(&config_home, &plan.id)
+        // #223 arming: the report-back gate — force one more turn when a turn driven by a finished
+        // background work report did not tell the user the outcome. Default ON, fail-open.
+        .with_report_back_from_env(),
     );
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.

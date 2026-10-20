@@ -253,6 +253,13 @@ impl ReportFold {
     }
 }
 
+/// #223: the one-turn nudge the **report-back gate** injects when a finished background work report
+/// went unreported. It is a **user-role text** block — the same shape a folded report takes — because
+/// the message wire has no system role (only [`Role::User`]/[`Role::Assistant`]). The gate injects
+/// it at most **once per folded report** and only when the model's final message failed the content
+/// judgement.
+const REPORT_BACK_NUDGE: &str = "[report-back] Your last message did not tell the user the outcome of the finished background work. Report it to the user now — what it produced and whether it succeeded.";
+
 /// A background child's **terminal report**, attributed to its [`SpawnHandle`]. This is what a
 /// completed teammate folds back to the lead — the result, not the transcript (§5, invariant 9).
 ///
@@ -520,6 +527,11 @@ pub struct Agent {
     /// completed pins). `None`, or an unreachable judge, is fail-open — the tier is a quiet no-op,
     /// never an error on the turn path.
     thread_judge: Option<Arc<dyn jack_dynmem::ThreadJudge + Send + Sync>>,
+    /// #223: the **report-back gate's** judge. `None` until [`Self::with_report_back`] arms it, which
+    /// keeps the turn path byte-identical to today. When armed, a tool-free turn that was driven by a
+    /// finished background *work* report is judged for whether its final message actually reported
+    /// the outcome; if not, the gate forces exactly **one** more turn (main thread only, fail-open).
+    report_back_gate: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
 }
 
 impl Agent {
@@ -537,6 +549,7 @@ impl Agent {
             sink: None,
             thread_state: None,
             thread_judge: None,
+            report_back_gate: None,
         }
     }
 
@@ -618,6 +631,34 @@ impl Agent {
         state.restore_done(None);
         let judge = jack_dynmem::live_thread_judge(jack_dynmem::judge_config());
         self.with_thread_tier(state, Some(Arc::new(judge)))
+    }
+
+    /// Arm the **report-back gate** (#223) with its judge. When armed, a tool-free turn driven by a
+    /// finished background *work* report ([`Self::with_background_reports`]) is judged for whether
+    /// its final message reported the outcome; if not, exactly one more turn is forced.
+    ///
+    /// Main-thread only (invariant 1) and fail-open: a `None` judge, or an unreachable one, never
+    /// fires the gate — the turn path stays byte-identical to a bare [`Self::new`].
+    pub fn with_report_back(mut self, judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>) -> Self {
+        self.report_back_gate = judge;
+        self
+    }
+
+    /// Arm the **report-back gate** from the environment (#223): build the live judge transport and
+    /// arm the gate in one call. This is the CLI's entry point.
+    ///
+    /// Arms **nothing** when the gate is disabled (`JACK_DYN_MEM_REPORTBACK` falsy) — the agent
+    /// stays exactly as unarmed as a bare [`Self::new`]. The judge is the live transport
+    /// ([`jack_dynmem::live_judge_transport`]) — fail-open, so a build without the `live-transport`
+    /// feature (or no provisioned judge child) yields a transport that always answers `None` and the
+    /// gate never fires.
+    #[must_use]
+    pub fn with_report_back_from_env(self) -> Self {
+        if !jack_dynmem::reportback_enabled() {
+            return self;
+        }
+        let transport = jack_dynmem::live_judge_transport(jack_dynmem::judge_config());
+        self.with_report_back(Some(Arc::from(transport)))
     }
 
     /// #220 slice 4: the recall scope for this agent's fold — session-scoped (the default) when a
@@ -720,7 +761,7 @@ impl Agent {
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
-            self.fold_background_reports(&mut messages);
+            let folded_report = self.fold_background_reports(&mut messages);
 
             let quirks = self.provider.quirks();
             let streamed = matches!(
@@ -808,6 +849,21 @@ impl Agent {
                 // the last TEXT-bearing user turn, not this tool traffic.
                 self.record_cue(&messages);
                 continue;
+            }
+
+            // #223 report-back gate: a tool-free turn driven by a finished background work report
+            // must tell the user the outcome. If the model's final message did not, force exactly one
+            // more turn — once per folded report, main thread only, fail-open.
+            if let Some(folded) = folded_report.as_deref() {
+                if self.report_back_gate_fires(folded, &messages) {
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: REPORT_BACK_NUDGE.to_string(),
+                        }],
+                    });
+                    continue;
+                }
             }
 
             let outcome = self.stop_gate(&turn, lost_streamed_call);
@@ -1068,20 +1124,20 @@ impl Agent {
     /// Drain the background-report channel and inject anything pending as a lead-visible user
     /// turn. Merged into a trailing user message when one is present (so two user messages never
     /// sit back-to-back), else appended as a fresh one.
-    fn fold_background_reports(&self, messages: &mut Vec<Message>) {
+    fn fold_background_reports(&self, messages: &mut Vec<Message>) -> Option<String> {
         let Some(channel) = &self.reports else {
-            return;
+            return None;
         };
         let reports = channel.drain();
         if reports.is_empty() {
-            return;
+            return None;
         }
         let text = reports
             .iter()
             .map(|n| n.folded(self.report_fold))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let block = ContentBlock::Text { text };
+        let block = ContentBlock::Text { text: text.clone() };
         match messages.last_mut() {
             Some(last) if last.role == Role::User => last.content.push(block),
             _ => messages.push(Message {
@@ -1089,6 +1145,55 @@ impl Agent {
                 content: vec![block],
             }),
         }
+        // #223: the folded text is the *outcome* the report-back gate checks the model's final
+        // message against — so a fold this turn arms the gate for it.
+        Some(text)
+    }
+
+    /// #223: whether the report-back gate should force one more turn. `true` only when the gate is
+    /// armed, this is the main thread, and the judge answers that the final message did **not** report
+    /// the outcome (`Some(false)`). Every other path — no gate, a sub-agent, an unreachable judge, an
+    /// empty final message — is `false` (fail-open, never fires).
+    fn report_back_gate_fires(&self, folded: &str, messages: &[Message]) -> bool {
+        let Some(judge) = &self.report_back_gate else {
+            return false;
+        };
+        if self.main_thread().is_none() {
+            return false;
+        }
+        let final_text = self.last_assistant_text(messages);
+        if final_text.is_empty() {
+            return false;
+        }
+        // The live judge `block_on`s its own runtime, which would panic inside this session's async
+        // runtime — so the judgement runs on a dedicated OS thread and is joined, exactly as
+        // [`Self::record_tier`] avoids the same panic (jack-core is runtime-agnostic).
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| jack_dynmem::did_report_back(judge.as_ref(), folded, &final_text))
+                .join()
+                .ok()
+                .flatten()
+        }) == Some(false)
+    }
+
+    /// The text of the last assistant message (#223) — the final answer the report-back gate judges.
+    fn last_assistant_text(&self, messages: &[Message]) -> String {
+        messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .map(|m| {
+                m.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -1813,6 +1918,212 @@ mod tests {
         let full = channel.retained("spawn-9").expect("retained evidence");
         assert_eq!(full.report, long, "the whole report survives as evidence");
         assert!(full.report.contains("detail line 40"));
+    }
+
+    // ---- #223 report-back gate -------------------------------------------------------------
+
+    /// A judge transport that answers the report-back check with a fixed probability (the same for
+    /// every check id), so a test can pin `fire` (below [`jack_dynmem::JUDGE_BAR`]) vs `no fire`.
+    struct FixedJudge(f64);
+
+    impl jack_dynmem::JudgeTransport for FixedJudge {
+        fn judge(
+            &self,
+            _context: &serde_json::Value,
+            checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+            _effort: Option<jack_dynmem::Effort>,
+            _timeout_ms: u64,
+        ) -> Option<std::collections::BTreeMap<String, f64>> {
+            Some(checks.keys().map(|k| (k.clone(), self.0)).collect())
+        }
+    }
+
+    /// A judge transport that never answers — the fail-open path.
+    struct UnreachableJudge;
+
+    impl jack_dynmem::JudgeTransport for UnreachableJudge {
+        fn judge(
+            &self,
+            _context: &serde_json::Value,
+            _checks: &std::collections::BTreeMap<String, jack_dynmem::YesNoCheck>,
+            _effort: Option<jack_dynmem::Effort>,
+            _timeout_ms: u64,
+        ) -> Option<std::collections::BTreeMap<String, f64>> {
+            None
+        }
+    }
+
+    fn text_turn(text: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta { text: text.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    /// A channel carrying one finished background **work** report.
+    fn one_work_report() -> NotificationChannel {
+        let channel = NotificationChannel::new();
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-7", "find the bug"),
+            report: "the bug is on line 7".into(),
+            is_error: false,
+        });
+        channel
+    }
+
+    fn user_prompt(text: &str) -> Vec<Message> {
+        vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+        }]
+    }
+
+    #[tokio::test]
+    async fn report_back_gate_forces_exactly_one_more_turn_when_unreported() {
+        // The lead folds a finished work report, then answers WITHOUT telling the user the outcome.
+        // The gate judges that a miss and forces one more turn.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn("Folding that in."))
+                .with_script(text_turn("The bug was on line 7 — it is fixed.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                session_id: Some("sess-1".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(one_work_report())
+        // p_yes = 0.0 (< JUDGE_BAR) → "did NOT report" → fire.
+        .with_report_back(Some(Arc::new(FixedJudge(0.0))));
+
+        let result = agent.run(user_prompt("hi")).await.unwrap();
+
+        assert_eq!(result.turns, 2, "the gate forces exactly one more turn");
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(provider.requests().len(), 2, "a second request was made");
+        // The forced request carries the one-turn nudge as its last user turn (child seam).
+        let second = &provider.requests()[1];
+        let nudged = second
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match (&m.role, &m.content[0]) {
+                (Role::User, ContentBlock::Text { text }) => Some(text.as_str()),
+                _ => None,
+            });
+        assert!(
+            nudged.is_some_and(|t| t.contains("[report-back]")),
+            "the forced turn is driven by the report-back nudge"
+        );
+    }
+
+    #[tokio::test]
+    async fn report_back_gate_does_not_fire_when_the_outcome_was_reported() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(text_turn("The bug on line 7 is fixed.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                session_id: Some("sess-1".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(one_work_report())
+        // p_yes = 1.0 (>= JUDGE_BAR) → "reported" → no fire.
+        .with_report_back(Some(Arc::new(FixedJudge(1.0))));
+
+        let result = agent.run(user_prompt("hi")).await.unwrap();
+
+        assert_eq!(result.turns, 1);
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn report_back_gate_is_fail_open_when_the_judge_is_unreachable() {
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(text_turn("Folding that in.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                session_id: Some("sess-1".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(one_work_report())
+        .with_report_back(Some(Arc::new(UnreachableJudge)));
+
+        let result = agent.run(user_prompt("hi")).await.unwrap();
+
+        assert_eq!(result.turns, 1, "an unreachable judge never forces a turn");
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn report_back_gate_is_inert_without_a_fold() {
+        // No background report folded this turn, so even a "did not report" judge cannot fire.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(text_turn("Folding that in.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                session_id: Some("sess-1".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(NotificationChannel::new())
+        .with_report_back(Some(Arc::new(FixedJudge(0.0))));
+
+        let result = agent.run(user_prompt("hi")).await.unwrap();
+
+        assert_eq!(result.turns, 1);
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn report_back_gate_refuses_a_sub_agent() {
+        // Main thread only (invariant 1): a sub-agent's turn is never gated, even on a fold.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(text_turn("Folding that in.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                session_id: Some("sess-1".into()),
+                agent_id: Some("sub-1".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(one_work_report())
+        .with_report_back(Some(Arc::new(FixedJudge(0.0))));
+
+        let result = agent.run(user_prompt("hi")).await.unwrap();
+
+        assert_eq!(result.turns, 1, "a non-main thread is refused");
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[test]
+    fn report_back_verdict_interpretation_is_pure() {
+        use std::collections::BTreeMap;
+        // At/above the bar → reported (no fire); below → unreported (fire); absent → fail-open.
+        let mut v = BTreeMap::new();
+        v.insert("report".to_string(), jack_dynmem::JUDGE_BAR);
+        assert_eq!(jack_dynmem::report_back_from_verdict(&v), Some(true));
+        v.insert("report".to_string(), 0.0);
+        assert_eq!(jack_dynmem::report_back_from_verdict(&v), Some(false));
+        assert_eq!(
+            jack_dynmem::report_back_from_verdict(&BTreeMap::new()),
+            None,
+            "an unanswered check fails open"
+        );
     }
 
     #[test]

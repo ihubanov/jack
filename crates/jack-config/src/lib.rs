@@ -181,6 +181,15 @@ pub const DYN_MEM_THREAD_GROUPS_KEYS: &[&str] = &["JACK_DYN_MEM_THREAD_GROUPS"];
 /// unioned and de-duped); decisions recall stays on the live cue, so a flag-off build is
 /// **byte-identical** to today.
 pub const DYN_MEM_QEXPAND_KEYS: &[&str] = &["JACK_DYN_MEM_QEXPAND"];
+/// The env name for the **report-back gate** switch (#223, the operator's `BEAST_SAGE_REPORTBACK`):
+/// `JACK_DYN_MEM_REPORTBACK`. Jack's own name (#153 class 2), the counterpart of the operator's
+/// `BEAST_SAGE_REPORTBACK`. **Default ON**: absent counts as enabled, and only an explicit falsy
+/// value (`0`/`false`/`no`/`off`, case-insensitive) opts out; an empty value is treated as unset
+/// (still on). The gate forces **exactly one** extra turn when a turn was driven by a finished
+/// background *work* report and the model's final message did not report the outcome — and it is
+/// **fail-open**: with the flag off, or no reachable judge, it is a quiet no-op and the turn path
+/// is byte-identical to today.
+pub const DYN_MEM_REPORTBACK_KEYS: &[&str] = &["JACK_DYN_MEM_REPORTBACK"];
 /// The env name for the **judge endpoint** (#221/#224): `JACK_JUDGE_URL`. The judge is Jack's own
 /// client for a local calibrated-yes/no service; Jack uses its own name (#153 class 2) rather than
 /// the service's `HUNCH_URL`, and defaults to the service's loopback address when unset.
@@ -355,6 +364,7 @@ mod tests {
             JUDGE_API_KEY_KEYS,
             DYNMEM_SCOPE_KEYS,
             DYN_MEM_QEXPAND_KEYS,
+            DYN_MEM_REPORTBACK_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(

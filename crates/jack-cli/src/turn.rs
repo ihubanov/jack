@@ -694,7 +694,11 @@ async fn prepare(
     // #221 arming: build the active-thread tier (its done file beside the dynmem store, restored
     // for this session) and the live judge, then arm it. Fail-open — an unreachable judge leaves
     // the tier a quiet no-op.
-    .with_thread_tier_for_session(&config_home, &plan.id);
+    .with_thread_tier_for_session(&config_home, &plan.id)
+    // #223 arming: the report-back gate — force one more turn when a turn driven by a finished
+    // background work report did not tell the user the outcome. Default ON, fail-open (no reachable
+    // judge leaves the turn path byte-identical).
+    .with_report_back_from_env();
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).
