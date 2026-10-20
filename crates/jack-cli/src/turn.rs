@@ -136,7 +136,9 @@ fn begin_turn(
         hooks.session_start("startup");
     }
     if let Some(session) = session {
-        session.record_prompt(prompt).map_err(|err| err.to_string())?;
+        session
+            .record_prompt(prompt)
+            .map_err(|err| err.to_string())?;
     }
     hooks.user_prompt_submit(permission_mode, prompt);
     Ok(())
