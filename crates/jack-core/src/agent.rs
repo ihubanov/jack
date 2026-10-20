@@ -375,6 +375,104 @@ impl NotificationChannel {
     }
 }
 
+/// A user prompt submitted while the agent was **already running** a turn (#252).
+///
+/// The REPL cannot start a second turn mid-flight, so it deposits the prompt here instead of
+/// dropping it. The running turn *peeks* the queue at the top of every tool round and folds any
+/// prompt not yet surfaced into the lead's context, so a brief typed into a busy session reaches
+/// the model without waiting for the turn to end. The prompt is **never removed by the peek** — it
+/// stays queued and still receives its own turn once the current one settles (invariant: the peek
+/// is non-destructive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    /// The prompt text exactly as submitted.
+    pub text: String,
+    /// The submit's id when the REPL assigned one. Jack's interactive path has none today (its
+    /// `InputEvent::Submit` carries only `text`), which is why the dedupe must fall back to the
+    /// text — a top-priority brief with no id must still surface.
+    pub uuid: Option<String>,
+}
+
+impl QueuedPrompt {
+    /// A prompt with no id (the interactive path's shape).
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            uuid: None,
+        }
+    }
+
+    /// The per-turn dedupe key: the id when present, else the prompt **text** (`peekKey`).
+    ///
+    /// This is the whole point of #252 — the old key was `uuid` alone, so a prompt with no id
+    /// matched nothing and was skipped forever. Returned owned so a caller can key a set without
+    /// borrowing the prompt it is about to consume.
+    #[must_use]
+    pub fn peek_key(&self) -> String {
+        self.uuid.clone().unwrap_or_else(|| self.text.clone())
+    }
+}
+
+/// The queued-user-prompt channel (#252): where the REPL deposits a prompt typed while a turn is
+/// already running, and where the running turn peeks it. Cheap to clone; every clone shares one
+/// queue, so the REPL and the turn thread each hold one over the same [`Arc`].
+///
+/// Kept deliberately separate from [`NotificationChannel`]: a background report is *consumed* by
+/// the fold (drained), while a queued prompt is only *peeked* — it survives so it still gets its
+/// own turn.
+#[derive(Debug, Clone, Default)]
+pub struct PromptQueue {
+    queue: Arc<Mutex<Vec<QueuedPrompt>>>,
+}
+
+impl PromptQueue {
+    /// A fresh, empty queue.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deposit a prompt submitted while a turn was running (called by the REPL).
+    pub fn enqueue(&self, prompt: QueuedPrompt) {
+        self.queue
+            .lock()
+            .expect("prompt queue poisoned")
+            .push(prompt);
+    }
+
+    /// **Non-destructive** look at every pending prompt, oldest first. Does **not** remove anything
+    /// — the caller filters against what it has already surfaced this turn.
+    #[must_use]
+    pub fn peek(&self) -> Vec<QueuedPrompt> {
+        self.queue.lock().expect("prompt queue poisoned").clone()
+    }
+
+    /// Remove and return the oldest pending prompt — the REPL calls this to give it **its own
+    /// turn** once the current one settles. `None` when the queue is empty.
+    #[must_use]
+    pub fn take_one(&self) -> Option<QueuedPrompt> {
+        let mut queue = self.queue.lock().expect("prompt queue poisoned");
+        if queue.is_empty() {
+            None
+        } else {
+            Some(queue.remove(0))
+        }
+    }
+
+    /// How many prompts are pending.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queue.lock().expect("prompt queue poisoned").len()
+    }
+
+    /// Whether the queue is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.lock().expect("prompt queue poisoned").is_empty()
+    }
+}
+
 /// Executes a tool call for the loop: name + parsed input → [`ToolOutput`].
 #[async_trait]
 pub trait ToolRunner: Send + Sync {
@@ -520,6 +618,10 @@ pub struct Agent {
     runner: Box<dyn ToolRunner>,
     reports: Option<NotificationChannel>,
     report_fold: ReportFold,
+    /// #252: the queued-user-prompt channel — where the REPL deposits a prompt typed while a turn
+    /// is running, and where this turn peeks it at the top of every tool round. `None` keeps the
+    /// loop byte-identical to today (no peek at all).
+    prompts: Option<PromptQueue>,
     /// #220: the dynmem fold's recall source (the transcript tier). `None` until [`Self::with_dynmem`]
     /// arms it, which keeps every request byte-identical to today (fail-open, invariant 3).
     recall: Option<Box<dyn jack_dynmem::RecallDeps + Send + Sync>>,
@@ -559,6 +661,7 @@ impl Agent {
             runner: Box::new(NoToolRunner),
             reports: None,
             report_fold: ReportFold::default(),
+            prompts: None,
             recall: None,
             fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
             sink: None,
@@ -718,6 +821,15 @@ impl Agent {
         self
     }
 
+    /// Arm the **queued-user-prompt peek** (#252) with a [`PromptQueue`]. Once armed, every tool
+    /// round peeks the queue and folds any prompt not yet surfaced this run into the lead-visible
+    /// context, so a brief typed into a busy session reaches the model without the turn ending. The
+    /// peek is **non-destructive** — the prompt stays queued and still gets its own turn.
+    pub fn with_queued_prompts(mut self, queue: PromptQueue) -> Self {
+        self.prompts = Some(queue);
+        self
+    }
+
     /// The provider this agent streams through.
     pub fn provider(&self) -> &dyn Provider {
         self.provider.as_ref()
@@ -766,6 +878,9 @@ impl Agent {
         // once, before the first turn, from the **restored** history alone (see `fold_teams_ended`).
         self.fold_teams_ended(&mut messages);
         let mut turns = 0u32;
+        // #252: the peek keys already surfaced THIS run — uuid-else-text, so a prompt with no id
+        // still surfaces, and the same prompt never double-surfaces across the run's tool rounds.
+        let mut surfaced: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         loop {
             if turns >= self.config.max_turns {
@@ -780,6 +895,10 @@ impl Agent {
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
             let folded_report = self.fold_background_reports(&mut messages);
+            // #252: peek the queued-user-prompt channel at the SAME seam, so a prompt typed into a
+            // busy REPL surfaces at the next tool round even when it carries no id. Non-destructive:
+            // the prompt stays queued and still gets its own turn.
+            self.peek_queued_prompts(&mut messages, &mut surfaced);
 
             let quirks = self.provider.quirks();
             let streamed = matches!(
@@ -1237,6 +1356,43 @@ impl Agent {
         }
         let block = ContentBlock::Text {
             text: teams_ended_note(&ended),
+        };
+        match messages.last_mut() {
+            Some(last) if last.role == Role::User => last.content.push(block),
+            _ => messages.push(Message {
+                role: Role::User,
+                content: vec![block],
+            }),
+        }
+    }
+
+    /// Peek the queued-user-prompt channel and inject anything not yet surfaced this run as a
+    /// lead-visible user turn (#252). Merged into a trailing user message when one is present (so
+    /// two user messages never sit back-to-back), else appended as a fresh one — the same shape as
+    /// [`Self::fold_background_reports`].
+    ///
+    /// **Non-destructive**: the queue is only read, never drained. `surfaced` accumulates the
+    /// uuid-else-text keys already folded, so the still-queued prompt is not re-folded on the next
+    /// tool round while it waits for its own turn.
+    fn peek_queued_prompts(
+        &self,
+        messages: &mut Vec<Message>,
+        surfaced: &mut std::collections::HashSet<String>,
+    ) {
+        let Some(queue) = &self.prompts else {
+            return;
+        };
+        let mut texts = Vec::new();
+        for prompt in queue.peek() {
+            if surfaced.insert(prompt.peek_key()) {
+                texts.push(prompt.text);
+            }
+        }
+        if texts.is_empty() {
+            return;
+        }
+        let block = ContentBlock::Text {
+            text: texts.join("\n\n"),
         };
         match messages.last_mut() {
             Some(last) if last.role == Role::User => last.content.push(block),
@@ -2470,6 +2626,113 @@ mod tests {
             jack_dynmem::report_back_from_verdict(&BTreeMap::new()),
             None,
             "an unanswered check fails open"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_no_uuid_prompt_surfaces_once_and_is_not_lost() {
+        // #252: a brief typed into a busy REPL carries no uuid. It must surface at the next tool
+        // round (folded into the lead-visible context) EXACTLY ONCE across the run, and must NOT be
+        // consumed by the peek — it still gets its own turn.
+        let queue = PromptQueue::new();
+        queue.enqueue(QueuedPrompt::new("stop — change of plan"));
+
+        // Two tool rounds then an end turn: the peek runs at the top of each, so a dedupe miss
+        // would re-fold the same prompt on round two (a second copy in the transcript).
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{\"path\":\"a.rs\"}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c2".into(),
+                        name: Some("read_file".into()),
+                        arguments_json: "{\"path\":\"b.rs\"}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "acknowledged the change of plan".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        )
+        .with_queued_prompts(queue.clone());
+
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "read a.rs".into(),
+                }],
+            }])
+            .await
+            .unwrap();
+
+        // The model's FIRST request already carried the queued prompt — no user re-prompted.
+        let first = provider.requests()[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            first.contains("stop — change of plan"),
+            "the queued no-uuid prompt must surface at the next tool round"
+        );
+
+        // Exactly once in the committed transcript — the dedupe (uuid-else-text) prevents a
+        // re-fold on the second tool round while the prompt is still queued.
+        let surfaced = result
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| {
+                matches!(b, ContentBlock::Text { text } if text.contains("stop — change of plan"))
+            })
+            .count();
+        assert_eq!(
+            surfaced, 1,
+            "the prompt must surface exactly once, not re-fold"
+        );
+
+        // Non-destructive: the prompt is STILL queued, so it gets its own turn.
+        assert_eq!(
+            queue.len(),
+            1,
+            "the peek must not consume the prompt — it still gets its own turn"
+        );
+        assert_eq!(
+            queue.take_one().map(|p| p.text),
+            Some("stop — change of plan".to_string())
         );
     }
 
