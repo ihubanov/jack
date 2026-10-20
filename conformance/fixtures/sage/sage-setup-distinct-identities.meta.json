@@ -1,0 +1,11 @@
+{
+  "name": "sage-setup-distinct-identities",
+  "kind": "cli",
+  "status": "pending",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (Jack design — #148 §5)",
+  "spec": "docs/spec/sage/sage-setup.md §5",
+  "payload": "distinct-identity-worker-1.md",
+  "notes": "§5 assertion 4. The observed reference evidence is real: each generated beast-sage-worker-N.md declares its OWN SAGE_IDENTITY_PATH (~/.sage-beast/team/worker-N.key) and its own MCP connection wNsage (payload), and the on-disk team/worker-{1..5}.key are distinct files (sage-data-root.txt). §5 grades JACK directly: each agent's key path DIFFERS from the others — asserted by COMPARING the paths, not by observing that a session 'works', because sessions that share one identity collide on the signing fence and look identical to a working fleet (§3.1).",
+  "reason": "Jack has no identity minting yet. §5 assertion 4 (distinct identities) needs the #147 bundle (jack-core, in progress) to mint per-agent identities under Jack's own data root; only then can two Jack agents' key paths be compared and asserted different. The reference capture (payload + sage-data-root.txt) shows the reference's distinct keys, but Jack-side distinctness is unmeasured. Tracked here so the assertion is never silently dropped; owed by #147."
+}

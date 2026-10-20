@@ -114,6 +114,11 @@ a description:
 - **distinct identities** — each agent's key path **differs** from the others' (asserted directly,
   because sharing one is the failure that looks like success).
 
+Each assertion is pinned as a tracked `pending` conformance case
+(`conformance/fixtures/sage/sage-setup-*.meta.json`): listed and counted by the runner today, each
+naming the **#147** bundle (jack-core, in progress) as the activation dependency, and flipping from
+counted to verified as Jack's own first-run brain lands — never asserted as a false PASS.
+
 ---
 
 ## 6. Non-coverage
