@@ -145,8 +145,12 @@ pub fn dialog_key(key: Key) -> Option<DialogKey> {
         Key::Tab => Some(DialogKey::Amend),
         Key::ShiftTab => Some(DialogKey::AllowAlways),
         Key::CtrlE => Some(DialogKey::Explain),
-        // Not dialog bindings — the interrupt/exit keys (§9.5/§10) are composer/global, not dialog.
-        Key::CtrlT | Key::CtrlC | Key::CtrlD | Key::CtrlQ => None,
+        // T-38: while a dialog is OPEN, `Ctrl-C` answers **no** rather than killing the app — the
+        // same intent as `Esc` (deny/cancel), so the one keymap owns both (spec §8.1).
+        Key::CtrlC => Some(DialogKey::Cancel),
+        // Not dialog bindings — the other interrupt/exit keys (§9.5/§10) are composer/global, not
+        // dialog: `Ctrl-T`/`Ctrl-D`/`Ctrl-Q` do nothing while a dialog is up.
+        Key::CtrlT | Key::CtrlD | Key::CtrlQ => None,
     }
 }
 
@@ -253,8 +257,9 @@ mod tests {
         assert_eq!(composer_key(Key::CtrlC), Some(ComposerKey::Interrupt));
         assert_eq!(composer_key(Key::CtrlD), Some(ComposerKey::Exit));
         assert_eq!(composer_key(Key::CtrlQ), Some(ComposerKey::Exit));
-        // They are composer/global bindings, never dialog ones.
-        assert_eq!(dialog_key(Key::CtrlC), None);
+        // They are composer/global bindings, never dialog ones — except `Ctrl-C` (T-38): while a
+        // dialog is open it answers `no` (the `Esc`/Cancel intent) instead of killing the app.
+        assert_eq!(dialog_key(Key::CtrlC), Some(DialogKey::Cancel));
         assert_eq!(dialog_key(Key::CtrlD), None);
         assert_eq!(dialog_key(Key::CtrlQ), None);
     }

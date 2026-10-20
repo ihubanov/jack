@@ -360,7 +360,7 @@ pub async fn run_interactive(
     //     `TuiUi::crossterm` return exit 1 before reaching here — so a trust prompt can never
     //     silently become a grant.
     let trust = if trust == WorkspaceTrust::Untrusted {
-        use crossterm::event::{Event, KeyCode, KeyEventKind};
+        use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
         ui.render_workspace_trust(&cwd);
         let accepted = loop {
             match crossterm::event::read() {
@@ -373,6 +373,11 @@ pub async fn run_interactive(
                         KeyCode::Down | KeyCode::Char('j') => ui.dialog_move(1),
                         KeyCode::Enter => break matches!(ui.dialog_selected(), 1),
                         KeyCode::Esc => break false,
+                        // T-38: `Ctrl-C` on an open dialog answers **no** (refuse), the same intent
+                        // as `Esc` — it must never kill the app out from under the question.
+                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break false
+                        }
                         _ => {}
                     }
                 }
