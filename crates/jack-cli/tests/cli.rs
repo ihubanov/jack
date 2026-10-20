@@ -541,3 +541,110 @@ fn setting_sources_selects_layers_for_dump_config() {
     std::fs::remove_dir_all(&home).ok();
     std::fs::remove_dir_all(&cwd).ok();
 }
+
+#[test]
+fn agents_renders_the_builtin_group_and_gates_empty_groups() {
+    // #169 (surface parity S7): `agents` renders `<N> active agents` then each NON-EMPTY group —
+    // `User agents:` / `Plugin agents:` / `Built-in agents:` — with entries two-space-indented
+    // `  <name> · <model>`. The group lines are config-gated
+    // (`docs/provenance/core/250-subcommands-runtime-fixture.md`): an empty config prints ONLY
+    // `Built-in agents:`. Jack's Built-in group is its OWN SUBAGENT_TYPES (not a literal name list
+    // copied from elsewhere); the User/Plugin groups are config-sourced and empty on a clean config.
+    let home = scratch("s7-roster");
+    let out = jack()
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .arg("agents")
+        .output()
+        .expect("run jack");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{stdout:?}");
+
+    let n = jack_core::SUBAGENT_TYPES.len();
+    let mut expected = format!("{n} active agents\n\nBuilt-in agents:\n");
+    for name in jack_core::SUBAGENT_TYPES {
+        expected.push_str(&format!("  {name} · inherit\n"));
+    }
+    assert_eq!(stdout, expected, "roster shape");
+    assert!(
+        !stdout.contains("User agents:"),
+        "an empty User group must be OMITTED: {stdout:?}"
+    );
+
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn agents_is_a_real_subcommand_in_help() {
+    // #169: a real subcommand names `jack agents` in its own `--help` (the surface gate's test for
+    // "is this a subcommand, not the top-level help"). Both new flags must also be on the surface.
+    let (code, stdout, _) = run(&["agents", "--help"]);
+    assert_eq!(code, Some(0), "{stdout:?}");
+    assert!(stdout.contains("jack agents"), "usage names the subcommand: {stdout:?}");
+
+    let (code, stdout, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    for token in ["--agent", "--agents"] {
+        assert!(stdout.contains(token), "help must list {token}: {stdout:?}");
+    }
+    assert!(
+        stdout.contains("agents"),
+        "the `agents` command must appear in the top-level help: {stdout:?}"
+    );
+}
+
+#[test]
+fn agents_list_is_refused_with_the_observed_wording() {
+    // #169: `agents` takes NO positional — a stray token exits 1 with the observed message
+    // (commander's `too many arguments`, not clap's own wording).
+    let (code, stdout, stderr) = run(&["agents", "list"]);
+    assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "error: too many arguments for 'agents'. Expected 0 arguments but got 1.\n"
+    );
+}
+
+#[test]
+fn agents_validates_its_own_setting_sources() {
+    // #169: `--setting-sources` is validated AFTER the subcommand (the observed contract), so
+    // `agents` carries its own copy — an unknown source is refused with the same sentence as the
+    // top-level flag.
+    let (code, stdout, stderr) = run(&["agents", "--setting-sources", "bogus"]);
+    assert_eq!(code, Some(1), "stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(stdout, "");
+    assert_eq!(
+        stderr,
+        "Error processing --setting-sources: Invalid setting source: bogus. \
+         Valid options are: user, project, local\n"
+    );
+
+    // A VALID source still renders the roster.
+    let (code, stdout, _) = run(&["agents", "--setting-sources", "user"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("Built-in agents:"), "{stdout:?}");
+}
+
+#[test]
+fn agent_flags_are_accepted_and_ignored() {
+    // #169: `--agent` and `--agents` are ACCEPTED AND IGNORED — an unknown agent name AND a
+    // non-JSON `--agents` value are both silently accepted (no error). `--version` short-circuits
+    // after clap parses every argument, so identical output proves "accepted, no behaviour change".
+    let (vcode, vout, verr) = run(&["--version"]);
+    assert_eq!(vcode, Some(0), "{verr:?}");
+    let cases: &[&[&str]] = &[
+        &["--agent", "nosuchagent"],
+        &["--agents", "notjson"],
+        &["--agents", r#"{"r":{"description":"d","prompt":"p"}}"#],
+    ];
+    for extra in cases {
+        let mut args = vec!["--version"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run(&args);
+        assert_eq!(code, Some(0), "{extra:?} must be accepted: {err:?}");
+        assert_eq!(out, vout, "{extra:?} changed the output");
+        assert_eq!(err, verr, "{extra:?} wrote to stderr: {err:?}");
+    }
+}
