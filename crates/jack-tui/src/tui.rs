@@ -2033,7 +2033,7 @@ mod tests {
         assert!(has_markdown_syntax("a [link](https://x) here"));
 
         // Plain text renders unchanged: every line preserved, an empty line stays blank.
-        let lines = render_markdown("hello\n\nworld");
+        let lines = render_markdown("hello\n\nworld", &Theme::dark());
         assert_eq!(lines.len(), 3);
         let joined = |l: &Line| {
             l.spans
@@ -2046,7 +2046,7 @@ mod tests {
         assert_eq!(joined(&lines[2]), "world");
 
         // A marked line still takes the general path — the `##` marker is stripped, not rendered.
-        let heading = render_markdown("## Heading");
+        let heading = render_markdown("## Heading", &Theme::dark());
         assert_eq!(heading[0].spans[0].content.to_string(), "Heading");
     }
 
