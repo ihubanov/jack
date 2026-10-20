@@ -58,7 +58,7 @@ pub use composer::Composer;
 pub use headless::{HeadlessUi, OutputFormat};
 #[cfg(feature = "herdr")]
 pub use herdr::HerdrPublisher;
-pub use keymap::{composer_key, dialog_key, ComposerKey, DialogKey, Key};
+pub use keymap::{composer_key, dialog_key, ComposerKey, DialogKey, Key, PermMode};
 pub use permission_dialog::PermissionDialog;
 pub use rewind::{Checkpoint, RewindChoice, RewindDialog, RewindScope};
 pub use status::{effort_status_token, header_line};

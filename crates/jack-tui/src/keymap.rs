@@ -78,6 +78,61 @@ pub enum ComposerKey {
     Interrupt,
     /// `Ctrl-D` / `Ctrl-Q` — the exit intent (§9.5/§10); `Ctrl-D` only on an empty composer.
     Exit,
+    /// `shift+tab` — cycle the interactive permission mode (**T-40**).
+    CycleMode,
+}
+
+/// The interactive permission modes that have a **real engine meaning** in Jack today (**T-40**).
+///
+/// The reference's mode set is `acceptEdits · bypassPermissions · default · dontAsk · plan`
+/// (`docs/spec/perm/permission-model.md` §1), but only two map to behaviour here: `default`
+/// consults the ruleset (e.g. `JACK_PERM_DENY`) and `bypassPermissions` is allow-all — the same
+/// posture `--no-guardrails` produces. `shift+tab` cycles between them. The other three are
+/// deliberately **excluded**: they are not wired to the engine, so binding a key to them would
+/// only relabel a mode with no effect — the dead-key class the status row bans (#145/T-50). Full
+/// mode enforcement is #75's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermMode {
+    /// `default` — the ruleset decides.
+    Default,
+    /// `bypassPermissions` — allow-all; the most permissive mode.
+    BypassPermissions,
+}
+
+impl PermMode {
+    /// The other mode — what `shift+tab` cycles to.
+    #[must_use]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Default => Self::BypassPermissions,
+            Self::BypassPermissions => Self::Default,
+        }
+    }
+
+    /// The mode for a bypass flag: `true` ⇒ [`PermMode::BypassPermissions`].
+    #[must_use]
+    pub fn from_bypass(bypass: bool) -> Self {
+        if bypass {
+            Self::BypassPermissions
+        } else {
+            Self::Default
+        }
+    }
+
+    /// Whether this mode bypasses every permission check.
+    #[must_use]
+    pub fn bypass(self) -> bool {
+        matches!(self, Self::BypassPermissions)
+    }
+
+    /// The composer indicator's label for this mode.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::BypassPermissions => "bypass",
+        }
+    }
 }
 
 /// Map a key to its **permission-dialog** intent (spec §6), or `None` if the key is not a
@@ -106,7 +161,10 @@ pub fn composer_key(key: Key) -> Option<ComposerKey> {
         Key::Enter => Some(ComposerKey::Submit),
         Key::Esc | Key::CtrlC => Some(ComposerKey::Interrupt),
         Key::CtrlD | Key::CtrlQ => Some(ComposerKey::Exit),
-        Key::Tab | Key::ShiftTab | Key::CtrlT | Key::CtrlE => None,
+        // T-40: shift+tab cycles the permission mode. Plain `Tab` is the DROPDOWN completion
+        // (T-54), routed through `MenuKey` while the menu is open, so it is not a composer binding.
+        Key::ShiftTab => Some(ComposerKey::CycleMode),
+        Key::Tab | Key::CtrlT | Key::CtrlE => None,
     }
 }
 
@@ -155,6 +213,28 @@ mod tests {
     #[test]
     fn composer_enter_submits() {
         assert_eq!(composer_key(Key::Enter), Some(ComposerKey::Submit));
+    }
+
+    /// T-40: `shift+tab` cycles the permission mode on the composer. Plain `Tab` is the dropdown's
+    /// completion (T-54), so it must stay unbound here.
+    #[test]
+    fn shift_tab_cycles_the_permission_mode() {
+        assert_eq!(composer_key(Key::ShiftTab), Some(ComposerKey::CycleMode));
+        assert_eq!(composer_key(Key::Tab), None);
+    }
+
+    /// T-40: the cycle moves between exactly the two modes that have a real engine meaning, and
+    /// `from_bypass` round-trips so the indicator is derived from the engine's own flag.
+    #[test]
+    fn perm_mode_cycles_between_the_two_wired_modes() {
+        assert_eq!(PermMode::Default.cycle(), PermMode::BypassPermissions);
+        assert_eq!(PermMode::BypassPermissions.cycle(), PermMode::Default);
+        assert_eq!(PermMode::Default.label(), "default");
+        assert_eq!(PermMode::BypassPermissions.label(), "bypass");
+        assert!(!PermMode::Default.bypass());
+        assert!(PermMode::BypassPermissions.bypass());
+        assert_eq!(PermMode::from_bypass(true), PermMode::BypassPermissions);
+        assert_eq!(PermMode::from_bypass(false), PermMode::Default);
     }
 
     #[test]

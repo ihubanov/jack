@@ -229,6 +229,10 @@ pub struct TuiUi<B: Backend> {
     scroll_back: Mutex<u16>,
     /// The composer caret's column within the composer text (0-based), moved by a click (#200).
     composer_cursor: Mutex<u16>,
+    /// The composer's permission-mode indicator (**T-40**): the label of the mode currently in
+    /// force, drawn on the composer row. Set by the interactive key reader when `shift+tab`
+    /// cycles the mode ([`TuiUi::set_permission_mode`]); defaults to `default`.
+    perm_mode: Mutex<String>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -265,6 +269,7 @@ impl<B: Backend> TuiUi<B> {
             assistant_start: Mutex::new(0),
             scroll_back: Mutex::new(0),
             composer_cursor: Mutex::new(0),
+            perm_mode: Mutex::new("default".to_string()),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -298,6 +303,20 @@ impl<B: Backend> TuiUi<B> {
         // completion dropdown is recomputed from the new text in one place for all of them.
         self.refresh_slash_menu();
         self.draw();
+    }
+
+    /// Set the composer's permission-mode indicator and redraw (**T-40**). The interactive key
+    /// reader calls this when `shift+tab` cycles the mode, so the badge always names the mode
+    /// actually in force — the key is wired to the engine, not a label with no effect (#145/T-50).
+    pub fn set_permission_mode(&self, label: impl Into<String>) {
+        *self.perm_mode.lock().unwrap() = label.into();
+        self.draw();
+    }
+
+    /// The composer's current permission-mode label (**T-40**) — the value drawn in the indicator.
+    #[must_use]
+    pub fn permission_mode(&self) -> String {
+        self.perm_mode.lock().unwrap().clone()
     }
 
     /// Recompute the completion dropdown from the composer (#213, T-52/53/54): a unified engine
@@ -920,6 +939,29 @@ impl<B: Backend> TuiUi<B> {
                 c_spans.push(Line::from(vec![lead, Span::raw(l.to_string())]));
             }
             f.render_widget(Paragraph::new(c_spans), chunks[3]);
+            // T-40: the permission-mode indicator, right-aligned on the composer's FIRST row — the
+            // "composer's indicator" the row names. Drawn only when the first composer line leaves
+            // it room, so it can never clobber the text the user is typing. The label names the
+            // mode actually in force (shift+tab is wired to the engine), never a decorative string.
+            let mode = self.perm_mode.lock().unwrap().clone();
+            let badge = format!(" {mode} ");
+            let first_line = c_lines.first().map_or(0, |l| l.chars().count()) as u16;
+            let badge_w = badge.chars().count() as u16;
+            if chunks[3].width > badge_w + first_line + 4 {
+                let badge_area = Rect {
+                    x: chunks[3].x + chunks[3].width - badge_w,
+                    y: chunks[3].y,
+                    width: badge_w,
+                    height: 1,
+                };
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        badge,
+                        Style::default().fg(theme.resolve(Token::StatusText)),
+                    )),
+                    badge_area,
+                );
+            }
             f.render_widget(Paragraph::new(rule), chunks[4]);
             // #213 (T-53): the completion dropdown, drawn as a small overlay at the bottom of the
             // transcript pane — directly above the composer. A list, not a box: no side borders.

@@ -432,10 +432,21 @@ pub async fn run_interactive(
         skip_permissions,
         allowed_tools,
     ));
-    let engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
+    // T-40: the session's LIVE permission mode, shared between the permission engine (read on
+    // every `evaluate`) and the key reader (`shift+tab` flips it). The initial value reflects
+    // `--permission-mode bypassPermissions`. The gated engine is OUTERMOST so a bypass short-circuits
+    // to allow-all BEFORE any ask escalation — the most permissive mode never prompts.
+    let bypass = Arc::new(std::sync::atomic::AtomicBool::new(
+        permission_mode == Some("bypassPermissions"),
+    ));
+    let ui_engine: Arc<dyn PermissionEngine> = Arc::new(UiEngine {
         inner: policy,
         asks: ask_tx,
     });
+    let engine: Arc<dyn PermissionEngine> = Arc::new(crate::turn::ModeGatedEngine::new(
+        Arc::clone(&bypass),
+        ui_engine,
+    ));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
@@ -624,9 +635,15 @@ pub async fn run_interactive(
     let scroll_ui = Arc::clone(&ui);
     let menu_ui = Arc::clone(&ui);
     let modal_ui = Arc::clone(&ui);
+    let mode_ui = Arc::clone(&ui);
+    // T-40: paint the initial indicator so the mode in force is visible before the first cycle.
+    ui.set_permission_mode(
+        jack_tui::PermMode::from_bypass(bypass.load(std::sync::atomic::Ordering::Relaxed)).label(),
+    );
     spawn_key_reader(
         tx,
         Arc::clone(&turn_active),
+        Arc::clone(&bypass),
         move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
         move |cmd| scroll_ui.scroll(cmd),
@@ -704,6 +721,8 @@ pub async fn run_interactive(
             }
             ModalRoute::NotOpen
         },
+        // T-40: the mode cycle reaches the renderer's indicator, so the badge follows the key.
+        move |label| mode_ui.set_permission_mode(label),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -1398,20 +1417,23 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D>(
+fn spawn_key_reader<F, M, S, K, D, O>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
+    bypass: Arc<std::sync::atomic::AtomicBool>,
     on_edit: F,
     on_mouse: M,
     on_scroll: S,
     on_menu: K,
     on_modal: D,
+    on_mode: O,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
     S: Fn(ScrollCmd) + Send + 'static,
     K: Fn(MenuKey) -> Option<String> + Send + 'static,
     D: Fn(crossterm::event::KeyCode, crossterm::event::KeyModifiers) -> ModalRoute + Send + 'static,
+    O: Fn(&'static str) + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::time::Instant;
@@ -1539,6 +1561,14 @@ fn spawn_key_reader<F, M, S, K, D>(
                                 }
                             }
                         }
+                        // T-40: `shift+tab` cycles the session's permission mode. The flag reaches
+                        // the engine (bypass ⇒ allow-all) AND the renderer's indicator, so the badge
+                        // names the mode actually in force — never a key that only relabels a mode.
+                        Some(Key::ShiftTab) => {
+                            let now = !bypass.load(std::sync::atomic::Ordering::Relaxed);
+                            bypass.store(now, std::sync::atomic::Ordering::Relaxed);
+                            on_mode(jack_tui::PermMode::from_bypass(now).label());
+                        }
                         Some(Key::CtrlC) => {
                             let now = std::time::Instant::now();
                             let is_double = last_ctrl_c
@@ -1580,9 +1610,10 @@ fn spawn_key_reader<F, M, S, K, D>(
                                 echo(&composer);
                             }
                         }
-                        // Mapped keys that are not composer bindings (ShiftTab, the dialog's
-                        // Ctrl-E, the onboarding Ctrl-T) do nothing in the composer.
-                        Some(Key::ShiftTab | Key::CtrlT | Key::CtrlE) => {}
+                        // Mapped keys that are not composer bindings (the dialog's Ctrl-E, the
+                        // onboarding Ctrl-T) do nothing in the composer. `ShiftTab` is NOT here —
+                        // it now cycles the permission mode (T-40, arm above).
+                        Some(Key::CtrlT | Key::CtrlE) => {}
                         // Not a mapped key: ordinary text, editing, and keyboard scrollback.
                         None => match key.code {
                             // Caret motions (T-10). `Home`/`End` move the caret while editing, but
