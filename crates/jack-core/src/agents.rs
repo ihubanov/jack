@@ -33,6 +33,7 @@ use serde_json::Value;
 use crate::agent::{
     Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutput, ToolRunner, SPAWNED_MARKER,
 };
+use crate::hooks::SubagentHookSeam;
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -166,6 +167,19 @@ impl PermissionMode {
             "plan" => Self::Plan,
             _ => return None,
         })
+    }
+
+    /// The observed wire spelling — the inverse of [`Self::parse`], used when a hook payload
+    /// carries the child's resolved mode (`SubagentStop`, fixture `hooks/subagent-start.json`).
+    #[must_use]
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::AcceptEdits => "acceptEdits",
+            Self::BypassPermissions => "bypassPermissions",
+            Self::Default => "default",
+            Self::DontAsk => "dontAsk",
+            Self::Plan => "plan",
+        }
     }
 }
 
@@ -996,6 +1010,17 @@ fn optional_string(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_owned)
 }
 
+/// The built-in a spawn falls back to when the spec omits `subagent_type` (`Agent`'s documented
+/// default). Used only to name the child in a hook payload.
+const DEFAULT_SUBAGENT_TYPE: &str = "general-purpose";
+
+/// The `agent_type` a subagent hook payload carries (observed field, `hooks/subagent-start.json`).
+fn agent_type_of(spec: &SubagentSpec) -> &str {
+    spec.subagent_type
+        .as_deref()
+        .unwrap_or(DEFAULT_SUBAGENT_TYPE)
+}
+
 /// Runs a subagent for a [`SubagentSpec`] and returns its report as a tool result.
 #[async_trait]
 pub trait SubagentSpawner: Send + Sync {
@@ -1052,6 +1077,11 @@ pub struct BackgroundJob {
     pub prompt: String,
     /// Where the child's terminal report is deposited (attributed to [`Self::handle`]).
     pub channel: NotificationChannel,
+    /// The lifecycle-hook seam, carried so `SubagentStop` fires where the child actually **joins**
+    /// (the dispatcher's completion), not where it was dispatched (#174 / umbrella #256).
+    pub hooks: Option<SubagentHookSeam>,
+    /// The child's `agent_type`, carried for the same reason: `SubagentStop` names it.
+    pub agent_type: String,
 }
 
 /// The real [`SubagentSpawner`]: build a child agent and run it to completion.
@@ -1064,6 +1094,9 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     dispatcher: Option<Arc<dyn BackgroundDispatcher>>,
     channel: Option<NotificationChannel>,
     report_fold: ReportFold,
+    /// The lifecycle-hook seam (#174 / umbrella #256). `None` fires nothing — the honest state
+    /// for a runner built without session context (tests, embedders).
+    hooks: Option<SubagentHookSeam>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -1075,7 +1108,19 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             dispatcher: None,
             channel: None,
             report_fold: ReportFold::default(),
+            hooks: None,
         }
+    }
+
+    /// Arm the lifecycle-hook seam: fire `SubagentStart` before the child runs and `SubagentStop`
+    /// when it joins (#174 / umbrella #256).
+    ///
+    /// The seam is fired **at the child boundary** — in `spawn`, immediately around `child.run`,
+    /// and in the background completion path — never derived from the lead's stream.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: SubagentHookSeam) -> Self {
+        self.hooks = Some(hooks);
+        self
     }
 
     /// Enable background spawns. `dispatch` runs a `run_in_background` child off the lead's turn;
@@ -1106,6 +1151,11 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         if spec.run_in_background {
             return self.spawn_background(spec);
         }
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let agent_type = agent_type_of(&spec);
+        if let Some(hooks) = &self.hooks {
+            hooks.start(&agent_id, agent_type);
+        }
         let child = self.factory.build(&spec);
         // The child's own context: a single user message carrying the task prompt, no
         // parent history.
@@ -1115,7 +1165,20 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 text: spec.prompt.clone(),
             }],
         }];
-        match child.run(messages).await {
+        let run = child.run(messages).await;
+        let last_message = match &run {
+            Ok(result) => final_report(&result.messages),
+            Err(err) => subagent_error(err),
+        };
+        if let Some(hooks) = &self.hooks {
+            hooks.stop(
+                &agent_id,
+                agent_type,
+                spec.mode.map(PermissionMode::wire),
+                &last_message,
+            );
+        }
+        match run {
             Ok(result) => ToolOutput {
                 // Folded, not forwarded: the lead receives a bounded summary of the child's report,
                 // never its output at original length (#180 lead-voice ruling, `ReportFold`).
@@ -1152,12 +1215,19 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             };
         };
         let handle = SpawnHandle::new(uuid::Uuid::new_v4().to_string(), spec.description.clone());
+        // The spawn identity `SubagentStart` and the eventual `SubagentStop` share
+        // (observed, `hooks/subagent-start.json`).
+        if let Some(hooks) = &self.hooks {
+            hooks.start(&handle.id, agent_type_of(&spec));
+        }
         let child = self.factory.build(&spec);
         dispatcher.dispatch(BackgroundJob {
             handle: handle.clone(),
             child,
             prompt: spec.prompt.clone(),
             channel: channel.clone(),
+            hooks: self.hooks.clone(),
+            agent_type: agent_type_of(&spec).to_owned(),
         });
         ToolOutput {
             content: format!(
@@ -1476,6 +1546,86 @@ mod tests {
             Value::Array(items) => Value::Array(items.iter().map(strip_descriptions).collect()),
             other => other.clone(),
         }
+    }
+
+    /// A sink that records every fired event synchronously.
+    ///
+    /// This is the instrument for the #174 acceptance: the assertion is made **at the child
+    /// boundary** by recording what `SubagentRunner::spawn` emits, not by scraping the lead's
+    /// rendered stream (umbrella #256, slice-1 acceptance).
+    #[derive(Default)]
+    struct RecordingEmitter(std::sync::Mutex<Vec<(String, Value)>>);
+
+    impl crate::hooks::HookEmitter for RecordingEmitter {
+        fn emit(&self, event: &str, payload: &Value) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.to_owned(), payload.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_pair_fires_at_the_child_seam_with_the_observed_shape() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("SUBOK")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock().unwrap().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let sink = Arc::new(RecordingEmitter::default());
+        let seam = SubagentHookSeam::new(
+            sink.clone(),
+            "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab",
+            "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl",
+            "/tmp/jsub/cwd",
+        );
+        let runner = SubagentRunner::new(factory).with_hooks(seam);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "probe",
+            "prompt": "Reply with exactly: SUBOK",
+            "subagent_type": "general-purpose",
+            "mode": "bypassPermissions",
+        }))
+        .unwrap();
+
+        let _ = runner.spawn(spec).await;
+
+        let fired = sink.0.lock().unwrap().clone();
+        assert_eq!(fired.len(), 2, "exactly the pair fires: {fired:?}");
+        let (event, start) = &fired[0];
+        let (stop_event, stop) = &fired[1];
+        assert_eq!(event, "SubagentStart");
+        assert_eq!(stop_event, "SubagentStop");
+
+        // The common four, then the observed SubagentStart extras.
+        for payload in [start, stop] {
+            assert_eq!(
+                payload["session_id"],
+                "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab"
+            );
+            assert_eq!(
+                payload["transcript_path"],
+                "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl"
+            );
+            assert_eq!(payload["cwd"], "/tmp/jsub/cwd");
+            assert_eq!(payload["agent_type"], "general-purpose");
+            assert!(payload["agent_id"].is_string(), "agent_id is a string");
+        }
+        assert_eq!(start["hook_event_name"], "SubagentStart");
+        // SubagentStart carries NO permission_mode (observed, `hooks/subagent-start.json`).
+        assert!(start.get("permission_mode").is_none());
+
+        assert_eq!(stop["hook_event_name"], "SubagentStop");
+        assert_eq!(
+            stop["agent_id"], start["agent_id"],
+            "one id across the pair"
+        );
+        assert_eq!(stop["permission_mode"], "bypassPermissions");
+        assert_eq!(stop["stop_hook_active"], false);
+        assert_eq!(stop["last_assistant_message"], "SUBOK");
     }
 
     #[tokio::test]

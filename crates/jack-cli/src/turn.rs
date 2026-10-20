@@ -690,6 +690,13 @@ async fn prepare(
         // carries the same §2.11 text the lead does — no empty block is passed here.
         facts.clone(),
         channel.clone(),
+        // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
+        // cwd, so a real `Agent` spawn fires `SubagentStart`/`SubagentStop` — not just the unit test.
+        Some(jack_core::hooks::open_session_seam(
+            &config_home,
+            &cwd,
+            &plan.id,
+        )),
         Box::new(runner),
     );
     let agent = Agent::new(

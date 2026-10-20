@@ -100,6 +100,11 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 Ok(result) => (crate::turn::final_text(&result.messages), false),
                 Err(err) => (format!("background subagent failed: {err}"), true),
             };
+            // #174 / umbrella #256: `SubagentStop` fires at the JOIN — here, where the background
+            // child actually completed — not where it was dispatched. Emission is fire-and-forget.
+            if let Some(hooks) = &job.hooks {
+                hooks.stop(&job.handle.id, &job.agent_type, None, &report);
+            }
             job.channel.notify(CompletionNotification {
                 handle: job.handle,
                 report,
@@ -226,6 +231,10 @@ pub fn agent_tool_runner(
     trust: WorkspaceTrust,
     facts: jack_core::prompt::Facts,
     channel: NotificationChannel,
+    // #174 / umbrella #256: the armed lifecycle seam. `None` fires nothing — but the real binary
+    // always arms it, because a seam that is never constructed is the same dead code this issue
+    // exists to remove.
+    hooks: Option<jack_core::hooks::SubagentHookSeam>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
     let factory = ChildFactory {
@@ -238,7 +247,10 @@ pub fn agent_tool_runner(
         facts,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
-    let spawner = SubagentRunner::new(factory).with_background(Arc::new(dispatcher), channel);
+    let mut spawner = SubagentRunner::new(factory).with_background(Arc::new(dispatcher), channel);
+    if let Some(hooks) = hooks {
+        spawner = spawner.with_hooks(hooks);
+    }
     Box::new(AgentToolRunner::new(spawner, inner))
 }
 
@@ -410,5 +422,79 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A sink that records every fired hook event synchronously.
+    #[derive(Default)]
+    struct RecordingEmitter(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+
+    impl jack_core::hooks::HookEmitter for RecordingEmitter {
+        fn emit(&self, event: &str, payload: &serde_json::Value) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((event.to_owned(), payload.clone()));
+        }
+    }
+
+    /// #174 umbrella: the **background** half of the pair. `SubagentStop` fires at the real JOIN —
+    /// inside `RuntimeDispatcher::dispatch`, once `child.run` has returned — not at the dispatch
+    /// site. The foreground test (`jack-core/agents.rs`) cannot reach this: its `StubDispatcher`
+    /// queues the job and never runs the child, so the stop branch would go unasserted.
+    #[tokio::test]
+    async fn runtime_dispatcher_fires_subagent_stop_at_the_background_join() {
+        let sink = Arc::new(RecordingEmitter::default());
+        let seam = jack_core::hooks::SubagentHookSeam::new(
+            sink.clone(),
+            "0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab",
+            "/tmp/jsub/cfg/projects/-tmp-jsub-cwd/0f8a6c2e-1b3d-4a5e-9c7f-1234567890ab.jsonl",
+            "/tmp/jsub/cwd",
+        );
+        let channel = NotificationChannel::new();
+        let child = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+                Event::TextDelta {
+                    text: "BGOK".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])),
+            AgentConfig::default(),
+        );
+        RuntimeDispatcher::new(tokio::runtime::Handle::current()).dispatch(BackgroundJob {
+            handle: jack_core::SpawnHandle::new("bg-agent-id", "probe"),
+            child,
+            prompt: "Reply with exactly: BGOK".into(),
+            channel: channel.clone(),
+            hooks: Some(seam),
+            agent_type: "general-purpose".into(),
+        });
+
+        // The join is asynchronous. The dispatcher fires `SubagentStop` and *then* deposits the
+        // report, so an observed report means the hook has already run.
+        for _ in 0..10_000 {
+            if !channel.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!channel.is_empty(), "the background child never completed");
+
+        let fired = sink.0.lock().unwrap().clone();
+        assert_eq!(
+            fired.len(),
+            1,
+            "exactly the stop half fires here (start fired at spawn): {fired:?}"
+        );
+        let (event, payload) = &fired[0];
+        assert_eq!(event, "SubagentStop");
+        assert_eq!(payload["hook_event_name"], "SubagentStop");
+        // The id is the spawn handle's, shared with the `SubagentStart` fired at dispatch time.
+        assert_eq!(payload["agent_id"], "bg-agent-id");
+        assert_eq!(payload["agent_type"], "general-purpose");
+        assert_eq!(payload["last_assistant_message"], "BGOK");
+        // The background dispatcher carries no resolved mode, so the field is omitted, not faked.
+        assert!(payload.get("permission_mode").is_none());
     }
 }
