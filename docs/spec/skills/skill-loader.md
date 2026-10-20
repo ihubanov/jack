@@ -125,7 +125,7 @@ a valid stub — you must author the substance"):
 `--global` writes into `~/.claude-local/` instead of the project. The skill also asserts a layout
 rule — *"NEVER write them under `.claude/`"* (the observed CLI ignores that directory).
 
-### 6.2 Placement — **proposed, AWAITING the architect/operator**
+### 6.2 Placement — **architect-ruled: nice-to-have** (2026-10-20)
 
 `scaffold` is **claude-local-config-bound**: every path it writes, the `/agents` surface it names,
 the branding in its description, and its companion `scaffold.sh` are claude-local's. Unlike
@@ -133,8 +133,10 @@ the branding in its description, and its companion `scaffold.sh` are claude-loca
 `scaffold` in Jack needs **two things it lacks today**: (a) a **companion-file mechanism** in the
 `bundled` layer, and (b) a **re-authored `scaffold.sh`** writing Jack's own paths. It is a
 **convenience** authoring helper, not a surface backing a subsystem — the same character as the
-**nice-to-have** `takeover`/`herdr-browser`. **Proposed: nice-to-have**, promotable to *ship* only if
-the operator wants the authoring convenience (all four target kinds exist in Jack).
+**nice-to-have** `takeover`/`herdr-browser`. **Ruling (jack-architect, 2026-10-20): nice-to-have** —
+not ship, not missing; the blocker is the companion-file mechanism, not the content. The operator
+**ship-option** is a separate, still-open call: promotable to *ship* only if the operator wants the
+authoring convenience (all four target kinds exist in Jack).
 
 ### 6.3 Not established
 
