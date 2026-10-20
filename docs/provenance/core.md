@@ -398,6 +398,20 @@ surface sweep (§6). Every row is an **execution** of the pinned reference entry
 | 2026-10-20 | `plugin marketplace list` renders `Configured marketplaces:` then `  ❯ <name>` / `    Source: Directory (<stored path>)` — the path printed is the config's **stored** string, not a re-resolved one; `plugin list` renders `Installed plugins:` / `name@marketplace` / `Version` / `Scope` / `Status: ✔ enabled`. Both need a configured marketplace/plugin (empty config prints one-line `No … configured`). | added a directory marketplace + installed its plugin, then ran both list commands | §#172 | `core/cli-subcommands-runtime.json` (`plugin-list`, `plugin-marketplace-list`) |
 | 2026-10-20 | The running bundle reports `1.0.0-local (Claude Code)` — **no build stamp** (rebuilt 2026-10-20), so the running commit is not confirmable from the binary; the fixture names `reference.lock`'s pin and records the caveat. | `node dist/cli.mjs --version` | §5 | `core/cli-subcommands-runtime.json` (`pin_caveat`) |
 
+# Provenance — core — #252 queued user input surfaces mid-turn at the next tool round
+
+Observation-backed provenance for the queued-user-prompt peek, carried from the operator's
+claude-local ledger (row in #228). The behaviour below is the pinned reference's, re-stated from
+the #252 brief (queued 23:54:37Z, model reacted 23:55:50Z mid-turn, 2026-10-19) — **no reference
+source was read**. Jack's column is the implementation in this MR.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-19 | A mid-turn **peek** of queued user prompts did **not** fire for prompts typed/pasted into a busy REPL: the per-turn dedupe keyed on the submit's `uuid` alone, so a prompt with **no uuid** matched nothing and was skipped — a top-priority brief sat unseen for ~2h20m inside a 5h turn. | #252 brief; ledger row in #228 | — | — |
+| 2026-10-19 | **Reference fix:** key the peek on the `uuid` when present, **else on the prompt text** (`peekKey`). **Non-destructive** — the prompt stays queued and still receives its own turn. Verified against the running reference: queued 23:54:37Z, model reacted 23:55:50Z mid-turn. | #252 brief; ledger row in #228 | — | — |
+| 2026-10-20 | **jack-core implements the peek (#252):** `PromptQueue` (a `Vec<QueuedPrompt>` behind `Arc<Mutex<_>>`, shape-matched to `NotificationChannel`) is armed via `Agent::with_queued_prompts`. At the **top of every tool round** — the same seam as `fold_background_reports` — `Agent::peek_queued_prompts` folds any prompt not yet surfaced into the lead-visible context, keyed `uuid`-else-**text** (so a no-id brief surfaces and never double-surfaces within a run). The peek is **non-destructive**: `PromptQueue::peek` clones, it does not drain, so the prompt still gets its own turn. | `crates/jack-core` unit test `a_queued_no_uuid_prompt_surfaces_once_and_is_not_lost` (drives the loop with a no-uuid prompt across two tool rounds: asserts it is carried on the first request, appears **exactly once** in the committed transcript, and is **still queued** afterwards) | — | `crates/jack-core/src/agent.rs` |
+| 2026-10-20 | **jack-cli wires the queue (#252):** the interactive loop no longer **ignores** a `Submit` arriving mid-turn (the old `Some(_) => {}`); it deposits the text on the shared `PromptQueue`. The turn thread peeks it (above) so it reaches the model mid-turn, and the outer loop's `take_one` drains the oldest queued prompt after the turn settles to give it **its own turn**. | Realization of the brief above; `crates/jack-cli/src/interactive.rs` | — | `crates/jack-cli/src/interactive.rs` |
+
 # Provenance — core — #253 a resumed lead is told its in-process teammates ended
 
 Observation-backed provenance for the resume-time `teams-ended` note, carried from the operator's

@@ -554,6 +554,10 @@ pub async fn run_interactive(
     // report lands) and the lead (drained at the top of each turn). The interactive loop reuses one
     // `Agent` across turns, so a background report folds in on the next prompt.
     let channel = NotificationChannel::new();
+    // #252: the queued-user-prompt channel, shared by the turn (which peeks it at every tool round,
+    // non-destructively) and this loop (which deposits a prompt typed mid-turn and, once the turn
+    // settles, drains it to give it its own turn).
+    let queued_prompts = jack_core::PromptQueue::new();
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -582,6 +586,7 @@ pub async fn run_interactive(
         )
         .with_tools(tools, runner)
         .with_background_reports(channel)
+        .with_queued_prompts(queued_prompts.clone())
         // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
         // the fold recalls what this session has written (#235). Fail-open until memory exists.
         .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
@@ -772,7 +777,18 @@ pub async fn run_interactive(
     // #247: the checkpoint list backing an OPEN /rewind picker, if any. Set when the picker is
     // rendered; consumed when the key reader resolves it (`RewindResolved`).
     let mut rewind_open: Option<Vec<Checkpoint>> = None;
-    while let Some(event) = rx.recv().await {
+    loop {
+        // #252: a prompt typed while a turn was running was deposited on `queued_prompts` (below)
+        // rather than dropped. Once the turn settles, give the OLDEST such prompt its own turn
+        // before blocking on new input — the peek that already surfaced it was non-destructive.
+        let event = if let Some(queued) = queued_prompts.take_one() {
+            InputEvent::Submit { text: queued.text }
+        } else {
+            match rx.recv().await {
+                Some(event) => event,
+                None => break,
+            }
+        };
         match event {
             InputEvent::Submit { text } => {
                 if text.trim().is_empty() {
@@ -1002,7 +1018,15 @@ pub async fn run_interactive(
                                     let _ = reply.send(decision);
                                 }
                             }
-                            // Other input while a turn runs is ignored (no queueing yet).
+                            // #252: a prompt submitted while the turn runs is QUEUED, not ignored.
+                            // The running turn peeks it at its next tool round (so it reaches the
+                            // model mid-turn), and it survives the peek to get its own turn once
+                            // this one settles (the outer loop's `take_one`).
+                            Some(InputEvent::Submit { text }) => {
+                                if !text.trim().is_empty() {
+                                    queued_prompts.enqueue(jack_core::QueuedPrompt::new(text));
+                                }
+                            }
                             Some(_) => {}
                         },
                     }
