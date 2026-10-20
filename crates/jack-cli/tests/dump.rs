@@ -269,3 +269,27 @@ fn dump_system_prompt_replace_replaces_rather_than_appends() {
         "`--system-prompt` REPLACES the prompt; the assembled section must be gone:\n{stdout}"
     );
 }
+
+#[test]
+fn dump_system_prompt_carries_the_environment_section_to_the_lead() {
+    // #230 P-13 (lead half): `# Environment` must reach the **lead** model, not just the sub-agent
+    // trailer (`spawned_child_prompt_carries_the_leads_environment_trailer` pins the child seam).
+    // `--dump-system-prompt` composes through the SAME `session_facts::compose` the live turn and
+    // the TUI use, so this asserts the shipped binary's lead surface — the wire-level evidence the
+    // register flagged as execution-only. A regression that drops the section here is a red test.
+    let s = Scratch::new("system-prompt");
+    let (code, stdout, stderr) = s.jack(&["--dump-system-prompt", "--model", "jack-test"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    assert!(
+        stdout.contains("# Environment"),
+        "the lead's system prompt is missing the `# Environment` section:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(" - Primary working directory: "),
+        "the `# Environment` section is missing the working-directory line:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(" - You are powered by the model named jack-test."),
+        "the `# Environment` section is missing the model-identity line:\n{stdout}"
+    );
+}
