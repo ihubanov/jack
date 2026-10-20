@@ -588,8 +588,10 @@ async fn prepare(
     let mut tools: Vec<ToolDefinition> = crate::surface::advertised_tool_definitions(&set);
     // #255: the launch's permission mode is the behavioural control — resolved from
     // `--permission-mode` (reconciled with `--no-guardrails`) and carried into the engine.
-    let engine: Arc<dyn PermissionEngine> =
-        Arc::new(engine_from_env(resolve_mode(permission_mode, skip_permissions), allowed_tools));
+    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(
+        resolve_mode(permission_mode, skip_permissions),
+        allowed_tools,
+    ));
     let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
     let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
@@ -1295,7 +1297,10 @@ pub(crate) fn engine_from_env(mode: PermissionMode, allowed_tools: &[String]) ->
 /// engine inside [`engine_from_env`]). Otherwise the `--permission-mode` string decides, with any
 /// absent/unparseable value defaulting to [`PermissionMode::Default`]. (`main` validates the
 /// string against the five accepted spellings, so `parse` only fails on `None`.)
-pub(crate) fn resolve_mode(permission_mode: Option<&str>, skip_permissions: bool) -> PermissionMode {
+pub(crate) fn resolve_mode(
+    permission_mode: Option<&str>,
+    skip_permissions: bool,
+) -> PermissionMode {
     if skip_permissions {
         return PermissionMode::BypassPermissions;
     }
@@ -1696,10 +1701,7 @@ mod engine_tests {
     #[test]
     fn resolve_mode_reconciles_flag_and_value() {
         assert_eq!(resolve_mode(None, false), PermissionMode::Default);
-        assert_eq!(
-            resolve_mode(Some("plan"), false),
-            PermissionMode::Plan
-        );
+        assert_eq!(resolve_mode(Some("plan"), false), PermissionMode::Plan);
         assert_eq!(
             resolve_mode(Some("bypassPermissions"), false),
             PermissionMode::BypassPermissions
