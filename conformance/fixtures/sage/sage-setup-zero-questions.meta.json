@@ -1,0 +1,11 @@
+{
+  "name": "sage-setup-zero-questions",
+  "kind": "cli",
+  "status": "pending",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (Jack design — #148 §5)",
+  "spec": "docs/spec/sage/sage-setup.md §5",
+  "payload": "first-run-session-log.txt",
+  "notes": "§5 assertion 1. The observed reference first run (payload: the full launcher stderr of a fresh-HOME run) completes with exit 0, stdout JSON `result:\"ok\"`, and NO stdin read — the reference asks nothing. §5 grades JACK's first run against the same bar: `jack` alone, question count asserted ZERO. Jack has no first-run brain (the behavior is the #147 bundle), so the Jack-side count is unmeasured; the case cannot be activated until #147 lands.",
+  "reason": "Jack has no first-run brain yet. §5 assertion 1 (zero questions) needs the first-run setup #147 owes — Jack starts its OWN node under its OWN data root, mints this session's identity, and prints one where-it-lives line, all with no input beyond `jack`. That bundle is jack-core, in progress. Until it lands the case is tracked here (listed and counted by the runner, never dropped) rather than asserting a false PASS or leaving the §5 gate as prose. Activation flips it from counted to verified."
+}

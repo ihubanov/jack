@@ -4,9 +4,11 @@ Evidence for issue **#148** (`docs/spec/sage/sage-first-run-observed.md`) — th
 SAGE setup and governance (the design half is `docs/spec/sage/sage-setup.md`). Every file is a
 capture from a **controlled run** of the running oracle (`claude-local`), not from its source.
 
-These are **opaque payloads** (no `*.meta.json`): the oracle's SAGE setup has no replay driver yet,
-so the case is recorded as evidence, matching `fixtures/beast/`. When Jack reproduces the behavior a
-manifest can be added.
+The four payloads below are **opaque captures** (no `*.meta.json`): the oracle's SAGE setup has no
+replay driver yet, so they are recorded as evidence, matching `fixtures/beast/`. The **design** half
+(`docs/spec/sage/sage-setup.md` §5 — "the gate") additionally carries **tracked `pending`
+manifests** (see below): §5 is Jack's own design, not reference behavior, so its assertions are
+pinned as cases the runner lists and counts today and activates when Jack's own brain lands.
 
 | File | What it is |
 |---|---|
@@ -14,6 +16,23 @@ manifest can be added.
 | `first-run-session-log.txt` | The full launcher stderr — banner + the `[recipe-wire]` recall lines (domains + counts) |
 | `distinct-identity-worker-1.md` | The `beast-sage-worker-1` agent definition the setup wrote — its own `SAGE_IDENTITY_PATH` (`team/worker-1.key`) and `w1sage` connection |
 | `sage-data-root.txt` | The `~/.sage-beast/` data-root layout (identities, node markers, `team/worker-*.key`) |
+
+## The §5 gate — tracked cases (pending)
+
+`docs/spec/sage/sage-setup.md` §5 names **four** assertions and titles them "measured, not
+described". Each is pinned as one `pending` case (source `jack-internal`: the gate is Jack's design,
+not a reference replay, so it cannot be graded against the oracle's bytes). Every case names the
+same **activation dependency: #147** (jack-core, in progress) — Jack has no first-run brain yet, so
+none is replayable against the built binary. They are listed and counted by the runner today, never
+dropped, and flip from counted to verified as #147 (and the onboarding slice after it) land — not by
+asserting a false PASS.
+
+| Case manifest | §5 assertion |
+|---|---|
+| `sage-setup-zero-questions.meta.json` | zero questions — a fresh state reaches a working brain with no input beyond `jack` (payload: `first-run-session-log.txt`, the observed no-prompt reference run) |
+| `sage-setup-later-agent-joins.meta.json` | later agent joins — a second agent added afterwards is addressable without re-running setup (no reference observation exists — provenance "Not observed") |
+| `sage-setup-wipe-empties.meta.json` | wipe empties — a recall returns nothing where it previously returned something (no reference observation — wipe never exercised) |
+| `sage-setup-distinct-identities.meta.json` | distinct identities — each agent's key path differs, asserted directly (payload: `distinct-identity-worker-1.md`, `sage-data-root.txt`) |
 
 ## Reproduction
 

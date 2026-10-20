@@ -1,0 +1,10 @@
+{
+  "name": "sage-setup-later-agent-joins",
+  "kind": "cli",
+  "status": "pending",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (Jack design — #148 §5)",
+  "spec": "docs/spec/sage/sage-setup.md §5",
+  "notes": "§5 assertion 2. There is NO reference observation to replay: the #148 provenance records a later agent 'spawned + registered end-to-end' under 'Not observed' (definitions are written, but no worker was ever spawned and no new agents/ record appeared). So this case has no captured payload — it is the Jack-side contract only: a second agent added afterwards is addressable by the first WITHOUT re-running setup (§3: one command, or automatically on first start with a line saying it happened; no manual key copying, no config edit).",
+  "reason": "Jack has no brain yet and no onboarding flow. §5 assertion 2 (later agent joins) needs both the bundled brain (#147, jack-core, in progress) — a second agent can only join a brain that exists — and the §3 onboarding command that mints + registers the new agent into that brain. Neither is implemented, and no reference capture exists to replay, so the case is tracked here as a pending Jack-design contract rather than fabricating a PASS. Owed by #147 (brain) plus the onboarding slice that follows it."
+}
