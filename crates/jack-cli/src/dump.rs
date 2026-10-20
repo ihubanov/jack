@@ -772,6 +772,7 @@ pub fn agent_roster() -> ExitCode {
         if group.is_empty() {
             continue;
         }
+
         println!();
         println!("{heading}");
         for (name, model) in group {
