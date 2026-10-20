@@ -65,6 +65,10 @@ pub use status::{effort_status_token, header_line};
 pub use stream_batch::coalesce_stream_events;
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 pub use theme::{Rgb, Theme, Token};
+// The ratatui backend bound `TuiUi<B>` is generic over, re-exported so a downstream driver
+// (jack-cli's interactive loop) can name it without taking its own ratatui dependency.
+#[cfg(feature = "tui")]
+pub use ratatui::backend::Backend;
 #[cfg(feature = "tui")]
 pub use tui::{MenuKey, MouseHint, ScrollCmd, TuiUi};
 

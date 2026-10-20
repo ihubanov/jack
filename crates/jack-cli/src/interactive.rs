@@ -45,8 +45,8 @@ use jack_perm::{Decision, PermissionContext, PermissionEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{
-    Checkpoint, InputEvent, Key, MenuKey, MouseHint, PermissionDecision, RewindChoice, ScrollCmd,
-    StopReason, TuiUi, Ui, UiEvent,
+    Backend, Checkpoint, InputEvent, Key, MenuKey, MouseHint, PermissionDecision, RewindChoice,
+    ScrollCmd, StopReason, TuiUi, Ui, UiEvent,
 };
 use serde_json::Value;
 
@@ -1833,7 +1833,7 @@ fn checkpoint_of(h: &jack_tools::SessionHistory, turn: u64) -> Checkpoint {
 
 /// Restore the working tree to `turn` and report the outcome (#232/#247), as a notice (one row per
 /// event — the renderer welds an embedded `\n`, so each line is its own emit).
-async fn rewind_restore(ui: &TuiUi, h: &jack_tools::SessionHistory, turn: u64) {
+async fn rewind_restore<B: Backend + Send>(ui: &TuiUi<B>, h: &jack_tools::SessionHistory, turn: u64) {
     match h.restore(turn) {
         Ok(report) => {
             ui.emit(UiEvent::Notice {
@@ -1863,8 +1863,8 @@ async fn rewind_restore(ui: &TuiUi, h: &jack_tools::SessionHistory, turn: u64) {
 /// top, the key reader routes keys into the overlay, and the resolved [`RewindChoice`] arrives as an
 /// [`InputEvent::RewindResolved`] handled in the outer match. `h.restore` writes the **working tree**
 /// (rewrites tracked files, deletes ones created later); the code half is jack-tools'.
-async fn rewind_begin(
-    ui: &TuiUi,
+async fn rewind_begin<B: Backend + Send>(
+    ui: &TuiUi<B>,
     history: Option<&Arc<jack_tools::SessionHistory>>,
     cmd: &str,
     open: &mut Option<Vec<Checkpoint>>,
@@ -1914,7 +1914,7 @@ async fn rewind_begin(
 
 /// Emit one `/rewind` info line (one `Notice` per line — the renderer welds an embedded `\n` into a
 /// single row, so multi-line output must go out as separate notices).
-async fn rewind_notice(ui: &TuiUi, message: &str) {
+async fn rewind_notice<B: Backend + Send>(ui: &TuiUi<B>, message: &str) {
     ui.emit(UiEvent::Notice {
         level: jack_tui::NoticeLevel::Info,
         message: message.to_string(),
