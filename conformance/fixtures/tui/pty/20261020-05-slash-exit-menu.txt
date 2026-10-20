@@ -1,0 +1,40 @@
+ ▐▛███▜▌   Claude Code v1.0.0-local+ge737d8bf8.20261020                                                                 
+▝▜█████▛▘  nvidia/DeepSeek-V4.1-Flash-NVFP4 · Local model                                                               
+  ▘▘ ▝▝    <repo>                                                               
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ /exit                                                                                                                 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  /exit                                           Exit the REPL                                                         
+  /jack-dev:next                                  (jack-dev) Claim the next ready issue for this session and begin.     
+  /context                                        Visualize current context usage as a colored grid                     
+  /pfsense-edit                                   Safely modify pfSense config.xml (firewall rules, gateways, aliases…  
+  /unifi-udm-edit                                 Safely read and modify UniFi configuration on a UDM-Pro over SSH + …  
+  /peers                                          Talk to the user's other Claude Code sessions: list them, message o…  
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        

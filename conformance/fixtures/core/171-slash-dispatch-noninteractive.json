@@ -1,0 +1,13 @@
+{
+  "what": "Non-interactive dispatch of the four S9 slash names (#171) — observed `-p` results",
+  "reference": "1.0.0-local+ge737d8bf8.20261020 (dist/cli.mjs mtime 2026-10-20 14:07:47 +0300; NOT the held pin 77c04285d)",
+  "how": "node dist/cli.mjs -p \"/<name>\" --output-format json, once per name, under /tmp/jack-fleet/probe-run; scratch CLAUDE_CONFIG_DIR (empty); ANTHROPIC_BASE_URL=http://127.0.0.1:1 (dead) so a resolved skill could not reach a model",
+  "projection": "each case keeps the result object's observables; `usage` and provider-specific fields are omitted",
+  "cases": [
+    {"input": "/help",  "exit": 0, "type": "result", "subtype": "success", "is_error": false, "num_turns": 1, "duration_api_ms": 0, "result": "Unknown skill: help"},
+    {"input": "/model", "exit": 0, "type": "result", "subtype": "success", "is_error": false, "num_turns": 1, "duration_api_ms": 0, "result": "Unknown skill: model"},
+    {"input": "/clear", "exit": 0, "type": "result", "subtype": "success", "is_error": false, "num_turns": 1, "duration_api_ms": 0, "result": "Unknown skill: clear"},
+    {"input": "/exit",  "exit": 0, "type": "result", "subtype": "success", "is_error": false, "num_turns": 1, "duration_api_ms": 0, "result": "Unknown skill: exit"},
+    {"input": "/quit",  "exit": 0, "type": "result", "subtype": "success", "is_error": false, "num_turns": 1, "duration_api_ms": 0, "result": "Unknown skill: quit"}
+  ]
+}
