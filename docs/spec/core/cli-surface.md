@@ -113,7 +113,7 @@ records what the help text states about each flag.
 | `--strict-mcp-config` | — | Only use MCP servers from `--mcp-config`, ignoring all others | implemented | `main.rs:495` (#168) |
 | `--system-prompt` | `<prompt>` | System prompt to use for the session | implemented | `main.rs:254` (#155 S1) |
 | `--tmux` | — | Create a tmux session for the worktree (requires `--worktree`) | implemented | `main.rs:566` — accepted, no-op (#155 bucket A) |
-| `--tools` | `<tools...>` | List of available built-in tools (`""` = none, `default` = all, or names) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:30` (#155) |
+| `--tools` | `<tools...>` | List of available built-in tools (`""` = none, `default` = all, or names) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:35` (#155). **Observed contract:** accepted with **no validation** (`--tools nosuchtool -p hi` → exit 0, a turn runs) — sweep §#164; the *selection* effect (empty/`default`/subset on the wire) is unprobed and declared non-coverage in `docs/spec/tools/tool-set.md` §5 |
 | `--verbose` | — | Override verbose mode setting from config | implemented | `main.rs:232` |
 | `-v`, `--version` | — | Output the version number | implemented | `main.rs:356` (`-v`, `-V`, `--version`, §3.1) |
 | `-w`, `--worktree` | `[name]` | Create a new git worktree for this session (optional name) | implemented | `main.rs` parser field (#167) — accepted; under `--print` NO worktree is created (observed). Worktree creation (location + branch) is unobserved and has no Jack convention to reuse → **declared non-coverage**, not a silent no-op |
