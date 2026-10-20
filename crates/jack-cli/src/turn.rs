@@ -124,7 +124,7 @@ pub fn live_provider(name: &str) -> Result<Arc<dyn Provider>, jack_provider::Pro
 /// The session write error, surfaced to the caller as its `error: session:` line.
 fn begin_turn(
     session: Option<&mut Session>,
-    hooks: &jack_core::hooks::SessionHookSeam,
+    hooks: &jack_core::hooks::SubagentHookSeam,
     permission_mode: Option<&str>,
     prompt: &str,
     plan: &SessionPlan,
@@ -156,7 +156,7 @@ fn begin_turn(
 /// The session write error, surfaced to the caller as its `error: session:` line.
 fn finish_turn(
     session: Option<&mut Session>,
-    hooks: &jack_core::hooks::SessionHookSeam,
+    hooks: &jack_core::hooks::SubagentHookSeam,
     permission_mode: Option<&str>,
     messages: &[Message],
     initial_len: usize,
@@ -173,7 +173,7 @@ fn finish_turn(
             .record_last_prompt(prompt)
             .map_err(|err| err.to_string())?;
     }
-    hooks.stop(permission_mode, last_assistant_message);
+    hooks.stop_turn(permission_mode, last_assistant_message);
     Ok(())
 }
 
@@ -601,7 +601,7 @@ struct Prepared {
     peer_identity: Arc<OnceLock<crate::peer::PeerIdentity>>,
     /// This session's lifecycle-hook seam (#256). Armed once here and shared: the `Agent` runner
     /// gets a clone for the subagent pair, the `-p` driver fires the turn-loop quartet over this.
-    hooks: jack_core::hooks::SessionHookSeam,
+    hooks: jack_core::hooks::SubagentHookSeam,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -2141,7 +2141,7 @@ mod hook_event_tests {
     //! miss the marker and the test fails — the ordering is the thing asserted, not a comment.
 
     use super::*;
-    use jack_core::hooks::{HookEmitter, SessionHookSeam};
+    use jack_core::hooks::{HookEmitter, SubagentHookSeam};
     use serde_json::Value;
     use std::sync::Mutex;
 
@@ -2221,7 +2221,7 @@ mod hook_event_tests {
             transcript: transcript.clone(),
             transcript_at_stop: Mutex::new(None),
         });
-        let seam = SessionHookSeam::new(
+        let seam = SubagentHookSeam::new(
             emitter.clone(),
             SESSION_ID,
             transcript.to_string_lossy(),
@@ -2315,7 +2315,7 @@ mod hook_event_tests {
         assert_eq!(stop["stop_hook_active"], false);
 
         // THE ORDERING ASSERTION: at the instant `Stop` was emitted the transcript already held
-        // the reply. `finish_turn` is the emitter's call site; move `hooks.stop` above the
+        // the reply. `finish_turn` is the emitter's call site; move `hooks.stop_turn` above the
         // `record_message` loop and this read loses the marker.
         let at_stop = emitter.transcript_at_stop.lock().unwrap().clone().unwrap();
         assert!(
@@ -2347,7 +2347,7 @@ mod hook_event_tests {
             transcript: transcript.clone(),
             transcript_at_stop: Mutex::new(None),
         });
-        let seam = SessionHookSeam::new(
+        let seam = SubagentHookSeam::new(
             emitter.clone(),
             SESSION_ID,
             transcript.to_string_lossy(),
