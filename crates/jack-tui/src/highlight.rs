@@ -133,8 +133,7 @@ fn push_plain<'a>(out: &mut Vec<(Kind, &'a str)>, line: &'a str, start: usize, e
 
 /// The lower-cased language word from a fence info string — `"rust  "` / `"Rust"` → `"rust"`.
 fn lang_base(lang: &str) -> String {
-    lang.trim()
-        .split_whitespace()
+    lang.split_whitespace()
         .next()
         .unwrap_or("")
         .to_ascii_lowercase()
