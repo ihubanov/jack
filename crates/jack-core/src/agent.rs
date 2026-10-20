@@ -1224,7 +1224,10 @@ fn teams_ended_note(ended: &[EndedTeammate]) -> String {
          restarted and will not report:",
     );
     for teammate in ended {
-        note.push_str(&format!("\n  - {} (\"{}\")", teammate.id, teammate.description));
+        note.push_str(&format!(
+            "\n  - {} (\"{}\")",
+            teammate.id, teammate.description
+        ));
     }
     note.push_str(
         "\nTheir work may be incomplete. Recover their branches and re-spawn them if it is still \
@@ -1985,7 +1988,11 @@ mod tests {
             first.messages.iter().any(carries_teams_ended),
             "a resumed lead must be told its in-process teammates ended"
         );
-        let noted = result.messages.iter().filter(|m| carries_teams_ended(m)).count();
+        let noted = result
+            .messages
+            .iter()
+            .filter(|m| carries_teams_ended(m))
+            .count();
         assert_eq!(noted, 1, "the note is folded exactly once");
         assert_eq!(result.outcome, TurnOutcome::EndTurn);
     }
@@ -2047,9 +2054,8 @@ mod tests {
     #[tokio::test]
     async fn a_fresh_session_is_not_told_teams_ended() {
         // No background spawn in the history: a fresh session must carry no note (the scan is inert).
-        let provider = SharedStub::new(
-            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("hi")),
-        );
+        let provider =
+            SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("hi")));
         let agent = Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
