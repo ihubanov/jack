@@ -21,6 +21,10 @@ pub struct BundledSkill {
 /// The bundled skills Jack ships. Ordered by name; precedence is lowest (overridable per layer).
 pub const BUNDLED: &[BundledSkill] = &[
     BundledSkill {
+        name: "board",
+        body: include_str!("../bundled/board/SKILL.md"),
+    },
+    BundledSkill {
         name: "peers",
         body: include_str!("../bundled/peers/SKILL.md"),
     },

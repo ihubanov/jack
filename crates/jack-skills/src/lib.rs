@@ -416,7 +416,7 @@ mod tests {
         let names: Vec<&str> = set.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["peers", "team"],
+            vec!["board", "peers", "team"],
             "the compiled-in bundled set (#176)"
         );
         assert!(set.skills.iter().all(|s| s.source == SkillSource::Bundled));
@@ -439,6 +439,6 @@ mod tests {
         assert!(set.count_from(SkillSource::Bundled) >= 2);
         let mut names = bundled_names();
         names.sort_unstable();
-        assert_eq!(names, vec!["peers", "team"]);
+        assert_eq!(names, vec!["board", "peers", "team"]);
     }
 }
