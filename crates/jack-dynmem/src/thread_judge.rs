@@ -117,7 +117,7 @@ pub fn head_check() -> YesNoCheck {
 /// This is a **content** judgement, not a keyword match (the issue's explicit requirement): the
 /// near-miss is named in `no_if` — a message that *mentions* the work or says it is "done" without
 /// conveying what it produced or whether it succeeded is a **no**, because the user is still not
-/// told the outcome. Wording is Jack's own design (the reference's exact string is not readable);
+/// told the outcome. Wording is Jack's own design (no upstream exact string is readable here);
 /// the check's *shape* — a tailored yes/no with the near-miss declared — is the sanctioned pattern
 /// ([`pin_check`]).
 #[must_use]

@@ -144,8 +144,8 @@ fn clearing_kept(layers: &SettingsLayers) -> Option<u32> {
 
 /// The model's knowledge cutoff (P-13), or empty when none is known.
 ///
-/// Jack ships **no** model→cutoff table: the reference derives the cutoff from one, but that table
-/// is not observable here and inventing dates would be a **fabricated fact** (#148 posture). The
+/// Jack ships **no** model→cutoff table: a table-derived cutoff is not observable here, and
+/// inventing dates would be a **fabricated fact** (#148 posture). The
 /// source is therefore **configured**, and the renderer's `Your knowledge cutoff is …` sentence is
 /// emitted only when a value is actually supplied — an unknown model leaves it empty and the
 /// sentence correctly absent. Resolution, highest first:

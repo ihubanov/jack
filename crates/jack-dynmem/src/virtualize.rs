@@ -133,7 +133,7 @@ pub struct RecallOptions {
     pub decisions_k: usize,
     /// Cap on the merged list.
     pub cap: usize,
-    /// **Query expansion** (#222, ledger row `BEAST_SAGE_QEXPAND`). When on, the transcript tier is
+    /// **Query expansion** (#222). When on, the transcript tier is
     /// searched once per query — the live cue **plus each pinned objective** ([`recall_for_request_anchored`]'s
     /// `anchors`) — and the hits are unioned, de-duped by id, best-first. Strictly **additive**: it
     /// can only add transcript hits; decisions recall stays on the live cue. Off is byte-identical to
@@ -164,8 +164,8 @@ impl Default for RecallOptions {
 }
 
 /// Resolve the **query-expansion** switch (#222) through a caller-supplied key getter — the pure
-/// core of [`qexpand_enabled`]. **Default ON**, mirroring the operator's
-/// `BEAST_SAGE_QEXPAND`: absent/empty enables expansion, only an explicit falsy value opts out.
+/// core of [`qexpand_enabled`]. **Default ON**, mirroring the operator's default:
+/// absent/empty enables expansion, only an explicit falsy value opts out.
 #[must_use]
 pub fn qexpand_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
     match get(jack_config::DYN_MEM_QEXPAND_KEYS) {
