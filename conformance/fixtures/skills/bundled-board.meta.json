@@ -1,0 +1,23 @@
+{
+  "name": "bundled-board",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/spec/skills/skill-loader.md \u00a77.2, \u00a77.4",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-system-prompt", "--model", "jack-test"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "regex",
+      "value": "### board \\(bundled\\)[\\s\\S]*sage_backlog"
+    }
+  },
+  "notes": "Jack-internal acceptance for the `board` bundled skill (#176): the delivered system prompt names the skill as bundled and carries its body, which names the shipped `sage_backlog` tool. `--dump-system-prompt` is the SAME `session_facts::compose` path a live turn sends, so a skill that renders here is a skill the model receives. NOT a reference-parity case: `board` is Jack-authored and nothing about the reference's own board command is asserted."
+}

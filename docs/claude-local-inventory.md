@@ -48,9 +48,9 @@ Jack implements all but **`SubagentStart`**.
 
 | Command | File | Note |
 |---|---|---|
-| `board` | `board.ts` | task board — pairs with the missing task-board mechanism above |
-| `team` | `team.ts` | team/inbox — Jack already has `team.rs` |
-| `peers` | `peers.ts` | peer messaging between sessions |
+| `board` | `board.ts` | task board — **examined** (#176, 2026-10-20): ships as Jack's compiled-in `board` skill over the SAGE board tools (`sage_backlog`/`sage_task`/`sage_turn`/`sage_reflect`), not the file-based `tasks/<uuid>/` store. Spec: `docs/spec/skills/skill-loader.md` §7 |
+| `team` | `team.ts` | team/inbox — Jack already has `team.rs`; **examined** (#176, 2026-10-20): ships as the `team` skill over the `SendMessage` teammate bus. Spec §7 |
+| `peers` | `peers.ts` | peer messaging between sessions — **examined** (#176, 2026-10-20): ships as the `peers` skill over the session registry (`sessions/<pid>.json`) + `uds:` transport. Spec §7 |
 | `takeover` | `takeover.ts` | the `claude-takeover` agent type |
 | `herdr-browser` | `herdrBrowser.ts` | herdr integration — fleet-facing |
 | `open-brain` | `openBrain.ts` | brain viewer — overlaps SAGE (#147) |
@@ -110,7 +110,7 @@ Recorded in full, with the supervisor's reasoning, in `docs/operator-decisions.m
 |---|---|
 | `SubagentStart` — the one missing hook event | **ADD.** Full 10/10 parity with claude-local. |
 | Task board (`tasks/<uuid>/`) | **CORE.** |
-| Which of the 8 ours-licensed bundled skills ship | **`board`, `team`, `peers` ship.** `takeover` and `herdr-browser` **nice-to-have**. `open-brain`/`openBrainUrl` fold into #147. `scaffold` **examined** (#176, observed 2026-10-20): it is config-bound (writes `.claude-local/…`, names `/agents`, carries a companion `scaffold.sh`) and would need a companion-file mechanism the `bundled` layer lacks — **architect-ruled nice-to-have (2026-10-20): not ship, not missing**; the operator ship-option remains open. Spec: `docs/spec/skills/skill-loader.md` §6. |
+| Which of the 8 ours-licensed bundled skills ship | **`board`, `team`, `peers` ship.** All three are **examined** (#176, 2026-10-20): tracked, registered in `BUNDLED`, and delivered to the model via the system prompt's `## Skills` section. `takeover` and `herdr-browser` **nice-to-have**. `open-brain`/`openBrainUrl` fold into #147. `scaffold` **examined** (#176, observed 2026-10-20): it is config-bound (writes `.claude-local/…`, names `/agents`, carries a companion `scaffold.sh`) and would need a companion-file mechanism the `bundled` layer lacks — **architect-ruled nice-to-have (2026-10-20): not ship, not missing**; the operator ship-option remains open. Spec: `docs/spec/skills/skill-loader.md` §6 (scaffold), §7 (board/team/peers). |
 | Any vendor-derived command worth a clean-room rebuild | **YES** — taken as the four proposed: `remember`, `verify`, `orchestrate`, `loop`. Each gated on its own provenance row citing an **execution** of the reference, never its source. The other 14 are **not** approved by this ruling. |
 
 **Plus a fifth requirement added by the same ruling:** *"jack must also have the same herdr-web
