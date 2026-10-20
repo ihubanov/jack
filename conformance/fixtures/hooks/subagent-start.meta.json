@@ -1,0 +1,11 @@
+{
+  "name": "subagent-start",
+  "kind": "cli",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "spec": "docs/spec/hooks/hook-events.md §3.1",
+  "payload": "subagent-start.json",
+  "provenance": "docs/provenance/hooks/174-subagent-start.md",
+  "reason": "Jack's jack-hooks bus does not yet FIRE SubagentStart on a real subagent spawn. The event constant + payload landed (!264) and the payload test passes in the `test` job, but no test asserts FIRING on a real spawn — that residual is owed by #174 (jack-core). Until Jack fires it, this reference capture cannot replay against the built binary, so the case is recorded here as a tracked case rather than left as orphaned evidence (matching the honesty rule: a pending case is listed and counted, never silently dropped)."
+}

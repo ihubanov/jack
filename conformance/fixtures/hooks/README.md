@@ -9,6 +9,12 @@ reference source was read.
 |---|---|
 | `hooks-config-schema.json` | The `settings.json` `hooks` schema, observed from a live settings.json (the reference's own `SessionStart`/`SessionEnd` entries) |
 | `hook-payloads.json` | The exact JSON payload each event delivers on a command hook's stdin, for the six events that fired in a one-tool `-p` turn |
+| `hook-control.json` | The `PreToolUse` decision contract — a hook's stdout JSON can **block** (`{"decision":"block","reason":…}`) or allow (`{"decision":"approve"}`) a tool call (`hook-events.md` §8) |
+| `stream-hook-events.json` | The `hook_started`/`hook_response` `type:"system"` records `--include-hook-events` interleaves into the stream (`hook-events.md` §4) |
+| `subagent-start.json` | The `SubagentStart`/`SubagentStop` payloads a real subagent spawn fires (`hook-events.md` §3.1, #174). Captured by EXECUTING the reference (`Agent` call); no reference source read |
+| `dump-hooks.meta.json` | **Active** case (`kind: cli`): `jack --dump-hooks --json` reports a configured `PreToolUse` hook |
+| `dump-hooks-via-config.meta.json` | **Active** case (`kind: cli`): the same via a config-home `settings.json` |
+| `subagent-start.meta.json` | **Pending** case (`kind: cli`, source `reference`): the firing contract above, tracked here because Jack's bus does not yet FIRE `SubagentStart` on a real spawn — the residual is #174 (jack-core). Listed and counted by the runner, never dropped |
 
 ## Capture instrument
 
