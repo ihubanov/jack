@@ -13,5 +13,7 @@ earlier row is retained unedited as dated evidence (fixture rule).
 **A source, not a default.** The remedy supplies a *source* (option **(a)** of the earlier row) without
 choosing a date for a model Jack cannot observe: an unnamed model resolves to empty and the sentence is
 honestly absent. Authored in MR **!475** (branch `jack-core/248-knowledge-cutoff` @ `b23d4d4c`); the
-line citations above pin that commit. Merge state at time of writing: `opened`, merge-when-pipeline-
-succeeds armed — i.e. **not yet on main**; re-read this row against main once !475 lands.
+line citations above pin that commit. **Landed:** !475 merged 2026-10-20 (merge commit `579aefd8`,
+on `main`); the citations above were re-verified against `main` at that merge — `knowledge_cutoff`
+at `session_facts.rs:160`, call site `:210`, `knowledge_cutoffs` lookup `:164`, renderer clause
+`prompt.rs:587–592`. The source is now reachable from the shipped binary.
