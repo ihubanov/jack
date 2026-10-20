@@ -469,10 +469,7 @@ impl PromptQueue {
     /// Whether the queue is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.queue
-            .lock()
-            .expect("prompt queue poisoned")
-            .is_empty()
+        self.queue.lock().expect("prompt queue poisoned").is_empty()
     }
 }
 
@@ -2722,7 +2719,10 @@ mod tests {
                 matches!(b, ContentBlock::Text { text } if text.contains("stop — change of plan"))
             })
             .count();
-        assert_eq!(surfaced, 1, "the prompt must surface exactly once, not re-fold");
+        assert_eq!(
+            surfaced, 1,
+            "the prompt must surface exactly once, not re-fold"
+        );
 
         // Non-destructive: the prompt is STILL queued, so it gets its own turn.
         assert_eq!(
