@@ -2015,7 +2015,9 @@ mod tests {
     #[test]
     fn markdown_fast_path_skips_the_lexer_for_plain_text() {
         // No marker → fast path.
-        assert!(!has_markdown_syntax("just a plain sentence, with punctuation."));
+        assert!(!has_markdown_syntax(
+            "just a plain sentence, with punctuation."
+        ));
         assert!(!has_markdown_syntax("line one\nline two\n\nline four"));
 
         // A marker of each kind → general path (over-inclusive is safe; under-inclusive is a bug).
