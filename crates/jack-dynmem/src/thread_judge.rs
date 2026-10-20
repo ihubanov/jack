@@ -62,6 +62,11 @@ pub const PIN_TIMEOUT_MS: u64 = 30_000;
 /// 60 s, single 30 s").
 pub const RETIRE_TIMEOUT_MS: u64 = 60_000;
 
+/// Budget for the **report-back gate** check (#223). A one-off content read of the model's final
+/// message against the folded report; sized like the per-turn pin check (`PIN_TIMEOUT_MS`), so a
+/// slow judgement fails open rather than holding the turn.
+pub const REPORT_BACK_TIMEOUT_MS: u64 = 30_000;
+
 /// Check 1a — is this turn the user **setting the objective or referent**? A yes pins it verbatim.
 ///
 /// `no_if` names the near-misses outright (acknowledgement, status, restatement): naming the case
@@ -104,6 +109,57 @@ pub fn head_check() -> YesNoCheck {
         "it mainly introduces or names a referent/entity ('my table', 'the blocker') rather than \
          being the goal",
     )
+}
+
+/// The **report-back gate** check (#223) — did the model's final message actually report the
+/// outcome of the finished background work to the user?
+///
+/// This is a **content** judgement, not a keyword match (the issue's explicit requirement): the
+/// near-miss is named in `no_if` — a message that *mentions* the work or says it is "done" without
+/// conveying what it produced or whether it succeeded is a **no**, because the user is still not
+/// told the outcome. Wording is Jack's own design (the reference's exact string is not readable);
+/// the check's *shape* — a tailored yes/no with the near-miss declared — is the sanctioned pattern
+/// ([`pin_check`]).
+#[must_use]
+pub fn report_back_check() -> YesNoCheck {
+    YesNoCheck::new(
+        "Does this final message tell the user the outcome of the finished background work?",
+        "it conveys what the work produced and whether it succeeded or failed — the result the \
+         user was waiting for",
+        "it does not convey the outcome — it talks about something else, only acknowledges that \
+         work happened or is 'done', or names the task without saying what it produced",
+    )
+}
+
+/// The report-back gate's verdict, interpreted: `Some(true)` when the check reached [`JUDGE_BAR`]
+/// (the message reports the outcome, so the gate does **not** fire), `Some(false)` when it was
+/// answered below the bar, and `None` — fail-open — when the judge was unreachable or did not
+/// answer the check. Pure, so the bar is testable with no network. The caller fires the gate only
+/// on `Some(false)`: an unanswered judgement never forces a turn.
+#[must_use]
+pub fn report_back_from_verdict(verdict: &BTreeMap<String, f64>) -> Option<bool> {
+    verdict.get("report").map(|p| *p >= JUDGE_BAR)
+}
+
+/// The report-back gate's judgement over a transport (#223): ask the one content check of the
+/// model's `final_message`, given the folded `report` it was supposed to convey. Fail-open — an
+/// unreachable judge (`None`) means the gate does not fire.
+#[must_use]
+pub fn did_report_back(
+    transport: &dyn JudgeTransport,
+    report: &str,
+    final_message: &str,
+) -> Option<bool> {
+    let mut checks = BTreeMap::new();
+    checks.insert("report".to_string(), report_back_check());
+    let context = json!({ "report": report, "final_message": final_message });
+    let verdict = transport.judge(
+        &context,
+        &checks,
+        Some(Effort::High),
+        REPORT_BACK_TIMEOUT_MS,
+    )?;
+    report_back_from_verdict(&verdict)
 }
 
 /// Check 2 — does this turn **resolve or complete** the objective carried by `old`? The retired pin's
@@ -336,6 +392,54 @@ pub fn live_thread_judge(cfg: JudgeConfig) -> HttpThreadJudge {
 #[must_use]
 pub fn live_thread_judge(_cfg: JudgeConfig) -> HttpThreadJudge {
     HttpThreadJudge::new(NoTransport)
+}
+
+/// The **live** judge transport for the report-back gate (#223): the same mode→transport policy as
+/// [`live_thread_judge`], but returned as the raw [`JudgeTransport`] the gate drives directly — its
+/// question is a one-off content read ([`did_report_back`]), not an objective judgement, so it does
+/// not need the [`ThreadJudge`](crate::thread::ThreadJudge) wrapper.
+///
+/// **Run this off the session's async runtime** (the gate spawns a dedicated thread): the live
+/// transport `block_on`s its own runtime, which would panic inside a session's async runtime.
+/// Fail-open by construction — with no provisioned judge child
+/// ([`JudgeMode::Library`](crate::judge::JudgeMode)) or a build without the `live-transport`
+/// feature this is [`NoTransport`], whose `judge` is always `None`.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn live_judge_transport(cfg: JudgeConfig) -> Box<dyn JudgeTransport> {
+    if cfg.mode == crate::judge::JudgeMode::Library {
+        return Box::new(NoTransport);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok();
+    Box::new(LiveTransport { cfg, rt })
+}
+
+/// Without the `live-transport` feature the gate's judge is simply **absent** — [`NoTransport`]
+/// answers `None`, so the gate never fires (fail-open, byte-identical turn path).
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub fn live_judge_transport(_cfg: JudgeConfig) -> Box<dyn JudgeTransport> {
+    Box::new(NoTransport)
+}
+
+/// Whether the **report-back gate** is enabled (#223). **Default ON**: absent or empty is enabled;
+/// only an explicit falsy value (`0`/`false`/`no`/`off`, case-insensitive) opts out. Pure over the
+/// getter, so the default is testable with no environment.
+#[must_use]
+pub fn reportback_enabled_from(get: impl Fn(&[&str]) -> Option<String>) -> bool {
+    match get(jack_config::DYN_MEM_REPORTBACK_KEYS) {
+        Some(v) if !v.trim().is_empty() => !crate::thread::falsy(Some(v.as_str())),
+        _ => true,
+    }
+}
+
+/// Whether the report-back gate is enabled, read from the process environment (#223).
+#[must_use]
+pub fn reportback_enabled() -> bool {
+    reportback_enabled_from(jack_config::env_first_set)
 }
 
 #[cfg(test)]
