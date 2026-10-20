@@ -148,6 +148,28 @@ ci-needs-coherence:
     - python3 conformance/gates/ci-needs-coherence/check.py --self-test
     - python3 conformance/gates/ci-needs-coherence/check.py
 
+# #257 — an MR pipeline runs the .gitlab-ci.yml AT THE BRANCH POINT, so a branch cut before a gate
+# was wired cannot create that job and merges ungated; the gate's first run is the post-merge `main`
+# pipeline. Measured 2026-10-20: !506's branch point a2cd70d5 predates `publish-surface` entirely
+# (grep -c = 0; main = 2), pipeline 5103 was a 9-job pipeline with no publish gate, and it merged at
+# 4f1b212f — the gate first ran on main's 5119. `--self-test` drives all three branches on real
+# temporary repos: a stale branch point REDs, the same branch rebased GREENs, and an MR that edits
+# .gitlab-ci.yml is skipped by design (that MR carries the change it would be checked against).
+ci-freshness:
+  image: rust:1-bookworm
+  stage: lint
+  before_script: []
+  cache: { key: "ci-freshness", paths: [] }
+  variables:
+    GIT_DEPTH: "0"   # the branch-point commit must be present, not just the tip
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: always
+    - when: never
+  script:
+    - bash ops/ci-freshness.sh --self-test
+    - bash ops/ci-freshness.sh
+
 # #185 (a kanban tool returning ok with no node reachable) and #191 (the model handed a bare
 # non-content-block list, destroying the real content). Both shipped on green BECAUSE this gate was
 # never run. `--self-test` is the whole job: it proves RED is reachable for both lies AND enforces
