@@ -42,6 +42,13 @@ half-publishes a tag) and `arm-mrs` (it arms/merges other MRs) — already carry
 which is exactly the set that should survive. `on_new_commit: conservative` would let those finish;
 `interruptible` cancels every interruptible job immediately. **Recommendation: `interruptible`.**
 
+**Update 2026-10-20 (#156/#154): the must-survive set grew by one chain.** `sage-node` → `build` →
+{`surface-coverage-gate`, `vendor-voice-gate`} now also carry `interruptible: false`. The evidence: on
+main the ~9-minute `build` lost the cancel race to the next push on **every** release-inputs merge, and
+the gates (which `needs: [build]`) were created and canceled with it — never executed, so never a
+verdict. Scope is unchanged: those jobs are created only when `.release-inputs` matches, so a docs-only
+push still cancels freely; the added cost is one non-cancellable build per release-inputs merge.
+
 **Cost: NEGATIVE runner minutes.** It removes the ~2× superseded-MR-pipeline factor, which is most of
 the 100+ pending queue. This is the cheapest win available and it does not change the main-ref shape.
 
