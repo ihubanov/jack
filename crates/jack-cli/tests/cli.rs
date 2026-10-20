@@ -558,8 +558,9 @@ fn agents_renders_the_builtin_group_and_gates_empty_groups() {
         .output()
         .expect("run jack");
     assert_eq!(out.status.code(), Some(0));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{stdout:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(stderr, "", "{stdout:?}");
 
     let n = jack_core::SUBAGENT_TYPES.len();
     let mut expected = format!("{n} active agents\n\nBuilt-in agents:\n");
