@@ -49,12 +49,53 @@ SessionStart → UserPromptSubmit → PreToolUse → PostToolUse → Stop → Se
 **Observation:** each event's payload was delivered to its command hook's stdin (fixture
 `hooks/hook-payloads.json`). Configured-but-not-fired in the same run: `Notification`,
 `SubagentStop`, `PreCompact` — no matching trigger occurred, and their presence in the config did
-not prevent the others from firing.
+not prevent the others from firing. (The `SubagentStop` entry is a stale M0 artifact, corrected by
+a later capture — see §2.1.)
 
 **`SubagentStart` (observed, #174):** a run whose one turn issued a single **`Agent` tool call**
 (spawning a child) fired **`SubagentStart`** on the spawn and **`SubagentStop`** on the child's
 completion (§3.1). `SubagentStart` is the **10th** event — so it is not in the one-tool order
 above (that run spawned no subagent), and it did not appear in `hook-payloads.json`.
+
+### 2.1 Firing status — what the reference was observed to do
+
+Per event, whether the **reference** was observed to fire it, and where that observation lives.
+Both fixtures below were captured against the **same** reference commit
+(`77c04285d2e48c3cc1f7aa08d6bd65918097e9d8`), so the table is not comparing across versions.
+
+| Event | Observed firing? | Evidence |
+|---|---|---|
+| `SessionStart` | **fired** | `hooks/hook-payloads.json` → `events_fired.SessionStart`; corroborated by `session_start_control` in `hooks/subagent-start.json` (the #174 run) |
+| `UserPromptSubmit` | **fired** | `hooks/hook-payloads.json` → `events_fired.UserPromptSubmit` |
+| `PreToolUse` | **fired** | `hooks/hook-payloads.json` → `events_fired.PreToolUse` |
+| `PostToolUse` | **fired** | `hooks/hook-payloads.json` → `events_fired.PostToolUse` |
+| `Stop` | **fired** | `hooks/hook-payloads.json` → `events_fired.Stop` |
+| `SessionEnd` | **fired** | `hooks/hook-payloads.json` → `events_fired.SessionEnd`; corroborated by `session_end_control` in `hooks/subagent-start.json` |
+| `SubagentStart` | **fired** | `hooks/subagent-start.json` → `events_fired.SubagentStart` (raw stdin bytes) |
+| `SubagentStop` | **fired** | `hooks/subagent-start.json` → `events_fired.SubagentStop` (raw stdin bytes) — see the stale-list note below |
+| `Notification` | **not observed** | no payload and no firing record in either fixture — declared **non-coverage**, not asserted |
+| `PreCompact` | **not observed** | same: no payload and no firing record in either fixture — declared **non-coverage**, not asserted |
+
+**Stale-list note (the fixture is not edited).** `hooks/hook-payloads.json` carries
+`events_configured_but_not_fired: ["Notification", "SubagentStop", "PreCompact"]`. **This list
+predates the subagent-start capture; `SubagentStop`'s firing is recorded there**
+(`hooks/subagent-start.json`, same run family, same captured commit). It was configured in the M0
+one-tool run, which spawned no subagent, so that run honestly never fired it. The same fixture's
+`firing_conditions` prose restates the same set — that is the same stale statement echoed, not
+independent evidence. The field is deliberately left as captured: a capture fixture is evidence of
+the run that produced it, not a mutable summary.
+
+**What "configured" does and does not prove.** All three of `Notification`, `SubagentStop`,
+`PreCompact` were accepted as `hooks` keys by the reference, and the other events still fired. That
+establishes schema acceptance only. For `Notification` and `PreCompact` there is **no observed
+firing in either fixture**, so their firing and their payload field sets are declared
+**non-coverage**, not asserted — §7 lists their field sets as unknown.
+
+**Axis separation.** This page records only what the **reference** was observed to do; those rows
+are stable. Jack's implementation status is a **separate axis**: whether Jack's hook bus fires each
+event from the turn loop is declared by core under **#256**, not here. A Jack change that begins
+firing a listed event (or stops) does not change any row in this table, and nothing in this table
+claims that Jack fires an event merely because the reference did.
 
 ---
 
