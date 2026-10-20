@@ -263,11 +263,15 @@ pin/re-capture decision is theirs, not this note's.)
   *Landed 2026-10-20:* `core/cli-subcommands-runtime.json` (+ `.meta.json`) — the §#169/#170/#172
   runtime cases, captured against a controlled scratch config (sibling meta `setup`); every case is
   `pending` until its issue lands (see `docs/provenance/core/250-subcommands-runtime-fixture.md`).
-  Activation caveat: the `cli-cases` driver does not yet honour a manifest `setup` tree.
-- **Architect — CI wiring:** `ops/surface-coverage-gate.sh` **is invoked nowhere in
-  `.gitlab-ci.yml`** (a repeat of the #136 "the gate exists and ran nowhere" defect). The
-  declared-gap accounting is therefore unenforced. A job block is proposed, not committed here
-  (`.gitlab-ci.yml` is architect-owned).
+  The `cli-cases` driver now honours a manifest `setup` tree (#251, `runner.py` `materialize_setup`,
+  shared with the single-case driver), so activation needs no driver change; the only residual is the
+  sibling meta's relative `installed_plugins.json.installPath`, to be interpolated to the real
+  config_home when a config-dependent case first flips active.
+- **Architect — CI wiring (resolved):** `ops/surface-coverage-gate.sh` **is now wired** as the
+  `surface-coverage-gate` job (`.gitlab-ci.yml:1118`, extending `.artifact-gate`), which runs its
+  `--self-test` and then the gate against the shipped artifact — the declared-gap accounting is
+  therefore enforced in CI. (This supersedes the earlier "invoked nowhere" note, a repeat of the
+  #136 defect that is no longer true.)
 - **Numeric fold (§6/§7):** the enumerated gaps are folded into `conformance/surface-gaps.txt`
   (declared) and measured by `ops/surface-coverage-gate.sh`; the count can only go down as items
   land.
