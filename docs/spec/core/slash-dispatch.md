@@ -54,6 +54,10 @@ A bare `-p "/"` prints ``Commands are in the form `/command [args]` `` (exit 0).
 that **does** resolve to a skill expands a `<command-message>` block into the turn before it is sent
 (observed for `/orchestrate`).
 
+**Contract (architect-confirmed):** dispatch rule is interactive = built-in table ∪ skills;
+`-p` = skills only. Core implements a `-p` built-in name through the same `Unknown skill: <name>`
+result path as any unresolved skill — no separate built-in rejection path.
+
 **Observation:** `conformance/fixtures/core/171-slash-dispatch-noninteractive.json` (this page's five
 runs); `docs/spec/core/observation-sweep-noninteractive.md` §2.4; `docs/spec/agents/bundled-commands.md`
 §2.1, §4 (skill expansion).
@@ -67,6 +71,10 @@ Help text: `Disable all skills`. Observed non-interactively: a **real, listed sk
 **Not observed:** whether the interactive **built-ins** (`/help`, `/model`, `/clear`, `/exit`) are
 also disabled, and what the interactive surface renders for a disabled name. The flag's own help
 wording says "skills", and only the skill half is measured. **Do not infer the built-in half.**
+
+**Jack's built-in half is a design choice, not parity:** Jack disables built-ins as well, per the
+flag's plain reading — *inferred from the flag name, not observed*. This is declared non-coverage
+against the reference and must not be presented as reference behaviour.
 
 **Observation:** `docs/spec/core/observation-sweep-noninteractive.md` §#171.
 
@@ -165,6 +173,13 @@ Typing `/exit` lists `/exit — Exit the REPL` as an exact-name match. So the ob
 command is **`/exit`**, and the label `(quit)` is a displayed alias; `/quit` is a substring match on
 that label, not a command. `-p "/quit"` and `-p "/exit"` both fail as `Unknown skill` (§1.3).
 
+**Architect ruling (2026-10-20) — Jack accepts `/quit` as an alias by design.** The page states it in
+exactly this shape, and it is **not** in the observed column:
+
+> `/quit` is displayed by the reference as an alias (`/exit (quit) — Exit the REPL`) but `quit` as
+> accepted INPUT is NOT observed — it is a substring match on the label. Jack accepts it as an alias
+> by design.
+
 **Observation:** fixtures `tui/pty/20261020-04-slash-quit-not-a-command.txt`,
 `tui/pty/20261020-05-slash-exit-menu.txt`.
 
@@ -188,11 +203,11 @@ interpret it.)
 3. **A doubled leading slash is literal.** `//text` is a model-bound message; it is not a command
    lookup (§1.2).
 4. **Bare `/`** in `-p` prints the usage line; interactively it opens the menu (§1.1, §1.3).
-5. **`--disable-slash-commands` empties the skill registry.** Its effect on built-ins is unspecified
-   by observation — the implementer must **choose and declare** a behaviour rather than infer one
-   (§1.4).
-6. **Name spelling:** the observed exit command is `/exit`, displayed `(quit)`. See §5 — whether Jack
-   also accepts `/quit` is a ruling, not an observation.
+5. **`--disable-slash-commands` empties the skill registry.** Jack also disables built-ins — a Jack
+   design choice *inferred from the flag name, not observed* (§1.4). The built-in half is declared
+   non-coverage against the reference.
+6. **Name spelling:** implement `/exit` as the exact command and accept `/quit` as an alias — an
+   architect-ruled Jack choice, not an observation (§2.4, §5).
 
 **Out of scope:** the plugin-supplied command surface (#158–#161); the TUI's menu rendering,
 keybindings, and picker widgets (jack-tui); the day-one command **set** (a product call — the TUI page
@@ -212,14 +227,16 @@ carries it as AWAITING OPERATOR, `tui/slash-commands.md` §6).
 
 ---
 
-## 5. Decision needed (architect)
+## 5. Architect rulings (2026-10-20)
 
-1. **Alias spelling.** Observation gives `/exit` with the label `(quit)`; the issue names `/quit`.
-   Proposed default: implement `/exit` as the command and accept `/quit` as an alias — but this is a
-   **choice**, flagged here, not asserted as observed.
-2. **Flag scope.** Should Jack's `--disable-slash-commands` disable built-ins too, or only skills?
-   The observation supports the skill half only. Proposed default: match the observed non-interactive
-   behaviour (skills) and state the built-in half in the implementation's own spec.
+1. **Alias spelling — APPROVED.** Implement `/exit` as the exact command and accept `/quit` as an
+   alias. The acceptance of `quit` as input is **not** observed; it is a Jack design choice (§2.4).
+2. **Flag scope — built-ins are disabled too.** Skills are the observed half; disabling built-ins is a
+   Jack design choice *inferred from the flag name, not observed*, and is declared non-coverage, not
+   reference parity (§1.4).
+3. **Exit transition — stays INCONCLUSIVE.** One Enter not terminating the process is a declared
+   limit of the harness protocol, the same class as the earlier `Ctrl-C` rows. No transition
+   semantics are inferred (§2.4).
 
 ## 6. Fixtures and provenance
 
