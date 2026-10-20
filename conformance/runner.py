@@ -180,8 +180,41 @@ def _validate_cli_cases(meta: dict, errs: list[str]) -> list[str]:
     return errs
 
 
+def materialize_setup(setup: dict | None, env: dict) -> tuple[str | None, str | None]:
+    """Materialize an optional `setup` scratch tree; return (tmp_dir, cwd).
+
+    Creates a temp dir with ``<tmp>/{cfg,home,cwd}``, writes each ``setup`` entry's files
+    (string content verbatim, anything else JSON-serialized), and points ``env`` at it via
+    ``JACK_CONFIG_DIR``/``HOME``. Returns ``(None, None)`` when there is no setup. The caller
+    owns cleanup of ``tmp_dir``. Shared by the single-case and multi-case drivers so both honour
+    the same manifest `setup` tree.
+    """
+    if not setup:
+        return (None, None)
+    tmp = tempfile.mkdtemp(prefix="jack-conf-")
+    dirs = {"config_home": Path(tmp) / "cfg", "home": Path(tmp) / "home", "cwd": Path(tmp) / "cwd"}
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+    for which, files in setup.items():
+        base = dirs.get(which)
+        if base is None or not isinstance(files, dict):
+            continue
+        for rel, content in files.items():
+            p = base / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content if isinstance(content, str) else json.dumps(content))
+    # Jack resolves its config home from JACK_CONFIG_DIR (the only name; #153 class 2). The
+    # scratch tree points it here so a case can exercise config-home behavior in isolation.
+    env["JACK_CONFIG_DIR"] = str(dirs["config_home"])
+    env["HOME"] = str(dirs["home"])
+    return (tmp, str(dirs["cwd"]))
+
+
 def evaluate_cli_cases(meta: dict, meta_path: Path, bin_path: str) -> tuple[list[str], int, list[str]]:
     """Replay each activated case of a `cli-cases` payload.
+
+    Honours a manifest-level `setup` tree (materialized once, shared by every case) exactly as
+    the single-case driver does — without it, the config-dependent cases cannot be activated.
 
     Returns (failures, passed_count, pending_lines).
     """
@@ -195,45 +228,54 @@ def evaluate_cli_cases(meta: dict, meta_path: Path, bin_path: str) -> tuple[list
     pending_lines: list[str] = []
     passed = 0
 
-    for name, case in cases.items():
-        entry = activation.get(name, {"status": "pending", "reason": "not activated"})
-        if entry.get("status") != "active":
-            pending_lines.append(f"  PENDING  {meta['name']}:{name}  — {entry.get('reason', '')[:70]}")
-            continue
-
-        argv = [bin_path, *[str(a) for a in case.get("args", [])]]
-        try:
-            proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, env=dict(os.environ))
-        except FileNotFoundError:
-            failures.append(f"{meta['name']}:{name}: binary not found: {bin_path}")
-            continue
-        out = proc.stdout.decode("utf-8", "replace")
-        err = proc.stderr.decode("utf-8", "replace")
-
-        problems: list[str] = []
-        want_exit = entry.get("expected_exit_code", case.get("exit"))
-        if want_exit is not None and proc.returncode != want_exit:
-            problems.append(f"exit_code: expected {want_exit}, got {proc.returncode}")
-        for stream, want_raw, actual in (("stdout", case.get("stdout"), out), ("stderr", case.get("stderr"), err)):
-            if want_raw is None:
+    env = dict(os.environ)
+    tmp, cwd = materialize_setup(meta.get("setup"), env)
+    try:
+        for name, case in cases.items():
+            entry = activation.get(name, {"status": "pending", "reason": "not activated"})
+            if entry.get("status") != "active":
+                pending_lines.append(f"  PENDING  {meta['name']}:{name}  — {entry.get('reason', '')[:70]}")
                 continue
-            if want_raw == "<see file>":
-                fname = entry.get(f"{stream}_file")
-                if not fname:
-                    problems.append(f"{stream}: case uses `<see file>` but `cases.{name}.{stream}_file` is unset")
+
+            argv = [bin_path, *[str(a) for a in case.get("args", [])]]
+            kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
+                            "stderr": subprocess.PIPE, "env": env}
+            if cwd:
+                kwargs["cwd"] = cwd
+            try:
+                proc = subprocess.run(argv, **kwargs)
+            except FileNotFoundError:
+                failures.append(f"{meta['name']}:{name}: binary not found: {bin_path}")
+                continue
+            out = proc.stdout.decode("utf-8", "replace")
+            err = proc.stderr.decode("utf-8", "replace")
+
+            problems: list[str] = []
+            want_exit = entry.get("expected_exit_code", case.get("exit"))
+            if want_exit is not None and proc.returncode != want_exit:
+                problems.append(f"exit_code: expected {want_exit}, got {proc.returncode}")
+            for stream, want_raw, actual in (("stdout", case.get("stdout"), out), ("stderr", case.get("stderr"), err)):
+                if want_raw is None:
                     continue
-                want = (meta_path.parent / fname).read_text()
+                if want_raw == "<see file>":
+                    fname = entry.get(f"{stream}_file")
+                    if not fname:
+                        problems.append(f"{stream}: case uses `<see file>` but `cases.{name}.{stream}_file` is unset")
+                        continue
+                    want = (meta_path.parent / fname).read_text()
+                else:
+                    want = want_raw
+                if actual != want:
+                    diff = "\n".join(difflib.unified_diff(want.splitlines(), actual.splitlines(),
+                                                          "expected", "actual", lineterm=""))
+                    problems.append(f"{stream}: exact mismatch:\n    " + diff.replace("\n", "\n    "))
+            if problems:
+                failures.append(f"{_rel(meta_path, meta_path.parent)} [{meta['name']}:{name}]:\n    " + "\n    ".join(problems))
             else:
-                want = want_raw
-            if actual != want:
-                diff = "\n".join(difflib.unified_diff(want.splitlines(), actual.splitlines(),
-                                                      "expected", "actual", lineterm=""))
-                problems.append(f"{stream}: exact mismatch:\n    " + diff.replace("\n", "\n    "))
-        if problems:
-            failures.append(f"{_rel(meta_path, meta_path.parent)} [{meta['name']}:{name}]:\n    " + "\n    ".join(problems))
-        else:
-            passed += 1
+                passed += 1
+    finally:
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     return (failures, passed, pending_lines)
 
@@ -418,27 +460,7 @@ def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, l
 
     # Optional `setup`: materialize a controlled scratch tree so a case can exercise the
     # config-home / project-cwd behavior (settings layers, `.mcp.json`, …) in isolation.
-    tmp = None
-    cwd = None
-    setup = meta.get("setup")
-    if setup:
-        tmp = tempfile.mkdtemp(prefix="jack-conf-")
-        dirs = {"config_home": Path(tmp) / "cfg", "home": Path(tmp) / "home", "cwd": Path(tmp) / "cwd"}
-        for d in dirs.values():
-            d.mkdir(parents=True, exist_ok=True)
-        for which, files in setup.items():
-            base = dirs.get(which)
-            if base is None or not isinstance(files, dict):
-                continue
-            for rel, content in files.items():
-                p = base / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content if isinstance(content, str) else json.dumps(content))
-        # Jack resolves its config home from JACK_CONFIG_DIR (the only name; #153 class 2). The
-        # scratch tree points it here so a case can exercise config-home behavior in isolation.
-        env["JACK_CONFIG_DIR"] = str(dirs["config_home"])
-        env["HOME"] = str(dirs["home"])
-        cwd = str(dirs["cwd"])
+    tmp, cwd = materialize_setup(meta.get("setup"), env)
 
     kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "env": env}
     if cwd:
@@ -661,7 +683,54 @@ def self_test(root: Path) -> int:
     if cs({"compare": "exact", "value": "x", "normalise": ["nope"]}, "x"):
         print("self-test FAILED: an unknown normaliser was not rejected")
         return 1
-    print("self-test OK: matches pass, mismatches are caught, exact+normalisers behave")
+
+    # --- cli-cases setup (#251): the multi-case driver must materialize a manifest `setup` tree
+    # (JACK_CONFIG_DIR/HOME + cwd) exactly as the single-case driver does. The probe binary reads
+    # a file from the scratch config home and one from the scratch cwd, so the case can only pass
+    # if BOTH the tree and the env/cwd pointing at it are honoured. -----------------------------
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = Path(tmp)
+        probe = tdir / "probe.sh"
+        probe.write_text(
+            "#!/bin/sh\n"
+            "cat \"$JACK_CONFIG_DIR/probe.txt\" 2>/dev/null\n"      # from the scratch config home
+            "cat probe-cwd.txt 2>/dev/null\n"                        # from the scratch cwd
+        )
+        probe.chmod(0o755)
+        payload = tdir / "payload.json"
+        payload.write_text(json.dumps(
+            {"cases": [{"name": "probe", "args": [], "exit": 0, "stdout": "hello-setup\ncwd-ok\n"}]}
+        ))
+        base = {
+            "name": "selftest-cli-cases-setup",
+            "kind": "cli-cases",
+            "status": "active",
+            "source": "jack-internal",
+            "captured_against_commit": "n/a (self-test)",
+            "payload": "payload.json",
+            "cases": {"probe": {"status": "active"}},
+        }
+        # validate_meta must accept a cli-cases manifest carrying `setup`.
+        verr = validate_meta({**base, "setup": {"config_home": {"probe.txt": "hello-setup\n"}}})
+        if verr:
+            print(f"self-test FAILED: cli-cases `setup` rejected by validation: {verr}")
+            return 1
+        # WITH setup: the probe finds both files -> exactly one case passes.
+        with_setup = {**base, "setup": {
+            "config_home": {"probe.txt": "hello-setup\n"},
+            "cwd": {"probe-cwd.txt": "cwd-ok\n"},
+        }}
+        fails, passed_n, _ = evaluate_cli_cases(with_setup, tdir / "with.meta.json", str(probe))
+        if fails or passed_n != 1:
+            print(f"self-test FAILED: cli-cases did not honour `setup`: fails={fails} passed={passed_n}")
+            return 1
+        # WITHOUT setup: the tree is absent, the probe reads nothing, the case MUST fail — proving
+        # the pass above came from the setup tree and not from something already in the environment.
+        fails2, passed2, _ = evaluate_cli_cases(base, tdir / "without.meta.json", str(probe))
+        if passed2 or not fails2:
+            print("self-test FAILED: cli-cases passed WITHOUT a setup tree (setup is not load-bearing)")
+            return 1
+    print("self-test OK: matches pass, mismatches are caught, exact+normalisers behave, cli-cases honours setup")
     return 0
 
 
