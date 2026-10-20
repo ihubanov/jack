@@ -173,6 +173,14 @@ pub const DYN_MEM_THREAD_KEYS: &[&str] = &["JACK_DYN_MEM_THREAD"];
 /// when the thread tier itself is on, and fall back to the flat tier when no head has been
 /// classified — so with the flag off the injection is **byte-identical** to the flat tier.
 pub const DYN_MEM_THREAD_GROUPS_KEYS: &[&str] = &["JACK_DYN_MEM_THREAD_GROUPS"];
+/// The env name for the **query-expansion** switch (#222, the operator's `BEAST_SAGE_QEXPAND`):
+/// `JACK_DYN_MEM_QEXPAND`. Jack's own name (#153 class 2), the counterpart of the operator's
+/// `BEAST_SAGE_QEXPAND`. **Default ON**: absent counts as enabled, and only an explicit falsy value
+/// (`0`/`false`/`no`/`off`, case-insensitive) opts out; an empty value is treated as unset (still
+/// on). Expansion only ever **adds** transcript hits (the live cue plus each pinned objective,
+/// unioned and de-duped); decisions recall stays on the live cue, so a flag-off build is
+/// **byte-identical** to today.
+pub const DYN_MEM_QEXPAND_KEYS: &[&str] = &["JACK_DYN_MEM_QEXPAND"];
 /// The env name for the **judge endpoint** (#221/#224): `JACK_JUDGE_URL`. The judge is Jack's own
 /// client for a local calibrated-yes/no service; Jack uses its own name (#153 class 2) rather than
 /// the service's `HUNCH_URL`, and defaults to the service's loopback address when unset.
@@ -346,6 +354,7 @@ mod tests {
             JUDGE_MODEL_KEYS,
             JUDGE_API_KEY_KEYS,
             DYNMEM_SCOPE_KEYS,
+            DYN_MEM_QEXPAND_KEYS,
         ] {
             assert_eq!(chain.len(), 1, "chain must be JACK_-only: {chain:?}");
             assert!(
