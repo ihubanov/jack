@@ -139,6 +139,34 @@ presence claim, comes from the declared ledger `conformance/surface-gaps.txt`.
 
 | 2026-10-14 | **`--allowed-tools` / `--allowedTools` and `--disallowed-tools` / `--disallowedTools` implemented (#164, surface parity S2).** Both spellings of each twin are ONE option (the camelCase form is a visible alias, so it stays on `--help` — the surface-coverage gate parses `--help`). The value is comma- or space-separated and the flag is repeatable. `--allowed-tools` is a **pre-approval list**, NOT a whitelist — an unnamed tool is not removed; `--disallowed-tools` **removes** the named bare tool(s) (an unknown name is silently ignored; a scoped `Bash(git:*)` entry does NOT remove), and a tool named in both is disallowed (deny wins). The removal is applied to the advertised set and dispatch on the `-p`/held path (`turn.rs`, `prepare`), the interactive path (`interactive.rs`) and the wire-side `--dump-tools`; the allow list is recorded as permission-engine `Allow` rules. This closes four of the 32 missing flags from the RULED CORE set (#155) | The **claude-local FORK** (`1.0.0-local+gfc2a543f4.20261014`), driven at its entrypoint `node dist/cli.mjs` (the `run.sh`/`probe-reference.sh` launcher is NOT the oracle — it mangles argv). A local capture gateway at `ANTHROPIC_BASE_URL` gave the request `tools` array (removal oracle, 29 tools at baseline) and `--help` gave the surface. Seven cases observed by execution: comma/space/repeat, unknown-ignored, scoped-pattern-not-removing, allow∩deny deny-wins, missing-value exit 1, kebab⇄camel identical. No reference source read. (First pass mis-ran against the official `~/.local/bin/claude` 2.1.299 ELF; re-probed against the fork — rows reproduced identically.) | `docs/spec/perm/permission-model.md` §2, §2.1 | `conformance/fixtures/harness/jack-{allowed,disallowed}-tools-*.meta.json`, `jack-deny-beats-allow.meta.json` |
 
+# Provenance — core — #164: the `--tools` acceptance contract
+
+Observation-backed provenance for the `--tools` selection flag (#164 / #155 bucket B).
+
+**Scope of this MR: none of the rows below are new executions.** They are the 2026-10-14
+non-interactive sweep rows, re-stated against the spec page so the observed contract has a
+provenance anchor. No probe was launched for this change; the sweep
+(`docs/spec/core/observation-sweep-noninteractive.md` §#164) and the pinned help capture are the
+observations. Fork vintage, scratch `CLAUDE_CONFIG_DIR`, plugins/MCP off, one launch at a time and
+probe interlock are as recorded in that sweep.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-14 | `--tools nosuchtool -p hi` exits **0**: the value is accepted with **no validation** against the built-in set, and a turn runs | non-interactive sweep §#164: `node dist/cli.mjs --tools nosuchtool -p hi` (rc 0) | `docs/spec/tools/tool-set.md` §5, `docs/spec/core/cli-surface.md` §3 | — (sweep row; no golden fixture) |
+| 2026-10-14 | The help string is exactly: `--tools <tools...>` — "Specify the list of available built-in tools from the built-in set. Use `""` to disable all tools, `default` to use all tools, or specify tool names (e.g. `Bash,Edit,Read`)." | pinned capture `conformance/fixtures/core/cli-help.txt:56` | `docs/spec/tools/tool-set.md` §5 | `conformance/fixtures/core/cli-help.txt` |
+
+**Declared non-coverage (not observed, not inferred):**
+
+- Whether `""` empties the `tools` array, whether `default` is a literal sentinel or a resolution
+  step, and whether a named subset shrinks the array.
+- How `--tools` composes with `--allowed-tools` / `--disallowed-tools` (override, intersection, or
+  independence). The reference's deny-wins rule is documented for the allow/deny pair only.
+- Tokenisation: the help shows a comma example, but the parameter is variadic; whether a
+  comma-joined value is split is not observed.
+- The flag's **implementation** state is unchanged: `--tools` still has no parser field in
+  `crates/jack-cli/src/main.rs`, and the row remains declared `core-planned` in
+  `conformance/surface-gaps.txt`. This MR pins the oracle; it does not land the flag.
+
 # Provenance — core — #165 debug: `--debug` / `--debug-file`
 
 Observation-backed provenance for the debug flags (#165). The reference under test is the pinned

@@ -141,7 +141,8 @@ round-trip was recorded. Establish that by capturing a turn in which the model e
 
 - **Conditional tools.** Whether a tool is omitted from the `tools` array under some settings
   (e.g. worktree/team/plan tools, or `--tools ""`) is not established here — the flags exist
-  (cli-surface spec §3) but their effect on this array was not probed.
+  (cli-surface spec §3) but their effect on this array was not probed. The **acceptance** half is
+  now observed (§5); the effect on the array is still unprobed.
 - **MCP tool naming.** MCP tools appear with a `mcp__<server>__<tool>` naming scheme (seen in the
   session's own tool list) and are **deferred** (loaded via `find_tools`) rather than all sent
   upfront; the exact inclusion rule is not probed here.
@@ -149,3 +150,31 @@ round-trip was recorded. Establish that by capturing a turn in which the model e
   `additionalProperties` behaviour is not separately characterised.
 - **Description bytes** are version-specific; the authoritative text for the pinned commit is
   `tools/tools.json`.
+
+---
+
+## 5. `--tools` — the observed acceptance contract
+
+`--tools` is the **selection** flag: it names which built-ins a turn may use. What follows is
+**observed**, not inferred from the help text. Source: the non-interactive sweep
+(`docs/spec/core/observation-sweep-noninteractive.md` §#164, recorded 2026-10-14) and the pinned
+help capture `conformance/fixtures/core/cli-help.txt:56`.
+
+| Observation | Result |
+|---|---|
+| `--tools nosuchtool -p hi` | exit **0** — the value is accepted with **no validation** against the built-in set, and a turn runs |
+| `--help` (pinned capture) | `--tools <tools...>` — *"Specify the list of available tools from the built-in set. Use "" to disable all tools, "default" to use all tools, or specify tool names (e.g. "Bash,Edit,Read")."* |
+
+**Declared non-coverage — do NOT infer these from the above:**
+
+- **The wire effect.** Whether `""` actually sends an empty `tools` array, whether `default` is a
+  literal sentinel or a resolution step, and whether a named subset shrinks the array, are **not
+  observed** (§4).
+- **Composition with allow/deny.** How `--tools` composes with `--allowed-tools` /
+  `--disallowed-tools` — override, intersection, or independence — is **not observed**. The
+  reference's deny-wins rule is documented for the allow/deny pair only, not for this flag.
+- **Tokenisation.** The help text shows a comma example, but the parameter is variadic
+  (`<tools...>`); whether a single comma-joined value is split is **not observed**. Note the
+  sibling flags state "comma or space-separated" explicitly; `--tools` does not.
+- **An unknown name is silently accepted** — the observation is that no error is raised, not that
+  the name is understood. Treat unknown values as semantically undefined.
