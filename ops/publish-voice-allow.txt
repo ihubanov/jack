@@ -55,8 +55,8 @@ crates/jack-provider/src/lib.rs:71	Match arm on `ADAPTER_ANTHROPIC` building the
 crates/jack-provider/src/lib.rs:93	Match arm on `ADAPTER_ANTHROPIC` — the Messages-API adapter dispatch
 # ---------------------------------------------------------------------------------------------
 # jack-sage — the reference's OBSERVED SAGE-client values (#130-class observed identifiers).
-crates/jack-sage/src/wire.rs:65	`OBSERVED_PROVIDER = "beast-sage"` — the reference's captured SAGE-client provider value (#130-class observed identifier)
-crates/jack-sage/src/wire.rs:68	`OBSERVED_AGENT_DOMAIN = "beast-sage.v2.agents"` — the reference's captured SAGE-client domain (#130-class observed identifier)
+crates/jack-sage/src/wire.rs:66	`OBSERVED_PROVIDER = "beast-sage"` — the reference's captured SAGE-client provider value (#130-class observed identifier)
+crates/jack-sage/src/wire.rs:69	`OBSERVED_AGENT_DOMAIN = "beast-sage.v2.agents"` — the reference's captured SAGE-client domain (#130-class observed identifier)
 crates/jack-sage/src/wire.rs:527	The `~/.sage-beast` key directory — the reference's observed SAGE-client key path (#130-class observed identifier)
 crates/jack-sage/src/wire.rs:528	The `beast-agent.key` filename — observed in conformance/fixtures/beast/sage-signing-observed.json; ops/sage-url-ownership-gate.sh plants the key at this path, so renaming breaks the gate
 crates/jack-sage/src/wire.rs:533	The `~/.sage-beast/beast-agent.key` error message string — the reference's observed SAGE-client key path (#130-class observed identifier)
