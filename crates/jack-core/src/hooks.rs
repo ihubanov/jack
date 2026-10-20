@@ -57,7 +57,12 @@ impl CommandHookEmitter {
 impl HookEmitter for CommandHookEmitter {
     fn emit(&self, event: &str, payload: &Value) {
         // Nothing configured for this event, nothing to spawn.
-        if self.config.0.get(event).is_none_or(|matchers| matchers.is_empty()) {
+        if self
+            .config
+            .0
+            .get(event)
+            .is_none_or(|matchers| matchers.is_empty())
+        {
             return;
         }
         let config = Arc::clone(&self.config);
@@ -79,7 +84,7 @@ impl HookEmitter for CommandHookEmitter {
 /// fail-open posture the bus itself takes.
 ///
 /// `transcript_path` is the **parent** session's transcript (`<config-home>/projects/<slug>/
-/// <session-id>.jsonl`), which is what the reference puts in both subagent payloads.
+/// <session-id>.jsonl`), as observed in both subagent payload fixtures.
 #[must_use]
 pub fn open_session_seam(config_home: &Path, cwd: &Path, session_id: &str) -> SubagentHookSeam {
     let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
@@ -152,7 +157,7 @@ impl SubagentHookSeam {
     /// Fire `SubagentStop` for a spawn that has joined, carrying the child's final message.
     ///
     /// `permission_mode` is the child's **resolved** mode when the caller knows it; `None` omits
-    /// the field rather than inventing the reference's default (umbrella #256).
+    /// the field rather than inventing a default (umbrella #256).
     pub fn stop(
         &self,
         agent_id: &str,

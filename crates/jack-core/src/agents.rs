@@ -1016,7 +1016,9 @@ const DEFAULT_SUBAGENT_TYPE: &str = "general-purpose";
 
 /// The `agent_type` a subagent hook payload carries (observed field, `hooks/subagent-start.json`).
 fn agent_type_of(spec: &SubagentSpec) -> &str {
-    spec.subagent_type.as_deref().unwrap_or(DEFAULT_SUBAGENT_TYPE)
+    spec.subagent_type
+        .as_deref()
+        .unwrap_or(DEFAULT_SUBAGENT_TYPE)
 }
 
 /// Runs a subagent for a [`SubagentSpec`] and returns its report as a tool result.
@@ -1617,7 +1619,10 @@ mod tests {
         assert!(start.get("permission_mode").is_none());
 
         assert_eq!(stop["hook_event_name"], "SubagentStop");
-        assert_eq!(stop["agent_id"], start["agent_id"], "one id across the pair");
+        assert_eq!(
+            stop["agent_id"], start["agent_id"],
+            "one id across the pair"
+        );
         assert_eq!(stop["permission_mode"], "bypassPermissions");
         assert_eq!(stop["stop_hook_active"], false);
         assert_eq!(stop["last_assistant_message"], "SUBOK");

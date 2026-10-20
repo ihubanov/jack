@@ -162,7 +162,7 @@ pub fn subagent_start_payload(
 /// **Declared, not observed** (and therefore left out rather than invented):
 /// `agent_transcript_path` — Jack does not yet write a per-subagent transcript file, so there is
 /// no honest value to send. `permission_mode` is included **only** when the caller knows the
-/// child's resolved mode (`None` omits it), rather than fabricating the reference's default.
+/// child's resolved mode (`None` omits it), rather than fabricating a default.
 #[must_use]
 pub fn subagent_stop_payload(
     session_id: &str,
