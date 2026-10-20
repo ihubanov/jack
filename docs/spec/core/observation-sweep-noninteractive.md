@@ -260,6 +260,10 @@ pin/re-capture decision is theirs, not this note's.)
   `core/cli-subcommands-runtime.json` for the §#170/#172/#169 runtime outputs (`agents`,
   `mcp list`, `plugin list`, `plugin marketplace list`) and the §#164–#168 error strings.
   Do **not** duplicate `core/cli-help.txt` / `core/cli-subcommands-help.txt`.
+  *Landed 2026-10-20:* `core/cli-subcommands-runtime.json` (+ `.meta.json`) — the §#169/#170/#172
+  runtime cases, captured against a controlled scratch config (sibling meta `setup`); every case is
+  `pending` until its issue lands (see `docs/provenance/core/250-subcommands-runtime-fixture.md`).
+  Activation caveat: the `cli-cases` driver does not yet honour a manifest `setup` tree.
 - **Architect — CI wiring:** `ops/surface-coverage-gate.sh` **is invoked nowhere in
   `.gitlab-ci.yml`** (a repeat of the #136 "the gate exists and ran nowhere" defect). The
   declared-gap accounting is therefore unenforced. A job block is proposed, not committed here

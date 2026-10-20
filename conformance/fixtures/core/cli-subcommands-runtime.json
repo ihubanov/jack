@@ -1,0 +1,81 @@
+{
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "captured_against_version": "1.0.0-local (Claude Code)",
+  "oracle": "node dist/cli.mjs (reference entrypoint, executed directly; NOT run.sh/probe-reference.sh)",
+  "pin_caveat": "The running bundle reports `1.0.0-local (Claude Code)` with no build stamp (rebuilt 2026-10-20), so the running commit is not confirmable from the binary; `captured_against_commit` names reference.lock's pin.",
+  "note": "Runtime outputs of the S7/S8/S10 subcommands (agents / mcp / plugin). The config-dependent cases were observed with the CONTROLLED scratch config in the sibling meta `setup` (one user agent, one plugin installed from a directory marketplace, a project `.mcp.json` with one stdio server); `agents list` / `mcp get` / `plugin validate` are config-independent. stdout/stderr captured separately, exit code per invocation.",
+  "cases": [
+    {
+      "name": "agents",
+      "args": [
+        "agents"
+      ],
+      "exit": 0,
+      "stdout": "8 active agents\n\nUser agents:\n  demo-user-agent · inherit\n\nPlugin agents:\n  demo-plugin:demo-plugin-agent · inherit\n\nBuilt-in agents:\n  claude-code-guide · haiku\n  claude-takeover · inherit\n  Explore · haiku\n  general-purpose · inherit\n  Plan · inherit\n  statusline-setup · sonnet\n",
+      "stderr": ""
+    },
+    {
+      "name": "agents-list",
+      "args": [
+        "agents",
+        "list"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "error: too many arguments for 'agents'. Expected 0 arguments but got 1.\n"
+    },
+    {
+      "name": "mcp-list",
+      "args": [
+        "mcp",
+        "list"
+      ],
+      "exit": 0,
+      "stdout": "Checking MCP server health...\n\ndemo-server: node mcp-demo-server.js - ✓ Connected\n",
+      "stderr": ""
+    },
+    {
+      "name": "mcp-get-nosuch",
+      "args": [
+        "mcp",
+        "get",
+        "nosuch"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "No MCP server found with name: nosuch\n"
+    },
+    {
+      "name": "plugin-list",
+      "args": [
+        "plugin",
+        "list"
+      ],
+      "exit": 0,
+      "stdout": "Installed plugins:\n\n  ❯ demo-plugin@jack-capture\n    Version: 0.0.1\n    Scope: user\n    Status: ✔ enabled\n\n",
+      "stderr": ""
+    },
+    {
+      "name": "plugin-marketplace-list",
+      "args": [
+        "plugin",
+        "marketplace",
+        "list"
+      ],
+      "exit": 0,
+      "stdout": "Configured marketplaces:\n\n  ❯ jack-capture\n    Source: Directory (/tmp/jcap-mkt)\n\n",
+      "stderr": ""
+    },
+    {
+      "name": "plugin-validate-badpath",
+      "args": [
+        "plugin",
+        "validate",
+        "/nonexistent-xyz"
+      ],
+      "exit": 1,
+      "stdout": "Validating plugin manifest: /nonexistent-xyz\n\n✘ Found 1 error:\n\n  ❯ file: File not found: /nonexistent-xyz\n\n✘ Validation failed\n",
+      "stderr": ""
+    }
+  ]
+}
