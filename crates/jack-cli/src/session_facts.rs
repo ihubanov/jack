@@ -16,6 +16,7 @@
 //! | P-16 MCP instructions | the **connection result** passed in by the caller (a failed server is never passed) |
 //! | P-17 scratchpad | `JACK_SCRATCHPAD_DIR`, else setting `scratchpad` = true → `<config-home>/scratchpad` |
 //! | P-18 result clearing | `JACK_FUNCTION_RESULT_CLEARING` (kept count), else setting `functionResultClearing` |
+//! | P-13 knowledge cutoff | `JACK_KNOWLEDGE_CUTOFF` (direct), else setting `knowledge_cutoffs` = a **model→cutoff map** looked up by the resolved model id |
 //!
 //! Every knob is Jack's **own** name (the `JACK_*` convention, #153 class 2); these features have no
 //! observed config surface, so the names are Jack's design, chosen to match the env chains
@@ -36,6 +37,8 @@ const OUTPUT_STYLE_KEYS: &[&str] = &["JACK_OUTPUT_STYLE"];
 const SCRATCHPAD_KEYS: &[&str] = &["JACK_SCRATCHPAD_DIR"];
 /// `JACK_FUNCTION_RESULT_CLEARING` — the number of most-recent tool results always kept (P-18).
 const CLEARING_KEYS: &[&str] = &["JACK_FUNCTION_RESULT_CLEARING"];
+/// `JACK_KNOWLEDGE_CUTOFF` — a direct knowledge-cutoff value for the session (P-13).
+const KNOWLEDGE_CUTOFF_KEYS: &[&str] = &["JACK_KNOWLEDGE_CUTOFF"];
 
 /// The resolved inputs a session's [`Facts`] are built from. Owned by the caller so the *same*
 /// values the run uses are the ones the prompt renders from.
@@ -139,6 +142,30 @@ fn clearing_kept(layers: &SettingsLayers) -> Option<u32> {
     }
 }
 
+/// The model's knowledge cutoff (P-13), or empty when none is known.
+///
+/// Jack ships **no** model→cutoff table: the reference derives the cutoff from one, but that table
+/// is not observable here and inventing dates would be a **fabricated fact** (#148 posture). The
+/// source is therefore **configured**, and the renderer's `Your knowledge cutoff is …` sentence is
+/// emitted only when a value is actually supplied — an unknown model leaves it empty and the
+/// sentence correctly absent. Resolution, highest first:
+///
+/// 1. `JACK_KNOWLEDGE_CUTOFF` — a direct value for this session.
+/// 2. the `knowledge_cutoffs` setting — a **model→cutoff map** (model id → cutoff); the resolved
+///    model id (`SessionConfig::model`) is looked up in it.
+///
+/// This is the honest form of "add a source" for #248: the branch the renderer already carries
+/// ([`jack_core::prompt::environment`]) becomes reachable from the binary without manufacturing a
+/// date for a model Jack cannot observe.
+fn knowledge_cutoff(layers: &SettingsLayers, model: &str) -> String {
+    if let Some(direct) = jack_config::env_first_set(KNOWLEDGE_CUTOFF_KEYS) {
+        return direct;
+    }
+    resolved_setting(layers, "knowledge_cutoffs")
+        .and_then(|value| value.get(model).and_then(value_str))
+        .unwrap_or_default()
+}
+
 /// The memory / persistent-instruction files in scope (P-12), in precedence order (user, then
 /// project), read **verbatim**. A file that is absent contributes nothing.
 fn memory_files(config_home: &Path, cwd: &Path) -> Vec<MemoryFile> {
@@ -180,7 +207,7 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
         platform: std::env::consts::ARCH.to_string(),
         shell: std::env::var("SHELL").unwrap_or_default(),
         model: cfg.model.clone(),
-        knowledge_cutoff: String::new(),
+        knowledge_cutoff: knowledge_cutoff(&cfg.layers, &cfg.model),
         memory_files: memory_files(&cfg.config_home, &cfg.cwd),
         language: language(&cfg.layers),
         output_style,
@@ -311,6 +338,52 @@ mod tests {
         let facts = build_facts(&cfg);
         assert_eq!(facts.memory_files.len(), 1);
         assert!(facts.memory_files[0].contents.contains("project rule"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A configured model→cutoff map supplies the P-13 fact — the source that makes the renderer's
+    /// `Your knowledge cutoff is …` sentence reachable from the binary (#248). A model the map does
+    /// not name leaves the fact empty (an honest unknown, never a default).
+    #[test]
+    fn a_configured_model_to_cutoff_map_supplies_the_fact() {
+        let dir = std::env::temp_dir().join(format!("jack-facts-cutoff-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let user = dir.join("settings.json");
+        std::fs::write(
+            &user,
+            r#"{"knowledge_cutoffs":{"jack-1":"2026-01","other-model":"2025-06"}}"#,
+        )
+        .unwrap();
+        let layers = SettingsLayers {
+            managed: PathBuf::from("/nonexistent/managed.json"),
+            user: user.clone(),
+            project: PathBuf::from("/nonexistent/project.json"),
+            local: PathBuf::from("/nonexistent/local.json"),
+        };
+        let known = SessionConfig {
+            cwd: dir.join("cwd"),
+            config_home: dir.clone(),
+            layers,
+            model: "jack-1".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+        };
+        assert_eq!(build_facts(&known).knowledge_cutoff, "2026-01");
+
+        let unknown = SessionConfig {
+            cwd: dir.join("cwd"),
+            config_home: dir.clone(),
+            layers: SettingsLayers {
+                managed: PathBuf::from("/nonexistent/managed.json"),
+                user: user.clone(),
+                project: PathBuf::from("/nonexistent/project.json"),
+                local: PathBuf::from("/nonexistent/local.json"),
+            },
+            model: "not-in-the-map".into(),
+            extra_dirs: vec![],
+            connected_mcp: vec![],
+        };
+        assert!(build_facts(&unknown).knowledge_cutoff.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
