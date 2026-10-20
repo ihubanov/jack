@@ -45,8 +45,8 @@ use jack_perm::{Decision, PermissionContext, PermissionEngine, WorkspaceTrust};
 use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{
-    Backend, Checkpoint, InputEvent, Key, MenuKey, MouseHint, PermissionDecision, RewindChoice,
-    ScrollCmd, StopReason, TuiUi, Ui, UiEvent,
+    Backend, Checkpoint, ComposerKey, InputEvent, Key, MenuKey, MouseHint, PermissionDecision,
+    RewindChoice, ScrollCmd, StopReason, TuiUi, Ui, UiEvent,
 };
 use serde_json::Value;
 
@@ -351,6 +351,16 @@ pub async fn run_interactive(
             return ExitCode::from(1);
         }
     };
+    // 3a. The key table (T-49): the pinned defaults with the user's `keybindings` merged over
+    //     them. Resolved BEFORE the key reader starts, so dispatch, the dialogs and the status
+    //     hints all read one table. A bad entry is reported and skipped (fail-open), never fatal.
+    let config_home = SessionStore::from_env(cwd.clone())
+        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()))
+        .home()
+        .to_path_buf();
+    let settings_layers = jack_config::SettingsLayers::resolve(&cwd, &config_home);
+    let keymap = crate::keybindings::resolve(&settings_layers);
+    ui.set_keymap(keymap.clone());
 
     // 3b. The workspace-trust question (#202), asked THROUGH the TUI now that it owns the screen —
     //     `main` used to ask it with a bare `read_line` before the TUI existed. The answer comes
@@ -537,14 +547,10 @@ pub async fn run_interactive(
     // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
     // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
     // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
-    let config_home = SessionStore::from_env(cwd.clone())
-        .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()))
-        .home()
-        .to_path_buf();
     let facts = crate::session_facts::build_facts(&crate::session_facts::SessionConfig {
         cwd: cwd.clone(),
         config_home: config_home.clone(),
-        layers: jack_config::SettingsLayers::resolve(&cwd, &config_home),
+        layers: settings_layers,
         model: agent_config.model.clone(),
         extra_dirs: add_dir.iter().map(|d| d.display().to_string()).collect(),
         connected_mcp: mcp_instructions,
@@ -672,6 +678,8 @@ pub async fn run_interactive(
     let mode_confirmed_driver = Arc::clone(&mode_confirmed);
     // T-44: the key reader toggles the full-screen transcript view through this handle.
     let transcript_ui = Arc::clone(&ui);
+    // T-49: the modal router needs the same live table to recognise a rebound dialog key.
+    let modal_keymap = keymap.clone();
     // T-40: paint the initial indicator so the mode in force is visible before the first cycle.
     ui.set_permission_mode(
         jack_tui::PermMode::from_bypass(bypass.load(std::sync::atomic::Ordering::Relaxed)).label(),
@@ -681,6 +689,7 @@ pub async fn run_interactive(
         Arc::clone(&turn_active),
         Arc::clone(&bypass),
         Arc::clone(&mode_confirmed),
+        keymap.clone(),
         move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
         move |cmd| scroll_ui.scroll(cmd),
@@ -730,7 +739,7 @@ pub async fn run_interactive(
                     }
                     _ => {}
                 }
-                if let Some(k) = to_keymap_key(code, mods) {
+                if let Some(k) = to_keymap_key(&modal_keymap, code, mods) {
                     if let Some(decision) = modal_ui.apply_dialog_key(k) {
                         return ModalRoute::Resolved(InputEvent::PermissionResolved { decision });
                     }
@@ -749,7 +758,7 @@ pub async fn run_interactive(
                     }
                     _ => {}
                 }
-                if let Some(k) = to_keymap_key(code, mods) {
+                if let Some(k) = to_keymap_key(&modal_keymap, code, mods) {
                     if let Some(choice) = modal_ui.apply_rewind_key(k) {
                         return ModalRoute::Resolved(InputEvent::RewindResolved { choice });
                     }
@@ -770,7 +779,7 @@ pub async fn run_interactive(
                     }
                     _ => {}
                 }
-                if let Some(k) = to_keymap_key(code, mods) {
+                if let Some(k) = to_keymap_key(&modal_keymap, code, mods) {
                     if let Some(accepted) = modal_ui.apply_mode_confirm_key(k) {
                         return ModalRoute::Resolved(InputEvent::ModeConfirmResolved { accepted });
                     }
@@ -1369,30 +1378,50 @@ async fn emit_messages<U: Ui>(ui: &U, messages: &[Message], turn: u64) {
     }
 }
 
-/// Translate a crossterm key event to the pure keymap's [`Key`] (#77), so the key reader consults
-/// the same map this crate documents. Keys the map does not bind — ordinary text, scroll keys,
-/// `Backspace` — return `None` and are handled raw by the caller.
+/// Translate a crossterm key event to the pure keymap's [`Key`] (#77, T-49), so the key reader
+/// consults the same live table the session installed.
+///
+/// Named keys (`Enter`/`Esc`/`Tab`/`shift+tab`) always translate: if the live table has no action
+/// for one, the reader treats it as unbound and it does nothing. Character keys translate only when
+/// the table actually binds them (a default binding, or a user override such as `ctrl+g`), so
+/// ordinary text and scroll/edit keys still return `None` and are handled raw by the caller.
 fn to_keymap_key(
+    keymap: &jack_tui::Keymap,
     code: crossterm::event::KeyCode,
     mods: crossterm::event::KeyModifiers,
 ) -> Option<Key> {
     use crossterm::event::{KeyCode, KeyModifiers};
     let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let alt = mods.contains(KeyModifiers::ALT);
     let shift = mods.contains(KeyModifiers::SHIFT);
-    match code {
-        KeyCode::Enter => Some(Key::Enter),
-        KeyCode::Esc => Some(Key::Esc),
-        KeyCode::BackTab => Some(Key::ShiftTab),
-        KeyCode::Tab if shift => Some(Key::ShiftTab),
-        KeyCode::Tab => Some(Key::Tab),
-        KeyCode::Char('c') if ctrl => Some(Key::CtrlC),
-        KeyCode::Char('d') if ctrl => Some(Key::CtrlD),
-        KeyCode::Char('q') if ctrl => Some(Key::CtrlQ),
-        KeyCode::Char('t') if ctrl => Some(Key::CtrlT),
-        KeyCode::Char('e') if ctrl => Some(Key::CtrlE),
-        KeyCode::Char('o') if ctrl => Some(Key::CtrlO),
+    let named = match code {
+        KeyCode::Enter => Some(Key::ENTER),
+        KeyCode::Esc => Some(Key::ESC),
+        KeyCode::BackTab => Some(Key::SHIFT_TAB),
+        KeyCode::Tab if shift => Some(Key::SHIFT_TAB),
+        KeyCode::Tab => Some(Key::TAB),
         _ => None,
+    };
+    if named.is_some() {
+        return named;
     }
+    let KeyCode::Char(c) = code else {
+        return None;
+    };
+    // Terminals report `ctrl+C` and `ctrl+c` alike; the table normalises ctrl/alt characters to
+    // lower case (see `Key::parse`), so the event does too.
+    let c = if ctrl || alt {
+        c.to_ascii_lowercase()
+    } else {
+        c
+    };
+    let key = Key {
+        code: jack_tui::KeyCode::Char(c),
+        ctrl,
+        alt,
+        shift: false,
+    };
+    (keymap.composer(key).is_some() || keymap.dialog(key).is_some()).then_some(key)
 }
 
 /// How the key reader routed one keystroke with respect to an open modal (#247).
@@ -1493,9 +1522,10 @@ impl PermissionEngine for UiEngine {
 /// `Ctrl-C` is Jack's own process escape, not a reproduced reference binding (its binding was
 /// not observed; `#77` holds it). A read error (terminal gone) ends the session.
 ///
-/// Interrupt and exit follow the operator-specified map in [`jack_tui::composer_key`]
-/// (`docs/TUI_ARCHITECTURE_SPEC.md` §9.5/§10): the pure keymap is the authority on what each key
-/// *means*, while the policy this loop owns is the timing and the empty-composer condition —
+/// Interrupt and exit follow the **live** key table ([`jack_tui::Keymap`]: the operator-specified
+/// defaults of `docs/TUI_ARCHITECTURE_SPEC.md` §9.5/§10, with any user `keybindings` merged over
+/// them, T-49): the table is the authority on what each key *means*, while the policy this loop
+/// owns is the timing and the empty-composer condition —
 /// - `Esc` and `Ctrl-C` are the **interrupt** intent. `Esc` fires only while a turn streams
 ///   (`turn_active`), matching §9.5 "Esc while streaming aborts". On an idle, non-empty composer a
 ///   **double** `Esc` within [`ESC_CLEAR_WINDOW`] clears the input into history (T-16, §3.5); the
@@ -1514,6 +1544,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
     mode_confirmed: Arc<std::sync::atomic::AtomicBool>,
+    keymap: jack_tui::Keymap,
     on_edit: F,
     on_mouse: M,
     on_scroll: S,
@@ -1548,11 +1579,11 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
         let echo = |c: &jack_tui::Composer| on_edit(c.text(), c.caret());
         // The Ctrl-C double-press window (§9.5): a second press within `CTRL_C_EXIT_WINDOW` exits.
         let mut last_ctrl_c: Option<std::time::Instant> = None;
-        // T-16 (§3.5): Esc has TWO handling sites in this loop — the keymap's `Some(Key::Esc)` arm
-        // (which fires today, since `to_keymap_key` maps Esc unconditionally) and the fall-through
-        // `KeyCode::Esc` arm. Both call this ONE helper so the double-press detector sees every
-        // press wherever an Esc lands, and the single-Esc interrupt (§9.5) and the dropdown's
-        // precedence (#213) stay in step with it.
+        // T-16 (§3.5): Esc has TWO handling sites in this loop — the table's
+        // `Some(ComposerKey::Interrupt)` arm (which fires today, since Esc is bound there by
+        // default) and the fall-through `KeyCode::Esc` arm. Both call this ONE helper so the
+        // double-press detector sees every press wherever an Esc lands, and the single-Esc
+        // interrupt (§9.5) and the dropdown's precedence (#213) stay in step with it.
         let mut last_esc: Option<Instant> = None;
         let handle_esc = |composer: &mut jack_tui::Composer, last_esc: &mut Option<Instant>| {
             // #213: the dropdown wins Esc. Dismissing it resets the window, so a dropdown-close is
@@ -1609,12 +1640,14 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
                             continue;
                         }
                     }
-                    // The pure keymap (#77) is the authority on the interrupt/exit keys; the
-                    // timing/policy for each intent lives in the arms below. Everything the map
-                    // does not bind falls through to the composer caret/scroll story (T-10, #202).
+                    // The live key table (#77, T-49) is the authority on what each key means; the
+                    // timing/policy for each ACTION lives in the arms below, so a rebound key keeps
+                    // its action's semantics. Everything the table does not bind falls through to
+                    // the composer caret/scroll story (T-10, #202).
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                    match to_keymap_key(key.code, key.modifiers) {
-                        Some(Key::Enter) => {
+                    let mapped_key = to_keymap_key(&keymap, key.code, key.modifiers);
+                    match mapped_key.and_then(|k| keymap.composer(k)) {
+                        Some(ComposerKey::Submit) => {
                             // T-11 (multiline): an EXPLICIT modifier — `shift+Enter` — inserts a
                             // newline instead of submitting; and a trailing `\` is the shell-style
                             // continuation, so Enter on `...\` drops the backslash and inserts a
@@ -1666,7 +1699,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
                         // the first time it would step into `bypass` (and only then), open the opt-in
                         // dialog instead of flipping. A confirmed session (or a `--permission-mode
                         // bypassPermissions` launch) steps straight in; leaving bypass never asks.
-                        Some(Key::ShiftTab) => {
+                        Some(ComposerKey::CycleMode) => {
                             let entering_bypass = !bypass.load(Ordering::Relaxed);
                             let confirmed = mode_confirmed.load(Ordering::Relaxed);
                             if entering_bypass && !confirmed {
@@ -1680,8 +1713,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
                         // renderer owns the screen state, so the key reader just calls through; the
                         // same key toggles it back. A dialog/rewind overlay still owns the keyboard
                         // (routed earlier), so this never fires mid-answer.
-                        Some(Key::CtrlO) => on_transcript(),
-                        Some(Key::CtrlC) => {
+                        Some(ComposerKey::ToggleTranscript) => on_transcript(),
+                        Some(ComposerKey::InterruptExit) => {
                             let now = std::time::Instant::now();
                             let is_double = last_ctrl_c
                                 .is_some_and(|t| now.duration_since(t) < CTRL_C_EXIT_WINDOW);
@@ -1694,23 +1727,25 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
                             // `Interrupt` to turn into the "Press Ctrl-C again to exit" hint.
                             let _ = tx.send(InputEvent::Interrupt);
                         }
-                        Some(Key::Esc) => {
+                        Some(ComposerKey::Interrupt) => {
                             // #213 dismisses the dropdown; §9.5 aborts a streaming turn; T-16 clears
                             // on a double press. All of that lives in the one helper (above).
                             handle_esc(&mut composer, &mut last_esc);
                         }
-                        Some(Key::CtrlD) => {
+                        Some(ComposerKey::ExitIfEmpty) => {
                             // §9.5: Ctrl-D exits only an EMPTY composer.
                             if composer.is_empty() {
                                 let _ = tx.send(InputEvent::Quit);
                                 break;
                             }
                         }
-                        Some(Key::CtrlQ) => {
+                        Some(ComposerKey::Exit) => {
                             let _ = tx.send(InputEvent::Quit);
                             break;
                         }
-                        Some(Key::Tab) => {
+                        // Tab is a menu key, not a table action: it completes the dropdown while
+                        // one is open. (A user binding that also claims the Tab key wins above.)
+                        None if mapped_key == Some(Key::TAB) => {
                             // #213 (T-52/T-53/T-54): Tab completes the current dropdown source —
                             // a slash command (`/q` → `/quit`), or a file path when the menu is open
                             // on an `@`/path-like token (`@sr` → `@src/`). Routed through the
@@ -1722,10 +1757,10 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
                                 echo(&composer);
                             }
                         }
-                        // Mapped keys that are not composer bindings (the dialog's Ctrl-E, the
-                        // onboarding Ctrl-T) do nothing in the composer. `ShiftTab` is NOT here —
-                        // it now cycles the permission mode (T-40, arm above).
-                        Some(Key::CtrlT | Key::CtrlE) => {}
+                        // A named key the live table does not bind (the dialog's Ctrl-E, the
+                        // onboarding Ctrl-T, or any action the user unbound with `null`) does
+                        // nothing in the composer — it must not leak into the text buffer.
+                        None if mapped_key.is_some() => {}
                         // Not a mapped key: ordinary text, editing, and keyboard scrollback.
                         None => match key.code {
                             // Caret motions (T-10). `Home`/`End` move the caret while editing, but

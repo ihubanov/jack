@@ -258,6 +258,11 @@ pub struct TuiUi<B: Backend> {
     /// ([`TuiUi::toggle_transcript_screen`]); the same [`TuiUi::scroll_back`] offset drives both
     /// screens, so PgUp/PgDn keep scrolling here. Defaults to `false` (the prompt screen).
     transcript_screen: Mutex<bool>,
+    /// The live key → action table (**T-49**): the pinned defaults merged with any user
+    /// `keybindings` overrides. The open dialogs resolve keys through it, and the idle status
+    /// row's hints are derived from it, so a rebound key never advertises the old binding
+    /// (the T-50 invariant). Set once at session start by the runner ([`TuiUi::set_keymap`]).
+    keymap: Mutex<crate::keymap::Keymap>,
 }
 
 impl<B: Backend> TuiUi<B> {
@@ -301,6 +306,7 @@ impl<B: Backend> TuiUi<B> {
             composer_cursor: Mutex::new(0),
             perm_mode: Mutex::new("default".to_string()),
             transcript_screen: Mutex::new(false),
+            keymap: Mutex::new(crate::keymap::Keymap::defaults()),
         };
         // Paint an initial frame so a freshly-started session is not a blank terminal. A real
         // TUI shows its chrome before the first event; the PTY gate captures this first frame,
@@ -475,6 +481,13 @@ impl<B: Backend> TuiUi<B> {
     /// token through it, so changing the theme re-hues the row without touching a call site.
     pub fn set_theme(&self, theme: Theme) {
         *self.theme.lock().unwrap() = theme;
+        self.draw();
+    }
+
+    /// Install the session's resolved key table — the pinned defaults with the user's
+    /// `keybindings` merged over them (**T-49**) — and redraw so the idle hint row follows.
+    pub fn set_keymap(&self, keymap: crate::keymap::Keymap) {
+        *self.keymap.lock().unwrap() = keymap;
         self.draw();
     }
 
@@ -708,7 +721,7 @@ impl<B: Backend> TuiUi<B> {
     /// is cleared and the frame redrawn.
     pub fn apply_rewind_key(&self, key: crate::Key) -> Option<RewindChoice> {
         use crate::DialogKey;
-        let intent = crate::dialog_key(key)?;
+        let intent = self.keymap.lock().unwrap().dialog(key)?;
         // No allow-always / amend / explain meaning in the picker; ignore those intents.
         if matches!(
             intent,
@@ -784,15 +797,11 @@ impl<B: Backend> TuiUi<B> {
     /// the dialog. `None` when the key has no terminal meaning here or no dialog is open.
     /// `Ctrl-C` answers **no**, matching the T-38 rule for an open dialog.
     pub fn apply_mode_confirm_key(&self, key: crate::Key) -> Option<bool> {
-        if key == crate::Key::CtrlC {
-            if !self.modal_is_mode_confirm() {
-                return None;
-            }
-            self.clear_mode_confirm();
-            return Some(false);
-        }
         use crate::DialogKey;
-        let intent = crate::dialog_key(key)?;
+        // T-38/T-49: `Ctrl-C` answers **no** because the live table binds it to Cancel — the same
+        // intent as `Esc`. A user who rebinds/unbinds it changes that, exactly as for the other
+        // dialog keys; there is no second hard-coded authority here.
+        let intent = self.keymap.lock().unwrap().dialog(key)?;
         // Only confirm/cancel are meaningful for a yes/no opt-in; `Tab`/`shift+tab`/`ctrl+e` are not.
         if !matches!(intent, DialogKey::Confirm | DialogKey::Cancel) {
             return None;
@@ -814,7 +823,7 @@ impl<B: Backend> TuiUi<B> {
     /// dialog is open. On a decision the dialog is cleared and the frame redrawn.
     pub fn apply_dialog_key(&self, key: crate::Key) -> Option<PermissionDecision> {
         use crate::DialogKey;
-        let intent = crate::dialog_key(key)?;
+        let intent = self.keymap.lock().unwrap().dialog(key)?;
 
         // Move the `❯` cursor without resolving: shift+tab selects the allow-always option.
         if intent == DialogKey::AllowAlways {
@@ -1222,7 +1231,7 @@ impl<B: Backend> TuiUi<B> {
                         }
                         Row::working(turn, metrics)
                     }
-                    None => Row::idle(&crate::keymap::composer_hints()),
+                    None => Row::idle(&self.keymap.lock().unwrap().composer_hints()),
                 };
                 row_spans(&row, &theme)
             };
@@ -2419,9 +2428,9 @@ mod tests {
     async fn dialog_keys_select_then_confirm_allow_always() {
         let ui = TuiUi::new(TestBackend::new(90, 24));
         ui.render_permission(&write_req());
-        assert_eq!(ui.apply_dialog_key(crate::Key::ShiftTab), None); // moves cursor only
+        assert_eq!(ui.apply_dialog_key(crate::Key::SHIFT_TAB), None); // moves cursor only
         assert_eq!(
-            ui.apply_dialog_key(crate::Key::Enter),
+            ui.apply_dialog_key(crate::Key::ENTER),
             Some(PermissionDecision::AllowAlways)
         );
     }
@@ -2432,7 +2441,7 @@ mod tests {
         let ui = TuiUi::new(TestBackend::new(90, 24));
         ui.render_permission(&write_req());
         assert_eq!(
-            ui.apply_dialog_key(crate::Key::Esc),
+            ui.apply_dialog_key(crate::Key::ESC),
             Some(PermissionDecision::Deny { feedback: None })
         );
     }
@@ -2444,7 +2453,7 @@ mod tests {
         let ui = TuiUi::new(TestBackend::new(90, 24));
         ui.render_permission(&write_req());
         assert_eq!(
-            ui.apply_dialog_key(crate::Key::CtrlC),
+            ui.apply_dialog_key(crate::Key::CTRL_C),
             Some(PermissionDecision::Deny { feedback: None })
         );
     }
@@ -2529,7 +2538,7 @@ mod tests {
         ui.render_rewind(&[ckpt(1, "a", &[]), ckpt(2, "b", &[])]);
         ui.rewind_move(1);
         assert_eq!(
-            ui.apply_rewind_key(crate::Key::Enter),
+            ui.apply_rewind_key(crate::Key::ENTER),
             Some(RewindChoice::Restore {
                 checkpoint: 1,
                 scope: crate::RewindScope::Both
@@ -2543,7 +2552,7 @@ mod tests {
         let ui = TuiUi::new(TestBackend::new(90, 24));
         ui.render_rewind(&[ckpt(1, "a", &[])]);
         assert_eq!(
-            ui.apply_rewind_key(crate::Key::Esc),
+            ui.apply_rewind_key(crate::Key::ESC),
             Some(RewindChoice::Cancel)
         );
     }
@@ -2573,7 +2582,7 @@ mod tests {
         ui.mode_confirm_move(1); // → option 2
         ui.mode_confirm_move(-1); // → back to option 1
         assert_eq!(ui.mode_confirm_selected(), 1);
-        assert_eq!(ui.apply_mode_confirm_key(crate::Key::Enter), Some(true));
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::ENTER), Some(true));
         assert!(
             !ui.modal_is_mode_confirm(),
             "the dialog stayed open after Enter (T-41)"
@@ -2587,7 +2596,7 @@ mod tests {
         ui.render_mode_confirm();
         ui.mode_confirm_move(1);
         assert_eq!(ui.mode_confirm_selected(), 2);
-        assert_eq!(ui.apply_mode_confirm_key(crate::Key::Enter), Some(false));
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::ENTER), Some(false));
     }
 
     /// T-41: Esc and Ctrl-C both answer **no** (the T-38 rule for an open dialog), and only
@@ -2596,17 +2605,17 @@ mod tests {
     async fn mode_confirm_escape_and_ctrl_c_decline_and_other_keys_do_not() {
         let ui = TuiUi::new(TestBackend::new(90, 24));
         ui.render_mode_confirm();
-        assert_eq!(ui.apply_mode_confirm_key(crate::Key::ShiftTab), None);
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::SHIFT_TAB), None);
         assert!(ui.modal_is_mode_confirm());
-        assert_eq!(ui.apply_mode_confirm_key(crate::Key::Esc), Some(false));
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::ESC), Some(false));
         assert!(!ui.modal_is_mode_confirm());
 
         ui.render_mode_confirm();
-        assert_eq!(ui.apply_mode_confirm_key(crate::Key::CtrlC), Some(false));
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::CTRL_C), Some(false));
         assert!(!ui.modal_is_mode_confirm());
 
         // No dialog open ⇒ no answer.
-        assert_eq!(ui.apply_mode_confirm_key(crate::Key::Enter), None);
+        assert_eq!(ui.apply_mode_confirm_key(crate::Key::ENTER), None);
     }
 
     /// #77: queued input is drained in order by `next_input`; an empty queue quits.

@@ -1793,6 +1793,74 @@ fn gate45_ctrl_o_toggles_the_full_screen_transcript_view() {
     );
 }
 
+/// GATE 46 (T-49) — **user keybinding overrides are merged over the pinned defaults.**
+///
+/// A user layer (`<JACK_CONFIG_DIR>/settings.json`) rebinds the mode cycle to `ctrl+g` and the
+/// exit-on-empty action to `ctrl+x`. Three things must then be true in the live session:
+/// 1. `shift+tab` — the pinned default key — no longer cycles (the override REPLACED it);
+/// 2. `ctrl+g` — the user's key — opens the one-time permissive-mode opt-in (T-41), so the
+///    rebound key reaches the engine, not just the table;
+/// 3. the idle hint row reads the same live table: it advertises `^X exit` and never `^D exit`
+///    (the T-50 invariant — a hint can never name a key that does nothing).
+#[test]
+fn gate46_user_keybinding_overrides_are_merged_over_defaults() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    // The USER settings layer the session resolves: `$JACK_CONFIG_DIR/settings.json`.
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"keybindings":{"composer":{"cycle-mode":"ctrl+g","exit-if-empty":"ctrl+x"}}}"#,
+    )
+    .expect("write the keybinding settings layer");
+    let base = serve_seq(vec![text_turn_body("T49_DONE_QQ")]);
+    let sess = Session::start_perm(&base, &home, &[]);
+    assert!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("default")),
+        "the permission-mode indicator never showed 'default' (T-40):\n{}",
+        sess.grid_text()
+    );
+    // (3) The footer follows the live table.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("^X exit")),
+        "the hint row did not show the rebound exit key (T-49/T-50):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains("^D exit"),
+        "the hint row still advertises the default exit key after rebinding it:\n{}",
+        sess.grid_text()
+    );
+    // (1) The pinned key was REPLACED: `shift+tab` no longer opens the opt-in dialog.
+    sess.send(b"\x1b[Z");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !sess.grid_text().contains("Enable bypass permissions"),
+        "`shift+tab` still cycled the mode after `cycle-mode` was rebound to ctrl+g:\n{}",
+        sess.grid_text()
+    );
+    // (2) The user's key cycles — the opt-in dialog is the observable engine reach.
+    sess.send(&[0x07]); // Ctrl+G
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Enable bypass permissions")),
+        "`ctrl+g` did not cycle the permission mode after the override (T-49/T-41):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r"); // confirm option 1
+    await_or_block!(
+        sess.wait_until(|s| {
+            s.grid_text().contains("bypass") && !s.grid_text().contains("Enable bypass permissions")
+        }),
+        "confirming the opt-in did not flip the indicator to bypass:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// GATE 17 (#200) — the EXACT set of DEC mouse modes Jack emits on enter and on leave.
 ///
 /// The #200 regression was not "no mouse": crossterm's `EnableMouseCapture` also sets 1002/1003

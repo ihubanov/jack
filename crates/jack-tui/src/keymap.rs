@@ -1,4 +1,4 @@
-//! Keybindings (issue #77) — the key → intent map.
+//! Keybindings (issue #77, T-49) — the key → action table, per context.
 //!
 //! ## What is observed, and what is operator-specified
 //!
@@ -27,32 +27,183 @@
 //! There is **no** longer a "held / not invented" arm: the binding exists and is pinned. Do not
 //! re-add a comment claiming these keys were unobserved next to a binding that now exists.
 //!
+//! ## The table and its overrides (T-49)
+//!
+//! [`Keymap`] is the **one** table: [`Keymap::defaults`] reproduces the pinned bindings above, and a
+//! session may start from [`Keymap::defaults`] with user overrides merged over it (`keybindings` in
+//! the layered settings — see `crates/jack-cli/src/keybindings.rs`). The action an override changes
+//! is a **behaviour**; overrides move *which key* fires it, never what it does. That is deliberate:
+//! `Ctrl-D`'s empty-composer condition and `Ctrl-C`'s double-press timing are separate actions
+//! ([`ComposerKey::ExitIfEmpty`], [`ComposerKey::InterruptExit`]) from the unconditional
+//! [`ComposerKey::Exit`], so rebinding can never silently change the policy.
+//!
+//! The idle status-row hints are derived from the **same live table** ([`Keymap::composer_hints`]),
+//! so a rebound key shows its new binding in the footer — a hint can never advertise a dead key
+//! (T-50; the #145 defect class).
+//!
 //! The module is pure: it depends on nothing but `std`, so it is compiled and tested in the
 //! default build (no `tui` feature needed).
 
-/// A key as far as this map cares about it. Ordinary text input is not a binding.
+/// The physical keys this map can bind. Ordinary text is not a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
+pub enum KeyCode {
     /// Return / Enter.
     Enter,
     /// Escape.
     Esc,
     /// Tab.
     Tab,
+    /// A character key, with the modifiers on [`Key`] deciding what it means.
+    Char(char),
+}
+
+/// A key as far as this map cares about it: a code plus its modifiers.
+///
+/// A **struct** (not a closed enum) so a user override can bind any character key —
+/// `ctrl+x`, `alt+j` — without the map having to enumerate every possibility in advance. The
+/// pinned defaults live as associated constants ([`Key::ENTER`], [`Key::CTRL_C`], …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Key {
+    /// The physical key.
+    pub code: KeyCode,
+    /// Control modifier.
+    pub ctrl: bool,
+    /// Alt / meta modifier.
+    pub alt: bool,
+    /// Shift modifier. Only meaningful on [`KeyCode::Tab`] (`shift+tab`); character keys carry
+    /// their case instead, which is how terminals report them.
+    pub shift: bool,
+}
+
+impl Key {
+    /// Return / Enter.
+    pub const ENTER: Self = Self::plain(KeyCode::Enter);
+    /// Escape.
+    pub const ESC: Self = Self::plain(KeyCode::Esc);
+    /// Tab.
+    pub const TAB: Self = Self::plain(KeyCode::Tab);
     /// Shift+Tab (back-tab) — the "allow all edits this session" option on the dialog.
-    ShiftTab,
-    /// Ctrl+T — toggles the onboarding syntax theme.
-    CtrlT,
-    /// Ctrl+E — "explain" on the plain-Bash dialog footer.
-    CtrlE,
+    pub const SHIFT_TAB: Self = Self {
+        code: KeyCode::Tab,
+        ctrl: false,
+        alt: false,
+        shift: true,
+    };
     /// Ctrl+C — interrupt a running turn (§9.5/§10); double-press to exit on an idle composer.
-    CtrlC,
+    pub const CTRL_C: Self = Self::ctrl_char('c');
     /// Ctrl+D — exit on an empty composer (§9.5/§10).
-    CtrlD,
+    pub const CTRL_D: Self = Self::ctrl_char('d');
     /// Ctrl+Q — a quit key; the same exit intent as `/quit` (§10 action table).
-    CtrlQ,
+    pub const CTRL_Q: Self = Self::ctrl_char('q');
     /// Ctrl+O — toggle the full-screen transcript scrollback view (**T-44**).
-    CtrlO,
+    pub const CTRL_O: Self = Self::ctrl_char('o');
+    /// Ctrl+T — toggles the onboarding syntax theme.
+    pub const CTRL_T: Self = Self::ctrl_char('t');
+    /// Ctrl+E — "explain" on the plain-Bash dialog footer.
+    pub const CTRL_E: Self = Self::ctrl_char('e');
+
+    const fn plain(code: KeyCode) -> Self {
+        Self {
+            code,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        }
+    }
+
+    const fn ctrl_char(c: char) -> Self {
+        Self {
+            code: KeyCode::Char(c),
+            ctrl: true,
+            alt: false,
+            shift: false,
+        }
+    }
+
+    /// Parse a binding as written in settings: `enter`, `esc`, `tab`, `shift+tab`, `ctrl+c`,
+    /// `alt+j`, or a bare character (`x`). Case-insensitive for named keys and for a character
+    /// carrying `ctrl`/`alt` (terminals report `ctrl+C` and `ctrl+c` alike); a bare character keeps
+    /// its case, since `Shift` on a letter arrives as the capital.
+    ///
+    /// Returns `None` for anything else — an unknown key name, a bare character with `shift`
+    /// (use the capital form), or an empty base.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut parts = text.split('+').map(str::trim);
+        let base = parts.next_back()?;
+        for modifier in parts {
+            match modifier.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => ctrl = true,
+                "alt" | "meta" => alt = true,
+                "shift" => shift = true,
+                _ => return None,
+            }
+        }
+        if base.is_empty() {
+            return None;
+        }
+        let code = match base.to_ascii_lowercase().as_str() {
+            "enter" | "return" => KeyCode::Enter,
+            "esc" | "escape" => KeyCode::Esc,
+            "tab" | "backtab" => KeyCode::Tab,
+            _ => {
+                let mut chars = base.chars();
+                let c = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                KeyCode::Char(if ctrl || alt {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                })
+            }
+        };
+        if shift && !matches!(code, KeyCode::Tab) {
+            return None;
+        }
+        // `backtab` is the same binding as `shift+tab`.
+        if base.eq_ignore_ascii_case("backtab") {
+            shift = true;
+        }
+        Some(Self {
+            code,
+            ctrl,
+            alt,
+            shift,
+        })
+    }
+
+    /// How a binding is written in the status-row hints (`^C`, `⇥`, `esc`, `enter`).
+    #[must_use]
+    pub fn label(self) -> String {
+        match self.code {
+            KeyCode::Enter if !self.ctrl && !self.alt => "enter".to_string(),
+            KeyCode::Esc if !self.ctrl && !self.alt => "esc".to_string(),
+            KeyCode::Tab if self.shift => "shift+\u{21e5}".to_string(),
+            KeyCode::Tab => "\u{21e5}".to_string(),
+            KeyCode::Enter => "enter".to_string(),
+            KeyCode::Esc => "esc".to_string(),
+            KeyCode::Char(c) => {
+                let mut out = String::new();
+                match (self.ctrl, self.alt) {
+                    (true, true) => out.push_str("ctrl+alt+"),
+                    (true, false) => out.push('^'),
+                    (false, true) => out.push_str("alt+"),
+                    (false, false) => {}
+                }
+                if self.ctrl {
+                    out.push(c.to_ascii_uppercase());
+                } else {
+                    out.push(c);
+                }
+                out
+            }
+        }
+    }
 }
 
 /// What a key means while the **permission dialog** is open (spec §6).
@@ -70,20 +221,59 @@ pub enum DialogKey {
     Explain,
 }
 
+impl DialogKey {
+    /// Parse an action name as written in settings.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "confirm" => Some(Self::Confirm),
+            "cancel" => Some(Self::Cancel),
+            "amend" => Some(Self::Amend),
+            "allow-always" | "allow_always" | "allow" => Some(Self::AllowAlways),
+            "explain" => Some(Self::Explain),
+            _ => None,
+        }
+    }
+}
+
 /// What a key means on the **composer**.
+///
+/// The exit/interrupt family is split by **policy**, not by key: rebinding moves the key and
+/// leaves the condition attached to it (see the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerKey {
     /// `Enter` — submit the typed prompt.
     Submit,
-    /// `Esc` / `Ctrl-C` — interrupt the running turn (§9.5); on an idle composer `Ctrl-C` is the
-    /// double-press-to-exit hint, and `Esc` is `app:cancelOrBack` (§10).
+    /// `Esc` — interrupt the running turn (§9.5) and, on an idle non-empty composer, the
+    /// double-press clear (§3.5).
     Interrupt,
-    /// `Ctrl-D` / `Ctrl-Q` — the exit intent (§9.5/§10); `Ctrl-D` only on an empty composer.
+    /// `Ctrl-C` — interrupt, and **double-press to exit** on an idle composer (§9.5).
+    InterruptExit,
+    /// `Ctrl-D` — the exit intent, but **only on an empty composer** (§9.5).
+    ExitIfEmpty,
+    /// `Ctrl-Q` — the unconditional exit intent (§10).
     Exit,
     /// `shift+tab` — cycle the interactive permission mode (**T-40**).
     CycleMode,
     /// `Ctrl-O` — toggle the full-screen transcript scrollback view (**T-44**).
     ToggleTranscript,
+}
+
+impl ComposerKey {
+    /// Parse an action name as written in settings.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "submit" => Some(Self::Submit),
+            "interrupt" => Some(Self::Interrupt),
+            "interrupt-exit" | "interrupt_exit" => Some(Self::InterruptExit),
+            "exit-if-empty" | "exit_if_empty" => Some(Self::ExitIfEmpty),
+            "exit" => Some(Self::Exit),
+            "cycle-mode" | "cycle_mode" => Some(Self::CycleMode),
+            "toggle-transcript" | "toggle_transcript" => Some(Self::ToggleTranscript),
+            _ => None,
+        }
+    }
 }
 
 /// The interactive permission modes that have a **real engine meaning** in Jack today (**T-40**).
@@ -139,72 +329,194 @@ impl PermMode {
     }
 }
 
-/// Map a key to its **permission-dialog** intent (spec §6), or `None` if the key is not a
-/// dialog binding.
+/// The resolved key → action table for **both** interactive contexts (T-48/T-49).
+///
+/// [`Keymap::defaults`] is the pinned table; a session merges user overrides over it and hands the
+/// result to the key reader and the renderer, so both dispatch and footer hints read the same
+/// bindings. One key maps to at most one action per context; one action may have several keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    /// Composer bindings, in table order (the order the hints read).
+    composer: Vec<(Key, ComposerKey)>,
+    /// Permission-dialog bindings.
+    dialog: Vec<(Key, DialogKey)>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl Keymap {
+    /// The pinned bindings (spec §6 + `TUI_ARCHITECTURE_SPEC` §9.5/§10).
+    #[must_use]
+    pub fn defaults() -> Self {
+        Self {
+            composer: vec![
+                (Key::ENTER, ComposerKey::Submit),
+                (Key::ESC, ComposerKey::Interrupt),
+                (Key::CTRL_C, ComposerKey::InterruptExit),
+                (Key::CTRL_D, ComposerKey::ExitIfEmpty),
+                (Key::CTRL_Q, ComposerKey::Exit),
+                (Key::SHIFT_TAB, ComposerKey::CycleMode),
+                (Key::CTRL_O, ComposerKey::ToggleTranscript),
+            ],
+            dialog: vec![
+                (Key::ENTER, DialogKey::Confirm),
+                (Key::ESC, DialogKey::Cancel),
+                (Key::TAB, DialogKey::Amend),
+                (Key::SHIFT_TAB, DialogKey::AllowAlways),
+                (Key::CTRL_E, DialogKey::Explain),
+                // T-38: while a dialog is OPEN, `Ctrl-C` answers **no** rather than killing the
+                // app — the same intent as `Esc` (deny/cancel), so the one keymap owns both.
+                (Key::CTRL_C, DialogKey::Cancel),
+            ],
+        }
+    }
+
+    /// The composer action bound to `key`, if any.
+    #[must_use]
+    pub fn composer(&self, key: Key) -> Option<ComposerKey> {
+        self.composer
+            .iter()
+            .find(|(bound, _)| *bound == key)
+            .map(|(_, action)| *action)
+    }
+
+    /// The dialog action bound to `key`, if any.
+    #[must_use]
+    pub fn dialog(&self, key: Key) -> Option<DialogKey> {
+        self.dialog
+            .iter()
+            .find(|(bound, _)| *bound == key)
+            .map(|(_, action)| *action)
+    }
+
+    /// Bind `key` to a composer action, replacing both the key's previous action and the action's
+    /// previous key (one action per key; one key per action).
+    pub fn bind_composer(&mut self, action: ComposerKey, key: Key) {
+        self.composer
+            .retain(|(bound, existing)| *bound != key && *existing != action);
+        self.composer.push((key, action));
+    }
+
+    /// Remove every key bound to a composer action.
+    pub fn unbind_composer(&mut self, action: ComposerKey) {
+        self.composer.retain(|(_, existing)| *existing != action);
+    }
+
+    /// Bind `key` to a dialog action, with the same one-to-one rule.
+    pub fn bind_dialog(&mut self, action: DialogKey, key: Key) {
+        self.dialog
+            .retain(|(bound, existing)| *bound != key && *existing != action);
+        self.dialog.push((key, action));
+    }
+
+    /// Remove every key bound to a dialog action.
+    pub fn unbind_dialog(&mut self, action: DialogKey) {
+        self.dialog.retain(|(_, existing)| *existing != action);
+    }
+
+    /// Apply one `composer.<action> = "<key>"` override. A `None` binding (JSON `null`) removes
+    /// every key for that action. Errors name the offending action or key; the caller reports them
+    /// and keeps the defaults (fail-open).
+    pub fn apply_composer_override(
+        &mut self,
+        action: &str,
+        key: Option<&str>,
+    ) -> Result<(), String> {
+        let action = ComposerKey::parse(action)
+            .ok_or_else(|| format!("unknown composer action `{action}`"))?;
+        match key {
+            Some(text) => {
+                let key = Key::parse(text).ok_or_else(|| {
+                    format!("unknown key `{text}` for composer action `{action:?}`")
+                })?;
+                self.bind_composer(action, key);
+            }
+            None => self.unbind_composer(action),
+        }
+        Ok(())
+    }
+
+    /// Apply one `dialog.<action> = "<key>"` override (same semantics as the composer form).
+    pub fn apply_dialog_override(&mut self, action: &str, key: Option<&str>) -> Result<(), String> {
+        let action =
+            DialogKey::parse(action).ok_or_else(|| format!("unknown dialog action `{action}`"))?;
+        match key {
+            Some(text) => {
+                let key = Key::parse(text).ok_or_else(|| {
+                    format!("unknown key `{text}` for dialog action `{action:?}`")
+                })?;
+                self.bind_dialog(action, key);
+            }
+            None => self.unbind_dialog(action),
+        }
+        Ok(())
+    }
+
+    /// The idle status-row hint line, derived from the **live** bindings (T-50).
+    ///
+    /// The first three hints name composer _keys_ outside this table (scrolling, the slash menu and
+    /// Tab completion are raw-key paths); the cancel/exit hints are read from the table so a
+    /// rebound key is advertised under its new name and an unbound action disappears.
+    #[must_use]
+    pub fn composer_hints(&self) -> String {
+        let mut parts: Vec<String> = vec![
+            "\u{2191}\u{2193} scroll".to_string(),
+            "/ cmds".to_string(),
+            "\u{21e5} complete".to_string(),
+        ];
+        if let Some((key, _)) = self
+            .composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::InterruptExit)
+        {
+            parts.push(format!("{} cancel", key.label()));
+        }
+        if let Some((key, _)) = self
+            .composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::ExitIfEmpty)
+            .or_else(|| {
+                self.composer
+                    .iter()
+                    .find(|(_, action)| *action == ComposerKey::Exit)
+            })
+        {
+            parts.push(format!("{} exit", key.label()));
+        }
+        parts.join(" \u{b7} ")
+    }
+}
+
+/// Map a key to its **default** permission-dialog intent (spec §6), or `None` if the key is not a
+/// dialog binding. A live session uses its merged [`Keymap`]; this is the pinned default table.
 #[must_use]
 pub fn dialog_key(key: Key) -> Option<DialogKey> {
-    match key {
-        Key::Enter => Some(DialogKey::Confirm),
-        Key::Esc => Some(DialogKey::Cancel),
-        Key::Tab => Some(DialogKey::Amend),
-        Key::ShiftTab => Some(DialogKey::AllowAlways),
-        Key::CtrlE => Some(DialogKey::Explain),
-        // T-38: while a dialog is OPEN, `Ctrl-C` answers **no** rather than killing the app — the
-        // same intent as `Esc` (deny/cancel), so the one keymap owns both (spec §8.1).
-        Key::CtrlC => Some(DialogKey::Cancel),
-        // Not dialog bindings — the other interrupt/exit keys (§9.5/§10) are composer/global, not
-        // dialog: `Ctrl-T`/`Ctrl-D`/`Ctrl-Q`/`Ctrl-O` do nothing while a dialog is up.
-        Key::CtrlT | Key::CtrlD | Key::CtrlQ | Key::CtrlO => None,
-    }
+    Keymap::defaults().dialog(key)
 }
 
-/// Map a key to its **composer** intent, or `None` if it is not a composer binding.
+/// Map a key to its **default** composer intent, or `None` if it is not a composer binding.
 ///
-/// `Enter` submits; `Esc`/`Ctrl-C` interrupt (§9.5); `Ctrl-D`/`Ctrl-Q` are the exit intent
-/// (§9.5/§10). The **double-press** timing around `Ctrl-C` and the "empty composer" condition on
-/// `Ctrl-D` are policy applied by the UI loop — this map is pure.
+/// The **double-press** timing around `Ctrl-C` and the "empty composer" condition on `Ctrl-D` are
+/// policy applied by the UI loop — this map is pure. A live session uses its merged [`Keymap`].
 #[must_use]
 pub fn composer_key(key: Key) -> Option<ComposerKey> {
-    match key {
-        Key::Enter => Some(ComposerKey::Submit),
-        Key::Esc | Key::CtrlC => Some(ComposerKey::Interrupt),
-        Key::CtrlD | Key::CtrlQ => Some(ComposerKey::Exit),
-        // T-40: shift+tab cycles the permission mode. Plain `Tab` is the DROPDOWN completion
-        // (T-54), routed through `MenuKey` while the menu is open, so it is not a composer binding.
-        Key::ShiftTab => Some(ComposerKey::CycleMode),
-        // T-44: ctrl+o toggles the full-screen transcript scrollback view.
-        Key::CtrlO => Some(ComposerKey::ToggleTranscript),
-        Key::Tab | Key::CtrlT | Key::CtrlE => None,
-    }
+    Keymap::defaults().composer(key)
 }
 
-/// The composer's live key bindings as `(hint, what it does)` — the **single table** the idle
-/// status row derives its hints from, so a hint can never advertise a key that does nothing (T-50;
-/// the #145 defect class, where the footer named a control that was never wired).
-///
-/// Keep in step with the composer match in `spawn_key_reader` — that is the point of one table.
-pub const COMPOSER_HINTS: &[(&str, &str)] = &[
-    ("\u{2191}\u{2193}", "scroll"),
-    ("/", "cmds"),
-    ("\u{21e5}", "complete"),
-    ("^C", "cancel"),
-    ("^D", "exit"),
-];
-
-/// The idle status-row hint line, derived from [`COMPOSER_HINTS`].
+/// The default idle status-row hint line (the pinned table's [`Keymap::composer_hints`]).
 #[must_use]
 pub fn composer_hints() -> String {
-    COMPOSER_HINTS
-        .iter()
-        .map(|(key, what)| format!("{key} {what}"))
-        .collect::<Vec<_>>()
-        .join(" \u{b7} ")
+    Keymap::defaults().composer_hints()
 }
 
 /// The onboarding syntax-theme toggle (§2): `ctrl+t`. Returns `true` for that key.
 #[must_use]
 pub fn toggles_theme(key: Key) -> bool {
-    matches!(key, Key::CtrlT)
+    key == Key::CTRL_T
 }
 
 #[cfg(test)]
@@ -213,24 +525,24 @@ mod tests {
 
     #[test]
     fn dialog_keys_match_spec_section_6() {
-        assert_eq!(dialog_key(Key::Enter), Some(DialogKey::Confirm));
-        assert_eq!(dialog_key(Key::Esc), Some(DialogKey::Cancel));
-        assert_eq!(dialog_key(Key::Tab), Some(DialogKey::Amend));
-        assert_eq!(dialog_key(Key::ShiftTab), Some(DialogKey::AllowAlways));
-        assert_eq!(dialog_key(Key::CtrlE), Some(DialogKey::Explain));
+        assert_eq!(dialog_key(Key::ENTER), Some(DialogKey::Confirm));
+        assert_eq!(dialog_key(Key::ESC), Some(DialogKey::Cancel));
+        assert_eq!(dialog_key(Key::TAB), Some(DialogKey::Amend));
+        assert_eq!(dialog_key(Key::SHIFT_TAB), Some(DialogKey::AllowAlways));
+        assert_eq!(dialog_key(Key::CTRL_E), Some(DialogKey::Explain));
     }
 
     #[test]
     fn composer_enter_submits() {
-        assert_eq!(composer_key(Key::Enter), Some(ComposerKey::Submit));
+        assert_eq!(composer_key(Key::ENTER), Some(ComposerKey::Submit));
     }
 
     /// T-40: `shift+tab` cycles the permission mode on the composer. Plain `Tab` is the dropdown's
     /// completion (T-54), so it must stay unbound here.
     #[test]
     fn shift_tab_cycles_the_permission_mode() {
-        assert_eq!(composer_key(Key::ShiftTab), Some(ComposerKey::CycleMode));
-        assert_eq!(composer_key(Key::Tab), None);
+        assert_eq!(composer_key(Key::SHIFT_TAB), Some(ComposerKey::CycleMode));
+        assert_eq!(composer_key(Key::TAB), None);
     }
 
     /// T-40: the cycle moves between exactly the two modes that have a real engine meaning, and
@@ -249,8 +561,8 @@ mod tests {
 
     #[test]
     fn ctrl_t_toggles_the_theme() {
-        assert!(toggles_theme(Key::CtrlT));
-        assert!(!toggles_theme(Key::Enter));
+        assert!(toggles_theme(Key::CTRL_T));
+        assert!(!toggles_theme(Key::ENTER));
     }
 
     /// T-44: `ctrl+o` is the full-screen transcript-scrollback toggle on the composer, and — like
@@ -259,10 +571,10 @@ mod tests {
     #[test]
     fn ctrl_o_toggles_the_transcript_screen() {
         assert_eq!(
-            composer_key(Key::CtrlO),
+            composer_key(Key::CTRL_O),
             Some(ComposerKey::ToggleTranscript)
         );
-        assert_eq!(dialog_key(Key::CtrlO), None);
+        assert_eq!(dialog_key(Key::CTRL_O), None);
     }
 
     /// The interrupt/exit bindings are **operator-specified** (`TUI_ARCHITECTURE_SPEC` §9.5/§10),
@@ -271,14 +583,127 @@ mod tests {
     /// `None` — true only while the binding was believed unobserved.
     #[test]
     fn operator_specified_interrupt_and_exit_bindings_are_mapped() {
-        assert_eq!(composer_key(Key::Esc), Some(ComposerKey::Interrupt));
-        assert_eq!(composer_key(Key::CtrlC), Some(ComposerKey::Interrupt));
-        assert_eq!(composer_key(Key::CtrlD), Some(ComposerKey::Exit));
-        assert_eq!(composer_key(Key::CtrlQ), Some(ComposerKey::Exit));
+        assert_eq!(composer_key(Key::ESC), Some(ComposerKey::Interrupt));
+        assert_eq!(composer_key(Key::CTRL_C), Some(ComposerKey::InterruptExit));
+        assert_eq!(composer_key(Key::CTRL_D), Some(ComposerKey::ExitIfEmpty));
+        assert_eq!(composer_key(Key::CTRL_Q), Some(ComposerKey::Exit));
         // They are composer/global bindings, never dialog ones — except `Ctrl-C` (T-38): while a
         // dialog is open it answers `no` (the `Esc`/Cancel intent) instead of killing the app.
-        assert_eq!(dialog_key(Key::CtrlC), Some(DialogKey::Cancel));
-        assert_eq!(dialog_key(Key::CtrlD), None);
-        assert_eq!(dialog_key(Key::CtrlQ), None);
+        assert_eq!(dialog_key(Key::CTRL_C), Some(DialogKey::Cancel));
+        assert_eq!(dialog_key(Key::CTRL_D), None);
+        assert_eq!(dialog_key(Key::CTRL_Q), None);
+    }
+
+    /// T-49: the settings spelling parses to exactly the pinned keys, and a binding round-trips
+    /// through its label for the ordinary keys the hints advertise.
+    #[test]
+    fn binding_names_parse() {
+        assert_eq!(Key::parse("ctrl+c"), Some(Key::CTRL_C));
+        assert_eq!(Key::parse("ctrl+C"), Some(Key::CTRL_C));
+        assert_eq!(Key::parse("Shift+Tab"), Some(Key::SHIFT_TAB));
+        assert_eq!(Key::parse("backtab"), Some(Key::SHIFT_TAB));
+        assert_eq!(Key::parse("ESC"), Some(Key::ESC));
+        assert_eq!(Key::parse("ctrl+x").map(Key::label).as_deref(), Some("^X"));
+        assert_eq!(
+            Key::parse("alt+j").map(Key::label).as_deref(),
+            Some("alt+j")
+        );
+        assert_eq!(Key::parse("ctrl+").map(Key::label).as_deref(), None);
+        assert_eq!(Key::parse("shift+a").map(Key::label).as_deref(), None);
+        assert_eq!(Key::parse("f13"), None);
+    }
+
+    /// T-49: a composer override moves the key AND retires both the key's old action and the
+    /// action's old key — one action per key.
+    #[test]
+    fn composer_override_rebinds_the_action_to_the_new_key() {
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_composer_override("cycle-mode", Some("ctrl+g"))
+            .expect("cycle-mode override");
+        let ctrl_g = Key::parse("ctrl+g").expect("ctrl+g");
+        assert_eq!(keymap.composer(ctrl_g), Some(ComposerKey::CycleMode));
+        assert_eq!(keymap.composer(Key::SHIFT_TAB), None);
+        assert_eq!(
+            keymap.composer(Key::CTRL_C),
+            Some(ComposerKey::InterruptExit)
+        );
+
+        // Binding an action onto a key another action owns retires that action.
+        keymap
+            .apply_composer_override("interrupt", Some("ctrl+c"))
+            .expect("interrupt override");
+        assert_eq!(keymap.composer(Key::CTRL_C), Some(ComposerKey::Interrupt));
+        assert_eq!(keymap.composer(Key::ESC), None);
+    }
+
+    /// T-49: `null` unbinds the action and its hint disappears; the other action's hint stays.
+    #[test]
+    fn composer_override_null_unbinds() {
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_composer_override("interrupt-exit", None)
+            .expect("unbind interrupt-exit");
+        assert_eq!(keymap.composer(Key::CTRL_C), None);
+        let hints = keymap.composer_hints();
+        assert!(
+            !hints.contains("cancel"),
+            "hints still name cancel: {hints}"
+        );
+        assert!(
+            hints.contains("^D exit"),
+            "hints lost the exit key: {hints}"
+        );
+    }
+
+    /// T-49/T-50: the hint line is derived from the LIVE table, so a rebound exit key is advertised
+    /// under its new name and the old key is gone.
+    #[test]
+    fn hints_follow_the_live_bindings() {
+        assert_eq!(
+            Keymap::defaults().composer_hints(),
+            "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} ^C cancel \
+             \u{b7} ^D exit"
+        );
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_composer_override("exit-if-empty", Some("ctrl+x"))
+            .expect("exit override");
+        let hints = keymap.composer_hints();
+        assert!(
+            hints.contains("^X exit"),
+            "hints did not follow the binding: {hints}"
+        );
+        assert!(
+            !hints.contains("^D exit"),
+            "hints still advertise the old key: {hints}"
+        );
+    }
+
+    /// T-49: dialog actions are overridable through the same table.
+    #[test]
+    fn dialog_override_rebinds_the_action() {
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_dialog_override("confirm", Some("ctrl+y"))
+            .expect("confirm override");
+        let ctrl_y = Key::parse("ctrl+y").expect("ctrl+y");
+        assert_eq!(keymap.dialog(ctrl_y), Some(DialogKey::Confirm));
+        assert_eq!(keymap.dialog(Key::ENTER), None);
+        assert_eq!(keymap.dialog(Key::ESC), Some(DialogKey::Cancel));
+    }
+
+    /// T-49: a bad action or key is an error naming the culprit — never a silent no-op.
+    #[test]
+    fn bad_overrides_are_reported() {
+        let mut keymap = Keymap::defaults();
+        let err = keymap
+            .apply_composer_override("fly", Some("ctrl+g"))
+            .expect_err("unknown action must be reported");
+        assert!(err.contains("fly"), "error does not name the action: {err}");
+        let err = keymap
+            .apply_composer_override("cycle-mode", Some("f13"))
+            .expect_err("unknown key must be reported");
+        assert!(err.contains("f13"), "error does not name the key: {err}");
     }
 }
