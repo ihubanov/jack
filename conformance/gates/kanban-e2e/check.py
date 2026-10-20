@@ -481,17 +481,39 @@ def _start_primed_node(sage_bin, sage_home, timeout=40):
     return None, None
 
 
+# The node's own completion marker, written after the auto-import loop finishes:
+# `Imported <success>/<total> memories on <ts>` (`cmd/sage-gui/node.go`, autoImport).
+_IMPORT_DONE_RE = re.compile(r"Imported (\d+)/(\d+) memories")
+
+
 def _await_import(sage_home, timeout=25):
-    """Wait for the node's auto-import to LAND: `import-done.txt` is written only after every seed
-    submission completes (`cmd/sage-gui/node.go`, `autoImport`), so its presence is the node's own
-    signal that the board now carries the seeded task. Returns True once it appears."""
+    """Wait for the node's auto-import to LAND **and SUCCEED**. Returns `(landed, detail)`.
+
+    The marker alone is NOT proof the seed landed. `autoImport` writes it even when every
+    submission failed ("Imported 0/1" — a startup submit race is swallowed at debug level), and it
+    is never rotated (only `pending-import.json` is removed), so a LEFTOVER marker from an earlier
+    attempt satisfies a naive existence check INSTANTLY: the retry then reads a board its fresh
+    node has not imported yet, and a seed that never landed is reported as "not in the delivered
+    board" — the empty-vs-broken confusion this gate exists to prevent (#191/#193). The caller
+    rotates the marker with each seed.
+    """
     done = os.path.join(sage_home, "import-done.txt")
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if os.path.exists(done):
-            return True
+        try:
+            with open(done, encoding="utf-8") as handle:
+                text = handle.read().strip()
+        except OSError:
+            text = ""
+        match = _IMPORT_DONE_RE.search(text) if text else None
+        if match:
+            landed, total = int(match.group(1)), int(match.group(2))
+            if total > 0 and landed == total:
+                return True, text
+            return False, f"the node rejected the seed ({text})"
+        # No marker yet (or one caught mid-write): keep polling.
         time.sleep(0.25)
-    return False
+    return False, "import-done.txt never appeared"
 
 
 def e2e(jack_bin, sage_bin, timeout_s):
@@ -526,7 +548,6 @@ def e2e(jack_bin, sage_bin, timeout_s):
                     handle,
                 )
 
-        seed_task()
         report.append(
             "[step2/3] task seeded via the node's OWN auto-import "
             "(pending-import.json; Jack's sage_task write route is unimplemented and fails loudly)"
@@ -542,9 +563,17 @@ def e2e(jack_bin, sage_bin, timeout_s):
         env = env_for(cfg)
         result = None
         sentinel = None
+        import_marker = os.path.join(sage_home, "import-done.txt")
         for attempt in range(3):
-            if attempt:
-                seed_task()
+            # Rotate the completion marker WITH the seed. `autoImport` removes only
+            # `pending-import.json`, so a marker left by an earlier attempt would otherwise
+            # satisfy the wait below instantly and this retry would read a board its fresh node
+            # has not imported yet — a stale marker makes the whole retry loop theater.
+            try:
+                os.remove(import_marker)
+            except FileNotFoundError:
+                pass
+            seed_task()
             prime, _primed = _start_primed_node(sage_bin, sage_home)
             if prime is None:
                 report.append(
@@ -553,10 +582,11 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 )
                 return False, report
             try:
-                if not _await_import(sage_home):
+                landed, why = _await_import(sage_home)
+                if not landed:
                     report.append(
-                        "[step1] the node's auto-import never completed — the seed did not land; "
-                        "refusing to pass"
+                        f"[step1] the seed did not land (attempt {attempt + 1}/3): {why} — the "
+                        "E2E cannot run; refusing to pass"
                     )
                     continue
                 try:
@@ -719,6 +749,34 @@ def _self_test():
     case("general #191: bare list as content is flagged",
          delivery_violations({"tool": "sage_backlog", "is_error": False,
                               "model_content": []}), True)
+
+    # ---- the seed's own landing signal (a marker is not a success) ---------------------------
+    # `autoImport` writes `Imported <ok>/<total>` even when every submission failed, and the
+    # marker is not rotated. A bare existence check therefore reports a seed that never landed as
+    # landed — the empty-vs-broken confusion (#191/#193). Watched here in both directions.
+    def holds(label, ok):
+        nonlocal failed
+        if not ok:
+            failed = True
+        print(f"[self-test] {label:54s} -> {'ok' if ok else 'MISMATCH'}")
+
+    with tempfile.TemporaryDirectory(prefix="kanban-e2e-selftest-") as home:
+        marker_path = os.path.join(home, "import-done.txt")
+
+        def import_case(label, text, want_landed):
+            with open(marker_path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            landed, _why = _await_import(home, timeout=0.75)
+            holds(label, landed == want_landed)
+
+        import_case("seed: a failed import ('Imported 0/1') is NOT landed",
+                    "Imported 0/1 memories on 2026-10-20T00:00:00Z", False)
+        import_case("seed: a complete import ('Imported 1/1') IS landed",
+                    "Imported 1/1 memories on 2026-10-20T00:00:00Z", True)
+        os.remove(marker_path)
+        landed, why = _await_import(home, timeout=0.5)
+        holds("seed: an absent marker times out (not 'landed')",
+              not landed and "never appeared" in why)
 
     if failed:
         print("[self-test] FAIL: a branch did not go RED/GREEN as required")
