@@ -147,17 +147,37 @@ gate() {
   : > "$tmp/ref_ss"; : > "$tmp/jk_ss"
   if [ -f "$sscap" ]; then
     extract_subsubcommands "$sscap" | csort > "$tmp/ref_ss"; assert_csorted "$tmp/ref_ss"
-    local ss parent rest
+    local ss parent rest leaf c phf
+    # VISIBILITY (same rule level 2 already applies via extract_subcommands_single): a leaf is part
+    # of Jack's surface only if its PARENT's visible Commands block advertises it. Without this a
+    # hidden refusal stub counts as implemented — `auth login|logout|status` are clap leaves with
+    # `hide=true` (#155 bucket D), so `jack auth login --help` prints a Usage line and exits 0 while
+    # `jack auth --help` lists nothing. Parsing is not shipping.
+    local -A PARENTS=() VISIBLE=()
     while IFS= read -r ss; do
       [ -n "$ss" ] || continue
-      parent="${ss%%/*}"; rest="${ss#*/}"
+      parent="${ss%%/*}"; rest="${ss#*/}"; leaf="${rest%%/*}"
+      if [ -z "${PARENTS[$parent]:-}" ]; then
+        PARENTS[$parent]=1
+        phf="$tmp/jp_${parent//[^A-Za-z0-9_]/_}_help"
+        "$bin" "$parent" --help > "$phf" 2>&1 || true
+        # Only a REAL subcommand's help lists ITS children: on a non-command, `jack <parent> --help`
+        # prints the TOP-LEVEL help, whose Commands block would falsely vouch for every leaf.
+        if grep -qE "^Usage:.*[^A-Za-z-]${parent}([^A-Za-z-]|$)" "$phf"; then
+          while IFS= read -r c; do
+            [ -n "$c" ] && VISIBLE[$c]=1
+          done < <(extract_subcommands_single "$parent" "$phf")
+        fi
+      fi
       # shellcheck disable=SC2086
       "$bin" "$parent" ${rest//\// } --help > "$tmp/jss_help" 2>&1 || true
       # Only a REAL sub-subcommand may contribute level-3 rows (same guard as level-2, one level
       # deeper): when the path is not one Jack implements, `jack <parent> <sub> --help` prints an
       # ancestor's help, whose Usage line does NOT name the full `<parent> <sub> …` path. A real
-      # leaf's Usage line does — `Usage: jack mcp add [options] …`.
-      if grep -qE "^Usage:.*[^A-Za-z-]${parent} ${rest//\// }([^A-Za-z-]|$)" "$tmp/jss_help"; then
+      # leaf's Usage line does — `Usage: jack mcp add [options] …`. BOTH must hold: the leaf parses
+      # AND its parent advertises it.
+      if grep -qE "^Usage:.*[^A-Za-z-]${parent} ${rest//\// }([^A-Za-z-]|$)" "$tmp/jss_help" \
+         && [ -n "${VISIBLE[$parent/$leaf]:-}" ]; then
         printf '%s\n' "$ss" >> "$tmp/jk_ss"
       fi
     done < "$tmp/ref_ss"
@@ -502,6 +522,63 @@ SSCAP
       || ok "level-3 sub-subcommand declared -> GREEN"
   else
     bad "level-3 declared: expected GREEN, got: $out"
+  fi
+  rm -f "$tmp/cli-subsubcommands-help.txt"
+
+  # 9. level-3 VISIBILITY (#250 vs #155): a leaf that PARSES is not surface when its PARENT does not
+  #    advertise it. The auth refusal stubs are clap leaves with hide=true — `auth login --help`
+  #    prints a Usage line and exits 0 while `auth --help` lists nothing — so the Usage guard ALONE
+  #    counted them implemented and a legitimate non-goal declaration read STALE. Both halves of the
+  #    new rule are exercised with the SAME leaf behaviour: implemented 0 when the parent hides it,
+  #    implemented 1 when the ONLY differing input is the parent's Commands block.
+  printf '%s\n' 'Usage: jack auth [options] [command]' '' 'Options:' \
+    '  -h, --help  Display help for command' '' 'Commands:' \
+    '  status                                            Show status' > "$tmp/parent-hidden.txt"
+  printf '%s\n' 'Usage: jack auth [options] [command]' '' 'Options:' \
+    '  -h, --help  Display help for command' '' 'Commands:' \
+    '  login                                             Log in' \
+    '  status                                            Show status' > "$tmp/parent-visible.txt"
+  printf '%s\n' '===== auth login --help =====' 'Usage: claude auth login [options]' \
+    > "$tmp/cli-subsubcommands-help.txt"
+  make_leaf_bin() {  # $1=path ; $2=parent help file ; leaf behaviour is identical for both
+    {
+      printf '#!/usr/bin/env bash\n'
+      printf 'case "$*" in\n'
+      printf '  "auth login --help") printf "%%s\\n" "Usage: jack auth login [options]" "" "Options:" "  -h, --help  Display help for command" ;;\n'
+      printf '  "auth --help") cat "%s" ;;\n' "$2"
+      printf '  "auth login") echo "jack: auth login is not supported; set JACK_BASE_URL" >&2; exit 1 ;;\n'
+      # Same refusal as make_bin: a BARE first arg (no --help) must exit non-zero naming JACK_*,
+      # or the declared non-goal `plugin` reads SILENT and REDs for an unrelated reason. Any form
+      # carrying --help still prints the fallback help, exactly as make_bin does.
+      printf '  *) case " $* " in *" --help "*) ;; *) if [ -n "$1" ] && [ "${1#-}" = "$1" ]; then echo "jack: \\x27$1\\x27 is not supported — set JACK_BASE_URL / JACK_API_KEY" >&2; exit 1; fi ;; esac\n'
+      printf '     printf "%%s\\n" "%s" ;;\n' "$MISSING"
+      printf 'esac\n'
+    } > "$1"
+    chmod +x "$1"
+  }
+  make_leaf_bin "$tmp/bin-leaf-hidden"  "$tmp/parent-hidden.txt"
+  make_leaf_bin "$tmp/bin-leaf-visible" "$tmp/parent-visible.txt"
+  { cat "$tmp/decl-all.txt"; echo 'subsubcommand|auth/login|non-goal|refused by name (JACK_*)'; } > "$tmp/decl-ss-nong.txt"
+
+  if out="$(run "$tmp/bin-leaf-hidden" "$tmp/decl-ss-nong.txt")"; then
+    if printf '%s' "$out" | grep -q 'STALE DECLARATION'; then
+      bad "level-3 visibility: a parsed leaf the parent does NOT list was read STALE: $out"
+    elif printf '%s' "$out" | grep -q 'subsubcmds: implemented 0'; then
+      ok "level-3 visibility: parsed-but-hidden leaf -> implemented 0, not stale (parsing is not shipping)"
+    else
+      bad "level-3 visibility (hidden): expected 'implemented 0', got: $out"
+    fi
+  else
+    bad "level-3 visibility (hidden): expected GREEN, got: $out"
+  fi
+  if out="$(run "$tmp/bin-leaf-visible" "$tmp/decl-all.txt")"; then
+    if printf '%s' "$out" | grep -q 'subsubcmds: implemented 1'; then
+      ok "level-3 visibility: the SAME leaf -> implemented 1 once the parent lists it (that block is the deciding input)"
+    else
+      bad "level-3 visibility (visible): expected 'implemented 1', got: $out"
+    fi
+  else
+    bad "level-3 visibility (visible): expected GREEN, got: $out"
   fi
   rm -f "$tmp/cli-subsubcommands-help.txt"
 
