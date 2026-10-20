@@ -231,9 +231,9 @@ pub fn agent_tool_runner(
     trust: WorkspaceTrust,
     facts: jack_core::prompt::Facts,
     channel: NotificationChannel,
-    /// #174 / umbrella #256: the armed lifecycle seam. `None` fires nothing — but the real binary
-    /// always arms it, because a seam that is never constructed is the same dead code this issue
-    /// exists to remove.
+    // #174 / umbrella #256: the armed lifecycle seam. `None` fires nothing — but the real binary
+    // always arms it, because a seam that is never constructed is the same dead code this issue
+    // exists to remove.
     hooks: Option<jack_core::hooks::SubagentHookSeam>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
