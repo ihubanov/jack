@@ -736,12 +736,15 @@ impl Agent {
                 .await
             {
                 Ok(turn) => turn,
-                Err(err) if is_overload_error(&err) => match self.config.fallback_model.as_deref() {
-                    Some(fallback) => {
-                        self.stream_turn(&messages, streamed, observer, fallback).await?
+                Err(err) if is_overload_error(&err) => {
+                    match self.config.fallback_model.as_deref() {
+                        Some(fallback) => {
+                            self.stream_turn(&messages, streamed, observer, fallback)
+                                .await?
+                        }
+                        None => return Err(err),
                     }
-                    None => return Err(err),
-                },
+                }
                 Err(err) => return Err(err),
             };
             turns += 1;
@@ -1612,9 +1615,10 @@ mod tests {
     async fn fallback_model_is_not_used_without_an_overload() {
         // A NON-overload error must propagate unchanged even when a fallback is configured — the
         // fallback is scoped to overloads, not to every failure.
-        let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_frames(vec![Err(
-            ProviderError::Transport("down".into()),
-        )]));
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![Err(ProviderError::Transport("down".into()))]),
+        );
         let agent = Agent::new(
             Box::new(stub.clone()),
             AgentConfig {
@@ -1627,7 +1631,11 @@ mod tests {
         let err = agent.run(vec![]).await.unwrap_err();
 
         assert!(matches!(err, ProviderError::Transport(_)));
-        assert_eq!(stub.requests().len(), 1, "no retry for a non-overload error");
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "no retry for a non-overload error"
+        );
     }
 
     #[tokio::test]
