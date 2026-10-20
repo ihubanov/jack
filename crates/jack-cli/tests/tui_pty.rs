@@ -3096,6 +3096,18 @@ fn gate41_the_rewind_picker_moves_with_arrows_and_restores_on_enter() {
         "`Enter` did not apply the picker's choice (#247):\n{}",
         sess.grid_text()
     );
+    // A non-numeric argument still hits the relocated error branch (#247): the `not a turn number`
+    // notice the removed `rewind_lines` unit test covered must remain reachable in `rewind_begin`.
+    for b in b"/rewind soon" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r");
+    assert!(
+        sess.wait_until(|s| s.grid_text().contains("not a turn number")),
+        "`/rewind soon` did not report the relocated error branch (#247):\n{}",
+        sess.grid_text()
+    );
     sess.quit();
 }
 
