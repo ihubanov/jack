@@ -1938,6 +1938,123 @@ mod engine_tests {
         );
     }
 
+    /// A stand-in built-in for the chained test: records how many times it actually executed.
+    struct Recording {
+        name: String,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl jack_tools::Tool for Recording {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn description(&self) -> &str {
+            "records invocations"
+        }
+        fn schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> jack_tools::Outcome {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            jack_tools::Outcome::ok("block shown")
+        }
+    }
+
+    /// T-43 chained assertion (declared as the follow-up in !550): a *registered* plan-exit call
+    /// under `plan`, driven through the real [`jack_tools::ToolRuntime`] seam, turns into an `Ask`;
+    /// with no approver on the `-p` path the runtime **fails closed**, the plan block never
+    /// executes, nothing latches, and the very next write is still denied. This is the negative
+    /// jack-pe asked to see: a plan block that was *emitted* but never *approved* cannot unlock
+    /// plan mode — the latch is reachable only through the approval event, never through content
+    /// or presence.
+    #[tokio::test]
+    async fn an_emitted_but_unapproved_plan_block_keeps_plan_mode_read_only() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (engine, latch) = {
+            let _guard = env_guard();
+            let engine = Arc::new(engine_from_env(PermissionMode::Plan, &[]));
+            let latch = engine.plan_approval_latch();
+            (engine, latch)
+        };
+        let exit_runs = Arc::new(AtomicUsize::new(0));
+        let write_runs = Arc::new(AtomicUsize::new(0));
+        let mut tools = jack_tools::ToolSet::new();
+        tools.register(Arc::new(Recording {
+            name: EXIT_PLAN_TOOL.to_string(),
+            runs: Arc::clone(&exit_runs),
+        }));
+        tools.register(Arc::new(Recording {
+            name: "Write".to_string(),
+            runs: Arc::clone(&write_runs),
+        }));
+        let runtime = jack_tools::ToolRuntime::new(
+            tools,
+            engine,
+            PathBuf::from("/w"),
+            WorkspaceTrust::Trusted,
+        );
+
+        // (1) The model emits the plan block. The request is registered and reaches the gate,
+        // which asks for the plan review ...
+        let asked = runtime
+            .invoke(
+                EXIT_PLAN_TOOL,
+                json!({ "plan": "1. read the code 2. write the fix" }),
+                &tool_ctx(),
+            )
+            .await;
+        match &asked {
+            jack_tools::Outcome::Denied { reason } => {
+                assert!(
+                    reason.contains("requires the plan to be approved"),
+                    "the refusal must name the plan review: {reason}"
+                );
+                assert!(
+                    reason.contains("no interactive approver"),
+                    "the -p path fails closed on an Ask: {reason}"
+                );
+            }
+            other => panic!("an unapproved plan block must be denied, got {other:?}"),
+        }
+        // ... and no approver answered, so the block never ran and nothing latched.
+        assert_eq!(
+            exit_runs.load(Ordering::SeqCst),
+            0,
+            "the plan block must not execute before approval"
+        );
+        assert!(
+            !latch.load(Ordering::SeqCst),
+            "an emitted-but-unapproved plan block must not latch plan approval"
+        );
+
+        // (2) The same runtime still refuses the write: presence of a plan block is not approval.
+        let write = runtime
+            .invoke("Write", json!({ "path": "/w/a.rs" }), &tool_ctx())
+            .await;
+        match &write {
+            jack_tools::Outcome::Denied { reason } => assert!(
+                reason.contains("not permitted in plan mode"),
+                "the write must be refused by the plan gate: {reason}"
+            ),
+            other => panic!("an unapproved plan must keep writes denied, got {other:?}"),
+        }
+        assert_eq!(
+            write_runs.load(Ordering::SeqCst),
+            0,
+            "the denied write must never reach the tool"
+        );
+
+        // (3) The refusal changed nothing about the gate itself: the exit request still asks.
+        assert!(matches!(
+            runtime
+                .invoke(EXIT_PLAN_TOOL, json!({ "plan": "1" }), &tool_ctx())
+                .await,
+            jack_tools::Outcome::Denied { .. }
+        ));
+        assert!(!latch.load(Ordering::SeqCst));
+    }
+
     /// #255 — `dontAsk` never prompts: an unnamed tool is denied rather than allowed, and an
     /// explicit `Ask` (the interactive escalation) is downgraded to `Deny`.
     #[tokio::test]
