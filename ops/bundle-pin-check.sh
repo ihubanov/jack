@@ -118,12 +118,22 @@ self_test() {
     local sage_tag sage_sha h_tag h_sha
     sage_tag="$(read_pin "$SAGE_LOCK" SAGE_TAG)"
     sage_sha="$(read_pin "$SAGE_LOCK" SAGE_SHA)"
-    h_tag="$(read_pin "$BUNDLE_LOCK" HUNCH_TAG)"
-    h_sha="$(read_pin "$BUNDLE_LOCK" HUNCH_SHA)"
 
     # A synthetic lock pair + prefix tree, so every branch is reachable without the real pin.
+    # The bundle lock is WRITTEN, never copied from the shipped one: HUNCH_REQUIRED is the MODE
+    # flag cases 5/6 mutate, so copying the shipped value decides which world they run in — with
+    # the shipped 1, case 5 (required=0) reds and case 6's 0->1 sed matches nothing. The fixture
+    # owns its own value, so the flip control is independent of what the release ships.
     mkdir -p "$tmp/locks/ops" "$tmp/p"
-    cp "$SAGE_LOCK" "$BUNDLE_LOCK" "$tmp/locks/"
+    cp "$SAGE_LOCK" "$tmp/locks/"
+    cat > "$tmp/locks/bundle.lock" <<'LOCK'
+BUNDLE_SCHEMA=1
+HUNCH_TAG=v9.9.9-fixture
+HUNCH_SHA=0123456789abcdef0123456789abcdef01234567
+HUNCH_REQUIRED=0
+LOCK
+    h_tag="$(read_pin "$tmp/locks/bundle.lock" HUNCH_TAG)"
+    h_sha="$(read_pin "$tmp/locks/bundle.lock" HUNCH_SHA)"
     cp "$0" "$tmp/locks/ops/bundle-pin-check.sh"
     mkdir -p "$tmp/p/bin" "$tmp/p/lib/jack"
     printf '#!/bin/sh\necho "jack 0.1.0"\n' > "$tmp/p/bin/jack"
