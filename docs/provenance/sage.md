@@ -53,11 +53,18 @@ Later-agent onboarding (§5.2, #260) and wipe (§5.3, #261) remain separate.
 
 # Provenance — sage — #260 later-joining session (§5.2, measured)
 
-The §5 assertion "a second agent added afterwards is addressable by the first **without re-running
-setup**" is now **measured against the shipped binary**, under the operator's ruling that there is
-**one signing key per user** (#238). "A later agent" is therefore a later **session** of the same
-identity: no second key exists, nothing is copied, and no config is edited. The board is keyed by
-that agent id, so a task addressed to the identity is reachable by every session of it.
+**This row measures a REINTERPRETATION of §5, not its literal wording.** The §5 assertion "a second
+agent added afterwards is addressable by the first **without re-running setup**" is measured under
+the operator's ruling that there is **one signing key per user** (#238): a later-joining agent means
+a second **session of the SAME user sharing the ONE identity** — no second key exists, nothing is
+copied, and no config is edited. A **distinct-identity** reading is #262's **DECLARED-CONTRADICTED**
+territory and is deliberately **NOT measured here**. If a future reader takes this row as evidence
+that per-agent identity works, the row has failed.
+
+The board is keyed by that agent id, so a task addressed to the identity is reachable by every
+session of it. Every probe below runs against a stand-in node in a **scratch `HOME`/
+`JACK_CONFIG_DIR` on OS-assigned ports**; the operator's node at `127.0.0.1:8099` is never read,
+written, or health-checked.
 
 `crates/jack-cli/tests/sage_later_agent.rs` drives the shipped `jack`:
 

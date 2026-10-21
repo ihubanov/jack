@@ -431,6 +431,15 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         2,
         "the sentinel records BOTH sessions as attachers"
     );
+    // Binding environment rule: the probe's node is the SCRATCH node on its OWN dynamically
+    // selected port — never the operator's fixed node address (127.0.0.1:8099) and never the
+    // documented fallback. A scratch home plus OS-assigned ports makes this structural.
+    let bound = std::fs::read_to_string(&io.addr).expect("read the stand-in's bound address");
+    assert!(
+        !bound.trim().ends_with(":8099") && !bound.trim().ends_with(":8097"),
+        "the scratch node must use its own dynamic port, never a fixed host-node address; got {}",
+        bound.trim()
+    );
 
     // Both reads are held; release them and let the sessions finish.
     std::fs::write(&io.release, b"go").expect("release the held board reads");
