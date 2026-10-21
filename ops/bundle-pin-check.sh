@@ -155,11 +155,29 @@ self_test() {
     printf '#!/bin/sh\necho "sage-gui %s (commit %s)"\n' "$sage_tag" "$sage_sha" > "$tmp/p/bin/sage-gui"
     chmod +x "$tmp/p/bin/sage-gui"
 
+    # 2b. TAG drift with the sha still matching -> 1. Cases 2 and 3 drift the SHA while the tag
+    #     matches, so the tag comparator could be deleted and both would still red. The reverse
+    #     fixture is what makes the tag check independently controlled.
+    printf '#!/bin/sh\necho "sage-gui vNOTTHETAG-9999 (commit %s)"\n' "$sage_sha" \
+        > "$tmp/p/bin/sage-gui"; chmod +x "$tmp/p/bin/sage-gui"
+    expect "sage-gui TAG drift, sha matches -> 1" 1 "$tmp/p" "FAIL: sage-gui"
+    printf '#!/bin/sh\necho "sage-gui %s (commit %s)"\n' "$sage_tag" "$sage_sha" > "$tmp/p/bin/sage-gui"
+    chmod +x "$tmp/p/bin/sage-gui"
+
     # 3. hunch drift -> 1
     printf '#!/bin/sh\necho "hunch %s+%s"\n' "$h_tag" "0000000000000000000000000000000000000000" \
         > "$tmp/p/lib/jack/hunch.pyz"
     expect "hunch drift -> 1" 1 "$tmp/p" "FAIL: hunch"
+    # 3b. hunch TAG drift with the sha still matching -> 1 (same sibling-masking reason as 2b)
+    printf '#!/bin/sh\necho "hunch vNOTTHETAG-9999+%s"\n' "$h_sha" > "$tmp/p/lib/jack/hunch.pyz"
+    expect "hunch TAG drift, sha matches -> 1" 1 "$tmp/p" "FAIL: hunch"
     printf '#!/bin/sh\necho "hunch %s+%s"\n' "$h_tag" "$h_sha" > "$tmp/p/lib/jack/hunch.pyz"
+
+    # 3c. jack present and executable but its `--version` FAILS -> 1. Case 7 only proves a MISSING
+    #     binary reds; without this, the "did not run" branch is a planted survivor.
+    printf '#!/bin/sh\nexit 1\n' > "$tmp/p/bin/jack"; chmod +x "$tmp/p/bin/jack"
+    expect "jack present but --version fails -> 1" 1 "$tmp/p" "did not run"
+    printf '#!/bin/sh\necho "jack 0.1.0"\n' > "$tmp/p/bin/jack"; chmod +x "$tmp/p/bin/jack"
 
     # 4. missing required sage -> 1
     mv "$tmp/p/bin/sage-gui" "$tmp/sage.off"

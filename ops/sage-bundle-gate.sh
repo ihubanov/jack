@@ -66,12 +66,13 @@ check_bundle() {
     # lock but not the members is the failure this half exists to catch, in either direction.
     # Its ABSENCE is a legacy jack+sage artifact and is stated, not failed — the transition
     # window is exactly one MR wide and must stay green while slice C lands the payload.
-    local full="$tmp/full"
+    local full="$tmp/full" members_checked=0
     mkdir -p "$full"
     tar xzf "$tb" -C "$full" 2>/dev/null || { echo "FAIL: could not extract $tb"; rc=1; }
     if [ ! -f "$full/bundle.lock" ]; then
         echo "note: no ./bundle.lock in the artifact — LEGACY jack+sage composition, member checks skipped"
     else
+        members_checked=1
         local b_req b_tag b_sha member
         b_req="$(sed -n 's/^HUNCH_REQUIRED=//p' "$full/bundle.lock" | head -1)"
         b_tag="$(sed -n 's/^HUNCH_TAG=//p' "$full/bundle.lock" | head -1)"
@@ -79,8 +80,8 @@ check_bundle() {
         for member in sage-version.lock ops/sage-pin-check.sh ops/bundle-pin-check.sh \
                       ops/bundle-health-check.sh THIRD-PARTY-LICENSES/sage.LICENSE \
                       THIRD-PARTY-LICENSES/hunch.LICENSE; do
-            if [ ! -e "$full/$member" ]; then
-                echo "FAIL: bundle.lock is present but ./$member is missing — install.sh would refuse"
+            if [ ! -s "$full/$member" ]; then
+                echo "FAIL: bundle.lock is present but ./$member is missing or empty — install.sh would refuse"
                 rc=1
             fi
         done
@@ -98,16 +99,29 @@ check_bundle() {
             case "$hout" in *"$b_sha"*|*"${b_sha:0:12}"*) ;;
                 *) echo "FAIL: hunch does not report pinned commit $b_sha (got '$hout')"; rc=1 ;; esac
         fi
-        # No baked embedding endpoint (#269 S4/A6): the value must come from the user.
-        if grep -rqaE 'JACK_EMBED_URL=[^$"[:space:]]' "$full" 2>/dev/null; then
-            echo "FAIL: the artifact BAKES an embedding endpoint (JACK_EMBED_URL=<value>) — it must be user config only"
-            rc=1
-        fi
+    fi
+
+    # No baked embedding endpoint (#269 S4/A6): the value must come from the user. This is a
+    # property of the ARTIFACT, not of the lock's presence — a LEGACY artifact (no bundle.lock)
+    # is exactly the one nobody else scans, so the check must NOT sit inside the branch above.
+    # The pattern is deliberately wider than `JACK_EMBED_URL=<value>`: the likeliest real leak is
+    # `export JACK_EMBED_URL="https://…"`, which the narrow pattern cannot match at all (the first
+    # char after `=` is the quote). `<`, `%` and backtick are excluded so doc placeholders
+    # (`<your endpoint>`, `%s`) do not red a clean artifact.
+    local embed_re
+    embed_re="(^|[^A-Za-z0-9_])JACK_EMBED_URL[\"']?[[:space:]]*[=:][[:space:]]*[\"']?[^\$\"'[:space:]<%\`]"
+    if grep -rqaE "$embed_re" "$full" 2>/dev/null; then
+        echo "FAIL: the artifact BAKES an embedding endpoint (JACK_EMBED_URL=<value>) — it must be user config only"
+        rc=1
     fi
 
     rm -rf "$tmp"
     if [ "$rc" -eq 0 ]; then
-        echo "OK: $tb contains an executable sage-gui matching pin $tag ($sha) and its bundle members"
+        if [ "$members_checked" = 1 ]; then
+            echo "OK: $tb contains an executable sage-gui matching pin $tag ($sha) and its bundle members"
+        else
+            echo "OK (LEGACY): $tb contains an executable sage-gui matching pin $tag ($sha); member checks NOT performed (no ./bundle.lock)"
+        fi
     fi
     return "$rc"
 }
@@ -156,9 +170,13 @@ _self_test() {
         mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
         cp "$LOCK" "$tmp/stage/sage-version.lock"
         printf 'HUNCH_TAG=%s\nHUNCH_SHA=%s\nHUNCH_REQUIRED=1\n' "$tag" "$sha" >"$tmp/stage/bundle.lock"
-        : >"$tmp/stage/ops/sage-pin-check.sh"; : >"$tmp/stage/ops/bundle-pin-check.sh"
-        : >"$tmp/stage/ops/bundle-health-check.sh"
-        : >"$tmp/stage/THIRD-PARTY-LICENSES/sage.LICENSE"; : >"$tmp/stage/THIRD-PARTY-LICENSES/hunch.LICENSE"
+        # NON-empty: the gate checks `-s`, so a zero-byte member must not be the fixture norm —
+        # otherwise every drop-member case would red on the fixture rather than on the gate.
+        printf '# fixture member\n' >"$tmp/stage/ops/sage-pin-check.sh"
+        printf '# fixture member\n' >"$tmp/stage/ops/bundle-pin-check.sh"
+        printf '# fixture member\n' >"$tmp/stage/ops/bundle-health-check.sh"
+        printf 'fixture licence\n' >"$tmp/stage/THIRD-PARTY-LICENSES/sage.LICENSE"
+        printf 'fixture licence\n' >"$tmp/stage/THIRD-PARTY-LICENSES/hunch.LICENSE"
         printf 'print(%s)\n' "'$2'" >"$tmp/stage/hunch.pyz"
         [ "$3" = "-" ] || rm -f "$tmp/stage/$3"
         [ -n "${4:-}" ] && printf '%s\n' "$4" >"$tmp/stage/install.sh"
@@ -173,9 +191,27 @@ _self_test() {
     if check_bundle "$tmp/nohunch.tgz" >/dev/null 2>&1; then echo "FAIL: bundle with HUNCH_REQUIRED=1 and NO hunch.pyz NOT caught"; fails=$((fails + 1)); else
         echo "ok:   required hunch missing rejected"; fi
 
-    mkfull "$tmp/nopin.tgz" "hunch $tag+$sha" "ops/bundle-pin-check.sh"
-    if check_bundle "$tmp/nopin.tgz" >/dev/null 2>&1; then echo "FAIL: bundle missing the shipped pin check NOT caught"; fails=$((fails + 1)); else
-        echo "ok:   missing ops/bundle-pin-check.sh rejected"; fi
+    # Row-level coverage: EVERY member row is dropped in its own fixture. Only dropping
+    # ops/bundle-pin-check.sh was covered before, so five of the six rows could silently stop
+    # being required. A block-level deletion (the whole loop) is caught by all six.
+    local member slug
+    for member in sage-version.lock ops/sage-pin-check.sh ops/bundle-pin-check.sh \
+                  ops/bundle-health-check.sh THIRD-PARTY-LICENSES/sage.LICENSE \
+                  THIRD-PARTY-LICENSES/hunch.LICENSE; do
+        slug="$(printf '%s' "$member" | tr '/' '_')"
+        mkfull "$tmp/drop_$slug.tgz" "hunch $tag+$sha" "$member"
+        if check_bundle "$tmp/drop_$slug.tgz" >/dev/null 2>&1; then
+            echo "FAIL: bundle missing ./$member NOT caught"; fails=$((fails + 1))
+        else echo "ok:   missing ./$member rejected"; fi
+    done
+
+    # A present-but-EMPTY member is not "present": `-s` is what makes that true.
+    mkfull "$tmp/empty_member.tgz" "hunch $tag+$sha" "-"
+    : >"$tmp/stage/ops/bundle-health-check.sh"
+    mkstage "$tmp/empty_member.tgz"
+    if check_bundle "$tmp/empty_member.tgz" >/dev/null 2>&1; then
+        echo "FAIL: EMPTY bundle member accepted (present is not enough)"; fails=$((fails + 1))
+    else echo "ok:   empty bundle member rejected"; fi
 
     mkfull "$tmp/hdrift.tgz" "hunch v0.0.0+deadbeefdeadbeef" "-"
     if check_bundle "$tmp/hdrift.tgz" >/dev/null 2>&1; then echo "FAIL: drifting hunch NOT caught"; fails=$((fails + 1)); else
@@ -185,8 +221,75 @@ _self_test() {
     if check_bundle "$tmp/embed.tgz" >/dev/null 2>&1; then echo "FAIL: a BAKED embedding endpoint NOT caught"; fails=$((fails + 1)); else
         echo "ok:   baked JACK_EMBED_URL rejected"; fi
 
+    # The likeliest real leak is the DOUBLE-QUOTED form; `JACK_EMBED_URL=[^$"[:space:]]` cannot
+    # match it at all, because the first char after `=` is the quote.
+    mkfull "$tmp/embed_dq.tgz" "hunch $tag+$sha" "-" 'export JACK_EMBED_URL="https://baked.example/v1/embeddings"'
+    if check_bundle "$tmp/embed_dq.tgz" >/dev/null 2>&1; then
+        echo "FAIL: baked DOUBLE-QUOTED embedding endpoint NOT caught"; fails=$((fails + 1))
+    else echo "ok:   baked double-quoted JACK_EMBED_URL rejected"; fi
+
+    # ...while a doc PLACEHOLDER must NOT red a clean artifact (the widening's false-positive arm).
+    mkfull "$tmp/embed_ph.tgz" "hunch $tag+$sha" "-" 'JACK_EMBED_URL=<your embedding endpoint>'
+    if check_bundle "$tmp/embed_ph.tgz" >/dev/null 2>&1; then
+        echo "ok:   doc placeholder JACK_EMBED_URL=<...> tolerated"
+    else echo "FAIL: doc placeholder reds a clean artifact (over-wide pattern)"; fails=$((fails + 1)); fi
+
+    # TAG and SHA comparators are siblings: a fixture that drifts BOTH is caught by the tag check
+    # alone, leaving the sha check unexercised (and vice versa). Drift one, keep the other — for
+    # sage and for hunch — so neither comparator can rot behind its sibling.
+    rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
+    mksage "sage-gui $tag (commit 0000000000000000000000000000000000000000)" "$tmp/stage/sage-gui" 755
+    mkstage "$tmp/sage_shadrift.tgz"
+    if check_bundle "$tmp/sage_shadrift.tgz" >/dev/null 2>&1; then
+        echo "FAIL: sage SHA drift with matching tag NOT caught"; fails=$((fails + 1))
+    else echo "ok:   sage sha drift (tag matches) rejected"; fi
+
+    rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
+    mksage "sage-gui vNOTTHETAG-9999 (commit $short)" "$tmp/stage/sage-gui" 755
+    mkstage "$tmp/sage_tagdrift.tgz"
+    if check_bundle "$tmp/sage_tagdrift.tgz" >/dev/null 2>&1; then
+        echo "FAIL: sage TAG drift with matching sha NOT caught"; fails=$((fails + 1))
+    else echo "ok:   sage tag drift (sha matches) rejected"; fi
+
+    mkfull "$tmp/h_shadrift.tgz" "hunch $tag+0000000000000000000000000000000000000000" "-"
+    if check_bundle "$tmp/h_shadrift.tgz" >/dev/null 2>&1; then
+        echo "FAIL: hunch SHA drift with matching tag NOT caught"; fails=$((fails + 1))
+    else echo "ok:   hunch sha drift (tag matches) rejected"; fi
+
+    mkfull "$tmp/h_tagdrift.tgz" "hunch vNOTTHETAG-9999+$sha" "-"
+    if check_bundle "$tmp/h_tagdrift.tgz" >/dev/null 2>&1; then
+        echo "FAIL: hunch TAG drift with matching sha NOT caught"; fails=$((fails + 1))
+    else echo "ok:   hunch tag drift (sha matches) rejected"; fi
+
+    # LEGACY artifact (no bundle.lock): exit 0 is right, but the terminal line must not CLAIM
+    # member checks it never performed.
+    rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
+    printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
+    mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
+    mkstage "$tmp/legacy.tgz"
+    local lout lrc=0
+    lout="$(check_bundle "$tmp/legacy.tgz" 2>&1)" || lrc=$?
+    if [ "$lrc" -ne 0 ]; then
+        echo "FAIL: lockless (legacy) artifact rejected (rc=$lrc)"; printf '%s\n' "$lout" | sed 's/^/        /'; fails=$((fails + 1))
+    elif printf '%s' "$lout" | grep -q 'and its bundle members'; then
+        echo "FAIL: legacy artifact CLAIMS member checks it never performed"; fails=$((fails + 1))
+    elif ! printf '%s' "$lout" | grep -q 'OK (LEGACY)'; then
+        echo "FAIL: legacy artifact did not state that member checks were skipped"; fails=$((fails + 1))
+    else echo "ok:   legacy artifact accepted AND states members were not checked"; fi
+
+    # ...and a LEGACY artifact carrying a baked endpoint must still RED: the scan is a property
+    # of the artifact, not of the lock's presence. This is the gap that shipped before this fix.
+    rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
+    printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
+    mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
+    printf 'export JACK_EMBED_URL="https://baked.example/v1/embeddings"\n' >"$tmp/stage/install.sh"
+    mkstage "$tmp/legacy_baked.tgz"
+    if check_bundle "$tmp/legacy_baked.tgz" >/dev/null 2>&1; then
+        echo "FAIL: LEGACY artifact with a baked endpoint NOT caught (scan is inside the else)"; fails=$((fails + 1))
+    else echo "ok:   baked endpoint rejected in a LOCKLESS artifact"; fi
+
     if [ "$fails" -eq 0 ]; then
-        echo "SELF-TEST PASS: matching accepted; missing/!exec/drift, bundle members, required hunch, baked endpoint rejected"
+        echo "SELF-TEST PASS: matching accepted; missing/!exec/drift; every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact; doc placeholder tolerated; legacy terminal line honest"
         exit 0
     fi
     echo "SELF-TEST FAIL: $fails case(s)"; exit 1
