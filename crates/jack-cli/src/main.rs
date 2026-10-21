@@ -1174,48 +1174,6 @@ async fn run(cli: Cli) -> ExitCode {
     };
 
     let format = cli.output_format.clone().unwrap_or_else(|| "text".into());
-
-    // #171 S9: slash-command dispatch for the NON-INTERACTIVE surface, resolved BEFORE trust, the
-    // provider, or any session work. `-p` has no built-in commands — `/name` is a skill lookup
-    // only; an unresolved name is answered locally (`Unknown skill: <name>`, exit 0) and never
-    // reaches the model. A bare `/` prints the usage line, and a doubled leading slash is the
-    // literal escape. A resolved skill expands the observed `<command-message>` wrapper into the
-    // turn. `--disable-slash-commands` empties the registry, so every name is unknown.
-    //
-    // A held session (`--input-format stream-json`) is excluded: the observed contract is the
-    // one-shot `-p` surface, and a held frame's dispatch was not probed (declared non-coverage).
-    let dispatched_prompt: Option<String> = match cli
-        .prompt
-        .as_deref()
-        .filter(|_| cli.input_format.as_deref() != Some("stream-json"))
-    {
-        None => None,
-        Some(prompt) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let config_home = SessionStore::from_env(cwd.clone())
-                .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()))
-                .home()
-                .to_path_buf();
-            match slash::dispatch_noninteractive(
-                prompt,
-                cli.disable_slash_commands,
-                &config_home,
-                &cwd,
-            ) {
-                // Ordinary text, the `//` escape, or a resolved skill's expanded turn.
-                slash::Dispatch::Model(text) | slash::Dispatch::Skill(text) => Some(text),
-                slash::Dispatch::BareUsage => {
-                    slash::emit_bare_usage(&format);
-                    return ExitCode::SUCCESS;
-                }
-                slash::Dispatch::UnknownSkill(name) => {
-                    slash::emit_unknown_skill(&name, &format);
-                    return ExitCode::SUCCESS;
-                }
-            }
-        }
-    };
-
     let model = cli.model.clone();
     let mcp_config = cli.mcp_config.clone();
     let permission_mode = cli.permission_mode.clone();
@@ -1300,7 +1258,7 @@ async fn run(cli: Cli) -> ExitCode {
         }
     }
 
-    let Some(prompt) = dispatched_prompt.or(cli.prompt) else {
+    let Some(prompt) = cli.prompt else {
         // No prompt: start the interactive session (spec cli-surface §1). jack-cli owns the
         // launch wiring (#81): construct `TuiUi` and drive the agent loop through it. The
         // terminal stack is behind the `tui` feature (off by default, like `jack-tui/tui`), so
@@ -1341,6 +1299,41 @@ async fn run(cli: Cli) -> ExitCode {
             );
             return ExitCode::from(1);
         }
+    };
+
+    // #171 S9: slash-command dispatch for the NON-INTERACTIVE surface, resolved before any
+    // provider or session work. `-p` has no built-in commands — `/name` is a skill lookup only;
+    // an unresolved name is answered locally (`Unknown skill: <name>`, exit 0) and never reaches
+    // the model. A bare `/` prints the usage line, and a doubled leading slash is the literal
+    // escape. `--disable-slash-commands` empties the registry, so every name resolves as unknown.
+    let prompt = if prompt.trim_start().starts_with('/') {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let skills: Vec<String> = if cli.disable_slash_commands {
+            Vec::new()
+        } else {
+            skills::discovered(&config_home(), &cwd)
+                .skills()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        match slash::classify(&prompt, &skills) {
+            // A doubled leading slash is the escape: the returned text is the model-bound prompt.
+            slash::Dispatch::Message(text) => text,
+            // A resolved skill is passed through unchanged; its `<command-message>` expansion is
+            // #177's contract, not re-observed here (#171 declares that as non-coverage).
+            slash::Dispatch::Skill => prompt,
+            slash::Dispatch::Usage => {
+                slash::emit(slash::USAGE, &format);
+                return ExitCode::SUCCESS;
+            }
+            slash::Dispatch::Unknown(name) => {
+                slash::emit(&format!("Unknown skill: {name}"), &format);
+                return ExitCode::SUCCESS;
+            }
+        }
+    } else {
+        prompt
     };
 
     #[cfg(feature = "live-transport")]
