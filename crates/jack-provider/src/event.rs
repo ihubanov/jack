@@ -164,6 +164,12 @@ pub enum Event {
         /// The newly streamed text.
         text: String,
     },
+    /// A delta of streamed model thinking, in arrival order. Display-only: this is surfaced for
+    /// the UI as it streams and is **not** assembled into the turn's content blocks (#T-24).
+    ThinkingDelta {
+        /// The newly streamed thinking text.
+        text: String,
+    },
     /// A delta of a tool call. `name` is present on the first frame for a given `id`;
     /// `arguments_json` accumulates across frames as a possibly-partial JSON string.
     ToolCallDelta {
