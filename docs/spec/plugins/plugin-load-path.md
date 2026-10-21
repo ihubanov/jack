@@ -8,9 +8,9 @@
 the running commit is not confirmable from the binary. `reference.lock` pins `g77c04285`; that pin is
 named as the nominal vintage, and the caveat is the same one recorded in the #169/#170/#172 runtime
 capture.
-**Observation oracle:** four launches through the fleet probe interlock (one at a time, scratch
+**Observation oracle:** individual launches through the fleet probe interlock (one at a time, scratch
 `CLAUDE_CONFIG_DIR`, load average checked before/after), varying ONE input per launch.
-**Fixture:** `conformance/fixtures/plugins/plugin-dir-load-path.txt` (E1–E5).
+**Fixture:** `conformance/fixtures/plugins/plugin-dir-load-path.txt` (E1–E8).
 
 ---
 
@@ -100,6 +100,52 @@ with one, `8` with two). The model column is the agent frontmatter's `model:` va
 **Observations (E1, E2, E3).** The empty-config baseline shows built-ins only, matching the earlier
 #169 capture's "group lines are config-gated" note.
 
+### 2.6 Name collisions neither shadow nor fail — the plugin name is a namespace
+
+The remaining #158 question was *which entry wins* when two agents share a name. In the roster the
+question does not arise: **a plugin agent's addressable name always carries the plugin name**, so
+an agent name alone never identifies a plugin agent. Both collision shapes were launched:
+
+**Plugin agent vs built-in (E7).** A plugin root declaring an agent named `Explore` — the same name
+as a built-in — produces:
+
+```
+7 active agents
+
+Plugin agents:
+  collide:Explore · sonnet
+
+Built-in agents:
+  …
+  Explore · haiku
+  …
+```
+
+**Cross-plugin (E8).** Two roots each declaring an agent named `dup`, under different plugin names
+and with different `model:` values so the entries are distinguishable:
+
+```
+8 active agents
+
+Plugin agents:
+  plugA:dup · haiku
+  plugB:dup · sonnet
+
+Built-in agents:
+  …
+```
+
+**Observations (E7, E8).** In both shapes the roster lists **both** entries, the header count
+includes both (`7` = 6 + 1; `8` = 6 + 2), exit is `0`, and stderr is empty. Nothing is shadowed,
+replaced, de-duplicated, or rejected, and the built-in keeps its plain `Explore` row. Within the
+plugin group the entries follow `--plugin-dir` argument order (E8: `plugA` then `plugB`),
+consistent with E3/E6.
+
+**The precedence answer is namespace disjointness, not an ordering.** "Which wins" has no answer
+because there is no collision left to resolve: `collide:Explore` and `Explore` are different names,
+as are `plugA:dup` and `plugB:dup`. An implementation must not introduce a precedence rule here —
+doing so would make one of the two entries unaddressable.
+
 ---
 
 ## 3. What an implementation must match
@@ -114,6 +160,8 @@ To reproduce the observation:
 5. Treat the flag as session-scoped: write no marketplace/install record into the config home.
 6. In the agent roster: `Plugin agents:` group first, `<plugin>:<agent> · <model>`, count includes
    plugin agents.
+7. On a name collision — with a built-in, or between two plugin roots — list **both** entries.
+   Never shadow, replace, de-duplicate, or reject; the plugin name prefix keeps them distinct.
 
 ---
 
@@ -123,8 +171,17 @@ To reproduce the observation:
   `output-styles/` load from the same root is **not established**.
 - **Manifest validation** — a missing or malformed `.claude-plugin/plugin.json` was not probed; the
   refusal/ignore behaviour is unknown.
-- **Name collisions** — two plugin roots declaring the same `name`, or a `--plugin-dir` plugin
-  colliding with an installed marketplace plugin, was not probed.
+- **Duplicate PLUGIN names** — E8 varies the *agent* name under two *distinct* plugin names, which
+  is why both rows fit. Two roots whose `plugin.json` declare the **same `name`** were not probed;
+  that is the case where the prefix itself collides, and it is the residual precedence question —
+  not the agent-name collision §2.6 settles.
+- **Collision against an installed marketplace plugin** — §2.6 exercises the built-in and the
+  `--plugin-dir`-vs-`--plugin-dir` shapes. A session plugin colliding with a plugin loaded from an
+  installed marketplace was not probed.
+- **Dispatch resolution** — §2.6 observes the ROSTER (`agents`), not dispatch. Whether a request
+  naming a bare `Explore` reaches the built-in or the plugin agent is **not observed**; that the
+  plugin agent is addressable as `collide:Explore` and the built-in as `Explore` is an inference
+  from the rendered names, not a measured selection.
 - **Recursion beyond the tested shape** — E4 establishes that ONE parent directory containing two
   valid roots loads nothing. Whether any other shape is walked (different depth, a manifest at the
   parent, mixed layouts) is **unestablished, not established-absent**.
@@ -150,6 +207,11 @@ architect/operator, not this page. Do not read this note as "should".
 ---
 
 ## 6. Revision
+
+2026-10-21 — §2.6 added: name-collision precedence answered for the two shapes that were open
+(E7 plugin-vs-built-in, E8 cross-plugin). The answer is namespace disjointness rather than an
+ordering; the residual question is duplicate `plugin.json` names, and dispatch selection is
+declared unobserved rather than inferred.
 
 2026-10-20 — first observation of `--plugin-dir` behaviour. Earlier captures pinned only the flag's
 help text (`core/cli-help.txt`) and the *installed-marketplace* plugin path (the #169/#170/#172

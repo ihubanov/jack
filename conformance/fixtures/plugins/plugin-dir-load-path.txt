@@ -85,3 +85,40 @@ Built-in agents:
 == E6: load order ==
 In E2/E3 the `Plugin agents:` group prints ABOVE `Built-in agents:`; within the plugin group the
 plugins appear in the order their --plugin-dir arguments were given (E3: plugin-one, then plugin-two).
+
+== E7: plugin agent named `Explore` — collides with the BUILT-IN `Explore` ==
+# Root: collide-builtin/  {"name":"collide",...}  agents/Explore.md  model: sonnet
+# Launch: --plugin-dir <collide-builtin> agents
+7 active agents
+
+Plugin agents:
+  collide:Explore · sonnet
+
+Built-in agents:
+  claude-code-guide · haiku
+  claude-takeover · inherit
+  Explore · haiku
+  general-purpose · inherit
+  Plan · inherit
+  statusline-setup · sonnet
+[exit 0; stderr empty — BOTH entries listed; the built-in is NOT shadowed or replaced]
+
+== E8: two plugin roots declaring the SAME agent name `dup` ==
+# Roots: dupA/ {"name":"plugA"} agents/dup.md model: haiku
+#        dupB/ {"name":"plugB"} agents/dup.md model: sonnet
+# Launch: --plugin-dir <dupA> --plugin-dir <dupB> agents
+8 active agents
+
+Plugin agents:
+  plugA:dup · haiku
+  plugB:dup · sonnet
+
+Built-in agents:
+  claude-code-guide · haiku
+  claude-takeover · inherit
+  Explore · haiku
+  general-purpose · inherit
+  Plan · inherit
+  statusline-setup · sonnet
+[exit 0; stderr empty — BOTH entries listed under distinct plugin prefixes; no de-dup, no precedence]
+# NOT probed: two roots whose plugin.json declare the SAME `name` (the prefix itself collides).
