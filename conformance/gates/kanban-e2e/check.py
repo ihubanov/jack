@@ -560,6 +560,25 @@ def _lock_control(path):
             f"lock probe control: {_describe_holder(row)} for {path} while the node is up")
 
 
+def _lock_diagnostic(path):
+    """One REPORT-ONLY line about the lock path, for the stand-up that never answered.
+
+    That path has no node-up moment to capture a baseline from, so `_lock_verdict` cannot speak
+    there and nothing on it is asserted beyond group extinction. Without this line the incident
+    that motivated the whole fix (job 68801) leaves the holder inferable only from the NEXT
+    attempt's `rc=73`, so the trace names it instead: absent / present with no row / who holds it.
+    """
+    ident = _lock_ident(path)
+    if ident is None:
+        return f"lock {path}: absent at the failed stand-up"
+    rows, why = _proc_locks_holders(ident)
+    if rows is None:
+        return f"lock {path}: present, holders unreadable ({why})"
+    if not rows:
+        return f"lock {path}: present, no /proc/locks row"
+    return f"lock {path}: {_describe_holder(rows[0])} (diagnostic, not a verdict)"
+
+
 def _lock_verdict(path, captured=None):
     """`(state, detail)` for the node's instance lock, in three states:
 
@@ -910,6 +929,8 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 if capture:
                     report.append(
                         f"[step1] child capture {capture} (tail): {_captured_tail(capture)}")
+                report.append(
+                    f"[step1] {_lock_diagnostic(os.path.join(sage_home, LOCK_REL))}")
                 reap_line[0] = "no pid reaped before retry"  # the stand-up stopped its own group
                 _stop_node(cfg)
                 return False, None, standup_why
