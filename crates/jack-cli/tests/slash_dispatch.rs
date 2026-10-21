@@ -59,8 +59,8 @@ fn run(home: &Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
-/// One user-layer skill, so the registry has a name the fixture does not (a `--disable-slash-commands`
-/// contrast that cannot be an artefact of Jack's bundled set).
+/// One user-layer skill, so the registry has a name the fixture does not (a
+/// `--disable-slash-commands` contrast that cannot be an artefact of Jack's bundled set).
 fn write_probe_skill(home: &Path) {
     let dir = home.join("skills").join("probe-skill");
     std::fs::create_dir_all(&dir).expect("probe skill dir");
@@ -81,8 +81,12 @@ fn the_observed_five_names_are_unknown_skills_with_no_model_request() {
     for case in cases {
         let input = case["input"].as_str().expect("input");
         let (code, stdout, stderr) = run(&home, &["-p", input, "--output-format", "json"]);
-        let record: Value = serde_json::from_str(stdout.trim())
-            .unwrap_or_else(|err| panic!("{input}: stdout is not one JSON result ({err}): {stdout:?} / {stderr:?}"));
+        let record: Value = match serde_json::from_str(stdout.trim()) {
+            Ok(record) => record,
+            Err(err) => panic!(
+                "{input}: stdout is not one JSON result ({err}): {stdout:?} / {stderr:?}"
+            ),
+        };
 
         let expected_exit = case["exit"].as_i64().expect("fixture exit") as i32;
         assert_eq!(code, expected_exit, "{input}: exit (stderr={stderr:?})");
