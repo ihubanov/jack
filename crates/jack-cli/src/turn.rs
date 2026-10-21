@@ -1944,6 +1944,7 @@ mod engine_tests {
         runs: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    #[async_trait]
     impl jack_tools::Tool for Recording {
         fn name(&self) -> &str {
             &self.name
@@ -2006,13 +2007,15 @@ mod engine_tests {
             .await;
         match &asked {
             jack_tools::Outcome::Denied { reason } => {
-                assert!(
-                    reason.contains("requires the plan to be approved"),
-                    "the refusal must name the plan review: {reason}"
-                );
-                assert!(
-                    reason.contains("no interactive approver"),
-                    "the -p path fails closed on an Ask: {reason}"
+                // EQUALITY, not `contains`: the ask reason plus the runtime's fail-closed wrapper,
+                // pinned exactly, so a different deny path that happens to mention approval fails.
+                assert_eq!(
+                    reason,
+                    &format!(
+                        "{} (no interactive approver available; denied)",
+                        plan_approval_reason()
+                    ),
+                    "the -p path must fail closed on exactly the plan-review reason"
                 );
             }
             other => panic!("an unapproved plan block must be denied, got {other:?}"),
@@ -2033,9 +2036,12 @@ mod engine_tests {
             .invoke("Write", json!({ "path": "/w/a.rs" }), &tool_ctx())
             .await;
         match &write {
-            jack_tools::Outcome::Denied { reason } => assert!(
-                reason.contains("not permitted in plan mode"),
-                "the write must be refused by the plan gate: {reason}"
+            // EQUALITY on the shared helper, not `contains`: a second deny path with different
+            // wording (or a different gate) must fail this test.
+            jack_tools::Outcome::Denied { reason } => assert_eq!(
+                reason,
+                &plan_deny_reason("Write"),
+                "the write must be refused by exactly the plan gate"
             ),
             other => panic!("an unapproved plan must keep writes denied, got {other:?}"),
         }
