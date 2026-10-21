@@ -3014,7 +3014,7 @@ fn gate37_path_token_opens_the_dropdown_and_tab_completes_a_directory() {
     );
 }
 
-/// GATE 38 (T-38) — while a dialog is OPEN, `Ctrl-C` answers **no** rather than killing the app.
+/// GATE 53 (T-38) — while a dialog is OPEN, `Ctrl-C` answers **no** rather than killing the app.
 ///
 /// A single `Ctrl-C` (0x03) on the open workspace-trust dialog must resolve to the same intent as
 /// `Esc`: jack refuses (fail closed) and exits — NOT a signal death, and NOT a hang. The dialog is
@@ -3024,7 +3024,7 @@ fn gate37_path_token_opens_the_dropdown_and_tab_completes_a_directory() {
 /// **Non-coverage:** the permission dialog (§8) has no live loop yet (#75); this drives the one
 /// dialog that exists. The double-`Ctrl-C`-exits path is gate22.
 #[test]
-fn gate38_ctrl_c_on_an_open_dialog_answers_no() {
+fn gate53_ctrl_c_on_an_open_dialog_answers_no() {
     let _serial = pty_lock();
     // A home that can hold NO trust record, unique to this gate (not the shared temp_home()).
     let home = std::env::temp_dir().join(format!("jack-pty-t38-{}", std::process::id()));
@@ -3580,13 +3580,13 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
     sess.quit();
 }
 
-/// GATE 46 (#171) — `/exit` is the OBSERVED command name and it ENDS the session.
+/// GATE 54 (#171) — `/exit` is the OBSERVED command name and it ENDS the session.
 ///
 /// Spec `core/slash-dispatch.md` §2.4: the observed CLI's command is `/exit` (displayed `(quit)`), and
 /// the architect ruled Jack accepts `/quit` as an alias. Gate 20 pins the alias; this pins the
 /// exact name. A local dispatch, not a farewell the model could role-play (#213).
 #[test]
-fn gate46_exit_ends_the_session() {
+fn gate54_exit_ends_the_session() {
     let _serial = pty_lock();
     let (base, _hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
     let sess = Session::start(&base, &temp_home());
@@ -4020,4 +4020,46 @@ fn gate52_tool_results_render_per_kind() {
         "the results rendered out of call order (T-23):\n{grid}"
     );
     sess.quit();
+}
+
+// -----------------------------------------------------------------------------------------------
+// #265 — gate numbers are citation handles: docs, provenance rows and MR bodies cite a bare
+// `gateNN`, so two functions sharing a number makes every bare citation ambiguous. This reads the
+// test source itself rather than a hand-maintained list, so a NEW duplicate fails here instead of
+// waiting to be noticed, and it does not depend on the dormant coverage script (#205).
+
+#[test]
+fn source_gate_numbers_are_unique() {
+    let mut by_number: std::collections::BTreeMap<String, Vec<&str>> =
+        std::collections::BTreeMap::new();
+    for line in include_str!("tui_pty.rs").lines() {
+        let Some(rest) = line.strip_prefix("fn gate") else {
+            continue;
+        };
+        let number: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if number.is_empty() {
+            continue;
+        }
+        let name = rest.split('(').next().unwrap_or(rest);
+        by_number.entry(number).or_default().push(name);
+    }
+    let duplicates: Vec<_> = by_number
+        .iter()
+        .filter(|(_, names)| names.len() > 1)
+        .collect();
+    // A scan that matches nothing is trivially unique. The floor turns a future
+    // prefix drift (e.g. renaming `fn gateNN`) into a loud failure here rather
+    // than leaving this gate green and vacuous. `include_str!` already makes an
+    // unreadable/missing source a COMPILE error, so there is no runtime read to
+    // fail silently.
+    assert!(
+        by_number.len() >= 54,
+        "scanned only {} distinct gate numbers (expected at least 54)",
+        by_number.len()
+    );
+    assert!(
+        duplicates.is_empty(),
+        "duplicate gate numbers (issue #265) — every bare `gateNN` citation is ambiguous: \
+         {duplicates:?}"
+    );
 }
