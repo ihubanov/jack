@@ -157,13 +157,7 @@ def api_get(path):
     # route that works stays cheapest — do not "optimise" it to proxy-only, that drops local runs.
     proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
              or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
-    routes = [("direct", urllib.request.build_opener(urllib.request.ProxyHandler({})))]
-    if proxy:
-        # Label carries host:port only — the proxy URL embeds credentials, and error text from
-        # here lands in a CI trace.
-        routes.append(("via proxy %s" % proxy.rsplit("@", 1)[-1],
-                       urllib.request.build_opener(
-                           urllib.request.ProxyHandler({"http": proxy, "https": proxy}))))
+    routes = _routes(proxy)
 
     failures = []
     for label, opener in routes:
@@ -173,11 +167,90 @@ def api_get(path):
         except urllib.error.HTTPError as exc:
             # The host answered with a status: routing worked, and the status is the verdict's
             # input. Do not retry another route — an HTTPError is an answer, not a transport fault.
-            raise ApiError("HTTP %d for %s via %s (cause: %s)" % (exc.code, path, label, exc.reason))
+            # The answer is not always GitLab's: an egress proxy can answer 403 itself. Name the
+            # responder (content-type + body snippet + x-request-id) so a red run says WHICH one.
+            raise ApiError("HTTP %d for %s %s (cause: %s; content-type: %s; request-id: %s; "
+                           "body: %r)"
+                           % (exc.code, path, label, exc.reason,
+                              exc.headers.get("content-type", "?"),
+                              exc.headers.get("x-request-id", "-"),
+                              _snippet(exc)))
         except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
             failures.append("%s: %s" % (label, exc))
     raise ApiError("request for %s on %s failed via every route (%s)"
                    % (path, host, "; ".join(failures)))
+
+
+def _routes(proxy):
+    """The ordered route list: direct first (cheapest when it works), then the egress proxy.
+    The proxy label carries host:port only — its URL embeds credentials and this text lands in
+    a CI trace."""
+    import urllib.request
+    routes = [("direct", urllib.request.build_opener(urllib.request.ProxyHandler({})))]
+    if proxy:
+        routes.append(("via proxy %s" % proxy.rsplit("@", 1)[-1],
+                       urllib.request.build_opener(
+                           urllib.request.ProxyHandler({"http": proxy, "https": proxy}))))
+    return routes
+
+
+def _snippet(exc, limit=200):
+    """First `limit` bytes of an HTTPError body, single-line and printable. An error body is the
+    only thing that tells 'GitLab denied this token' from 'a proxy blocked this path'."""
+    try:
+        raw = exc.read(limit)
+    except Exception:
+        return "<unreadable>"
+    text = raw.decode("utf-8", "replace").replace("\n", " ").replace("\r", " ").strip()
+    return text[:limit]
+
+
+def probe():
+    """--probe: name the API route WITHOUT claiming a verdict. Always exits 0.
+
+    The gate cannot report a verdict it never got, and ERROR alone does not say WHO answered.
+    Two reads separate the cases:
+      1. /version with NO token — GitLab answers 401 JSON; an egress proxy answers its own page.
+      2. the pipelines list WITH the configured token — the read the verdict actually needs.
+    Each is tried on every route. Output is read-only and carries no secrets (host:port only,
+    token never printed)."""
+    import urllib.error
+    import urllib.request
+    base = os.environ.get("CI_API_V4_URL", "").rstrip("/")
+    token = os.environ.get("CI_JOB_TOKEN") or os.environ.get("GITLAB_TOKEN")
+    header = "JOB-TOKEN" if os.environ.get("CI_JOB_TOKEN") else "PRIVATE-TOKEN"
+    proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+             or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
+    print("probe: base=%s token=%s" % (base or "<unset>",
+                                       "present" if token else "ABSENT"))
+    if not base:
+        print("probe: no CI_API_V4_URL — nothing to probe")
+        return 0
+    if os.environ.get("NO_PROXY") or os.environ.get("no_proxy"):
+        print("probe: NO_PROXY=%s (must be loopback-only for the proxy route to apply)"
+              % (os.environ.get("NO_PROXY") or os.environ.get("no_proxy")))
+    cases = [("/version", None)]
+    if token:
+        cases.append(("/projects/%s/pipelines?per_page=1" % PROJECT_DEFAULT, token))
+    for path, tok in cases:
+        headers = {header: tok} if tok else {}
+        for label, opener in _routes(proxy):
+            req = urllib.request.Request(base + path, headers=headers)
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    print("probe: %-14s %-22s -> %d (content-type: %s)"
+                          % (label, path.split("?")[0], resp.status,
+                             resp.headers.get("content-type", "?")))
+            except urllib.error.HTTPError as exc:
+                print("probe: %-14s %-22s -> HTTP %d (cause: %s; content-type: %s; "
+                      "request-id: %s; body: %r)"
+                      % (label, path.split("?")[0], exc.code, exc.reason,
+                         exc.headers.get("content-type", "?"),
+                         exc.headers.get("x-request-id", "-"), _snippet(exc)))
+            except (urllib.error.URLError, OSError) as exc:
+                print("probe: %-14s %-22s -> transport failure: %s"
+                      % (label, path.split("?")[0], exc))
+    return 0
 
 
 def api_paginate(path):
@@ -645,6 +718,20 @@ def self_test(argv):
     else:
         print("  ok:   empty inventory everywhere -> ERROR (not NEVER_RAN)")
 
+    # An HTTPError's BODY must reach the message: on a 403 the body is what tells "GitLab denied
+    # the token" from "an egress proxy blocked the path" — the ambiguity that made job 66443's
+    # ERROR classifiable only by inference.
+    import io
+    import urllib.error
+    he = urllib.error.HTTPError("http://x/api/v4/version", 403, "Forbidden",
+                                {"content-type": "text/html"},
+                                io.BytesIO(b"<p>Blocked by policy</p>\n"))
+    snip = _snippet(he)
+    if "Blocked by policy" not in snip or "\n" in snip:
+        print("  FAIL: HTTPError body not captured single-line (%r)" % snip); fails += 1
+    else:
+        print("  ok:   HTTPError body captured single-line (proxy denial stays nameable)")
+
     # Coverage: a throwaway repo. PASSED across a docs change; STALE across a crates change.
     tmp = tempfile.mkdtemp(prefix="gate-verdict-")
     try:
@@ -709,6 +796,8 @@ def main(argv=None):
     parser.add_argument("--tip", help="coverage tip sha (default: resolve --ref in the current repo)")
     parser.add_argument("--max-pipelines", type=int, default=50)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--probe", action="store_true",
+                        help="name the API route (who answers, which status); never a verdict")
     parser.add_argument("--record", action="store_true", help="record a fixture from --pipeline")
     parser.add_argument("--slug", help="fixture file name (default p<id>-<gate>)")
     parser.add_argument("--note", default="", help="fixture note")
@@ -718,6 +807,8 @@ def main(argv=None):
 
     if args.self_test:
         return self_test(argv)
+    if args.probe:
+        return probe()
     if not args.gate and not args.record:
         parser.error("--gate is required (or --self-test)")
 

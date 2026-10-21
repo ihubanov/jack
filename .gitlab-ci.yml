@@ -1480,6 +1480,11 @@ gate-verdict:
       # Host only, never the token or the proxy credentials — so a red run names its own route.
       api_host=$(printf '%s' "$CI_API_V4_URL" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')
       echo "gate-verdict: api_host=${api_host} no_proxy=${no_proxy} proxy=${CI_EGRESS_PROXY_HOST:+configured}"
+      # WHO answered, before a verdict is claimed. Job 66443 was the FIRST run to get through the
+      # proxy, and it came back HTTP 403 on the pipelines LIST with no way to tell GitLab denying
+      # the job token from an egress proxy blocking the path. The probe names the responder
+      # (status, content-type, x-request-id, body snippet) on both routes; it never fails the job.
+      python3 ops/gate-verdict.py --probe || true
       set +e
       python3 ops/gate-verdict.py --self-test
       st=$?
