@@ -26,6 +26,7 @@ use crate::permission_dialog::PermissionDialog;
 use crate::rewind::{Checkpoint, RewindChoice, RewindDialog};
 use crate::status::{Row, TurnMetrics};
 use crate::theme::{Theme, Token};
+use crate::tool_render::{self, Tone};
 use crate::{InputEvent, PermissionDecision, PermissionRequest, Ui, UiEvent};
 use async_trait::async_trait;
 use ratatui::backend::{Backend, CrosstermBackend};
@@ -34,7 +35,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Terminal;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::Stdout;
@@ -60,15 +60,9 @@ const ASSISTANT_PREFIX: &str = " jack \u{25b8} ";
 /// drag-select copies only the text (#173).
 const THINKING_PREFIX: &str = "  \u{22ef} ";
 
-/// The tool-call header bullet (`●`) — Jack's shape for a tool-use line: a one-line
-/// `● Name(args)` header at column 0, distinct from the ` you ▸ `/` jack ▸ ` prose gutter.
-const TOOL_BULLET: &str = "\u{25cf} ";
-/// The tool-result detail lead-in (`⎿`) — the first line of a result is drawn as `  ⎿  ` with the
-/// remaining lines aligned beneath it, never as a raw wall of output.
-const TOOL_RESULT: &str = "  \u{23bf}  ";
-/// Continuation indent for a multi-line tool result — sits under the `⎿` detail, not under the
-/// header bullet.
-const TOOL_RESULT_CONT: &str = "     ";
+// The tool-call header bullet, result lead-in and continuation indent live in
+// `crate::tool_render` (T-23): the per-kind dispatcher owns the row shape so the headless sink and
+// the ratatui transcript draw the same rows.
 
 /// Indent for a **fenced code block's** body (#189): the code is drawn two cells in and dim, so it
 /// reads as a distinct region. A leading bar/box is deliberately NOT used — a frame glyph on a
@@ -1097,83 +1091,28 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript();
     }
 
-    /// Append a tool result as a **bounded, multi-line** block (#189, #199).
+    /// Draw a finished tool call through the **per-kind dispatcher** (T-23).
     ///
-    /// The old renderer collapsed every result to `content.lines().next()` — a single bare line —
-    /// so a `Read` of a forty-line file showed only its first line. Render the whole output, one
-    /// `Line` per line so embedded newlines survive (#186), but **capped** (#199): a result
-    /// shows a preview plus a `+N lines` remainder, and unbounded output would swamp the pane.
-    ///
-    /// #190: the result is the **indented detail** under the ` jack ▸ <tool>` call line — an 8-cell
-    /// gutter of spaces (never a `│`/`▎`, so a drag copies the text), not a `[tool result]` banner.
-    /// The `Read` line-number gutter is stripped **only for the `Read` tool** (#199): another tool's
-    /// output shaped `  <n>\t…` must keep its first column.
-    fn push_tool_result(&self, tool: Option<&str>, content: &str) {
-        const CAP: usize = 12;
-        let is_read = matches!(tool, Some("Read"));
-        let lines: Vec<&str> = content.lines().collect();
-        let shown = lines.len().min(CAP);
-        let first = lines.first().copied().unwrap_or("");
-        let first_text = if is_read {
-            strip_read_gutter(first)
-        } else {
-            first
-        };
-        self.push_line(format!("{TOOL_RESULT}{first_text}"));
-        for line in lines.iter().skip(1).take(shown.saturating_sub(1)).copied() {
-            let text = if is_read {
-                strip_read_gutter(line)
-            } else {
-                line
+    /// [`crate::tool_render::result_rows`] decides the rows from the tool's kind (Bash output,
+    /// a Read window, an Edit diff, a Grep match summary, a TodoWrite checklist, …); this method
+    /// only maps the dispatcher's [`Tone`] onto the renderer's palette. The dispatch itself is pure
+    /// and unit-tested, so the headless sink runs the same code.
+    fn push_tool_rows(&self, tool: Option<&str>, outcome: &crate::ToolOutcome) {
+        for row in tool_render::result_rows(tool, outcome) {
+            let style = match row.tone {
+                Tone::Plain => Style::default(),
+                Tone::Dim => Style::default().fg(Color::DarkGray),
+                Tone::Success => Style::default().fg(Color::Green),
+                Tone::Warning => Style::default().fg(Color::Yellow),
+                Tone::Error => Style::default().fg(Color::Red),
+                Tone::Accent => Style::default().fg(Color::Cyan),
             };
-            self.push_line(format!("{TOOL_RESULT_CONT}{text}"));
-        }
-        let remainder = lines.len().saturating_sub(shown);
-        if remainder > 0 {
-            self.push_line(format!("{TOOL_RESULT}\u{2026} +{remainder} lines"));
+            self.push_styled(vec![Span::styled(row.text, style)]);
         }
     }
 
     fn set_status(&self, status: impl Into<String>) {
         *self.status.lock().unwrap() = status.into();
-    }
-
-    /// Render one unified-diff line with add/remove/context styling (#74).
-    fn push_diff_line(&self, line: &str) {
-        let style = if line.starts_with('+') {
-            Style::default().fg(Color::Green)
-        } else if line.starts_with('-') {
-            Style::default().fg(Color::Red)
-        } else if line.starts_with('\\') {
-            Style::default().fg(Color::DarkGray)
-        } else {
-            Style::default()
-        };
-        self.push_styled(vec![Span::styled(line.to_string(), style)]);
-    }
-
-    /// If `data` carries a `structuredPatch` (edit-write shape), render its hunks as diff lines.
-    /// Returns whether anything was rendered.
-    fn render_patch(&self, data: &Value) -> bool {
-        let Some(hunks) = data.get("structuredPatch").and_then(Value::as_array) else {
-            return false;
-        };
-        let mut any = false;
-        for hunk in hunks {
-            let Some(lines) = hunk.get("lines").and_then(Value::as_array) else {
-                continue;
-            };
-            if let Some(old) = hunk.get("oldStart").and_then(Value::as_i64) {
-                self.push_line(format!("@@ -{old} @@"));
-            }
-            for l in lines {
-                if let Some(s) = l.as_str() {
-                    self.push_diff_line(s);
-                    any = true;
-                }
-            }
-        }
-        any
     }
 
     /// The per-line wrapped heights at `width`, rebuilt only when the transcript (its version) or
@@ -1524,72 +1463,6 @@ fn caret_line_col(text: &str, caret: usize) -> (usize, usize) {
         }
     }
     (line, col)
-}
-
-/// Strip a `Read`-style line-number gutter — a leading run of spaces and digits followed by a tab
-/// (`"     1\tuse std;"` → `"use std;"`). Returns the line unchanged when there is no gutter, so a
-/// caller that feeds it ordinary content is never mangled (#189).
-fn strip_read_gutter(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i] == b' ' {
-        i += 1;
-    }
-    let digits = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i > digits && i < bytes.len() && bytes[i] == b'\t' {
-        &line[i + 1..]
-    } else {
-        line
-    }
-}
-
-/// Render a tool-call's input as the parenthesised argument in the `● Name(args)` header (#190).
-/// Jack shows the tool's *salient* argument, not the raw JSON envelope, so a known tool
-/// maps to its primary key (Bash→command, Read/Edit/Write→file_path, …). A tool without a mapping
-/// falls back to its single string argument, then to compact JSON, then to empty — never a
-/// multi-line blob, since the header is one line.
-fn tool_args_summary(name: &str, input: &Value) -> String {
-    const PRIMARY: &[(&str, &str)] = &[
-        ("Bash", "command"),
-        ("Read", "file_path"),
-        ("Edit", "file_path"),
-        ("Write", "file_path"),
-        ("Glob", "pattern"),
-        ("Grep", "pattern"),
-        ("Task", "description"),
-        ("WebFetch", "url"),
-        ("WebSearch", "query"),
-    ];
-    let compact = |v: &Value| -> String {
-        match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        }
-    };
-    if let Value::Object(map) = input {
-        // A known tool shows its salient argument, whatever else the envelope carries.
-        if let Some((_, key)) = PRIMARY.iter().find(|(n, _)| *n == name) {
-            if let Some(v) = map.get(*key) {
-                return compact(v);
-            }
-        }
-        // Otherwise: a single string-valued key is the argument, whatever its name.
-        if map.len() == 1 {
-            return compact(map.values().next().unwrap());
-        }
-        let string_vals: Vec<&Value> = map.values().filter(|v| v.is_string()).collect();
-        if string_vals.len() == 1 {
-            return compact(string_vals[0]);
-        }
-        return compact(input);
-    }
-    match input {
-        Value::Null => String::new(),
-        other => compact(other),
-    }
 }
 
 /// The wrapped height (in terminal rows) of one transcript line at `width` (T-20/T-22). Uses the
@@ -2250,12 +2123,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                     .lock()
                     .unwrap()
                     .insert(call_id, name.clone());
-                // #190: tool calls wear Jack's one-line header — `● Name(args)` at column
-                // 0 — with the result drawn as a `⎿` detail beneath (not a wall of raw output).
-                self.push_line(format!(
-                    "{TOOL_BULLET}{name}({})",
-                    tool_args_summary(&name, &input)
-                ));
+                // #190/T-23: tool calls wear Jack's one-line header — `● Name(args)` at column 0 —
+                // with a kind-shaped result drawn as a `⎿` detail beneath (not a wall of raw
+                // output). The header's argument shape comes from the same dispatcher as the
+                // result rows.
+                self.push_line(tool_render::call_header(&name, &input));
                 self.seal_assistant_block();
             }
             UiEvent::ToolCallStarted { .. } => {}
@@ -2264,27 +2136,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             } => {
                 self.seal_thinking_block();
                 let tool = self.tool_names.lock().unwrap().get(&call_id).cloned();
-                let rendered_patch = match &outcome {
-                    crate::ToolOutcome::Ok { data: Some(d), .. }
-                        if matches!(tool.as_deref(), Some("Edit" | "Write")) =>
-                    {
-                        self.render_patch(d)
-                    }
-                    _ => false,
-                };
-                if !rendered_patch {
-                    match &outcome {
-                        crate::ToolOutcome::Ok { content, .. } => {
-                            self.push_tool_result(tool.as_deref(), content);
-                        }
-                        crate::ToolOutcome::Error { message } => {
-                            self.push_line(format!("{TOOL_RESULT}error: {message}"));
-                        }
-                        crate::ToolOutcome::Denied { reason } => {
-                            self.push_line(format!("{TOOL_RESULT}denied: {reason}"));
-                        }
-                    }
-                }
+                self.push_tool_rows(tool.as_deref(), &outcome);
                 self.seal_assistant_block();
             }
             UiEvent::Notice { message, .. } => {
@@ -2371,6 +2223,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_render::{TOOL_BULLET, TOOL_RESULT};
     use ratatui::backend::TestBackend;
 
     /// The current frame as text (one string per terminal row) — reads the `TestBackend` buffer

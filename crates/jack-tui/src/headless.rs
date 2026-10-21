@@ -63,6 +63,9 @@ pub struct HeadlessUi {
     init_written: Mutex<bool>,
     /// Accumulates [`UiEvent::AssistantTextDelta`] text until the message completes.
     assistant_buf: Mutex<String>,
+    /// Call id → tool name, recorded from `ToolCallRequested` so the text sink can dispatch the
+    /// result by kind (T-23), the same way the ratatui transcript does.
+    tool_names: Mutex<std::collections::HashMap<String, String>>,
     /// Monotonic source for per-event ids (`uuid`, message `id`).
     seq: Mutex<u64>,
 }
@@ -79,6 +82,7 @@ impl HeadlessUi {
             init: None,
             init_written: Mutex::new(false),
             assistant_buf: Mutex::new(String::new()),
+            tool_names: Mutex::new(std::collections::HashMap::new()),
             seq: Mutex::new(0),
         }
     }
@@ -220,11 +224,27 @@ impl HeadlessUi {
             UiEvent::AssistantTextDone { .. } => {
                 out.write_all(b"\n")?;
             }
-            UiEvent::ToolCallRequested { name, .. } => {
-                writeln!(out, "\n[tool] {name}")?;
+            UiEvent::ToolCallRequested {
+                call_id,
+                name,
+                input,
+                ..
+            } => {
+                // T-23: remember the kind so the result dispatches the same way the interactive
+                // transcript does; the header carries the kind's salient argument.
+                self.tool_names
+                    .lock()
+                    .unwrap()
+                    .insert(call_id.clone(), name.clone());
+                let header = crate::tool_render::call_header(name, input);
+                writeln!(out, "\n[tool] {header}")?;
             }
-            UiEvent::ToolCallFinished { outcome, .. } => {
-                writeln!(out, "[tool result] {}", summarize(outcome))?;
+            UiEvent::ToolCallFinished {
+                call_id, outcome, ..
+            } => {
+                let tool = self.tool_names.lock().unwrap().remove(call_id);
+                let summary = crate::tool_render::headless_summary(tool.as_deref(), outcome);
+                writeln!(out, "[tool result] {summary}")?;
             }
             UiEvent::Notice { message, .. } => {
                 writeln!(out, "[note] {message}")?;
@@ -245,15 +265,6 @@ impl HeadlessUi {
             | UiEvent::RunResult { .. } => {}
         }
         out.flush()
-    }
-}
-
-fn summarize(outcome: &crate::ToolOutcome) -> String {
-    use crate::ToolOutcome::*;
-    match outcome {
-        Ok { content, .. } => content.clone(),
-        Error { message } => format!("error: {message}"),
-        Denied { reason } => format!("denied: {reason}"),
     }
 }
 
@@ -442,6 +453,66 @@ mod tests {
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
         assert!(text.contains("hello world\n"), "got: {text:?}");
         assert!(text.contains("[tool result] 42"), "got: {text:?}");
+    }
+
+    /// T-23, headless half: the text sink dispatches a finished call by kind through the same pure
+    /// dispatcher the transcript uses — a `Grep` reports its match summary, a `Bash` keeps its raw
+    /// output — so the per-kind rendering is exercised with no terminal attached.
+    #[tokio::test]
+    async fn headless_text_dispatches_tool_results_by_kind() {
+        let (buf, ui) = capture(HeadlessUi::new(OutputFormat::Text));
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "g".into(),
+            name: "Grep".into(),
+            input: json!({"pattern": "TODO", "path": "src"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "g".into(),
+            outcome: ToolOutcome::Ok {
+                content: "Found 2 files".into(),
+                data: Some(json!({
+                    "mode": "files_with_matches",
+                    "numFiles": 2,
+                    "filenames": ["a.rs", "b.rs"]
+                })),
+            },
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "b".into(),
+            name: "Bash".into(),
+            input: json!({"command": "echo RAW"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "b".into(),
+            outcome: ToolOutcome::Ok {
+                content: "RAW_BASH_OUT".into(),
+                data: None,
+            },
+        })
+        .await;
+
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("[tool] \u{25cf} Grep(TODO in src)"),
+            "the Grep header lost its kind's argument shape: {text:?}"
+        );
+        assert!(
+            text.contains("[tool result] 2 files matched \u{b7} a.rs \u{b7} b.rs"),
+            "the Grep result did not dispatch to its match summary: {text:?}"
+        );
+        assert!(
+            text.contains("[tool] \u{25cf} Bash(echo RAW)"),
+            "the Bash header is missing: {text:?}"
+        );
+        assert!(
+            text.contains("[tool result] RAW_BASH_OUT"),
+            "the Bash result lost its raw output: {text:?}"
+        );
     }
 
     /// #32 acceptance shape: a `-p` turn in `stream-json` emits `system/init` → `assistant` →
