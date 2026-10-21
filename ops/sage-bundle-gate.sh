@@ -85,10 +85,13 @@ check_bundle() {
                       ops/bundle-health-check.sh THIRD-PARTY-LICENSES/sage.LICENSE \
                       THIRD-PARTY-LICENSES/hunch.LICENSE; do
             if [ ! -s "$full/$member" ]; then
-                # Stated as the ARTIFACT's defect, not the installer's: at this sha install.sh has
-                # no composition guard yet (it rides in #269 slice B), so "install.sh would refuse"
-                # would assert a mechanism this tree cannot perform. The consequence belongs in the
-                # comment above, where a forward reference to a sibling slice is allowed to rot.
+                # Stated as the ARTIFACT's defect: install.sh now performs a composition guard of
+                # its own (install.sh:279-290 — it requires both shipped ops/ checks and a
+                # non-empty jack/sage-gui/hunch.pyz via `-s`), so refusing to install an
+                # incomplete bundle is a mechanism this tree can perform. It does not cover every
+                # member listed here (notably sage-version.lock, ops/sage-pin-check.sh and the
+                # THIRD-PARTY-LICENSES files are not individually refused), which is why the
+                # consequence is still attributed to the artifact rather than to the installer.
                 echo "FAIL: bundle.lock is present but ./$member is missing or empty — an incomplete bundle"
                 rc=1
             fi
