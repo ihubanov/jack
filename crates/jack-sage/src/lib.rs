@@ -72,9 +72,10 @@ pub use submit_class::{
     action_for, classify_submit, SubmitAction, SubmitClass, HELD_ATTEMPTS, HELD_DELAY_MS,
 };
 pub use wire::{
-    signed_message, EmbedRequest, EmbedResponse, HttpSageConfig, HttpSageTransport,
-    MemoryQueryRequest, SageSigner, SignedHeaders, WireFiltered, WireMemoryRecord,
-    WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE, EMBEDDING_BASE_ENV, EMBED_PATH,
-    EMBED_URL_ENV, OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER, OBSERVED_MIN_CONFIDENCE,
-    OBSERVED_PROVIDER, OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH, SUBMIT_PATH,
+    ensure_agent_key, signed_message, EmbedRequest, EmbedResponse, HttpSageConfig,
+    HttpSageTransport, MemoryQueryRequest, SageSigner, SignedHeaders, WireFiltered,
+    WireMemoryRecord, WireQueryResponse, DEFAULT_UNGROUNDED_CONFIDENCE, EMBEDDING_BASE_ENV,
+    EMBED_PATH, EMBED_URL_ENV, OBSERVED_AGENT_DOMAIN, OBSERVED_EMBEDDING_PROVIDER,
+    OBSERVED_MIN_CONFIDENCE, OBSERVED_PROVIDER, OBSERVED_STATUS_FILTER, OBSERVED_TOP_K, QUERY_PATH,
+    SUBMIT_PATH,
 };

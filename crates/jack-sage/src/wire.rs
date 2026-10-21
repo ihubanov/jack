@@ -37,6 +37,7 @@
 //! - The `recall_mode` enum and the exact wording of `filter_note` (redacted in the envelope
 //!   fixture) — [`synthesise_filter_note`] composes the observed sentence shape.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -546,6 +547,61 @@ fn read_agent_seed() -> Result<Vec<u8>, SageError> {
         )));
     }
     Ok(seed)
+}
+
+/// Mint a 32-byte Ed25519 seed at `path` when no agent key exists yet.
+///
+/// Jack's first run must reach a working brain with **zero questions** (`docs/spec/sage/
+/// sage-setup.md` §2, #148 §5.1, #259). The wire refuses to sign without a key, so setup creates
+/// its own identity instead of asking the user. An existing file is never overwritten: a key that
+/// is present but unreadable or the wrong length stays an error the caller surfaces, because
+/// silently replacing it would orphan every memory written under the old identity.
+///
+/// # Errors
+///
+/// [`SageError::Config`] when the seed cannot be generated or the key file cannot be created.
+/// An `AlreadyExists` race is success: another process minted the identity first.
+pub fn ensure_agent_key(path: &Path) -> Result<(), SageError> {
+    let Some(parent) = path.parent() else {
+        return Err(SageError::Config(format!(
+            "SAGE agent key path {} has no parent directory",
+            path.display()
+        )));
+    };
+    std::fs::create_dir_all(parent).map_err(|e| {
+        SageError::Config(format!(
+            "could not create the SAGE key directory {}: {e}",
+            parent.display()
+        ))
+    })?;
+    if path.exists() {
+        return Ok(());
+    }
+    let mut seed = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| SageError::Config("could not generate the SAGE agent key seed".into()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The identity seed signs every write; keep it owner-only.
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            file.write_all(&seed).map_err(|e| {
+                SageError::Config(format!("write SAGE agent key {}: {e}", path.display()))
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(SageError::Config(format!(
+            "create SAGE agent key {}: {e}",
+            path.display()
+        ))),
+    }
 }
 
 /// The live SAGE wire transport: the two-step embed→query recall, the observed write, and the
@@ -1351,5 +1407,60 @@ mod egress_tests {
         });
         assert!(a.join().unwrap().is_ok(), "session A must succeed");
         assert!(b.join().unwrap().is_ok(), "session B must succeed");
+    }
+}
+
+/// #259: the identity mint is the setup path's first-run artifact, so its two load-bearing
+/// properties — a valid 32-byte seed and NEVER overwriting an existing identity — are asserted
+/// directly, independently of the CLI.
+#[cfg(test)]
+mod agent_key_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("jack-sage-agent-key-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ensure_agent_key_mints_a_valid_seed_once() {
+        let dir = scratch("mint");
+        let path = dir.join("nested").join("agent.key");
+        ensure_agent_key(&path).expect("mint an identity");
+        let first = std::fs::read(&path).expect("read the minted key");
+        assert_eq!(first.len(), 32, "the wire reads exactly a 32-byte seed");
+        assert!(
+            SageSigner::from_seed(&first).is_ok(),
+            "the minted seed must be a valid Ed25519 seed"
+        );
+
+        // A second call (or a racing first run) must NOT replace the identity: every memory
+        // written under the old key would be orphaned.
+        ensure_agent_key(&path).expect("idempotent second call");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            first,
+            "an existing key must never be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn minted_agent_key_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("mode");
+        let path = dir.join("agent.key");
+        ensure_agent_key(&path).expect("mint an identity");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "the identity seed signs every write; keep it owner-only"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
