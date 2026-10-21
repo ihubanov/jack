@@ -328,7 +328,11 @@ impl<R: BufRead> SseDecoder<R> {
                             }));
                         }
                     }
-                    _ => {} // thinking_delta, signature_delta: not modeled
+                    Some("thinking_delta") => {
+                        let text = delta["thinking"].as_str().unwrap_or_default().to_string();
+                        self.pending.push_back(Ok(Event::ThinkingDelta { text }));
+                    }
+                    _ => {} // signature_delta: not modeled
                 }
             }
             "message_delta" => {
@@ -547,6 +551,32 @@ mod tests {
         assert_eq!(
             turn.usage.map(|u| (u.input_tokens, u.output_tokens)),
             Some((24290, 3))
+        );
+    }
+
+    #[test]
+    fn thinking_deltas_are_events_but_not_turn_content() {
+        // #T-24: thinking is display-only. Each `thinking_delta` frame must surface as its own
+        // event for the UI, and none of the thinking may leak into the assembled turn.
+        let events: Vec<Event> = SseDecoder::new(Cursor::new(TOOL_TURN.as_bytes()))
+            .map(|frame| frame.expect("fixture decodes cleanly"))
+            .collect();
+        let thinking: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ThinkingDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thinking, "Simple instruction. Just run the command and reply done.",
+            "every thinking_delta frame is surfaced, in arrival order"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCallDelta { .. })),
+            "the thinking frames did not displace the tool call"
         );
     }
 

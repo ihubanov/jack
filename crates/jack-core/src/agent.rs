@@ -151,6 +151,15 @@ pub trait TurnObserver: Send + Sync {
     fn text_delta(&self, text: &str);
     /// The assistant's streamed text for the current model call is complete.
     fn text_done(&self);
+    /// A chunk of streamed model thinking, in arrival order. Display-only: thinking is never part
+    /// of the assistant's content and is never echoed back to the model (#T-24).
+    ///
+    /// Defaulted to a no-op so existing observers compile unchanged; a renderer that shows
+    /// thinking overrides this and [`Self::thinking_done`].
+    fn thinking_delta(&self, _text: &str) {}
+    /// The current model call's thinking is complete — fired before the first non-thinking event
+    /// of the turn. Not fired for a turn that never produced thinking.
+    fn thinking_done(&self) {}
     /// The model requested a tool call; `input` is the assembled arguments. Emitted **before** the
     /// call executes, so the call renders while it runs rather than after the whole turn.
     fn tool_call(&self, call_id: &str, name: &str, input: &Value);
@@ -1558,12 +1567,25 @@ async fn drive(
 ) -> Result<jack_provider::AssistantTurn, ProviderError> {
     let mut assembler = TurnAssembler::new();
     let mut saw_text = false;
+    // #T-24: thinking is display-only. The provider emits no content-block stop, so the close of
+    // the thinking run is *the transition* — signalled before the first non-thinking event.
+    let mut saw_thinking = false;
+    let mut thinking_closed = false;
     while let Some(frame) = stream.next().await {
         match frame {
             Ok(event) => {
-                if let (Some(obs), Event::TextDelta { text }) = (observer, &event) {
-                    obs.text_delta(text);
-                    saw_text = true;
+                if let Some(obs) = observer {
+                    if let Event::ThinkingDelta { text } = &event {
+                        obs.thinking_delta(text);
+                        saw_thinking = true;
+                    } else if saw_thinking && !thinking_closed {
+                        obs.thinking_done();
+                        thinking_closed = true;
+                    }
+                    if let Event::TextDelta { text } = &event {
+                        obs.text_delta(text);
+                        saw_text = true;
+                    }
                 }
                 assembler.push(&event);
             }
@@ -1640,6 +1662,109 @@ mod tests {
             description: "Read a file".into(),
             input_schema: serde_json::json!({ "type": "object" }),
         }
+    }
+
+    /// Records the observer callbacks in arrival order, for the #T-24 stream tests.
+    struct RecordingObserver(std::sync::Mutex<Vec<String>>);
+
+    impl RecordingObserver {
+        fn new() -> Self {
+            Self(std::sync::Mutex::new(Vec::new()))
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl TurnObserver for RecordingObserver {
+        fn text_delta(&self, text: &str) {
+            self.0.lock().unwrap().push(format!("text:{text}"));
+        }
+
+        fn text_done(&self) {
+            self.0.lock().unwrap().push("text_done".into());
+        }
+
+        fn thinking_delta(&self, text: &str) {
+            self.0.lock().unwrap().push(format!("thinking:{text}"));
+        }
+
+        fn thinking_done(&self) {
+            self.0.lock().unwrap().push("thinking_done".into());
+        }
+
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+
+        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+    }
+
+    #[tokio::test]
+    async fn thinking_reaches_the_observer_and_closes_before_the_answer() {
+        // #T-24: thinking streams to the observer in arrival order, and its close is fired by the
+        // transition to the first non-thinking event — before the answer's first text chunk.
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::ThinkingDelta {
+                text: "weighing ".into(),
+            },
+            Event::ThinkingDelta {
+                text: "options".into(),
+            },
+            Event::TextDelta {
+                text: "answer".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let agent = Agent::new(Box::new(provider), AgentConfig::default());
+        let observer = RecordingObserver::new();
+        let result = agent
+            .run_with(vec![], Some(&observer))
+            .await
+            .expect("stub turn runs");
+
+        assert_eq!(
+            observer.events(),
+            vec![
+                "thinking:weighing ",
+                "thinking:options",
+                "thinking_done",
+                "text:answer",
+                "text_done",
+            ]
+        );
+        // Display-only: the transcript carries the answer text and no thinking block.
+        let assistant = result
+            .messages
+            .iter()
+            .find(|message| message.role == Role::Assistant)
+            .expect("assistant turn recorded");
+        assert_eq!(
+            assistant.content,
+            vec![ContentBlock::Text {
+                text: "answer".into()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_thinking_never_opens_one() {
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "plain".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let agent = Agent::new(Box::new(provider), AgentConfig::default());
+        let observer = RecordingObserver::new();
+        agent
+            .run_with(vec![], Some(&observer))
+            .await
+            .expect("stub turn runs");
+        assert_eq!(observer.events(), vec!["text:plain", "text_done"]);
     }
 
     fn agent(provider: SharedStub) -> Agent {

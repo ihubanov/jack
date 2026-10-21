@@ -75,6 +75,9 @@ impl TurnAssembler {
                 self.message_id = Some(id.clone());
             }
             Event::TextDelta { text } => self.text.push_str(text),
+            // Thinking is display-only (#T-24): it is streamed straight to the observer and is
+            // not assembled into the turn's content blocks.
+            Event::ThinkingDelta { .. } => {}
             Event::ToolCallDelta {
                 id,
                 name,
