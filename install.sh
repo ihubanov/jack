@@ -185,13 +185,19 @@ install -m 0755 "$BINARY" "$DESTDIR/$PROG" || die "failed to install to $DESTDIR
 # A FULL bundle carries `bundle.lock` next to this script and beside the binaries. Its presence
 # is what makes the pin + health checks MANDATORY; a legacy jack/sage-only artifact has no
 # bundle.lock and keeps the old behaviour byte-for-byte (its ops/ checks may be absent).
+#
+# `bundle.lock` is COMMITTED to the repo (slice A), so a source CHECKOUT also has it beside this
+# script. The discriminator is the artifact's own member set: every artifact carries `jack`
+# next to `install.sh`, and a checkout never does. Without this, `./install.sh` from a clone
+# would demand a tarball it is not — and worse, silently skip the repo's own install path.
 BUNDLE_ROOT=""
 BUNDLE_LOCK=""
-if [ -n "$SRCDIR" ] && [ -f "$SRCDIR/bundle.lock" ]; then
-    BUNDLE_ROOT="$SRCDIR"; BUNDLE_LOCK="$SRCDIR/bundle.lock"
-elif [ -n "${TMP:-}" ] && [ -f "$TMP/unpacked/bundle.lock" ]; then
-    BUNDLE_ROOT="$TMP/unpacked"; BUNDLE_LOCK="$TMP/unpacked/bundle.lock"
-fi
+for root in "$SRCDIR" "${TMP:+$TMP/unpacked}"; do
+    [ -n "$root" ] && [ -f "$root/bundle.lock" ] || continue
+    if [ -e "$root/jack" ] || [ -e "$root/hunch.pyz" ] || [ -e "$root/sage-gui" ]; then
+        BUNDLE_ROOT="$root"; BUNDLE_LOCK="$root/bundle.lock"; break
+    fi
+done
 
 # --- 2b. Jack's own SAGE node (optional bundle, #147) ---------------------------------
 # Jack starts its OWN SAGE node for its brain (#147). If a `sage-gui` was shipped alongside the
