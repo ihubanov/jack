@@ -29,6 +29,8 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A `sage-gui serve` stand-in: answers the board read with the tasks seeded for the caller's
@@ -119,19 +121,19 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
-/// Write the stand-in node and make it executable.
+/// Install `body` at `path` and make it executable.
 ///
 /// The bytes land in a sibling temp file that is chmod'd and then renamed over `path`. Writing
 /// `path` in place leaves a window where it is open for writing; a concurrent `fork()` from
 /// another test thread inherits that fd, and the child's `execve` of `path` then fails with
 /// ETXTBSY ("Text file busy"). `rename` never opens the target for writing, so the window does
-/// not exist.
-fn write_stand_in(path: &Path) -> PathBuf {
+/// not exist. `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail` is the control.
+fn write_executable(path: &Path, body: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create stand-in dir");
     }
     let staging = path.with_extension("tmp-stand-in");
-    std::fs::write(&staging, STAND_IN_NODE).expect("write stand-in node");
+    std::fs::write(&staging, body).expect("write stand-in node");
     let mut perms = std::fs::metadata(&staging)
         .expect("stat stand-in")
         .permissions();
@@ -139,6 +141,11 @@ fn write_stand_in(path: &Path) -> PathBuf {
     std::fs::set_permissions(&staging, perms).expect("make stand-in executable");
     std::fs::rename(&staging, path).expect("install stand-in node");
     path.to_path_buf()
+}
+
+/// Write the stand-in node and make it executable.
+fn write_stand_in(path: &Path) -> PathBuf {
+    write_executable(path, STAND_IN_NODE)
 }
 
 /// The agent id the shipped binary will send: the Ed25519 id of the one key.
@@ -422,6 +429,65 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
         "a refused wipe deleted the brain's state anyway"
     );
     drop(stand_in);
+}
+
+/// Control for `write_executable`: a spawn concurrent with a reinstall must never see ETXTBSY.
+///
+/// The red this guards (job 68968) is a *window*, not a deadline — a passing suite is equally
+/// consistent with "the window was never hit", so a green `cargo test` is not by itself a causal
+/// proof that the race is gone. This test hits the window deliberately: a writer thread reinstalls
+/// the executable continuously while the main thread execs the same path. The write-in-place
+/// helper opens the target for writing, so a `fork()` between the write and the exec hands the
+/// child that fd and the exec fails ETXTBSY; the rename helper never opens the target for
+/// writing, so no write fd can reach the exec at all.
+#[test]
+fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
+    const ATTEMPTS: usize = 200;
+    /// `ETXTBSY` from `execve` — the write fd reaching the exec.
+    const ETXTBSY: i32 = 26;
+
+    let dir = scratch("exec-race");
+    let path = dir.join("probe-bin");
+    let body = "#!/bin/sh\nexit 0\n";
+    write_executable(&path, body);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let path = path.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                write_executable(&path, body);
+            }
+        })
+    };
+
+    let mut busy = 0;
+    let mut other: Option<std::io::Error> = None;
+    for _ in 0..ATTEMPTS {
+        match Command::new(&path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(_) => {}
+            Err(err) if err.raw_os_error() == Some(ETXTBSY) => busy += 1,
+            Err(err) => {
+                other = Some(err);
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("reinstall thread");
+
+    if let Some(err) = other {
+        panic!("spawn failed for a reason other than ETXTBSY: {err}");
+    }
+    assert_eq!(
+        busy, 0,
+        "ETXTBSY on {busy}/{ATTEMPTS} execs: a concurrent write fd reached the executable"
+    );
 }
 
 /// Poll `addr` until it accepts a connection, bounded — a stand-in that never binds must fail the
