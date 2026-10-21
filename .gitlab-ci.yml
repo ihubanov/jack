@@ -1039,7 +1039,7 @@ conformance:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -1223,6 +1223,25 @@ install-smoke:
     - bash ops/install-smoke-bootstrap.sh --self-test
     - bash ops/install-smoke-bootstrap.sh "$ART"
 
+# --- #269/#272: the clean-machine acceptance from the ARTIFACT ALONE. ------------------------
+# `ops/bundle-smoke.sh` unpacks the tarball, runs the TARBALL'S OWN install.sh under `env -i`
+# (fresh HOME, explicit minimal PATH, sandbox TMPDIR), asserts the installed tree, then runs the
+# TARBALL'S OWN ops/bundle-health-check.sh. It is NOT install-smoke: install-smoke drives the
+# artifact's installer from THIS checkout and can reach this repo's ops/; this job uses only what
+# the artifact carries, which is exactly what an outside tester has. The health check's judge step
+# shells `python3` under a minimal PATH (/usr/local/bin:/usr/bin:/bin). This image already ships
+# python3, and the apt install that used to sit here guarded nothing: on a runner with no DNS the
+# fetch fails (`Could not resolve 'deb.debian.org'`) while `apt-get update` still exits 0, so the
+# step was silent and the job passed on the base image. Assert the interpreter we depend on
+# instead — that goes RED if the image ever stops providing it.
+bundle-smoke:
+  extends: .artifact-gate
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "bundle-smoke artifact $ART"'
+    - python3 --version
+    - bash ops/bundle-smoke.sh "$ART"
+
 # --- #203: the four ops/ gates that ask the SHIPPED BINARY a question and ran NOWHERE. --------
 # They were written, reviewed and merged; `gate-wiring` reported 9-of-9 green while looking in one
 # of the TWO places gates live, so none of them had ever executed. A check whose scope is narrower
@@ -1240,6 +1259,13 @@ install-smoke:
   stage: build
   needs: [build]
   rules: *release-inputs
+  # `[]` REPLACES `default: before_script`, and that default is where the authenticated egress
+  # proxy is exported. Measured inside ONE pipeline (5558 — same image, same runner): the same
+  # `apt-get update` line fails `Could not resolve 'deb.debian.org'` in job 68985 (this shape)
+  # and installs `ca-certificates` for real in job 68980 (`sage-node`, which inherits the
+  # default). So an apt install HERE is dead by construction — and apt exits 0 on failed index
+  # fetches, so the green cannot tell "installed it" from "did nothing, image already had it".
+  # Assert the dependency instead (`python3 --version`, as bundle-smoke does), never install it.
   before_script: []
   # No compilation here: do not restore the heavy target/ + registry cache.
   cache: { key: "artifact-gate", paths: [] }
