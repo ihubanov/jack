@@ -56,6 +56,9 @@ mod git;
 // The interactive (no-`-p`) launch: construct the TUI and drive the agent loop (#81).
 #[cfg(feature = "tui")]
 mod interactive;
+// User keybinding overrides merged over the pinned key table (T-49).
+#[cfg(feature = "tui")]
+mod keybindings;
 #[cfg(feature = "live-transport")]
 mod peer;
 #[cfg(feature = "live-transport")]
