@@ -166,7 +166,8 @@ mod tests {
     #[test]
     fn description_is_the_verbatim_reference_bytes() {
         // Pinned from tools.json; no trailing newline, no paraphrase.
-        let d = ExitPlanMode::new().description();
+        let tool = ExitPlanMode::new();
+        let d = tool.description();
         assert!(d.starts_with(
             "Use this tool when you are in plan mode and have finished writing your plan"
         ));
