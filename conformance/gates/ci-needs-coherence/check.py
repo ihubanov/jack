@@ -21,8 +21,13 @@ THE INVARIANT, mechanically: for every non-optional `needs: N` of a job J, eithe
 
   * N has no `rules:` at all (N is created on every pipeline — J can never outlive it), or
   * `needs: [{job: N, optional: true}]` (J accepts N's absence), or
-  * every rule in J's `rules:` also appears in N's `rules:` — J's scope is a SUBSET of N's, so
-    there is no pipeline that creates J without N.
+  * every rule in J's `rules:` that CREATES J (`when: never` rules delete it) also appears in N's
+    `rules:` — J's scope is a SUBSET of N's, so there is no pipeline that creates J without N, or
+  * N's `rules:` end in an unconditional catch-all, so N's creation set is universal.
+
+The subset test over rule items is SUFFICIENT but not NECESSARY: a trailing `- when: always` is a
+single item textually unlike anything in J's list, yet it makes N universal. A check that stops at
+the subset test reds a correct graph (measured: the trailing-catch-all shape, 2026-10-21).
 
 That last clause is why this is not satisfied by "they look similar": `install-smoke` COPIED
 build's `changes:` list and then drifted (it added `ops/install-smoke-bootstrap.sh`), so a commit
@@ -249,6 +254,32 @@ class CiFile:
         return out
 
 
+def _creates(rule):
+    """A rule creates the job unless it says `when: never` (which deletes it)."""
+    return re.search(r"\bwhen:\s*never\b", rule) is None
+
+
+def _conditional(rule):
+    """A rule is scoped by a condition when it carries `if:`/`changes:`/`exists:`."""
+    return re.search(r"\b(if|changes|exists):", rule) is not None
+
+
+def _creates_everywhere(rules):
+    """True when this rule list creates the job on EVERY pipeline (a trailing catch-all).
+
+    A subset test over rule ITEMS cannot see this: `- when: always` is one item that is not
+    textually equal to anything in the dependent's list, yet it makes the creation set universal.
+    The test has to be sufficient-only for the safe direction, or it reds a correct graph.
+    An earlier conditional `when: never` carves pipelines back out, so a catch-all behind one is
+    NOT universal.
+    """
+    if not rules:
+        return False
+    if any(_conditional(r) and not _creates(r) for r in rules):
+        return False
+    return _creates(rules[-1]) and not _conditional(rules[-1])
+
+
 def judge(text, label="ci"):
     """Returns (ok, lines). ok is False on any violation, unreadable shape, or a vacuous run."""
     ci = CiFile(text)
@@ -279,7 +310,25 @@ def judge(text, label="ci"):
                 )
                 bad += 1
                 continue
-            extra = [r for r in mine if r not in ci.rules[name]]
+            needed = ci.rules[name]
+            if _creates_everywhere(needed):
+                out.append(
+                    f"  ok          {job} needs {name} (catch-all — {name} is created on every "
+                    f"pipeline the trailing rule can reach)"
+                )
+                continue
+            # A `when: never` rule DELETES the job; it can never be the rule that creates it here,
+            # so it must not count as an unshared creation rule (that is the other false RED).
+            extra = [r for r in mine if _creates(r) and r not in needed]
+            # But a conditional deletion in the NEEDED job carves pipelines out even when its
+            # catch-all text is shared: first match wins, so `- if: X when: never` before a
+            # `- when: always` means the job is absent wherever X holds, while the dependent —
+            # which does not carry that deletion — is created there.
+            # That hazard is only PROVABLE when the dependent itself is created everywhere; a
+            # dependent scoped to `if: $CI_COMMIT_TAG` cannot be created on the deleted pipeline
+            # either, and demanding it copy a deletion rule it can never reach would be a false RED.
+            if not extra and _creates_everywhere(mine):
+                extra = [r for r in needed if _conditional(r) and not _creates(r) and r not in mine]
             if extra:
                 out.append(
                     f"  UNCREATABLE {job} is created by a rule '{name}' does not have: {extra[0][:90]} — "
@@ -427,6 +476,45 @@ build:
   script: [x]
 e2e:
   rules: *nope
+  needs: [build]
+  script: [y]
+"""),
+    # --- sufficient vs necessary: a universal creation set needs no rule sharing -------
+    ("n: needed job ends in a catch-all — created everywhere, so any dependent is safe", True, """
+build:
+  rules:
+    - changes: ["crates/**/*"]
+    - when: always
+  script: [x]
+e2e:
+  rules:
+    - changes: ["crates/**/*", "ops/e2e.sh"]
+  needs: [build]
+  script: [y]
+"""),
+    ("o: catch-all BEHIND a conditional never — still absent where the dependent is created", False, """
+build:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - when: always
+  script: [x]
+e2e:
+  rules:
+    - when: always
+  needs: [build]
+  script: [y]
+"""),
+    ("p: a `when: never` rule DELETES the dependent — it is not an unshared creation rule", True, """
+build:
+  rules:
+    - changes: ["crates/**/*"]
+  script: [x]
+e2e:
+  rules:
+    - changes: ["crates/**/*"]
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
   needs: [build]
   script: [y]
 """),
