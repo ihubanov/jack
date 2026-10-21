@@ -29,8 +29,6 @@ use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A `sage-gui serve` stand-in: answers the board read with the tasks seeded for the caller's
@@ -461,17 +459,24 @@ fn reinstalling_the_executable_changes_the_destination_inode() {
 ///
 /// The red this guards (job 68968) is a *window*, not a deadline — a passing suite is equally
 /// consistent with "the window was never hit", so a green `cargo test` is not by itself a causal
-/// proof that the race is gone. This test hits the window deliberately: a writer thread reinstalls
-/// the executable continuously while the main thread execs the same path. The write-in-place
-/// helper opens the target for writing, so a `fork()` between the write and the exec hands the
-/// child that fd and the exec fails ETXTBSY; the rename helper never opens the target for
-/// writing, so no write fd can reach the exec at all.
+/// proof that the race is gone. This test hits the window deliberately: an installer reinstalls
+/// the executable continuously while the main thread execs the same path. On the write-in-place
+/// helper the installer holds `path` open for writing, and `execve` refuses a file that any
+/// process has open for writing (ETXTBSY); the rename helper only ever writes the staging inode,
+/// so the inode at `path` never has a writer.
+///
+/// The installer runs in a **child process**, deliberately. `rename` guarantees the cross-process
+/// property the fix is about: no process holds a write fd for the inode at `path`. Within one
+/// process that guarantee does not exist — `fork()` copies every fd, so the spawner's own child
+/// can inherit the installer thread's staging fd and then `execve` the inode `rename` just put at
+/// `path`. A same-process installer thread measures that unfixable window instead of the fix (it
+/// measured 8/200 ETXTBSY at d26cc58a).
 ///
 /// Two ways this could green vacuously, both closed here: a *writer*-side failure is not silently
-/// ignored (the thread is joined and a panic fails the test, instead of leaving a static file that
-/// spawns cleanly forever), and the spawn is asserted on *any* error, not only ETXTBSY — a spawn
-/// that lands mid-write on a truncated image fails as a torn read (`ENOEXEC`), which is the same
-/// defect wearing another errno.
+/// ignored (the installer's exit status is checked and a panic fails the test, instead of leaving
+/// a static file that spawns cleanly forever), and the spawn is asserted on *any* error, not only
+/// ETXTBSY — a spawn that lands mid-write on a truncated image fails as a torn read (`ENOEXEC`),
+/// which is the same defect wearing another errno.
 #[test]
 fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
     const ATTEMPTS: usize = 200;
@@ -483,16 +488,26 @@ fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
     let body = "#!/bin/sh\nexit 0\n";
     write_executable(&path, body);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer = {
-        let path = path.clone();
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                write_executable(&path, body);
-            }
-        })
-    };
+    // The installer: a child shell reinstalling `path` the way the helper does until the stop file
+    // appears. Paths and body travel as positional args, never interpolated into the script.
+    let stop = dir.join("stop");
+    let mut installer = Command::new("sh")
+        .arg("-c")
+        .arg(concat!(
+            "while [ ! -e \"$3\" ]; do ",
+            "printf '%s' \"$2\" > \"$1.tmp-stand-in\"; ",
+            "chmod 0755 \"$1.tmp-stand-in\"; ",
+            "mv -f \"$1.tmp-stand-in\" \"$1\"; ",
+            "done"
+        ))
+        .arg("sh")
+        .arg(&path)
+        .arg(body)
+        .arg(&stop)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start reinstall shell");
 
     let mut busy = 0;
     let mut other: Option<std::io::Error> = None;
@@ -510,8 +525,9 @@ fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
             }
         }
     }
-    stop.store(true, Ordering::Relaxed);
-    writer.join().expect("reinstall thread");
+    std::fs::write(&stop, b"").expect("stop the installer");
+    let status = installer.wait().expect("reinstall shell");
+    assert!(status.success(), "the installer shell failed: {status}");
 
     if let Some(err) = other {
         panic!("spawn failed for a reason other than ETXTBSY: {err}");
