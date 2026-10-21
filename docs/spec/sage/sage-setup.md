@@ -115,9 +115,15 @@ a description:
   because sharing one is the failure that looks like success).
 
 Each assertion is pinned as a tracked `pending` conformance case
-(`conformance/fixtures/sage/sage-setup-*.meta.json`): listed and counted by the runner today, each
-naming the **#147** bundle (jack-core, in progress) as the activation dependency, and flipping from
-counted to verified as Jack's own first-run brain lands — never asserted as a false PASS.
+(`conformance/fixtures/sage/sage-setup-*.meta.json`): listed and counted by the runner today and
+flipping from counted to verified only when a test runs the behaviour — never asserted as a false
+PASS. As of `3433aa1b` (2026-10-20) none is implemented or exercised: #147, which the cases named as
+their activation dependency, closed on 2026-10-20 (node lifecycle landed; its per-session identity
+requirement was superseded by #238). The four cases are routed to jack-core as #259 (zero
+questions), #260 (later agent joins), #261 (wipe empties) and #262 (distinct identities). Assertion
+4 conflicts with #238's recorded "one key per user" ruling, so #262 is **DECLARED-CONTRADICTED**,
+not missing work: it needs an operator revision of this assertion or a reopening of #238 before it
+can be implemented.
 
 ---
 
