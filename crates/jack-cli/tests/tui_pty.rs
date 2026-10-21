@@ -202,6 +202,35 @@ fn text_turn_body(reply: &str) -> String {
     )
 }
 
+/// The SSE bytes of a turn that streams a **thinking** block and then the answer (T-24): the
+/// reasoning block is index 0 and the text block index 1, so the stream order is reasoning first.
+/// jack-core closes the thinking run on the transition to the first non-thinking event, so this
+/// shape exercises `thinking_delta`/`thinking_done` before the answer's `text_delta`.
+fn thinking_turn_body(reasoning: &str, reply: &str) -> String {
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":{reasoning_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":1}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{reply_json}}},\"index\":1}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n",
+        reasoning_json = serde_json::to_string(reasoning).expect("reasoning is JSON-encodable"),
+        reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable")
+    )
+}
+
 /// Serve the **#186 turn shape** on a real TCP round-trip: the FIRST model call answers with an
 /// assistant message carrying a text block (whose content includes a blank line) **followed by a
 /// `tool_use` block in the SAME message**; every later call (the one that carries the `tool_result`)
@@ -3613,6 +3642,84 @@ fn gate47_disable_slash_commands_refuses_interactive_builtins() {
     assert!(
         !sess.grid_text().contains("SHOULD_NOT_RUN"),
         "the model ran for a disabled built-in (#171):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
+/// GATE 48 (T-24) — streamed **reasoning** renders as its own block above the answer, and `Ctrl-R`
+/// collapses that block to one summary row and expands it again.
+///
+/// This drives the WHOLE path through the shipped binary: the mock gateway streams a `thinking`
+/// content block before the text block, jack-core's `TurnObserver::thinking_delta`/`thinking_done`
+/// (the producer half, !545) forward each frame, `LiveObserver` maps them to
+/// `UiEvent::ThinkingDelta`/`ThinkingDone`, and the renderer draws (then re-splices) the rows.
+/// The dim **colour** is graded at the renderer seam
+/// (`tui::tests::thinking_renders_dimmed_and_can_be_collapsed`) — a pty grid does not carry style —
+/// but the arrival order, the answer-below-reasoning layout, and the key→row-range collapse are
+/// only observable here.
+#[test]
+fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
+    let _serial = pty_lock();
+    const REASON_A: &str = "REASON_A_Q3Z";
+    const REASON_B: &str = "REASON_B_W8N";
+    const REPLY: &str = "ANSWERMARK_X9";
+    let reasoning = format!("{REASON_A}\n{REASON_B}\n");
+    let base = serve_bodies(Some(thinking_turn_body(&reasoning, REPLY)), None);
+    let sess = Session::start(&base, &temp_home());
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        report_blocked("the composer never appeared");
+    }
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // The reasoning rows and the answer are all drawn, in that order.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains(REASON_A) && g.contains(REASON_B) && g.contains(REPLY)
+        }),
+        "the streamed reasoning and the answer were not both rendered:\n{}",
+        sess.grid_text()
+    );
+    let rows = sess.grid_rows();
+    let a = rows.iter().position(|l| l.contains(REASON_A)).unwrap();
+    let b = rows.iter().position(|l| l.contains(REASON_B)).unwrap();
+    let reply = rows.iter().position(|l| l.contains(REPLY)).unwrap();
+    assert!(
+        a < b && b < reply,
+        "reasoning must render in arrival order, above the answer (a={a}, b={b}, answer={reply}):\n{}",
+        sess.grid_text()
+    );
+
+    // Ctrl-R collapses the committed block in place: the text rows become one summary row.
+    sess.send(&[0x12]); // Ctrl+R
+    await_or_block!(
+        sess.wait_until(|s| {
+            let g = s.grid_text();
+            g.contains("thinking (2 lines hidden)") && !g.contains(REASON_A)
+        }),
+        "ctrl+r did not collapse the thinking block (T-24):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains(REPLY),
+        "the answer must survive the reasoning collapse:\n{}",
+        sess.grid_text()
+    );
+
+    // Ctrl-R again expands it, in place and exactly once.
+    sess.send(&[0x12]); // Ctrl+R
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(REASON_A)),
+        "ctrl+r did not expand the thinking block again (T-24):\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        sess.grid_text().matches(REASON_A).count(),
+        1,
+        "the expanded block was drawn twice — the splice re-appended it:\n{}",
         sess.grid_text()
     );
     sess.quit();

@@ -97,6 +97,8 @@ impl Key {
     pub const CTRL_Q: Self = Self::ctrl_char('q');
     /// Ctrl+O — toggle the full-screen transcript scrollback view (**T-44**).
     pub const CTRL_O: Self = Self::ctrl_char('o');
+    /// Ctrl+R — collapse/expand the rendered thinking block (**T-24**).
+    pub const CTRL_R: Self = Self::ctrl_char('r');
     /// Ctrl+T — toggles the onboarding syntax theme.
     pub const CTRL_T: Self = Self::ctrl_char('t');
     /// Ctrl+E — "explain" on the plain-Bash dialog footer.
@@ -257,6 +259,8 @@ pub enum ComposerKey {
     CycleMode,
     /// `Ctrl-O` — toggle the full-screen transcript scrollback view (**T-44**).
     ToggleTranscript,
+    /// `Ctrl-R` — collapse/expand the rendered thinking block (**T-24**).
+    ToggleThinking,
 }
 
 impl ComposerKey {
@@ -271,6 +275,7 @@ impl ComposerKey {
             "exit" => Some(Self::Exit),
             "cycle-mode" | "cycle_mode" => Some(Self::CycleMode),
             "toggle-transcript" | "toggle_transcript" => Some(Self::ToggleTranscript),
+            "toggle-thinking" | "toggle_thinking" => Some(Self::ToggleThinking),
             _ => None,
         }
     }
@@ -361,6 +366,7 @@ impl Keymap {
                 (Key::CTRL_Q, ComposerKey::Exit),
                 (Key::SHIFT_TAB, ComposerKey::CycleMode),
                 (Key::CTRL_O, ComposerKey::ToggleTranscript),
+                (Key::CTRL_R, ComposerKey::ToggleThinking),
             ],
             dialog: vec![
                 (Key::ENTER, DialogKey::Confirm),
@@ -575,6 +581,19 @@ mod tests {
             Some(ComposerKey::ToggleTranscript)
         );
         assert_eq!(dialog_key(Key::CTRL_O), None);
+    }
+
+    /// T-24: `ctrl+r` collapses/expands the rendered thinking block on the composer, and nothing
+    /// else claims it (a dialog owns the keyboard while open, so it is not a dialog binding).
+    #[test]
+    fn ctrl_r_toggles_the_thinking_block() {
+        assert_eq!(composer_key(Key::CTRL_R), Some(ComposerKey::ToggleThinking));
+        assert_eq!(dialog_key(Key::CTRL_R), None);
+        assert_eq!(
+            ComposerKey::parse("toggle-thinking"),
+            Some(ComposerKey::ToggleThinking)
+        );
+        assert_eq!(Key::parse("ctrl+r"), Some(Key::CTRL_R));
     }
 
     /// The interrupt/exit bindings are **operator-specified** (`TUI_ARCHITECTURE_SPEC` §9.5/§10),

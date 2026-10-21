@@ -679,6 +679,7 @@ pub async fn run_interactive(
     let mode_confirmed_driver = Arc::clone(&mode_confirmed);
     // T-44: the key reader toggles the full-screen transcript view through this handle.
     let transcript_ui = Arc::clone(&ui);
+    let thinking_ui = Arc::clone(&ui);
     // T-49: the modal router needs the same live table to recognise a rebound dialog key.
     let modal_keymap = keymap.clone();
     // T-40: paint the initial indicator so the mode in force is visible before the first cycle.
@@ -795,6 +796,8 @@ pub async fn run_interactive(
         move || mode_confirm_ui.render_mode_confirm(),
         // T-44: `ctrl+o` toggles the full-screen transcript scrollback view (renderer-owned state).
         move || transcript_ui.toggle_transcript_screen(),
+        // T-24: `ctrl+r` collapses/expands the rendered thinking block (renderer-owned rows).
+        move || thinking_ui.toggle_thinking(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -1333,6 +1336,19 @@ impl jack_core::TurnObserver for LiveObserver {
         self.send(UiEvent::AssistantTextDone { turn: self.turn });
     }
 
+    // T-24: reasoning is DISPLAY-ONLY. It reaches the renderer so the human can watch (and
+    // collapse) it, and is never part of the assistant's content or echoed back to the model.
+    fn thinking_delta(&self, text: &str) {
+        self.send(UiEvent::ThinkingDelta {
+            turn: self.turn,
+            text: text.to_string(),
+        });
+    }
+
+    fn thinking_done(&self) {
+        self.send(UiEvent::ThinkingDone { turn: self.turn });
+    }
+
     fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
         self.send(UiEvent::ToolCallRequested {
             turn: self.turn,
@@ -1594,7 +1610,7 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D, O, G, T>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -1608,6 +1624,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
     on_mode: O,
     on_mode_confirm: G,
     on_transcript: T,
+    on_thinking: R,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -1617,6 +1634,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
     O: Fn(&'static str) + Send + 'static,
     G: Fn() + Send + 'static,
     T: Fn() + Send + 'static,
+    R: Fn() + Send + 'static,
 {
     use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use std::sync::atomic::Ordering;
@@ -1769,6 +1787,10 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T>(
                         // same key toggles it back. A dialog/rewind overlay still owns the keyboard
                         // (routed earlier), so this never fires mid-answer.
                         Some(ComposerKey::ToggleTranscript) => on_transcript(),
+                        // T-24: `ctrl+r` collapses/expands the rendered thinking block. The
+                        // renderer owns the row range, so the reader just asks it to flip; the
+                        // reasoning already in the transcript is rewritten in place.
+                        Some(ComposerKey::ToggleThinking) => on_thinking(),
                         Some(ComposerKey::InterruptExit) => {
                             let now = std::time::Instant::now();
                             let is_double = last_ctrl_c
