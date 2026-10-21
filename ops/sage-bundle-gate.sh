@@ -285,6 +285,14 @@ _self_test() {
         echo "FAIL: baked DOUBLE-QUOTED embedding endpoint NOT caught"; fails=$((fails + 1))
     else echo "ok:   baked double-quoted JACK_EMBED_URL rejected"; fi
 
+    # Space AROUND the `=` is the one remaining shell spelling worth a fixture: the optional quote
+    # sits before `[[:space:]]*`, so `NAME = value` matches. Measured, not assumed — and measured
+    # again here so a later "tightening" of the pattern cannot silently lose it.
+    mkfull "$tmp/embed_sp.tgz" "hunch $tag+$sha" "-" 'JACK_EMBED_URL = https://baked.example/v1/embeddings'
+    if check_bundle "$tmp/embed_sp.tgz" >/dev/null 2>&1; then
+        echo "FAIL: spaced JACK_EMBED_URL (= with spaces) NOT caught"; fails=$((fails + 1))
+    else echo "ok:   spaced JACK_EMBED_URL rejected"; fi
+
     # ...while a doc PLACEHOLDER must NOT red a clean artifact (the widening's false-positive arm).
     mkfull "$tmp/embed_ph.tgz" "hunch $tag+$sha" "-" 'JACK_EMBED_URL=<your embedding endpoint>'
     if check_bundle "$tmp/embed_ph.tgz" >/dev/null 2>&1; then
