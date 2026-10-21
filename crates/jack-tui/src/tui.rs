@@ -223,6 +223,10 @@ pub struct TuiUi<B: Backend> {
     /// through it ([`TuiUi::set_theme`]) instead of naming a literal colour at the call site.
     /// Defaults to [`Theme::dark`] — the operator's one opinionated default (#190).
     theme: Mutex<Theme>,
+    /// Parsed-Markdown blocks keyed by source string (**T-29**), kept across the re-renders of
+    /// an in-flight message so a delta re-lexes only the block that changed. Emptied by
+    /// [`TuiUi::set_theme`] because fenced-code lines carry resolved theme colours.
+    markdown_cache: Mutex<MarkdownCache>,
     /// The slash-command completion menu (#213, T-52/53): the fuzzy matches for the composer's
     /// current `/word`, and the selected row. Empty when the dropdown is closed — composer is not a
     /// slash word, or the user dismissed it.
@@ -297,6 +301,7 @@ impl<B: Backend> TuiUi<B> {
             composer: Mutex::new(String::new()),
             header: Mutex::new(String::new()),
             theme: Mutex::new(Theme::dark()),
+            markdown_cache: Mutex::new(MarkdownCache::default()),
             slash_matches: Mutex::new(Vec::new()),
             slash_sel: Mutex::new(0),
             cwd: Mutex::new(PathBuf::from(".")),
@@ -481,6 +486,9 @@ impl<B: Backend> TuiUi<B> {
     /// token through it, so changing the theme re-hues the row without touching a call site.
     pub fn set_theme(&self, theme: Theme) {
         *self.theme.lock().unwrap() = theme;
+        // T-29: a fenced-code line's spans hold **resolved** colours, so cached blocks are stale
+        // against the new theme; drop them rather than draw the old palette.
+        self.markdown_cache.lock().unwrap().clear();
         self.draw();
     }
 
@@ -894,7 +902,13 @@ impl<B: Backend> TuiUi<B> {
             return;
         }
         let start = *self.assistant_start.lock().unwrap();
-        let mut lines = render_markdown(message, &self.theme.lock().unwrap());
+        // Scope the theme/cache guards so no transcript or draw lock is taken while they are
+        // held. The cache persists on `self`, so the next delta reuses these blocks (T-29).
+        let mut lines = {
+            let theme = self.theme.lock().unwrap();
+            let mut cache = self.markdown_cache.lock().unwrap();
+            render_markdown_cached(message, &theme, &mut cache)
+        };
         if lines.is_empty() {
             return;
         }
@@ -1470,6 +1484,78 @@ fn viewport_window(heights: &[u16], view: u16, back: u16) -> (usize, usize, u16)
     (start, end, (offset - start_cum) as u16)
 }
 
+/// Upper bound on cached Markdown blocks (**T-29**). A long session accumulates one entry per
+/// block it has ever drawn; the cap keeps memory flat by dropping the whole set when it is
+/// reached. A drop is only a re-render cost, never a change in output.
+const MARKDOWN_CACHE_CAP: usize = 512;
+
+/// Parsed-Markdown cache keyed by **source string** (**T-29**, spec §6.1): a block whose text is
+/// unchanged between streaming re-renders is not re-lexed — its already-styled lines are cloned
+/// back out instead. While a turn streams, only the block at the tail changes, so each delta
+/// costs a re-parse of that block and a lookup for everything before it.
+///
+/// The key carries the **block kind** and, for a fence, its language: identical text renders
+/// differently as prose, a table row, or code in a named language, so the source alone is not a
+/// key. The cache is per-renderer, and [`TuiUi::set_theme`] empties it — fenced-code lines carry
+/// resolved theme colours, so a stale entry would survive a theme swap otherwise.
+#[derive(Default)]
+struct MarkdownCache {
+    entries: HashMap<String, Vec<Line<'static>>>,
+    /// Test-only counts: a pty cannot observe a re-lex, so the cache's own hit/miss split is
+    /// what the T-29 unit tests assert. Compiled out of the shipping build.
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl MarkdownCache {
+    /// The cached lines for `key`, rendering and storing them on a miss.
+    fn get_or_render(
+        &mut self,
+        key: String,
+        render: impl FnOnce() -> Vec<Line<'static>>,
+    ) -> Vec<Line<'static>> {
+        if let Some(lines) = self.entries.get(&key) {
+            // Clone first: the accounting takes `&mut self`, which cannot overlap the
+            // `&self.entries` borrow that `lines` holds.
+            let lines = lines.clone();
+            self.note_hit();
+            return lines;
+        }
+        let lines = render();
+        self.note_miss();
+        if self.entries.len() >= MARKDOWN_CACHE_CAP {
+            self.entries.clear();
+        }
+        self.entries.insert(key, lines.clone());
+        lines
+    }
+
+    /// Test-only accounting. The shipping build keeps an empty counterpart rather than
+    /// annotating the call sites: `#[cfg]` is not stable on an expression statement (E0658).
+    #[cfg(test)]
+    fn note_hit(&mut self) {
+        self.hits += 1;
+    }
+
+    #[cfg(not(test))]
+    fn note_hit(&mut self) {}
+
+    #[cfg(test)]
+    fn note_miss(&mut self) {
+        self.misses += 1;
+    }
+
+    #[cfg(not(test))]
+    fn note_miss(&mut self) {}
+
+    /// Forget every block — a theme change re-hues fenced code, so cached lines are stale.
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
 /// headings, `-`/`*` bullet and `1.` numbered list items, `>` block quotes, **fenced code blocks**
 /// (``` … ```), and inline `**emphasis**` / `` `code` ``. Anything it does not recognise falls
@@ -1478,7 +1564,23 @@ fn viewport_window(heights: &[u16], view: u16, back: u16) -> (usize, usize, u16)
 /// Clean-room: this renderer is Jack's own. The *shape* it targets — a table drawn as aligned
 /// columns with borders — was established from an observed side-by-side run (the operator's),
 /// never from source; the exact glyphs are Jack's choice.
+///
+/// Test-only since **T-29**: the renderer always goes through [`render_markdown_cached`] so an
+/// in-flight message reuses its block cache; this wrapper exists so tests can render once without
+/// carrying a cache.
+#[cfg(test)]
 fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+    render_markdown_cached(text, theme, &mut MarkdownCache::default())
+}
+
+/// [`render_markdown`] with a caller-owned block cache (**T-29**). The renderer keeps one
+/// [`MarkdownCache`] across the re-renders of an in-flight message; a standalone call gets a
+/// throwaway cache, so its output is unchanged.
+fn render_markdown_cached(
+    text: &str,
+    theme: &Theme,
+    cache: &mut MarkdownCache,
+) -> Vec<Line<'static>> {
     // T-28 (spec §6.1 `hasMarkdownSyntax`): a fast path that skips the block lexer and the inline
     // scanner entirely for plain text — no heading/list/quote/fence/table marker and no inline
     // `**`/`` ` ``/link. The output is byte-identical to the general path over `inline_spans`
@@ -1507,11 +1609,22 @@ fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
         // language, **syntax-highlighted against the theme** (T-30, `fence_language`/`code_line`).
         if is_fence(lines[i]) {
             let lang = fence_language(lines[i]);
+            let body_start = i + 1;
             i += 1; // the opening fence
             while i < lines.len() && !is_fence(lines[i]) {
-                out.push(code_line(&lang, lines[i], theme));
                 i += 1;
             }
+            // T-29: the cache key is the whole block — kind, language, body — so an unchanged
+            // fence is cloned out of the cache on the next streaming re-render.
+            let body = lines[body_start..i].join("\n");
+            let key = format!("fence\u{1f}{lang}\u{1f}{body}");
+            let block = cache.get_or_render(key, || {
+                lines[body_start..i]
+                    .iter()
+                    .map(|line| code_line(&lang, line, theme))
+                    .collect()
+            });
+            out.extend(block);
             i += 1; // the closing fence, or one past EOF when unterminated
             continue;
         }
@@ -1520,47 +1633,68 @@ fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
             && i + 1 < lines.len()
             && is_table_delimiter(lines[i + 1])
         {
-            let mut rows = vec![table_cells(lines[i])];
+            let header = i;
             i += 2; // header + delimiter row
             while i < lines.len() && lines[i].trim_start().starts_with('|') {
-                rows.push(table_cells(lines[i]));
                 i += 1;
             }
-            out.extend(render_table(&rows));
+            // T-29: a table's rows are aligned **against each other**, so the block — not the row
+            // — is the cache unit.
+            let source = lines[header..i].join("\n");
+            let key = format!("table\u{1f}{source}");
+            let block = cache.get_or_render(key, || {
+                let mut rows = vec![table_cells(lines[header])];
+                for line in &lines[header + 2..i] {
+                    rows.push(table_cells(line));
+                }
+                render_table(&rows)
+            });
+            out.extend(block);
             continue;
         }
+        // Any other line is its own block; the line's own text determines how it renders, so the
+        // cached unit is the line.
         let line = lines[i];
-        if let Some(heading) = heading_text(line) {
-            // §6.1: a heading is bold **and** underlined (both emphasis modifiers).
-            out.push(Line::from(Span::styled(
-                heading,
-                Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            )));
-        } else if line.trim().is_empty() {
-            out.push(Line::from(""));
-        } else if let Some(item) = list_item(line) {
-            let mut spans = vec![Span::raw("\u{2022} ")];
-            spans.extend(inline_spans(item));
-            out.push(Line::from(spans));
-        } else if let Some((num, item)) = numbered_item(line) {
-            // An ordered-list item keeps its own number (#189) — `1. first` — so the reader can
-            // tell it apart from a bullet list. The number is drawn in place of the bullet glyph.
-            let mut spans = vec![Span::raw(format!("{num}. "))];
-            spans.extend(inline_spans(item));
-            out.push(Line::from(spans));
-        } else if let Some(quote) = blockquote_text(line) {
-            // A block quote (#189): a `│` lead-in per spec §6.1, dimmed. The `│` is Jack's own
-            // choice of glyph; it is not a frame cell (it is content, one per row, not a border).
-            let marker = Span::styled("\u{2502} ", Style::default().fg(Color::DarkGray));
-            let mut spans = vec![marker];
-            spans.extend(inline_spans(quote));
-            out.push(Line::from(spans));
-        } else {
-            out.push(Line::from(inline_spans(line)));
-        }
+        let key = format!("line\u{1f}{line}");
+        let block = cache.get_or_render(key, || vec![render_markdown_line(line)]);
+        out.extend(block);
         i += 1;
     }
     out
+}
+
+/// Render one non-fence, non-table Markdown line: heading, blank, bullet, numbered item, block
+/// quote, or prose. Deterministic from the line's own text, which is what lets **T-29** cache it
+/// by that text alone.
+fn render_markdown_line(line: &str) -> Line<'static> {
+    if let Some(heading) = heading_text(line) {
+        // §6.1: a heading is bold **and** underlined (both emphasis modifiers).
+        Line::from(Span::styled(
+            heading,
+            Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        ))
+    } else if line.trim().is_empty() {
+        Line::from("")
+    } else if let Some(item) = list_item(line) {
+        let mut spans = vec![Span::raw("\u{2022} ")];
+        spans.extend(inline_spans(item));
+        Line::from(spans)
+    } else if let Some((num, item)) = numbered_item(line) {
+        // An ordered-list item keeps its own number (#189) — `1. first` — so the reader can
+        // tell it apart from a bullet list. The number is drawn in place of the bullet glyph.
+        let mut spans = vec![Span::raw(format!("{num}. "))];
+        spans.extend(inline_spans(item));
+        Line::from(spans)
+    } else if let Some(quote) = blockquote_text(line) {
+        // A block quote (#189): a `│` lead-in per spec §6.1, dimmed. The `│` is Jack's own
+        // choice of glyph; it is not a frame cell (it is content, one per row, not a border).
+        let marker = Span::styled("\u{2502} ", Style::default().fg(Color::DarkGray));
+        let mut spans = vec![marker];
+        spans.extend(inline_spans(quote));
+        Line::from(spans)
+    } else {
+        Line::from(inline_spans(line))
+    }
 }
 
 /// Whether `text` carries any Markdown Jack's renderer would treat specially (spec §6.1
@@ -2178,6 +2312,120 @@ mod tests {
         // A marked line still takes the general path — the `##` marker is stripped, not rendered.
         let heading = render_markdown("## Heading", &Theme::dark());
         assert_eq!(heading[0].spans[0].content.to_string(), "Heading");
+    }
+
+    /// T-29 (§6.1): parsed Markdown is cached by **source string**, so a streaming re-render does
+    /// not re-lex the blocks that did not change. The hit/miss counters are the observable here —
+    /// a pty cannot see re-lex counts (ratatui diff-renders only changed cells, #209), so this is
+    /// the pin for the cache itself; the transcript stays byte-identical either way.
+    #[test]
+    fn markdown_blocks_are_cached_by_source_string_while_streaming() {
+        let theme = Theme::dark();
+        let mut cache = MarkdownCache::default();
+        // A heading, a fence (the expensive block), and a prose tail — no blank lines, so each
+        // block is distinct and a cold render is exactly one miss per block.
+        let first = "# Title\n```rust\nfn a() { 1 }\n```\ntail";
+        let lines = render_markdown_cached(first, &theme, &mut cache);
+        let blocks = cache.misses;
+        assert_eq!(cache.hits, 0, "a cold cache cannot hit");
+        assert_eq!(blocks, 3, "heading + fence + tail, each parsed once");
+
+        // The same text again: every block hits and nothing is re-rendered.
+        let again = render_markdown_cached(first, &theme, &mut cache);
+        assert_eq!(cache.misses, blocks, "no block re-rendered");
+        assert_eq!(cache.hits, blocks, "every block hit once");
+        assert_eq!(format!("{lines:?}"), format!("{again:?}"));
+
+        // A streaming delta appends one line: only that NEW line is parsed; the prefix hits.
+        let _ = render_markdown_cached(&format!("{first}\nmore"), &theme, &mut cache);
+        assert_eq!(
+            cache.misses,
+            blocks + 1,
+            "only the appended line is new; the unchanged blocks were reused"
+        );
+        assert_eq!(cache.hits, blocks * 2, "each unchanged block hit again");
+    }
+
+    /// T-29: the cache is an optimisation, never a rendering change — a cached multi-block
+    /// document renders identically to a cold render.
+    #[test]
+    fn cached_markdown_renders_identically_to_a_cold_render() {
+        let theme = Theme::dark();
+        let doc = "## Title\n- one **bold**\n> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nlet x = \"str\";\n```\ntail";
+        let cold = render_markdown(doc, &theme);
+        let mut cache = MarkdownCache::default();
+        let warm = render_markdown_cached(doc, &theme, &mut cache);
+        assert_eq!(format!("{cold:?}"), format!("{warm:?}"));
+    }
+
+    /// T-29: the cache is bounded — a long session cannot grow it without limit.
+    #[test]
+    fn markdown_cache_is_bounded() {
+        let theme = Theme::dark();
+        let mut cache = MarkdownCache::default();
+        for n in 0..MARKDOWN_CACHE_CAP + 10 {
+            let _ = render_markdown_cached(&format!("tail {n}"), &theme, &mut cache);
+            assert!(cache.entries.len() <= MARKDOWN_CACHE_CAP);
+        }
+        // The cap was reached and the set was dropped, so the final size is the overflow past
+        // the last clear — never the full run of entries.
+        assert!(cache.entries.len() < MARKDOWN_CACHE_CAP);
+    }
+
+    /// T-29 end-to-end at the renderer seam: a live assistant delta reuses the cached prefix
+    /// blocks. Driven through the same `AssistantTextDelta` the runner emits.
+    #[tokio::test]
+    async fn a_streaming_delta_reuses_cached_blocks() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "## Head\n".into(),
+        })
+        .await;
+        let misses_after_prefix = ui.markdown_cache.lock().unwrap().misses;
+        assert!(
+            misses_after_prefix > 0,
+            "the first delta populates the cache"
+        );
+
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "second line\n".into(),
+        })
+        .await;
+        let cache = ui.markdown_cache.lock().unwrap();
+        assert!(
+            cache.hits > 0,
+            "the unchanged heading block was reused (hits={}, misses={})",
+            cache.hits,
+            cache.misses
+        );
+        assert!(
+            cache.misses > misses_after_prefix,
+            "the appended line was parsed (misses={})",
+            cache.misses
+        );
+    }
+
+    /// T-29: a theme swap re-hues fenced code, whose cached lines hold **resolved** colours — so
+    /// `set_theme` must empty the cache or the old palette would survive it.
+    #[test]
+    fn changing_the_theme_invalidates_cached_markdown() {
+        let ui = TuiUi::new(TestBackend::new(40, 8));
+        ui.markdown_cache
+            .lock()
+            .unwrap()
+            .entries
+            .insert("stale".into(), Vec::new());
+        ui.set_theme(Theme::new(
+            "custom",
+            &[(Token::CodeKeyword, crate::theme::Rgb::new(1, 2, 3))],
+        ));
+        assert!(
+            ui.markdown_cache.lock().unwrap().entries.is_empty(),
+            "cached blocks must not outlive the theme they were drawn with"
+        );
     }
 
     /// #145: the user's turn is attributed on its own line, before the assistant's reply, in a
