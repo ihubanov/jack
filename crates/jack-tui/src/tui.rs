@@ -1127,10 +1127,15 @@ impl<B: Backend> TuiUi<B> {
             // two-cell continuation indent on the rest so a multiline buffer aligns under the text.
             // One `Line` per physical line; ratatui's diff writes only the cells that changed.
             let c_lines: Vec<&str> = composer.split('\n').collect();
+            // T-42 (§9.2): a leading `!` puts the composer in **shell mode**, and the prompt
+            // signals it by changing colour. The chevron GLYPH stays `❯` — the M5 liveness needle
+            // and the #132 prompt assertions read it — so the mode is carried by colour alone;
+            // there are no side borders to recolour (#173: selectable content is never boxed).
+            let prompt_color = composer_prompt_color(&composer);
             let mut c_spans: Vec<Line> = Vec::with_capacity(c_lines.len());
             for (i, l) in c_lines.iter().enumerate() {
                 let lead = if i == 0 {
-                    Span::styled("\u{276f} ", Style::default().fg(Color::Green))
+                    Span::styled("\u{276f} ", Style::default().fg(prompt_color))
                 } else {
                     Span::raw("  ")
                 };
@@ -1308,6 +1313,21 @@ fn row_spans(row: &Row, theme: &Theme) -> Vec<Span<'static>> {
         .iter()
         .map(|s| Span::styled(s.text.clone(), Style::default().fg(theme.resolve(s.token))))
         .collect()
+}
+
+/// The composer prompt's colour, by **input mode** (spec §9.2, T-42).
+///
+/// A leading `!` makes the line a **shell command** run in-session rather than a prompt sent to
+/// the Assistant, and the prompt signals the switch by changing colour — `Yellow` in shell mode,
+/// `Green` (the ordinary prompt) otherwise. The test is the same one the key reader uses to route
+/// the submission (`text.trim_start().strip_prefix('!')`), so the colour can never advertise a
+/// mode the dispatcher did not take: leading whitespace is ignored on both sides.
+fn composer_prompt_color(composer: &str) -> Color {
+    if composer.trim_start().starts_with('!') {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
 }
 
 /// Map a composer caret (a **char** index) to its `(line, column)` — both char counts — for a
@@ -3169,6 +3189,52 @@ mod tests {
     }
 
     /// T-10: the caret model places the caret **mid-text**. `set_composer_caret` is what the key
+    /// T-42 (§9.2): a leading `!` is **shell mode**, and the prompt's colour is the signal. The
+    /// rule must match the key reader's routing exactly — leading whitespace included — so the
+    /// prompt can never show a mode the dispatcher would not take. Read the rendered cell, not
+    /// just the helper, so a future refactor that stops applying the colour fails here.
+    #[test]
+    fn shell_mode_paints_the_composer_prompt_yellow() {
+        let ui = TuiUi::new(TestBackend::new(40, 8));
+        let prompt_fg = |ui: &TuiUi<TestBackend>| {
+            ui.draw();
+            let term = ui.terminal.lock().unwrap();
+            let buf = term.backend().buffer();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    if buf[(x, y)].symbol() == "\u{276f}" {
+                        return buf[(x, y)].fg;
+                    }
+                }
+            }
+            panic!("the composer prompt `❯` is not drawn");
+        };
+
+        assert_eq!(
+            prompt_fg(&ui),
+            Color::Green,
+            "an empty composer is the ordinary prompt"
+        );
+        ui.set_composer("!echo hi");
+        assert_eq!(
+            prompt_fg(&ui),
+            Color::Yellow,
+            "a `!` line signals shell mode"
+        );
+        ui.set_composer("  !ls");
+        assert_eq!(
+            prompt_fg(&ui),
+            Color::Yellow,
+            "leading whitespace still selects shell mode (the dispatcher trims too)"
+        );
+        ui.set_composer("say !hi");
+        assert_eq!(
+            prompt_fg(&ui),
+            Color::Green,
+            "a `!` later in the line is ordinary text, not a mode switch"
+        );
+    }
+
     /// reader uses after a `Left`/`Home`/word move, so the rendered cursor reflects the model —
     /// not merely the text's end, which is all `set_composer` ever did.
     #[test]
