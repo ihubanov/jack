@@ -386,13 +386,9 @@ mod tests {
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
     fn temp_dir(tag: &str) -> PathBuf {
+        let pid = std::process::id();
         let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "jack-judge-child-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
+        let dir = std::env::temp_dir().join(format!("jack-judge-child-{pid}-{tag}-{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

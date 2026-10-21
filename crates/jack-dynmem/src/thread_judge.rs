@@ -388,11 +388,11 @@ pub fn live_thread_judge_with(
     // NOT provision as a network side-door — #202), so with no child provisioned the library
     // transport is absent, and absence is fail-open: the tier is a quiet no-op.
     if cfg.mode == crate::judge::JudgeMode::Library {
-        if provision.is_available() {
-            let library = crate::judge_child::LibraryTransport::new(cfg, provision);
-            return HttpThreadJudge::new(library);
+        if !provision.is_available() {
+            return HttpThreadJudge::new(NoTransport);
         }
-        return HttpThreadJudge::new(NoTransport);
+        let library = crate::judge_child::LibraryTransport::new(cfg, provision);
+        return HttpThreadJudge::new(library);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -447,10 +447,11 @@ pub fn live_judge_transport_with(
     provision: crate::judge_child::JudgeProvision,
 ) -> Box<dyn JudgeTransport> {
     if cfg.mode == crate::judge::JudgeMode::Library {
-        if provision.is_available() {
-            return Box::new(crate::judge_child::LibraryTransport::new(cfg, provision));
+        if !provision.is_available() {
+            return Box::new(NoTransport);
         }
-        return Box::new(NoTransport);
+        let library = crate::judge_child::LibraryTransport::new(cfg, provision);
+        return Box::new(library);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
