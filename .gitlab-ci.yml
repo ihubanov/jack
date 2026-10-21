@@ -1259,6 +1259,13 @@ bundle-smoke:
   stage: build
   needs: [build]
   rules: *release-inputs
+  # `[]` REPLACES `default: before_script`, and that default is where the authenticated egress
+  # proxy is exported. Measured inside ONE pipeline (5558 — same image, same runner): the same
+  # `apt-get update` line fails `Could not resolve 'deb.debian.org'` in job 68985 (this shape)
+  # and installs `ca-certificates` for real in job 68980 (`sage-node`, which inherits the
+  # default). So an apt install HERE is dead by construction — and apt exits 0 on failed index
+  # fetches, so the green cannot tell "installed it" from "did nothing, image already had it".
+  # Assert the dependency instead (`python3 --version`, as bundle-smoke does), never install it.
   before_script: []
   # No compilation here: do not restore the heavy target/ + registry cache.
   cache: { key: "artifact-gate", paths: [] }
