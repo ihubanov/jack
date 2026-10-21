@@ -1,77 +1,134 @@
-//! Slash-command dispatch (#171, S9) — the non-interactive half.
+//! Slash-command DISPATCH (#171, S9) — what a leading `/name` means on each surface.
 //!
-//! **Observed contract** (`docs/spec/core/slash-dispatch.md` §1.3, §3; fixture
-//! `conformance/fixtures/core/171-slash-dispatch-noninteractive.json`):
+//! **Spec:** `docs/spec/core/slash-dispatch.md` (observed CLI
+//! `1.0.0-local+ge737d8bf8.20261020`; fixture
+//! `conformance/fixtures/core/171-slash-dispatch-noninteractive.json`).
 //!
-//! * On the `-p` surface there are **no built-ins** — `/name` is a **skill lookup only**. An
-//!   unresolved name ends the turn with `Unknown skill: <name>`, exit 0, `num_turns: 1`,
-//!   `duration_api_ms: 0`, and **no model request**.
-//! * A bare `/` prints ``Commands are in the form `/command [args]` `` (exit 0).
-//! * A **doubled** leading slash is the escape for a literal leading slash: `//text` is
-//!   model-bound, not a command lookup (§1.2, §3.3).
-//! * `--disable-slash-commands` empties the **skill registry**, so a name that would otherwise
-//!   resolve becomes `Unknown skill: <name>` (§1.4). Jack's built-ins are disabled too, by design
-//!   (spec §3.5) — that half is declared non-coverage against the observed CLI, not parity.
+//! The contract (§3) is **one resolver, two surfaces**. This module is the non-interactive
+//! (`-p`) half; the interactive resolver — the built-in table ∪ loaded skills, with its local
+//! actions — lives in [`crate::interactive`].
 //!
-//! The interactive surface resolves a **superset** (built-ins ∪ skills, §1.1/§3.1). Its built-in
-//! table lives next to the loop that can act on it (`interactive.rs`); this module supplies the
-//! shared *classification* so the two surfaces cannot disagree about what a leading slash means.
+//! * **Non-interactive (`-p`)** — `/name` is a **skill lookup only**. There are no built-ins, so
+//!   `/help`, `/model`, `/clear`, `/exit` and `/quit` are `Unknown skill: <name>` (exit 0, no model
+//!   request). A bare `/` prints the usage line; a resolved skill expands a `<command-message>`
+//!   wrapper into the turn.
 //!
-//! **Non-coverage:** skill expansion into a `<command-message>` block is #177's contract, not
-//! re-observed here; a resolved skill is therefore passed through as the model-bound prompt.
-//! Whether `//text` reaches the model with one slash stripped (the escape's reading) or both is not
-//! pinned by the capture — one is stripped, and that reading is stated, not presented as observed.
+//! Dispatch is **local and happens before any provider call** (§3.2), so an unresolved name never
+//! reaches the model.
+//!
+//! ## Observed vs Jack's own choices
+//!
+//! * `--disable-slash-commands` **empties the skill registry** — observed. Its effect on the
+//!   interactive **built-ins** is **not observed**; disabling them too is a Jack design choice
+//!   inferred from the flag name and is declared non-coverage (§1.4, §5.2).
+//! * `/exit` is the exact command; `/quit` is accepted as an alias — an **architect ruling**
+//!   (2026-10-20), not an observation (§2.4, §5.1).
+//! * The wrapper a resolved skill injects is the one captured for `orchestrate` (#177,
+//!   `docs/spec/agents/bundled-commands.md` §5). Applying it to an arbitrary skill body is Jack's
+//!   generalisation, declared non-coverage.
+//!
+//! **Declared non-coverage** (unobserved, not invented): the held `--input-format stream-json`
+//! surface is not wired (the contract was captured for `-p` only); the bytes the observed CLI sends
+//! for a doubled slash (`//x` → `x`? → `/x`?) are not directly observed, so Jack sends the prompt
+//! unchanged (it is model-bound, never a lookup — the property that WAS observed); and the JSON
+//! framing of a bare-`/` run is not pinned (only the plain-text line was captured).
 
-/// What a submitted `-p` prompt means.
+use std::path::Path;
+
+/// The line a bare `-p "/"` prints, observed verbatim (§1.3).
+pub(crate) const USAGE_LINE: &str = "Commands are in the form `/command [args]`";
+
+/// What a submitted non-interactive prompt means after dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Dispatch {
-    /// Model-bound text. Equal to the input, except a doubled leading slash, whose first slash is
-    /// the escape and is removed.
-    Message(String),
-    /// A bare `/` — the usage line, no model request.
-    Usage,
-    /// `/name` resolved to no skill — `Unknown skill: <name>`, no model request.
-    Unknown(String),
-    /// `/name` resolved to a skill. The prompt is passed through: its expansion is #177.
-    Skill,
+    /// Model-bound text. Contains the prompt unchanged: ordinary input, or the `//` escape (which
+    /// is model-bound, never a command lookup).
+    Model(String),
+    /// A bare `/` — print the observed usage line and exit 0, no model request.
+    BareUsage,
+    /// `/<name>` resolved to no skill — emit `Unknown skill: <name>` and exit 0, no model request.
+    UnknownSkill(String),
+    /// `/<name>` resolved to a skill — the expanded turn text to send instead of the raw prompt.
+    Skill(String),
 }
 
-/// The observed bare-`/` line (`docs/spec/core/observation-sweep-noninteractive.md` §1.3).
-pub(crate) const USAGE: &str = "Commands are in the form `/command [args]`";
-
-/// Classify one non-interactive prompt against the **skill registry only**.
+/// Resolve a **non-interactive** (`-p`) prompt against the skill registry.
 ///
-/// `skills` is the loaded skill names; pass an empty slice for `--disable-slash-commands` (the flag
-/// empties the registry — §1.4). Built-in names are deliberately NOT consulted: on `-p` every
-/// built-in is `Unknown skill` (§1.3).
-pub(crate) fn classify(input: &str, skills: &[String]) -> Dispatch {
-    let trimmed = input.trim_start();
-    if !trimmed.starts_with('/') {
-        return Dispatch::Message(input.to_string());
+/// * `disabled` (`--disable-slash-commands`) empties the registry, so every `/name` is
+///   [`Dispatch::UnknownSkill`] — the observed behaviour.
+/// * A **doubled** leading slash is the observed escape for a literal slash: it is model-bound and
+///   never a lookup (§1.2, §3.3). The exact byte transform is unobserved, so the prompt is passed
+///   through unchanged.
+/// * A bare `/` is [`Dispatch::BareUsage`].
+/// * Anything without a leading single slash is model-bound unchanged.
+pub(crate) fn dispatch_noninteractive(
+    prompt: &str,
+    disabled: bool,
+    config_home: &Path,
+    cwd: &Path,
+) -> Dispatch {
+    let trimmed = prompt.trim_start();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return Dispatch::Model(prompt.to_string());
+    };
+    if rest.starts_with('/') {
+        return Dispatch::Model(prompt.to_string());
     }
-    // §3.3: `//text` escapes a literal leading slash and is model-bound, never a lookup.
-    if let Some(literal) = trimmed.strip_prefix("//") {
-        let head = &input[..input.len() - trimmed.len()];
-        return Dispatch::Message(format!("{head}/{literal}"));
+    if rest.trim().is_empty() {
+        return Dispatch::BareUsage;
     }
-    let after = &trimmed[1..];
-    if after.trim().is_empty() {
-        return Dispatch::Usage;
+    let (name, args) = split_name_args(rest);
+    if disabled {
+        return Dispatch::UnknownSkill(name.to_string());
     }
-    let name = after.split_whitespace().next().unwrap_or("");
-    if skills.iter().any(|s| s.as_str() == name) {
-        Dispatch::Skill
-    } else {
-        Dispatch::Unknown(name.to_string())
+    match crate::skills::discovered(config_home, cwd).get(name) {
+        Some(skill) => Dispatch::Skill(expand_skill(&skill.body, name, args)),
+        None => Dispatch::UnknownSkill(name.to_string()),
     }
 }
 
-/// Print a locally-answered non-interactive result (`type: result`, `subtype: success`).
+/// Split `name args…` into the name and the trimmed remainder.
+fn split_name_args(rest: &str) -> (&str, &str) {
+    match rest.split_once(char::is_whitespace) {
+        Some((name, args)) => (name, args.trim()),
+        None => (rest, ""),
+    }
+}
+
+/// Expand a resolved skill into the turn text: the observed `<command-message>` /
+/// `<command-name>` / `<command-args>` wrapper (§1.3, `bundled-commands.md` §5) followed by the
+/// skill body. The wrapper is the observed shape; appending the body is Jack's own choice.
+pub(crate) fn expand_skill(body: &str, name: &str, args: &str) -> String {
+    let mut out = format!(
+        "<command-message>{name}</command-message>\n<command-name>/{name}</command-name>\n"
+    );
+    if !args.is_empty() {
+        out.push_str(&format!("<command-args>{args}</command-args>\n"));
+    }
+    out.push_str(body);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Emit the `Unknown skill: <name>` result the `-p` surface observed (exit 0, no model request).
 ///
-/// The field set is the one the fixture pins (`171-slash-dispatch-noninteractive.json`): `usage`
-/// and provider-specific fields are omitted. `stream-json` is not separately observed; it gets the
-/// same terminal result record, which is the closest observed shape and is declared non-coverage.
-pub(crate) fn emit(answer: &str, format: &str) {
+/// `json`/`stream-json` carry the fixture's result object (`type`, `subtype`, `is_error`,
+/// `num_turns`, `duration_api_ms`, `result`); `text` prints the bare sentence. The captured run
+/// is `--output-format json` only — the stream-json framing for this dispatch result is
+/// declared non-coverage, and the fields emitted here are exactly the observed ones.
+pub(crate) fn emit_unknown_skill(name: &str, format: &str) {
+    emit_result(&format!("Unknown skill: {name}"), format);
+}
+
+/// Emit the bare-`/` usage line (exit 0, no model request).
+pub(crate) fn emit_bare_usage(format: &str) {
+    emit_result(USAGE_LINE, format);
+}
+
+/// Print one local dispatch result.
+fn emit_result(text: &str, format: &str) {
     if format == "json" || format == "stream-json" {
         let record = serde_json::json!({
             "type": "result",
@@ -79,11 +136,11 @@ pub(crate) fn emit(answer: &str, format: &str) {
             "is_error": false,
             "num_turns": 1,
             "duration_api_ms": 0,
-            "result": answer,
+            "result": text,
         });
         println!("{record}");
     } else {
-        println!("{answer}");
+        println!("{text}");
     }
 }
 
@@ -91,54 +148,120 @@ pub(crate) fn emit(answer: &str, format: &str) {
 mod tests {
     use super::*;
 
-    fn skills(names: &[&str]) -> Vec<String> {
-        names.iter().map(|s| (*s).to_string()).collect()
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("jack-slash-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A user-layer skill (`<config-home>/skills/<name>/SKILL.md`).
+    fn write_skill(home: &Path, name: &str, body: &str) {
+        let dir = home.join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(jack_skills::SKILL_FILE),
+            format!("---\nname: {name}\ndescription: probe skill\n---\n{body}\n"),
+        )
+        .unwrap();
     }
 
     #[test]
-    fn a_plain_prompt_is_model_bound_unchanged() {
-        assert_eq!(classify("hello", &[]), Dispatch::Message("hello".into()));
-        assert_eq!(classify("", &[]), Dispatch::Message(String::new()));
-    }
-
-    #[test]
-    fn a_doubled_slash_is_literal_and_loses_the_escape_slash() {
-        assert_eq!(classify("//zzz", &[]), Dispatch::Message("/zzz".into()));
+    fn non_slash_text_is_model_bound_unchanged() {
+        let home = scratch("plain-home");
         assert_eq!(
-            classify("  //two words", &skills(&["two"])),
-            Dispatch::Message("  /two words".into())
+            dispatch_noninteractive("hello world", false, &home, &home),
+            Dispatch::Model("hello world".into())
         );
     }
 
     #[test]
-    fn a_bare_slash_is_the_usage_line() {
-        assert_eq!(classify("/", &[]), Dispatch::Usage);
-        assert_eq!(classify("   /  ", &[]), Dispatch::Usage);
+    fn a_bare_slash_prints_the_usage_line() {
+        let home = scratch("bare-home");
+        assert_eq!(
+            dispatch_noninteractive("/", false, &home, &home),
+            Dispatch::BareUsage
+        );
+        assert_eq!(
+            dispatch_noninteractive("   /   ", false, &home, &home),
+            Dispatch::BareUsage
+        );
     }
 
     #[test]
-    fn built_in_names_do_not_exist_on_the_noninteractive_surface() {
+    fn the_five_builtin_names_are_unknown_skills_noninteractively() {
+        // §1.3: the `-p` surface has NO built-ins; every S9 name is a skill lookup that fails.
+        let home = scratch("builtins-home");
         for name in ["help", "model", "clear", "exit", "quit"] {
-            let input = format!("/{name}");
-            assert_eq!(classify(&input, &[]), Dispatch::Unknown(name.into()));
+            assert_eq!(
+                dispatch_noninteractive(&format!("/{name}"), false, &home, &home),
+                Dispatch::UnknownSkill(name.into()),
+                "{name}"
+            );
         }
     }
 
     #[test]
-    fn a_name_in_the_skill_registry_resolves() {
-        assert_eq!(classify("/board", &skills(&["board"])), Dispatch::Skill);
-        // Arguments do not change the lookup: only the first word is the name.
-        assert_eq!(classify("/board now please", &skills(&["board"])), Dispatch::Skill);
+    fn a_doubled_slash_is_literal_and_model_bound() {
+        // §1.2/§3.3: `//zzz` is the escape for a literal leading slash; never a lookup.
+        let home = scratch("escape-home");
+        assert_eq!(
+            dispatch_noninteractive("//zzz", false, &home, &home),
+            Dispatch::Model("//zzz".into())
+        );
     }
 
     #[test]
-    fn an_emptied_registry_makes_every_name_unknown() {
-        // `--disable-slash-commands` is modelled as an empty registry (§1.4).
-        assert_eq!(classify("/board now", &[]), Dispatch::Unknown("board".into()));
+    fn a_resolved_skill_expands_the_command_wrapper() {
+        let home = scratch("skill-home");
+        write_skill(&home, "probe", "Do the probe thing.");
+        let d = dispatch_noninteractive("/probe now", false, &home, &home);
+        let Dispatch::Skill(text) = d else {
+            panic!("expected a resolved skill");
+        };
+        assert!(
+            text.contains("<command-message>probe</command-message>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("<command-name>/probe</command-name>"),
+            "{text}"
+        );
+        assert!(text.contains("<command-args>now</command-args>"), "{text}");
+        assert!(text.contains("Do the probe thing."), "{text}");
+        // No args → no `<command-args>` block.
+        let Dispatch::Skill(text) = dispatch_noninteractive("/probe", false, &home, &home) else {
+            panic!("expected a resolved skill");
+        };
+        assert!(!text.contains("<command-args>"), "{text}");
     }
 
     #[test]
-    fn leading_whitespace_does_not_hide_a_command() {
-        assert_eq!(classify("  /zzz", &[]), Dispatch::Unknown("zzz".into()));
+    fn the_flag_empties_the_registry_so_a_real_skill_is_unknown() {
+        // §1.4/§5.2: the observed half of `--disable-slash-commands` — a REAL skill becomes
+        // `Unknown skill: <name>`.
+        let home = scratch("disabled-home");
+        write_skill(&home, "probe", "Do the probe thing.");
+        assert!(matches!(
+            dispatch_noninteractive("/probe", false, &home, &home),
+            Dispatch::Skill(_)
+        ));
+        assert_eq!(
+            dispatch_noninteractive("/probe", true, &home, &home),
+            Dispatch::UnknownSkill("probe".into())
+        );
+    }
+
+    #[test]
+    fn an_unresolved_name_is_unknown_skill_with_its_arguments_ignored() {
+        let home = scratch("unknown-home");
+        assert_eq!(
+            dispatch_noninteractive("/nope some args", false, &home, &home),
+            Dispatch::UnknownSkill("nope".into())
+        );
     }
 }
