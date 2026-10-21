@@ -165,13 +165,13 @@ mod tests {
 
     #[test]
     fn description_is_the_verbatim_reference_bytes() {
-        // Pinned from tools.json; no trailing newline, no paraphrase.
+        // Pinned from tools.json byte-for-byte: 1849 bytes, ending in exactly one newline.
         let tool = ExitPlanMode::new();
         let d = tool.description();
         assert!(d.starts_with(
             "Use this tool when you are in plan mode and have finished writing your plan"
         ));
-        assert!(!d.ends_with('\n'));
+        assert!(d.ends_with('\n') && !d.ends_with("\n\n"));
         assert_eq!(d.len(), 1849);
     }
 
