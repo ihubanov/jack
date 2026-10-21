@@ -934,7 +934,11 @@ mod tests {
             Tone::Success,
             "a completed item is favourably weighted"
         );
-        assert!(todo[1].text.contains("[~] NOW") && todo[1].tone == Tone::Accent);
+        assert!(
+            todo[1].text.contains("[~] NOW") && todo[1].tone == Tone::Accent,
+            "an in-progress item keeps its marker and weight: {:?}",
+            todo[1]
+        );
 
         let write = result_rows(
             Some("Write"),
