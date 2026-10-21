@@ -740,7 +740,10 @@ fn join_line() -> Option<String> {
         .ok()
         .filter(|s| !s.trim().is_empty())?;
     let seed = std::fs::read(std::path::PathBuf::from(key.trim())).ok()?;
-    let id = jack_sage::SageSigner::from_seed(&seed).ok()?.agent_id().to_string();
+    let id = jack_sage::SageSigner::from_seed(&seed)
+        .ok()?
+        .agent_id()
+        .to_string();
     let prefix = id.get(..12).unwrap_or(&id);
     Some(format!("SAGE: joined the running brain as agent {prefix}…"))
 }

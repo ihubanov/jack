@@ -158,7 +158,9 @@ fn scratch(tag: &str) -> PathBuf {
 fn write_stand_in(dir: &Path) -> PathBuf {
     let bin = dir.join("sage-gui");
     std::fs::write(&bin, STAND_IN_NODE).expect("write stand-in node");
-    let mut perms = std::fs::metadata(&bin).expect("stat stand-in").permissions();
+    let mut perms = std::fs::metadata(&bin)
+        .expect("stat stand-in")
+        .permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(&bin, perms).expect("make stand-in executable");
     bin
@@ -420,15 +422,13 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         cmd.arg("--dump-tasks");
         spawn_jack(cmd)
     };
-    let (ab_pid, attachers) =
-        wait_sentinel(&dir, |_, n| n >= 2, "session B to attach beside A");
+    let (ab_pid, attachers) = wait_sentinel(&dir, |_, n| n >= 2, "session B to attach beside A");
     assert_eq!(
         a_pid, ab_pid,
         "B must attach to A's node, not restart the brain (#5.2 / #218)"
     );
     assert_eq!(
-        attachers,
-        2,
+        attachers, 2,
         "the sentinel records BOTH sessions as attachers"
     );
     // Binding environment rule: the probe's node is the SCRATCH node on its OWN dynamically
