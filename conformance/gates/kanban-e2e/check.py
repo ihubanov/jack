@@ -427,10 +427,95 @@ def _stop_proc_group(proc):
         pass
 
 
-def _start_primed_node(sage_bin, sage_home, timeout=40):
+# The stand-up budget is a FIXED constant, deliberately not env-tunable. A knob CI can widen to
+# 600s converts tomorrow's red into a pass and hides exactly the regression this gate exists to
+# catch. The failure message prints the effective budget, so a red always says which window it
+# measured against. Retry is the fix for an intermittent slow start, not a longer window.
+_STANDUP_BUDGET_S = 40
+
+
+def _last_log_line(path, limit=400):
+    """The child's own last non-empty log line — the witness a failed stand-up reports.
+
+    The stand-up used to send the child's stdout/stderr to DEVNULL, so "binary missing", "binary
+    exited" and "never answered" all printed ONE sentence and the witness was deleted; a red could
+    not say which had happened (job 64589). The child now logs into SAGE_HOME and this reads it.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = [line.strip() for line in handle.read().splitlines() if line.strip()]
+    except (OSError, TypeError):
+        return ""
+    return (lines[-1] if lines else "")[:limit]
+
+
+def _standup_failure(sage_bin, log_path, proc, started, budget):
+    """A DISTINCT reason per failure mode: not-a-file / exited rc=N / no answer in Ns.
+
+    Each arm carries its witness (the path, or the child's last log line). The timeout arm also
+    carries the elapsed, the effective budget, `os.cpu_count()` and `os.getloadavg()` at the
+    moment of failure — the three fields that turn "saturation" from an inference into a number
+    on the next red.
+    """
+    if not sage_bin or not os.path.isfile(sage_bin):
+        return f"not a file: {sage_bin}"
+    if proc is not None and proc.poll() is not None:
+        return f"exited rc={proc.returncode}: {_last_log_line(log_path) or '(no log output)'}"
+    elapsed = time.time() - started
+    try:
+        load = tuple(round(value, 2) for value in os.getloadavg())
+    except (AttributeError, OSError):  # getloadavg is Unix-only
+        load = None
+    return (f"no answer in {elapsed:.1f}s (budget {budget:g}s, nproc={os.cpu_count()}, "
+            f"loadavg={load}): {_last_log_line(log_path) or '(no log output)'}")
+
+
+def _captured_tail(log_path, lines=5):
+    """The last few non-empty lines of a child capture — printed on a failed stand-up."""
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as handle:
+            rows = [line.rstrip() for line in handle.read().splitlines() if line.strip()]
+    except (OSError, TypeError):
+        return "(capture unreadable)"
+    return "\n".join(rows[-lines:]) if rows else "(no output captured)"
+
+
+def _run_attempts(attempt_fn, attempts=3):
+    """Drive the step-1 attempts, stopping at the first success.
+
+    `attempt_fn(index)` returns `(ok, outcome, reason)`. A failed attempt's reason is recorded; a
+    non-None `outcome` from a failed attempt is still returned so a bad board read is diagnosed
+    specifically instead of collapsing into "could not stand up". Returns
+    `(ok, last_outcome, failures)`.
+
+    RE-PRIME, CONCRETELY. Each call must be a FRESH stand-up: `_start_primed_node` picks four new
+    free ports, writes a new sentinel, launches a NEW `sage-gui serve` process (new pid) and opens
+    a NEW capture file; the caller stops the previous attempt's process group first. Re-polling
+    the child an earlier attempt started is NOT a retry — the (b) control in `--self-test` fails
+    if attempt 3 is served by an earlier child.
+    """
+    failures = []
+    last_outcome = None
+    for index in range(attempts):
+        ok, outcome, reason = attempt_fn(index)
+        if outcome is not None:
+            last_outcome = outcome
+        if ok:
+            return True, outcome, failures
+        failures.append(f"attempt {index + 1}/{attempts}: {reason or 'unknown failure'}")
+    return False, last_outcome, failures
+
+
+def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
     """Stand up the SHIPPED node (`sage-gui serve`) on freshly-chosen free ports and record Jack's
-    ownership sentinel, mirroring `sage_node::spawn_and_wait`. Returns `(proc, sentinel)` or
-    `(None, None)`.
+    ownership sentinel, mirroring `sage_node::spawn_and_wait`. Returns
+    `(proc, sentinel, reason, capture)`; on failure `proc`/`sentinel` are `None` and `reason` is a
+    DISTINCT, self-explaining sentence (`not a file: …` / `exited rc=N: …` / `no answer in Ns …`)
+    naming the witness.
+
+    The child's stdout+stderr go to a UNIQUE file under `sage_home` (`mkstemp`, one per attempt) —
+    the only witness a crashed or wedged node leaves. `capture` is that path (`None` only when no
+    child was launched); the caller prints its tail on failure.
 
     WHY THE GATE STARTS THE NODE (#218). A `jack` run now STOPS its node on exit (last attacher
     out), and the node's own auto-import (`pending-import.json`) submits only AFTER a **~5s** startup
@@ -445,8 +530,9 @@ def _start_primed_node(sage_bin, sage_home, timeout=40):
     rather than starts) and read the delivered bytes — the path under test (#191). Jack's own START
     path is covered by `ops/sage-url-ownership-gate.sh` CASE C.
     """
+    started = time.time()
     if not sage_bin or not os.path.isfile(sage_bin):
-        return None, None
+        return None, None, _standup_failure(sage_bin, None, None, started, timeout), None
     ports = {name: _free_port("127.0.0.1") for name in ("rest", "tls", "cmt_rpc", "cmt_p2p")}
     rest = f"127.0.0.1:{ports['rest']}"
     # Exactly the isolation env `sage_node::spawn_and_wait` hands the node (#147) — nothing else.
@@ -456,10 +542,17 @@ def _start_primed_node(sage_bin, sage_home, timeout=40):
     env["SAGE_TLS_ADDR"] = f"127.0.0.1:{ports['tls']}"
     env["SAGE_CMT_RPC_ADDR"] = f"tcp://127.0.0.1:{ports['cmt_rpc']}"
     env["SAGE_CMT_P2P_ADDR"] = f"tcp://127.0.0.1:{ports['cmt_p2p']}"
-    proc = subprocess.Popen(  # noqa: S603 - fixed argv; the shipped binary is the caller's artifact
-        [sage_bin, "serve"], env=env, start_new_session=True,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    # One UNIQUE capture per attempt: a fixed name would be truncated by the next attempt, so the
+    # witness for attempt N could vanish before a human reads the red.
+    fd, log_path = tempfile.mkstemp(prefix="sage-gui-", suffix=".log", dir=sage_home)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(  # noqa: S603 - fixed argv; the binary is the caller's artifact
+                [sage_bin, "serve"], env=env, start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,
+            )
+    except OSError as err:
+        return None, None, f"could not start: {err} (capture {log_path})", log_path
     sentinel = {
         "pid": proc.pid,
         "starttime": _proc_starttime(proc.pid),
@@ -470,15 +563,19 @@ def _start_primed_node(sage_bin, sage_home, timeout=40):
     with open(os.path.join(sage_home, os.path.basename(SENTINEL_REL)), "w",
               encoding="utf-8") as handle:
         json.dump(sentinel, handle)
-    deadline = time.time() + timeout
+    deadline = started + timeout
     while time.time() < deadline:
         if proc.poll() is not None:
-            return None, None
+            return None, None, _standup_failure(sage_bin, log_path, proc, started, timeout), \
+                log_path
         if addr_answers(rest):
-            return proc, sentinel
+            return proc, sentinel, "", log_path
         time.sleep(0.2)
+    # Measure BEFORE stopping: the reason reports the window the gate actually waited, and the
+    # child's last line as it stood at the deadline (SIGTERM may add teardown noise).
+    reason = _standup_failure(sage_bin, log_path, proc, started, timeout)
     _stop_proc_group(proc)
-    return None, None
+    return None, None, reason, log_path
 
 
 # The node's own completion marker, written after the auto-import loop finishes:
@@ -556,15 +653,22 @@ def e2e(jack_bin, sage_bin, timeout_s):
         # ---- STEP 1 — a board read THROUGH Jack's own node --------------------------------------
         # #218: `jack` STOPS its node on last detach, and the node's own autoImport submits only
         # after a ~5s startup delay — so a jack-started node lives too briefly for its OWN seed to
-        # land (see `_start_primed_node`). The gate stands the SHIPPED node up once, waits for the
-        # seed to land, then lets `jack` ATTACH to that live node and read it — the delivered-bytes
-        # path under test (#191). Re-primed on each attempt because a completed import removes
-        # `pending-import.json`, so a retry must re-seed before it re-primes.
+        # land (see `_start_primed_node`). The gate stands the SHIPPED node up, waits for the seed
+        # to land, then lets `jack` ATTACH to that live node and read it — the delivered-bytes path
+        # under test (#191). Up to three attempts, each a FRESH child; re-primed per attempt
+        # because a completed import removes `pending-import.json`, so a retry must re-seed before
+        # it re-primes.
         env = env_for(cfg)
-        result = None
-        sentinel = None
         import_marker = os.path.join(sage_home, "import-done.txt")
-        for attempt in range(3):
+
+        def attempt(index):
+            """One attempt: re-seed, then stand up a FRESH child and read the board.
+
+            RE-PRIME means a fresh install/launch, not another poll: the marker is rotated, the
+            seed rewritten, and `_start_primed_node` chooses new free ports, writes a new sentinel,
+            launches a NEW process (new pid) and opens a NEW capture file. The previous attempt's
+            process group is stopped (below, or in the failure branch) before the next call.
+            """
             # Rotate the completion marker WITH the seed. `autoImport` removes only
             # `pending-import.json`, so a marker left by an earlier attempt would otherwise
             # satisfy the wait below instantly and this retry would read a board its fresh node
@@ -574,42 +678,61 @@ def e2e(jack_bin, sage_bin, timeout_s):
             except FileNotFoundError:
                 pass
             seed_task()
-            prime, _primed = _start_primed_node(sage_bin, sage_home)
+            prime, _primed, standup_why, capture = _start_primed_node(sage_bin, sage_home)
             if prime is None:
+                # RETRY the stand-up exactly like the seed step: an intermittent slow start
+                # (job 64589) must not fail the gate on its first miss. The reason is distinct
+                # per failure mode, and the child's capture is the witness DEVNULL used to throw
+                # away.
                 report.append(
-                    "[step1] could not stand up the shipped node (no `sage-gui`, or it never "
-                    "answered) — the E2E cannot run; refusing to pass"
+                    f"[step1] stand-up attempt {index + 1}/3 failed: {standup_why}"
                 )
-                return False, report
+                if capture:
+                    report.append(
+                        f"[step1] child capture {capture} (tail): {_captured_tail(capture)}")
+                _stop_node(cfg)
+                return False, None, standup_why
             try:
                 landed, why = _await_import(sage_home)
                 if not landed:
                     report.append(
-                        f"[step1] the seed did not land (attempt {attempt + 1}/3): {why} — the "
+                        f"[step1] the seed did not land (attempt {index + 1}/3): {why} — the "
                         "E2E cannot run; refusing to pass"
                     )
-                    continue
+                    return False, None, f"the seed did not land: {why}"
                 try:
                     result, sentinel = _run_jack_observing(
                         jack_bin, "sage_backlog", env, cfg, timeout=timeout_s
                     )
                 except (RuntimeError, subprocess.TimeoutExpired) as err:
                     report.append(f"[step1] board read error: {err}")
-                    result = None
-                    continue
+                    return False, None, f"board read error: {err}"
                 if result.get("status") == "ok" and marker in json.dumps(result.get("data")):
-                    break
+                    return True, (result, sentinel), None
+                report.append(
+                    f"[step1] attempt {index + 1}/3 read the board but did not carry the seed "
+                    f"(status={result.get('status')!r})")
+                return False, (result, sentinel), "the board did not carry the seeded task"
             finally:
                 # `jack` stops the node it attached to on exit; this covers a run that did not, and
                 # frees the four ports so the next attempt (or step 5) can bind them.
                 _stop_proc_group(prime)
                 _stop_node(cfg)
-        if result is None:
+
+        ok, outcome, failures = _run_attempts(attempt, attempts=3)
+        result, sentinel = outcome if outcome is not None else (None, None)
+        if not ok and result is None:
             report.append(
-                "[step1] Jack's own node never answered (no `sage-gui`, or the node did not come "
-                "up) — the E2E cannot run; refusing to pass"
+                "[step1] no attempt produced the seeded board in 3 tries — the E2E cannot run; "
+                "refusing to pass"
             )
+            report.extend(f"[step1]   {failure}" for failure in failures)
             return False, report
+        if not ok:
+            report.append(
+                "[step1] no attempt produced a clean board read; the last result is reported "
+                "against below for the specific violation"
+            )
         report.append(
             f"[step1/4] board read back THROUGH Jack's own node: "
             f"delivered content = {json.dumps(delivered_content(result))[:200]}"
@@ -778,11 +901,153 @@ def _self_test():
         holds("seed: an absent marker times out (not 'landed')",
               not landed and "never appeared" in why)
 
+    # ---- the stand-up reason must be DISTINCT per failure mode -------------------------------
+    # Job 64589 red with one sentence that could have meant "absent", "exited" or "too slow",
+    # because the child's stdout/stderr went to DEVNULL. Each arm now names its own witness, and
+    # the third assertion — that the messages DIFFER — is the one that would have made 64589
+    # self-explaining, so it lives here, not only in the unit test.
+    with tempfile.TemporaryDirectory(prefix="kanban-e2e-standup-") as home:
+        log_path = os.path.join(home, "sage-serve.log")
+        missing = _standup_failure(os.path.join(home, "absent-sage-gui"), log_path, None,
+                                   time.time(), _STANDUP_BUDGET_S)
+        holds("stand-up: not-a-file names the path",
+              "not a file:" in missing and "absent-sage-gui" in missing)
+
+        with open(log_path, "w", encoding="utf-8") as handle:
+            handle.write("boot: listening\nbind: address already in use\n")
+
+        class _Exited:  # the only surface `_standup_failure` reads off a Popen
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+        exited = _standup_failure(sys.executable, log_path, _Exited(), time.time(),
+                                  _STANDUP_BUDGET_S)
+        holds("stand-up: exits-1 names rc=1 and the child's own line",
+              "rc=1" in exited and "address already in use" in exited)
+
+        slow = _standup_failure(sys.executable, log_path, None,
+                                time.time() - _STANDUP_BUDGET_S, _STANDUP_BUDGET_S)
+        holds("stand-up: timeout names elapsed, budget, nproc and loadavg",
+              "no answer in 40.0s" in slow and f"budget {_STANDUP_BUDGET_S}s" in slow
+              and "nproc=" in slow and "loadavg=" in slow)
+        holds("stand-up: the three reasons DIFFER (the 64589 assertion)",
+              len({missing, exited, slow}) == 3)
+
+    # ---- the RETRY control: live stubs, not another poll of the same child ----------------------
+    # The reason cases above prove the messages distinguish. They cannot prove the 3-attempt retry
+    # does anything: a loop that re-polls a dead child passes them all. These stubs drive the
+    # SHIPPED `_start_primed_node` / `_run_attempts` with REAL processes, and (b) is GREEN only if
+    # attempt 3 launched its own child (new pid, new ports, new capture file).
+    def stub(path, body):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("#!/usr/bin/env python3\n" + body)
+        os.chmod(path, 0o755)
+        return path
+
+    def standup_home(root, name):
+        path = os.path.join(root, name, "sage")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    with tempfile.TemporaryDirectory(prefix="kanban-e2e-standup-live-") as root:
+        missing = os.path.join(root, "absent-sage-gui")
+        _p, _s, why_missing, cap_missing = _start_primed_node(
+            missing, standup_home(root, "missing"), timeout=0.2)
+        holds("stand-up live: a not-a-file binary names the path, no capture",
+              why_missing.startswith("not a file:") and missing in why_missing
+              and cap_missing is None)
+
+        exit_stub = stub(os.path.join(root, "sage-gui-exit1"), (
+            "import sys\n"
+            "print('stub: the node refused to start', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        ))
+        _p, _s, why_exit, cap_exit = _start_primed_node(
+            exit_stub, standup_home(root, "exit"), timeout=5.0)
+        holds("stand-up live: an exit-1 child reports rc=1 AND its own stderr line",
+              "rc=1" in why_exit and "the node refused to start" in why_exit)
+        holds("stand-up live: the capture is a unique file under SAGE_HOME",
+              bool(cap_exit)
+              and os.path.dirname(os.path.abspath(cap_exit))
+              == os.path.abspath(standup_home(root, "exit")))
+        holds("stand-up live: the not-a-file and exit-1 messages DIFFER",
+              why_missing != why_exit)
+
+        # (a) never answers -> RED, timeout reason, elapsed + nproc/loadavg on the message.
+        hang = stub(os.path.join(root, "sage-gui-hang"), "import time\ntime.sleep(60)\n")
+        _p, _s, why_hang, cap_hang = _start_primed_node(
+            hang, standup_home(root, "hang"), timeout=0.6)
+        holds("retry (a): a never-answering child is RED with the timeout reason",
+              _p is None
+              and re.search(r"no answer in \d+\.\d+s \(budget 0\.6s, nproc=", why_hang)
+              is not None
+              and f"nproc={os.cpu_count()}" in why_hang and "loadavg=" in why_hang)
+
+        # (b) fails on attempts 1 and 2, answers on attempt 3 -> GREEN. The counter file lives in
+        # SAGE_HOME and is bumped by each LAUNCH, so a retry that re-polls an existing child never
+        # reaches 3 and this is RED.
+        retry_stub = stub(os.path.join(root, "sage-gui-retry"), (
+            "import os, socket, sys, time\n"
+            "home = os.environ['SAGE_HOME']\n"
+            "counter = os.path.join(home, 'stub-attempts')\n"
+            "n = (int(open(counter).read()) + 1) if os.path.exists(counter) else 1\n"
+            "open(counter, 'w').write(str(n))\n"
+            "if n < 3:\n"
+            "    print('stub: attempt %d of 3 not ready' % n, file=sys.stderr)\n"
+            "    sys.exit(3)\n"
+            "host, _, port = os.environ['REST_ADDR'].rpartition(':')\n"
+            "sock = socket.socket()\n"
+            "sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            "sock.bind((host, int(port)))\n"
+            "sock.listen(1)\n"
+            "time.sleep(60)\n"
+        ))
+        retry_home = standup_home(root, "retry")
+        launched, captures = [], []
+
+        def retry_attempt(_index):
+            proc, sentinel, reason, capture = _start_primed_node(
+                retry_stub, retry_home, timeout=5.0)
+            if capture:
+                captures.append(capture)
+            try:
+                with open(os.path.join(retry_home, "jack-node.json"), encoding="utf-8") as fh:
+                    launched.append(json.load(fh)["pid"])
+            except (OSError, KeyError, json.JSONDecodeError):
+                launched.append(None)
+            if proc is None:
+                return False, None, reason
+            return True, (proc, sentinel), None
+
+        ok_retry, outcome_retry, retry_failures = _run_attempts(retry_attempt, attempts=3)
+        try:
+            holds("retry (b): a child failing twice then answering is GREEN on attempt 3",
+                  ok_retry and len(retry_failures) == 2 and outcome_retry is not None)
+            holds("retry (b): each attempt launched a FRESH child (3 distinct pids)",
+                  len(launched) == 3 and None not in launched
+                  and len(set(launched)) == 3)
+            holds("retry (b): each attempt has its own capture file",
+                  len(captures) == 3 and len(set(captures)) == 3
+                  and all(os.path.dirname(os.path.abspath(path))
+                          == os.path.abspath(retry_home) for path in captures))
+            holds("retry (b): attempt 3's own child is the one that answered",
+                  outcome_retry is not None and outcome_retry[1]["pid"] == launched[2])
+            with open(os.path.join(retry_home, "stub-attempts"), encoding="utf-8") as handle:
+                seen = int(handle.read())
+            holds("retry (b): the stub ran exactly 3 times (no re-poll of a dead child)",
+                  seen == 3)
+        finally:
+            if outcome_retry is not None:
+                _stop_proc_group(outcome_retry[0])
+
     if failed:
         print("[self-test] FAIL: a branch did not go RED/GREEN as required")
         return 1
     print("[self-test] PASS: step4 (delivery/store/ownership) and step5 (foreign refusal) both go "
-          "RED on a lie; the #191 mirror matches the shipped source; no port is hardcoded")
+          "RED on a lie; the #191 mirror matches the shipped source; no port is hardcoded; the "
+          "stand-up reasons DIFFER and attempt 3 of a failing child is a FRESH launch")
     return 0
 
 
