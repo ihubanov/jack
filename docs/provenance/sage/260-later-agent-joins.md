@@ -40,6 +40,17 @@ with an unknown id and gets an EMPTY board, while the known id gets its task.
 | 2026-10-20 | **§5.2 later session joins (MEASURED)** (#260): a second session on the same config home reaches the brain the first started, with no setup re-run — one node pid, both sessions recorded as attachers, the same `X-Agent-Id` (the id derived from the single shared key), the same task on the board, no second key, and a one-line join notice. | CI job `test` at the MR head sha runs `sage_later_agent::later_session_joins_the_same_identity_and_board_without_setup_rerun`; its negative control `sage_later_agent::stand_in_node_keys_the_board_on_the_agent_header` proves the stand-in keys the board on `X-Agent-Id`. Scratch data root and dynamically selected ports — never the host node. | `docs/spec/sage/sage-setup.md` §3, §5 | `crates/jack-cli/tests/sage_later_agent.rs` |
 | 2026-10-20 | **§5.4 distinct per-agent identities — DECLARED-CONTRADICTED, not implemented** (#262): the spec's "each agent's key path differs" is in direct tension with the operator's #238 "one key per user". The architect ruled it declared-contradicted; this slice asserts the OPPOSITE property (one shared identity, later session joins) and deliberately mints no per-agent keys. | Ruling on #262; no test claims key-path distinctness. The single key is asserted explicitly in the row above. | `docs/spec/sage/sage-setup.md` §3.1, §5.4 | — |
 
+**2026-10-21 — instrument red, cause not yet established.** `feature-live-transport` failed
+`later_session_joins_the_same_identity_and_board_without_setup_rerun` at job 64018 (pipeline 5337)
+and job 64779 (pipeline 5367); 2/2 runs where the test executed (the 5354 occurrence was skipped,
+not green). Signature: session A reads the board and exits 0, session B joins (`SAGE: joined the
+running brain as agent …`) and its `sage_backlog` gets a response with no header terminator —
+`read_to_end` returned an empty/truncated body. `sage_node.rs` spawns the node with
+`Stdio::null()`, so a server-side exception in the stand-in is invisible; this diagnosis branch
+appends `NOREQ`/`EXC` rows beside the request record and prints that log plus the recorded
+requests in the assertion message. No product behaviour is changed, and the row above is not
+evidence of a green until a run of this instrument actually greens.
+
 **Non-coverage (declared, not claimed).**
 
 - **§4 steps 3–4** (B moves the task to done; A can tell it did) are not driven: the shipped CLI has

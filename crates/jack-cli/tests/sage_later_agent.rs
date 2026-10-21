@@ -82,6 +82,17 @@ def wait_release():
     while not os.path.exists(release_path) and time.time() < deadline:
         time.sleep(0.02)
 
+def log_err(msg):
+    # The node's stderr is Stdio::null() in sage_node.rs, so an exception here is INVISIBLE to
+    # the test and the response reads as a zero-byte close ("no header terminator"). Persist the
+    # server-side reason beside the request record instead; the test prints it on failure.
+    try:
+        if record_path:
+            with open(record_path + ".err", "a") as f:
+                f.write(msg.rstrip() + "\n")
+    except Exception:
+        pass
+
 def handle(c):
     try:
         c.settimeout(10)
@@ -99,6 +110,9 @@ def handle(c):
         # connection as an id-less request made the shared-identity assertion read `<none>` on
         # correct product behaviour.
         if len(request_line) < 2 or not request_line[0]:
+            # Expected for a bare liveness probe; logged (not recorded as a request) so a
+            # zero-byte close can be told apart from an exception below.
+            log_err("NOREQ %r" % (head[:200],))
             return
         method, path = request_line[0], request_line[1]
         headers = {}
@@ -131,7 +145,10 @@ def handle(c):
                 + str(len(resp)) + "\r\nConnection: close\r\n\r\n")
         c.sendall(head.encode() + resp)
     except Exception:
-        pass
+        # Any exception here closes the socket before a header is written, which the client can
+        # only report as "malformed response: no header terminator". Keep the reason.
+        import traceback as _tb
+        log_err("EXC " + _tb.format_exc())
     finally:
         try:
             c.close()
@@ -310,6 +327,14 @@ fn recorded_requests(path: &Path) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The stand-in's own failure log (`<record>.err`): `NOREQ` rows for connections that carried no
+/// parseable request line, `EXC` rows for server-side exceptions. The node's stderr is
+/// `Stdio::null()` in `sage_node.rs`, so without this a zero-byte close ("no header terminator")
+/// reaches the test with its cause erased.
+fn node_log(io: &NodeIo) -> String {
+    std::fs::read_to_string(format!("{}.err", io.record.display())).unwrap_or_default()
+}
+
 fn response_body(response: &str) -> String {
     let (_, body) = response.split_once("\r\n\r\n").unwrap_or(("", ""));
     body.to_string()
@@ -468,9 +493,12 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     assert_eq!(
         out_a.status.code(),
         Some(0),
-        "the board probe must stay honest against a live node; stdout:\n{}\nstderr:\n{}",
+        "the board probe must stay honest against a live node; stdout:\n{}\nstderr:\n{}\n\
+         recorded requests:\n{:?}\nnode log:\n{}",
         stdout_of(&out_a),
-        stderr_of(&out_a)
+        stderr_of(&out_a),
+        recorded_requests(&io.record),
+        node_log(&io)
     );
     assert!(
         stdout_of(&out_a).contains(TASK),
@@ -482,9 +510,12 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     assert_eq!(
         out_b.status.code(),
         Some(0),
-        "the later session must complete; stdout:\n{}\nstderr:\n{}",
+        "the later session must complete; stdout:\n{}\nstderr:\n{}\n\
+         recorded requests:\n{:?}\nnode log:\n{}",
         stdout_of(&out_b),
-        stderr_of(&out_b)
+        stderr_of(&out_b),
+        recorded_requests(&io.record),
+        node_log(&io)
     );
     assert!(
         stdout_of(&out_b).contains(TASK),
