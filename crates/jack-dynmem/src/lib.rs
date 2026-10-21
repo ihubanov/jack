@@ -90,11 +90,10 @@ pub use thread::{
 };
 pub use thread_judge::{
     did_report_back, head_check, live_judge_transport, live_judge_transport_with,
-    live_thread_judge, live_thread_judge_with, objective_from_verdict, pin_check, report_back_check,
-    report_back_from_verdict, reportback_enabled,
-    reportback_enabled_from, retire_check, retired_from_verdicts, switch_check, topic_key,
-    HttpThreadJudge, JudgeTransport, NoTransport, JUDGE_BAR, PIN_TIMEOUT_MS,
-    REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
+    live_thread_judge, live_thread_judge_with, objective_from_verdict, pin_check,
+    report_back_check, report_back_from_verdict, reportback_enabled, reportback_enabled_from,
+    retire_check, retired_from_verdicts, switch_check, topic_key, HttpThreadJudge, JudgeTransport,
+    NoTransport, JUDGE_BAR, PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
 };
 pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
 pub use virtualize::{

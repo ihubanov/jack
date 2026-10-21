@@ -76,8 +76,7 @@ pub fn resolve_child_ref(manifest: &JudgeManifest) -> Option<String> {
             .filter(|value| !value.is_empty() && *value != OFFLINE_REF_SENTINEL)
             .map(str::to_string)
     };
-    usable(manifest.pinned_ref.as_ref())
-        .or_else(|| usable(manifest.fallback_ref.as_ref()))
+    usable(manifest.pinned_ref.as_ref()).or_else(|| usable(manifest.fallback_ref.as_ref()))
 }
 
 /// The **paths** provisioning supplies for the library child (#224). Behaviour is never here: the
@@ -363,7 +362,10 @@ fn request_value(
     params.insert("context".to_string(), context.clone());
     params.insert("checks".to_string(), Value::Object(check_map));
     if let Some(effort) = effort {
-        params.insert("effort".to_string(), Value::String(effort.as_str().to_string()));
+        params.insert(
+            "effort".to_string(),
+            Value::String(effort.as_str().to_string()),
+        );
     }
     let mut request = Map::new();
     request.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
@@ -412,7 +414,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"pin\":{\"p_yes\":0.9},\"switch\":{\"p_yes\":0.1}}}}"
 done"#
-        .replace("__SPAWNS__", &spawn_log.display().to_string());
+            .replace("__SPAWNS__", &spawn_log.display().to_string());
         child_script(dir, &body)
     }
 
@@ -441,7 +443,10 @@ done"#
     fn checks() -> BTreeMap<String, YesNoCheck> {
         let mut checks = BTreeMap::new();
         checks.insert("pin".to_string(), YesNoCheck::new("pin?", "yes", "no"));
-        checks.insert("switch".to_string(), YesNoCheck::new("switch?", "yes", "no"));
+        checks.insert(
+            "switch".to_string(),
+            YesNoCheck::new("switch?", "yes", "no"),
+        );
         checks
     }
 
@@ -462,7 +467,11 @@ done"#
         let again = transport.judge(&json!({"turn": "again"}), &checks(), None, 5_000);
         assert!(again.is_some());
         let spawns = std::fs::read_to_string(&spawn_log).unwrap();
-        assert_eq!(spawns.lines().count(), 1, "one child per transport, kept warm");
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "one child per transport, kept warm"
+        );
 
         // The managed config carries the session's model and the provisioned ref — never env-only.
         let managed = std::fs::read_to_string(dir.join("managed.json")).unwrap();
@@ -497,7 +506,10 @@ done"#
     #[test]
     fn malformed_and_error_replies_are_fail_open() {
         let dir = temp_dir("malformed");
-        let child = child_script(&dir, "while IFS= read -r line; do /bin/echo 'not-json'; done");
+        let child = child_script(
+            &dir,
+            "while IFS= read -r line; do /bin/echo 'not-json'; done",
+        );
         let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
         let verdict = transport.judge(&json!({}), &checks(), None, 5_000);
         assert!(verdict.is_none());
@@ -557,7 +569,10 @@ done"#,
     #[test]
     fn the_managed_config_never_hardcodes_a_model() {
         let body = managed_config_value(None, Some("v1"));
-        assert!(body.get("model").is_none(), "no model name is invented: {body}");
+        assert!(
+            body.get("model").is_none(),
+            "no model name is invented: {body}"
+        );
         assert_eq!(body["ref"], "v1");
         let body = managed_config_value(Some("session-main"), None);
         assert_eq!(body["model"], "session-main");
@@ -568,7 +583,10 @@ done"#,
     fn a_stale_managed_model_is_removed_when_jack_has_none() {
         let dir = temp_dir("stale-model");
         std::fs::write(dir.join("managed.json"), r#"{"model":"stale","other":1}"#).unwrap();
-        let child = child_script(&dir, "while IFS= read -r line; do /bin/echo 'not-json'; done");
+        let child = child_script(
+            &dir,
+            "while IFS= read -r line; do /bin/echo 'not-json'; done",
+        );
         let cfg = JudgeConfig {
             model: None,
             ..cfg()
@@ -578,7 +596,10 @@ done"#,
         assert!(verdict.is_none());
         let managed = std::fs::read_to_string(dir.join("managed.json")).unwrap();
         let managed: Value = serde_json::from_str(&managed).unwrap();
-        assert!(managed.get("model").is_none(), "child default applies: {managed}");
+        assert!(
+            managed.get("model").is_none(),
+            "child default applies: {managed}"
+        );
         assert_eq!(managed["other"], 1, "provisioning's other fields survive");
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
