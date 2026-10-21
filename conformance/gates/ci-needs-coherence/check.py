@@ -23,11 +23,14 @@ THE INVARIANT, mechanically: for every non-optional `needs: N` of a job J, eithe
   * `needs: [{job: N, optional: true}]` (J accepts N's absence), or
   * every rule in J's `rules:` that CREATES J (`when: never` rules delete it) also appears in N's
     `rules:` — J's scope is a SUBSET of N's, so there is no pipeline that creates J without N, or
-  * N's `rules:` end in an unconditional catch-all, so N's creation set is universal.
+  * a rule in N's `rules:` is UNCONDITIONAL — no `if:`/`changes:`, and any `exists:` it names
+    resolves in this tree — so N's creation set is universal:
+    `- when: always`, or `- exists: ["Cargo.toml"]` where Cargo.toml is present on every commit.
 
 The subset test over rule items is SUFFICIENT but not NECESSARY: a trailing `- when: always` is a
-single item textually unlike anything in J's list, yet it makes N universal. A check that stops at
-the subset test reds a correct graph (measured: the trailing-catch-all shape, 2026-10-21).
+single item textually unlike anything in J's list, yet it makes N universal; so is an `exists:`
+rule naming a path the tree always has. A check that stops at the subset test reds a correct graph
+(measured: the trailing-catch-all shape and the `.cargo-job` `exists:` shape, 2026-10-21).
 
 That last clause is why this is not satisfied by "they look similar": `install-smoke` COPIED
 build's `changes:` list and then drifted (it added `ops/install-smoke-bootstrap.sh`), so a commit
@@ -239,7 +242,7 @@ class CiFile:
             if not (tail.startswith("[") and tail.endswith("]")):
                 self.errors.append(f"{job}: `needs:` shape this gate cannot read: {tail!r}")
                 return out
-            for part in re.findall(r"\{[^}]*\}|[^,]+", tail[1:-1]):
+            for part in _split_flow_list(tail[1:-1]):
                 part = part.strip()
                 if not part:
                     continue
@@ -254,6 +257,29 @@ class CiFile:
         return out
 
 
+def _split_flow_list(inner):
+    """Split a YAML flow sequence at top-level commas (`{job: X, optional: true}` is one entry).
+
+    The obvious `re.findall(r"\\{[^}]*\\}|[^,]+", ...)` mis-parses `[a, {job: b, optional: true}]`:
+    the space before `{` is eaten by `[^,]+`, so the brace never opens at its own start and the
+    entry splits into `{job: b` / `optional: true}` — a spurious MISSING job named
+    `optional: true}`. Optional needs must be recognised in ANY position.
+    """
+    parts, cur, depth = [], [], 0
+    for ch in inner:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur).strip())
+    return [p for p in parts if p]
+
+
 def _creates(rule):
     """A rule creates the job unless it says `when: never` (which deletes it)."""
     return re.search(r"\bwhen:\s*never\b", rule) is None
@@ -264,23 +290,60 @@ def _conditional(rule):
     return re.search(r"\b(if|changes|exists):", rule) is not None
 
 
-def _creates_everywhere(rules):
-    """True when this rule list creates the job on EVERY pipeline (a trailing catch-all).
+def _exists_paths(rule):
+    """The `exists:` paths a rule names, or None when it names none."""
+    m = re.search(r"\bexists:\s*(\[[^\]]*\]|\S+)", rule)
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    return [p.strip().strip("\"'") for p in raw.split(",") if p.strip()]
+
+
+def _exists_holds(paths, root):
+    """GitLab resolves `exists:` against the COMMIT; a local run can only look at the tree.
+
+    With no root we cannot prove the path is there, so the rule is not treated as universal —
+    the safe direction: an unprovable universality must not whitelist a needs edge.
+    """
+    if root is None or not paths:
+        return False
+    return all(any(True for _ in Path(root).glob(p)) for p in paths)
+
+
+def _universal(rule, root):
+    """True when this ONE rule matches every pipeline (first-match-wins decides the list)."""
+    if re.search(r"\b(if|changes):", rule):
+        return False                        # a branch/diff condition we cannot evaluate
+    paths = _exists_paths(rule)
+    if paths is None:
+        return True                         # bare `when: ...` — matches everything
+    return _exists_holds(paths, root)
+
+
+def _creates_everywhere(rules, root=None):
+    """True when this rule list creates the job on EVERY pipeline.
 
     A subset test over rule ITEMS cannot see this: `- when: always` is one item that is not
-    textually equal to anything in the dependent's list, yet it makes the creation set universal.
+    textually equal to anything in the dependent's list, yet it makes the creation set universal;
+    so does `- exists: ["Cargo.toml"]` when the tree always has that file (the `.cargo-job` shape).
     The test has to be sufficient-only for the safe direction, or it reds a correct graph.
-    An earlier conditional `when: never` carves pipelines back out, so a catch-all behind one is
-    NOT universal.
+
+    First-match-wins: a DELETING rule reached before the universal one carves pipelines out and
+    the list is not universal (a `when: never` behind a catch-all is unreachable and harmless).
     """
     if not rules:
         return False
-    if any(_conditional(r) and not _creates(r) for r in rules):
-        return False
-    return _creates(rules[-1]) and not _conditional(rules[-1])
+    for r in rules:
+        if not _creates(r):
+            return False                    # deletes on some pipelines before any universal match
+        if _universal(r, root):
+            return True
+    return False
 
 
-def judge(text, label="ci"):
+def judge(text, label="ci", root=None):
     """Returns (ok, lines). ok is False on any violation, unreadable shape, or a vacuous run."""
     ci = CiFile(text)
     out, bad = [], 0
@@ -311,10 +374,10 @@ def judge(text, label="ci"):
                 bad += 1
                 continue
             needed = ci.rules[name]
-            if _creates_everywhere(needed):
+            if _creates_everywhere(needed, root):
                 out.append(
-                    f"  ok          {job} needs {name} (catch-all — {name} is created on every "
-                    f"pipeline the trailing rule can reach)"
+                    f"  ok          {job} needs {name} (universal — {name} is created on every "
+                    f"pipeline: an unconditional rule reaches every creation set)"
                 )
                 continue
             # A `when: never` rule DELETES the job; it can never be the rule that creates it here,
@@ -327,7 +390,7 @@ def judge(text, label="ci"):
             # That hazard is only PROVABLE when the dependent itself is created everywhere; a
             # dependent scoped to `if: $CI_COMMIT_TAG` cannot be created on the deleted pipeline
             # either, and demanding it copy a deletion rule it can never reach would be a false RED.
-            if not extra and _creates_everywhere(mine):
+            if not extra and _creates_everywhere(mine, root):
                 extra = [r for r in needed if _conditional(r) and not _creates(r) and r not in mine]
             if extra:
                 out.append(
@@ -518,17 +581,55 @@ e2e:
   needs: [build]
   script: [y]
 """),
+    # --- creation universal through `exists:` (the .cargo-job shape) ----------------------
+    ("q: an optional need AFTER a plain one still parses (`[a, {job: b, optional: true}]`)", True, """
+sage-node:
+  script: [z]
+fmt-clippy:
+  rules:
+    - exists: ["Cargo.toml"]
+  script: [x]
+build:
+  rules:
+    - changes: ["crates/**/*"]
+  needs: [sage-node, {job: fmt-clippy, optional: true}]
+  script: [y]
+"""),
+    ("r: needed job is universal through an `exists:` path the tree always has", True, """
+fmt-clippy:
+  rules:
+    - exists: ["Cargo.toml"]
+  script: [x]
+build:
+  rules:
+    - changes: ["crates/**/*"]
+  needs: [fmt-clippy]
+  script: [y]
+"""),
+    ("s: same shape, but the `exists:` path is absent — the rule is NOT universal", False, """
+fmt-clippy:
+  rules:
+    - exists: ["no-such-file.toml"]
+  script: [x]
+build:
+  rules:
+    - changes: ["crates/**/*"]
+  needs: [fmt-clippy]
+  script: [y]
+"""),
 ]
 
 
 def self_test():
     fails = 0
-    for label, want_ok, text in CASES:
-        got_ok, _ = judge(text, label="synthetic")
-        mark = "ok  " if got_ok == want_ok else "BAD "
-        if got_ok != want_ok:
-            fails += 1
-        print(f"  {mark}{label}: want {'PASS' if want_ok else 'FAIL'}, got {'PASS' if got_ok else 'FAIL'}")
+    with tempfile.TemporaryDirectory() as td:          # a tree with Cargo.toml at its root
+        (Path(td) / "Cargo.toml").write_text("[workspace]\n")
+        for label, want_ok, text in CASES:
+            got_ok, _ = judge(text, label="synthetic", root=td)
+            mark = "ok  " if got_ok == want_ok else "BAD "
+            if got_ok != want_ok:
+                fails += 1
+            print(f"  {mark}{label}: want {'PASS' if want_ok else 'FAIL'}, got {'PASS' if got_ok else 'FAIL'}")
     if fails:
         print(f"needs-coherence --self-test: FAILED ({fails} case(s))", file=sys.stderr)
         return 1
@@ -553,7 +654,7 @@ def main(argv):
         print(f"needs-coherence: FAIL — {ci} is missing or unreadable; a missing CI file must "
               f"never read as 'nothing incoherent'", file=sys.stderr)
         return 1
-    ok, lines = judge(path.read_text(), label=ci)
+    ok, lines = judge(path.read_text(), label=ci, root=root)
     for l in lines:
         print(l, file=(sys.stdout if ok else sys.stderr))
     sys.stdout.flush()
