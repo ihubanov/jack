@@ -433,6 +433,12 @@ def _stop_proc_group(proc):
 # measured against. Retry is the fix for an intermittent slow start, not a longer window.
 _STANDUP_BUDGET_S = 40
 
+# The ANSWERING attempt of a retry gets a WIDER window than the 5 s arm this file keeps for a
+# never-answering child (case (a) in `--self-test`): under a saturated runner the child can take
+# seconds to start, and killing the attempt that was about to answer turns a correct retry path
+# into a MISMATCH (job 66259, 2026-10-21). Still bounded, and only the failure path pays it.
+_ANSWER_BUDGET_S = 30.0
+
 
 def _last_log_line(path, limit=400):
     """The child's own last non-empty log line — the witness a failed stand-up reports.
@@ -877,11 +883,16 @@ def _self_test():
     # `autoImport` writes `Imported <ok>/<total>` even when every submission failed, and the
     # marker is not rotated. A bare existence check therefore reports a seed that never landed as
     # landed — the empty-vs-broken confusion (#191/#193). Watched here in both directions.
-    def holds(label, ok):
+    def holds(label, ok, why=""):
+        """A self-test must fail LEGIBLY. On job 66259 (2026-10-21) an unreadable fixture file
+        raised `ValueError: invalid literal for int() with base 10: ''` from inside the harness:
+        the traceback named the line, not the reason, and read as a node defect on an innocent
+        lane. Every assertion that can fail for a FIXTURE reason passes one here."""
         nonlocal failed
         if not ok:
             failed = True
-        print(f"[self-test] {label:54s} -> {'ok' if ok else 'MISMATCH'}")
+        detail = f" ({why})" if (why and not ok) else ""
+        print(f"[self-test] {label:54s} -> {'ok' if ok else 'MISMATCH'}{detail}")
 
     with tempfile.TemporaryDirectory(prefix="kanban-e2e-selftest-") as home:
         marker_path = os.path.join(home, "import-done.txt")
@@ -985,15 +996,62 @@ def _self_test():
               is not None
               and f"nproc={os.cpu_count()}" in why_hang and "loadavg=" in why_hang)
 
+        # The ANSWERING attempt's budget (30 s in `retry_attempt` below) cannot be shown by the
+        # retry fixture itself: on an idle machine that stub answers well inside 5 s, so reverting
+        # 30.0 -> 5.0 leaves the whole suite GREEN (measured on this tree, 2026-10-21 — the
+        # saturation in job 66259 was the trigger, not the code). This pair makes the budget
+        # load-INDEPENDENT: a stub that BINDS 6 s after exec is RED under a 5 s arm and GREEN
+        # under the 30 s one, so reverting either number reds a named row on any machine.
+        slow_stub = stub(os.path.join(root, "sage-gui-slow"), (
+            "import os, socket, time\n"
+            "time.sleep(6)\n"
+            "host, _, port = os.environ['REST_ADDR'].rpartition(':')\n"
+            "sock = socket.socket()\n"
+            "sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+            "sock.bind((host, int(port)))\n"
+            "sock.listen(1)\n"
+            "time.sleep(60)\n"
+        ))
+        _p5, _s5, why_slow5, _c5 = _start_primed_node(
+            slow_stub, standup_home(root, "slow5"), timeout=5.0)
+        holds("budget: a 6 s start is RED under a 5 s arm (the 66259 shape)",
+              _p5 is None
+              and re.search(r"no answer in \d+\.\d+s \(budget 5(?:\.0)?s", why_slow5) is not None,
+              why_slow5)
+        slow_proc, slow_sentinel, why_slow30, _c30 = _start_primed_node(
+            slow_stub, standup_home(root, "slow30"), timeout=_ANSWER_BUDGET_S)
+        try:
+            holds("budget: the same 6 s start is GREEN under the answering budget",
+                  slow_proc is not None and slow_sentinel is not None and why_slow30 == "",
+                  why_slow30)
+        finally:
+            if slow_proc is not None:
+                _stop_proc_group(slow_proc)
+
         # (b) fails on attempts 1 and 2, answers on attempt 3 -> GREEN. The counter file lives in
         # SAGE_HOME and is bumped by each LAUNCH, so a retry that re-polls an existing child never
         # reaches 3 and this is RED.
+        #
+        # THE COUNTER UPDATE IS ATOMIC, and that is a fix, not a style choice (job 66259,
+        # 2026-10-21). It used to be `open(counter,'w').write(...)` — truncate-then-write on the
+        # LIVE file. The trace shows the two HALVES and not the moment between them: attempt 3
+        # missed its stand-up deadline (both retry (b) rows MISMATCHed at 11:43:42), and 22 s
+        # later this harness's own read below died on `int('')` — i.e. the counter file was
+        # ZERO-BYTE, so the truncate had happened and the write had not. Where exactly the kill
+        # landed is not observable from the trace; that the window exists is. Writing a sibling
+        # temp and `os.replace`-ing it closes the window whatever the timing: a reader sees the
+        # old count or the new one, and a blank counter is read as 0 rather than crashing.
         retry_stub = stub(os.path.join(root, "sage-gui-retry"), (
             "import os, socket, sys, time\n"
             "home = os.environ['SAGE_HOME']\n"
             "counter = os.path.join(home, 'stub-attempts')\n"
-            "n = (int(open(counter).read()) + 1) if os.path.exists(counter) else 1\n"
-            "open(counter, 'w').write(str(n))\n"
+            "try:\n"
+            "    n = int(open(counter).read() or 0) + 1\n"
+            "except (OSError, ValueError):\n"
+            "    n = 1\n"
+            "tmp = counter + '.tmp'\n"
+            "open(tmp, 'w').write(str(n))\n"
+            "os.replace(tmp, counter)\n"
             "if n < 3:\n"
             "    print('stub: attempt %d of 3 not ready' % n, file=sys.stderr)\n"
             "    sys.exit(3)\n"
@@ -1008,8 +1066,14 @@ def _self_test():
         launched, captures = [], []
 
         def retry_attempt(_index):
+            # The ANSWERING attempt is not a timeout arm: it must not be adjudicated by the 5 s
+            # budget a never-answering child is entitled to. In job 66259 the stub child existed
+            # and was making progress, yet attempt 3 produced no outcome at all — and the only
+            # path leaving a live, non-exiting child without an answer is the stand-up deadline,
+            # so the group was killed mid-start and a correct retry path read as a MISMATCH. 30 s
+            # is still bounded, and only the failure path pays it.
             proc, sentinel, reason, capture = _start_primed_node(
-                retry_stub, retry_home, timeout=5.0)
+                retry_stub, retry_home, timeout=_ANSWER_BUDGET_S)
             if capture:
                 captures.append(capture)
             try:
@@ -1033,11 +1097,19 @@ def _self_test():
                   and all(os.path.dirname(os.path.abspath(path))
                           == os.path.abspath(retry_home) for path in captures))
             holds("retry (b): attempt 3's own child is the one that answered",
-                  outcome_retry is not None and outcome_retry[1]["pid"] == launched[2])
-            with open(os.path.join(retry_home, "stub-attempts"), encoding="utf-8") as handle:
-                seen = int(handle.read())
+                  outcome_retry is not None and outcome_retry[1]["pid"] == launched[2],
+                  retry_failures[-1] if retry_failures
+                  else "attempt 3 answered, but not by its own fresh child")
+            counter_path = os.path.join(retry_home, "stub-attempts")
+            try:
+                with open(counter_path, encoding="utf-8") as handle:
+                    seen = int(handle.read() or 0)
+            except (OSError, ValueError) as err:
+                seen, counter_why = None, f"unreadable counter {counter_path}: {err}"
+            else:
+                counter_why = f"counter reads {seen}, want 3"
             holds("retry (b): the stub ran exactly 3 times (no re-poll of a dead child)",
-                  seen == 3)
+                  seen == 3, counter_why)
         finally:
             if outcome_retry is not None:
                 _stop_proc_group(outcome_retry[0])
