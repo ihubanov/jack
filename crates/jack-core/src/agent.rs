@@ -1742,7 +1742,9 @@ mod tests {
             .expect("assistant turn recorded");
         assert_eq!(
             assistant.content,
-            vec![ContentBlock::Text { text: "answer".into() }]
+            vec![ContentBlock::Text {
+                text: "answer".into()
+            }]
         );
     }
 

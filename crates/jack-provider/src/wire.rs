@@ -569,12 +569,13 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            thinking,
-            "Simple instruction. Just run the command and reply done.",
+            thinking, "Simple instruction. Just run the command and reply done.",
             "every thinking_delta frame is surfaced, in arrival order"
         );
         assert!(
-            events.iter().any(|event| matches!(event, Event::ToolCallDelta { .. })),
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCallDelta { .. })),
             "the thinking frames did not displace the tool call"
         );
     }
