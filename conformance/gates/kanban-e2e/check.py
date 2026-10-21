@@ -70,6 +70,11 @@ import sys
 import tempfile
 import time
 
+try:  # Unix-only; `_lock_state` reports "unreadable" rather than guessing elsewhere
+    import fcntl
+except ImportError:  # pragma: no cover - the gate only runs on Linux CI
+    fcntl = None
+
 # --- content-block vocabulary: MUST equal `turn.rs`'s `WIRE_BLOCK_TYPES` (#191) ------------------
 # The same list `kanban-node/check.py` mirrors; parsed from the shipped source on every run so a
 # hand-copied constant cannot rot (a comment asserting its own correctness is not a check).
@@ -399,32 +404,133 @@ def _proc_starttime(pid):
         return None
 
 
-def _stop_proc_group(proc):
-    """Stop a node the gate started: SIGTERM its own session/group, then SIGKILL if it lingers. A
-    `sage-gui` manages its own children, so signalling the GROUP (not the lone pid) is what actually
-    frees the four ports."""
-    if proc is None or proc.poll() is not None:
-        return
+def _group_extinct(pgid):
+    """True when the process group has NO members left (`killpg(pgid, 0)` answers ESRCH).
+
+    The DIRECT child exiting is not this signal. A `sage-gui` manages its own children, and a member
+    that outlives the leader keeps the `sage.instance.lock` flock held: the next attempt starts a
+    fresh node on the same SAGE_HOME ~0 ms later and dies `rc=73` on that lock (job 68801). Waiting
+    only on the direct child therefore spends the retry — the one thing that exists for the load
+    case — on a state the stop was supposed to have cleared.
+    """
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except (OSError, ProcessLookupError):
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False  # EPERM/misc: the group may still exist; extinction is not proven
+    return False
+
+
+def _await_group_extinct(pgid, timeout):
+    """Bounded poll for group extinction; SIGKILL the group once at the deadline, then poll again."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _group_extinct(pgid):
+            return True
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _group_extinct(pgid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _stop_proc_group(proc, timeout=8):
+    """Stop a node the gate started: SIGTERM its session/group, SIGKILL it if it lingers, and return
+    only once the GROUP IS EXTINCT. Returns that post-condition (`False` = declared residual: the
+    group outlived both signals, so the caller must not assume its lock was released).
+
+    The pgid used here is `proc.pid`, not `os.getpgid(proc.pid)`. Every caller stops a child started
+    with `start_new_session=True`, which makes it a session and group leader, so `pgid == sid ==
+    pid`. Resolving the pgid lazily is what broke the leader-exited case: once the leader is reaped
+    its pid no longer resolves, yet the kernel keeps the pgid valid for its surviving members — so
+    they were unreachable and this function returned without signalling anything at all.
+    """
+    if proc is None:
+        return True
+    pgid = proc.pid
+    # SIGTERM the GROUP even when the leader is already dead: that is the `:406` case, where the
+    # old early return sent no signal at all and the survivors were never reached.
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    try:
+        proc.wait(timeout=timeout)  # returns at once if the leader has already exited
+    except subprocess.TimeoutExpired:
+        pass
+    return _await_group_extinct(pgid, timeout)
+
+
+# The node's instance flock, relative to the SAGE_HOME the gate exports to its children
+# (`_start_primed_node`): the observed path in job 68801 was
+# `/tmp/jack-e2e-18x5i1sk/node/sage/sage.instance.lock`.
+LOCK_REL = "sage.instance.lock"
+
+
+def _lock_state(path):
+    """Measure whether the node's instance flock is HELD — a fact `killpg`-ESRCH does NOT imply.
+
+    One non-blocking `LOCK_EX` is the whole probe: the node takes `LOCK_EX`, so `BlockingIOError`
+    means a live holder, and success means the lock was free (released at once — the probe must not
+    leave the gate holding it). Group extinction and flock release are therefore TWO measured
+    facts, not one: a process that called `setsid` leaves the process group but keeps its fd, so a
+    group kill structurally cannot reach it.
+
+    Returns `"held"`, `"free"`, `"missing"` (the file was never created — a different state from a
+    lock that was freed, and the caller must say which) or `"unreadable"`.
+    """
+    if fcntl is None:  # pragma: no cover - Linux-only gate
+        return "unreadable"
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    try:
         try:
-            proc.terminate()
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "held"
         except OSError:
-            pass
-    try:
-        proc.wait(timeout=8)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except (OSError, ProcessLookupError):
-        proc.kill()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
+            return "unreadable"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            return "unreadable"
+        return "free"
+    finally:
+        os.close(fd)
+
+
+def _reap_before_retry(proc, lock_path):
+    """Stop an attempt's process group before the next attempt and say what was actually reaped.
+
+    The lines are deliberately DIFFERENT drift classes, because they need different fixes:
+    a group that still has members is an INCOMPLETE reap; a group that is extinct while the flock
+    is still held is an ESCAPE — a member that called `setsid` left the group and a group kill
+    cannot reach it, which is not a reap that ran late. `no pid reaped before retry` is the
+    negative: nothing was left, so the positive line stays falsifiable.
+    """
+    if proc is None:
+        return "no pid reaped before retry"
+    pgid = proc.pid
+    if _group_extinct(pgid):
+        return "no pid reaped before retry"
+    _stop_proc_group(proc)
+    base = f"killed pid {proc.pid} (group {pgid}) before retry"
+    if not _group_extinct(pgid):
+        return base + ", but the GROUP still has members (incomplete reap)"
+    if _lock_state(lock_path) == "held":
+        return base + f", but {lock_path} is STILL HELD: an ESCAPED holder (setsid)"
+    return base
 
 
 # The stand-up budget is a FIXED constant, deliberately not env-tunable. A knob CI can widen to
@@ -455,6 +561,14 @@ def _last_log_line(path, limit=400):
     return (lines[-1] if lines else "")[:limit]
 
 
+def _seconds_since_last_line(path):
+    """Seconds since the child last wrote to its capture; `None` when it never wrote or is gone."""
+    try:
+        return max(0.0, time.time() - os.path.getmtime(path))
+    except (OSError, TypeError):
+        return None
+
+
 def _standup_failure(sage_bin, log_path, proc, started, budget):
     """A DISTINCT reason per failure mode: not-a-file / exited rc=N / no answer in Ns.
 
@@ -472,8 +586,13 @@ def _standup_failure(sage_bin, log_path, proc, started, budget):
         load = tuple(round(value, 2) for value in os.getloadavg())
     except (AttributeError, OSError):  # getloadavg is Unix-only
         load = None
+    # "Silent for N s" separates a WEDGED start from a SLOW one in a single read: the child wrote
+    # `chain_id` and then nothing for the last ~27 s of its budget (job 68801), which a bare
+    # elapsed cannot show. One mtime stat, no new state.
+    silent = _seconds_since_last_line(log_path)
+    silent_part = f", silent {silent:.0f}s" if silent is not None else ""
     return (f"no answer in {elapsed:.1f}s (budget {budget:g}s, nproc={os.cpu_count()}, "
-            f"loadavg={load}): {_last_log_line(log_path) or '(no log output)'}")
+            f"loadavg={load}{silent_part}): {_last_log_line(log_path) or '(no log output)'}")
 
 
 def _captured_tail(log_path, lines=5):
@@ -572,8 +691,12 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
     deadline = started + timeout
     while time.time() < deadline:
         if proc.poll() is not None:
-            return None, None, _standup_failure(sage_bin, log_path, proc, started, timeout), \
-                log_path
+            # The LEADER exited on its own; its group may still have members holding the lock, so
+            # this path must stop the group too — it used to return without signalling anything.
+            # Measure the reason first: SIGTERM may add teardown noise to the capture.
+            reason = _standup_failure(sage_bin, log_path, proc, started, timeout)
+            _stop_proc_group(proc)
+            return None, None, reason, log_path
         if addr_answers(rest):
             return proc, sentinel, "", log_path
         time.sleep(0.2)
@@ -666,6 +789,11 @@ def e2e(jack_bin, sage_bin, timeout_s):
         # it re-primes.
         env = env_for(cfg)
         import_marker = os.path.join(sage_home, "import-done.txt")
+        # What the previous attempt's stop actually reaped. Printed at the TOP of the next attempt
+        # (`before retry` only means something where a retry follows), and it separates a reap that
+        # worked from a group that was already empty (68801: attempt 2 died `rc=73` on a lock the
+        # previous stop never freed).
+        reap_line = ["no pid reaped before retry"]
 
         def attempt(index):
             """One attempt: re-seed, then stand up a FRESH child and read the board.
@@ -675,6 +803,8 @@ def e2e(jack_bin, sage_bin, timeout_s):
             launches a NEW process (new pid) and opens a NEW capture file. The previous attempt's
             process group is stopped (below, or in the failure branch) before the next call.
             """
+            if index:
+                report.append(f"[step1] {reap_line[0]}")
             # Rotate the completion marker WITH the seed. `autoImport` removes only
             # `pending-import.json`, so a marker left by an earlier attempt would otherwise
             # satisfy the wait below instantly and this retry would read a board its fresh node
@@ -696,6 +826,7 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 if capture:
                     report.append(
                         f"[step1] child capture {capture} (tail): {_captured_tail(capture)}")
+                reap_line[0] = "no pid reaped before retry"  # the stand-up stopped its own group
                 _stop_node(cfg)
                 return False, None, standup_why
             try:
@@ -721,8 +852,10 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 return False, (result, sentinel), "the board did not carry the seeded task"
             finally:
                 # `jack` stops the node it attached to on exit; this covers a run that did not, and
-                # frees the four ports so the next attempt (or step 5) can bind them.
-                _stop_proc_group(prime)
+                # frees the four ports so the next attempt (or step 5) can bind them. Returns the
+                # post-condition, not just "signalled": a group member that outlives the leader
+                # keeps `sage.instance.lock` and the retry dies `rc=73` on it (job 68801).
+                reap_line[0] = _reap_before_retry(prime, os.path.join(sage_home, LOCK_REL))
                 _stop_node(cfg)
 
         ok, outcome, failures = _run_attempts(attempt, attempts=3)
@@ -962,6 +1095,29 @@ def _self_test():
         os.makedirs(path, exist_ok=True)
         return path
 
+    def standup_pid(home):
+        """The pid `_start_primed_node` recorded in its sentinel — written BEFORE the wait, so it
+        names the child even on a failed stand-up (where no `Popen` handle is returned)."""
+        try:
+            with open(os.path.join(home, os.path.basename(SENTINEL_REL)),
+                      encoding="utf-8") as handle:
+                return json.load(handle)["pid"]
+        except (OSError, KeyError, json.JSONDecodeError):
+            return None
+
+    def reap_diagnosis(pgid, home):
+        """The measured post-condition, as one line, for a failing assertion's `why`."""
+        if pgid is None:
+            return "no sentinel pid: cannot measure the group"
+        if not _group_extinct(pgid):
+            return "incomplete reap: the group still has members"
+        state = _lock_state(os.path.join(home, LOCK_REL))
+        if state == "held":
+            return "escape: group extinct, but the instance lock is still held"
+        if state == "missing":
+            return "group extinct; lock file never created (not 'freed')"
+        return f"group extinct; lock {state}"
+
     with tempfile.TemporaryDirectory(prefix="kanban-e2e-standup-live-") as root:
         missing = os.path.join(root, "absent-sage-gui")
         _p, _s, why_missing, cap_missing = _start_primed_node(
@@ -995,6 +1151,107 @@ def _self_test():
               and re.search(r"no answer in \d+\.\d+s \(budget 0\.6s, nproc=", why_hang)
               is not None
               and f"nproc={os.cpu_count()}" in why_hang and "loadavg=" in why_hang)
+
+        # ---- the REAP post-condition: the GROUP dies AND the instance flock is released ---------
+        # Job 68801: attempt 1 timed out, the stop returned on the DIRECT child alone, and attempts
+        # 2/3 died `rc=73` on a `sage.instance.lock` still held by a member that outlived the
+        # leader. Both facts are measured here, separately: `killpg(pgid, 0)` -> ESRCH is group
+        # extinction; a non-blocking `LOCK_EX` is flock release. ESRCH does NOT imply the second
+        # (a `setsid` holder leaves the group and keeps its fd), so the two rows never merge.
+        #
+        # The stubs are FORCED TIMEOUTS: they never answer, so every run takes the reap path in
+        # seconds at any load. A green `--e2e` could not do this — a successful attempt proves
+        # nothing about a stop that only happens when an attempt fails.
+        flock_stub_body = (
+            "import fcntl, os, time\n"
+            "fd = os.open(os.path.join(os.environ['SAGE_HOME'], 'sage.instance.lock'),\n"
+            "             os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "time.sleep(60)\n"
+        )
+        alive_stub = stub(os.path.join(root, "sage-gui-reap-alive"),
+                          flock_stub_body)
+        alive_home = standup_home(root, "reap-alive")
+        _pa, _sa, why_alive, _ca = _start_primed_node(alive_stub, alive_home, timeout=0.6)
+        alive_pid = standup_pid(alive_home)
+        holds("reap (a): leader ALIVE at the deadline -> the GROUP is extinct",
+              _pa is None and alive_pid is not None and _group_extinct(alive_pid),
+              reap_diagnosis(alive_pid, alive_home))
+        holds("reap (a): the instance flock is FREE afterwards (measured, not implied)",
+              _lock_state(os.path.join(alive_home, LOCK_REL)) == "free",
+              reap_diagnosis(alive_pid, alive_home))
+
+        # (b) the LEADER is DEAD before the deadline (it exits rc=3; a forked member keeps the
+        # group and the flock). Main's `:406` early return sent NO signal on this path: the
+        # survivors were unreachable because the pgid was resolved lazily from a reaped pid. This
+        # is the red->green differential; (a) is a regression guard on the ordinary timeout path.
+        dead_leader_stub = stub(os.path.join(root, "sage-gui-reap-dead-leader"), (
+            "import fcntl, os, sys, time\n"
+            "home = os.environ['SAGE_HOME']\n"
+            "if os.fork() == 0:\n"
+            "    fd = os.open(os.path.join(home, 'sage.instance.lock'),\n"
+            "                 os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "    time.sleep(60)\n"
+            "    os._exit(0)\n"
+            "time.sleep(0.4)\n"
+            "sys.exit(3)\n"
+        ))
+        dead_home = standup_home(root, "reap-dead-leader")
+        _pb, _sb, why_dead, _cb = _start_primed_node(dead_leader_stub, dead_home, timeout=2.0)
+        dead_pid = standup_pid(dead_home)
+        holds("reap (b): the leader's own exit is reported as rc=3", "rc=3" in why_dead, why_dead)
+        holds("reap (b): leader DEAD at reap time -> the surviving member's GROUP is stopped",
+              _pb is None and dead_pid is not None and _group_extinct(dead_pid),
+              reap_diagnosis(dead_pid, dead_home))
+        holds("reap (b): the flock the survivor held is FREE afterwards (measured)",
+              _lock_state(os.path.join(dead_home, LOCK_REL)) == "free",
+              reap_diagnosis(dead_pid, dead_home))
+
+        # (c) the ESCAPE class must be NAMED, not merged into "incomplete reap": a member that
+        # called `setsid` leaves the process group, so the group kill CANNOT reach it and the lock
+        # stays held. `_reap_before_retry` must say ESCAPE for that state — the alternative message
+        # ("group still has members") would send the next reader to the wrong fix.
+        escape_stub = stub(os.path.join(root, "sage-gui-reap-escape"), (
+            "import fcntl, os, time\n"
+            "home = os.environ['SAGE_HOME']\n"
+            "if os.fork() == 0:\n"
+            "    os.setsid()\n"
+            "    fd = os.open(os.path.join(home, 'sage.instance.lock'),\n"
+            "                 os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "    open(os.path.join(home, 'escaped.pid'), 'w').write(str(os.getpid()))\n"
+            "    time.sleep(60)\n"
+            "    os._exit(0)\n"
+            "time.sleep(60)\n"
+        ))
+        escape_home = standup_home(root, "reap-escape")
+        escape_env = dict(os.environ, SAGE_HOME=escape_home)
+        escape_proc = subprocess.Popen([escape_stub], env=escape_env, start_new_session=True,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.STDOUT)
+        escaped_pid = None
+        escaped_path = os.path.join(escape_home, "escaped.pid")
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline and escaped_pid is None:
+                try:
+                    with open(escaped_path, encoding="utf-8") as handle:
+                        escaped_pid = int(handle.read() or 0) or None
+                except (OSError, ValueError):
+                    time.sleep(0.05)
+            escape_line = _reap_before_retry(escape_proc, os.path.join(escape_home, LOCK_REL))
+            holds("reap (c): group extinct + flock held is named ESCAPE, not 'incomplete'",
+                  "ESCAPE" in escape_line and _group_extinct(escape_proc.pid)
+                  and _lock_state(os.path.join(escape_home, LOCK_REL)) == "held",
+                  escape_line)
+        finally:
+            if escaped_pid:
+                try:
+                    os.kill(escaped_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            _stop_proc_group(escape_proc)
 
         # The ANSWERING attempt's budget (30 s in `retry_attempt` below) cannot be shown by the
         # retry fixture itself: on an idle machine that stub answers well inside 5 s, so reverting
