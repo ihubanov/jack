@@ -127,7 +127,8 @@ fn scratch(tag: &str) -> PathBuf {
 /// `path` in place leaves a window where it is open for writing; a concurrent `fork()` from
 /// another test thread inherits that fd, and the child's `execve` of `path` then fails with
 /// ETXTBSY ("Text file busy"). `rename` never opens the target for writing, so the window does
-/// not exist. `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail` is the control.
+/// not exist. Two controls back it: `reinstalling_the_executable_changes_the_destination_inode`
+/// (deterministic) and `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail`.
 fn write_executable(path: &Path, body: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create stand-in dir");
@@ -447,7 +448,8 @@ fn reinstalling_the_executable_changes_the_destination_inode() {
     write_executable(&path, body);
     let second = std::fs::metadata(&path).expect("stat the second install").ino();
     assert_ne!(
-        first, second,
+        first,
+        second,
         "a reinstall kept the destination inode — the executable is being opened for writing"
     );
 }
@@ -512,7 +514,8 @@ fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
         panic!("spawn failed for a reason other than ETXTBSY: {err}");
     }
     assert_eq!(
-        busy, 0,
+        busy,
+        0,
         "ETXTBSY on {busy}/{ATTEMPTS} execs: a concurrent write fd reached the executable"
     );
 }
