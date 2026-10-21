@@ -106,8 +106,12 @@ was measured directly (a child with `PDEATHSIG=SIGTERM` is dead within 1 s of a 
 Fix in this MR: the death signal is removed and the node's lifetime is the attacher SET (#218) — a
 `SIGKILL`ed Jack's claim ages out, and the next attacher takes the same node and stops it on its own
 exit as the last one; `crates/jack-cli/tests/sage_node_signal.rs`
-(`sigkill_leaves_the_node_for_the_next_attacher`) asserts that contract, and
-`later_session_joins_…` exercises it end to end. **This row is not evidence of a green until a CI
+(`sigkill_leaves_the_node_for_the_next_attacher`) asserts that contract — including a BOUNDED
+reclaim (10 s from the next attach, asserted, not "eventually") — and `later_session_joins_…`
+exercises it end to end. Between a `SIGKILL` of the starting session and the next attach there is
+an ORPHAN WINDOW: a node with no live attacher and a sentinel pointing at it; the two gates that
+read `jack-node.json` after jack exits (kanban-e2e, sage-url-ownership) are outside the covered
+case in that window. **This row is not evidence of a green until a CI
 run of the fixed tree actually greens it.**
 
 **Redaction (write-site, 2026-10-21).** Nothing printed on failure carries private key material:

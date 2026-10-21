@@ -11,7 +11,9 @@
 //!   the node is stopped AND the sentinel removed ([`sigterm_runs_the_teardown`]);
 //! * a `SIGKILL` runs NO handler, so its claim simply stays in the sentinel and is AGED OUT by the
 //!   next attacher; the node keeps running until that attacher's own exit stops it as the last one
-//!   ([`sigkill_leaves_the_node_for_the_next_attacher`]).
+//!   ([`sigkill_leaves_the_node_for_the_next_attacher`]). The reclaim is asserted within a **10 s
+//!   bound measured from the attach**, not "eventually": a claim that never ages out is an orphan
+//!   node plus a sentinel the gates reading `jack-node.json` after jack exits would call healthy.
 //!
 //! `PR_SET_PDEATHSIG` used to be the SIGKILL backstop and is deliberately GONE (#260): the kernel
 //! delivers that signal when the parent *thread* terminates for **any** reason — a clean exit
@@ -270,12 +272,18 @@ fn sigkill_leaves_the_node_for_the_next_attacher() {
          changing #218's attacher-set lease"
     );
 
-    // The next attacher reclaims the SAME node; the SIGKILLed claim ages out of the sentinel.
+    // The next attacher reclaims the SAME node and the SIGKILLed claim ages out of the sentinel.
+    // BOUNDED, not "eventually": a claim that never ages out would leave an orphan node plus a
+    // live sentinel that the gates reading `jack-node.json` after jack exits (kanban-e2e,
+    // sage-url-ownership) would accept as healthy. The reclaim must complete within this bound
+    // MEASURED FROM THE ATTACH; the test fails if it does not.
+    const RECLAIM_BOUND: Duration = Duration::from_secs(10);
     let (mut second, same_node_pid) = spawn_attached(&dir, &node);
     let second_pid = u64::from(second.id());
     assert!(
-        wait_attachers(&dir, second_pid, first_pid, 10),
-        "the dead claim must age out and the new attacher be recorded; sentinel attachers: {:?}",
+        wait_attachers(&dir, second_pid, first_pid, RECLAIM_BOUND.as_secs()),
+        "the dead claim must be reclaimed within {RECLAIM_BOUND:?} of the next attach \
+         (recorded = new attacher present, dead one absent); sentinel attachers: {:?}",
         attacher_pids(&dir)
     );
     assert_eq!(
