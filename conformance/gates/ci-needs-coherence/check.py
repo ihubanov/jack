@@ -304,8 +304,11 @@ def _exists_paths(rule):
 def _exists_holds(paths, root):
     """GitLab resolves `exists:` against the COMMIT; a local run can only look at the tree.
 
-    With no root we cannot prove the path is there, so the rule is not treated as universal —
-    the safe direction: an unprovable universality must not whitelist a needs edge.
+    ROOT-RELATIVE BY CONSTRUCTION, and deliberately FAIL-CLOSED: with no root we cannot prove
+    the path is there, so the rule is not treated as universal and the needs edge keeps being
+    judged by the rule-subset test (RED, never a false green). A harness that imports `judge()`
+    and calls it without `root=` will therefore see the `.cargo-job` `exists:` shape red — run
+    the gate as the CLI inside the tree (which is what CI does) before concluding it is broken.
     """
     if root is None or not paths:
         return False
