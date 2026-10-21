@@ -566,6 +566,35 @@ fn stand_in_node_keys_the_board_on_the_agent_header() {
         "the known identity gets exactly its seeded task"
     );
 
+    // A FRESH brain with nothing addressed to that same identity reads EMPTY: the non-empty board
+    // above is the task addressed to the identity, not a board the stand-in fabricates for every
+    // caller. (The live wire has no task create, so "without the create" means "without the seed".)
+    let empty_seed = dir.join("empty.json");
+    std::fs::write(&empty_seed, b"{}").expect("write empty seed");
+    let empty_addr_file = dir.join("empty.addr");
+    let mut fresh = Command::new(&node)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("REST_ADDR", "127.0.0.1:0")
+        .env("JACK260_SEED", &empty_seed)
+        .env("JACK260_ADDR", &empty_addr_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn a fresh stand-in node");
+    let fresh_addr = wait_for_addr(&empty_addr_file);
+    let raw = http_get(&fresh_addr, Some(&known_id));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&response_body(&raw)).expect("fresh stand-in replies with JSON");
+    assert_eq!(
+        parsed["tasks"].as_array().map(Vec::len),
+        Some(0),
+        "a fresh brain with no task for the identity reads EMPTY; got:\n{raw}"
+    );
+    let _ = fresh.kill();
+    let _ = fresh.wait();
+
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
