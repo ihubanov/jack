@@ -27,12 +27,34 @@
 //! question stay as observed. The diff marker idiom is the repo's own (`Edit`'s `structuredPatch`
 //! in `crates/jack-tools/src/edit.rs`; the transcript diff `push_diff_line`, #74).
 //!
+//! The **plan-exit** approval (#263, T-43): under `plan` mode the registered `ExitPlanMode` call
+//! is an *ask*, and its dialog previews the plan the human is approving — read from the call's own
+//! `input.plan`. The carrier is the same one the producer uses: Jack has no plan file, so the plan
+//! travels on the request (`crates/jack-tools/src/exit_plan.rs`, the producer landed in #263/!561).
+//! The `plan` key name is **UNPINNED**, and !561 deliberately did not pin it: the registered
+//! producer's schema declares only the optional `allowedPrompts` and admits `plan` solely through
+//! its top-level `additionalProperties: {}`, so the key is model-authored text rather than a
+//! declared parameter — no code site spells it, so renaming it would not even fail to compile.
+//! (The other occurrence outside this file is the core test fixture, `turn.rs`'s `exit_plan()`
+//! inside `mod engine_tests`, which carries no authority over the key either.) The dialog
+//! therefore binds to `input` loosely: `plan` when it is a string, the request's `reason` when it
+//! is absent, and a missing plan is never an error path. No capture ever produced this dialog, so every string is
+//! **Jack's own voice**, and the preview is capped at [`PLAN_PREVIEW_LINES`] with an explicit
+//! `… N more lines` marker: the shared overlay clips rather than scrolls (T-39), so an uncapped
+//! plan would push the question and the options off the frame.
+//!
 //! **Not reproduced** (§7): the live key capture that selects an option — that is the input
 //! loop of #77. This module owns the *presentation* and the choice→decision mapping; #77 wires
 //! keys to it.
 
 use crate::{PermissionDecision, PermissionRequest};
 use std::path::Path;
+
+/// The plan-exit preview shows at most this many plan lines (#263). The shared dialog overlay is
+/// height-clamped, not scrollable (T-39), so the body must leave room for the question, the two
+/// options and the footer on a 24-row terminal; the rest is announced by a marker line rather than
+/// silently dropped.
+const PLAN_PREVIEW_LINES: usize = 12;
 
 /// One rendered permission dialog, built from a [`PermissionRequest`].
 ///
@@ -60,6 +82,7 @@ impl PermissionDialog {
         match req.tool.as_str() {
             "Write" | "Edit" | "MultiEdit" => Self::write_like(req),
             "Bash" => Self::bash(req),
+            "ExitPlanMode" => Self::plan_exit(req),
             _ => Self::generic(req),
         }
     }
@@ -200,6 +223,47 @@ impl PermissionDialog {
             question: "Do you want to proceed?".to_string(),
             options: vec!["1. Yes".to_string(), option2, "3. No".to_string()],
             footer: "Esc to cancel · Tab to amend · ctrl+e to explain".to_string(),
+        }
+    }
+
+    /// #263 (T-43) — the plan-exit approval: the plan the model wants approved, from the call's
+    /// own `input.plan`. No capture produced this dialog, so every string is Jack's own voice; the
+    /// approve answer is a plain `Allow` (there is no rule to remember, so no allow-always middle
+    /// option), and `Esc`/`2. No` denies, which leaves the plan engine read-only.
+    ///
+    /// `plan` is an undeclared convention, not a schema property — the producer (#263/!561)
+    /// declares only `allowedPrompts` and merely permits extras — so the body degrades instead of
+    /// failing: the plan when present, the request's own `reason` when the key is absent or not a
+    /// string, and a plain statement when neither carries text.
+    fn plan_exit(req: &PermissionRequest) -> Self {
+        let mut body = Vec::new();
+        match str_field(&req.input, "plan") {
+            Some(plan) => {
+                let lines: Vec<&str> = plan.lines().collect();
+                let shown = lines.len().min(PLAN_PREVIEW_LINES);
+                body.extend(lines[..shown].iter().map(|line| format!("  {line}")));
+                if lines.len() > shown {
+                    body.push(format!("  … {} more line(s)", lines.len() - shown));
+                }
+            }
+            // The pinned description tells the model the plan lives in a plan file Jack does not
+            // have; a call that arrives without one is still answerable, and says so.
+            None => {
+                let reason = req.reason.trim();
+                body.push(if reason.is_empty() {
+                    "  (no plan text accompanied this request)".to_string()
+                } else {
+                    format!("  {reason}")
+                });
+            }
+        }
+        Self {
+            header: "● ExitPlanMode".to_string(),
+            title: "Plan".to_string(),
+            body,
+            question: "Do you want to approve this plan and start implementing?".to_string(),
+            options: vec!["1. Yes".to_string(), "2. No".to_string()],
+            footer: "Esc to cancel · Tab to amend".to_string(),
         }
     }
 
@@ -476,6 +540,118 @@ mod tests {
         assert_eq!(d.question, "Do you want to proceed?");
         assert_eq!(d.options, vec!["1. Yes", "2. No"]);
         // with no allow-always, choice 2 is deny, not allow-always.
+        assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
+    }
+
+    /// #263 (T-43): the plan-exit ask previews the plan from the call's own `input.plan`, and its
+    /// approve answer is a plain `Allow` — there is no allow-always middle option to remember.
+    #[test]
+    fn plan_exit_dialog_previews_the_plan_and_approves_once() {
+        let req = PermissionRequest {
+            call_id: "p1".into(),
+            tool: "ExitPlanMode".into(),
+            input: json!({"plan": "PLANPROBE_STEP_ONE\nPLANPROBE_STEP_TWO"}),
+            reason: "ExitPlanMode requires the plan to be approved".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert_eq!(d.header, "● ExitPlanMode");
+        assert_eq!(d.title, "Plan");
+        // The plan's own lines are the body — not the generic escaped `key: value` rendering.
+        assert!(
+            d.body.iter().any(|l| l.contains("PLANPROBE_STEP_ONE")),
+            "{:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.contains("PLANPROBE_STEP_TWO")),
+            "{:?}",
+            d.body
+        );
+        assert!(
+            !d.body.iter().any(|l| l.contains("\\n")),
+            "the plan must not be a single escaped line: {:?}",
+            d.body
+        );
+        assert!(!d.has_allow_always(), "there is no rule to allow-always");
+        assert_eq!(d.options, vec!["1. Yes", "2. No"]);
+        assert_eq!(d.resolve(1), PermissionDecision::Allow);
+        assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
+    }
+
+    /// #263: a plan longer than the preview cap is truncated with an explicit marker — the shared
+    /// overlay clips rather than scrolls (T-39), so the question and options must stay on screen.
+    #[test]
+    fn plan_exit_dialog_caps_a_long_plan_and_says_how_many_lines_are_hidden() {
+        let plan: String = (1..=PLAN_PREVIEW_LINES + 3)
+            .map(|i| format!("PLANPROBE_LINE_{i}\n"))
+            .collect();
+        let req = PermissionRequest {
+            call_id: "p2".into(),
+            tool: "ExitPlanMode".into(),
+            input: json!({ "plan": plan }),
+            reason: String::new(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert!(
+            d.body.iter().any(|l| l.contains("PLANPROBE_LINE_1")),
+            "{:?}",
+            d.body
+        );
+        let first_hidden = format!("PLANPROBE_LINE_{}", PLAN_PREVIEW_LINES + 1);
+        assert!(
+            !d.body.iter().any(|l| l.contains(first_hidden.as_str())),
+            "lines past the cap must not be rendered: {:?}",
+            d.body
+        );
+        assert!(
+            d.body.iter().any(|l| l.contains("3 more line(s)")),
+            "the hidden count is stated, not silently dropped: {:?}",
+            d.body
+        );
+    }
+
+    /// #263: a call with no plan text is still answerable and says so — the pinned description
+    /// assumes a plan file Jack does not have (`jack-tools::exit_plan`, landed in !561).
+    #[test]
+    fn plan_exit_dialog_without_plan_text_says_so() {
+        let req = PermissionRequest {
+            call_id: "p3".into(),
+            tool: "ExitPlanMode".into(),
+            input: json!({}),
+            reason: String::new(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert_eq!(d.options, vec!["1. Yes", "2. No"]);
+        assert!(
+            d.body.iter().any(|l| l.contains("no plan text")),
+            "{:?}",
+            d.body
+        );
+    }
+
+    /// #263: `plan` is an undeclared convention (the producer permits extras), so an absent key falls back
+    /// to the request's own `reason` — a non-string `plan` must not render as escaped JSON, and a
+    /// missing plan must never be an error path.
+    #[test]
+    fn plan_exit_dialog_without_plan_key_degrades_to_the_reason() {
+        let req = PermissionRequest {
+            call_id: "p4".into(),
+            tool: "ExitPlanMode".into(),
+            input: json!({ "plan": 42 }),
+            reason: "PLANPROBE_REASON_TEXT".into(),
+        };
+        let d = PermissionDialog::from_request(&req);
+        assert!(
+            d.body.iter().any(|l| l.contains("PLANPROBE_REASON_TEXT")),
+            "{:?}",
+            d.body
+        );
+        assert!(
+            !d.body.iter().any(|l| l.contains("plan text accompanied")),
+            "the reason must replace the placeholder, not join it: {:?}",
+            d.body
+        );
+        assert_eq!(d.resolve(1), PermissionDecision::Allow);
         assert_eq!(d.resolve(2), PermissionDecision::Deny { feedback: None });
     }
 

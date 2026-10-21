@@ -3724,3 +3724,197 @@ fn gate48_thinking_streams_above_the_answer_and_ctrl_r_collapses_it() {
     );
     sess.quit();
 }
+
+// -----------------------------------------------------------------------------------------------
+// #263 (T-43) — PLAN MODE'S EXIT. The engine half asks on the registered `ExitPlanMode` call and
+// latches on approval; the tool half registers the name. The TUI half is the PRESENTATION: the ask
+// must preview the plan, and answering it must be what unlocks the workspace — model text that
+// merely says "approved", or a dismissed dialog, must not.
+
+/// GATE 49 (#263, T-43) — under `--permission-mode plan` a `Write` is refused, the model's
+/// `ExitPlanMode` call PREVIEWS THE PLAN in the permission dialog, `Enter` approves it, and the
+/// SAME `Write` then runs — proven at the filesystem, not by trusting the rendered claim.
+#[test]
+fn gate49_plan_exit_previews_the_plan_and_approval_unlocks_the_write() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let target = home.join("planprobe.txt");
+    let write = serde_json::json!({
+        "file_path": target.display().to_string(),
+        "content": "PLANPROBE_WRITE_OK",
+    })
+    .to_string();
+    let exit = serde_json::json!({
+        "plan": "PLANPROBE_STEP_ONE\nPLANPROBE_STEP_TWO",
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        tool_use_turn_body("call_w1", "Write", &write),
+        tool_use_turn_body("call_p1", "ExitPlanMode", &exit),
+        tool_use_turn_body("call_w2", "Write", &write),
+        text_turn_body("PLANPROBE_TURN_DONE"),
+    ]);
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--permission-mode", "plan"],
+        false,
+        &[],
+        true,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // The plan-exit ask renders the PLAN itself (the pre-fix dialog fell through to the generic
+    // escaped `plan: "…"` body, so the human approved text they could not read).
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PLANPROBE_STEP_ONE")
+            && s.grid_text().contains("PLANPROBE_STEP_TWO")
+            && s.grid_text().contains("approve this plan")),
+        "the plan was not previewed in the dialog (#263):\n{}",
+        sess.grid_text()
+    );
+    // …and the earlier Write really was refused: assert at the FILESYSTEM, before the answer, so
+    // this gate cannot pass vacuously on a plan that was never read-only.
+    assert!(
+        !target.exists(),
+        "the pre-approval Write ran while plan mode was still read-only (#263): {target:?}"
+    );
+
+    // `Enter` confirms option 1 (Yes) → the plan is approved and the engine latches.
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PLANPROBE_TURN_DONE")),
+        "the turn never finished after approving the plan (#263):\n{}",
+        sess.grid_text()
+    );
+    // The decisive assertion: the SAME `Write` that was refused now ran.
+    let written = std::fs::read_to_string(&target).unwrap_or_default();
+    assert_eq!(
+        written, "PLANPROBE_WRITE_OK",
+        "approving the plan did not unlock the Write (#263): {target:?}"
+    );
+    sess.quit();
+}
+
+/// GATE 50 (#263, T-43) — the negative half of gate 49: the SAME script with the dialog DISMISSED
+/// (`Esc` = deny) leaves plan mode read-only, so the later `Write` never runs and no file appears.
+#[test]
+fn gate50_a_denied_plan_exit_keeps_plan_mode_read_only() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let target = home.join("planprobe-denied.txt");
+    let write = serde_json::json!({
+        "file_path": target.display().to_string(),
+        "content": "PLANPROBE_WRITE_SHOULD_NOT_HAPPEN",
+    })
+    .to_string();
+    let exit = serde_json::json!({
+        "plan": "PLANPROBE_DENIED_STEP_ONE",
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        tool_use_turn_body("call_w1", "Write", &write),
+        tool_use_turn_body("call_p1", "ExitPlanMode", &exit),
+        tool_use_turn_body("call_w2", "Write", &write),
+        text_turn_body("PLANPROBE_DENIED_TURN_DONE"),
+    ]);
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--permission-mode", "plan"],
+        false,
+        &[],
+        true,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PLANPROBE_DENIED_STEP_ONE")),
+        "the plan was not previewed in the dialog (#263):\n{}",
+        sess.grid_text()
+    );
+    // The pre-approval Write was refused (filesystem truth, not a rendered claim).
+    assert!(
+        !target.exists(),
+        "the pre-approval Write ran while plan mode was still read-only (#263): {target:?}"
+    );
+    // `Esc` = cancel/deny — the plan is NOT approved.
+    sess.send(&[0x1b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PLANPROBE_DENIED_TURN_DONE")),
+        "the turn never finished after denying the plan (#263):\n{}",
+        sess.grid_text()
+    );
+    // The decisive assertion: a denied plan never unlocked the workspace.
+    assert!(
+        !target.exists(),
+        "a DENIED plan exit still allowed the Write (#263): {target:?}"
+    );
+    sess.quit();
+}
+
+/// GATE 51 (#263) — approval TEXT in the model's own output is not an approval: a turn that says
+/// "approved" and then calls `Write` is refused like any other plan-mode mutation (the latch is
+/// keyed on an approved ASK for the registered tool identity, never on model prose — the
+/// unregistered-name half is the `turn.rs` unit gate
+/// `an_unregistered_exit_plan_name_never_latches_plan_approval`).
+#[test]
+fn gate51_model_prose_calling_the_plan_approved_does_not_unlock_the_write() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let target = home.join("planprobe-prose.txt");
+    let write = serde_json::json!({
+        "file_path": target.display().to_string(),
+        "content": "PLANPROBE_WRITE_FROM_PROSE",
+    })
+    .to_string();
+    let base = serve_seq(vec![
+        text_tool_body(
+            "Approved. The plan is approved, so I will start implementing now.",
+            "call_w1",
+            "Write",
+            &write,
+        ),
+        text_turn_body("PLANPROBE_PROSE_TURN_DONE"),
+    ]);
+    let sess = Session::start_full(
+        &base,
+        &home,
+        &["--permission-mode", "plan"],
+        false,
+        &[],
+        true,
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PLANPROBE_PROSE_TURN_DONE")),
+        "the turn never finished (#263):\n{}",
+        sess.grid_text()
+    );
+    // The decisive assertion: model prose cannot approve a plan.
+    assert!(
+        !target.exists(),
+        "the model's own `Approved` text unlocked a plan-mode Write (#263): {target:?}"
+    );
+    sess.quit();
+}
