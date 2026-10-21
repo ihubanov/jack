@@ -187,8 +187,9 @@ pub fn judge_config() -> JudgeConfig {
     judge_config_with(env_first_set)
 }
 
-/// The wire object for one check: `{kind:"yesno", question, yes_if, no_if}`.
-fn check_value(c: &YesNoCheck) -> Value {
+/// The wire object for one check: `{kind:"yesno", question, yes_if, no_if}`. Shared with the
+/// library child transport (#224), whose `judge` params carry the same check shape.
+pub(crate) fn check_value(c: &YesNoCheck) -> Value {
     let mut m = serde_json::Map::new();
     m.insert("kind".into(), Value::String("yesno".to_string()));
     m.insert("question".into(), Value::String(c.question.clone()));

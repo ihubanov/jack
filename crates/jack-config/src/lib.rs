@@ -199,6 +199,20 @@ pub const JUDGE_MODEL_KEYS: &[&str] = &["JACK_JUDGE_MODEL"];
 /// The env name for the **judge API key**: `JACK_JUDGE_API_KEY`. Only needed when the judge listens
 /// beyond localhost; sent as a `Bearer` token. Jack's own name (#153 class 2).
 pub const JUDGE_API_KEY_KEYS: &[&str] = &["JACK_JUDGE_API_KEY"];
+/// The env name for the **library judge child entry point** (#224): `JACK_JUDGE_CHILD`. A **path**
+/// only — provisioning supplies an installed executable; all *behavioural* configuration (the model,
+/// the locked release ref) lives in the managed config file, never in env vars. Unset means no child
+/// is provisioned and the library mode is fail-open absent.
+pub const JUDGE_CHILD_KEYS: &[&str] = &["JACK_JUDGE_CHILD"];
+/// The env name for the **library judge managed config path** (#224): `JACK_JUDGE_MANAGED_CONFIG`.
+/// A **path** only. The child is spawned with `--config <path>`; env-only configuration is the trap
+/// #224 already paid for (it silently falls back to a low-accuracy single-token mode).
+pub const JUDGE_MANAGED_CONFIG_KEYS: &[&str] = &["JACK_JUDGE_MANAGED_CONFIG"];
+/// The env name for the **library judge provision manifest path** (#224): `JACK_JUDGE_MANIFEST`.
+/// A **path** only. The manifest records the child release `ref` resolved at provision time plus an
+/// offline `fallback_ref`; Jack reads it for the release-lock precedence and never performs network
+/// provisioning itself (the #202 launch-safety note).
+pub const JUDGE_MANIFEST_KEYS: &[&str] = &["JACK_JUDGE_MANIFEST"];
 /// The env name for the dynmem **recall scope** opt-out (#220 slice 4): `JACK_DYNMEM_SCOPE`.
 ///
 /// The default (absent/empty) is **session-scoped** recall — only this session's chunks may be
@@ -360,6 +374,9 @@ mod tests {
             JUDGE_URL_KEYS,
             JUDGE_MODEL_KEYS,
             JUDGE_API_KEY_KEYS,
+            JUDGE_CHILD_KEYS,
+            JUDGE_MANAGED_CONFIG_KEYS,
+            JUDGE_MANIFEST_KEYS,
             DYNMEM_SCOPE_KEYS,
             DYN_MEM_QEXPAND_KEYS,
             DYN_MEM_REPORTBACK_KEYS,
