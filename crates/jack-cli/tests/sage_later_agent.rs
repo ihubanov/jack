@@ -111,8 +111,10 @@ def handle(c):
         # correct product behaviour.
         if len(request_line) < 2 or not request_line[0]:
             # Expected for a bare liveness probe; logged (not recorded as a request) so a
-            # zero-byte close can be told apart from an exception below.
-            log_err("NOREQ %r" % (head[:200],))
+            # zero-byte close can be told apart from an exception below. Log the REQUEST LINE
+            # only: header bytes are never diagnostic here, and this file is printed into a CI
+            # trace, so the write site must not carry anything header-shaped.
+            log_err("NOREQ first_line=%r headers=%d" % (lines[0][:120], max(len(lines) - 1, 0)))
             return
         method, path = request_line[0], request_line[1]
         headers = {}
@@ -529,9 +531,13 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
     );
 
     // One identity, unchanged by either session.
+    //
+    // Compared through the DERIVED PUBLIC id, never the seed bytes: `assert_eq!` prints its
+    // operands on failure, and a CI trace is a leak path — the seed must not reach it. The id is
+    // a deterministic function of the seed, so equal ids imply the same seed.
     assert_eq!(
-        read_key(&key),
-        fresh_bytes,
+        id_of(&read_key(&key)),
+        id,
         "no session may re-mint the identity"
     );
     assert_eq!(

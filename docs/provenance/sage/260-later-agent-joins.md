@@ -51,6 +51,12 @@ appends `NOREQ`/`EXC` rows beside the request record and prints that log plus th
 requests in the assertion message. No product behaviour is changed, and the row above is not
 evidence of a green until a run of this instrument actually greens.
 
+**Redaction (write-site, 2026-10-21).** Nothing printed on failure carries private key material:
+the record holds only `METHOD PATH X-Agent-Id`, where the id is the 64-hex **public** key the wire
+already sends and already printed before this branch; `NOREQ` rows now log the request line only
+(never header bytes); and the "same identity" assertion compares the DERIVED PUBLIC id instead of
+the raw seed, so a failing `assert_eq!` cannot dump the 32-byte seed into a CI trace.
+
 **Non-coverage (declared, not claimed).**
 
 - **§4 steps 3–4** (B moves the task to done; A can tell it did) are not driven: the shipped CLI has
