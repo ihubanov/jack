@@ -50,9 +50,13 @@
 #   - `FAIL: hunch reports ` — ops/bundle-pin-check.sh:44 at 678706a1, the checker's drift
 #     refusal, emitted by check_version. Used only as a SHAPE marker in the self-test.
 #
-# Residual, stated rather than papered over: the self-test's case 9 third clause asserts that
-# checker line, so it is stable against a reword of install.sh and NOT stable against a reword of
-# ops/bundle-pin-check.sh — a different owner than the installer.
+# Residual, stated rather than papered over: the self-test's case 9 third clause asserts the
+# checker's refusal line, but the line it matches is the FIXTURE checker's (heredoc'd below), not
+# the shipped ops/bundle-pin-check.sh's. So the differential pins the INVOCATION, not the
+# checker's prose: the fixture carries a copy of the checker's shape by design, and a reword of
+# the shipped script cannot red this gate. The consequence is the mirror of that stability — the
+# self-test cannot detect drift between the fixture and the shipped checker; the shipped checker
+# is exercised only by the real-run arm, on a real artifact, which is why that arm is required.
 #
 # Usage:
 #   ops/bundle-install-gate.sh <artifact-root|tarball> [--work DIR]
@@ -285,8 +289,9 @@ CHK
     #    for a reason unrelated to the gate. The three shape clauses are: rc!=0, the gate's own
     #    [install] class, and the CHECKER's refusal sentence surfacing in the installer's log
     #    (`FAIL: hunch reports '...'`, measured at c8d6a800:44). The third clause is what makes
-    #    this a pin-check refusal and not an unrelated installer bug — and it is the checker's
-    #    text, which this MR does not let drift.
+    #    this a pin-check refusal and not an unrelated installer bug — and it is the FIXTURE
+    #    checker's text (the heredoc below), so this clause pins the invocation contract, not the
+    #    shipped script's prose. A reword of ops/bundle-pin-check.sh leaves this green by design.
     make_artifact "$tmp/self-verify-fail" drift 1 compose
     expect "installer self-verifies and dies on drift -> install" 1 install \
         "$tmp/self-verify-fail" "FAIL: hunch reports '"
