@@ -281,8 +281,12 @@ if [ -n "$BUNDLE_LOCK" ]; then
         [ -f "$BUNDLE_ROOT/ops/$c" ] ||
             die "the bundle carries bundle.lock but not ops/$c — refusing an unverifiable bundle (#269 A1)"
     done
+    # -s, not -e: release.sh stages each of these with `install -m 0644/0755`, so a release-built
+    # bundle is always regular and non-empty — the flag changes nothing there, but a zero-byte
+    # member (or a dangling symlink) is exactly the "missing or empty" the artifact gate refuses,
+    # and install.sh must not be laxer than that gate.
     for c in jack sage-gui hunch.pyz; do
-        [ -e "$BUNDLE_ROOT/$c" ] || die "the bundle carries bundle.lock but not $c — refusing an incomplete bundle (#269 A1/S2)"
+        [ -s "$BUNDLE_ROOT/$c" ] || die "the bundle carries bundle.lock but $c is missing or empty — refusing an incomplete bundle (#269 A1/S2)"
     done
     say "$PROG install: verifying the bundle against its pins (shipped ops/bundle-pin-check.sh)"
     PREFIX="$PREFIX" bash "$BUNDLE_ROOT/ops/bundle-pin-check.sh" ||
