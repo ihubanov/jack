@@ -11,6 +11,7 @@
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -1320,12 +1321,23 @@ impl ToolRunner for PermittedRunner {
 /// mode's default, so nothing is removed (matching the observed reference). The engine's
 /// `deny beats allow` still governs a tool that is also in `JACK_PERM_DENY` (§3.4).
 pub(crate) fn engine_from_env(mode: PermissionMode, allowed_tools: &[String]) -> ModeEngine {
+    engine_from_env_with_latch(mode, allowed_tools, Arc::new(AtomicBool::new(false)))
+}
+
+/// [`engine_from_env`] with an explicit plan-approval latch. Production always starts a fresh
+/// (unapproved) latch; tests pass an existing one to build two engines over one approval (T-43).
+fn engine_from_env_with_latch(
+    mode: PermissionMode,
+    allowed_tools: &[String],
+    plan_approved: Arc<AtomicBool>,
+) -> ModeEngine {
     // `--no-guardrails` / `bypassPermissions` bypasses every check, including `JACK_PERM_DENY`
     // (docs/spec/core/cli-surface.md §3: "Bypass all permission checks").
     if mode == PermissionMode::BypassPermissions {
         return ModeEngine {
             mode,
             inner: RulesEngine::allow_all(),
+            plan_approved,
         };
     }
     let mut rules: Vec<PermissionRule> = std::env::var("JACK_PERM_DENY")
@@ -1375,7 +1387,11 @@ pub(crate) fn engine_from_env(mode: PermissionMode, allowed_tools: &[String]) ->
     } else {
         RulesEngine::new(Ruleset { rules })
     };
-    ModeEngine { mode, inner }
+    ModeEngine {
+        mode,
+        inner,
+        plan_approved,
+    }
 }
 
 /// Resolve the launch's effective [`PermissionMode`] from the CLI (#255).
@@ -1401,6 +1417,14 @@ pub(crate) fn resolve_mode(
 /// The tool names that MUTATE the workspace (the **edit class**). Used by the `plan` and
 /// `acceptEdits` arms of [`ModeEngine`].
 const EDIT_TOOLS: &[&str] = &["Write", "Edit"];
+
+/// The registered plan-exit tool (#263 / T-43). Under `plan` this tool's call is the plan
+/// **approval** path: the engine asks instead of denying, and a human answer of "approve" latches
+/// plan mode open. The latch is keyed on the **request** carrying this tool — not on which engine
+/// arm produced the ask — and the name is meaningful only because `ToolRuntime` dispatches only
+/// registered tools: a call merely named `ExitPlanMode` that is not in the set is refused as
+/// "No such tool available" before any permission verdict (see `jack-tools::runtime`).
+pub(crate) const EXIT_PLAN_TOOL: &str = "ExitPlanMode";
 
 /// Whether `tool` is an edit-class tool (writes files).
 fn is_edit_tool(tool: &str) -> bool {
@@ -1437,7 +1461,9 @@ fn is_mutating(request: &PermissionRequest) -> bool {
 /// - `dontAsk` — `Deny` (nothing is pre-approved → fail closed), and any `Ask` becomes `Deny`
 ///   (the mode never prompts);
 /// - `plan` — `Deny` for a **mutating** request (an edit-class tool or a non-read-only `Bash`),
-///   `Allow` otherwise (read-only analysis is permitted).
+///   `Allow` otherwise (read-only analysis is permitted); the registered [`EXIT_PLAN_TOOL`] asks
+///   for the plan block, and once the human approves it this engine's **latch** leaves read-only
+///   while `mode` stays `Plan` (T-43 — an engine-local override, not a mode transition).
 ///
 /// **Declared non-coverage (§8).** The mode-specific effects are *unobserved*
 /// (`docs/spec/perm/permission-model.md` §8: "plan (no writes), acceptEdits (auto-approve
@@ -1446,6 +1472,18 @@ fn is_mutating(request: &PermissionRequest) -> bool {
 pub(crate) struct ModeEngine {
     mode: PermissionMode,
     inner: RulesEngine,
+    /// T-43 plan-approval latch. Set only when the human approves the registered plan-exit
+    /// request; shared across clones so every layer of one launch (and a cross-mode test) sees the
+    /// same approval. `mode` is never rewritten — the latch is consulted by the plan arms.
+    plan_approved: Arc<AtomicBool>,
+}
+
+impl ModeEngine {
+    /// The plan-approval latch, for building a second engine over one approval (tests).
+    #[cfg(test)]
+    pub(crate) fn plan_approval_latch(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.plan_approved)
+    }
 }
 
 #[async_trait]
@@ -1464,11 +1502,26 @@ impl PermissionEngine for ModeEngine {
             .iter()
             .any(|rule| rule.tool == "*" || rule.tool == request.tool);
         let verdict = self.inner.evaluate(request, ctx).await;
+        // An explicit `Deny` wins in every mode (§3.4) — including over the plan block below.
+        if matched && matches!(verdict, Decision::Deny { .. }) {
+            return verdict;
+        }
+        // T-43: under `plan`, the registered plan-exit tool is the **approval** path and it ASKS —
+        // a plan review, not a permission denial, so the human can tell the two apart. This comes
+        // before an explicit `Allow` (a pre-approved `--allowed-tools ExitPlanMode` must not skip
+        // the plan review); the explicit `Deny` above still wins.
+        if self.mode == PermissionMode::Plan
+            && !self.plan_approved.load(Ordering::SeqCst)
+            && request.tool == EXIT_PLAN_TOOL
+        {
+            return Decision::Ask {
+                reason: plan_approval_reason(),
+            };
+        }
+        // The plan arms consult the latch: an approved plan block is an engine-local override, so
+        // a mutating request proceeds through the normal verdict while `mode` stays `Plan`.
+        let plan_approved = self.plan_approved.load(Ordering::SeqCst);
         if matched {
-            // An explicit `Deny` wins in every mode (§3.4).
-            if matches!(verdict, Decision::Deny { .. }) {
-                return verdict;
-            }
             match self.mode {
                 // auto-approve edits: an `Ask` on an edit tool becomes `Allow`.
                 PermissionMode::AcceptEdits
@@ -1484,8 +1537,9 @@ impl PermissionEngine for ModeEngine {
                         };
                     }
                 }
-                // plan forbids mutations even when an explicit rule would have allowed them.
-                PermissionMode::Plan if is_mutating(request) => {
+                // plan forbids mutations even when an explicit rule would have allowed them —
+                // until the plan block is approved.
+                PermissionMode::Plan if is_mutating(request) && !plan_approved => {
                     return Decision::Deny {
                         reason: plan_deny_reason(&request.tool),
                     };
@@ -1505,7 +1559,7 @@ impl PermissionEngine for ModeEngine {
                     request.tool
                 ),
             },
-            PermissionMode::Plan if is_mutating(request) => Decision::Deny {
+            PermissionMode::Plan if is_mutating(request) && !plan_approved => Decision::Deny {
                 reason: plan_deny_reason(&request.tool),
             },
             PermissionMode::Plan => Decision::Allow,
@@ -1515,11 +1569,30 @@ impl PermissionEngine for ModeEngine {
     fn dangerous_patterns(&self) -> &[DangerousPattern] {
         self.inner.dangerous_patterns()
     }
+
+    /// T-43: latch plan approval when the human approves the **plan-exit request**, keyed on the
+    /// request identity — not on which arm produced the ask (an explicit `JACK_PERM_ASK` on the
+    /// same request approves too). Any other tool's approval, in any mode, does nothing.
+    fn note_permission_answer(&self, request: &PermissionRequest, approved: bool) {
+        if approved && self.mode == PermissionMode::Plan && request.tool == EXIT_PLAN_TOOL {
+            self.plan_approved.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
-/// The refusal message for a mutation blocked by `plan` mode.
+/// The refusal message for a mutation blocked by `plan` mode. The parenthetical is the plan
+/// block's *reason* — distinct from a permission denial, and gone once the plan is approved
+/// (the latch makes the verdict `Allow` instead).
 fn plan_deny_reason(tool: &str) -> String {
-    format!("{tool} is not permitted in plan mode (read-only; no plan approver available).")
+    format!("{tool} is not permitted in plan mode (read-only until the plan is approved).")
+}
+
+/// The prompt shown when the registered plan-exit tool asks for the plan block under `plan` mode.
+fn plan_approval_reason() -> String {
+    format!(
+        "{} requires the plan to be approved before leaving read-only plan mode.",
+        EXIT_PLAN_TOOL
+    )
 }
 
 /// A [`PermissionEngine`] that consults the interactive session's **live permission mode** (**T-40**).
@@ -1555,6 +1628,12 @@ impl PermissionEngine for ModeGatedEngine {
     fn dangerous_patterns(&self) -> &[DangerousPattern] {
         self.inner.dangerous_patterns()
     }
+
+    /// Forward the human's answer to the wrapped engine (T-43 plan approval passes through this
+    /// layer; the outer toggle must not swallow it).
+    fn note_permission_answer(&self, request: &PermissionRequest, approved: bool) {
+        self.inner.note_permission_answer(request, approved);
+    }
 }
 
 #[cfg(test)]
@@ -1563,6 +1642,8 @@ mod engine_tests {
     use jack_perm::{PermissionContext, PermissionRequest};
     use serde_json::json;
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
 
     fn request(tool: &str) -> PermissionRequest {
         PermissionRequest {
@@ -1687,6 +1768,297 @@ mod engine_tests {
             ),
             "a mutating Bash command must be refused under plan"
         );
+    }
+
+    fn exit_plan() -> PermissionRequest {
+        PermissionRequest {
+            tool: EXIT_PLAN_TOOL.into(),
+            input: json!({ "plan": "1. read the code 2. write the fix" }),
+        }
+    }
+
+    /// T-43 acceptance: under `plan`, a mutation is a DENY whose reason names the plan block, the
+    /// registered plan-exit request is an ASK (not the denial), and approving that request latches
+    /// read-only OFF on the same engine — `PermissionMode` stays `Plan`.
+    #[tokio::test]
+    async fn plan_exit_request_asks_and_approval_latches_read_only_off() {
+        let engine = {
+            let _guard = env_guard();
+            engine_from_env(PermissionMode::Plan, &[])
+        };
+        // Pre-approval: reads pass; writes are refused with the plan-gate reason.
+        assert_eq!(
+            engine.evaluate(&request("Read"), &ctx()).await,
+            Decision::Allow
+        );
+        match engine.evaluate(&request("Write"), &ctx()).await {
+            Decision::Deny { reason } => assert!(
+                reason.contains("not permitted in plan mode"),
+                "the refusal must name the plan gate: {reason}"
+            ),
+            other => panic!("plan mode must deny Write, got {other:?}"),
+        }
+        // The plan-exit call is the ASK path — a plan review, not a permission denial.
+        assert!(
+            matches!(
+                engine.evaluate(&exit_plan(), &ctx()).await,
+                Decision::Ask { .. }
+            ),
+            "the registered plan-exit request must ask for the plan block"
+        );
+        // The human approves the plan block, keyed on the request identity.
+        engine.note_permission_answer(&exit_plan(), true);
+        // Read-only is now OFF: the same Write is permitted, and the plan-mode refusal reason is
+        // gone (not merely a different denial).
+        assert_eq!(
+            engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Allow,
+            "after approval the plan-mode reason must be gone"
+        );
+        assert_eq!(
+            engine.evaluate(&bash("rm -rf /tmp/x"), &ctx()).await,
+            Decision::Allow,
+            "a mutating Bash is permitted once the plan block is approved"
+        );
+        // The exit request no longer asks ...
+        assert!(!matches!(
+            engine.evaluate(&exit_plan(), &ctx()).await,
+            Decision::Ask { .. }
+        ));
+        // ... and the mode itself never transitioned: the latch is an engine-local override.
+        assert_eq!(engine.mode, PermissionMode::Plan);
+    }
+
+    /// T-43 negative: the latch is keyed on the REQUEST identity, not on "an ask was approved".
+    /// Approving a Write in default mode must not unlock a plan engine that shares the latch, and
+    /// a rejected plan-exit answer latches nothing.
+    #[tokio::test]
+    async fn approving_a_non_plan_exit_tool_never_latches() {
+        let (default_engine, plan_engine) = {
+            let _guard = env_guard();
+            std::env::set_var("JACK_PERM_ASK", "Write");
+            let plan = engine_from_env(PermissionMode::Plan, &[]);
+            let default = engine_from_env_with_latch(
+                PermissionMode::Default,
+                &[],
+                plan.plan_approval_latch(),
+            );
+            std::env::remove_var("JACK_PERM_ASK");
+            (default, plan)
+        };
+        // Default mode asks about a Write; the human says yes.
+        assert!(matches!(
+            default_engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Ask { .. }
+        ));
+        default_engine.note_permission_answer(&request("Write"), true);
+        // The plan engine sharing that latch must still refuse the edit.
+        assert!(
+            matches!(
+                plan_engine.evaluate(&request("Write"), &ctx()).await,
+                Decision::Deny { .. }
+            ),
+            "a non-exit approval must not unlock plan mode"
+        );
+        // A rejected plan-exit answer latches nothing either.
+        plan_engine.note_permission_answer(&exit_plan(), false);
+        assert!(matches!(
+            plan_engine.evaluate(&request("Write"), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+    }
+
+    /// T-43 interface claim: outside `plan`, the plan-exit request keeps the normal mode default
+    /// (it is not special-cased into an ask).
+    #[tokio::test]
+    async fn exit_plan_keeps_the_normal_default_outside_plan_mode() {
+        let default_engine = {
+            let _guard = env_guard();
+            engine_from_env(PermissionMode::Default, &[])
+        };
+        assert_eq!(
+            default_engine.evaluate(&exit_plan(), &ctx()).await,
+            Decision::Allow
+        );
+    }
+
+    /// T-43: an explicit `Deny` still wins over the plan block ask (§3.4 deny beats every mode).
+    #[tokio::test]
+    async fn explicit_deny_beats_the_plan_exit_ask() {
+        let engine = {
+            let _guard = env_guard();
+            std::env::set_var("JACK_PERM_DENY", EXIT_PLAN_TOOL);
+            let e = engine_from_env(PermissionMode::Plan, &[]);
+            std::env::remove_var("JACK_PERM_DENY");
+            e
+        };
+        assert!(matches!(
+            engine.evaluate(&exit_plan(), &ctx()).await,
+            Decision::Deny { .. }
+        ));
+    }
+
+    fn tool_ctx() -> jack_tools::ToolContext {
+        jack_tools::ToolContext {
+            workspace_root: PathBuf::from("/w"),
+            cwd: PathBuf::from("/w"),
+            call_id: "t43".into(),
+            allowed_roots: Vec::new(),
+        }
+    }
+
+    /// T-43 name-spoof negative: a call merely NAMED `ExitPlanMode` that the runtime has not
+    /// registered never reaches permission evaluation — the registry refuses it as
+    /// "No such tool available" — so it cannot latch plan approval.
+    #[tokio::test]
+    async fn an_unregistered_exit_plan_name_never_latches_plan_approval() {
+        let (engine, latch) = {
+            let _guard = env_guard();
+            let engine = Arc::new(engine_from_env(PermissionMode::Plan, &[]));
+            let latch = engine.plan_approval_latch();
+            (engine, latch)
+        };
+        // A ToolSet WITHOUT the registered plan-exit built-in: the name is all the caller supplied.
+        let runtime = jack_tools::ToolRuntime::new(
+            jack_tools::ToolSet::new(),
+            engine,
+            PathBuf::from("/w"),
+            WorkspaceTrust::Trusted,
+        );
+        let out = runtime
+            .invoke(EXIT_PLAN_TOOL, json!({ "plan": "x" }), &tool_ctx())
+            .await;
+        assert!(
+            matches!(&out, jack_tools::Outcome::Error { message } if message.contains("No such tool available")),
+            "an unregistered name must be refused by the registry: {out:?}"
+        );
+        assert!(
+            !latch.load(Ordering::SeqCst),
+            "the name alone must not latch plan approval"
+        );
+    }
+
+    /// A stand-in built-in for the chained test: records how many times it actually executed.
+    struct Recording {
+        name: String,
+        runs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl jack_tools::Tool for Recording {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn description(&self) -> &str {
+            "records invocations"
+        }
+        fn schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> jack_tools::Outcome {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            jack_tools::Outcome::ok("block shown")
+        }
+    }
+
+    /// T-43 chained assertion (declared as the follow-up in !550): a *registered* plan-exit call
+    /// under `plan`, driven through the real [`jack_tools::ToolRuntime`] seam, turns into an `Ask`;
+    /// with no approver on the `-p` path the runtime **fails closed**, the plan block never
+    /// executes, nothing latches, and the very next write is still denied. This is the negative
+    /// jack-pe asked to see: a plan block that was *emitted* but never *approved* cannot unlock
+    /// plan mode — the latch is reachable only through the approval event, never through content
+    /// or presence.
+    #[tokio::test]
+    async fn an_emitted_but_unapproved_plan_block_keeps_plan_mode_read_only() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (engine, latch) = {
+            let _guard = env_guard();
+            let engine = Arc::new(engine_from_env(PermissionMode::Plan, &[]));
+            let latch = engine.plan_approval_latch();
+            (engine, latch)
+        };
+        let exit_runs = Arc::new(AtomicUsize::new(0));
+        let write_runs = Arc::new(AtomicUsize::new(0));
+        let mut tools = jack_tools::ToolSet::new();
+        tools.register(Arc::new(Recording {
+            name: EXIT_PLAN_TOOL.to_string(),
+            runs: Arc::clone(&exit_runs),
+        }));
+        tools.register(Arc::new(Recording {
+            name: "Write".to_string(),
+            runs: Arc::clone(&write_runs),
+        }));
+        let runtime = jack_tools::ToolRuntime::new(
+            tools,
+            engine,
+            PathBuf::from("/w"),
+            WorkspaceTrust::Trusted,
+        );
+
+        // (1) The model emits the plan block. The request is registered and reaches the gate,
+        // which asks for the plan review ...
+        let asked = runtime
+            .invoke(
+                EXIT_PLAN_TOOL,
+                json!({ "plan": "1. read the code 2. write the fix" }),
+                &tool_ctx(),
+            )
+            .await;
+        match &asked {
+            jack_tools::Outcome::Denied { reason } => {
+                // EQUALITY, not `contains`: the ask reason plus the runtime's fail-closed wrapper,
+                // pinned exactly, so a different deny path that happens to mention approval fails.
+                assert_eq!(
+                    reason,
+                    &format!(
+                        "{} (no interactive approver available; denied)",
+                        plan_approval_reason()
+                    ),
+                    "the -p path must fail closed on exactly the plan-review reason"
+                );
+            }
+            other => panic!("an unapproved plan block must be denied, got {other:?}"),
+        }
+        // ... and no approver answered, so the block never ran and nothing latched.
+        assert_eq!(
+            exit_runs.load(Ordering::SeqCst),
+            0,
+            "the plan block must not execute before approval"
+        );
+        assert!(
+            !latch.load(Ordering::SeqCst),
+            "an emitted-but-unapproved plan block must not latch plan approval"
+        );
+
+        // (2) The same runtime still refuses the write: presence of a plan block is not approval.
+        let write = runtime
+            .invoke("Write", json!({ "path": "/w/a.rs" }), &tool_ctx())
+            .await;
+        match &write {
+            // EQUALITY on the shared helper, not `contains`: a second deny path with different
+            // wording (or a different gate) must fail this test.
+            jack_tools::Outcome::Denied { reason } => assert_eq!(
+                reason,
+                &plan_deny_reason("Write"),
+                "the write must be refused by exactly the plan gate"
+            ),
+            other => panic!("an unapproved plan must keep writes denied, got {other:?}"),
+        }
+        assert_eq!(
+            write_runs.load(Ordering::SeqCst),
+            0,
+            "the denied write must never reach the tool"
+        );
+
+        // (3) The refusal changed nothing about the gate itself: the exit request still asks.
+        assert!(matches!(
+            runtime
+                .invoke(EXIT_PLAN_TOOL, json!({ "plan": "1" }), &tool_ctx())
+                .await,
+            jack_tools::Outcome::Denied { .. }
+        ));
+        assert!(!latch.load(Ordering::SeqCst));
     }
 
     /// #255 — `dontAsk` never prompts: an unnamed tool is denied rather than allowed, and an
