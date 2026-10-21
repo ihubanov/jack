@@ -1228,16 +1228,18 @@ install-smoke:
 # (fresh HOME, explicit minimal PATH, sandbox TMPDIR), asserts the installed tree, then runs the
 # TARBALL'S OWN ops/bundle-health-check.sh. It is NOT install-smoke: install-smoke drives the
 # artifact's installer from THIS checkout and can reach this repo's ops/; this job uses only what
-# the artifact carries, which is exactly what an outside tester has. python3 is installed because
-# the script re-execs under a minimal PATH (/usr/local/bin:/usr/bin:/bin) and the health check's
-# judge step shells `python3`; rust:1-bookworm does not guarantee it.
+# the artifact carries, which is exactly what an outside tester has. The health check's judge step
+# shells `python3` under a minimal PATH (/usr/local/bin:/usr/bin:/bin). This image already ships
+# python3, and the apt install that used to sit here guarded nothing: on a runner with no DNS the
+# fetch fails (`Could not resolve 'deb.debian.org'`) while `apt-get update` still exits 0, so the
+# step was silent and the job passed on the base image. Assert the interpreter we depend on
+# instead — that goes RED if the image ever stops providing it.
 bundle-smoke:
   extends: .artifact-gate
-  before_script:
-    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3
   script:
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
     - 'echo "bundle-smoke artifact $ART"'
+    - python3 --version
     - bash ops/bundle-smoke.sh "$ART"
 
 # --- #203: the four ops/ gates that ask the SHIPPED BINARY a question and ran NOWHERE. --------
