@@ -13,22 +13,26 @@ with `cargo about generate` (or an equivalent tool) and ship it alongside this
 file. No third-party notice is reproduced inline here because the dependency set
 is pinned in `Cargo.lock` and changes over time.
 
-Bundled third-party executables
--------------------------------
-Jack bundles two third-party executables, both under the Apache License, Version
-2.0 (http://www.apache.org/licenses/LICENSE-2.0). Under Apache-2.0 §4, this
-attribution travels with them:
+Bundled third-party components
+------------------------------
+The release artifact (`jack-<version>-linux-x64.tar.gz`) bundles third-party
+components. Each carries its own licence, shipped under `THIRD-PARTY-LICENSES/`
+inside the artifact; this notice is the travelling attribution, nothing more.
+The pin of record for every component is `bundle.lock` (SAGE's own pin stays in
+`sage-version.lock`).
 
 - **SAGE** (`sage-gui`) — Jack's own memory node. Source:
-  https://github.com/l33tdawg/sage. Copyright its authors. **Pinned release:
-  `v11.23.23` (commit `96c297521ea5790029f1d0dffca0087db402d6e6`)** — the pin of
-  record is `sage-version.lock`. Redistributing a SAGE bundle publicly is subject
-  to confirming the arrangement with its author — this notice satisfies the
-  licence obligation, not that confirmation.
-- **Squire** — a built-in MCP server. Source:
-  https://github.com/ihubanov/appium-mcp. Copyright its author.
-
-Each carries its own `LICENSE`; ship those files alongside the respective binary.
+  https://github.com/l33tdawg/sage. Apache License 2.0. Copyright its authors.
+  Redistributing a SAGE bundle publicly is subject to confirming the arrangement
+  with its author — this notice satisfies the licence obligation, not that
+  confirmation.
+- **Hunch** (`hunch.pyz`) — the dynamic-memory judge. Source:
+  https://github.com/ihubanov/hunch. MIT License, Copyright (c) 2026 Infosec
+  Consult Ltd. Pinned release `v1.6.2`
+  (commit `5016deb108ad1511794cd75fc63fb83090cdaa14`).
+- **Squire** — a built-in MCP server (optional in the first bundle cut). Source:
+  https://github.com/ihubanov/appium-mcp. Apache License 2.0. Copyright its
+  author.
 
 Interoperability note
 ---------------------

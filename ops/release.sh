@@ -21,10 +21,16 @@
 # Usage:
 #   ops/release.sh [--version V] [--target TRIPLE] [--out DIR] [--no-sha256] [--print-version]
 #                  [--sage-gui PATH] [--no-sage] [--require-sage-bundle]
+#                  [--hunch PATH] [--no-hunch] [--require-bundle]
 #   SAGE node bundling (#147): the artifact carries the pinned sage-gui, sourced by ops/sage-vendor.sh
 #   (build from the pinned source) or --sage-gui <verified binary>. --no-sage omits it (dev only);
 #   --require-sage-bundle makes a missing node a FAILURE (the shipping path sets this). The
 #   artifact's CONTENTS are checked independently by ops/sage-bundle-gate.sh.
+#   Bundle composition (#269): --hunch <zipapp> adds the dynmem judge; the artifact also carries
+#   sage-version.lock, bundle.lock and the check scripts that consume them, so the install can
+#   verify itself on a clean machine. --require-bundle makes an incomplete bundle a FAILURE (the
+#   shipping path sets it). bundle.lock is emitted ONLY when every member is staged — its presence
+#   is install.sh's switch, and a half-built artifact carrying it would refuse to install.
 #
 # Version resolution: --version, else $CI_COMMIT_TAG, else `v<workspace.version>-g<short-sha>`,
 # where <workspace.version> is read from `[workspace.package]` in the root Cargo.toml — NEVER a
@@ -54,6 +60,13 @@ DO_SHA=1
 SAGE_GUI="${JACK_SAGE_GUI:-}"
 NO_SAGE=0
 REQUIRE_SAGE="${JACK_REQUIRE_SAGE_BUNDLE:-0}"
+# Bundle composition (#269). The artifact is the WHOLE stack, not just jack+sage-gui: it also
+# carries bundle.lock, the two pin-check scripts (so the check is reachable on a clean machine —
+# `ops/` is excluded from the export), and hunch.pyz when --hunch is given. --require-bundle
+# makes a missing REQUIRED component a FAILURE; the shipping path sets it.
+HUNCH_PYZ="${JACK_HUNCH_PYZ:-}"
+NO_HUNCH=0
+REQUIRE_BUNDLE="${JACK_REQUIRE_BUNDLE:-0}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -68,8 +81,12 @@ while [ $# -gt 0 ]; do
         --sage-gui=*) SAGE_GUI=${1#*=}; shift ;;
         --no-sage)   NO_SAGE=1; shift ;;
         --require-sage-bundle) REQUIRE_SAGE=1; shift ;;
+        --hunch)     HUNCH_PYZ=$2; shift 2 ;;
+        --hunch=*)   HUNCH_PYZ=${1#*=}; shift ;;
+        --no-hunch)  NO_HUNCH=1; shift ;;
+        --require-bundle) REQUIRE_BUNDLE=1; shift ;;
         --print-version) PRINT_VERSION=1; shift ;;
-        -h|--help)  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "release: unknown argument '$1'" >&2; exit 2 ;;
     esac
 done
@@ -177,6 +194,39 @@ for extra in LICENSE NOTICE; do
     fi
 done
 
+# --- the bundle's OWN record and checks (#269) ------------------------------------------
+# Both locks, and the check scripts that consume them. `ops/` is excluded from the publish
+# export, so without this the installer on a clean machine cannot verify anything it just
+# installed — the exact gap this artifact exists to close.
+install -m 0644 "$ROOT/sage-version.lock" "$STAGE/sage-version.lock"
+# bundle.lock is staged at the END, and ONLY when the bundle is complete: its mere presence
+# switches install.sh into "every member is mandatory" mode. A half-built artifact carrying it
+# would refuse to install (correctly) and red install-smoke for a reason nobody can act on.
+BUNDLE_OPS_OK=1
+mkdir -p "$STAGE/ops"
+for script in sage-pin-check.sh bundle-pin-check.sh bundle-health-check.sh; do
+    if [ -f "$ROOT/ops/$script" ]; then
+        install -m 0755 "$ROOT/ops/$script" "$STAGE/ops/$script"
+    else
+        BUNDLE_OPS_OK=0
+        echo "release: WARNING: ops/$script missing — the bundle cannot be completed without it" >&2
+    fi
+done
+
+# Third-party attribution that must TRAVEL with the binaries (Apache-2.0 §4 / MIT).
+mkdir -p "$STAGE/THIRD-PARTY-LICENSES"
+if [ -f "$ROOT/licensing/apache-2.0/LICENSE" ]; then
+    install -m 0644 "$ROOT/licensing/apache-2.0/LICENSE" "$STAGE/THIRD-PARTY-LICENSES/sage.LICENSE"
+fi
+if [ -f "$ROOT/licensing/third-party/hunch-LICENSE.txt" ]; then
+    install -m 0644 "$ROOT/licensing/third-party/hunch-LICENSE.txt" \
+        "$STAGE/THIRD-PARTY-LICENSES/hunch.LICENSE"
+elif [ "$REQUIRE_BUNDLE" = 1 ]; then
+    echo "release: ERROR: --require-bundle: licensing/third-party/hunch-LICENSE.txt is missing;" >&2
+    echo "         the MIT notice must travel with the zipapp" >&2
+    exit 1
+fi
+
 # --- bundle the pinned SAGE node (#147) ------------------------------------------------
 # Without this the artifact is brainless and install.sh's `$SRCDIR/sage-gui` branch never fires.
 GUI_DEST="$STAGE/sage-gui"
@@ -197,6 +247,57 @@ else
         exit 1
     fi
     echo "$WARN" >&2
+fi
+
+# --- bundle Hunch, the dynmem judge (#269, #271) ---------------------------------------
+# Prebuilt zipapp at the artifact root; install.sh places it at <prefix>/lib/jack/hunch.pyz and
+# invokes it as `python3 <path>` (no shebang, no exec bit). Its pin is verified HERE against
+# bundle.lock, so a zipapp built from the wrong commit never reaches a user.
+H_TAG="$(sed -n 's/^HUNCH_TAG=//p' "$ROOT/bundle.lock" | head -1)"
+H_SHA="$(sed -n 's/^HUNCH_SHA=//p' "$ROOT/bundle.lock" | head -1)"
+if [ "$NO_HUNCH" = 1 ]; then
+    echo "release: --no-hunch: the artifact will NOT contain hunch.pyz (dev build only)" >&2
+elif [ -n "$HUNCH_PYZ" ]; then
+    [ -f "$HUNCH_PYZ" ] || { echo "release: ERROR: --hunch $HUNCH_PYZ does not exist" >&2; exit 1; }
+    H_OUT="$(python3 "$HUNCH_PYZ" --version 2>&1 || true)"
+    case "$H_OUT" in
+        *"$H_TAG"*) ;;
+        *) echo "release: ERROR: bundled hunch reports '$H_OUT'; bundle.lock pins $H_TAG" >&2; exit 1 ;;
+    esac
+    case "$H_OUT" in
+        *"$H_SHA"*|*"${H_SHA:0:12}"*) ;;
+        *) echo "release: ERROR: bundled hunch does not report pinned commit $H_SHA (got: '$H_OUT')" >&2; exit 1 ;;
+    esac
+    install -m 0644 "$HUNCH_PYZ" "$STAGE/hunch.pyz"
+    echo "release: bundled hunch ($H_OUT)"
+else
+    H_WARN="release: WARNING: no hunch.pyz bundled — the artifact installs WITHOUT the dynmem judge (#271). Pass --hunch <zipapp>."
+    if [ "$REQUIRE_BUNDLE" = 1 ]; then
+        echo "$H_WARN" >&2
+        echo "release: --require-bundle: refusing to ship a judge-less artifact" >&2
+        exit 1
+    fi
+    echo "$H_WARN" >&2
+fi
+
+# --- bundle.lock: all-or-nothing -------------------------------------------------------
+# See the note at the top of the stage: its presence is install.sh's switch. Emit it only when
+# EVERY member is staged, so an incomplete artifact stays a valid legacy one instead of one that
+# refuses to install. --require-bundle turns "incomplete" into a FAILURE (the shipping path).
+BUNDLE_COMPLETE=0
+if [ "$BUNDLE_OPS_OK" = 1 ] && [ -f "$STAGE/hunch.pyz" ] && [ -f "$STAGE/sage-gui" ]; then
+    BUNDLE_COMPLETE=1
+fi
+if [ "$BUNDLE_COMPLETE" = 1 ]; then
+    install -m 0644 "$ROOT/bundle.lock" "$STAGE/bundle.lock"
+    echo "release: bundle complete — bundle.lock staged (install.sh will require every member)"
+elif [ "$REQUIRE_BUNDLE" = 1 ]; then
+    echo "release: ERROR: --require-bundle: the bundle is incomplete" >&2
+    echo "         (hunch.pyz / sage-gui / ops trio must all be staged)" >&2
+    exit 1
+else
+    echo "release: bundle INCOMPLETE — no bundle.lock in the artifact; it stays a legacy" >&2
+    echo "         jack+sage artifact and install.sh will not require the bundle" >&2
 fi
 
 mkdir -p "$OUT"

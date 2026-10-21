@@ -1039,7 +1039,7 @@ conformance:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -1154,6 +1154,9 @@ sage-bundle:
   rules: *release-inputs
   before_script: []
   script:
+    # The bundle pin check (#269) runs its negative-controlled self-test here: it is the script
+    # install.sh invokes on a clean machine, so a regression in it must fail before a ship.
+    - bash ops/bundle-pin-check.sh --self-test
     - bash ops/sage-bundle-gate.sh --self-test
     - bash ops/sage-bundle-gate.sh dist/jack-*.tar.gz
     - tar tzf dist/jack-*.tar.gz | grep -x './sage-gui'

@@ -61,9 +61,53 @@ check_bundle() {
             esac
         fi
     fi
+    # --- bundle members (#269) -----------------------------------------------------------
+    # `bundle.lock` present means install.sh will REQUIRE every member. A tarball carrying the
+    # lock but not the members is the failure this half exists to catch, in either direction.
+    # Its ABSENCE is a legacy jack+sage artifact and is stated, not failed — the transition
+    # window is exactly one MR wide and must stay green while slice C lands the payload.
+    local full="$tmp/full"
+    mkdir -p "$full"
+    tar xzf "$tb" -C "$full" 2>/dev/null || { echo "FAIL: could not extract $tb"; rc=1; }
+    if [ ! -f "$full/bundle.lock" ]; then
+        echo "note: no ./bundle.lock in the artifact — LEGACY jack+sage composition, member checks skipped"
+    else
+        local b_req b_tag b_sha member
+        b_req="$(sed -n 's/^HUNCH_REQUIRED=//p' "$full/bundle.lock" | head -1)"
+        b_tag="$(sed -n 's/^HUNCH_TAG=//p' "$full/bundle.lock" | head -1)"
+        b_sha="$(sed -n 's/^HUNCH_SHA=//p' "$full/bundle.lock" | head -1)"
+        for member in sage-version.lock ops/sage-pin-check.sh ops/bundle-pin-check.sh \
+                      ops/bundle-health-check.sh THIRD-PARTY-LICENSES/sage.LICENSE \
+                      THIRD-PARTY-LICENSES/hunch.LICENSE; do
+            if [ ! -e "$full/$member" ]; then
+                echo "FAIL: bundle.lock is present but ./$member is missing — install.sh would refuse"
+                rc=1
+            fi
+        done
+        if [ ! -f "$full/hunch.pyz" ]; then
+            if [ "${b_req:-0}" = "1" ]; then
+                echo "FAIL: HUNCH_REQUIRED=1 but ./hunch.pyz is not in the artifact"
+                rc=1
+            else
+                echo "note: HUNCH_REQUIRED=${b_req:-0} and ./hunch.pyz absent — judge not checked"
+            fi
+        else
+            local hout
+            hout="$(python3 "$full/hunch.pyz" --version 2>&1 || true)"
+            case "$hout" in *"$b_tag"*) ;; *) echo "FAIL: hunch reports '$hout'; bundle.lock pins $b_tag"; rc=1 ;; esac
+            case "$hout" in *"$b_sha"*|*"${b_sha:0:12}"*) ;;
+                *) echo "FAIL: hunch does not report pinned commit $b_sha (got '$hout')"; rc=1 ;; esac
+        fi
+        # No baked embedding endpoint (#269 S4/A6): the value must come from the user.
+        if grep -rqaE 'JACK_EMBED_URL=[^$"[:space:]]' "$full" 2>/dev/null; then
+            echo "FAIL: the artifact BAKES an embedding endpoint (JACK_EMBED_URL=<value>) — it must be user config only"
+            rc=1
+        fi
+    fi
+
     rm -rf "$tmp"
     if [ "$rc" -eq 0 ]; then
-        echo "OK: $tb contains an executable sage-gui matching pin $tag ($sha)"
+        echo "OK: $tb contains an executable sage-gui matching pin $tag ($sha) and its bundle members"
     fi
     return "$rc"
 }
@@ -105,7 +149,46 @@ _self_test() {
     if check_bundle "$tmp/drift.tgz" >/dev/null 2>&1; then echo "FAIL: drifting sage-gui NOT caught"; fails=$((fails + 1)); else
         echo "ok:   drifting sage-gui rejected"; fi
 
-    if [ "$fails" -eq 0 ]; then echo "SELF-TEST PASS: matching accepted; missing/!exec/drift rejected"; exit 0; fi
+    # --- bundle members (#269): the lock says "every member is mandatory" -----------------
+    mkfull() {  # mkfull <tar> <hunch-version-output> <drop-member|-> [embed-line]
+        rm -rf "$tmp/stage"; mkdir -p "$tmp/stage/ops" "$tmp/stage/THIRD-PARTY-LICENSES"
+        printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
+        mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
+        cp "$LOCK" "$tmp/stage/sage-version.lock"
+        printf 'HUNCH_TAG=%s\nHUNCH_SHA=%s\nHUNCH_REQUIRED=1\n' "$tag" "$sha" >"$tmp/stage/bundle.lock"
+        : >"$tmp/stage/ops/sage-pin-check.sh"; : >"$tmp/stage/ops/bundle-pin-check.sh"
+        : >"$tmp/stage/ops/bundle-health-check.sh"
+        : >"$tmp/stage/THIRD-PARTY-LICENSES/sage.LICENSE"; : >"$tmp/stage/THIRD-PARTY-LICENSES/hunch.LICENSE"
+        printf 'print(%s)\n' "'$2'" >"$tmp/stage/hunch.pyz"
+        [ "$3" = "-" ] || rm -f "$tmp/stage/$3"
+        [ -n "${4:-}" ] && printf '%s\n' "$4" >"$tmp/stage/install.sh"
+        mkstage "$1"
+    }
+
+    mkfull "$tmp/full.tgz" "hunch $tag+$sha" "-"
+    if check_bundle "$tmp/full.tgz" >/dev/null 2>&1; then echo "ok:   complete bundle accepted"; else
+        echo "FAIL: complete bundle rejected"; fails=$((fails + 1)); fi
+
+    mkfull "$tmp/nohunch.tgz" "hunch $tag+$sha" "hunch.pyz"
+    if check_bundle "$tmp/nohunch.tgz" >/dev/null 2>&1; then echo "FAIL: bundle with HUNCH_REQUIRED=1 and NO hunch.pyz NOT caught"; fails=$((fails + 1)); else
+        echo "ok:   required hunch missing rejected"; fi
+
+    mkfull "$tmp/nopin.tgz" "hunch $tag+$sha" "ops/bundle-pin-check.sh"
+    if check_bundle "$tmp/nopin.tgz" >/dev/null 2>&1; then echo "FAIL: bundle missing the shipped pin check NOT caught"; fails=$((fails + 1)); else
+        echo "ok:   missing ops/bundle-pin-check.sh rejected"; fi
+
+    mkfull "$tmp/hdrift.tgz" "hunch v0.0.0+deadbeefdeadbeef" "-"
+    if check_bundle "$tmp/hdrift.tgz" >/dev/null 2>&1; then echo "FAIL: drifting hunch NOT caught"; fails=$((fails + 1)); else
+        echo "ok:   drifting hunch rejected"; fi
+
+    mkfull "$tmp/embed.tgz" "hunch $tag+$sha" "-" 'JACK_EMBED_URL=https://baked.example/v1/embeddings'
+    if check_bundle "$tmp/embed.tgz" >/dev/null 2>&1; then echo "FAIL: a BAKED embedding endpoint NOT caught"; fails=$((fails + 1)); else
+        echo "ok:   baked JACK_EMBED_URL rejected"; fi
+
+    if [ "$fails" -eq 0 ]; then
+        echo "SELF-TEST PASS: matching accepted; missing/!exec/drift, bundle members, required hunch, baked endpoint rejected"
+        exit 0
+    fi
     echo "SELF-TEST FAIL: $fails case(s)"; exit 1
 }
 
