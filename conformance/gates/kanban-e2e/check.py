@@ -399,32 +399,241 @@ def _proc_starttime(pid):
         return None
 
 
-def _stop_proc_group(proc):
-    """Stop a node the gate started: SIGTERM its own session/group, then SIGKILL if it lingers. A
-    `sage-gui` manages its own children, so signalling the GROUP (not the lone pid) is what actually
-    frees the four ports."""
-    if proc is None or proc.poll() is not None:
-        return
+def _group_extinct(pgid):
+    """True when the process group has NO members left (`killpg(pgid, 0)` answers ESRCH).
+
+    The DIRECT child exiting is not this signal. A `sage-gui` manages its own children, and a member
+    that outlives the leader keeps the `sage.instance.lock` flock held: the next attempt starts a
+    fresh node on the same SAGE_HOME ~0 ms later and dies `rc=73` on that lock (job 68801). Waiting
+    only on the direct child therefore spends the retry — the one thing that exists for the load
+    case — on a state the stop was supposed to have cleared.
+    """
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except (OSError, ProcessLookupError):
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False  # EPERM/misc: the group may still exist; extinction is not proven
+    return False
+
+
+def _await_group_extinct(pgid, timeout):
+    """Bounded poll for group extinction; SIGKILL the group once at the deadline, then poll again."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _group_extinct(pgid):
+            return True
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _group_extinct(pgid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _stop_proc_group(proc, timeout=8):
+    """Stop a node the gate started: SIGTERM its session/group, SIGKILL it if it lingers, and return
+    only once the GROUP IS EXTINCT. Returns that post-condition (`False` = declared residual: the
+    group outlived both signals, so the caller must not assume its lock was released).
+
+    The pgid used here is `proc.pid`, not `os.getpgid(proc.pid)`. Every caller stops a child started
+    with `start_new_session=True`, which makes it a session and group leader, so `pgid == sid ==
+    pid`. Resolving the pgid lazily is what broke the leader-exited case: once the leader is reaped
+    its pid no longer resolves, yet the kernel keeps the pgid valid for its surviving members — so
+    they were unreachable and this function returned without signalling anything at all.
+    """
+    if proc is None:
+        return True
+    pgid = proc.pid
+    # SIGTERM the GROUP even when the leader is already dead: that is the `:406` case, where the
+    # old early return sent no signal at all and the survivors were never reached.
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    try:
+        proc.wait(timeout=timeout)  # returns at once if the leader has already exited
+    except subprocess.TimeoutExpired:
+        pass
+    return _await_group_extinct(pgid, timeout)
+
+
+# The node's instance flock, relative to the SAGE_HOME the gate exports to its children
+# (`_start_primed_node`): the observed path in job 68801 was
+# `/tmp/jack-e2e-18x5i1sk/node/sage/sage.instance.lock`.
+LOCK_REL = "sage.instance.lock"
+
+
+def _lock_ident(path):
+    """`(major, minor, inode)` of the lock path NOW, or `None`.
+
+    `/proc/locks` prints the device as `maj:min` in HEX and the inode in DECIMAL, while
+    `os.stat().st_dev` is an opaque encoded int — so the identity is built from `os.major`/
+    `os.minor`, never from `st_dev` directly (comparing those never matches, and every run would
+    read "no row -> free").
+    """
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+
+
+def _proc_locks_holders(ident):
+    """`/proc/locks` rows for `ident` = `(major, minor, inode)` — ground truth, not an acquisition.
+
+    WHY NOT ACQUIRE A LOCK. `flock(2)` and `fcntl(2)/F_SETLK` are DISJOINT lock spaces over the same
+    inode, so a `flock` probe answers "free" on a file a POSIX lock holds — a permanent false green
+    on exactly the escape class this witness exists for. `open()`'s creating a FRESH inode when the
+    path was unlinked is the second one. Reading the kernel's own table has neither failure mode and
+    names the holder's pid and primitive.
+
+    Row format (`/proc/locks`): `<id>: <type: FLOCK|POSIX|OFDLCK> ADVISORY <mode> <pid>
+    <maj>:<min>:<inode> <start> <end>` — major/minor in HEX, inode in DECIMAL (matches `st_ino`).
+    Returns `(rows, None)` or `(None, why)` when the table cannot be read (non-Linux).
+    """
+    try:
+        with open("/proc/locks", encoding="utf-8") as handle:
+            raw = handle.read()
+    except OSError as err:
+        return None, f"/proc/locks unreadable: {err}"
+    rows = []
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        parts = fields[5].split(":")
+        if len(parts) != 3:
+            continue
         try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=8)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-    except (OSError, ProcessLookupError):
-        proc.kill()
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
+            major, minor, inode = int(parts[0], 16), int(parts[1], 16), int(parts[2])
+        except ValueError:
+            continue
+        if (major, minor, inode) == ident:
+            rows.append({"type": fields[1], "pid": fields[4],
+                         "dev_ino": (major, minor, inode)})
+    return rows, None
+
+
+def _describe_holder(row):
+    """Name a `/proc/locks` holder. `OFDLCK` rows print pid `-1` (an open file description, not a
+    process), so saying "pid -1" would send the next reader looking for a process that never
+    existed."""
+    if row["type"] == "OFDLCK":
+        return "OFDLCK owner = file description (pid -1)"
+    return f"{row['type']} held by pid {row['pid']}"
+
+
+def _lock_control(path):
+    """The node-UP half of the probe control: the CAPTURE, as a PAIR of the path and its row.
+
+    Returns `(captured, line)`. `captured` is `{"dev_ino": (major, minor, inode), "row": row}` — the
+    stat triple AND the row read at the moment the row is asserted present. A row-only capture has
+    nothing to compare later; a path-only capture cannot see an unlinked inode. If the two disagree
+    (the path was replaced between the two reads) the capture is NOT stored as a baseline: it is a
+    setup error, and the stop-time verdict must read `unknown`, never `free`.
+
+    The gate never OPENS the lock file: only `os.stat` here. An acquired lock would appear as a
+    held row, and for `OFDLCK` the pid is `-1`, so pid-based self-exclusion is unavailable for
+    exactly the class that has no pid.
+    """
+    stat_ident = _lock_ident(path)
+    if stat_ident is None:
+        return None, (f"lock probe control FAILED: no lock file at {path} while the node was up "
+                      "-> the lock state reads UNKNOWN, never 'free'")
+    rows, why = _proc_locks_holders(stat_ident)
+    if rows is None:
+        return None, f"lock probe control UNAVAILABLE: {why} -> the lock state reads UNKNOWN"
+    if not rows:
+        return None, (f"lock probe control FAILED: no /proc/locks row for {path} while the node "
+                      "was up -> the lock state reads UNKNOWN, never 'free'")
+    row = rows[0]
+    if row["dev_ino"] != stat_ident:
+        return None, (f"lock probe control SETUP ERROR: stat {stat_ident} != row {row['dev_ino']} "
+                      "-> no baseline captured; the lock state reads UNKNOWN")
+    return ({"dev_ino": stat_ident, "row": row},
+            f"lock probe control: {_describe_holder(row)} for {path} while the node is up")
+
+
+def _lock_diagnostic(path):
+    """One REPORT-ONLY line about the lock path, for the stand-up that never answered.
+
+    That path has no node-up moment to capture a baseline from, so `_lock_verdict` cannot speak
+    there and nothing on it is asserted beyond group extinction. Without this line the incident
+    that motivated the whole fix (job 68801) leaves the holder inferable only from the NEXT
+    attempt's `rc=73`, so the trace names it instead: absent / present with no row / who holds it.
+    """
+    ident = _lock_ident(path)
+    if ident is None:
+        return f"lock {path}: absent at the failed stand-up"
+    rows, why = _proc_locks_holders(ident)
+    if rows is None:
+        return f"lock {path}: present, holders unreadable ({why})"
+    if not rows:
+        return f"lock {path}: present, no /proc/locks row"
+    return f"lock {path}: {_describe_holder(rows[0])} (diagnostic, not a verdict)"
+
+
+def _lock_verdict(path, captured=None):
+    """`(state, detail)` for the node's instance lock, in three states:
+
+    - `held` — a `/proc/locks` row exists for the CAPTURED dev:ino: names the holder and primitive.
+    - `free` — the path is still the captured inode AND has no row. Only this state is called free.
+    - `unknown` — no capture, the path vanished, or its inode changed. Never "free": a descendant
+      may have unlinked the path while holding the old inode, and a recreated path is a fresh inode.
+      The comparison is against the CAPTURE, never a fresh stat: an inode recycled by an unrelated
+      file can only produce a false free if it is re-matched, so a changed inode is `unknown`.
+
+    `unknown` FAILS every "lock free" assertion — in the retry line, in cases (a), (b) and (c)
+    alike. A verdict that says nothing must not green anything.
+    """
+    if captured is None:
+        return "unknown", "no row was seen for the lock inode while the node was up"
+    now = _lock_ident(path)
+    if now is None:
+        return "unknown", f"{path} vanished since its inode was captured"
+    if now != captured["dev_ino"]:
+        return "unknown", f"{path} inode {now} != captured {captured['dev_ino']}"
+    rows, why = _proc_locks_holders(captured["dev_ino"])
+    if rows is None:
+        return "unknown", why or "no /proc/locks"
+    if rows:
+        return "held", _describe_holder(rows[0])
+    return "free", "no /proc/locks row for the captured inode"
+
+
+def _reap_before_retry(proc, lock_path, captured=None):
+    """Stop an attempt's process group before the next attempt and say what was actually reaped.
+
+    The lines are deliberately DIFFERENT drift classes, because they need different fixes:
+    a group that still has members is an INCOMPLETE reap; a group that is extinct while a
+    `/proc/locks` row still exists is an ESCAPE — a member that called `setsid` left the group and
+    a group kill cannot reach it, which is not a reap that ran late. `no pid reaped before retry`
+    is the negative: nothing was left, so the positive line stays falsifiable.
+
+    `captured` is the control's row while the node was UP. Without it the verdict is `unknown`,
+    and the line says so rather than claiming a lock was freed.
+    """
+    if proc is None:
+        return "no pid reaped before retry"
+    pgid = proc.pid
+    if _group_extinct(pgid):
+        return "no pid reaped before retry"
+    _stop_proc_group(proc)
+    base = f"killed pid {proc.pid} (group {pgid}) before retry"
+    if not _group_extinct(pgid):
+        return base + ", but the GROUP still has members (incomplete reap)"
+    state, detail = _lock_verdict(lock_path, captured)
+    if state == "held":
+        return base + f", but {lock_path} is STILL HELD: an ESCAPED holder ({detail})"
+    if state == "free":
+        return base + ", lock free (no /proc/locks row; inode matches the capture)"
+    return base + f", lock state UNKNOWN: {detail} (not 'held' or 'free')"
 
 
 # The stand-up budget is a FIXED constant, deliberately not env-tunable. A knob CI can widen to
@@ -455,6 +664,14 @@ def _last_log_line(path, limit=400):
     return (lines[-1] if lines else "")[:limit]
 
 
+def _seconds_since_last_line(path):
+    """Seconds since the child last wrote to its capture; `None` when it never wrote or is gone."""
+    try:
+        return max(0.0, time.time() - os.path.getmtime(path))
+    except (OSError, TypeError):
+        return None
+
+
 def _standup_failure(sage_bin, log_path, proc, started, budget):
     """A DISTINCT reason per failure mode: not-a-file / exited rc=N / no answer in Ns.
 
@@ -472,8 +689,13 @@ def _standup_failure(sage_bin, log_path, proc, started, budget):
         load = tuple(round(value, 2) for value in os.getloadavg())
     except (AttributeError, OSError):  # getloadavg is Unix-only
         load = None
+    # "Silent for N s" separates a WEDGED start from a SLOW one in a single read: the child wrote
+    # `chain_id` and then nothing for the last ~27 s of its budget (job 68801), which a bare
+    # elapsed cannot show. One mtime stat, no new state.
+    silent = _seconds_since_last_line(log_path)
+    silent_part = f", silent {silent:.0f}s" if silent is not None else ""
     return (f"no answer in {elapsed:.1f}s (budget {budget:g}s, nproc={os.cpu_count()}, "
-            f"loadavg={load}): {_last_log_line(log_path) or '(no log output)'}")
+            f"loadavg={load}{silent_part}): {_last_log_line(log_path) or '(no log output)'}")
 
 
 def _captured_tail(log_path, lines=5):
@@ -572,8 +794,12 @@ def _start_primed_node(sage_bin, sage_home, timeout=_STANDUP_BUDGET_S):
     deadline = started + timeout
     while time.time() < deadline:
         if proc.poll() is not None:
-            return None, None, _standup_failure(sage_bin, log_path, proc, started, timeout), \
-                log_path
+            # The LEADER exited on its own; its group may still have members holding the lock, so
+            # this path must stop the group too — it used to return without signalling anything.
+            # Measure the reason first: SIGTERM may add teardown noise to the capture.
+            reason = _standup_failure(sage_bin, log_path, proc, started, timeout)
+            _stop_proc_group(proc)
+            return None, None, reason, log_path
         if addr_answers(rest):
             return proc, sentinel, "", log_path
         time.sleep(0.2)
@@ -666,6 +892,11 @@ def e2e(jack_bin, sage_bin, timeout_s):
         # it re-primes.
         env = env_for(cfg)
         import_marker = os.path.join(sage_home, "import-done.txt")
+        # What the previous attempt's stop actually reaped. Printed at the TOP of the next attempt
+        # (`before retry` only means something where a retry follows), and it separates a reap that
+        # worked from a group that was already empty (68801: attempt 2 died `rc=73` on a lock the
+        # previous stop never freed).
+        reap_line = ["no pid reaped before retry"]
 
         def attempt(index):
             """One attempt: re-seed, then stand up a FRESH child and read the board.
@@ -675,6 +906,8 @@ def e2e(jack_bin, sage_bin, timeout_s):
             launches a NEW process (new pid) and opens a NEW capture file. The previous attempt's
             process group is stopped (below, or in the failure branch) before the next call.
             """
+            if index:
+                report.append(f"[step1] {reap_line[0]}")
             # Rotate the completion marker WITH the seed. `autoImport` removes only
             # `pending-import.json`, so a marker left by an earlier attempt would otherwise
             # satisfy the wait below instantly and this retry would read a board its fresh node
@@ -696,8 +929,19 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 if capture:
                     report.append(
                         f"[step1] child capture {capture} (tail): {_captured_tail(capture)}")
+                report.append(
+                    f"[step1] {_lock_diagnostic(os.path.join(sage_home, LOCK_REL))}")
+                reap_line[0] = "no pid reaped before retry"  # the stand-up stopped its own group
                 _stop_node(cfg)
                 return False, None, standup_why
+            # The node-UP half of the probe control: a /proc/locks row for its lock inode while it
+            # is alive. That row is the captured baseline the stop-time verdict compares against —
+            # without it, "no row now" could mean a freed lock OR an unlinked inode, and the line
+            # would say UNKNOWN rather than free. The row's type token is the only ground truth on
+            # which primitive the SHIPPED node picks.
+            lock_path = os.path.join(sage_home, LOCK_REL)
+            captured, control_line = _lock_control(lock_path)
+            report.append(f"[step1] {control_line}")
             try:
                 landed, why = _await_import(sage_home)
                 if not landed:
@@ -721,8 +965,10 @@ def e2e(jack_bin, sage_bin, timeout_s):
                 return False, (result, sentinel), "the board did not carry the seeded task"
             finally:
                 # `jack` stops the node it attached to on exit; this covers a run that did not, and
-                # frees the four ports so the next attempt (or step 5) can bind them.
-                _stop_proc_group(prime)
+                # frees the four ports so the next attempt (or step 5) can bind them. Returns the
+                # post-condition, not just "signalled": a group member that outlives the leader
+                # keeps `sage.instance.lock` and the retry dies `rc=73` on it (job 68801).
+                reap_line[0] = _reap_before_retry(prime, lock_path, captured)
                 _stop_node(cfg)
 
         ok, outcome, failures = _run_attempts(attempt, attempts=3)
@@ -995,6 +1241,186 @@ def _self_test():
               and re.search(r"no answer in \d+\.\d+s \(budget 0\.6s, nproc=", why_hang)
               is not None
               and f"nproc={os.cpu_count()}" in why_hang and "loadavg=" in why_hang)
+
+        # ---- the REAP post-condition: the GROUP dies, and the lock ROW goes with it -------------
+        # Job 68801: attempt 1 timed out, the stop returned on the DIRECT child alone, and attempts
+        # 2/3 died `rc=73` on a `sage.instance.lock` still held by a member that outlived the
+        # leader. The two facts are measured separately and never merged: `killpg(pgid, 0)` ->
+        # ESRCH is group extinction; the lock is a `/proc/locks` READ keyed on the full dev:ino
+        # triple captured while the holder was up. ESRCH does not imply the lock is free (a
+        # `setsid` holder leaves the group with its fd), and "no row now" does not either unless a
+        # capture exists — hence `unknown`, which FAILS every "lock free" row rather than noting it.
+        #
+        # The fixtures are FORCED STOPS at low load: holder stubs, no node, no waiting. A green
+        # `--e2e` could not prove this — a successful attempt never takes the stop path.
+        def holder_stub(name, body):
+            return stub(os.path.join(root, name),
+                        "import fcntl, os, sys, time\n"
+                        "home = os.environ['SAGE_HOME']\n" + body)
+
+        def launch_holder(stub_path, home):
+            env = dict(os.environ, SAGE_HOME=home)
+            proc = subprocess.Popen([stub_path], env=env, start_new_session=True,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.STDOUT)
+            deadline = time.time() + 5.0
+            while (time.time() < deadline
+                   and not os.path.exists(os.path.join(home, "held.marker"))):
+                time.sleep(0.05)
+            return proc
+
+        def verdict_detail(verdict):
+            return f"lock state {verdict[0]}: {verdict[1]}"
+
+        # (a) the leader is ALIVE at the stop — the ordinary timeout arm's shape. The stub holds
+        # the lock exactly as a node does, so the capture control runs against a real row.
+        alive_body = (
+            "fd = os.open(os.path.join(home, 'sage.instance.lock'),\n"
+            "             os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "open(os.path.join(home, 'held.marker'), 'w').write('1')\n"
+            "time.sleep(60)\n"
+        )
+        alive_home = standup_home(root, "reap-alive")
+        alive_proc = launch_holder(holder_stub("holder-alive", alive_body), alive_home)
+        alive_path = os.path.join(alive_home, LOCK_REL)
+        alive_cap, alive_ctl = _lock_control(alive_path)
+        holds("probe control (a): a FLOCK row is VISIBLE while the holder is up — captured",
+              alive_cap is not None and "FLOCK" in alive_ctl, alive_ctl)
+        try:
+            _stop_proc_group(alive_proc)
+            holds("reap (a): leader ALIVE at the stop -> the GROUP is extinct",
+                  _group_extinct(alive_proc.pid), "group still has members")
+            verdict_a = _lock_verdict(alive_path, alive_cap)
+            holds("reap (a): the lock is FREE — an 'unknown' verdict FAILS here too",
+                  verdict_a[0] == "free", verdict_detail(verdict_a))
+        finally:
+            _stop_proc_group(alive_proc)
+
+        # (b) the LEADER is DEAD before the stop (it exits rc=3; a forked member keeps the group
+        # and the lock). Main's `:406` early return sent NO signal on this path: the survivors
+        # were unreachable because the pgid was resolved lazily from a reaped pid. This is the
+        # red->green differential; (a) is a regression guard on the ordinary timeout path.
+        dead_body = (
+            "if os.fork() == 0:\n"
+            "    fd = os.open(os.path.join(home, 'sage.instance.lock'),\n"
+            "                 os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "    open(os.path.join(home, 'held.marker'), 'w').write('1')\n"
+            "    time.sleep(60)\n"
+            "    os._exit(0)\n"
+            "sys.exit(3)\n"
+        )
+        dead_home = standup_home(root, "reap-dead-leader")
+        dead_proc = launch_holder(holder_stub("holder-dead-leader", dead_body), dead_home)
+        dead_path = os.path.join(dead_home, LOCK_REL)
+        dead_cap, dead_ctl = _lock_control(dead_path)
+        holds("probe control (b): the surviving member's row is VISIBLE while the leader is gone",
+              dead_cap is not None, dead_ctl)
+        try:
+            dead_proc.wait(timeout=5)  # reap the leader: the `:406` precondition
+            holds("reap (b): the leader HAS exited before the stop (the :406 precondition)",
+                  dead_proc.poll() is not None)
+            _stop_proc_group(dead_proc)
+            holds("reap (b): leader DEAD at reap time -> the surviving member's GROUP is stopped",
+                  _group_extinct(dead_proc.pid), "group still has members")
+            verdict_b = _lock_verdict(dead_path, dead_cap)
+            holds("reap (b): the lock is FREE — 'unknown' fails hard, distinct from held/free",
+                  verdict_b[0] == "free", verdict_detail(verdict_b))
+        finally:
+            _stop_proc_group(dead_proc)
+
+        # (c) the ESCAPE class must be NAMED, not merged into "incomplete reap": a member that
+        # called `setsid` leaves the process group, so the group kill CANNOT reach it and the row
+        # survives. `_reap_before_retry` must say ESCAPE and name the holder — the alternative
+        # message ("group still has members") would send the next reader to the wrong fix.
+        escape_body = (
+            "if os.fork() == 0:\n"
+            "    os.setsid()\n"
+            "    fd = os.open(os.path.join(home, 'sage.instance.lock'),\n"
+            "                 os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            "    open(os.path.join(home, 'held.marker'), 'w').write('1')\n"
+            "    open(os.path.join(home, 'escaped.pid'), 'w').write(str(os.getpid()))\n"
+            "    time.sleep(60)\n"
+            "    os._exit(0)\n"
+            "time.sleep(60)\n"
+        )
+        escape_home = standup_home(root, "reap-escape")
+        escape_proc = launch_holder(holder_stub("holder-escape", escape_body), escape_home)
+        escape_path = os.path.join(escape_home, LOCK_REL)
+        escape_cap, escape_ctl = _lock_control(escape_path)
+        escaped_pid = None
+        try:
+            try:
+                with open(os.path.join(escape_home, "escaped.pid"), encoding="utf-8") as handle:
+                    escaped_pid = int(handle.read() or 0) or None
+            except (OSError, ValueError):
+                pass
+            escape_line = _reap_before_retry(escape_proc, escape_path, escape_cap)
+            holds("escape: group extinct + the row survives -> named ESCAPE, not 'incomplete'",
+                  "ESCAPE" in escape_line and _group_extinct(escape_proc.pid), escape_line)
+            holds("escape: the line names the holder (pid + primitive), not just 'held'",
+                  "pid" in escape_line and ("FLOCK" in escape_line or "POSIX" in escape_line),
+                  escape_line)
+        finally:
+            if escaped_pid:
+                try:
+                    os.kill(escaped_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            _stop_proc_group(escape_proc)
+
+        # The read must be PRIMITIVE-AGNOSTIC: `flock(2)` and `fcntl(2)/F_SETLK` are disjoint lock
+        # spaces, and an acquisition probe would answer "free" on the second. A POSIX-locked inode
+        # has to be visible here too, or the witness is green only for the primitive it was written
+        # against — the false green this probe replaced.
+        posix_body = (
+            "fd = os.open(os.path.join(home, 'sage.instance.lock'),\n"
+            "             os.O_RDWR | os.O_CREAT, 0o644)\n"
+            "fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "open(os.path.join(home, 'held.marker'), 'w').write('1')\n"
+            "time.sleep(60)\n"
+        )
+        # The UNLINK class: the holder lives, the path is gone. A path-only probe would call this
+        # free; the verdict must be `unknown` (no path to match the capture) and the retry line must
+        # say UNKNOWN — the state is asserted reachable so the branch cannot rot into a silent pass.
+        unlink_home = standup_home(root, "reap-unlink")
+        unlink_proc = launch_holder(
+            holder_stub("holder-unlink", (
+                "fd = os.open(os.path.join(home, 'sage.instance.lock'),\n"
+                "             os.O_RDWR | os.O_CREAT, 0o644)\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                "open(os.path.join(home, 'held.marker'), 'w').write('1')\n"
+                "time.sleep(60)\n"
+            )), unlink_home)
+        unlink_path = os.path.join(unlink_home, LOCK_REL)
+        unlink_cap, unlink_ctl = _lock_control(unlink_path)
+        try:
+            os.remove(unlink_path)  # the holder still has the fd; the PATH is what disappeared
+            holds("unlink: path gone while the holder lives -> 'unknown', never 'free'",
+                  _lock_verdict(unlink_path, unlink_cap)[0] == "unknown",
+                  verdict_detail(_lock_verdict(unlink_path, unlink_cap)))
+            unlink_line = _reap_before_retry(unlink_proc, unlink_path, unlink_cap)
+            holds("unlink: the retry line says UNKNOWN, and does not claim a freed lock",
+                  "lock state UNKNOWN" in unlink_line and "lock free" not in unlink_line,
+                  unlink_line)
+        finally:
+            _stop_proc_group(unlink_proc)
+
+        posix_home = standup_home(root, "reap-posix")
+        posix_proc = launch_holder(holder_stub("holder-posix", posix_body), posix_home)
+        posix_path = os.path.join(posix_home, LOCK_REL)
+        posix_cap, posix_ctl = _lock_control(posix_path)
+        holds("probe control (posix): an fcntl/F_SETLK lock is VISIBLE too (primitive-agnostic)",
+              posix_cap is not None and "POSIX" in posix_ctl, posix_ctl)
+        try:
+            _stop_proc_group(posix_proc)
+            verdict_posix = _lock_verdict(posix_path, posix_cap)
+            holds("probe control (posix): the row is GONE after the holder stops",
+                  verdict_posix[0] == "free", verdict_detail(verdict_posix))
+        finally:
+            _stop_proc_group(posix_proc)
 
         # The ANSWERING attempt's budget (30 s in `retry_attempt` below) cannot be shown by the
         # retry fixture itself: on an idle machine that stub answers well inside 5 s, so reverting
