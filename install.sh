@@ -12,6 +12,15 @@
 # The artifact is a statically-linked Linux x86-64 binary (no libc, no interpreter, no
 # Rust toolchain on the host). Installing is a copy; running needs nothing else.
 #
+# Full bundle (#269 / #272): a `bundle.lock` beside this script marks the artifact as the
+# complete stack — `jack` + `sage-gui` + a prebuilt `hunch.pyz` judge + the shipped
+# `ops/{bundle-pin-check,bundle-health-check}.sh`. In that shape all three components are
+# installed, every pin is checked, the health check runs, and ANY drift or missing piece is a
+# hard failure (never the old "could not verify manually" note). The Hunch zipapp needs
+# `python3 >= 3.10` on the host — checked and FAILED loudly, not warned, when absent.
+# An artifact without `bundle.lock` (the legacy jack / sage-only shape) installs exactly as
+# before: no new hard requirements.
+#
 # Usage:
 #   install.sh [--prefix DIR] [--version V] [--from PATH|URL] [--base-url URL] [--help]
 #
@@ -172,6 +181,18 @@ DESTDIR="$PREFIX/bin"
 mkdir -p "$DESTDIR" || die "cannot create $DESTDIR"
 install -m 0755 "$BINARY" "$DESTDIR/$PROG" || die "failed to install to $DESTDIR/$PROG"
 
+# --- 2a. bundle pins (#269 / #272) -----------------------------------------------------
+# A FULL bundle carries `bundle.lock` next to this script and beside the binaries. Its presence
+# is what makes the pin + health checks MANDATORY; a legacy jack/sage-only artifact has no
+# bundle.lock and keeps the old behaviour byte-for-byte (its ops/ checks may be absent).
+BUNDLE_ROOT=""
+BUNDLE_LOCK=""
+if [ -n "$SRCDIR" ] && [ -f "$SRCDIR/bundle.lock" ]; then
+    BUNDLE_ROOT="$SRCDIR"; BUNDLE_LOCK="$SRCDIR/bundle.lock"
+elif [ -n "${TMP:-}" ] && [ -f "$TMP/unpacked/bundle.lock" ]; then
+    BUNDLE_ROOT="$TMP/unpacked"; BUNDLE_LOCK="$TMP/unpacked/bundle.lock"
+fi
+
 # --- 2b. Jack's own SAGE node (optional bundle, #147) ---------------------------------
 # Jack starts its OWN SAGE node for its brain (#147). If a `sage-gui` was shipped alongside the
 # artifact, install it too (found via PATH or JACK_SAGE_BIN). Absent, Jack stays LOUD-broken
@@ -189,18 +210,80 @@ if [ -n "$SAGE_SRC" ]; then
     # The bundle must match the pin (#147). A drifting bundle is REFUSED, not installed
     # silently: this is the "what goes red when the bundled version drifts" point.
     # `sage-pin-check.sh` lives next to this script (repo layout); in a bare release
-    # tarball without ops/, the check is skipped with a note rather than faked.
+    # tarball without ops/, the check is skipped with a note rather than faked — UNLESS this
+    # is a full bundle, where the shipped bundle checks below are mandatory.
     PIN_CHECK=""
-    [ -n "$SRCDIR" ] && [ -f "$SRCDIR/ops/sage-pin-check.sh" ] && PIN_CHECK="$SRCDIR/ops/sage-pin-check.sh"
+    if [ -n "$BUNDLE_ROOT" ] && [ -f "$BUNDLE_ROOT/ops/sage-pin-check.sh" ]; then
+        PIN_CHECK="$BUNDLE_ROOT/ops/sage-pin-check.sh"
+    elif [ -n "$SRCDIR" ] && [ -f "$SRCDIR/ops/sage-pin-check.sh" ]; then
+        PIN_CHECK="$SRCDIR/ops/sage-pin-check.sh"
+    fi
     if [ -n "$PIN_CHECK" ]; then
         JACK_SAGE_BIN="$DESTDIR/sage-gui" bash "$PIN_CHECK" ||
             die "bundled sage-gui does not match sage-version.lock (see ops/sage-pin-check.sh) — refusing to install a drifting bundle"
-    else
+    elif [ -z "$BUNDLE_LOCK" ]; then
         say "$PROG install: installed sage-gui but could not verify it against the pin (ops/sage-pin-check.sh not present) — verify manually."
     fi
     say "$PROG install: installed the bundled SAGE node (sage-gui) to $DESTDIR/sage-gui"
 else
     say "$PROG install: no SAGE node bundled — Jack starts its own node only if sage-gui is on PATH or JACK_SAGE_BIN is set; otherwise SAGE recall reports a loud error (never an empty store)."
+fi
+
+# --- 2c. the bundled Hunch judge (#269 A2 / #272) --------------------------------------
+# Hunch ships as a prebuilt zipapp (`hunch.pyz`): no pip, no network, no daemon. Its stated host
+# prerequisite is python3 >= 3.10 — FAIL loudly, never warn, because a silently-missing judge
+# degrades every memory decision without telling anyone (#224's env-only trap in another form).
+HUNCH_SRC=""
+if [ -n "${JACK_HUNCH_SRC:-}" ] && [ -f "$JACK_HUNCH_SRC" ]; then
+    HUNCH_SRC="$JACK_HUNCH_SRC"
+elif [ -n "$SRCDIR" ] && [ -f "$SRCDIR/hunch.pyz" ]; then
+    HUNCH_SRC="$SRCDIR/hunch.pyz"
+elif [ -n "${TMP:-}" ] && [ -f "$TMP/unpacked/hunch.pyz" ]; then
+    HUNCH_SRC="$TMP/unpacked/hunch.pyz"
+fi
+if [ -n "$HUNCH_SRC" ]; then
+    command -v python3 >/dev/null 2>&1 ||
+        die "the bundle carries hunch.pyz but python3 was not found on PATH — Hunch requires python3 >= 3.10 (fail, not warn: an absent judge silently degrades memory)"
+    if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        PVER="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo unknown)"
+        die "the bundle carries hunch.pyz but python3 on PATH is $PVER — Hunch requires python3 >= 3.10"
+    fi
+    LIBDIR="$PREFIX/lib/jack"
+    mkdir -p "$LIBDIR" || die "cannot create $LIBDIR"
+    install -m 0644 "$HUNCH_SRC" "$LIBDIR/hunch.pyz" || die "failed to install hunch.pyz to $LIBDIR/hunch.pyz"
+    # The shim resolves the zipapp relative to ITSELF, so a relocated prefix keeps working.
+    cat > "$DESTDIR/jack-hunch" <<'SHIM'
+#!/bin/sh
+# jack-hunch — run the bundled Hunch judge (#269 A2). Installed by install.sh.
+SELF=$0
+case "$SELF" in
+  */*) DIR=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd) ;;
+  *)   DIR=$(CDPATH= cd -- "$(dirname -- "$(command -v -- "$SELF")")" && pwd) ;;
+esac
+exec python3 "$DIR/../lib/jack/hunch.pyz" "$@"
+SHIM
+    chmod 0755 "$DESTDIR/jack-hunch" || die "failed to make $DESTDIR/jack-hunch executable"
+    say "$PROG install: installed the bundled Hunch judge (hunch.pyz) to $LIBDIR/hunch.pyz"
+fi
+
+# --- 2d. the SHIPPED bundle checks (#269 A1 / #272) ------------------------------------
+# This is the defect #269 exists to fix: before this, the pin check lived only in a git checkout
+# (`ops/` is excluded from the export), so from an artifact install.sh silently took its
+# "could not verify" branch. In a FULL bundle the checks ship inside the tarball and MUST pass.
+if [ -n "$BUNDLE_LOCK" ]; then
+    for c in bundle-pin-check.sh bundle-health-check.sh; do
+        [ -f "$BUNDLE_ROOT/ops/$c" ] ||
+            die "the bundle carries bundle.lock but not ops/$c — refusing an unverifiable bundle (#269 A1)"
+    done
+    for c in jack sage-gui hunch.pyz; do
+        [ -e "$BUNDLE_ROOT/$c" ] || die "the bundle carries bundle.lock but not $c — refusing an incomplete bundle (#269 A1/S2)"
+    done
+    say "$PROG install: verifying the bundle against its pins (shipped ops/bundle-pin-check.sh)"
+    PREFIX="$PREFIX" bash "$BUNDLE_ROOT/ops/bundle-pin-check.sh" ||
+        die "bundle pin check FAILED — a component drifts from its lock (see ops/bundle-pin-check.sh); refusing to install a drifting bundle"
+    say "$PROG install: verifying the installed bundle works (shipped ops/bundle-health-check.sh)"
+    PREFIX="$PREFIX" bash "$BUNDLE_ROOT/ops/bundle-health-check.sh" --prefix "$PREFIX" ||
+        die "bundle health check FAILED — the failing component is named above; refusing to call this install healthy"
 fi
 
 # --- 3. verify it runs (no toolchain needed) ------------------------------------------
