@@ -120,16 +120,24 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 /// Write the stand-in node and make it executable.
+///
+/// The bytes land in a sibling temp file that is chmod'd and then renamed over `path`. Writing
+/// `path` in place leaves a window where it is open for writing; a concurrent `fork()` from
+/// another test thread inherits that fd, and the child's `execve` of `path` then fails with
+/// ETXTBSY ("Text file busy"). `rename` never opens the target for writing, so the window does
+/// not exist.
 fn write_stand_in(path: &Path) -> PathBuf {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create stand-in dir");
     }
-    std::fs::write(path, STAND_IN_NODE).expect("write stand-in node");
-    let mut perms = std::fs::metadata(path)
+    let staging = path.with_extension("tmp-stand-in");
+    std::fs::write(&staging, STAND_IN_NODE).expect("write stand-in node");
+    let mut perms = std::fs::metadata(&staging)
         .expect("stat stand-in")
         .permissions();
     perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).expect("make stand-in executable");
+    std::fs::set_permissions(&staging, perms).expect("make stand-in executable");
+    std::fs::rename(&staging, path).expect("install stand-in node");
     path.to_path_buf()
 }
 
