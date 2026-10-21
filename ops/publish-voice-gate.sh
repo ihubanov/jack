@@ -52,6 +52,21 @@ ALLOW="$HERE/publish-voice-allow.txt"
 
 refuse() { echo "publish-voice-gate: $1" >&2; exit 2; }
 
+# has_hits <hit-list> : success when the list carries a NON-whitespace byte.
+# A LINEAR test. The old inline `${survivors//[[:space:]]/}` rescanned the whole string for every
+# match and was quadratic: ~335 KB of raw-archive survivors took ~19 s, and a multi-MB archive spun
+# for tens of minutes. A `case` glob is a single bounded pass (~0.02 s on the same input). It
+# deliberately treats an all-whitespace (but NON-EMPTY) list as NO HITS — the same answer the old
+# expression gave; a naive `[ -n "$survivors" ]` would change that answer.
+# NOT `printf ... | grep -q`: under `set -o pipefail` an early `grep -q` exit SIGPIPEs printf and
+# the pipeline reports 141, i.e. "no hits" — that would silently GREEN a RED gate.
+has_hits() {
+  case "${1:-}" in
+    *[![:space:]]*) return 0 ;;
+    *)              return 1 ;;
+  esac
+}
+
 # #242 denylist, case-insensitive ERE. `claude` covers `claude-local`; `rewrite[ _-]?plan` covers
 # "rewrite plan", "rewrite-plan", "rewrite_plan" and JACK_REWRITE_PLAN.
 DENY='claude|anthropic|beast|sharpshooter|the[[:space:]]+reference|reimplement|parity[[:space:]]+with|rewrite[ _-]?plan|nirholas'
@@ -308,8 +323,24 @@ do_self_test() {
     bad "history-key: a hit still carries the sha TWICE (sha:sha:path:line): $out"
   else bad "history-line-drift: RED for the WRONG reason: $out"; fi
 
+  # 14. the hit-list EMPTINESS predicate (#242 perf): an all-whitespace (but NON-EMPTY) list is NO
+  # HITS — exactly what the old `${survivors//[[:space:]]/}` meant — and one real hit is HITS.
+  # Extract the SHIPPED helper from the script under test so this pins the gate's own form rather
+  # than a test-local copy. The naive `[ -n "$survivors" ]` regression fails the whitespace half.
+  local pred; pred="$(awk '/^has_hits\(\)/{f=1} f{print} f&&/^}/{exit}' "$SELF")"
+  if [ -z "$pred" ]; then bad "predicate: has_hits() not found in the script under test"
+  else
+    eval "$pred"
+    local ws=$' \t\n \n\t\n'
+    if has_hits ""; then bad "predicate: an EMPTY list was reported as hits"
+    elif has_hits "$ws"; then bad "predicate: an all-whitespace (non-empty) list was reported as hits (the naive [ -n ] regression)"
+    else ok "predicate: empty AND all-whitespace (non-empty) hit lists are NO HITS"; fi
+    if has_hits $'crates/x.rs:1:  anthropic-version'; then ok "predicate: one real hit is HITS (gate RED)"
+    else bad "predicate: a real hit was reported as NO HITS"; fi
+  fi
+
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; an allowlisted exact path:line is excused in --history as it is in the tree; the same line drifted in history RED with ONE commit prefix (never sha:sha); the copy is exercised."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; an allowlisted exact path:line is excused in --history as it is in the tree; the same line drifted in history RED with ONE commit prefix (never sha:sha); the hit-list predicate treats an all-whitespace list as NO HITS and one real hit as HITS; the copy is exercised."
   exit 0
 }
 
@@ -346,7 +377,7 @@ if [ "$MODE" = list ]; then
 fi
 
 survivors="$(printf '%s\n' "$hits" | judge "$MODE")"
-if [ -n "${survivors//[[:space:]]/}" ]; then
+if has_hits "$survivors"; then
   n="$(printf '%s\n' "$survivors" | grep -c .)"
   echo "publish-voice-gate RED: $n unlisted vendor/wording hit(s) — do NOT publish:" >&2
   printf '  %s\n' "$survivors" >&2
