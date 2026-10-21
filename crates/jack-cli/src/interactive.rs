@@ -1529,7 +1529,13 @@ impl PermissionEngine for UiEngine {
                     };
                 }
                 match answer.await {
-                    Ok(decision) if decision.permits() => Decision::Allow,
+                    Ok(decision) if decision.permits() => {
+                        // T-43: the human approved. The policy engine keys any effect on the
+                        // REQUEST identity (the registered plan-exit call), not on how the ask was
+                        // produced, so this is safe for every tool and answers one question only.
+                        self.inner.note_permission_answer(request, true);
+                        Decision::Allow
+                    }
                     Ok(decision) => Decision::Deny {
                         reason: decision
                             .feedback()
@@ -1547,6 +1553,10 @@ impl PermissionEngine for UiEngine {
 
     fn dangerous_patterns(&self) -> &[jack_perm::DangerousPattern] {
         self.inner.dangerous_patterns()
+    }
+
+    fn note_permission_answer(&self, request: &jack_perm::PermissionRequest, approved: bool) {
+        self.inner.note_permission_answer(request, approved);
     }
 }
 

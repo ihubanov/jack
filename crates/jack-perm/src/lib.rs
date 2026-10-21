@@ -137,6 +137,15 @@ pub trait PermissionEngine: Send + Sync {
 
     /// The dangerous patterns this engine watches for.
     fn dangerous_patterns(&self) -> &[DangerousPattern];
+
+    /// Record that the human answered a prompt the engine escalated with [`Decision::Ask`] (#T-43).
+    ///
+    /// The interactive engine calls this when its dialog resolves, passing the **same request**
+    /// that was asked about so the implementor can key an effect on the request's identity. The
+    /// default is a no-op; the mode-aware engine in `jack-cli` uses it to latch plan approval.
+    fn note_permission_answer(&self, request: &PermissionRequest, approved: bool) {
+        let _ = (request, approved);
+    }
 }
 
 /// Where workspace trust is read from (and, in a fuller impl, persisted).
