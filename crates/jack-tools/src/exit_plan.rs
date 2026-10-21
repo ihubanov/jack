@@ -134,7 +134,10 @@ impl Tool for ExitPlanMode {
         if let Some(allowed) = allowed {
             data["allowedPrompts"] = Value::Array(allowed);
         }
-        Outcome::ok_with_data("ExitPlanMode: allowed. Plan mode no longer blocks edits.", data)
+        Outcome::ok_with_data(
+            "ExitPlanMode: allowed. Plan mode no longer blocks edits.",
+            data,
+        )
     }
 }
 
@@ -223,7 +226,10 @@ mod tests {
             json!({ "allowedPrompts": [ { "tool": "Bash", "prompt": "   " } ] }),
         ] {
             let out = ExitPlanMode::new().call(bad.clone(), &ctx()).await;
-            assert!(matches!(out, Outcome::Error { .. }), "expected an error for {bad}");
+            assert!(
+                matches!(out, Outcome::Error { .. }),
+                "expected an error for {bad}"
+            );
         }
     }
 
