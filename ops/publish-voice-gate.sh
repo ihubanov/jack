@@ -24,7 +24,9 @@
 # ONLY if its exact path:line is listed. It is deliberately not a token-substring or a path glob:
 # "anthropic" is excused at the ONE line that is the wire header, not everywhere the word appears.
 # Line drift therefore makes the gate RED again — the correct behaviour for a publish gate: re-land
-# the allowlist on purpose. `--list` prints the live path:line to refresh it.
+# the allowlist on purpose. `--list` prints the live path:line to refresh it. The key is the same
+# `path:line` in BOTH modes: a commit's tree is a tree, so an allowlisted wire line is excused in
+# history as it is in the export. A commit MESSAGE hit is never excusable (it has no path:line).
 #
 # SCOPE — the TREE (export) and, with --history, every commit of the export history: each commit's
 # TREE (path names AND contents, BINARY blobs included — #245) and each commit's MESSAGE (subject,
@@ -95,13 +97,17 @@ scan_history() {
     < <(git -C "$repo" rev-list ${rev:+--all} ${rev:-HEAD} 2>/dev/null)
   for c in "${revs[@]}"; do
     # (a) path-NAME hits in this commit's TREE (a filename that carries a token, contents clean).
+    #     `<commit>:<path>:0:<reason>` — the path is carried so the report names the file, and the
+    #     line field is 0 so it can never collide with an allowlisted path:line (rename or exclude).
     git -C "$repo" ls-tree -r --name-only "$c" 2>/dev/null \
       | grep -iE -- "$DENY" \
-      | sed "s|^|$c:ORD:0:path-name matches the vendor denylist|" || true
-    # (b) TREE CONTENT hits. --text so a BINARY blob in the commit is scanned too (#245): a vendored
+      | sed "s|^|$c:|; s|\$|:0:path-name matches the vendor denylist|" || true
+    # (b) TREE CONTENT hits, already prefixed by `git grep` as `<commit>:<path>:<line>:<content>`.
+    #     Do NOT prepend `$c:` again: that produced `sha:sha:path:line` and made judge key on
+    #     `<sha>:<sha>`, so no allowlisted path:line could ever match and a green tree reported RED
+    #     in history. --text so a BINARY blob in the commit is scanned too (#245): a vendored
     #     binary whose name is clean is invisible to a text-only grep.
-    git -C "$repo" grep --text -nE -i -- "$DENY" "$c" -- . 2>/dev/null \
-      | sed "s|^|$c:|" || true
+    git -C "$repo" grep --text -nE -i -- "$DENY" "$c" -- . 2>/dev/null || true
     # (c) the commit MESSAGE (#245): the public git LOG is a publish surface. subject, author and
     #     committer each on their own tag line; the body may run over several lines. A hit is
     #     emitted as `<commit>:MSG:0:<offending line>`; judge keys on `<commit>:MSG`, which is never
@@ -115,16 +121,27 @@ scan_history() {
   done
 }
 
-judge() {  # stdin: hits (path:line:content) ; stdout: the hits whose path:line is NOT allowlisted
-  local keyf; keyf="$(mktemp)"; allow_keys > "$keyf"
-  # one awk pass: the key is the FIRST TWO colon fields (`path:line`). A hit line whose CONTENT
-  # itself contains a colon (e.g. `egress.rs:23:  DENYLIST: x`) must still key on `path:line`; a
-  # trailing-field strip would key on a truncated line and could never be excused. History hits
-  # (`commit:path:line:content`) key on `commit:path`, which is never a `path:line` allowlist
-  # entry — history violations stay unexcusable, as intended.
-  awk -F: -v kf="$keyf" '
+judge() {  # $1 = tree|history ; stdin: hits ; stdout: hits whose path:line is NOT allowlisted
+  local mode="${1:-tree}" keyf; keyf="$(mktemp)"; allow_keys > "$keyf"
+  # one awk pass, keyed on `path:line` in BOTH modes — the allowlist excuses a wire line wherever it
+  # appears, and the same line in a published commit is the same line as in the export tree:
+  #   tree    hit: `path:line:content`         -> key `$1:$2`
+  #   history hit: `commit:path:line:content`  -> key `$2:$3`
+  # The key is taken from the LEFT, never by stripping the trailing fields: a CONTENT colon
+  # (e.g. `egress.rs:23:  DENYLIST: x`) must not truncate the key.
+  # The one exception is a commit MESSAGE hit (`commit:MSG:0:...`): it keys on `$1:MSG`, which is
+  # never a path:line allowlist entry — a message violation is never excusable.
+  awk -F: -v kf="$keyf" -v mode="$mode" '
     BEGIN { while ((getline k < kf) > 0) if (k != "") allow[k] = 1 }
-    { pl = $1 ":" $2; if (!(pl in allow)) print }
+    {
+      if (mode == "history") {
+        if ($2 == "MSG") { print; next }
+        pl = $2 ":" $3
+      } else {
+        pl = $1 ":" $2
+      }
+      if (!(pl in allow)) print
+    }
   '
   rm -f "$keyf"
 }
@@ -261,8 +278,38 @@ do_self_test() {
   elif printf '%s' "$out" | grep -q 'blob.bin:'; then ok "--history -> RED on a deny term inside a BINARY blob in a commit TREE"
   else bad "history-binary: RED for the WRONG reason: $out"; fi
 
+  # 12. an ALLOWLISTED path:line inside a commit's TREE must be EXCUSED in --history too — the same
+  # wire line that greens the export tree. THE KEY BUG: git grep <commit> ALREADY prefixes its
+  # output with the commit, and scan_history prepended `$c:` a second time, so hits read
+  # `sha:sha:path:line` and judge keyed on `<sha>:<sha>`. No allowlisted path:line could ever match:
+  # a single-commit repo whose tree was GREEN reported RED with every allowlisted wire line listed.
+  # On the pre-fix gate this case FAILS (RED instead of GREEN).
+  local hk="$tmp/histkey"; mkdir -p "$hk/crates/jack-provider/src"; git -C "$hk" init -q
+  { for i in 1 2 3 4 5 6; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version";\n'; } \
+    > "$hk/crates/jack-provider/src/wire.rs"
+  git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "initial import"
+  if out="$("$GATE" --history "$hk" 2>&1)"; then
+    ok "--history -> GREEN when every hit is an allowlisted exact path:line (one clean commit)"
+  else bad "history-allowlist: the SAME allowlisted path:line that greens the TREE went RED in --history: $out"; fi
+
+  # 13. the SAME file with the token moved ONE line down (an unlisted line) -> RED, and the reported
+  # hit must name the commit ONCE (`commit:path:line:...`). This pins BOTH halves of the key: the
+  # allowlist is still per-line in history, and the sha is not doubled.
+  { for i in 1 2 3 4 5 6 7; do printf '// filler %d\n' "$i"; done; printf 'let v = "anthropic-version";\n'; } \
+    > "$hk/crates/jack-provider/src/wire.rs"
+  git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false add -A >/dev/null
+  git -C "$hk" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm "move the wire line"
+  if out="$("$GATE" --history "$hk" 2>&1)"; then
+    bad "history-line-drift: expected RED (the wire line moved to line 8), got GREEN"
+  elif printf '%s' "$out" | grep -qE '^  [0-9a-f]{40}:crates/jack-provider/src/wire\.rs:8:'; then
+    ok "--history -> RED at the drifted line, reported as commit:path:line (ONE sha)"
+  elif printf '%s' "$out" | grep -qE '^  [0-9a-f]{40}:[0-9a-f]{40}:'; then
+    bad "history-key: a hit still carries the sha TWICE (sha:sha:path:line): $out"
+  else bad "history-line-drift: RED for the WRONG reason: $out"; fi
+
   if [ "$fails" -ne 0 ]; then echo "SELF-TEST FAIL: $fails case(s)." >&2; exit 1; fi
-  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; the copy is exercised."
+  echo "SELF-TEST PASS: clean GREEN; 'the reference'/reimplement prose RED; a vendor word at an UNLISTED line RED; at the allowlisted exact path:line (even with a colon in the content) GREEN; the same token at a different line RED (allowlist is per-line); 'beast' content RED; a vendor token in a FILENAME RED; --history catches a leak present only in a non-tip commit; #245: a deny term in a commit SUBJECT and in a commit AUTHOR RED; a deny term inside a BINARY file in the tree RED; inside a BINARY blob in a commit TREE RED; an allowlisted exact path:line is excused in --history as it is in the tree; the same line drifted in history RED with ONE commit prefix (never sha:sha); the copy is exercised."
   exit 0
 }
 
@@ -298,7 +345,7 @@ if [ "$MODE" = list ]; then
   exit 0
 fi
 
-survivors="$(printf '%s\n' "$hits" | judge)"
+survivors="$(printf '%s\n' "$hits" | judge "$MODE")"
 if [ -n "${survivors//[[:space:]]/}" ]; then
   n="$(printf '%s\n' "$survivors" | grep -c .)"
   echo "publish-voice-gate RED: $n unlisted vendor/wording hit(s) — do NOT publish:" >&2
