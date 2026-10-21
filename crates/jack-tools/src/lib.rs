@@ -267,6 +267,7 @@ impl ToolSet {
 
 mod bash;
 mod edit;
+mod exit_plan;
 mod file_history;
 mod glob;
 #[cfg(feature = "grep-tool")]
@@ -280,6 +281,7 @@ mod write;
 
 pub use bash::Bash;
 pub use edit::Edit;
+pub use exit_plan::ExitPlanMode;
 pub use file_history::{
     Checkpoint, ContentHash, FileHistory, FileVersion, RestoreReport, SessionHistory,
 };
@@ -323,6 +325,9 @@ pub fn default_set_with_history(history: Option<Arc<SessionHistory>>) -> ToolSet
     set.register(Arc::new(Grep::new()));
     set.register(Arc::new(TodoWrite::new()));
     set.register(Arc::new(WebFetch::new()));
+    // The plan-approval producer (#263 / T-43): `jack-cli`'s `ModeEngine` keys the plan latch on
+    // this registered identity, so the registration is the half that makes the path reachable.
+    set.register(Arc::new(ExitPlanMode::new()));
     set
 }
 
