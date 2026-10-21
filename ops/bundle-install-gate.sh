@@ -32,6 +32,18 @@
 #     leaves a tree my step 2 accepts. Only "did the verdict line appear in the installer's own
 #     output" separates composing the bundle from merely shipping it — hence [compose].
 #
+# The differential's environment is stated, not assumed. This gate starts install.sh as a CHILD,
+# so step 2's standalone run and the installer's own :292 run share one environment; the only
+# difference is the working directory, and both invoke the checker by absolute path with an
+# explicit `PREFIX=`. The gate sets PREFIX and nothing else — it neither sources the artifact's
+# environment nor scrubs its own — so an install.sh that starts depending on a variable the gate
+# does not set is a REAL difference and must be added here, not discovered from a green.
+#
+# Health is covered through the installer's EXIT CODE, not its verdict line: install.sh runs
+# ops/bundle-health-check.sh at :294-296 and `die`s on failure, so an unhealthy bundle reds as
+# [install] before step 2 runs. The PIN check is re-run because step 3 must inspect its output
+# for non-vacuity; health is not re-run, so a reworded health line cannot red this gate.
+#
 # Which arms this gate can reach is a property of the ARTIFACT's installer, not of this branch:
 # the gate runs whatever install.sh the artifact-root carries. Two vintages, both measured:
 #   pre-!566   install.sh 212 lines, blob 904d004e — no compose block at all (0 occurrences of
