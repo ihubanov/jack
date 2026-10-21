@@ -83,14 +83,14 @@ identical until you look closely.
 
 **Contract (operator ruling, 2026-10-21 — "One key per user"):** a user has **one** signing key. Jack
 mints it once under its own data root (`crates/jack-cli/src/sage_node.rs:354-356`,
-`crates/jack-cli/src/sage.rs:386-392`) and never overwrites an existing key
+`crates/jack-cli/src/sage.rs:393-399`) and never overwrites an existing key
 (`jack_sage::ensure_agent_key`, `crates/jack-sage/src/wire.rs:564`). Concurrent sessions therefore
 sign with the same key and are indistinguishable at the wire, and they contend for it.
 
 The defence is shipped, not promised: at most **one write in flight per process**
-(`crates/jack-sage/src/wire.rs:617`; the lock is taken at `:871-877`), and across processes the
+(`crates/jack-sage/src/wire.rs:617`; the lock is taken at `:874-879`), and across processes the
 **fence** is handled by an identical-call held-retry at 2/4/6 s
-(`crates/jack-sage/src/wire.rs:853-861`, schedule `:861-871`). §5 asserts this contract, not distinct
+(`crates/jack-sage/src/wire.rs:853-861`, retry loop `:889-895`). §5 asserts this contract, not distinct
 per-agent key paths.
 
 ---
