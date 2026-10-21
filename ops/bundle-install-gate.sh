@@ -43,7 +43,7 @@
 # die sentences belong to install.sh and may be reworded at any time; the strings this gate
 # anchors on were measured, and are stated by ref so a future red can be told from a rename:
 #   - `ok:   hunch <version>`  — ops/bundle-pin-check.sh:105 at 678706a1, blob 81feb489 (three
-#     spaces, column 0). install.sh:288 runs the checker with no pipe or indent, so it arrives
+#     spaces, column 0). install.sh:292 runs the checker with no pipe or indent, so it arrives
 #     here verbatim in the installer's own log. That provenance is a contract of the INVOCATION,
 #     not of the message: anyone who wraps that call in a pipe or in an `if` that swallows stdout
 #     destroys the discriminator silently.

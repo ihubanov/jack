@@ -109,7 +109,7 @@ check_bundle() {
             # Measured before this guard: bundle.lock with HUNCH_REQUIRED=1 and no HUNCH_TAG/SHA
             # (both the absent and the present-but-empty spelling) returned rc 0 on a hunch.pyz
             # printing `hunch x+y` — a green that means "the scan matched nothing". The sibling
-            # consumer, ops/bundle-pin-check.sh:38, already guards this; the artifact-side gate now
+            # consumer, ops/bundle-pin-check.sh:41, already guards this; the artifact-side gate now
             # guards it the same way, so a renamed key in bundle.lock reds instead of passing.
             if [ -z "$b_tag" ] || [ -z "$b_sha" ]; then
                 echo "FAIL: bundle.lock's hunch pin is incomplete (HUNCH_TAG='$b_tag' HUNCH_SHA='$b_sha') — the version comparators would match any output"
