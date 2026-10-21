@@ -75,14 +75,23 @@ A role or session that appears **after** setup joins the **same** brain **withou
 - No **manual key copying** and no **config edit** is part of onboarding. If either is required, the
   onboarding is not finished.
 
-### 3.1 Distinct identity is the property that must hold
+### 3.1 One signing key per user is the property that must hold
 
-Each agent's identity is **distinct**. This is the property the fleet has already been burned
-missing: sessions that share one identity **contend on a signing fence**, and the board cannot tell
-them apart — so *"it works"* and *"they all collide"* look identical until you look closely.
+The fleet has already been burned by identity: sessions that share one identity **contend on a
+signing fence**, and the board cannot tell them apart — so *"it works"* and *"they all collide"* look
+identical until you look closely.
 
-**Contract:** each agent has its **own** key path. Two agents sharing one key path is a **bug**, not a
-supported configuration. The gate asserts the key paths **differ** (§5).
+**Contract (operator ruling, 2026-10-21 — "One key per user"):** a user has **one** signing key. Jack
+mints it once under its own data root (`crates/jack-cli/src/sage_node.rs:354-356`,
+`crates/jack-cli/src/sage.rs:386-392`) and never overwrites an existing key
+(`jack_sage::ensure_agent_key`, `crates/jack-sage/src/wire.rs:564`). Concurrent sessions therefore
+sign with the same key and are indistinguishable at the wire, and they contend for it.
+
+The defence is shipped, not promised: at most **one write in flight per process**
+(`crates/jack-sage/src/wire.rs:617`; the lock is taken at `:871-877`), and across processes the
+**fence** is handled by an identical-call held-retry at 2/4/6 s
+(`crates/jack-sage/src/wire.rs:853-861`, schedule `:861-871`). §5 asserts this contract, not distinct
+per-agent key paths.
 
 ---
 
@@ -111,8 +120,10 @@ a description:
   re-running setup**;
 - **wipe empties** — the wipe command empties the brain, shown by a recall returning **nothing** where
   it previously returned something;
-- **distinct identities** — each agent's key path **differs** from the others' (asserted directly,
-  because sharing one is the failure that looks like success).
+- **one key per user** — after setup the user has exactly **one** signing key under Jack's data root,
+  minted once and never overwritten; concurrent sessions resolve to that same key and contend on its
+  fence (operator ruling, 2026-10-21: "One key per user"). The gate does **not** assert distinct
+  per-agent key paths — that shape contradicts the ruling.
 
 Each assertion is pinned as a tracked `pending` conformance case
 (`conformance/fixtures/sage/sage-setup-*.meta.json`): listed and counted by the runner today and
@@ -120,10 +131,11 @@ flipping from counted to verified only when a test runs the behaviour — never 
 PASS. As of `3433aa1b` (2026-10-20) none is implemented or exercised: #147, which the cases named as
 their activation dependency, closed on 2026-10-20 (node lifecycle landed; its per-session identity
 requirement was superseded by #238). The four cases are routed to jack-core as #259 (zero
-questions), #260 (later agent joins), #261 (wipe empties) and #262 (distinct identities). Assertion
-4 conflicts with #238's recorded "one key per user" ruling, so #262 is **DECLARED-CONTRADICTED**,
-not missing work: it needs an operator revision of this assertion or a reopening of #238 before it
-can be implemented.
+questions), #260 (later agent joins), #261 (wipe empties) and #262 (one key per user). Assertion 4's
+old "distinct identities" shape was **DECLARED-CONTRADICTED** against #238 and is now **RULED**: on
+2026-10-21 the operator confirmed one key per user (recorded in `docs/operator-decisions.md` via
+!547). The shipped design is therefore correct, and "distinct per-agent identities" is **non-coverage**
+of Jack — not an obligation owed by #147. #238 stays closed and unchanged.
 
 ---
 

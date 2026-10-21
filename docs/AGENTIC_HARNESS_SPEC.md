@@ -139,7 +139,7 @@ After stop hooks pass, an optional per-turn target can keep the turn going: disa
 
 ### 4.7 Tool-execution path and mid-turn injection
 
-When follow-up tool calls exist, execute them (§6). After the batch, the loop may inject (each as an attachment seeding the next request): a **queued-command drain** (queued prompts / notifications addressed to this thread, consumed); a **mid-turn peek** (gated; surfaces a while-busy prompt without consuming it, truncated to 2,000 chars, once per turn); a **memory prefetch** (once-per-turn associative prefetch started at loop entry, consumed when settled, filtered against the file-read cache); a **skill-discovery prefetch**; and **mid-turn adaptive recall** (gated, §13.5). Tools are refreshed between turns so mid-turn-connected integrations become available. Each tool-result→next-request transition increments the turn counter; exceeding max-turns emits a notice and terminates.
+When follow-up tool calls exist, execute them (§6). After the batch, the loop may inject (each as an attachment seeding the next request): a **queued-command drain** (queued prompts / notifications addressed to this thread, consumed); a **mid-turn peek** (gated; folds the queued prompt whole without consuming it, no truncation, deduped once per run); a **memory prefetch** (once-per-turn associative prefetch started at loop entry, consumed when settled, filtered against the file-read cache); a **skill-discovery prefetch**; and **mid-turn adaptive recall** (gated, §13.5). Tools are refreshed between turns so mid-turn-connected integrations become available. Each tool-result→next-request transition increments the turn counter; exceeding max-turns emits a notice and terminates.
 
 ### 4.8 Reason vocabulary (conceptual labels)
 

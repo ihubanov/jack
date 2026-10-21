@@ -25,14 +25,16 @@ not a reference replay, so it cannot be graded against the oracle's bytes). None
 exercised on main as of `3433aa1b` (2026-10-20): #147, which every case named, closed on 2026-10-20
 (its node lifecycle landed; its per-session identity requirement was superseded by #238). They stay
 listed and counted by the runner, never dropped, and flip from counted to verified only when a test
-runs the behaviour — not by asserting a false PASS. Owed by jack-core.
+runs the behaviour — not by asserting a false PASS. The first three are owed by jack-core; the
+identity case was re-ruled on 2026-10-21 to **one key per user**, which confirms the shipped design,
+so Jack-side exercise of it is **non-coverage**, not owed work.
 
 | Case manifest | §5 assertion |
 |---|---|
 | `sage-setup-zero-questions.meta.json` | zero questions — a fresh state reaches a working brain with no input beyond `jack` (payload: `first-run-session-log.txt`, the observed no-prompt reference run) |
 | `sage-setup-later-agent-joins.meta.json` | later agent joins — a second agent added afterwards is addressable without re-running setup (no reference observation exists — provenance "Not observed") |
 | `sage-setup-wipe-empties.meta.json` | wipe empties — a recall returns nothing where it previously returned something (no reference observation — wipe never exercised) |
-| `sage-setup-distinct-identities.meta.json` | distinct identities — each agent's key path differs, asserted directly (payload: `distinct-identity-worker-1.md`, `sage-data-root.txt`) |
+| `sage-setup-distinct-identities.meta.json` | one key per user — the user has one signing key, minted once and never overwritten; concurrent sessions contend on its fence (ruled 2026-10-21; case name kept for the runner's expected list. Payload is reference evidence only — a declared divergence from the observed reference's distinct `team/worker-N.key`: `distinct-identity-worker-1.md`, `sage-data-root.txt`) |
 
 ## Reproduction
 
