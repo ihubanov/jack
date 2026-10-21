@@ -125,7 +125,9 @@ fn write_stand_in(path: &Path) -> PathBuf {
         std::fs::create_dir_all(parent).expect("create stand-in dir");
     }
     std::fs::write(path, STAND_IN_NODE).expect("write stand-in node");
-    let mut perms = std::fs::metadata(path).expect("stat stand-in").permissions();
+    let mut perms = std::fs::metadata(path)
+        .expect("stat stand-in")
+        .permissions();
     perms.set_mode(0o755);
     std::fs::set_permissions(path, perms).expect("make stand-in executable");
     path.to_path_buf()
@@ -383,7 +385,12 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
     // The sentinel names a LIVE process whose `starttime` does NOT match. `process_matches` is
     // false, so the stop correctly declines to signal it (#218 item 4: never SIGTERM a recycled
     // pid) — and the recorded address still answers. That is exactly when a wipe must refuse.
-    let decoy = Killed(Command::new("sleep").arg("30").spawn().expect("spawn decoy"));
+    let decoy = Killed(
+        Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn decoy"),
+    );
     let sentinel = format!(
         "{{\"pid\":{},\"starttime\":1,\"addr\":\"{}\",\"attachers\":[]}}",
         decoy.0.id(),
@@ -402,7 +409,10 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
         "the refusal must name the live node; stderr was:\n{}",
         stderr_of(&out)
     );
-    assert!(seed.exists(), "a refused wipe deleted the brain's state anyway");
+    assert!(
+        seed.exists(),
+        "a refused wipe deleted the brain's state anyway"
+    );
     drop(stand_in);
 }
 
@@ -414,7 +424,10 @@ fn wait_until_listening(addr: &str) {
         if std::net::TcpStream::connect(addr).is_ok() {
             return;
         }
-        assert!(Instant::now() < deadline, "the stand-in never listened on {addr}");
+        assert!(
+            Instant::now() < deadline,
+            "the stand-in never listened on {addr}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }

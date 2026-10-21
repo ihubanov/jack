@@ -666,8 +666,7 @@ pub(crate) fn wipe() -> Result<String, String> {
 
     let mut removed = 0usize;
     let mut preserved: Vec<String> = Vec::new();
-    let entries = std::fs::read_dir(&home)
-        .map_err(|e| format!("read {}: {e}", home.display()))?;
+    let entries = std::fs::read_dir(&home).map_err(|e| format!("read {}: {e}", home.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
