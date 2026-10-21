@@ -179,6 +179,35 @@ fn a_bundled_skill_is_unknown_when_the_registry_is_emptied() {
 }
 
 #[test]
+fn orchestrate_resolves_without_the_flag_and_is_unknown_with_it() {
+    // #177 slice 1: `/orchestrate` (no arguments) is the one bundled command whose expansion is
+    // observed. The expansion itself is asserted in-crate (`slash.rs`); this proves the binary
+    // actually consults it rather than answering `Unknown skill: orchestrate`.
+    let home = scratch("orchestrate");
+
+    let (_, stdout, stderr) = run(&home, &["-p", "/orchestrate", "--output-format", "json"]);
+    assert!(
+        !stdout.contains("Unknown skill: orchestrate"),
+        "the bundled command must resolve without the flag: stdout={stdout:?} stderr={stderr:?}"
+    );
+
+    let (code, stdout, _) = run(
+        &home,
+        &[
+            "--disable-slash-commands",
+            "-p",
+            "/orchestrate",
+            "--output-format",
+            "json",
+        ],
+    );
+    assert_eq!(code, 0);
+    let record: Value = serde_json::from_str(stdout.trim()).expect("one JSON result");
+    assert_eq!(record["result"], "Unknown skill: orchestrate");
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
 fn a_doubled_slash_is_model_bound_and_not_a_lookup() {
     let home = scratch("escape");
     // `/probe-skill` would resolve, but `//probe-skill` is the literal escape: it must NOT be

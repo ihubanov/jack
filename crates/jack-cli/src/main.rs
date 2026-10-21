@@ -1385,12 +1385,13 @@ async fn run(cli: Cli) -> ExitCode {
                 .map(|s| s.name.clone())
                 .collect()
         };
-        match slash::classify(&prompt, &skills) {
+        match slash::classify(&prompt, &skills, !cli.disable_slash_commands) {
             // A doubled leading slash is the escape: the returned text is the model-bound prompt.
             slash::Dispatch::Message(text) => text,
-            // A resolved skill is passed through unchanged; its `<command-message>` expansion is
-            // #177's contract, not re-observed here (#171 declares that as non-coverage).
+            // A resolved skill is passed through unchanged; only `/orchestrate`'s
+            // `<command-message>` expansion is observed (#177), and it supplies its own text.
             slash::Dispatch::Skill => prompt,
+            slash::Dispatch::Orchestrate(block) => block,
             slash::Dispatch::Usage => {
                 slash::emit(slash::USAGE, &format);
                 return ExitCode::SUCCESS;
