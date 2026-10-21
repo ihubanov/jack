@@ -1448,6 +1448,22 @@ gate-verdict:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
     - |
+      # This job's INPUT is the GitLab API, so — unlike every other job in this file — it must
+      # NOT bypass the egress proxy for $CI_SERVER_HOST. `default: before_script` publishes
+      # NO_PROXY="gitlab,$CI_SERVER_HOST,localhost,127.0.0.1", which is right for jobs that only
+      # fetch code and crates and never call the API.
+      #
+      # Clearing it here is MANDATORY, not belt-and-braces: urllib's ProxyHandler consults
+      # proxy_bypass() even when handed an explicit proxy, so an inherited NO_PROXY silently
+      # defeats the explicit routes in gate-verdict.py (urllib/request.py proxy_open:
+      # `if req.host and proxy_bypass(req.host): return None` — falls through to a direct
+      # connection). Job-level `variables:` cannot do this: they are exported BEFORE
+      # before_script, whose export would then win.
+      export NO_PROXY="localhost,127.0.0.1"
+      export no_proxy="$NO_PROXY"
+      # Host only, never the token or the proxy credentials — so a red run names its own route.
+      api_host=$(printf '%s' "$CI_API_V4_URL" | sed -E 's#^[a-zA-Z]+://##; s#/.*$##')
+      echo "gate-verdict: api_host=${api_host} no_proxy=${no_proxy} proxy=${CI_EGRESS_PROXY_HOST:+configured}"
       set +e
       python3 ops/gate-verdict.py --self-test
       st=$?
