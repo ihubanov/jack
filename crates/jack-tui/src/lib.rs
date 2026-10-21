@@ -52,6 +52,7 @@ pub mod status;
 pub mod stream_batch;
 pub mod stream_json;
 pub mod theme;
+pub mod tool_render;
 #[cfg(feature = "tui")]
 pub mod tui;
 
@@ -68,6 +69,7 @@ pub use status::{effort_status_token, header_line};
 pub use stream_batch::coalesce_stream_events;
 pub use stream_json::{AssistantEvent, McpServerStatus, PluginRef, ResultEvent, SessionInit};
 pub use theme::{Rgb, Theme, Token};
+pub use tool_render::{Tone, ToolKind, ToolRow};
 // The ratatui backend bound `TuiUi<B>` is generic over, re-exported so a downstream driver
 // (jack-cli's interactive loop) can name it without taking its own ratatui dependency.
 #[cfg(feature = "tui")]

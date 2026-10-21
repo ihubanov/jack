@@ -1,0 +1,1007 @@
+//! Per-tool-kind rendering for transcript tool rows (**T-23**).
+//!
+//! Before this module the transcript had **one** renderer for every tool: a `● Name(args)` header and
+//! a capped block of raw result lines. The result of a `Grep` (a count plus filenames), a `TodoWrite`
+//! (a checklist), a `Read` (file content with a line-number gutter) and an `Edit` (a diff) all went
+//! through that same shape, so the kind was invisible in the transcript.
+//!
+//! This module is the dispatcher: [`ToolKind::from_name`] classifies a call, [`call_header`] shapes
+//! the one-line request row, and [`result_rows`] maps the finished outcome to kind-specific rows.
+//! It is **pure** — no ratatui, no terminal, no I/O — so the headless renderer, the ratatui
+//! renderer and unit tests all drive the same dispatch (the headless-first rule: rendering is
+//! event-driven, so it is testable without a pty).
+//!
+//! Styling is deliberately not decided here: rows carry a [`Tone`], and each renderer maps that to
+//! its own palette (the TUI to ratatui colours, the headless sink to plain text).
+//!
+//! **The plan kind.** T-23's list names a `plan` kind. Jack has no `UiEvent::Plan` — a plan reaches
+//! the transcript only through a tool: `TodoWrite` (the model's structured checklist) and
+//! `ExitPlanMode` (the approval signal). Both get their own renderer here; there is no separate
+//! plan event to render, which is declared as non-coverage rather than invented.
+
+use crate::ToolOutcome;
+use serde_json::Value;
+
+/// The tool-call header bullet (`●`) — a one-line `● Name(args)` row at column 0, distinct from the
+/// ` you ▸ `/` jack ▸ ` prose gutter.
+pub const TOOL_BULLET: &str = "\u{25cf} ";
+/// The tool-result detail lead-in (`⎿`) — result rows hang beneath the call header.
+pub const TOOL_RESULT: &str = "  \u{23bf}  ";
+/// Continuation indent for a multi-line result — sits under the `⎿` detail, not the header bullet.
+pub const TOOL_RESULT_CONT: &str = "     ";
+
+/// Maximum result lines drawn before a `… +N lines` remainder names the rest (#199). The same cap
+/// every kind shares; a kind may add one summary row of its own on top.
+const CAP: usize = 12;
+
+/// The tool families the transcript renders distinctly (T-23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolKind {
+    /// Shell command execution.
+    Bash,
+    /// File read (its line-number gutter is stripped for this kind only).
+    Read,
+    /// In-place file edit (rendered as a diff when the tool supplies a patch).
+    Edit,
+    /// Whole-file write (rendered as a diff or a create/update summary).
+    Write,
+    /// Content search (a match summary plus the matched lines).
+    Grep,
+    /// Path glob (a file count plus the matched paths).
+    Glob,
+    /// The model's structured task list — the transcript's **plan** row.
+    TodoWrite,
+    /// HTTP fetch (a status line plus a body preview).
+    WebFetch,
+    /// Web search (a query plus results).
+    WebSearch,
+    /// A sub-agent dispatch (its report preview).
+    Task,
+    /// The plan-exit approval signal.
+    ExitPlanMode,
+    /// Any tool without a dedicated renderer — the generic capped block.
+    Unknown,
+}
+
+impl ToolKind {
+    /// Classify a tool by the name the renderer recorded from `ToolCallRequested`.
+    ///
+    /// An unknown or absent name is [`ToolKind::Unknown`], which keeps the pre-T-23 generic
+    /// rendering: a tool Jack has not classified is never rendered as if it were another kind.
+    #[must_use]
+    pub fn from_name(name: Option<&str>) -> Self {
+        match name {
+            Some("Bash") => Self::Bash,
+            Some("Read") => Self::Read,
+            Some("Edit") => Self::Edit,
+            Some("Write") => Self::Write,
+            Some("Grep") => Self::Grep,
+            Some("Glob") => Self::Glob,
+            Some("TodoWrite") => Self::TodoWrite,
+            Some("WebFetch") => Self::WebFetch,
+            Some("WebSearch") => Self::WebSearch,
+            Some("Task") => Self::Task,
+            Some("ExitPlanMode") => Self::ExitPlanMode,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The tool's name — the label a header falls back to when the call was made with an empty name.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bash => "Bash",
+            Self::Read => "Read",
+            Self::Edit => "Edit",
+            Self::Write => "Write",
+            Self::Grep => "Grep",
+            Self::Glob => "Glob",
+            Self::TodoWrite => "TodoWrite",
+            Self::WebFetch => "WebFetch",
+            Self::WebSearch => "WebSearch",
+            Self::Task => "Task",
+            Self::ExitPlanMode => "ExitPlanMode",
+            Self::Unknown => "",
+        }
+    }
+}
+
+/// The visual weight of one rendered row. The renderer owns the actual palette (T-23 is about
+/// *which* rows a kind produces, not which RGB a theme assigns them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Ordinary output.
+    Plain,
+    /// Context, numbering, and the `… +N lines` remainder.
+    Dim,
+    /// A completed/favourable state (a created file, a completed todo item).
+    Success,
+    /// A caution (a denied call, a pending state worth noticing).
+    Warning,
+    /// A failure (a tool error, a removed diff line).
+    Error,
+    /// A kind's own summary line (a match count, an in-progress todo item).
+    Accent,
+}
+
+/// One transcript row produced by the dispatcher: already fully prefixed (with `⎿`/continuation
+/// indentation) so both renderers draw the same shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolRow {
+    /// The row's text, including its `⎿` lead-in or continuation indent.
+    pub text: String,
+    /// The weight the renderer should draw it with.
+    pub tone: Tone,
+}
+
+impl ToolRow {
+    fn new(text: impl Into<String>, tone: Tone) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+        }
+    }
+
+    /// A first detail row (or a summary row) under the call header.
+    fn detail(text: impl Into<String>, tone: Tone) -> Self {
+        let text = text.into();
+        Self::new(format!("{TOOL_RESULT}{text}"), tone)
+    }
+
+    /// A continuation row beneath a detail row.
+    fn cont(text: impl Into<String>, tone: Tone) -> Self {
+        let text = text.into();
+        Self::new(format!("{TOOL_RESULT_CONT}{text}"), tone)
+    }
+}
+
+/// The `● Name(args)` header for a tool call.
+///
+/// The salient argument (and, for `TodoWrite`, the list length) comes from [`call_args`]; a
+/// multi-line argument is folded onto one line because the header is a single transcript row.
+#[must_use]
+pub fn call_header(name: &str, input: &Value) -> String {
+    let args = call_args(name, input);
+    format!("{TOOL_BULLET}{name}({args})")
+}
+
+/// The parenthesised argument shown in a call header, shaped per tool kind.
+///
+/// A known tool shows its *salient* argument (`Bash`→`command`, `Read`/`Edit`/`Write`→`file_path`,
+/// `Grep`→`pattern in <path>`, `TodoWrite`→`N tasks`), never the raw JSON envelope. An unknown tool
+/// falls back to a single string argument, then to compact JSON.
+#[must_use]
+pub fn call_args(name: &str, input: &Value) -> String {
+    let kind = ToolKind::from_name(Some(name));
+    match kind {
+        ToolKind::Bash => collapse(get_str(input, "command")),
+        ToolKind::Read | ToolKind::Edit | ToolKind::Write => get_str(input, "file_path"),
+        ToolKind::Grep => {
+            let pattern = get_str(input, "pattern");
+            let scope = {
+                let path = get_str(input, "path");
+                if path.is_empty() {
+                    get_str(input, "glob")
+                } else {
+                    path
+                }
+            };
+            if scope.is_empty() {
+                pattern
+            } else {
+                format!("{pattern} in {scope}")
+            }
+        }
+        ToolKind::Glob => get_str(input, "pattern"),
+        ToolKind::TodoWrite => {
+            let n = input
+                .get("todos")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            match n {
+                1 => "1 task".to_string(),
+                n => format!("{n} tasks"),
+            }
+        }
+        ToolKind::WebFetch => get_str(input, "url"),
+        ToolKind::WebSearch => get_str(input, "query"),
+        ToolKind::Task => get_str(input, "description"),
+        ToolKind::ExitPlanMode => "plan ready".to_string(),
+        ToolKind::Unknown => generic_args(input),
+    }
+}
+
+/// Render a finished call as kind-specific result rows.
+///
+/// Never returns an empty vector: an `Ok` with no output still draws one row. `tool` is the name
+/// recorded at `ToolCallRequested`; `None` (the name was not recorded) takes the generic shape.
+///
+/// The structured `data` payload is used when present, but it is **not** assumed: the live
+/// `ToolCallFinished` carries the wire result string (structured digests travel separately for the
+/// model/transcript), so every kind also parses its own `content` shape. The string `Found N files`
+/// of a `Grep`, the `[x]` checklist of a `TodoWrite`, and `File created successfully at: …` of a
+/// `Write` are all dispatched without `data`.
+#[must_use]
+pub fn result_rows(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<ToolRow> {
+    match outcome {
+        ToolOutcome::Ok { content, data } => {
+            ok_rows(ToolKind::from_name(tool), content, data.as_ref())
+        }
+        ToolOutcome::Error { message } => {
+            vec![ToolRow::detail(format!("error: {message}"), Tone::Error)]
+        }
+        ToolOutcome::Denied { reason } => {
+            vec![ToolRow::detail(format!("denied: {reason}"), Tone::Warning)]
+        }
+    }
+}
+
+/// A **one-line** summary for the headless text sink (`jack -p`), shaped per kind.
+///
+/// The interactive transcript draws [`result_rows`]; the plain-text sink must not grow a
+/// multi-line block, so it picks the kind's decisive line. Kinds whose full output is the result
+/// (`Bash`, `Task`, unknown tools) keep their content verbatim — the previous behavior — so a `-p`
+/// transcript never loses output.
+#[must_use]
+pub fn headless_summary(tool: Option<&str>, outcome: &ToolOutcome) -> String {
+    match outcome {
+        ToolOutcome::Error { message } => return format!("error: {message}"),
+        ToolOutcome::Denied { reason } => return format!("denied: {reason}"),
+        ToolOutcome::Ok { content, data } => match ToolKind::from_name(tool) {
+            ToolKind::Grep
+            | ToolKind::Glob
+            | ToolKind::Read
+            | ToolKind::Edit
+            | ToolKind::Write
+            | ToolKind::TodoWrite
+            | ToolKind::WebFetch
+            | ToolKind::ExitPlanMode => result_rows(tool, outcome)
+                .into_iter()
+                .map(|row| strip_row_prefix(&row.text).to_string())
+                .collect::<Vec<_>>()
+                .join(" \u{b7} "),
+            ToolKind::Bash | ToolKind::WebSearch | ToolKind::Task | ToolKind::Unknown => {
+                if content.is_empty() && data.is_none() {
+                    "(no output)".to_string()
+                } else {
+                    content.clone()
+                }
+            }
+        },
+    }
+}
+
+fn ok_rows(kind: ToolKind, content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    match kind {
+        ToolKind::Bash => raw_block(content, false),
+        ToolKind::Read => read_rows(content, data),
+        ToolKind::Edit | ToolKind::Write => edit_rows(kind, content, data),
+        ToolKind::Grep => grep_rows(content, data),
+        ToolKind::Glob => glob_rows(content, data),
+        ToolKind::TodoWrite => todo_rows(content, data),
+        ToolKind::WebFetch => webfetch_rows(content, data),
+        ToolKind::ExitPlanMode => exit_plan_rows(content, data),
+        ToolKind::Task | ToolKind::WebSearch | ToolKind::Unknown => raw_block(content, false),
+    }
+}
+
+/// The generic capped block (#199): a preview plus a named remainder.
+fn raw_block(content: &str, strip_gutter: bool) -> Vec<ToolRow> {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return vec![ToolRow::detail("(no output)", Tone::Dim)];
+    }
+    let shown = lines.len().min(CAP);
+    let clean = |line: &str| -> String {
+        if strip_gutter {
+            strip_read_gutter(line).to_string()
+        } else {
+            line.to_string()
+        }
+    };
+    let mut rows = vec![ToolRow::detail(clean(lines[0]), Tone::Plain)];
+    for line in lines.iter().skip(1).take(shown.saturating_sub(1)) {
+        rows.push(ToolRow::cont(clean(line), Tone::Plain));
+    }
+    let remainder = lines.len().saturating_sub(shown);
+    if remainder > 0 {
+        rows.push(ToolRow::detail(
+            format!("\u{2026} +{remainder} lines"),
+            Tone::Dim,
+        ));
+    }
+    rows
+}
+
+/// `Read`: the content with its `  <n>\t` gutter stripped (#199 — Read-only), plus the windowed
+/// range when the tool reports it (`read 5 of 40 lines`), which is the kind-specific summary.
+fn read_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    let mut rows = raw_block(content, true);
+    if let Some(file) = data.and_then(|d| d.get("file")) {
+        let num = file.get("numLines").and_then(Value::as_u64);
+        let total = file.get("totalLines").and_then(Value::as_u64);
+        if let (Some(num), Some(total)) = (num, total) {
+            if total > num {
+                rows.push(ToolRow::detail(
+                    format!("read {num} of {total} lines"),
+                    Tone::Dim,
+                ));
+            }
+        }
+    }
+    rows
+}
+
+/// `Edit`/`Write`: a `@@ -N @@` hunk with `+`/`-`/context lines when the tool supplies a
+/// `structuredPatch` (#74), else the kind's one-line create/update summary.
+fn edit_rows(kind: ToolKind, content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    let mut rows = Vec::new();
+    let data_path = data
+        .and_then(|d| d.get("filePath"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let data_created = data
+        .and_then(|d| d.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "create");
+    let mut any_hunk = false;
+    if let Some(hunks) = data
+        .and_then(|d| d.get("structuredPatch"))
+        .and_then(Value::as_array)
+    {
+        for hunk in hunks {
+            let Some(lines) = hunk.get("lines").and_then(Value::as_array) else {
+                continue;
+            };
+            if let Some(old) = hunk.get("oldStart").and_then(Value::as_i64) {
+                rows.push(ToolRow::new(format!("@@ -{old} @@"), Tone::Dim));
+            }
+            for line in lines {
+                if let Some(text) = line.as_str() {
+                    let tone = match text.chars().next() {
+                        Some('+') => Tone::Success,
+                        Some('-') => Tone::Error,
+                        Some('\\') => Tone::Dim,
+                        _ => Tone::Plain,
+                    };
+                    rows.push(ToolRow::new(text.to_string(), tone));
+                    any_hunk = true;
+                }
+            }
+        }
+    }
+    // The live path carries only the result string, so the summary is also parsed from it.
+    let (created, path) = if data_path.is_empty() {
+        match edit_summary_from_content(content) {
+            Some((created, path)) => (created, path),
+            None => (data_created, String::new()),
+        }
+    } else {
+        (data_created, data_path.to_string())
+    };
+    if path.is_empty() {
+        if !any_hunk && !content.is_empty() {
+            rows.push(ToolRow::detail(content.to_string(), Tone::Plain));
+        }
+        if rows.is_empty() {
+            rows.push(ToolRow::detail("(no output)", Tone::Dim));
+        }
+        return rows;
+    }
+    let verb = match (kind, created) {
+        (ToolKind::Write, true) => "created",
+        (ToolKind::Write, false) => "updated",
+        _ => "edited",
+    };
+    rows.push(ToolRow::detail(format!("{verb} {path}"), Tone::Success));
+    rows
+}
+
+/// Parse an `Edit`/`Write` result string for its path and whether the file was created. The tool's
+/// own wording is the contract (`crates/jack-tools/src/write.rs` / `edit.rs`).
+fn edit_summary_from_content(content: &str) -> Option<(bool, String)> {
+    let first = content.lines().next()?.trim();
+    if let Some(path) = first.strip_prefix("File created successfully at: ") {
+        return Some((true, path.trim().to_string()));
+    }
+    let rest = first.strip_prefix("The file ")?;
+    let path = rest.strip_suffix(" has been updated successfully.")?;
+    Some((false, path.trim().to_string()))
+}
+
+/// `Grep`: a match summary, then the matched lines (or filenames).
+///
+/// The structured payload gives the counts directly; the live result string carries the same facts
+/// in its own shapes (`Found N files\n…`, `…\n\nFound N total occurrences across M files.`, or
+/// plain `path:line:text` hits), which are parsed when `data` is absent.
+fn grep_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    let Some(d) = data else {
+        return grep_rows_from_content(content);
+    };
+    let mode = d.get("mode").and_then(Value::as_str).unwrap_or("");
+    let num_files = d.get("numFiles").and_then(Value::as_u64).unwrap_or(0);
+    let num_lines = d.get("numLines").and_then(Value::as_u64).unwrap_or(0);
+    let num_matches = d.get("numMatches").and_then(Value::as_u64).unwrap_or(0);
+    let summary = match mode {
+        "count" => format!("{num_matches} matches across {num_files} files"),
+        "files_with_matches" => format!("{num_files} files matched"),
+        // The content mode's structured payload reports `numFiles: 0` (the tool counts lines, not
+        // files), so the summary names lines alone rather than printing "in 0 files".
+        "content" => format!("{num_lines} matching lines"),
+        _ => format!("{num_files} files matched"),
+    };
+    let mut rows = vec![ToolRow::detail(summary, Tone::Accent)];
+    if mode == "files_with_matches" {
+        if let Some(names) = d.get("filenames").and_then(Value::as_array) {
+            push_capped(&mut rows, names.iter().filter_map(Value::as_str), Tone::Dim);
+            return rows;
+        }
+    }
+    // Content/count modes carry the matches in `content`; the leading `Found …` line is already
+    // named by the summary, so it is not repeated.
+    let body: Vec<&str> = content
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("Found "))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    push_capped(&mut rows, body.into_iter(), Tone::Dim);
+    rows
+}
+
+/// The `Grep` result string without a structured payload (the live path).
+fn grep_rows_from_content(content: &str) -> Vec<ToolRow> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed == "No files found" {
+        return vec![ToolRow::detail("no matches", Tone::Dim)];
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    // Files mode: `Found N files` then one path per line.
+    if lines[0].starts_with("Found ") && lines[0].ends_with(" files") {
+        let mut rows = vec![ToolRow::detail(lines[0], Tone::Accent)];
+        push_capped(&mut rows, lines.iter().skip(1).copied(), Tone::Dim);
+        return rows;
+    }
+    // Count mode: hits, then the trailing `Found N total occurrences across M files.` summary.
+    if let Some(last) = lines.last() {
+        if last.starts_with("Found ") && last.contains("total occurrences") {
+            let mut rows = vec![ToolRow::detail(*last, Tone::Accent)];
+            push_capped(
+                &mut rows,
+                lines[..lines.len() - 1]
+                    .iter()
+                    .copied()
+                    .filter(|l| !l.trim().is_empty()),
+                Tone::Dim,
+            );
+            return rows;
+        }
+    }
+    // Content mode: bare `path:line:text` hits; the count is the summary.
+    let hits = lines.len();
+    let mut rows = vec![ToolRow::detail(
+        match hits {
+            1 => "1 matching line".to_string(),
+            n => format!("{n} matching lines"),
+        },
+        Tone::Accent,
+    )];
+    push_capped(
+        &mut rows,
+        lines.into_iter().filter(|l| !l.trim().is_empty()),
+        Tone::Dim,
+    );
+    rows
+}
+
+/// `Glob`: a file count and the matched paths.
+///
+/// Without a structured payload the live string is one path per line (`No files found` on a miss),
+/// so the count and the paths are derived from it.
+fn glob_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    let Some(d) = data else {
+        let trimmed = content.trim();
+        if trimmed.is_empty() || trimmed == "No files found" {
+            return vec![ToolRow::detail("no files found", Tone::Dim)];
+        }
+        let names: Vec<&str> = trimmed.lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut rows = vec![ToolRow::detail(
+            match names.len() {
+                1 => "1 file found".to_string(),
+                n => format!("{n} files found"),
+            },
+            Tone::Accent,
+        )];
+        push_capped(&mut rows, names.into_iter(), Tone::Dim);
+        return rows;
+    };
+    let num_files = d.get("numFiles").and_then(Value::as_u64).unwrap_or(0);
+    let mut rows = vec![ToolRow::detail(
+        match num_files {
+            1 => "1 file found".to_string(),
+            n => format!("{n} files found"),
+        },
+        Tone::Accent,
+    )];
+    if let Some(names) = d.get("filenames").and_then(Value::as_array) {
+        push_capped(&mut rows, names.iter().filter_map(Value::as_str), Tone::Dim);
+    }
+    if d.get("truncated").and_then(Value::as_bool) == Some(true) {
+        rows.push(ToolRow::detail("results truncated", Tone::Warning));
+    }
+    rows
+}
+
+/// `TodoWrite` — the transcript's **plan** row: a checklist with `[x]`/`[~]`/`[ ]` markers, never
+/// the JSON envelope. Status decides the weight (completed green, in-progress accented, pending dim).
+fn todo_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    let items = data.and_then(|d| d.get("todos")).and_then(Value::as_array);
+    if let Some(items) = items {
+        let mut rows = Vec::new();
+        let rendered: Vec<ToolRow> = items
+            .iter()
+            .filter_map(|item| {
+                let text = item.get("content").and_then(Value::as_str)?;
+                let status = item
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending");
+                let (mark, tone) = match status {
+                    "completed" => ("[x]", Tone::Success),
+                    "in_progress" => ("[~]", Tone::Accent),
+                    _ => ("[ ]", Tone::Dim),
+                };
+                Some(ToolRow::detail(format!("{mark} {text}"), tone))
+            })
+            .collect();
+        rows.extend(rendered.into_iter().take(CAP));
+        if items.len() > CAP {
+            rows.push(ToolRow::detail(
+                format!("\u{2026} +{} tasks", items.len() - CAP),
+                Tone::Dim,
+            ));
+        }
+        if rows.is_empty() {
+            rows.push(ToolRow::detail("no tasks", Tone::Dim));
+        }
+        return rows;
+    }
+    // The live result carries the tool's own checklist text (`[x]`/`[~]`/`[ ]`), so the same
+    // markers drive the rows, and their weight comes from the marker.
+    let mut rows: Vec<ToolRow> = content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(CAP)
+        .map(|line| {
+            let tone = if line.starts_with("[x]") {
+                Tone::Success
+            } else if line.starts_with("[~]") {
+                Tone::Accent
+            } else {
+                Tone::Dim
+            };
+            ToolRow::detail(line.to_string(), tone)
+        })
+        .collect();
+    if rows.is_empty() {
+        rows.push(ToolRow::detail("(no tasks)", Tone::Dim));
+    }
+    rows
+}
+
+/// `WebFetch`: a status line plus a body preview (the body is the tool's result, #162).
+fn webfetch_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    let Some(d) = data else {
+        return raw_block(content, false);
+    };
+    let code = d.get("code").and_then(Value::as_u64).unwrap_or(0);
+    let code_text = d.get("codeText").and_then(Value::as_str).unwrap_or("");
+    let bytes = d.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    let status = format!("HTTP {code} {code_text} \u{b7} {bytes} bytes");
+    let mut rows = vec![ToolRow::detail(status.trim_end(), Tone::Accent)];
+    push_capped(
+        &mut rows,
+        content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .take(CAP),
+        Tone::Dim,
+    );
+    rows
+}
+
+/// `ExitPlanMode`: the approval signal, plus the number of prompts it pre-cleared.
+fn exit_plan_rows(content: &str, data: Option<&Value>) -> Vec<ToolRow> {
+    let Some(d) = data else {
+        return vec![ToolRow::detail(content, Tone::Success)];
+    };
+    let mut rows = vec![ToolRow::detail(
+        "plan approved \u{b7} edits unlocked",
+        Tone::Success,
+    )];
+    if let Some(prompts) = d.get("allowedPrompts").and_then(Value::as_array) {
+        if !prompts.is_empty() {
+            rows.push(ToolRow::cont(
+                format!("{} approved prompt(s)", prompts.len()),
+                Tone::Dim,
+            ));
+        }
+    }
+    rows
+}
+
+fn push_capped<'a, I: Iterator<Item = &'a str>>(rows: &mut Vec<ToolRow>, items: I, tone: Tone) {
+    let all: Vec<&str> = items.collect();
+    let shown = all.len().min(CAP);
+    for item in all.iter().take(shown) {
+        rows.push(ToolRow::cont(*item, tone));
+    }
+    if all.len() > shown {
+        rows.push(ToolRow::detail(
+            format!("\u{2026} +{} lines", all.len() - shown),
+            Tone::Dim,
+        ));
+    }
+}
+
+/// Strip the dispatcher's own row prefix, for the one-line headless sink.
+fn strip_row_prefix(text: &str) -> &str {
+    text.strip_prefix(TOOL_RESULT)
+        .or_else(|| text.strip_prefix(TOOL_RESULT_CONT))
+        .unwrap_or(text)
+}
+
+fn get_str(input: &Value, key: &str) -> String {
+    input
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
+/// Fold a multi-line argument onto one transcript row (the header is one row).
+fn collapse(s: String) -> String {
+    let folded = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.is_empty() && !s.is_empty() {
+        s.trim().to_string()
+    } else {
+        folded
+    }
+}
+
+/// The pre-T-23 argument rule for a tool without a kind: a single string-valued key, then compact
+/// JSON, then empty — never a multi-line blob.
+fn generic_args(input: &Value) -> String {
+    let compact = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    match input {
+        Value::Object(map) => {
+            if map.len() == 1 {
+                return compact(map.values().next().expect("len == 1"));
+            }
+            let strings: Vec<&Value> = map.values().filter(|v| v.is_string()).collect();
+            if strings.len() == 1 {
+                return collapse(compact(strings[0]));
+            }
+            collapse(compact(input))
+        }
+        Value::Null => String::new(),
+        other => collapse(compact(other)),
+    }
+}
+
+/// Strip a `Read` line-number gutter (`  <n>\t`) — the only kind whose output carries it (#199).
+fn strip_read_gutter(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    let digits = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > digits && i < bytes.len() && bytes[i] == b'\t' {
+        &line[i + 1..]
+    } else {
+        line
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ok(content: &str, data: Value) -> ToolOutcome {
+        ToolOutcome::Ok {
+            content: content.to_string(),
+            data: Some(data),
+        }
+    }
+
+    fn texts(rows: &[ToolRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// The acceptance seam: two kinds with the same raw content must not render the same shape.
+    #[test]
+    fn bash_and_grep_dispatch_to_distinct_shapes() {
+        let bash = result_rows(
+            Some("Bash"),
+            &ToolOutcome::Ok {
+                content: "RAW_LINE_ONE\nRAW_LINE_TWO".into(),
+                data: None,
+            },
+        );
+        let grep = result_rows(
+            Some("Grep"),
+            &ok(
+                "Found 2 files\na.rs\nb.rs",
+                json!({"mode": "files_with_matches", "numFiles": 2,
+                       "filenames": ["a.rs", "b.rs"]}),
+            ),
+        );
+        assert_eq!(bash[0].text, format!("{TOOL_RESULT}RAW_LINE_ONE"));
+        assert_eq!(grep[0].text, format!("{TOOL_RESULT}2 files matched"));
+        assert_ne!(
+            bash[0].tone, grep[0].tone,
+            "the kinds carry different weights"
+        );
+        assert!(
+            !bash.iter().any(|r| r.text.contains("files matched")),
+            "Bash output was classified as a Grep summary: {:?}",
+            texts(&bash)
+        );
+        assert!(
+            grep.iter().any(|r| r.text.ends_with("a.rs")),
+            "Grep did not list its filenames: {:?}",
+            texts(&grep)
+        );
+    }
+
+    /// The `plan` kind: TodoWrite renders a checklist, never the JSON envelope.
+    #[test]
+    fn todowrite_renders_a_checklist() {
+        let rows = result_rows(
+            Some("TodoWrite"),
+            &ok(
+                "[x] DONE_ITEM\n[~] NOW_ITEM\n[ ] NEXT_ITEM",
+                json!({"todos": [
+                    {"content": "DONE_ITEM", "status": "completed", "activeForm": "done"},
+                    {"content": "NOW_ITEM", "status": "in_progress", "activeForm": "now"},
+                    {"content": "NEXT_ITEM", "status": "pending", "activeForm": "next"},
+                ]}),
+            ),
+        );
+        let joined = texts(&rows).join("\n");
+        assert!(
+            joined.contains(&format!("{TOOL_RESULT}[x] DONE_ITEM")),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(&format!("{TOOL_RESULT}[~] NOW_ITEM")),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(&format!("{TOOL_RESULT}[ ] NEXT_ITEM")),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("activeForm") && !joined.contains('{'),
+            "the plan rendered its JSON envelope: {joined}"
+        );
+    }
+
+    /// Read strips its gutter; Bash keeps the same-shaped line intact (#199).
+    #[test]
+    fn read_strips_the_gutter_that_bash_keeps() {
+        let read = result_rows(
+            Some("Read"),
+            &ok(
+                "1\tKEEP_TEXT",
+                json!({"file": {"numLines": 1, "totalLines": 1, "startLine": 1}}),
+            ),
+        );
+        let bash = result_rows(
+            Some("Bash"),
+            &ToolOutcome::Ok {
+                content: "1\tKEEP_TEXT".into(),
+                data: None,
+            },
+        );
+        assert_eq!(read[0].text, format!("{TOOL_RESULT}KEEP_TEXT"));
+        assert_eq!(bash[0].text, format!("{TOOL_RESULT}1\tKEEP_TEXT"));
+    }
+
+    /// A windowed Read names its range; a whole-file Read does not add a redundant row.
+    #[test]
+    fn a_windowed_read_names_its_range() {
+        let rows = result_rows(
+            Some("Read"),
+            &ok(
+                "2\tbravo\n3\tcharlie",
+                json!({"file": {"numLines": 2, "totalLines": 5, "startLine": 2}}),
+            ),
+        );
+        assert!(rows.iter().any(|r| r.text.contains("read 2 of 5 lines")));
+    }
+
+    /// Edit renders a diff, Write a create summary — both skip the reference-free plain sentence.
+    #[test]
+    fn edit_renders_a_diff_and_write_a_summary() {
+        let edit = result_rows(
+            Some("Edit"),
+            &ok(
+                "The file /x has been updated successfully.",
+                json!({"filePath": "/x", "structuredPatch": [{
+                    "oldStart": 1, "lines": ["-alpha", "+overwrite"]}]}),
+            ),
+        );
+        let joined = texts(&edit).join("\n");
+        assert!(
+            joined.contains("-alpha") && joined.contains("+overwrite"),
+            "{joined}"
+        );
+        assert!(joined.contains("edited /x"), "{joined}");
+        assert!(!joined.contains("The file /x"), "{joined}");
+
+        let write = result_rows(
+            Some("Write"),
+            &ok(
+                "File created successfully at: /new",
+                json!({"type": "create", "filePath": "/new", "structuredPatch": []}),
+            ),
+        );
+        assert_eq!(write[0].text, format!("{TOOL_RESULT}created /new"));
+    }
+
+    /// The cap and its named remainder still hold for the generic block (#199), and a kind summary
+    /// row is not what gets capped.
+    #[test]
+    fn the_generic_block_is_capped_with_a_remainder() {
+        let content: String = (1..=40).map(|n| format!("RES{n}\n")).collect();
+        let rows = raw_block(&content, false);
+        let joined = texts(&rows).join("\n");
+        assert!(joined.contains("RES1"));
+        assert!(!joined.contains("RES40"));
+        assert!(joined.contains("\u{2026} +28 lines"), "{joined}");
+    }
+
+    /// A header carries the kind's salient argument, and a multi-line one is folded to one row.
+    #[test]
+    fn call_headers_are_shaped_per_kind() {
+        assert_eq!(
+            call_header("Grep", &json!({"pattern": "TODO", "path": "crates"})),
+            format!("{TOOL_BULLET}Grep(TODO in crates)")
+        );
+        assert_eq!(
+            call_header("TodoWrite", &json!({"todos": [{}, {}, {}]})),
+            format!("{TOOL_BULLET}TodoWrite(3 tasks)")
+        );
+        assert_eq!(
+            call_header("Bash", &json!({"command": "echo a\necho b"})),
+            format!("{TOOL_BULLET}Bash(echo a echo b)")
+        );
+    }
+
+    /// The **live** path: `ToolCallFinished` carries the wire result string, not the structured
+    /// digest, so every kind must still dispatch from `content` alone.
+    #[test]
+    fn the_live_string_only_path_dispatches_by_kind() {
+        let grep = result_rows(
+            Some("Grep"),
+            &ToolOutcome::Ok {
+                content: "Found 2 files\na.rs\nb.rs".into(),
+                data: None,
+            },
+        );
+        assert_eq!(grep[0].text, format!("{TOOL_RESULT}Found 2 files"));
+        assert_eq!(grep[0].tone, Tone::Accent);
+        assert!(grep.iter().any(|r| r.text.ends_with("a.rs")), "{grep:?}");
+
+        let count = result_rows(
+            Some("Grep"),
+            &ToolOutcome::Ok {
+                content: "a.rs:2\nb.rs:3\n\nFound 5 total occurrences across 2 files.".into(),
+                data: None,
+            },
+        );
+        assert_eq!(
+            count[0].text,
+            format!("{TOOL_RESULT}Found 5 total occurrences across 2 files.")
+        );
+
+        let glob = result_rows(
+            Some("Glob"),
+            &ToolOutcome::Ok {
+                content: "g.txt\nf.txt".into(),
+                data: None,
+            },
+        );
+        assert_eq!(glob[0].text, format!("{TOOL_RESULT}2 files found"));
+
+        let todo = result_rows(
+            Some("TodoWrite"),
+            &ToolOutcome::Ok {
+                content: "[x] DONE\n[~] NOW\n[ ] NEXT".into(),
+                data: None,
+            },
+        );
+        assert_eq!(
+            todo[0].tone,
+            Tone::Success,
+            "a completed item is favourably weighted"
+        );
+        assert!(todo[1].text.contains("[~] NOW") && todo[1].tone == Tone::Accent);
+
+        let write = result_rows(
+            Some("Write"),
+            &ToolOutcome::Ok {
+                content: "File created successfully at: /new".into(),
+                data: None,
+            },
+        );
+        assert_eq!(write[0].text, format!("{TOOL_RESULT}created /new"));
+
+        let edit = result_rows(
+            Some("Edit"),
+            &ToolOutcome::Ok {
+                content: "The file /x has been updated successfully.".into(),
+                data: None,
+            },
+        );
+        assert_eq!(edit[0].text, format!("{TOOL_RESULT}edited /x"));
+
+        // The same string through Bash is raw output, not a parsed summary.
+        let bash = result_rows(
+            Some("Bash"),
+            &ToolOutcome::Ok {
+                content: "Found 2 files\na.rs".into(),
+                data: None,
+            },
+        );
+        assert_eq!(bash[0].text, format!("{TOOL_RESULT}Found 2 files"));
+        assert_ne!(bash[0].tone, grep[0].tone);
+    }
+
+    /// An unclassified tool keeps the pre-T-23 generic rendering — never another kind's shape.
+    #[test]
+    fn an_unknown_tool_falls_back_to_the_generic_block() {
+        let rows = result_rows(
+            Some("Mystery"),
+            &ToolOutcome::Ok {
+                content: "plain".into(),
+                data: None,
+            },
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, format!("{TOOL_RESULT}plain"));
+    }
+
+    /// The headless sink stays one line and picks the kind's decisive summary.
+    #[test]
+    fn headless_summary_is_one_line_per_kind() {
+        let grep = headless_summary(
+            Some("Grep"),
+            &ok(
+                "Found 2 files",
+                json!({"mode": "files_with_matches", "numFiles": 2, "filenames": ["a", "b"]}),
+            ),
+        );
+        assert!(grep.starts_with("2 files matched"), "{grep}");
+        assert!(
+            !grep.contains('\n'),
+            "headless summary grew a newline: {grep}"
+        );
+        let bash = headless_summary(
+            Some("Bash"),
+            &ToolOutcome::Ok {
+                content: "RAW".into(),
+                data: None,
+            },
+        );
+        assert_eq!(bash, "RAW", "Bash keeps its full output in -p");
+    }
+}

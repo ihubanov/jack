@@ -325,8 +325,9 @@ fn serve_seq(bodies: Vec<String>) -> String {
         let mut n = 0usize;
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
-            let mut request = [0u8; 65536];
-            let _ = sock.read(&mut request);
+            // Drain the WHOLE request before answering (#244): a close with unread bytes sends an
+            // RST that aborts the client's body read ("error decoding response body").
+            let _ = read_full_request(&mut sock);
             let body = bodies[n.min(bodies.len() - 1)].clone();
             n += 1;
             let response = format!(
@@ -3915,6 +3916,108 @@ fn gate51_model_prose_calling_the_plan_approved_does_not_unlock_the_write() {
     assert!(
         !target.exists(),
         "the model's own `Approved` text unlocked a plan-mode Write (#263): {target:?}"
+    );
+    sess.quit();
+}
+
+/// GATE 52 (T-23) — tool calls and results render through a **per-tool-kind dispatcher**, so two
+/// kinds in one turn draw two distinct shapes.
+///
+/// Before T-23 every tool shared one renderer: a `● Name(args)` header and a capped block of raw
+/// lines. The `plan` kind — the model's structured `TodoWrite` list — was drawn as its JSON/text
+/// payload, indistinguishable from any other output. This drives the shipped binary under a real
+/// pty through a turn with **two** tool calls (`TodoWrite`, then `Bash`) and asserts each kind's
+/// own rows: the plan renders a `[x]`/`[~]`/`[ ]` checklist, Bash renders its raw output, the two
+/// headers carry their kind's argument shape (`3 tasks` vs the command), and neither kind's body
+/// leaks the other's shape.
+///
+/// **Non-coverage:** the pty grid carries no colour, so the dispatcher's *tones* (completed green,
+/// removed diff red, …) are graded at the renderer seam by `jack-tui`'s unit tests
+/// (`tool_render::tests`), not here. The other kinds (Grep/Glob/Read/Edit/Write/WebFetch/
+/// ExitPlanMode) are likewise graded at that pure seam; this gate proves the end-to-end dispatch
+/// for two kinds through the binary.
+#[test]
+fn gate52_tool_results_render_per_kind() {
+    let _serial = pty_lock();
+    let todos = serde_json::json!({
+        "todos": [
+            {"content": "PERKIND_PLAN_DONE", "status": "completed", "activeForm": "done"},
+            {"content": "PERKIND_PLAN_NOW", "status": "in_progress", "activeForm": "now"},
+            {"content": "PERKIND_PLAN_NEXT", "status": "pending", "activeForm": "next"},
+        ]
+    })
+    .to_string();
+    let bash = serde_json::json!({"command": "echo PERKIND_BASH_ZZZ"}).to_string();
+    let base = serve_seq(vec![
+        tool_use_turn_body("call_perkind_todo", "TodoWrite", &todos),
+        tool_use_turn_body("call_perkind_bash", "Bash", &bash),
+        text_turn_body("PERKIND_TURN_DONE"),
+    ]);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PERKIND_TURN_DONE")),
+        "the turn never completed (T-23):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+
+    // The plan kind: a checklist, with its own header argument shape.
+    assert!(
+        grid.contains(&format!("{TOOL_BULLET}TodoWrite(3 tasks)")),
+        "the TodoWrite header did not carry its kind's argument shape (T-23):\n{grid}"
+    );
+    for (mark, item) in [
+        ("[x]", "PERKIND_PLAN_DONE"),
+        ("[~]", "PERKIND_PLAN_NOW"),
+        ("[ ]", "PERKIND_PLAN_NEXT"),
+    ] {
+        assert!(
+            grid.contains(&format!("\u{23bf}  {mark} {item}")),
+            "the plan did not render `{mark} {item}` (T-23):\n{grid}"
+        );
+    }
+
+    // The Bash kind: its raw output, not a checklist row.
+    assert!(
+        grid.contains(&format!("{TOOL_BULLET}Bash(echo PERKIND_BASH_ZZZ)")),
+        "the Bash header did not carry its command (T-23):\n{grid}"
+    );
+    assert!(
+        grid.contains("\u{23bf}  PERKIND_BASH_ZZZ"),
+        "the Bash result was not drawn as output (T-23):\n{grid}"
+    );
+    assert!(
+        !grid.contains("\u{23bf}  [x] PERKIND_BASH_ZZZ"),
+        "the Bash result was drawn through the plan's checklist renderer (T-23):\n{grid}"
+    );
+
+    // Distinctness both ways: the plan never leaked as a JSON/text payload, and the two kinds'
+    // result rows are not the same shape.
+    assert!(
+        !grid.contains("activeForm"),
+        "the plan rendered its JSON envelope instead of a checklist (T-23):\n{grid}"
+    );
+    let rows = sess.grid_rows();
+    let plan_row = rows
+        .iter()
+        .position(|l| l.contains("\u{23bf}  [~] PERKIND_PLAN_NOW"))
+        .expect("the plan's checklist row");
+    let bash_row = rows
+        .iter()
+        .position(|l| l.contains("\u{23bf}  PERKIND_BASH_ZZZ"))
+        .expect("the Bash output row");
+    assert!(
+        plan_row < bash_row,
+        "the results rendered out of call order (T-23):\n{grid}"
     );
     sess.quit();
 }
