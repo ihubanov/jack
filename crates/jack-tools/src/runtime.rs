@@ -15,10 +15,11 @@
 //!
 //! ## `Ask`
 //!
-//! `Decision::Ask` requires a human; there is no UI on this path in M1. It **fails closed** —
-//! rendered as a [`Outcome::Denied`] — rather than running unprompted. Rendering the ask and
-//! the human's reply is `jack-tui`'s `Ui::request_permission` (plan §5); wiring the two is a
-//! later milestone.
+//! `Decision::Ask` requires a human, and this path installs no approver: it **fails closed** —
+//! rendered as a [`Outcome::Denied`] — rather than running unprompted. The interactive TUI does
+//! not reach this branch: it wraps its policy engine so `Ask` escalates to the permission dialog
+//! and the human's answer comes back as `Allow`/`Deny` (`jack-cli`'s `UiEngine`, #247). Only an
+//! unwrapped engine (`-p`, headless) lands here.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,7 +62,8 @@ impl ToolRuntime {
     /// Invoke a tool by name, consulting the permission engine first.
     ///
     /// - unknown tool → [`Outcome::Error`] (`No such tool available: <name>`);
-    /// - policy `Deny` / `Ask` → [`Outcome::Denied`] (the tool never runs);
+    /// - policy `Deny` / `Ask` → [`Outcome::Denied`] (the tool never runs; an `Ask` lands here
+    ///   only when no approver is installed — the interactive TUI wraps its engine, see above);
     /// - policy `Allow` → dispatch to the tool.
     pub async fn invoke(&self, name: &str, input: Value, ctx: &ToolContext) -> Outcome {
         let Some(tool) = self.tools.get(name) else {
@@ -80,7 +82,7 @@ impl ToolRuntime {
         match self.engine.evaluate(&request, &perm_ctx).await {
             Decision::Allow => tool.call(input, ctx).await,
             Decision::Deny { reason } => Outcome::Denied { reason },
-            // No UI on this path in M1 — fail closed rather than run unprompted.
+            // No approver here (see module docs) — fail closed rather than run unprompted.
             Decision::Ask { reason } => Outcome::Denied {
                 reason: format!("{reason} (no interactive approver available; denied)"),
             },
