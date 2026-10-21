@@ -36,7 +36,11 @@ check_bundle() {
     sha="$(read_pin SAGE_SHA)"
     short="${sha:0:12}"
 
-    if ! tar tzf "$tb" 2>/dev/null | grep -qx './sage-gui'; then
+    # NOT a pipe. `grep -q` exits on its first match while tar is still writing the archive, so
+    # tar takes SIGPIPE (141) and `pipefail` turns a PRESENT member into "contains no
+    # ./sage-gui". Measured: 12/12 false FAILs on a 21 KB/2001-entry artifact, and still 8/8 at
+    # 1000 entries. `-F` because '.' in the pattern is otherwise a regex wildcard.
+    if ! grep -qxF -- './sage-gui' <<<"$(tar tzf "$tb" 2>/dev/null)"; then
         echo "FAIL: $tb contains no ./sage-gui — the node was not bundled"
         return 1
     fi
@@ -149,12 +153,35 @@ _self_test() {
     if check_bundle "$tmp/missing.tgz" >/dev/null 2>&1; then echo "FAIL: bundle WITHOUT sage-gui NOT caught"; fails=$((fails + 1)); else
         echo "ok:   bundle without sage-gui rejected"; fi
 
-    # (3) not executable -> RED
+    # (3) not executable -> RED, and for the RIGHT REASON. Exit code alone is not a control here:
+    # deleting the exec-bit branch still reds, because running a 644 file yields empty output and
+    # the TAG comparator catches that instead. Assert the message, so the exec check cannot rot
+    # behind its sibling (the last planted survivor of the #567 review).
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
     mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 644
     mkstage "$tmp/noexec.tgz"
-    if check_bundle "$tmp/noexec.tgz" >/dev/null 2>&1; then echo "FAIL: non-executable sage-gui NOT caught"; fails=$((fails + 1)); else
-        echo "ok:   non-executable sage-gui rejected"; fi
+    local nxout nxrc=0
+    nxout="$(check_bundle "$tmp/noexec.tgz" 2>&1)" || nxrc=$?
+    if [ "$nxrc" -eq 0 ]; then
+        echo "FAIL: non-executable sage-gui NOT caught"; fails=$((fails + 1))
+    elif ! printf '%s' "$nxout" | grep -q 'is not executable'; then
+        echo "FAIL: non-executable sage-gui red for the WRONG reason (exec check rotted): $nxout"
+        fails=$((fails + 1))
+    else echo "ok:   non-executable sage-gui rejected AS non-executable"; fi
+
+    # The presence check is racy when ./sage-gui is EARLY and lots of names FOLLOW it: a piped
+    # `grep -q` exits on the match, tar writes on, tar dies of SIGPIPE (141), `pipefail` reports
+    # a member that IS there as missing. Measured 8/8 false FAILs under the old form at this
+    # size. Ordering is EXPLICIT: `tar czf . ` uses readdir order, which does not put sage-gui
+    # first, so the archive must be built from a named list or this control silently passes.
+    rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
+    mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
+    local i
+    for i in $(seq 1 1000); do : >"$tmp/stage/filler_$i"; done
+    ( cd "$tmp/stage" && tar czf "$tmp/big.tgz" ./sage-gui ./filler_* )
+    if check_bundle "$tmp/big.tgz" >/dev/null 2>&1; then
+        echo "ok:   large artifact (1001 entries, sage-gui first) accepted"
+    else echo "FAIL: large artifact reported a MISSING member it contains (SIGPIPE race)"; fails=$((fails + 1)); fi
 
     # (4) version drifts from the pin -> RED
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
@@ -289,7 +316,7 @@ _self_test() {
     else echo "ok:   baked endpoint rejected in a LOCKLESS artifact"; fi
 
     if [ "$fails" -eq 0 ]; then
-        echo "SELF-TEST PASS: matching accepted; missing/!exec/drift; every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact; doc placeholder tolerated; legacy terminal line honest"
+        echo "SELF-TEST PASS: matching accepted; missing/!exec (by message)/drift; large artifact not false-FAILed; every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact; doc placeholder tolerated; legacy terminal line honest"
         exit 0
     fi
     echo "SELF-TEST FAIL: $fails case(s)"; exit 1

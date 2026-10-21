@@ -1159,7 +1159,7 @@ sage-bundle:
     - bash ops/bundle-pin-check.sh --self-test
     - bash ops/sage-bundle-gate.sh --self-test
     - bash ops/sage-bundle-gate.sh dist/jack-*.tar.gz
-    - tar tzf dist/jack-*.tar.gz | grep -x './sage-gui'
+    - tar tzf dist/jack-*.tar.gz | grep -xF './sage-gui'
 
 # In-repo proxy for the #97 clean-container gate: take the artifact `build` produced, install
 # it with the installer, and run it — WITHOUT cargo/rustc on PATH (`env -i`). Proves the
