@@ -1039,7 +1039,7 @@ conformance:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "sage-version.lock", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -1066,6 +1066,42 @@ sage-node:
     - bash ops/sage-vendor.sh sage-gui
   artifacts:
     paths: [sage-gui]
+    expire_in: 1 week
+
+# --- the bundled Hunch judge (#271/#269): built from the pin as a single offline zipapp ----------
+# Hunch is a REQUIRED bundle member (#269/S2), so it is produced the same way the SAGE node is:
+# from an immutable pin, in CI, never from a developer's machine. `ops/build-hunch-zipapp.sh`
+# refuses unless `v1.6.2` actually resolves to 5016deb1 in the source repo, so a moved tag is a
+# hard failure rather than a silent build at a different commit.
+#
+# NOT interruptible, `needs: []`, for the same two reasons as sage-node above: once `build` consumes
+# this artifact a superseded pipeline must still finish it, and a job that waits out lint+test can
+# be canceled before it is ever created.
+#
+# `python3-venv` is mandatory and is the trap: Debian 12 is PEP 668 externally-managed, so the
+# script's plain-interpreter fallback (`pip install --target`) is refused there and `python3 -m
+# venv` cannot seed pip without this package. Without it the job dies "neither venv nor pip".
+# It also pulls python3 itself, which the rust image does not otherwise carry.
+#
+# Egress: this fetches the tag from github.com and wheels from PyPI through the same authenticated
+# proxy `before_script` exports. github.com is already proven by ops/sage-vendor.sh in sage-node;
+# PyPI is NOT yet — the first green run here is that evidence. Escape hatch if Github is blocked:
+# HUNCH_SOURCE=<mirror checkout>, which the script accepts as an argument.
+hunch-zipapp:
+  interruptible: false
+  needs: []
+  cache: { key: "hunch-zipapp", paths: [] }
+  image: rust:1-bookworm
+  stage: build
+  rules: *release-inputs
+  script:
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv
+    - bash ops/build-hunch-zipapp.sh --out "$CI_PROJECT_DIR/dist/hunch.pyz"
+    - python3 dist/hunch.pyz --version
+    - python3 dist/hunch.pyz --selftest
+    - python3 ops/hunch-child-contract-test.py dist/hunch.pyz
+  artifacts:
+    paths: [dist/hunch.pyz]
     expire_in: 1 week
 
 build:
