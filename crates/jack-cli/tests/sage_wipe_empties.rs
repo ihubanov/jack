@@ -26,7 +26,7 @@
 //! OS-assigned port. The operator's live node is never read, written, or health-checked.
 
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -431,7 +431,28 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
     drop(stand_in);
 }
 
-/// Control for `write_executable`: a spawn concurrent with a reinstall must never see ETXTBSY.
+/// The mechanism, deterministically: a reinstall must leave a NEW inode at the destination.
+///
+/// `rename` installs the staged inode, so the destination is never opened for writing. Writing in
+/// place would keep one inode for the file's whole life. This is a property of the implementation
+/// rather than of a lucky interleave, and it is the check that would catch the two latent helpers
+/// (`sage_node_signal.rs`, `sage_setup.rs`) if either ever raced a spawn.
+#[test]
+fn reinstalling_the_executable_changes_the_destination_inode() {
+    let dir = scratch("ino-change");
+    let path = dir.join("probe-bin");
+    let body = "#!/bin/sh\nexit 0\n";
+    write_executable(&path, body);
+    let first = std::fs::metadata(&path).expect("stat the first install").ino();
+    write_executable(&path, body);
+    let second = std::fs::metadata(&path).expect("stat the second install").ino();
+    assert_ne!(
+        first, second,
+        "a reinstall kept the destination inode — the executable is being opened for writing"
+    );
+}
+
+/// Control for `write_executable`: a spawn concurrent with a reinstall must never fail.
 ///
 /// The red this guards (job 68968) is a *window*, not a deadline — a passing suite is equally
 /// consistent with "the window was never hit", so a green `cargo test` is not by itself a causal
@@ -440,6 +461,12 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
 /// helper opens the target for writing, so a `fork()` between the write and the exec hands the
 /// child that fd and the exec fails ETXTBSY; the rename helper never opens the target for
 /// writing, so no write fd can reach the exec at all.
+///
+/// Two ways this could green vacuously, both closed here: a *writer*-side failure is not silently
+/// ignored (the thread is joined and a panic fails the test, instead of leaving a static file that
+/// spawns cleanly forever), and the spawn is asserted on *any* error, not only ETXTBSY — a spawn
+/// that lands mid-write on a truncated image fails as a torn read (`ENOEXEC`), which is the same
+/// defect wearing another errno.
 #[test]
 fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
     const ATTEMPTS: usize = 200;
