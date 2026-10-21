@@ -1,0 +1,135 @@
+{
+ "recorded": {
+  "observed_at": "2026-10-21T02:57:28Z",
+  "project": 13,
+  "endpoint": "/projects/13/pipelines/4158/jobs?per_page=100",
+  "note": "#217: second 13-job main pipeline; gates ABSENT, pipeline green"
+ },
+ "pipeline": {
+  "id": 4158,
+  "status": "success",
+  "ref": "main",
+  "sha": "6eda0e1b535f5381fbfe4df0690f638c1dfd22d6",
+  "created_at": "2026-10-15T09:07:46.318Z",
+  "source": "push"
+ },
+ "jobs": [
+  {
+   "id": 33981,
+   "name": "conformance",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.388Z",
+   "started_at": "2026-10-15T10:12:30.946Z",
+   "finished_at": "2026-10-15T10:24:09.872Z"
+  },
+  {
+   "id": 33980,
+   "name": "msrv-tightness",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.383Z",
+   "started_at": "2026-10-15T09:59:57.212Z",
+   "finished_at": "2026-10-15T10:09:53.664Z"
+  },
+  {
+   "id": 33979,
+   "name": "msrv-floor",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.380Z",
+   "started_at": "2026-10-15T09:59:20.844Z",
+   "finished_at": "2026-10-15T10:12:27.928Z"
+  },
+  {
+   "id": 33978,
+   "name": "test",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.376Z",
+   "started_at": "2026-10-15T09:58:27.763Z",
+   "finished_at": "2026-10-15T10:09:24.874Z"
+  },
+  {
+   "id": 33977,
+   "name": "fmt-clippy",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.370Z",
+   "started_at": "2026-10-15T09:48:40.935Z",
+   "finished_at": "2026-10-15T09:58:26.669Z"
+  },
+  {
+   "id": 33976,
+   "name": "m8-gate-staleness",
+   "status": "failed",
+   "allow_failure": true,
+   "created_at": "2026-10-15T09:07:46.366Z",
+   "started_at": "2026-10-15T09:48:37.928Z",
+   "finished_at": "2026-10-15T09:55:58.540Z"
+  },
+  {
+   "id": 33975,
+   "name": "clean-room-guard-selftest",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.361Z",
+   "started_at": "2026-10-15T09:48:34.916Z",
+   "finished_at": "2026-10-15T09:56:36.032Z"
+  },
+  {
+   "id": 33974,
+   "name": "ip-publication",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.356Z",
+   "started_at": "2026-10-15T09:48:22.347Z",
+   "finished_at": "2026-10-15T09:56:49.046Z"
+  },
+  {
+   "id": 33973,
+   "name": "task-board-gate",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.350Z",
+   "started_at": "2026-10-15T09:48:04.344Z",
+   "finished_at": "2026-10-15T09:56:18.879Z"
+  },
+  {
+   "id": 33972,
+   "name": "kanban-node-gate",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.345Z",
+   "started_at": "2026-10-15T09:47:26.229Z",
+   "finished_at": "2026-10-15T09:56:03.453Z"
+  },
+  {
+   "id": 33971,
+   "name": "ci-needs-coherence",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.339Z",
+   "started_at": "2026-10-15T09:47:20.925Z",
+   "finished_at": "2026-10-15T09:53:05.232Z"
+  },
+  {
+   "id": 33970,
+   "name": "gate-wiring",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.334Z",
+   "started_at": "2026-10-15T09:47:17.606Z",
+   "finished_at": "2026-10-15T09:56:10.201Z"
+  },
+  {
+   "id": 33969,
+   "name": "runner-smoke",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-15T09:07:46.327Z",
+   "started_at": "2026-10-15T09:47:07.755Z",
+   "finished_at": "2026-10-15T09:55:16.494Z"
+  }
+ ]
+}

@@ -1,0 +1,324 @@
+{
+ "recorded": {
+  "observed_at": "2026-10-21T02:57:28Z",
+  "project": 13,
+  "endpoint": "/projects/13/pipelines/5305/jobs?per_page=100",
+  "note": "MR ref; both gates canceled (supersede timing)"
+ },
+ "pipeline": {
+  "id": 5305,
+  "status": "canceled",
+  "ref": "refs/merge-requests/541/head",
+  "sha": "c34a984fc82729e01091318d1efd3692152c98c0",
+  "created_at": "2026-10-21T01:40:49.484Z",
+  "source": "merge_request_event"
+ },
+ "jobs": [
+  {
+   "id": 63056,
+   "name": "m8-evidence-staleness",
+   "status": "canceled",
+   "allow_failure": true,
+   "created_at": "2026-10-21T01:40:49.700Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.522Z"
+  },
+  {
+   "id": 63055,
+   "name": "m8-evidence-drift",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.695Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.494Z"
+  },
+  {
+   "id": 63054,
+   "name": "sage-url-ownership",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.689Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.473Z"
+  },
+  {
+   "id": 63053,
+   "name": "kanban-e2e",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.683Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.452Z"
+  },
+  {
+   "id": 63052,
+   "name": "vendor-voice-gate",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.676Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:37.161Z"
+  },
+  {
+   "id": 63051,
+   "name": "surface-coverage-gate",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.669Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:37.149Z"
+  },
+  {
+   "id": 63050,
+   "name": "openai-adapter-gate",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.662Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.429Z"
+  },
+  {
+   "id": 63049,
+   "name": "skills-advertised-gate",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.657Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.414Z"
+  },
+  {
+   "id": 63048,
+   "name": "workspace-trust-gate",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.651Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.397Z"
+  },
+  {
+   "id": 63047,
+   "name": "install-smoke",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.645Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.870Z"
+  },
+  {
+   "id": 63046,
+   "name": "sage-bundle",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.638Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.839Z"
+  },
+  {
+   "id": 63045,
+   "name": "build",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.631Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:37.137Z"
+  },
+  {
+   "id": 63044,
+   "name": "sage-node",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.626Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:37.176Z"
+  },
+  {
+   "id": 63043,
+   "name": "conformance",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.609Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.803Z"
+  },
+  {
+   "id": 63042,
+   "name": "feature-tui",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.599Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.776Z"
+  },
+  {
+   "id": 63041,
+   "name": "first-set-gate",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.591Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.749Z"
+  },
+  {
+   "id": 63040,
+   "name": "feature-live-transport",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.584Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.716Z"
+  },
+  {
+   "id": 63039,
+   "name": "msrv-tightness",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.579Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.090Z"
+  },
+  {
+   "id": 63038,
+   "name": "msrv-floor",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.574Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.066Z"
+  },
+  {
+   "id": 63037,
+   "name": "test",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.568Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.689Z"
+  },
+  {
+   "id": 63036,
+   "name": "fmt-clippy",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.561Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.118Z"
+  },
+  {
+   "id": 63035,
+   "name": "m8-gate-staleness",
+   "status": "canceled",
+   "allow_failure": true,
+   "created_at": "2026-10-21T01:40:49.556Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.363Z"
+  },
+  {
+   "id": 63034,
+   "name": "ip-provenance-report",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.552Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.334Z"
+  },
+  {
+   "id": 63033,
+   "name": "ip-provenance",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.547Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.644Z"
+  },
+  {
+   "id": 63032,
+   "name": "anthropic-trace",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.543Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.889Z"
+  },
+  {
+   "id": 63031,
+   "name": "publish-surface",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.538Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.030Z"
+  },
+  {
+   "id": 63030,
+   "name": "ip-publication",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.533Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.278Z"
+  },
+  {
+   "id": 63029,
+   "name": "provenance",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.528Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.003Z"
+  },
+  {
+   "id": 63028,
+   "name": "mr-closing-guard",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.521Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.968Z"
+  },
+  {
+   "id": 63027,
+   "name": "task-board-gate",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.516Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.930Z"
+  },
+  {
+   "id": 63026,
+   "name": "kanban-node-gate",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.511Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:32.598Z"
+  },
+  {
+   "id": 63025,
+   "name": "ci-freshness",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.506Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.239Z"
+  },
+  {
+   "id": 63024,
+   "name": "ci-needs-coherence",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.500Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.207Z"
+  },
+  {
+   "id": 63023,
+   "name": "gate-wiring",
+   "status": "canceled",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:40:49.493Z",
+   "started_at": null,
+   "finished_at": "2026-10-21T01:42:33.157Z"
+  }
+ ]
+}

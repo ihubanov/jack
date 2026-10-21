@@ -1,0 +1,450 @@
+{
+ "recorded": {
+  "observed_at": "2026-10-21T02:57:28Z",
+  "project": 13,
+  "endpoint": "/projects/13/pipelines/5299/jobs?per_page=100",
+  "note": "MR ref; both gates skipped (rules matched, pipeline-level skip)"
+ },
+ "pipeline": {
+  "id": 5299,
+  "status": "failed",
+  "ref": "jack-tui/t29-markdown-cache",
+  "sha": "d7dd4608e9c1efa7df0f59d8cfd21c5cf008d836",
+  "created_at": "2026-10-21T01:28:19.431Z",
+  "source": "push"
+ },
+ "jobs": [
+  {
+   "id": 62866,
+   "name": "m8-evidence-staleness",
+   "status": "skipped",
+   "allow_failure": true,
+   "created_at": "2026-10-21T01:28:20.010Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62865,
+   "name": "m8-evidence-drift",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:20.006Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62864,
+   "name": "sage-url-ownership",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:20.000Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62863,
+   "name": "kanban-e2e",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.991Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62862,
+   "name": "vendor-voice-gate",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.983Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62861,
+   "name": "surface-coverage-gate",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.821Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62860,
+   "name": "openai-adapter-gate",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.808Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62859,
+   "name": "skills-advertised-gate",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.795Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62858,
+   "name": "workspace-trust-gate",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.788Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62857,
+   "name": "install-smoke",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.783Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62856,
+   "name": "sage-bundle",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.779Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62855,
+   "name": "build",
+   "status": "failed",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.773Z",
+   "started_at": "2026-10-21T02:37:56.965Z",
+   "finished_at": "2026-10-21T02:49:06.485Z"
+  },
+  {
+   "id": 62854,
+   "name": "sage-node",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.770Z",
+   "started_at": "2026-10-21T02:31:05.437Z",
+   "finished_at": "2026-10-21T02:37:38.857Z"
+  },
+  {
+   "id": 62853,
+   "name": "conformance",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.762Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62852,
+   "name": "openai-observe",
+   "status": "skipped",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.759Z",
+   "started_at": null,
+   "finished_at": null
+  },
+  {
+   "id": 62851,
+   "name": "feature-tui",
+   "status": "failed",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.754Z",
+   "started_at": "2026-10-21T02:41:19.007Z",
+   "finished_at": "2026-10-21T02:49:46.121Z"
+  },
+  {
+   "id": 62850,
+   "name": "feature-grep-tool",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.750Z",
+   "started_at": "2026-10-21T02:41:14.196Z",
+   "finished_at": "2026-10-21T02:54:25.986Z"
+  },
+  {
+   "id": 62849,
+   "name": "feature-webfetch",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.746Z",
+   "started_at": "2026-10-21T02:41:02.089Z",
+   "finished_at": "2026-10-21T02:54:50.633Z"
+  },
+  {
+   "id": 62848,
+   "name": "feature-linux-sandbox",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.743Z",
+   "started_at": "2026-10-21T02:40:54.317Z",
+   "finished_at": "2026-10-21T02:54:02.800Z"
+  },
+  {
+   "id": 62847,
+   "name": "feature-mcp-remote",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.740Z",
+   "started_at": "2026-10-21T02:40:51.362Z",
+   "finished_at": "2026-10-21T02:53:53.892Z"
+  },
+  {
+   "id": 62846,
+   "name": "first-set-gate",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.737Z",
+   "started_at": "2026-10-21T02:40:42.607Z",
+   "finished_at": "2026-10-21T02:54:33.570Z"
+  },
+  {
+   "id": 62845,
+   "name": "feature-live-transport",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.733Z",
+   "started_at": "2026-10-21T02:40:38.110Z",
+   "finished_at": "2026-10-21T02:53:47.144Z"
+  },
+  {
+   "id": 62844,
+   "name": "msrv-tightness",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.730Z",
+   "started_at": "2026-10-21T02:40:37.783Z",
+   "finished_at": "2026-10-21T02:53:43.415Z"
+  },
+  {
+   "id": 62843,
+   "name": "msrv-floor",
+   "status": "failed",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.726Z",
+   "started_at": "2026-10-21T02:40:37.463Z",
+   "finished_at": "2026-10-21T02:49:30.681Z"
+  },
+  {
+   "id": 62842,
+   "name": "test",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.722Z",
+   "started_at": "2026-10-21T02:40:16.089Z",
+   "finished_at": "2026-10-21T02:53:37.393Z"
+  },
+  {
+   "id": 62841,
+   "name": "fmt-clippy",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.710Z",
+   "started_at": "2026-10-21T02:30:44.434Z",
+   "finished_at": "2026-10-21T02:40:06.802Z"
+  },
+  {
+   "id": 62840,
+   "name": "system-prompt",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.705Z",
+   "started_at": "2026-10-21T02:30:41.444Z",
+   "finished_at": "2026-10-21T02:34:51.689Z"
+  },
+  {
+   "id": 62839,
+   "name": "m7-crown-jewels-selftest",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.694Z",
+   "started_at": "2026-10-21T02:30:38.464Z",
+   "finished_at": "2026-10-21T02:34:40.731Z"
+  },
+  {
+   "id": 62838,
+   "name": "m8-gate-staleness",
+   "status": "failed",
+   "allow_failure": true,
+   "created_at": "2026-10-21T01:28:19.687Z",
+   "started_at": "2026-10-21T02:30:24.739Z",
+   "finished_at": "2026-10-21T02:34:24.944Z"
+  },
+  {
+   "id": 62837,
+   "name": "m8-clean-container-gate-selftest",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.680Z",
+   "started_at": "2026-10-21T02:30:04.148Z",
+   "finished_at": "2026-10-21T02:34:16.408Z"
+  },
+  {
+   "id": 62836,
+   "name": "clean-room-guard-selftest",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.672Z",
+   "started_at": "2026-10-21T02:29:55.281Z",
+   "finished_at": "2026-10-21T02:33:59.634Z"
+  },
+  {
+   "id": 62835,
+   "name": "m6-peer-gate-selftest",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.663Z",
+   "started_at": "2026-10-21T02:29:54.965Z",
+   "finished_at": "2026-10-21T02:34:04.044Z"
+  },
+  {
+   "id": 62834,
+   "name": "m7-crown-jewels-report",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.655Z",
+   "started_at": "2026-10-21T02:28:36.589Z",
+   "finished_at": "2026-10-21T02:32:54.019Z"
+  },
+  {
+   "id": 62833,
+   "name": "m5-report",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.645Z",
+   "started_at": "2026-10-21T02:28:13.815Z",
+   "finished_at": "2026-10-21T02:32:33.725Z"
+  },
+  {
+   "id": 62832,
+   "name": "ip-provenance-report",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.636Z",
+   "started_at": "2026-10-21T02:28:09.604Z",
+   "finished_at": "2026-10-21T02:32:36.776Z"
+  },
+  {
+   "id": 62831,
+   "name": "ip-provenance",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.625Z",
+   "started_at": "2026-10-21T02:27:39.779Z",
+   "finished_at": "2026-10-21T02:32:13.551Z"
+  },
+  {
+   "id": 62830,
+   "name": "publish-push-selftest",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.601Z",
+   "started_at": "2026-10-21T02:27:11.287Z",
+   "finished_at": "2026-10-21T02:31:39.637Z"
+  },
+  {
+   "id": 62829,
+   "name": "anthropic-trace",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.588Z",
+   "started_at": "2026-10-21T02:27:06.106Z",
+   "finished_at": "2026-10-21T02:31:43.429Z"
+  },
+  {
+   "id": 62828,
+   "name": "publish-surface",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.572Z",
+   "started_at": "2026-10-21T02:26:32.743Z",
+   "finished_at": "2026-10-21T02:31:27.772Z"
+  },
+  {
+   "id": 62827,
+   "name": "ip-publication",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.561Z",
+   "started_at": "2026-10-21T02:26:29.749Z",
+   "finished_at": "2026-10-21T02:31:32.679Z"
+  },
+  {
+   "id": 62826,
+   "name": "version-gate",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.548Z",
+   "started_at": "2026-10-21T02:26:20.977Z",
+   "finished_at": "2026-10-21T02:31:25.930Z"
+  },
+  {
+   "id": 62825,
+   "name": "docs-gate",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.533Z",
+   "started_at": "2026-10-21T02:26:14.581Z",
+   "finished_at": "2026-10-21T02:31:16.984Z"
+  },
+  {
+   "id": 62824,
+   "name": "provenance",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.523Z",
+   "started_at": "2026-10-21T02:25:56.683Z",
+   "finished_at": "2026-10-21T02:31:05.360Z"
+  },
+  {
+   "id": 62823,
+   "name": "task-board-gate",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.514Z",
+   "started_at": "2026-10-21T02:23:10.994Z",
+   "finished_at": "2026-10-21T02:30:42.610Z"
+  },
+  {
+   "id": 62822,
+   "name": "kanban-node-gate",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.501Z",
+   "started_at": "2026-10-21T02:22:28.071Z",
+   "finished_at": "2026-10-21T02:30:41.239Z"
+  },
+  {
+   "id": 62821,
+   "name": "ci-needs-coherence",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.491Z",
+   "started_at": "2026-10-21T02:22:16.469Z",
+   "finished_at": "2026-10-21T02:29:53.052Z"
+  },
+  {
+   "id": 62820,
+   "name": "gate-wiring",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.472Z",
+   "started_at": "2026-10-21T02:22:13.060Z",
+   "finished_at": "2026-10-21T02:30:38.348Z"
+  },
+  {
+   "id": 62819,
+   "name": "licence-coherence",
+   "status": "success",
+   "allow_failure": false,
+   "created_at": "2026-10-21T01:28:19.452Z",
+   "started_at": "2026-10-21T02:22:10.067Z",
+   "finished_at": "2026-10-21T02:30:24.667Z"
+  }
+ ]
+}
