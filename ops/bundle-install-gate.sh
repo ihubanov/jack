@@ -32,23 +32,32 @@
 #     leaves a tree my step 2 accepts. Only "did the verdict line appear in the installer's own
 #     output" separates composing the bundle from merely shipping it — hence [compose].
 #
-# DECLARED LIMIT until !566 lands. main at 678706a1 ships the 212-line installer, which has no
-# self-verify block (blob 904d004e); !566's 301-line installer carries it. So on a pre-!566 tree
-# the [check] arm is REACHABLE and RED — the installer writes no hunch, the shipped checker names
-# it — while [compose] cannot be demonstrated at all, because the installer never runs a checker.
-# That red is the GAP this gate was opened for, not a defect in the gate; green requires !566's
-# installer.
+# Which arms this gate can reach is a property of the ARTIFACT's installer, not of this branch:
+# the gate runs whatever install.sh the artifact-root carries. Two vintages, both measured:
+#   pre-!566   install.sh 212 lines, blob 904d004e — no compose block at all (0 occurrences of
+#              `bundle-pin-check`). Here [check] is REACHABLE and RED — the installer writes no
+#              hunch, the shipped checker names it — and [compose] cannot be demonstrated at
+#              all, because the installer never runs a checker.
+#   post-!566  install.sh 305 lines, blob 27a40071 (main 67a697d7; the !566 merge 6f2a608e is an
+#              ancestor of this branch's base) — hunch is installed at :259 and the guard at
+#              :279-297 runs the shipped checker at :292 and dies on drift. Here the positive
+#              arm is reachable, and a drifting bundle reds as [install], not [check], because
+#              the installer's own `die` fires first.
+# That pre-!566 red is the GAP this gate was opened for, not a defect in the gate. The self-test
+# plants both vintages, so neither arm's reachability depends on which artifact is on the bench.
 #
 # Every assertion here is on a VERDICT, not on prose this gate does not own. The installer's
 # die sentences belong to install.sh and may be reworded at any time; the strings this gate
 # anchors on were measured, and are stated by ref so a future red can be told from a rename:
-#   - `ok:   hunch <version>`  — ops/bundle-pin-check.sh:105 at 678706a1, blob 81feb489 (three
-#     spaces, column 0). install.sh:292 runs the checker with no pipe or indent, so it arrives
-#     here verbatim in the installer's own log. That provenance is a contract of the INVOCATION,
-#     not of the message: anyone who wraps that call in a pipe or in an `if` that swallows stdout
-#     destroys the discriminator silently.
-#   - `FAIL: hunch reports ` — ops/bundle-pin-check.sh:44 at 678706a1, the checker's drift
-#     refusal, emitted by check_version. Used only as a SHAPE marker in the self-test.
+#   - `ok:   hunch <version>`  — ops/bundle-pin-check.sh:105 at main 67a697d7, blob 81feb489
+#     (three spaces, column 0). This branch's only change to that file is a +3-line header
+#     comment (blob 0787bf37), so the same string sits at :108 there. install.sh:292 runs the
+#     checker with no pipe or indent, so it arrives here verbatim in the installer's own log.
+#     That provenance is a contract of the INVOCATION, not of the message: anyone who wraps that
+#     call in a pipe or in an `if` that swallows stdout destroys the discriminator silently.
+#   - `FAIL: hunch reports ` — ops/bundle-pin-check.sh:44 at main 67a697d7 (:47 on this branch),
+#     the checker's drift refusal, emitted by check_version as `FAIL: $label reports '...'`.
+#     Used only as a SHAPE marker in the self-test.
 #
 # Residual, stated rather than papered over: the self-test's case 9 third clause asserts the
 # checker's refusal line, but the line it matches is the FIXTURE checker's (heredoc'd below), not
