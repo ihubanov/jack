@@ -63,6 +63,19 @@ case "${1:-}" in
     # And with NO credential on a CLEAN tree the gate is GREEN: the belt's absence is reported, not
     # fatal — it is redundant with the class, so it must not change the verdict.
     run "$empty_home" || { echo "SELF-TEST FAIL: a clean tree with no credential was RED (belt not redundant)."; exit 1; }
+    # The PASS LINE must name which belt half actually ran — a belt that did NOT run must never be
+    # described as clean. The verdict above is exit-code based and stays verdict-neutral; this
+    # assertion is about the WORDING, because the wording is what a reader cites as evidence.
+    plain="$(HOME="$empty_home" "$HERE/publish-gate.sh" "$out" 2>/dev/null)"
+    case "$plain" in
+      *"org host belt: not applied"*) ;;
+      *) echo "SELF-TEST FAIL: a clean run with NO credential did not report the belt as NOT APPLIED (got: $plain)."; exit 1 ;;
+    esac
+    plain="$(HOME="$fhome" "$HERE/publish-gate.sh" "$out" 2>/dev/null)"
+    case "$plain" in
+      *"org host belt: clean"*) ;;
+      *) echo "SELF-TEST FAIL: a clean run WITH a credential did not report the belt as clean (got: $plain)."; exit 1 ;;
+    esac
 
     # CONTENT-SCAN exemptions (#201): per-FILE, reason-required, never a blanket.
     # #242 A excludes ops/** and conformance/** from the export, so the exempt fixtures are planted
@@ -94,7 +107,7 @@ case "${1:-}" in
     PUBLISH_EXCLUDE="$LIST" HOME="$fhome" "$HERE/publish-gate.sh" "$out" >/dev/null 2>&1 \
       || { echo "SELF-TEST FAIL: the unmodified exclusion list was RED on the stale-entry check."; exit 1; }
 
-    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; internal-host shape RED with NO credential; clean+no-credential GREEN; exempt file GREEN; same value non-exempt RED; reason-less exemption RED; a stale exclusion entry RED; the unmodified list GREEN on the stale check."
+    echo "SELF-TEST PASS: clean GREEN; planted '$pat' RED; class value RED; /home/u GREEN; /home/alice RED; internal-host shape RED with NO credential; clean+no-credential GREEN; belt reported NOT APPLIED without a credential and clean with one; exempt file GREEN; same value non-exempt RED; reason-less exemption RED; a stale exclusion entry RED; the unmodified list GREEN on the stale check."
     exit 0
     ;;
 esac
@@ -182,10 +195,14 @@ fi
 # read as CLEAN. A check that cannot run must never be green. It also grepped only the one host it
 # had been taught. Two halves now, told apart:
 #   * the CLASS half is ORG-AGNOSTIC and needs NO credential — it always runs;
-#   * the BELT half is the ORG-SPECIFIC host, read at runtime and never baked in, and it FAILS
-#     CLOSED when the credential cannot be read (never a silent clean).
+#   * the BELT half is the ORG-SPECIFIC host, read at runtime and never baked in. It is REDUNDANT
+#     with the class (which catches the host by its SHAPE), so an unreadable credential means NOT
+#     APPLIED — reported, never silent — and NOT a verdict change. It is reported as such in the
+#     PASS line too: a belt that did not run must never be described as clean.
 content_scan() {
   local tree="$1" bad=0 hits ex="" line pth reason
+  # Reported in the PASS line: which belt half actually ran. Set by the BELT block below.
+  BELT_STATE=""
   #: The CLASS — org-agnostic, NO literal internal value here (so the file could ship without
   #: leaking one). Same family as conformance/gates/ip-fixtures/scan.py: local absolute paths,
   #: RFC1918 literals, a generic internal-host prefix shape, a URL-encoded path separator.
@@ -233,8 +250,10 @@ content_scan() {
   host="$(grep -Eo '@[^/@]+' "$HOME/.git-credentials" 2>/dev/null | sed 's/^@//' \
           | grep -E 'gitlab|^gl-' | head -1)"
   if [ -z "$host" ]; then
+    BELT_STATE="not applied (credential unreadable)"
     echo "publish-gate: note — the credential belt (org host) is not readable here and was not applied; the CLASS scan above still ran and decides." >&2
   else
+    BELT_STATE="clean"
     hits="$(grep -rl -- "$host" "$tree" 2>/dev/null || true)"
     if [ -n "$hits" ]; then
       echo "publish-gate RED: the internal host appears in the publish tree:" >&2
@@ -249,4 +268,4 @@ if ! content_scan "${TREE:-${1:-}}"; then
   echo "publish-gate: FAILED on content (see above). Redact, then re-run." >&2
   exit 1
 fi
-echo "publish-gate: content scan clean (internal-class: RFC1918 / internal-host shape / local paths; org host belt)."
+echo "publish-gate: content scan clean (internal-class: RFC1918 / internal-host shape / local paths; org host belt: ${BELT_STATE:-not applied})."
