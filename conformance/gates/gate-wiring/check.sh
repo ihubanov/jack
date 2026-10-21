@@ -97,7 +97,16 @@ _scan() {
             # unwired gate stays RED (self-test case (k)), so this cannot launder one.
             echo "  alias     $rel execs $tgt, which $CI_REL runs"
         else
-            _declared "$rel"; case $? in
+            # `_declared` returns 1 when the gate is NOT declared, and under `set -e` a bare
+            # failing call exits the WHOLE check before the case below can print UNWIRED or the
+            # FAIL summary. That is how the #217 defect was reported: `ops/gate-verdict.py` was
+            # genuinely unwired, exit 1 was correct, and the explanation — the only part a reader
+            # needs — was swallowed. `_declared "$rel"; rc=$?` does NOT fix it: errexit fires on
+            # that first command and `rc=$?` never runs. The call must sit in a context errexit
+            # tolerates, which is what the `||` list below is for.
+            rc=0
+            _declared "$rel" || rc=$?
+            case $rc in
                 0) echo "  manual    $rel is declared manual-only (with a reason)" ;;
                 2) unref=$((unref + 1)) ;;
                 *) echo "  UNWIRED   $rel is run by NOTHING — wire it, or declare it in manual-only.txt with a reason" >&2
@@ -121,6 +130,39 @@ _expect() {  # _expect <want:PASS|FAIL> <label> <root>
         printf '[self-test] %-52s -> %-4s (want %s) MISMATCH\n' "$label" "$got" "$want" >&2
         return 1
     fi
+}
+
+# (#217) An exit code of 1 is ALSO what a SWALLOWED diagnosis produces. Under `set -e` the bare
+# `_declared` call used to kill the check before UNWIRED or the FAIL summary printed — exit 1 with
+# no explanation, which is how the unwired `ops/gate-verdict.py` was reported. Every control above
+# reads only the exit code, so every control above stayed green while the diagnosis was gone.
+#
+# This one runs the SCRIPT AS CI DOES — a fresh `bash check.sh`, bare top-level `_scan`, errexit
+# live and un-suppressed — against the same synthetic tree, and asserts the text on stderr. Calling
+# `_scan` in-process would NOT do it: a function invoked as an `if` condition runs with `-e`
+# suppressed, so the in-process form cannot reach the bug it is meant to catch.
+_expect_cli_diagnosis() {  # _expect_cli_diagnosis <label> <root> <grep -E pattern>...
+    local label="$1" root="$2"; shift 2
+    local out pat rc
+    # The synthetic tree gets the real script at the path its own CI file names.
+    cp "$0" "$root/conformance/gates/gate-wiring/check.sh"
+    if out="$(bash "$root/conformance/gates/gate-wiring/check.sh" 2>&1 >/dev/null)"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [ "$rc" -ne 1 ]; then
+        printf '[self-test] %-52s -> exit %s (want 1) MISMATCH\n' "$label" "$rc" >&2
+        return 1
+    fi
+    for pat in "$@"; do
+        if ! printf '%s\n' "$out" | grep -Eq -- "$pat"; then
+            printf '[self-test] %-52s -> stderr MISSING: %s\n' "$label" "$pat" >&2
+            printf '%s\n' "$out" | sed 's/^/    | /' >&2
+            return 1
+        fi
+    done
+    printf '[self-test] %-52s -> exit 1 + diagnosis printed ok\n' "$label"
 }
 
 _self_test() {
@@ -150,11 +192,15 @@ _self_test() {
     : > "$tmp/f/ops/thing-gate.sh"
     printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n  - bash ops/thing-gate.sh\n' > "$tmp/f/.gitlab-ci.yml"
     _expect PASS "an ops gate named in CI" "$tmp/f"
-    # (g) an ops gate run by nothing and not declared -> RED. The live defect's exact shape.
+    # (g) an ops gate run by nothing and not declared -> RED WITH ITS REASON. The live defect's
+    # exact shape, including the #217 half: the exit code alone can be right while the UNWIRED
+    # line and the FAIL summary are swallowed by `set -e`. Asserted on stderr, as CI sees it.
     mkdir -p "$tmp/g/conformance/gates/alpha" "$tmp/g/ops" "$tmp/g/conformance/gates/gate-wiring"
     : > "$tmp/g/ops/orphan-gate.sh"
     printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/g/.gitlab-ci.yml"
-    _expect FAIL "an ops gate run by NOTHING" "$tmp/g"
+    _expect_cli_diagnosis "an ops gate run by NOTHING (says WHY)" "$tmp/g" \
+        'UNWIRED +ops/orphan-gate\.sh is run by NOTHING — wire it, or declare it in manual-only\.txt with a reason' \
+        'FAIL: 1 of [0-9]+ gate\(s\) are never executed'
     # (h) the same gate, declared manual-only WITH a reason -> GREEN
     mkdir -p "$tmp/h/conformance/gates/alpha" "$tmp/h/ops" "$tmp/h/conformance/gates/gate-wiring"
     : > "$tmp/h/ops/orphan-gate.sh"
@@ -182,9 +228,11 @@ _self_test() {
     printf '#!/usr/bin/env bash\n# see conformance/gates/alpha/run.sh for the real thing\necho hi\n' > "$tmp/l/ops/alpha-gate.sh"
     printf 'script:\n  - bash conformance/gates/alpha/run.sh\n  - bash conformance/gates/gate-wiring/check.sh\n' > "$tmp/l/.gitlab-ci.yml"
     _expect FAIL "gate that only MENTIONS a wired gate in a comment" "$tmp/l"
-    echo "[self-test] PASS — RED is reachable for an unwired conformance gate, an unwired OPS gate,"
-    echo "[self-test] a manual-only declaration with no reason, a missing CI file, an empty gate set,"
-    echo "[self-test] an alias whose TARGET is unwired, and a gate that only MENTIONS a wired one"
+    echo "[self-test] PASS — RED is reachable for: an unwired conformance gate; an unwired OPS gate"
+    echo "[self-test] WITH its UNWIRED line and FAIL summary printed (asserted on a real child process,"
+    echo "[self-test] the form CI actually runs); a manual-only declaration with no reason; a missing CI"
+    echo "[self-test] file; an empty gate set; an alias whose TARGET is unwired; and a gate that only"
+    echo "[self-test] MENTIONS a wired one"
     echo "[self-test] KNOWN LIMIT (case e): the match is a substring, so a job naming gates/alpha-extra"
     echo "[self-test] also satisfies gates/alpha. Tightening it needs per-gate entrypoint names, which"
     echo "[self-test] the seven current gates do not share (run.sh vs check.py vs check.sh). Recorded,"
