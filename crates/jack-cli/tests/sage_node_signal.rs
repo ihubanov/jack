@@ -1,14 +1,22 @@
-//! #239: a jack killed by a SIGNAL must not leave its SAGE node running.
+//! #239/#218/#260: what a signal does to the SAGE node, on both paths.
 //!
 //! The operator's report: `timeout`, a killed tmux pane, or a closed tab terminates jack, whose
 //! DEFAULT disposition ran no cleanup — `sage_node::detach_on_exit` never fired, so the node jack
-//! started kept running (15 leaked nodes were the load-39 cause). Two mechanisms must hold, each
-//! asserted on its own:
+//! started kept running (15 leaked nodes were the load-39 cause). The node's lifetime is owned by
+//! the ATTACHER SET, not by the process that spawned it (#260): a later session of the same identity
+//! may still be reading the brain when the first one exits, so no mechanism may tie the node's life
+//! to one attacher. Two contracts are asserted, each on its own test:
 //!
-//! * a graceful `SIGTERM` runs the SAME teardown a clean exit does — the node is stopped AND the
-//!   sentinel removed ([`sigterm_runs_the_teardown`]);
-//! * a `SIGKILL`, which runs NO handler, is covered by `PR_SET_PDEATHSIG` on the node — the node
-//!   dies anyway ([`sigkill_still_kills_the_node`]).
+//! * a graceful `SIGTERM` runs the SAME teardown a clean exit does — when it is the last attacher,
+//!   the node is stopped AND the sentinel removed ([`sigterm_runs_the_teardown`]);
+//! * a `SIGKILL` runs NO handler, so its claim simply stays in the sentinel and is AGED OUT by the
+//!   next attacher; the node keeps running until that attacher's own exit stops it as the last one
+//!   ([`sigkill_leaves_the_node_for_the_next_attacher`]).
+//!
+//! `PR_SET_PDEATHSIG` used to be the SIGKILL backstop and is deliberately GONE (#260): the kernel
+//! delivers that signal when the parent *thread* terminates for **any** reason — a clean exit
+//! included — so it killed the node under a live second attacher and contradicted the lease. Do not
+//! re-add it without first changing #218's attacher-set semantics; the two cannot both be true.
 //!
 //! The node is a fake `sage-gui`: a python listener that binds jack's chosen REST port and HOLDS
 //! every connection open without answering, so jack's SAGE call blocks (it has a long read timeout)
@@ -206,28 +214,82 @@ fn sigterm_runs_the_teardown() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The pids recorded in the sentinel's `attachers` list.
+fn attacher_pids(dir: &Path) -> Vec<u64> {
+    std::fs::read_to_string(sentinel(dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("attachers").cloned())
+        .and_then(|a| a.as_array().cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("pid").and_then(serde_json::Value::as_u64))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Poll the sentinel until `present` is recorded as an attacher and `absent` is not.
+fn wait_attachers(dir: &Path, present: u64, absent: u64, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let pids = attacher_pids(dir);
+        if pids.contains(&present) && !pids.contains(&absent) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A `SIGKILL`ed jack runs no hook: its claim is left in the sentinel and AGES OUT. The node must
+/// NOT die with it — a later session of the same identity may still be using the brain (#260) —
+/// and the next attacher takes the SAME node and stops it on its own exit as the last one (#218).
 #[test]
-fn sigkill_still_kills_the_node() {
+fn sigkill_leaves_the_node_for_the_next_attacher() {
     let dir = scratch("kill");
     let node = write_fake_node(&dir);
-    let (mut child, node_pid) = spawn_attached(&dir, &node);
-    let jack_pid = u64::from(child.id());
+    let (mut first, node_pid) = spawn_attached(&dir, &node);
+    let first_pid = u64::from(first.id());
 
     assert!(alive(node_pid), "precondition: the node should be running");
 
-    // SIGKILL runs NO handler: only PR_SET_PDEATHSIG on the node can save us.
-    signal(jack_pid, libc::SIGKILL);
+    // SIGKILL runs NO handler at all: the node must survive it.
+    signal(first_pid, libc::SIGKILL);
+    assert!(wait_child_exit(&mut first, 5), "jack did not die on SIGKILL");
+
+    // Two seconds is the discriminating window: a `PR_SET_PDEATHSIG` backstop fired within
+    // milliseconds, and #260 removed it because it also fired on a CLEAN exit, killing the node
+    // under a live second attacher.
     assert!(
-        wait_child_exit(&mut child, 5),
-        "jack did not die on SIGKILL"
+        !wait_gone(node_pid, 2),
+        "the node (pid {node_pid}) must NOT die with one attacher — a later session of the same \
+         identity may still be using it (#260); do not re-add PR_SET_PDEATHSIG without first \
+         changing #218's attacher-set lease"
     );
 
+    // The next attacher reclaims the SAME node; the SIGKILLed claim ages out of the sentinel.
+    let (mut second, same_node_pid) = spawn_attached(&dir, &node);
+    let second_pid = u64::from(second.id());
     assert!(
-        wait_gone(node_pid, 8),
-        "PR_SET_PDEATHSIG must kill the node even when no handler can run (pid {node_pid}) — \
-         #239 backstop regression"
+        wait_attachers(&dir, second_pid, first_pid, 10),
+        "the dead claim must age out and the new attacher be recorded; sentinel attachers: {:?}",
+        attacher_pids(&dir)
     );
-    // A SIGKILLed jack runs no cleanup, so the sentinel legitimately remains; it ages out on the
-    // next attach (see sage_node's live_attachers). We assert only that the NODE is gone.
+    assert_eq!(
+        same_node_pid, node_pid,
+        "the later attacher must join the running node, not restart the brain"
+    );
+
+    // It exits as the LAST attacher, so now — and only now — the node goes (#218).
+    signal(second_pid, libc::SIGTERM);
+    assert!(wait_child_exit(&mut second, 8), "the second jack did not exit on SIGTERM");
+    assert!(
+        wait_gone(node_pid, 5),
+        "the last attacher's teardown must stop the node (pid {node_pid})"
+    );
+    assert!(!sentinel(&dir).exists(), "the last attacher must also remove the sentinel");
     let _ = std::fs::remove_dir_all(&dir);
 }

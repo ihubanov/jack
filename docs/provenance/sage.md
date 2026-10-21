@@ -93,16 +93,22 @@ with an unknown id and gets an EMPTY board, while the known id gets its task.
 | 2026-10-20 | **§5.2 later session joins (MEASURED)** (#260): a second session on the same config home reaches the brain the first started, with no setup re-run — one node pid, both sessions recorded as attachers, the same `X-Agent-Id` (the id derived from the single shared key), the same task on the board, no second key, and a one-line join notice. | CI job `test` at the MR head sha runs `sage_later_agent::later_session_joins_the_same_identity_and_board_without_setup_rerun`; its negative control `sage_later_agent::stand_in_node_keys_the_board_on_the_agent_header` proves the stand-in keys the board on `X-Agent-Id`. Scratch data root and dynamically selected ports — never the host node. | `docs/spec/sage/sage-setup.md` §3, §5 | `crates/jack-cli/tests/sage_later_agent.rs` |
 | 2026-10-20 | **§5.4 distinct per-agent identities — DECLARED-CONTRADICTED, not implemented** (#262): the spec's "each agent's key path differs" is in direct tension with the operator's #238 "one key per user". The architect ruled it declared-contradicted; this slice asserts the OPPOSITE property (one shared identity, later session joins) and deliberately mints no per-agent keys. | Ruling on #262; no test claims key-path distinctness. The single key is asserted explicitly in the row above. | `docs/spec/sage/sage-setup.md` §3.1, §5.4 | — |
 
-**2026-10-21 — instrument red, cause not yet established.** `feature-live-transport` failed
-`later_session_joins_the_same_identity_and_board_without_setup_rerun` at job 64018 (pipeline 5337)
-and job 64779 (pipeline 5367); 2/2 runs where the test executed (the 5354 occurrence was skipped,
-not green). Signature: session A reads the board and exits 0, session B joins (`SAGE: joined the
-running brain as agent …`) and its `sage_backlog` gets a response with no header terminator —
-`read_to_end` returned an empty/truncated body. `sage_node.rs` spawns the node with
-`Stdio::null()`, so a server-side exception in the stand-in is invisible; this diagnosis branch
-appends `NOREQ`/`EXC` rows beside the request record and prints that log plus the recorded
-requests in the assertion message. No product behaviour is changed, and the row above is not
-evidence of a green until a run of this instrument actually greens.
+**2026-10-21 — red cause ESTABLISHED: a product defect, not the instrument.** The
+`later_session_…` test failed deterministically at jobs 64018 (pipeline 5337), 64779 (pipeline 5367)
+and 65571 (`fe4bff67`, pipeline 5404). The instrumented run at 65571 shows the stand-in's log
+carrying only the expected `NOREQ` liveness rows (no `EXC`), while the request record holds BOTH
+GETs: B's board read reached the server, and the process then vanished without answering it. Cause:
+`sage_node.rs` armed `PR_SET_PDEATHSIG` on the node, and the kernel delivers that signal when the
+parent *thread* terminates for **any** reason — a clean exit included. Session A — the session that
+SPAWNED the node — exits after its own read, so the node died under session B even though
+`detach_on_exit` had deliberately kept it for the still-live attacher (#218). The kernel behaviour
+was measured directly (a child with `PDEATHSIG=SIGTERM` is dead within 1 s of a normal parent exit).
+Fix in this MR: the death signal is removed and the node's lifetime is the attacher SET (#218) — a
+`SIGKILL`ed Jack's claim ages out, and the next attacher takes the same node and stops it on its own
+exit as the last one; `crates/jack-cli/tests/sage_node_signal.rs`
+(`sigkill_leaves_the_node_for_the_next_attacher`) asserts that contract, and
+`later_session_joins_…` exercises it end to end. **This row is not evidence of a green until a CI
+run of the fixed tree actually greens it.**
 
 **Redaction (write-site, 2026-10-21).** Nothing printed on failure carries private key material:
 the record holds only `METHOD PATH X-Agent-Id`, where the id is the 64-hex **public** key the wire
