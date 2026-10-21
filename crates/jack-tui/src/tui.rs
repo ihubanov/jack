@@ -3188,7 +3188,6 @@ mod tests {
         assert_eq!(ui.composer_cursor_col(), 0);
     }
 
-    /// T-10: the caret model places the caret **mid-text**. `set_composer_caret` is what the key
     /// T-42 (§9.2): a leading `!` is **shell mode**, and the prompt's colour is the signal. The
     /// rule must match the key reader's routing exactly — leading whitespace included — so the
     /// prompt can never show a mode the dispatcher would not take. Read the rendered cell, not
@@ -3235,6 +3234,7 @@ mod tests {
         );
     }
 
+    /// T-10: the caret model places the caret **mid-text**. `set_composer_caret` is what the key
     /// reader uses after a `Left`/`Home`/word move, so the rendered cursor reflects the model —
     /// not merely the text's end, which is all `set_composer` ever did.
     #[test]
