@@ -85,7 +85,11 @@ check_bundle() {
                       ops/bundle-health-check.sh THIRD-PARTY-LICENSES/sage.LICENSE \
                       THIRD-PARTY-LICENSES/hunch.LICENSE; do
             if [ ! -s "$full/$member" ]; then
-                echo "FAIL: bundle.lock is present but ./$member is missing or empty — install.sh would refuse"
+                # Stated as the ARTIFACT's defect, not the installer's: at this sha install.sh has
+                # no composition guard yet (it rides in #269 slice B), so "install.sh would refuse"
+                # would assert a mechanism this tree cannot perform. The consequence belongs in the
+                # comment above, where a forward reference to a sibling slice is allowed to rot.
+                echo "FAIL: bundle.lock is present but ./$member is missing or empty — an incomplete bundle"
                 rc=1
             fi
         done
@@ -97,11 +101,23 @@ check_bundle() {
                 echo "note: HUNCH_REQUIRED=${b_req:-0} and ./hunch.pyz absent — judge not checked"
             fi
         else
-            local hout
-            hout="$(python3 "$full/hunch.pyz" --version 2>&1 || true)"
-            case "$hout" in *"$b_tag"*) ;; *) echo "FAIL: hunch reports '$hout'; bundle.lock pins $b_tag"; rc=1 ;; esac
-            case "$hout" in *"$b_sha"*|*"${b_sha:0:12}"*) ;;
-                *) echo "FAIL: hunch does not report pinned commit $b_sha (got '$hout')"; rc=1 ;; esac
+            # An ABSENT or EMPTY pin is not a lenient pin — it is a comparator that cannot fail:
+            # `case "$out" in *"$tag"*)` with tag='' is the pattern `**`, which matches any output.
+            # Measured before this guard: bundle.lock with HUNCH_REQUIRED=1 and no HUNCH_TAG/SHA
+            # (both the absent and the present-but-empty spelling) returned rc 0 on a hunch.pyz
+            # printing `hunch x+y` — a green that means "the scan matched nothing". The sibling
+            # consumer, ops/bundle-pin-check.sh:38, already guards this; the artifact-side gate now
+            # guards it the same way, so a renamed key in bundle.lock reds instead of passing.
+            if [ -z "$b_tag" ] || [ -z "$b_sha" ]; then
+                echo "FAIL: bundle.lock's hunch pin is incomplete (HUNCH_TAG='$b_tag' HUNCH_SHA='$b_sha') — the version comparators would match any output"
+                rc=1
+            else
+                local hout
+                hout="$(python3 "$full/hunch.pyz" --version 2>&1 || true)"
+                case "$hout" in *"$b_tag"*) ;; *) echo "FAIL: hunch reports '$hout'; bundle.lock pins $b_tag"; rc=1 ;; esac
+                case "$hout" in *"$b_sha"*|*"${b_sha:0:12}"*) ;;
+                    *) echo "FAIL: hunch does not report pinned commit $b_sha (got '$hout')"; rc=1 ;; esac
+            fi
         fi
     fi
 
@@ -147,11 +163,18 @@ _self_test() {
     if check_bundle "$tmp/good.tgz" >/dev/null; then echo "ok:   matching bundle accepted"; else
         echo "FAIL: matching bundle rejected"; fails=$((fails + 1)); fi
 
-    # (2) sage-gui REMOVED -> RED (the negative control this gate exists for)
+    # (2) sage-gui REMOVED -> RED (the negative control this gate exists for), and the EXIT CODE
+    # is not enough: delete the presence branch and this fixture still reds — via `could not
+    # extract ./sage-gui`, one step later — so the branch's own message and its short-circuit
+    # before mktemp were unasserted (measured: PASS 3/3 with the block deleted). Assert the message.
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"; printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
     mkstage "$tmp/missing.tgz"
-    if check_bundle "$tmp/missing.tgz" >/dev/null 2>&1; then echo "FAIL: bundle WITHOUT sage-gui NOT caught"; fails=$((fails + 1)); else
-        echo "ok:   bundle without sage-gui rejected"; fi
+    local msout msrc=0
+    msout="$(check_bundle "$tmp/missing.tgz" 2>&1)" || msrc=$?
+    if [ "$msrc" -eq 0 ]; then echo "FAIL: bundle WITHOUT sage-gui NOT caught"; fails=$((fails + 1)); elif
+        ! printf '%s' "$msout" | grep -q 'contains no ./sage-gui'; then
+        echo "FAIL: missing sage-gui red for the WRONG reason (presence branch rotted): $msout"; fails=$((fails + 1)); else
+        echo "ok:   bundle without sage-gui rejected AS missing"; fi
 
     # (3) not executable -> RED, and for the RIGHT REASON. Exit code alone is not a control here:
     # deleting the exec-bit branch still reds, because running a 644 file yields empty output and
@@ -176,11 +199,18 @@ _self_test() {
     # first, so the archive must be built from a named list or this control silently passes.
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
     mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
-    local i
-    for i in $(seq 1 1000); do : >"$tmp/stage/filler_$i"; done
+    local i names first
+    for i in $(seq 1 2001); do : >"$tmp/stage/filler_$i"; done
     ( cd "$tmp/stage" && tar czf "$tmp/big.tgz" ./sage-gui ./filler_* )
-    if check_bundle "$tmp/big.tgz" >/dev/null 2>&1; then
-        echo "ok:   large artifact (1001 entries, sage-gui first) accepted"
+    # ASSERT the fixture is in the shape it is meant to test. `tar czf big.tgz .` uses readdir
+    # order, which puts sage-gui mid-archive — and then the mutant PASSES, because grep -q finds
+    # its match only after tar has finished writing. The kill depends on sage-gui being FIRST.
+    # No pipe here: `head -1` is itself an early-exiting consumer under pipefail.
+    names="$(tar tzf "$tmp/big.tgz")"; first="${names%%$'\n'*}"
+    if [ "$first" != "./sage-gui" ]; then
+        echo "FAIL: SIGPIPE control fixture disarmed — first entry is '$first', not ./sage-gui (a reordered argv would silently stop killing the mutant)"; fails=$((fails + 1))
+    elif check_bundle "$tmp/big.tgz" >/dev/null 2>&1; then
+        echo "ok:   large artifact (2002 entries, sage-gui first) accepted"
     else echo "FAIL: large artifact reported a MISSING member it contains (SIGPIPE race)"; fails=$((fails + 1)); fi
 
     # (4) version drifts from the pin -> RED
@@ -288,6 +318,31 @@ _self_test() {
         echo "FAIL: hunch TAG drift with matching sha NOT caught"; fails=$((fails + 1))
     else echo "ok:   hunch tag drift (sha matches) rejected"; fi
 
+    # An incomplete pin passes VACUOUSLY: with HUNCH_TAG='' the tag comparator's pattern is `**`,
+    # which matches any output at all. Measured (both spellings, rc 0 against `hunch x+y`) before
+    # the guard. The fixture must red with the INCOMPLETE-PIN message — the tag comparator alone
+    # cannot catch this, so the assertion is the control.
+    local pout prc
+    mkfull "$tmp/pin_absent.tgz" "hunch x+y" "-"
+    grep -v '^HUNCH_\(TAG\|SHA\)=' "$tmp/stage/bundle.lock" >"$tmp/stage/bundle.lock.new"
+    mv "$tmp/stage/bundle.lock.new" "$tmp/stage/bundle.lock"; mkstage "$tmp/pin_absent.tgz"
+    prc=0; pout="$(check_bundle "$tmp/pin_absent.tgz" 2>&1)" || prc=$?
+    if [ "$prc" -eq 0 ]; then
+        echo "FAIL: bundle.lock with the hunch pin ABSENT passed vacuously"; fails=$((fails + 1))
+    elif ! printf '%s' "$pout" | grep -q 'hunch pin is incomplete'; then
+        echo "FAIL: absent hunch pin red for the WRONG reason: $pout"; fails=$((fails + 1))
+    else echo "ok:   ABSENT hunch pin rejected as incomplete"; fi
+
+    mkfull "$tmp/pin_empty.tgz" "hunch x+y" "-"
+    printf 'HUNCH_TAG=\nHUNCH_SHA=\nHUNCH_REQUIRED=1\n' >"$tmp/stage/bundle.lock"
+    mkstage "$tmp/pin_empty.tgz"
+    prc=0; pout="$(check_bundle "$tmp/pin_empty.tgz" 2>&1)" || prc=$?
+    if [ "$prc" -eq 0 ]; then
+        echo "FAIL: bundle.lock with EMPTY hunch pins passed vacuously"; fails=$((fails + 1))
+    elif ! printf '%s' "$pout" | grep -q 'hunch pin is incomplete'; then
+        echo "FAIL: empty hunch pin red for the WRONG reason: $pout"; fails=$((fails + 1))
+    else echo "ok:   EMPTY hunch pin rejected as incomplete"; fi
+
     # LEGACY artifact (no bundle.lock): exit 0 is right, but the terminal line must not CLAIM
     # member checks it never performed.
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
@@ -316,7 +371,7 @@ _self_test() {
     else echo "ok:   baked endpoint rejected in a LOCKLESS artifact"; fi
 
     if [ "$fails" -eq 0 ]; then
-        echo "SELF-TEST PASS: matching accepted; missing/!exec (by message)/drift; large artifact not false-FAILed; every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact; doc placeholder tolerated; legacy terminal line honest"
+        echo "SELF-TEST PASS: matching accepted; missing/!exec/INCOMPLETE-PIN (all by message)/drift; large artifact not false-FAILed (ordering asserted); every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact; doc placeholder tolerated; legacy terminal line honest"
         exit 0
     fi
     echo "SELF-TEST FAIL: $fails case(s)"; exit 1
