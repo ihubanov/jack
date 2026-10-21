@@ -188,6 +188,11 @@ const LOCK_STALE: Duration = Duration::from_secs(120);
 /// whether it owns a claim to drop. Cleared by [`detach_on_exit`] so a double call is a no-op.
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 
+/// Whether this process ATTACHED to a node that was already running, rather than starting one.
+/// A later session reads this once to say, on one line, that it joined the existing brain
+/// (#260 §3); a starter stays silent so the first-run output is unchanged.
+static ATTACHED_EXISTING: AtomicBool = AtomicBool::new(false);
+
 /// The `sage-gui` child THIS process spawned, if it is the one that **started** the node. Holding
 /// it lets the starter `kill` + `wait` (reap) instead of reparenting on exit (#218 item 3). A
 /// process that only *attached* has no child and stops the node by pid signal.
@@ -464,7 +469,9 @@ pub(crate) fn ensure() -> Result<String, String> {
     // Serialise the whole attach-or-start against concurrent attachers and a possible teardown.
     let lock = home.join("start.lock");
     let _held = acquire_lock(&lock)?;
-    if !node_is_jacks(&home) {
+    // Retain WHICH path this was: the session announces an attach, never a start (#260 §3).
+    let already_running = node_is_jacks(&home);
+    if !already_running {
         if addr_answers(&home) {
             return Err(format!(
                 "a SAGE node is listening on {} but it is not Jack's (no live node sentinel at {}); \
@@ -477,7 +484,14 @@ pub(crate) fn ensure() -> Result<String, String> {
     }
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
+    ATTACHED_EXISTING.store(already_running, Ordering::SeqCst);
     Ok(node_url(&home))
+}
+
+/// Did this process attach to an already-running node (rather than start one)? Read by the session
+/// to print the one-line join notice (#260 §3).
+pub(crate) fn attached_existing() -> bool {
+    ATTACHED_EXISTING.load(Ordering::SeqCst)
 }
 
 /// Record THIS process as an attacher of Jack's node, pruning claims whose process has exited
