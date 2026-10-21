@@ -1096,18 +1096,24 @@ hunch-zipapp:
   rules: *release-inputs
   script:
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv
-    - bash ops/build-hunch-zipapp.sh --out "$CI_PROJECT_DIR/dist/hunch.pyz"
-    - python3 dist/hunch.pyz --version
-    - python3 dist/hunch.pyz --selftest
-    - python3 ops/hunch-child-contract-test.py dist/hunch.pyz
+    # The artifact sits at the DOWNLOAD ROOT, not under dist/ (#269): `build` consumes it via
+    # `needs:` and GitLab unpacks each needed job's artifact at CI_PROJECT_DIR/, so
+    # `--hunch hunch.pyz` resolves without a second path convention. One path, two stages:
+    # here it is the job artifact; inside the tarball it is the archive root (#271).
+    - bash ops/build-hunch-zipapp.sh --out "$CI_PROJECT_DIR/hunch.pyz"
+    - python3 hunch.pyz --version
+    - python3 hunch.pyz --selftest
+    - python3 ops/hunch-child-contract-test.py hunch.pyz
   artifacts:
-    paths: [dist/hunch.pyz]
+    paths: [hunch.pyz]
     expire_in: 1 week
 
 build:
   extends: .cargo-job
   stage: build
-  needs: [sage-node]
+  # `hunch-zipapp` is a NEED, not a dependency: a bundle missing its judge must never build
+  # (fail closed at the needs edge; release.sh also refuses under --require-bundle).
+  needs: [sage-node, hunch-zipapp]
   # NOT interruptible (artifact-chain evidence, #156/#154): a superseded main pipeline must still
   # FINISH its build. Marking only the gates non-interruptible would not help — they `needs: [build]`,
   # so a canceled build cancels them before they start. Main pushes every few minutes and the build
@@ -1129,10 +1135,13 @@ build:
     - |
       rustup target add x86_64-unknown-linux-musl
       apt-get update -qq
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq musl-tools
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq musl-tools python3
     # --sage-gui <path> uses the node `sage-node` produced; --require-sage-bundle makes a missing
     # node a FAILURE, so CI can no longer produce (and exit 0 on) a node-less tarball.
-    - bash ops/release.sh --out dist --sage-gui sage-gui --require-sage-bundle
+    # --hunch verifies the zipapp's OWN --version against bundle.lock before staging it, so a
+    # zipapp built from the wrong commit fails HERE rather than at a user's install (#271).
+    # python3 is required in this container for that check; the rust image does not carry it.
+    - bash ops/release.sh --out dist --sage-gui sage-gui --require-sage-bundle --hunch hunch.pyz
   artifacts:
     # Scope to the tarball + digest, not the release tree — `target/release/` grew past the
     # coordinator's upload limit once jack-mcp pulled reqwest/rustls/hyper, failing every rust
@@ -1157,6 +1166,7 @@ sage-bundle:
     # The bundle pin check (#269) runs its negative-controlled self-test here: it is the script
     # install.sh invokes on a clean machine, so a regression in it must fail before a ship.
     - bash ops/bundle-pin-check.sh --self-test
+    - bash ops/bundle-health-check.sh --self-test
     - bash ops/sage-bundle-gate.sh --self-test
     - bash ops/sage-bundle-gate.sh dist/jack-*.tar.gz
     - tar tzf dist/jack-*.tar.gz | grep -xF './sage-gui'
@@ -1180,6 +1190,11 @@ install-smoke:
   # No compilation here — do not restore the (heavy) default target/ + registry cache.
   cache: { key: "install-smoke", paths: [] }
   script:
+    # python3 is a SHIPPED requirement now (#269): the bundle carries hunch.pyz and install.sh
+    # dies without python3 >= 3.10 rather than warn. A smoke env without python3 would test a
+    # machine nobody will have — so install it, then keep the `env -i` discipline below
+    # (that flag is about rustc, not about the judge's host prerequisite).
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
     - 'echo "install-smoke artifact $ART"'
     - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"

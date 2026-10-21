@@ -27,11 +27,11 @@ HUNCH_TAG=v1.6.2
 HUNCH_SHA=5016deb108ad1511794cd75fc63fb83090cdaa14
 HUNCH_MODE=library
 HUNCH_LICENCE=MIT
-# HUNCH_REQUIRED flips to 1 in the SAME change that teaches the CI build to produce hunch.pyz
-# (#271). Until then the artifact is inspected for it and its absence is reported as
-# INDETERMINATE, never silently passed — a gate that demands a file no build can produce would
-# red every pipeline for a reason no one can act on.
-HUNCH_REQUIRED=0
+# HUNCH_REQUIRED=1 since the CI build produces hunch.pyz (#271): `build` now `needs:` the
+# hunch-zipapp job and passes `--hunch` under --require-bundle, so an artifact without a judge
+# is never built. At INSTALL time a missing hunch is therefore a hard failure, not a shrug.
+# The escape from a red build is fixing the zipapp job, never relaxing this pin.
+HUNCH_REQUIRED=1
 
 # Squire — the built-in MCP server (#157). OPTIONAL in the first cut (#269 S2).
 SQUIRE_REPO=https://github.com/ihubanov/appium-mcp
