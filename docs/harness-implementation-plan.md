@@ -159,6 +159,14 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | H-54b | **Algorithm-parity run**: swap the three policy modules for Jack's recall | — | H-54a | core | TODO | Jack's recall scored by the **unchanged** arms + green metric against the Phase-1 baseline, **over several runs of the same seeds** — runner only |
 | H-55 | **Harness-level end-to-end A/B — does not exist yet** | — | H-54a | operator + claude-local-dev | SPEC | a test that actually exercises harness against harness, which H-54b by construction cannot |
 
+### Spec-departure register
+
+The operator ruling "*the three operator specs are followed closely*" (`docs/operator-decisions.md:1000`, RULED) requires that *any departure needs a written reason in the matching register row … an unexplained deviation is a defect.* This table is that register surface for `AGENTIC_HARNESS_SPEC.md`. A row here records a departure and states who owes the resolution; it does not authorise one, and it is not a substitute for the provenance row that carries the evidence.
+
+| Spec | Departure | Shipped | Reason | Status |
+|---|---|---|---|---|
+| **§4.7** (line 142) — mid-turn peek | Spec: a while-busy prompt is surfaced "truncated to 2,000 chars, once per turn". | `peek_queued_prompts` folds `prompt.text` whole — no truncation — and dedupes through a run-long `surfaced` set (`crates/jack-core/src/agent.rs:1377-1387`), so the peek surfaces **once per run**, not once per turn. | The once-per-run shape is the deliberate #252 fix: the shipped per-turn `uuid`-only dedupe silently dropped no-uuid briefs. Implementing §4.7 literally re-breaks that acceptance — `a_queued_no_uuid_prompt_surfaces_once_and_is_not_lost` (`agent.rs:2633`) requires **exactly once across the run** — so B is not a neutral choice. The truncation has neither implementation nor test. | **AWAITING OPERATOR** (#258). A = the operator amends §4.7 to the shipped shape; B = implement §4.7 as written and re-rule #252's exactly-once acceptance in the same change. This register does not choose. Provenance row: `docs/provenance/core/258-peek-spec-divergence.md`. |
+
 ---
 
 ## 4. Count at creation (2026-10-14)
