@@ -802,8 +802,8 @@ pub async fn run_interactive(
     // #247: the checkpoint list backing an OPEN /rewind picker, if any. Set when the picker is
     // rendered; consumed when the key reader resolves it (`RewindResolved`).
     let mut rewind_open: Option<Vec<Checkpoint>> = None;
-    // #171 S9: the skills half of the interactive resolver (`built-ins ∪ skills`, spec `core/
-    // slash-dispatch.md` §1.1/§3.1). An EMPTY list when `--disable-slash-commands` is set: the
+    // #171 S9: the skills half of the interactive resolver (`built-ins ∪ skills`, spec
+    // `core/slash-dispatch.md` §1.1/§3.1). An EMPTY list when `--disable-slash-commands` is set: the
     // flag empties the registry, and Jack disables its own built-ins with it (§1.4/§3.5 — a design
     // choice, declared non-coverage against the reference).
     let slash_skills: Vec<String> = if disable_slash_commands {
@@ -905,8 +905,7 @@ pub async fn run_interactive(
                     // intercepted — Jack's system prompt tells the model to invoke user skills
                     // with the Skill tool. Its `<command-message>` expansion is #177's contract,
                     // not re-observed here.
-                    let is_builtin =
-                        matches!(word, "quit" | "exit" | "help" | "effort" | "rewind");
+                    let is_builtin = matches!(word, "quit" | "exit" | "help" | "effort" | "rewind");
                     let is_skill = slash_skills.iter().any(|s| s.as_str() == word);
                     if is_builtin || !is_skill {
                         // #247/#232: `/rewind` opens the graphical picker (Up/Down move, Enter
