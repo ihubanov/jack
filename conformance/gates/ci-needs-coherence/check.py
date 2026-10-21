@@ -27,6 +27,17 @@ THE INVARIANT, mechanically: for every non-optional `needs: N` of a job J, eithe
     resolves in this tree — so N's creation set is universal:
     `- when: always`, or `- exists: ["Cargo.toml"]` where Cargo.toml is present on every commit.
 
+AND, orthogonally, for a non-optional edge: **N must not be interruptible.** Creation is only the
+first way a needed job can be absent at run time. The second is cancellation: with
+`auto_cancel: {on_new_commit: interruptible}` (`.gitlab-ci.yml:36`), a superseding commit cancels
+every job that is not `interruptible: false`, and GitLab then SKIPS its dependents — `build` never
+compiles, the pipeline terminates, and nothing is red. `interruptible` defaults to `true`, so an
+ABSENT key is the hazard, not the exception (`fmt-clippy` today). A job is only exempt when it
+declares `interruptible: false`, inherits it from a template, or the `default:` block sets it.
+This applies to non-optional edges; `optional: true` accepts a job's ABSENCE from the pipeline, but
+a created-then-canceled job still skips the dependent, so it is not a cure — it is simply out of
+scope for the shape this gate was widened for (the `build: needs: [sage-node, fmt-clippy]` edge).
+
 The subset test over rule items is SUFFICIENT but not NECESSARY: a trailing `- when: always` is a
 single item textually unlike anything in J's list, yet it makes N universal; so is an `exists:`
 rule naming a path the tree always has. A check that stops at the subset test reds a correct graph
@@ -94,6 +105,8 @@ class CiFile:
         self.template_by_key = {}  # top-level key -> block lines (for `extends: .key`)
         self.rules = {}          # job -> list of rule items, or None when the key is absent
         self.needs = {}          # job -> list of (name, optional)
+        self.interruptible = {}  # job -> bool, from its own key, a template, or `default:`
+        self.default_interruptible = True   # GitLab's default when nothing says otherwise
         self.order = []
         self.errors = []
         self._parse()
@@ -167,6 +180,15 @@ class CiFile:
                 self.templates["." + am.group(1)] = block      # also reachable by `extends:`
             self.template_by_key[key] = block
 
+        # `default:` is a job-shaped block that applies to every job (`.gitlab-ci.yml` sets
+        # `interruptible: true` there), so it is the LAST fallback and the one an explicit key
+        # overrides. Reading it is what makes an absent per-job key mean "interruptible" by policy.
+        for key, _tail, block in tops:
+            if key == "default":
+                v = self._job_interruptible("default", block)
+                if v is not None:
+                    self.default_interruptible = v
+
         # pass 2 — jobs, with inheritance resolved.
         for key, tail, block in tops:
             if key in RESERVED or key.startswith(".") or re.match(r"^&", tail):
@@ -179,6 +201,10 @@ class CiFile:
                 self._job_rules(key, inherited) if inherited else None)
             self.needs[key] = own_needs if own_needs else (
                 self._job_needs(key, inherited) if inherited else [])
+            own_int = self._job_interruptible(key, block)
+            inh_int = self._job_interruptible(key, inherited) if inherited else None
+            self.interruptible[key] = own_int if own_int is not None else (
+                inh_int if inh_int is not None else self.default_interruptible)
 
     def _inherited_block(self, job, block):
         """The template lines a job merges in via `<<: *name` or `extends: .name`."""
@@ -255,6 +281,22 @@ class CiFile:
                 else:
                     out.append((part, False))
         return out
+
+    def _job_interruptible(self, job, block):
+        """The job's own `interruptible:` flag, or None when the block does not set one.
+
+        GitLab's default is `true`, and this project's `default:` block repeats it. So the caller
+        resolves own key → inherited template → `default:` → True. A rule-scoped job that omits the
+        key IS interruptible, which is exactly the `fmt-clippy` shape the edge must not rely on.
+        """
+        for raw in block:
+            line = _strip_comment(raw)
+            if _indent(line) != 2:
+                continue
+            m = re.match(r"^\s*interruptible:\s*(true|false)\s*$", line)
+            if m:
+                return m.group(1) == "true"
+        return None
 
 
 def _split_flow_list(inner):
@@ -353,6 +395,24 @@ def judge(text, label="ci", root=None):
     for e in ci.errors:
         out.append(f"  UNREADABLE  {e}")
         bad += 1
+    def safe_ok(job, name, suffix):
+        """A creatable edge is still unsafe when the needed job can be CANCELLED.
+
+        `auto_cancel.on_new_commit: interruptible` cancels every interruptible job of the
+        superseded pipeline; GitLab then SKIPS the jobs that need them. `build` therefore never
+        runs, the pipeline terminates, and nothing reports red. `interruptible` defaults to TRUE,
+        so the ABSENT key is the hazard (the current `fmt-clippy` shape).
+        """
+        if ci.interruptible.get(name, True):
+            out.append(
+                f"  UNSAFE      {job} needs {name}, which is interruptible (no `interruptible: "
+                f"false`): a superseding commit CANCELS {name} and GitLab then SKIPS {job} — the "
+                f"pipeline ends having never run it. Set `{name}: interruptible: false`"
+            )
+            return 1
+        out.append(f"  ok          {job} needs {name} ({suffix})")
+        return 0
+
     pairs = 0
     for job in ci.order:
         for name, optional in ci.needs.get(job, []):
@@ -365,7 +425,7 @@ def judge(text, label="ci", root=None):
                 out.append(f"  ok          {job} needs {name} (optional — absence accepted)")
                 continue
             if ci.rules[name] is None:
-                out.append(f"  ok          {job} needs {name} (unconditional — always created)")
+                bad += safe_ok(job, name, "unconditional — always created")
                 continue
             mine = ci.rules[job]
             if mine is None:
@@ -378,10 +438,10 @@ def judge(text, label="ci", root=None):
                 continue
             needed = ci.rules[name]
             if _creates_everywhere(needed, root):
-                out.append(
-                    f"  ok          {job} needs {name} (universal — {name} is created on every "
-                    f"pipeline: an unconditional rule reaches every creation set)"
-                )
+                bad += safe_ok(
+                    job, name,
+                    f"universal — {name} is created on every pipeline: an unconditional rule "
+                    f"reaches every creation set")
                 continue
             # A `when: never` rule DELETES the job; it can never be the rule that creates it here,
             # so it must not count as an unshared creation rule (that is the other false RED).
@@ -403,7 +463,7 @@ def judge(text, label="ci", root=None):
                 )
                 bad += 1
                 continue
-            out.append(f"  ok          {job} needs {name} (rules are a subset)")
+            bad += safe_ok(job, name, "rules are a subset")
     # No needs: anywhere means this check proved nothing — that is the vacuous pass, so it FAILS.
     if pairs == 0:
         out.append("  FAIL        no job declares `needs:` — this check would be vacuous")
@@ -411,7 +471,9 @@ def judge(text, label="ci", root=None):
     if bad:
         out.append(f"needs-coherence: FAIL — {bad} violation(s) over {pairs} needs edge(s)")
         return False, out
-    out.append(f"needs-coherence: PASS — {pairs} needs edge(s), every one creatable")
+    out.append(
+        f"needs-coherence: PASS — {pairs} needs edge(s), every one creatable and every "
+        f"non-optional upstream non-interruptible")
     return True, out
 
 
@@ -419,6 +481,7 @@ def judge(text, label="ci", root=None):
 CASES = [
     ("a: needs an unconditional job", True, """
 build:
+  interruptible: false
   script: [x]
 e2e:
   needs: [build]
@@ -458,6 +521,7 @@ smoke:
   - if: '$CI_COMMIT_TAG'
   - changes: ["crates/**/*"]
 build:
+  interruptible: false
   rules: *inputs
   script: [x]
 e2e:
@@ -467,6 +531,7 @@ e2e:
 """),
     ("f: rules are a strict subset (tag-only job needing a tag-or-changes job)", True, """
 build:
+  interruptible: false
   rules:
     - if: '$CI_COMMIT_TAG'
     - changes: ["crates/**/*"]
@@ -548,6 +613,7 @@ e2e:
     # --- sufficient vs necessary: a universal creation set needs no rule sharing -------
     ("n: needed job ends in a catch-all — created everywhere, so any dependent is safe", True, """
 build:
+  interruptible: false
   rules:
     - changes: ["crates/**/*"]
     - when: always
@@ -573,6 +639,7 @@ e2e:
 """),
     ("p: a `when: never` rule DELETES the dependent — it is not an unshared creation rule", True, """
 build:
+  interruptible: false
   rules:
     - changes: ["crates/**/*"]
   script: [x]
@@ -587,6 +654,7 @@ e2e:
     # --- creation universal through `exists:` (the .cargo-job shape) ----------------------
     ("q: an optional need AFTER a plain one still parses (`[a, {job: b, optional: true}]`)", True, """
 sage-node:
+  interruptible: false
   script: [z]
 fmt-clippy:
   rules:
@@ -600,6 +668,7 @@ build:
 """),
     ("r: needed job is universal through an `exists:` path the tree always has", True, """
 fmt-clippy:
+  interruptible: false
   rules:
     - exists: ["Cargo.toml"]
   script: [x]
@@ -619,6 +688,48 @@ build:
     - changes: ["crates/**/*"]
   needs: [fmt-clippy]
   script: [y]
+"""),
+    # --- the interruptible-upstream hazard: a cancel SKIPS the dependent -------------------
+    ("t: needs an INTERRUPTIBLE lint job — a supersede cancels it and SKIPS build", False, """
+fmt-clippy:
+  script: [lint]
+sage-node:
+  interruptible: false
+  script: [node]
+build:
+  interruptible: false
+  needs: [sage-node, fmt-clippy]
+  script: [x]
+"""),
+    ("u: the same edge with the lint job non-interruptible — the edge is safe", True, """
+fmt-clippy:
+  interruptible: false
+  script: [lint]
+sage-node:
+  interruptible: false
+  script: [node]
+build:
+  interruptible: false
+  needs: [sage-node, fmt-clippy]
+  script: [x]
+"""),
+    ("v: `default: interruptible: false` covers a job that has no key of its own", True, """
+default:
+  interruptible: false
+fmt-clippy:
+  script: [lint]
+build:
+  needs: [fmt-clippy]
+  script: [x]
+"""),
+    ("w: an explicit `interruptible: true` is a hazard even beside a safe edge", False, """
+fmt-clippy:
+  interruptible: true
+  script: [lint]
+build:
+  interruptible: false
+  needs: [fmt-clippy]
+  script: [x]
 """),
 ]
 
