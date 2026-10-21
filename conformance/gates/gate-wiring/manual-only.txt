@@ -11,4 +11,4 @@
 # and ops/ip-provenance-gate.sh resolved as a thin alias of a target CI already runs), not
 # because the reason got easier to write. One is left, and it names a measured obstacle.
 ops/m3-mcp-gate.sh                # needs the LIVE gateway (JACK_BASE_URL + JACK_MODEL) and npx; the shared runner gets 403 from the endpoint (#198). Hand-run for M3 evidence.
-ops/bundle-install-gate.sh        # consumes the `build` artifact; the CI job block is in !568's body and .gitlab-ci.yml is jack-architect's file by the standing rule. DELETE this line in the commit that wires it — a wired gate needs no declaration.
+ops/bundle-install-gate.sh        # consumes the `build` artifact; no CI job block exists for it yet, and adding one is a `.gitlab-ci.yml` edit — jack-architect's file by the standing rule. DELETE this line in the commit that wires it — a wired gate needs no declaration.
