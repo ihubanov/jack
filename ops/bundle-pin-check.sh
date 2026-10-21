@@ -3,10 +3,13 @@
 #
 # Why this exists, and why it ships INSIDE the artifact:
 #   install.sh's SAGE pin check has never run on a clean machine. `ops/` is excluded from the
-#   export, so `ops/sage-pin-check.sh` is never beside the tarball and install.sh:193-199 takes
-#   its "could not verify it against the pin" branch. This script and ops/sage-pin-check.sh are
-#   copied INTO the artifact by ops/release.sh, so the verification is reachable with no git
-#   checkout and no network.
+#   export, so `ops/sage-pin-check.sh` is never beside a legacy tarball and install.sh falls
+#   through to its "could not verify it against the pin" note (install.sh:230-231, reached only
+#   when there is no bundle.lock and no ops/sage-pin-check.sh was found). The composition guard
+#   at install.sh:279-297 is entered ONLY when bundle.lock is present — on a lock-less artifact
+#   it is unreached, not passed. This script and ops/sage-pin-check.sh are copied INTO the
+#   artifact by ops/release.sh, so the verification is reachable with no git checkout and no
+#   network — and in a full bundle install.sh enters the guard and dies on any drift.
 #
 # Contract (install.sh and the CI smoke both rely on it):
 #   PREFIX=<prefix> bash ops/bundle-pin-check.sh
