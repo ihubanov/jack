@@ -148,13 +148,17 @@ ci-needs-coherence:
     - python3 conformance/gates/ci-needs-coherence/check.py --self-test
     - python3 conformance/gates/ci-needs-coherence/check.py
 
-# #257 — an MR pipeline runs the .gitlab-ci.yml AT THE BRANCH POINT, so a branch cut before a gate
-# was wired cannot create that job and merges ungated; the gate's first run is the post-merge `main`
+# #257 — an MR pipeline reads its .gitlab-ci.yml from the PIPELINE REF (the branch head), not its
+# branch point. A branch cut before a gate was wired carries the fork-time config at its head, so
+# the job is not created and the merge goes ungated; the gate's first run is the post-merge `main`
 # pipeline. Measured 2026-10-20: !506's branch point a2cd70d5 predates `publish-surface` entirely
 # (grep -c = 0; main = 2), pipeline 5103 was a 9-job pipeline with no publish gate, and it merged at
-# 4f1b212f — the gate first ran on main's 5119. `--self-test` drives all three branches on real
-# temporary repos: a stale branch point REDs, the same branch rebased GREENs, and an MR that edits
-# .gitlab-ci.yml is skipped by design (that MR carries the change it would be checked against).
+# 4f1b212f — the gate first ran on main's 5119. Ref read proven on the branch head, not the branch
+# point: !509's pipeline 5233 ran 34 jobs including the ci-freshness job !509 itself adds, which
+# does not exist at its merge base d0f786d7 (.gitlab-ci.yml cecb813a there, f657c869 at the head).
+# `--self-test` drives all three branches on real temporary repos: a stale branch point REDs, the
+# same branch rebased GREENs, and an MR that edits .gitlab-ci.yml is skipped by design (that MR
+# carries the change it would be checked against).
 ci-freshness:
   image: rust:1-bookworm
   stage: lint
