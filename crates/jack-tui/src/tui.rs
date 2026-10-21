@@ -1573,7 +1573,7 @@ fn render_markdown(text: &str, theme: &Theme) -> Vec<Line<'static>> {
     render_markdown_cached(text, theme, &mut MarkdownCache::default())
 }
 
-/// [`render_markdown`] with a caller-owned block cache (**T-29**). The renderer keeps one
+/// The cached renderer (**T-29**), with a caller-owned block cache. It keeps one
 /// [`MarkdownCache`] across the re-renders of an in-flight message; a standalone call gets a
 /// throwaway cache, so its output is unchanged.
 fn render_markdown_cached(
@@ -1699,7 +1699,7 @@ fn render_markdown_line(line: &str) -> Line<'static> {
 
 /// Whether `text` carries any Markdown Jack's renderer would treat specially (spec §6.1
 /// `hasMarkdownSyntax`) — a heading/list/quote/fence/table marker at a line start, or an inline
-/// `**`/`` ` ``/link. When it does **not**, [`render_markdown`] takes its plain-text fast path
+/// `**`/`` ` ``/link. When it does **not**, [`render_markdown_cached`] takes its plain-text fast path
 /// (T-28) and skips the lexer; when it does, the general path runs. The check is deliberately
 /// **over-inclusive** — a false *yes* only forgoes the fast path (the general path still renders
 /// correctly), never a false *no* that would draw a marked line as literal prose. The block
