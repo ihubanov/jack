@@ -1,0 +1,420 @@
+//! #261 (§148 §5.3): the wipe command EMPTIES the brain — a board read returns nothing where it
+//! previously returned something.
+//!
+//! The spec is explicit that the wipe must empty the store, "not merely hide it"
+//! (`docs/spec/sage/sage-setup.md` §2.1). So this file drives the SHIPPED binary:
+//!
+//! 1. a board read carries the seeded task (the non-vacuity half — without it "nothing after"
+//!    would be indistinguishable from a recorder that never worked);
+//! 2. `jack sage wipe` WITHOUT `--yes` refuses and changes nothing on disk;
+//! 3. `jack sage wipe --yes` stops the node, removes the brain's state, keeps `bin/` and
+//!    `agent.key`, and removes the ownership sentinel;
+//! 4. a board read AFTER the wipe is empty;
+//! 5. control: re-seeding the same path makes the same binary show the task again, so the empty
+//!    read in 4 is the wipe's effect, not a dead stand-in.
+//!
+//! ## What is deliberately not exercised
+//!
+//! The real bundled `sage-gui` is not run (the same limit #259/#260 declared): a stand-in node
+//! answers the board read, and its seeded board lives INSIDE Jack's data root, so the wipe removes
+//! the same bytes a real node's state would occupy. The live-node refusal path IS exercised
+//! (`wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering`): the sentinel names
+//! a process whose `starttime` does not match, so the stop correctly declines to signal it while
+//! the recorded address still answers — the exact case where deleting state would be unsafe.
+//!
+//! Every SAGE-touching run uses its own scratch `HOME`/`JACK_CONFIG_DIR`, a stand-in node, and an
+//! OS-assigned port. The operator's live node is never read, written, or health-checked.
+
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// A `sage-gui serve` stand-in: answers the board read with the tasks seeded for the caller's
+/// `X-Agent-Id`, and appends one line per HTTP request to `JACK261_RECORD`.
+///
+/// The seed file is a PATH the test chooses, and in these tests it lives under Jack's data root —
+/// which is what makes "the wipe removed the recall" a measurement instead of an assumption.
+const STAND_IN_NODE: &str = r#"#!/usr/bin/env python3
+import json, os, socket, threading
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+addr = os.environ.get("REST_ADDR", "127.0.0.1:0")
+host, _, port = addr.rpartition(":")
+seed_path = os.environ.get("JACK261_SEED", "")
+record_path = os.environ.get("JACK261_RECORD", "")
+
+def handle(c):
+    try:
+        c.settimeout(10)
+        req = b""
+        while b"\r\n\r\n" not in req:
+            chunk = c.recv(4096)
+            if not chunk:
+                break
+            req += chunk
+        head, _, body = req.partition(b"\r\n\r\n")
+        lines = head.split(b"\r\n")
+        request_line = lines[0].decode("latin-1").split(" ") if lines else []
+        # A bare TCP liveness probe carries no request line; it is not an HTTP request.
+        if len(request_line) < 2 or not request_line[0]:
+            return
+        method, path = request_line[0], request_line[1]
+        headers = {}
+        for line in lines[1:]:
+            if b":" in line:
+                k, _, v = line.partition(b":")
+                headers[k.strip().lower().decode("latin-1")] = v.strip().decode("latin-1")
+        agent = headers.get("x-agent-id", "")
+        if record_path:
+            with open(record_path, "a") as f:
+                f.write("%s %s %s\n" % (method, path, agent or "<none>"))
+        if method == "GET":
+            tasks = read_json(seed_path).get(agent, [])
+            resp = json.dumps({"returned": len(tasks), "total": len(tasks),
+                               "scan_capped": False, "tasks": tasks}).encode()
+        else:
+            resp = json.dumps({"ok": True, "memory_id": "stub-created"}).encode()
+        head = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(resp)) + "\r\nConnection: close\r\n\r\n")
+        c.sendall(head.encode() + resp)
+    except Exception:
+        pass
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((host, int(port)))
+s.listen(16)
+while True:
+    conn, _ = s.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"#;
+
+/// Bounded window for one `jack` run. A hang must fail the test, not the job.
+const RUN_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The task addressed to the shared identity, rendered by the board read.
+const TASK: &str = "task addressed to the shared identity";
+
+/// The one signing key the whole test uses: pre-minted so the agent id is known BEFORE the first
+/// run, and so the wipe's promise to keep it can be checked byte for byte.
+const KEY: [u8; 32] = [7u8; 32];
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("jack261-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir
+}
+
+/// Write the stand-in node and make it executable.
+fn write_stand_in(path: &Path) -> PathBuf {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create stand-in dir");
+    }
+    std::fs::write(path, STAND_IN_NODE).expect("write stand-in node");
+    let mut perms = std::fs::metadata(path).expect("stat stand-in").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).expect("make stand-in executable");
+    path.to_path_buf()
+}
+
+/// The agent id the shipped binary will send: the Ed25519 id of the one key.
+fn id_of(seed: &[u8]) -> String {
+    let signer = jack_sage::SageSigner::from_seed(seed).expect("valid Ed25519 seed");
+    signer.agent_id().to_string()
+}
+
+/// The board payload for `id`, written where the stand-in reads it.
+fn seed_board(path: &Path, id: &str) {
+    let board = format!(
+        "{{\"{id}\":[{{\"memory_id\":\"stub-task-1\",\"content\":\"{TASK}\",\
+         \"task_status\":\"planned\"}}]}}"
+    );
+    std::fs::write(path, board).expect("write seeded board");
+}
+
+/// A `jack` invocation with a clean environment: a developer's (or CI's) live node, key, or
+/// `JACK_SAGE_URL` must never become the subject of this test.
+fn jack_cmd(dir: &Path, seed: &Path, record: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_jack"));
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("JACK_CONFIG_DIR", dir)
+        .env("JACK261_SEED", seed)
+        .env("JACK261_RECORD", record)
+        .args(args);
+    cmd
+}
+
+/// Run one `jack` invocation to completion, bounded by [`RUN_DEADLINE`].
+fn run_jack(dir: &Path, seed: &Path, record: &Path, args: &[&str]) -> Output {
+    let mut child = jack_cmd(dir, seed, record, args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn jack");
+    let deadline = Instant::now() + RUN_DEADLINE;
+    loop {
+        if child.try_wait().expect("poll jack").is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("jack did not finish within {RUN_DEADLINE:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().expect("collect jack output")
+}
+
+fn stdout_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::metadata(path)
+        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// Every `*.key` under the config home — the identity surface that must stay at exactly one.
+fn key_files(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("key") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out.sort();
+    out
+}
+
+/// A child process that is killed when the test ends, pass or fail.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn wipe_empties_the_brain_and_a_board_read_returns_nothing() {
+    let dir = scratch("wipe");
+    let home = dir.join("sage");
+    // `bin/sage-gui` is where `install.sh` puts the bundled node; Jack finds it there with no
+    // `JACK_SAGE_BIN`, which is also what makes "bin/ survived the wipe" meaningful.
+    let node = write_stand_in(&home.join("bin").join("sage-gui"));
+    // The seeded board lives INSIDE the data root: the wipe removes it, so step 4 measures the
+    // wipe rather than a stub that was never seeded.
+    let seed = home.join("board.json");
+    let record = dir.join("requests.txt");
+    let key = home.join("agent.key");
+    std::fs::write(&key, KEY).expect("write agent key");
+    let mut perms = std::fs::metadata(&key).expect("stat key").permissions();
+    perms.set_mode(0o600);
+    std::fs::set_permissions(&key, perms).expect("chmod key");
+    let id = id_of(&KEY);
+    seed_board(&seed, &id);
+    // Node state that is neither `bin/` nor the key: the wipe must remove it.
+    std::fs::create_dir_all(home.join("data")).expect("create node state");
+    std::fs::write(home.join("data").join("memory.bin"), b"brain").expect("write node state");
+
+    // 1. Before the wipe the board carries the task. This is the non-vacuity half of the
+    //    assertion: an empty read afterwards is only meaningful if a read BEFORE was non-empty.
+    let before = run_jack(&dir, &seed, &record, &["--sage-board"]);
+    assert!(
+        before.status.success(),
+        "pre-wipe board read failed: {}",
+        stderr_of(&before)
+    );
+    assert!(
+        stdout_of(&before).contains(TASK),
+        "pre-wipe board did not carry the seeded task; stdout was:\n{}",
+        stdout_of(&before)
+    );
+
+    // 2. Without `--yes` the command refuses and touches nothing.
+    let refused = run_jack(&dir, &seed, &record, &["sage", "wipe"]);
+    assert!(
+        !refused.status.success(),
+        "wipe without --yes must fail, stdout was:\n{}",
+        stdout_of(&refused)
+    );
+    assert!(
+        stderr_of(&refused).contains("--yes"),
+        "the refusal must name the confirmation flag; stderr was:\n{}",
+        stderr_of(&refused)
+    );
+    assert!(seed.exists(), "a refused wipe removed the seeded board");
+
+    // 3. With `--yes` the brain's state goes, the binary and the one key stay.
+    let wiped = run_jack(&dir, &seed, &record, &["sage", "wipe", "--yes"]);
+    assert!(
+        wiped.status.success(),
+        "wipe failed: {}\n{}",
+        stdout_of(&wiped),
+        stderr_of(&wiped)
+    );
+    assert!(
+        stdout_of(&wiped).contains("wiped the brain"),
+        "wipe did not report what it did; stdout was:\n{}",
+        stdout_of(&wiped)
+    );
+    assert!(!seed.exists(), "the seeded board survived the wipe");
+    assert!(
+        !home.join("data").exists(),
+        "the node's state directory survived the wipe"
+    );
+    assert!(
+        !home.join("jack-node.json").exists(),
+        "the ownership sentinel survived the wipe"
+    );
+    assert!(node.exists(), "the wipe removed the bundled node binary");
+    assert_eq!(
+        mode_of(&node) & 0o111,
+        0o111,
+        "the bundled node binary lost its executable bit"
+    );
+    assert_eq!(
+        std::fs::read(&key).expect("read key after wipe"),
+        KEY,
+        "the wipe changed the user's one signing key"
+    );
+    assert_eq!(
+        key_files(&dir),
+        vec![key.clone()],
+        "the identity surface is not exactly the one key"
+    );
+
+    // 4. After the wipe a board read returns NOTHING where it previously returned something.
+    let after = run_jack(&dir, &seed, &record, &["--sage-board"]);
+    assert!(
+        after.status.success(),
+        "post-wipe board read failed: {}",
+        stderr_of(&after)
+    );
+    assert!(
+        !stdout_of(&after).contains(TASK),
+        "the board still carried the wiped task; stdout was:\n{}",
+        stdout_of(&after)
+    );
+
+    // 5. Control: the same binary and stand-in DO show a re-seeded task, so step 4 measured the
+    //    wipe and not a recorder that stopped answering.
+    seed_board(&seed, &id);
+    let control = run_jack(&dir, &seed, &record, &["--sage-board"]);
+    assert!(
+        control.status.success(),
+        "control board read failed: {}",
+        stderr_of(&control)
+    );
+    assert!(
+        stdout_of(&control).contains(TASK),
+        "control read did not carry the re-seeded task; stdout was:\n{}",
+        stdout_of(&control)
+    );
+}
+
+#[test]
+fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
+    let dir = scratch("wipe-refuse");
+    let home = dir.join("sage");
+    std::fs::create_dir_all(&home).expect("create data root");
+    let key = home.join("agent.key");
+    std::fs::write(&key, KEY).expect("write agent key");
+    let seed = home.join("board.json");
+    let record = dir.join("requests.txt");
+    seed_board(&seed, &id_of(&KEY));
+
+    // A stand-in the test owns, on a port it picked, so the sentinel can name an address that
+    // KEEPS answering after the stop step.
+    let port = {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("probe a free port");
+        probe.local_addr().expect("probe addr").port()
+    };
+    let addr = format!("127.0.0.1:{port}");
+    let bin = write_stand_in(&dir.join("sage-gui"));
+    let mut stand_in_cmd = Command::new(&bin);
+    stand_in_cmd
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("REST_ADDR", &addr)
+        .env("JACK261_SEED", &seed)
+        .env("JACK261_RECORD", &record)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let stand_in = Killed(stand_in_cmd.spawn().expect("spawn stand-in node"));
+    wait_until_listening(&addr);
+
+    // The sentinel names a LIVE process whose `starttime` does NOT match. `process_matches` is
+    // false, so the stop correctly declines to signal it (#218 item 4: never SIGTERM a recycled
+    // pid) — and the recorded address still answers. That is exactly when a wipe must refuse.
+    let decoy = Killed(Command::new("sleep").arg("30").spawn().expect("spawn decoy"));
+    let sentinel = format!(
+        "{{\"pid\":{},\"starttime\":1,\"addr\":\"{}\",\"attachers\":[]}}",
+        decoy.0.id(),
+        addr
+    );
+    std::fs::write(home.join("jack-node.json"), sentinel).expect("write sentinel");
+
+    let out = run_jack(&dir, &seed, &record, &["sage", "wipe", "--yes"]);
+    assert!(
+        !out.status.success(),
+        "wipe must refuse while the recorded address still answers; stdout was:\n{}",
+        stdout_of(&out)
+    );
+    assert!(
+        stderr_of(&out).contains("still answering"),
+        "the refusal must name the live node; stderr was:\n{}",
+        stderr_of(&out)
+    );
+    assert!(seed.exists(), "a refused wipe deleted the brain's state anyway");
+    drop(stand_in);
+}
+
+/// Poll `addr` until it accepts a connection, bounded — a stand-in that never binds must fail the
+/// test rather than hang it.
+fn wait_until_listening(addr: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if std::net::TcpStream::connect(addr).is_ok() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the stand-in never listened on {addr}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

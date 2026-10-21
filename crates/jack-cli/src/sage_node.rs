@@ -607,6 +607,100 @@ pub(crate) fn stop() -> Result<String, String> {
     }
 }
 
+/// `jack sage wipe` — empty the brain under Jack's data root (§148 §5.3).
+///
+/// The contract is "the wipe command empties the brain, shown by a recall returning nothing where
+/// it previously returned something" — so this REMOVES the state the node keeps, it does not hide
+/// it behind a flag or a tombstone. Two entries are deliberately KEPT, and the result names them:
+///
+/// * `bin/` — the bundled `sage-gui` the node is started from. Deleting it would strand the
+///   install until `install.sh` ran again, which is not what emptying a brain asks for.
+/// * `agent.key` — the user's ONE signing key (#238, operator ruling). Wiping memory must not
+///   force a re-mint: a fresh identity is a new user, not a wiped brain.
+///
+/// The node is stopped FIRST, under the same start lock [`ensure`]/[`stop`] use, and the wipe
+/// **refuses** if the node is still answering on the address its own sentinel recorded — state is
+/// never deleted out from under a live node. That check uses only the recorded address: with no
+/// sentinel this function does not probe the documented fallback, because an unsentineled port may
+/// belong to a foreign brain (never health-checked; see [`node_is_jacks`]).
+///
+/// A missing data root is an empty brain, so it is a success, not an error.
+///
+/// # Errors
+///
+/// When the config home cannot be resolved, the start lock cannot be taken, the node is still
+/// answering after the stop, or an entry cannot be removed. In the last two cases the brain is
+/// left as it was as far as the failed entry is concerned — the message names the entry.
+pub(crate) fn wipe() -> Result<String, String> {
+    let Some(home) = sage_home() else {
+        return Err("no HOME/JACK_CONFIG_DIR to locate Jack's SAGE data root".into());
+    };
+    std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
+    let lock = home.join("start.lock");
+    let _held = acquire_lock(&lock)?;
+
+    // Stop first. The recorded address is captured before the sentinel is removed, so the check
+    // after the stop names exactly the port Jack started — never the fallback, which may be
+    // somebody else's brain.
+    let mut stopped = "no Jack SAGE node was running".to_string();
+    if let Some(v) = read_sentinel_json(&home) {
+        let addr = v.get("addr").and_then(serde_json::Value::as_str);
+        stop_locked(&home, &v);
+        if let Some(addr) = addr {
+            let parsed = addr.parse::<SocketAddr>().ok();
+            let still_up = parsed.is_some_and(|a| {
+                TcpStream::connect_timeout(&a, Duration::from_millis(400)).is_ok()
+            });
+            if still_up {
+                return Err(format!(
+                    "refusing to wipe: Jack's SAGE node is still answering on {addr} after the \
+                     stop; the brain was left intact"
+                ));
+            }
+        }
+        stopped = match addr {
+            Some(addr) => format!("stopped the node recorded at {addr}"),
+            None => "stopped the node".to_string(),
+        };
+    }
+
+    let mut removed = 0usize;
+    let mut preserved: Vec<String> = Vec::new();
+    let entries = std::fs::read_dir(&home)
+        .map_err(|e| format!("read {}: {e}", home.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.as_ref() == "bin" || name.as_ref() == "agent.key" {
+            preserved.push(name.into_owned());
+            continue;
+        }
+        // The start lock is HELD by this process for the whole wipe; unlinking it would hand the
+        // mutual exclusion away halfway through the removal it protects.
+        if name.as_ref() == "start.lock" {
+            continue;
+        }
+        let outcome = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        outcome.map_err(|e| format!("remove {}: {e}", path.display()))?;
+        removed += 1;
+    }
+    preserved.sort();
+    let preserved = if preserved.is_empty() {
+        "nothing else was there to keep".to_string()
+    } else {
+        format!("kept {}", preserved.join(", "))
+    };
+    Ok(format!(
+        "wiped the brain at {}: {stopped}, removed {removed} entries, {preserved}",
+        home.display()
+    ))
+}
+
 /// Stop the node recorded in `v` and remove the sentinel. Assumes the start lock is held.
 ///
 /// When THIS process spawned the node its `Child` handle is used so the exit is **reaped** (no
