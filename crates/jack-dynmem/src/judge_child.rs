@@ -407,19 +407,17 @@ mod tests {
         path
     }
 
-    /// A fake child that answers one verdict per request, echoing the request id.
+    /// A fake child that answers one verdict per request, echoing the request id. Responses go
+    /// through `/bin/echo` (an external process flushes on exit) rather than a shell builtin, whose
+    /// stdout buffer could hold a short line in a long-running loop.
     fn answering_child(dir: &Path, spawn_log: &Path) -> PathBuf {
-        child_script(
-            dir,
-            &format!(
-                r#"echo spawn >> '{spawns}'
+        let body = r#"/bin/echo spawn >> '__SPAWNS__'
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  printf '{{"jsonrpc":"2.0","id":%s,"result":{{"results":{{"pin":{{"p_yes":0.9}},"switch":{{"p_yes":0.1}}}}}}}}\n' "$id"
-done"#,
-                spawns = spawn_log.display()
-            ),
-        )
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"pin\":{\"p_yes\":0.9},\"switch\":{\"p_yes\":0.1}}}}"
+done"#
+        .replace("__SPAWNS__", &spawn_log.display().to_string());
+        child_script(dir, &body)
     }
 
     fn provision(dir: &Path, child: &Path, manifest: Option<&str>) -> JudgeProvision {
@@ -503,7 +501,7 @@ done"#,
     #[test]
     fn malformed_and_error_replies_are_fail_open() {
         let dir = temp_dir("malformed");
-        let child = child_script(&dir, "while IFS= read -r line; do echo 'not-json'; done");
+        let child = child_script(&dir, "while IFS= read -r line; do /bin/echo 'not-json'; done");
         let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
         let verdict = transport.judge(&json!({}), &checks(), None, 5_000);
         assert!(verdict.is_none());
@@ -514,7 +512,7 @@ done"#,
             &err_dir,
             r#"while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":1,"message":"no"}}\n' "$id"
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":1,\"message\":\"no\"}}"
 done"#,
         );
         let transport = LibraryTransport::new(cfg(), provision(&err_dir, &err_child, None));
@@ -574,7 +572,7 @@ done"#,
     fn a_stale_managed_model_is_removed_when_jack_has_none() {
         let dir = temp_dir("stale-model");
         std::fs::write(dir.join("managed.json"), r#"{"model":"stale","other":1}"#).unwrap();
-        let child = child_script(&dir, "while IFS= read -r line; do echo 'not-json'; done");
+        let child = child_script(&dir, "while IFS= read -r line; do /bin/echo 'not-json'; done");
         let cfg = JudgeConfig {
             model: None,
             ..cfg()
