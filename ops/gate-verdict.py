@@ -142,10 +142,19 @@ def api_get(path):
     # which is correct for every other job — they fetch code and crates and never call the API.
     # This is the first job that does, and CI_API_V4_URL's host IS $CI_SERVER_HOST, so a default
     # opener honoured that bypass, dialled the host directly, and got ECONNREFUSED on a runner
-    # with no direct egress (job 65049, pipeline 5378). `proxy_bypass_environment` is not
-    # consulted by an explicit ProxyHandler, so each route below is deterministic rather than
-    # inherited. Both are attempted: a direct route that works stays cheapest, and when neither
-    # works the error names BOTH causes instead of one.
+    # with no direct egress (job 65049, pipeline 5378).
+    #
+    # Clearing NO_PROXY is MANDATORY and it happens in the `gate-verdict` job script in
+    # `.gitlab-ci.yml`, NOT here. An explicit ProxyHandler does NOT beat the bypass: urllib's
+    # ProxyHandler.proxy_open opens with
+    #     if req.host and proxy_bypass(req.host): return None
+    # *before* it applies the proxy, so with an inherited NO_PROXY the "via proxy" route below
+    # silently degrades to the same direct dial. Do not delete that `export NO_PROXY` line.
+    #
+    # What this function adds on top of the cleared NO_PROXY is NAMEABILITY, not reachability:
+    # both routes are attempted, and when neither works the error names both causes instead of a
+    # bare ECONNREFUSED that misattributes the fault to "no route". Direct goes first because a
+    # route that works stays cheapest — do not "optimise" it to proxy-only, that drops local runs.
     proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
              or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
     routes = [("direct", urllib.request.build_opener(urllib.request.ProxyHandler({})))]

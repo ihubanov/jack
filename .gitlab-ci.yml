@@ -1444,6 +1444,12 @@ gate-verdict:
   variables:
     GIT_DEPTH: "0"
   cache: { key: "gate-verdict", paths: [] }  # no compilation — do not restore the heavy target/ cache
+  # No artifacts are consumed: the verdict reads git history and the API, nothing `build` produced.
+  # Without this a `.post` job still downloads EVERY upstream artifact by default — 92.2 s of
+  # 65049's 408 s run (22.6%), spent before it looks at anything, i.e. exposed to the next push
+  # for data this job never opens. `dependencies: []` skips the download; it does not move the
+  # job out of `.post`, so the ordering exposure is reduced, not removed.
+  dependencies: []
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
