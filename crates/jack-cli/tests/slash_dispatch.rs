@@ -1,7 +1,7 @@
 //! #171 S9 — non-interactive slash-command dispatch, graded against the observed capture.
 //!
 //! Fixture: `conformance/fixtures/core/171-slash-dispatch-noninteractive.json` (five `-p` runs of
-//! the reference). The contract under test (`docs/spec/core/slash-dispatch.md` §1.3, §3):
+//! the observed CLI). The contract under test (`docs/spec/core/slash-dispatch.md` §1.3, §3):
 //!
 //! * `-p "/name"` is a **skill lookup only** — a built-in name (`help`, `model`, `clear`, `exit`,
 //!   `quit`) is `Unknown skill: <name>`, exit 0, `num_turns: 1`, `duration_api_ms: 0`, and **no
@@ -48,7 +48,6 @@ fn run(home: &Path, args: &[&str]) -> (i32, String, String) {
         .env("JACK_CONFIG_DIR", home)
         .env("HOME", home)
         .env("JACK_BASE_URL", "http://127.0.0.1:1")
-        .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
         .env("JACK_MODEL", "slash-probe-model")
         .current_dir(home)
         .output()
@@ -139,7 +138,7 @@ fn disable_slash_commands_empties_the_registry() {
 
 #[test]
 fn a_bundled_skill_is_unknown_when_the_registry_is_emptied() {
-    // The reference's probe used a real, listed skill (`/update-config`) — Jack's equivalent is a
+    // The observed probe used a real, listed skill (`/update-config`) — Jack's equivalent is a
     // compiled-in bundled skill. `board` ships in every build (#176).
     let home = scratch("bundled");
 

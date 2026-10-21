@@ -263,7 +263,7 @@ struct Cli {
     /// The observed effect is that the **skill registry is emptied**: a name that would otherwise
     /// resolve becomes `Unknown skill: <name>` (spec `slash-dispatch.md` §1.4). Jack also disables
     /// its own built-ins — a design choice inferred from the flag's plain reading, declared
-    /// non-coverage against the reference (§3.5).
+    /// non-coverage against the observed CLI (§3.5).
     #[arg(long = "disable-slash-commands", action = ArgAction::SetTrue)]
     disable_slash_commands: bool,
 

@@ -805,7 +805,7 @@ pub async fn run_interactive(
     // #171 S9: the skills half of the interactive resolver (`built-ins ∪ skills`, spec
     // `core/slash-dispatch.md` §1.1/§3.1). An EMPTY list when `--disable-slash-commands` is set: the
     // flag empties the registry, and Jack disables its own built-ins with it (§1.4/§3.5 — a design
-    // choice, declared non-coverage against the reference).
+    // choice, declared non-coverage against the observed CLI).
     let slash_skills: Vec<String> = if disable_slash_commands {
         Vec::new()
     } else {

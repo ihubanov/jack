@@ -3552,7 +3552,7 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
 
 /// GATE 46 (#171) — `/exit` is the OBSERVED command name and it ENDS the session.
 ///
-/// Spec `core/slash-dispatch.md` §2.4: the reference's command is `/exit` (displayed `(quit)`), and
+/// Spec `core/slash-dispatch.md` §2.4: the observed CLI's command is `/exit` (displayed `(quit)`), and
 /// the architect ruled Jack accepts `/quit` as an alias. Gate 20 pins the alias; this pins the
 /// exact name. A local dispatch, not a farewell the model could role-play (#213).
 #[test]
@@ -3581,7 +3581,7 @@ fn gate46_exit_ends_the_session() {
 /// too, so a built-in resolves as an unknown name — locally, never at the provider.
 ///
 /// Spec §1.4/§3.5: the skill half is observed; disabling built-ins is Jack's design choice
-/// (inferred from the flag's name), declared non-coverage against the reference. This gate pins
+/// (inferred from the flag's name), declared non-coverage against the observed CLI. This gate pins
 /// Jack's own half: with the flag, `/help` must NOT open the help panel, must answer
 /// `Unknown skill: help`, and must send no request (#213's rule).
 #[test]

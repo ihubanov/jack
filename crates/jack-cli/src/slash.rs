@@ -11,7 +11,7 @@
 //!   model-bound, not a command lookup (§1.2, §3.3).
 //! * `--disable-slash-commands` empties the **skill registry**, so a name that would otherwise
 //!   resolve becomes `Unknown skill: <name>` (§1.4). Jack's built-ins are disabled too, by design
-//!   (spec §3.5) — that half is declared non-coverage against the reference, not parity.
+//!   (spec §3.5) — that half is declared non-coverage against the observed CLI, not parity.
 //!
 //! The interactive surface resolves a **superset** (built-ins ∪ skills, §1.1/§3.1). Its built-in
 //! table lives next to the loop that can act on it (`interactive.rs`); this module supplies the
