@@ -54,8 +54,9 @@ use std::time::{Duration, Instant};
 ///   while B joins);
 /// * accepts a write-shaped `POST` and stores its content under the submitting id (the current wire
 ///   never sends one — see the module docs);
-/// * appends every `X-Agent-Id` it saw to `JACK260_RECORD` (and the bound address to
-///   `JACK260_ADDR` for the negative control).
+/// * appends one line per HTTP request — `METHOD PATH X-Agent-Id` — to `JACK260_RECORD`; a bare
+///   liveness connection with no request line is not a request and is not recorded (the bound
+///   address goes to `JACK260_ADDR` for the negative control).
 const STAND_IN_NODE: &str = r#"#!/usr/bin/env python3
 import json, os, socket, threading, time
 
@@ -92,7 +93,14 @@ def handle(c):
             req += chunk
         head, _, body = req.partition(b"\r\n\r\n")
         lines = head.split(b"\r\n")
-        method = lines[0].decode("latin-1").split(" ")[0] if lines else ""
+        request_line = lines[0].decode("latin-1").split(" ") if lines else []
+        # A bare TCP liveness probe (`addr_answers` in sage_node.rs opens a socket and drops it)
+        # carries NO request line. It is not an HTTP request and must not be recorded: logging the
+        # connection as an id-less request made the shared-identity assertion read `<none>` on
+        # correct product behaviour.
+        if len(request_line) < 2 or not request_line[0]:
+            return
+        method, path = request_line[0], request_line[1]
         headers = {}
         for line in lines[1:]:
             if b":" in line:
@@ -101,7 +109,7 @@ def handle(c):
         agent = headers.get("x-agent-id", "")
         if record_path:
             with open(record_path, "a") as f:
-                f.write((agent or "<none>") + "\n")
+                f.write("%s %s %s\n" % (method, path, agent or "<none>"))
         if method == "GET":
             wait_release()
             tasks = list(created.get(agent, []))
@@ -287,9 +295,19 @@ fn key_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn recorded_ids(path: &Path) -> Vec<String> {
+/// One recorded HTTP request: `(method, path, agent id)`. A liveness connection with no request
+/// line is never written by the stand-in, so every row here is a real request.
+fn recorded_requests(path: &Path) -> Vec<(String, String, String)> {
     let raw = std::fs::read_to_string(path).unwrap_or_default();
-    raw.lines().map(str::to_string).collect()
+    raw.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, ' ');
+            let method = parts.next()?.to_string();
+            let path = parts.next()?.to_string();
+            let agent = parts.next().unwrap_or("<none>").to_string();
+            Some((method, path, agent))
+        })
+        .collect()
 }
 
 fn response_body(response: &str) -> String {
@@ -491,12 +509,24 @@ fn later_session_joins_the_same_identity_and_board_without_setup_rerun() {
         "no second key may appear"
     );
 
-    // Both requests signed as the SAME agent id — one key per user (#238).
-    let ids = recorded_ids(&io.record);
-    assert!(ids.len() >= 2, "one board read per session; saw:\n{ids:?}");
+    // Both board reads signed as the SAME agent id — one key per user (#238).
+    //
+    // The stand-in records HTTP REQUESTS, not bare TCP connections: a liveness probe
+    // (`addr_answers` connects and drops the socket) carries no request line and is not a
+    // request. Counting connections is what made this assertion read `<none>` for correct
+    // behaviour — the product never sent an unsigned request.
+    let requests = recorded_requests(&io.record);
+    let board_reads: Vec<_> = requests
+        .iter()
+        .filter(|(method, path, _)| method == "GET" && path.starts_with("/v1/memory/tasks"))
+        .collect();
     assert!(
-        ids.iter().all(|seen| seen == &id),
-        "both sessions must send the ONE shared X-Agent-Id; saw:\n{ids:?}"
+        board_reads.len() >= 2,
+        "one board read per session; saw:\n{requests:?}"
+    );
+    assert!(
+        requests.iter().all(|(_, _, seen)| seen == &id),
+        "both sessions must send the ONE shared X-Agent-Id; saw:\n{requests:?}"
     );
 
     // The node was torn down by the LAST attacher, not by B leaving.
