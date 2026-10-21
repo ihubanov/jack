@@ -1450,6 +1450,16 @@ gate-verdict:
   # for data this job never opens. `dependencies: []` skips the download; it does not move the
   # job out of `.post`, so the ordering exposure is reduced, not removed.
   dependencies: []
+  # NOT interruptible (#156/#154 — the same class as `surface-coverage-gate` and
+  # `vendor-voice-gate`): this job's product IS the verdict, and a canceled gate-verdict is
+  # indistinguishable from one that never ran. The two gates it reads are already
+  # `interruptible: false` precisely so their evidence survives a supersede; cancelling the
+  # recorder threw that evidence away one step later. Measured: job 64854 terminal `canceled`
+  # with `started_at=null` (p5373, main 089d851f) — cancelled before any `created → running`
+  # transition, so no later read can tell it from a job that was never dispatched. Costs one
+  # non-cancellable run per main push, ~250 s once `dependencies: []` above removes the 92 s
+  # download; that is the run we were already paying for.
+  interruptible: false
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
