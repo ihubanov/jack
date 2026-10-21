@@ -51,7 +51,8 @@ past the verdict.
 ## API
 
 Out of band (the default): /tmp/jack-fleet/glapi, `glapi` on PATH, or $GATE_VERDICT_API_CMD.
-In CI: CI_API_V4_URL + CI_JOB_TOKEN (or GITLAB_TOKEN) via urllib.
+In CI: CI_API_V4_URL + GITLAB_TOKEN (preferred) or CI_JOB_TOKEN, via urllib. The job token is
+NOT sufficient: it is 403 on `/projects/:id/pipelines`, the read this gate is built on.
 
 ## Known limits (declared, not hidden)
 
@@ -105,6 +106,27 @@ def _api_cmd():
     return [found] if found else []
 
 
+def credential(environ=None):
+    """Return (header, token) for the API. An explicit API token WINS over the job token.
+
+    They are NOT interchangeable. `CI_JOB_TOKEN` authorises a narrow allowlist (repository,
+    artifacts, packages, releases) and answers **403 Forbidden** on `/projects/:id/pipelines` —
+    measured on the first run of the `gate-verdict` job (job 66443, pipeline 5436, main
+    ae8e33ed), which is the read this gate exists to perform. So the old
+    `CI_JOB_TOKEN or GITLAB_TOKEN` order was not merely a preference: in CI `CI_JOB_TOKEN` is
+    always set, which meant setting a real `GITLAB_TOKEN` changed the token but not the header
+    and still lost. When both are present, send the explicit one as PRIVATE-TOKEN.
+    """
+    env = os.environ if environ is None else environ
+    explicit = env.get("GITLAB_TOKEN")
+    if explicit:
+        return "PRIVATE-TOKEN", explicit
+    job = env.get("CI_JOB_TOKEN")
+    if job:
+        return "JOB-TOKEN", job
+    return None, None
+
+
 def api_get(path):
     """GET one API path, return parsed JSON. Raises ApiError with a named cause."""
     if _FETCH is not None:
@@ -125,11 +147,10 @@ def api_get(path):
             raise ApiError("API command returned non-JSON for %s: %s" % (path, exc))
 
     base = os.environ.get("CI_API_V4_URL", "").rstrip("/")
-    token = os.environ.get("CI_JOB_TOKEN") or os.environ.get("GITLAB_TOKEN")
+    header, token = credential()
     if not base or not token:
         raise ApiError("no API access: set GATE_VERDICT_API_CMD, or CI_API_V4_URL with "
                        "CI_JOB_TOKEN/GITLAB_TOKEN")
-    header = "JOB-TOKEN" if os.environ.get("CI_JOB_TOKEN") else "PRIVATE-TOKEN"
     import urllib.error
     import urllib.request
 
@@ -169,12 +190,19 @@ def api_get(path):
             # input. Do not retry another route — an HTTPError is an answer, not a transport fault.
             # The answer is not always GitLab's: an egress proxy can answer 403 itself. Name the
             # responder (content-type + body snippet + x-request-id) so a red run says WHICH one.
+            # AND a 403 on the JOB token is a CREDENTIAL answer, not a gate answer: name that too,
+            # or the next reader diagnoses the gate instead of the token (job 66443's first red
+            # did exactly that until the trace was read by hand).
+            hint = ""
+            if exc.code == 403 and header == "JOB-TOKEN":
+                hint = (" — this run presented CI_JOB_TOKEN, whose allowlist does not cover "
+                        "/pipelines; set GITLAB_TOKEN to a read_api project access token")
             raise ApiError("HTTP %d for %s %s (cause: %s; content-type: %s; request-id: %s; "
-                           "body: %r)"
+                           "body: %r)%s"
                            % (exc.code, path, label, exc.reason,
                               exc.headers.get("content-type", "?"),
                               exc.headers.get("x-request-id", "-"),
-                              _snippet(exc)))
+                              _snippet(exc), hint))
         except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
             failures.append("%s: %s" % (label, exc))
     raise ApiError("request for %s on %s failed via every route (%s)"
@@ -217,8 +245,7 @@ def probe():
     import urllib.error
     import urllib.request
     base = os.environ.get("CI_API_V4_URL", "").rstrip("/")
-    token = os.environ.get("CI_JOB_TOKEN") or os.environ.get("GITLAB_TOKEN")
-    header = "JOB-TOKEN" if os.environ.get("CI_JOB_TOKEN") else "PRIVATE-TOKEN"
+    header, token = credential()  # same precedence as the verdict read, or the probe lies
     proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
              or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
     print("probe: base=%s token=%s" % (base or "<unset>",
@@ -775,6 +802,24 @@ def self_test(argv):
             print("  ok:   unknown sha -> ERROR (raises), not PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+    # Credential precedence. In CI `CI_JOB_TOKEN` is ALWAYS set, so a plain `or` chain means an
+    # explicit GITLAB_TOKEN can never take effect — measured as a 403 on /projects/:id/pipelines
+    # (job 66443, pipeline 5436, main ae8e33ed). The explicit token must win, and with it the
+    # header, because the two credentials are not interchangeable.
+    cred_cases = [
+        ({}, (None, None)),
+        ({"CI_JOB_TOKEN": "jt"}, ("JOB-TOKEN", "jt")),
+        ({"GITLAB_TOKEN": "pt"}, ("PRIVATE-TOKEN", "pt")),
+        ({"CI_JOB_TOKEN": "jt", "GITLAB_TOKEN": "pt"}, ("PRIVATE-TOKEN", "pt")),
+    ]
+    for env, want in cred_cases:
+        got = credential(env)
+        if got != want:
+            print("  FAIL: credential for %s -> %r, want %r"
+                  % (sorted(env) or "no env", got, want)); fails += 1
+        else:
+            print("  ok:   credential %s -> %s" % ("+".join(sorted(env)) or "none", want[0]))
 
     if fails:
         print("SELF-TEST FAIL: %d case(s)" % fails)
