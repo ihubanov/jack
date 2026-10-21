@@ -260,7 +260,10 @@ fn sigkill_leaves_the_node_for_the_next_attacher() {
 
     // SIGKILL runs NO handler at all: the node must survive it.
     signal(first_pid, libc::SIGKILL);
-    assert!(wait_child_exit(&mut first, 5), "jack did not die on SIGKILL");
+    assert!(
+        wait_child_exit(&mut first, 5),
+        "jack did not die on SIGKILL"
+    );
 
     // Two seconds is the discriminating window: a `PR_SET_PDEATHSIG` backstop fired within
     // milliseconds, and #260 removed it because it also fired on a CLEAN exit, killing the node
@@ -293,11 +296,17 @@ fn sigkill_leaves_the_node_for_the_next_attacher() {
 
     // It exits as the LAST attacher, so now — and only now — the node goes (#218).
     signal(second_pid, libc::SIGTERM);
-    assert!(wait_child_exit(&mut second, 8), "the second jack did not exit on SIGTERM");
+    assert!(
+        wait_child_exit(&mut second, 8),
+        "the second jack did not exit on SIGTERM"
+    );
     assert!(
         wait_gone(node_pid, 5),
         "the last attacher's teardown must stop the node (pid {node_pid})"
     );
-    assert!(!sentinel(&dir).exists(), "the last attacher must also remove the sentinel");
+    assert!(
+        !sentinel(&dir).exists(),
+        "the last attacher must also remove the sentinel"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
