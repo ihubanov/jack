@@ -45,7 +45,7 @@
 //! default build (no `tui` feature needed).
 
 /// The physical keys this map can bind. Ordinary text is not a binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyCode {
     /// Return / Enter.
     Enter,
