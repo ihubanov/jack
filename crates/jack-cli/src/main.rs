@@ -46,6 +46,8 @@ mod sage_node;
 mod trust;
 // Discovered skills → the system prompt the model is sent (#187).
 mod skills;
+// Slash-command dispatch (#171, S9): the non-interactive resolver and its locally-answered results.
+mod slash;
 // Session facts — the resolved per-session values the conditional prompt sections render from
 // (P-12/14/15/16/17/18), and the ONE composer shared by the live turn and `--dump-system-prompt`.
 mod session_facts;
@@ -255,6 +257,15 @@ struct Cli {
     /// the observed uncaught-ENOENT outcome.
     #[arg(long = "debug-file", value_name = "path")]
     debug_file: Option<PathBuf>,
+
+    /// Disable all skills (#171).
+    ///
+    /// The observed effect is that the **skill registry is emptied**: a name that would otherwise
+    /// resolve becomes `Unknown skill: <name>` (spec `slash-dispatch.md` §1.4). Jack also disables
+    /// its own built-ins — a design choice inferred from the flag's plain reading, declared
+    /// non-coverage against the reference (§3.5).
+    #[arg(long = "disable-slash-commands", action = ArgAction::SetTrue)]
+    disable_slash_commands: bool,
 
     /// Model alias (`sonnet`, `opus`) or full name.
     #[arg(long, value_name = "model")]
@@ -1268,6 +1279,7 @@ async fn run(cli: Cli) -> ExitCode {
                 trust,
                 effort.as_str(),
                 &provider_name,
+                cli.disable_slash_commands,
             )
             .await;
         }
@@ -1287,6 +1299,41 @@ async fn run(cli: Cli) -> ExitCode {
             );
             return ExitCode::from(1);
         }
+    };
+
+    // #171 S9: slash-command dispatch for the NON-INTERACTIVE surface, resolved before any
+    // provider or session work. `-p` has no built-in commands — `/name` is a skill lookup only;
+    // an unresolved name is answered locally (`Unknown skill: <name>`, exit 0) and never reaches
+    // the model. A bare `/` prints the usage line, and a doubled leading slash is the literal
+    // escape. `--disable-slash-commands` empties the registry, so every name resolves as unknown.
+    let prompt = if prompt.trim_start().starts_with('/') {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let skills: Vec<String> = if cli.disable_slash_commands {
+            Vec::new()
+        } else {
+            skills::discovered(&config_home(), &cwd)
+                .skills()
+                .iter()
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        match slash::classify(&prompt, &skills) {
+            // A doubled leading slash is the escape: the returned text is the model-bound prompt.
+            slash::Dispatch::Message(text) => text,
+            // A resolved skill is passed through unchanged; its `<command-message>` expansion is
+            // #177's contract, not re-observed here (#171 declares that as non-coverage).
+            slash::Dispatch::Skill => prompt,
+            slash::Dispatch::Usage => {
+                slash::emit(slash::USAGE, &format);
+                return ExitCode::SUCCESS;
+            }
+            slash::Dispatch::Unknown(name) => {
+                slash::emit(&format!("Unknown skill: {name}"), &format);
+                return ExitCode::SUCCESS;
+            }
+        }
+    } else {
+        prompt
     };
 
     #[cfg(feature = "live-transport")]

@@ -1,0 +1,179 @@
+//! #171 S9 — non-interactive slash-command dispatch, graded against the observed capture.
+//!
+//! Fixture: `conformance/fixtures/core/171-slash-dispatch-noninteractive.json` (five `-p` runs of
+//! the reference). The contract under test (`docs/spec/core/slash-dispatch.md` §1.3, §3):
+//!
+//! * `-p "/name"` is a **skill lookup only** — a built-in name (`help`, `model`, `clear`, `exit`,
+//!   `quit`) is `Unknown skill: <name>`, exit 0, `num_turns: 1`, `duration_api_ms: 0`, and **no
+//!   model request**;
+//! * a bare `-p "/"` prints the usage line;
+//! * `--disable-slash-commands` empties the registry, so a name that WOULD resolve becomes
+//!   `Unknown skill` (§1.4).
+//!
+//! Every case is local: the dispatch runs before any provider work, so no gateway is needed. A
+//! dead base URL is set anyway, so a regression that misses the dispatch fails fast instead of
+//! reaching a real endpoint.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+const FIXTURE: &str =
+    include_str!("../../../conformance/fixtures/core/171-slash-dispatch-noninteractive.json");
+
+/// A scratch config home + cwd, TRUSTED exactly as a user records it (#188).
+fn scratch(tag: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!(
+        "jack-slash-{tag}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&home).expect("scratch home");
+    let status = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .arg("--trust-workspace")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .current_dir(&home)
+        .status()
+        .expect("run jack --trust-workspace");
+    assert!(status.success(), "recording trust must succeed");
+    home
+}
+
+/// Run `jack` in the scratch home with the dead base URL and return `(exit, stdout, stderr)`.
+fn run(home: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args(args)
+        .env("JACK_CONFIG_DIR", home)
+        .env("HOME", home)
+        .env("JACK_BASE_URL", "http://127.0.0.1:1")
+        .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
+        .env("JACK_MODEL", "slash-probe-model")
+        .current_dir(home)
+        .output()
+        .expect("run jack");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// One user-layer skill, so the registry has a name the fixture does not (a `--disable-slash-commands`
+/// contrast that cannot be an artefact of Jack's bundled set).
+fn write_probe_skill(home: &Path) {
+    let dir = home.join("skills").join("probe-skill");
+    std::fs::create_dir_all(&dir).expect("probe skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: probe-skill\ndescription: a dispatch probe\n---\n\nProbe body.\n",
+    )
+    .expect("probe skill");
+}
+
+#[test]
+fn the_observed_five_names_are_unknown_skills_with_no_model_request() {
+    let home = scratch("fixture");
+    let fixture: Value = serde_json::from_str(FIXTURE).expect("fixture JSON");
+    let cases = fixture["cases"].as_array().expect("cases array");
+    assert_eq!(cases.len(), 5, "the capture pins five runs");
+
+    for case in cases {
+        let input = case["input"].as_str().expect("input");
+        let (code, stdout, stderr) = run(&home, &["-p", input, "--output-format", "json"]);
+        let record: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|err| panic!("{input}: stdout is not one JSON result ({err}): {stdout:?} / {stderr:?}"));
+
+        let expected_exit = case["exit"].as_i64().expect("fixture exit") as i32;
+        assert_eq!(code, expected_exit, "{input}: exit (stderr={stderr:?})");
+        for field in ["type", "subtype", "is_error", "num_turns", "duration_api_ms", "result"] {
+            assert_eq!(record[field], case[field], "{input}: field {field}");
+        }
+    }
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn a_bare_slash_prints_the_usage_line_and_runs_nothing() {
+    let home = scratch("usage");
+    let (code, stdout, stderr) = run(&home, &["-p", "/"]);
+    assert_eq!(code, 0, "stderr={stderr:?}");
+    assert_eq!(
+        stdout, "Commands are in the form `/command [args]`\n",
+        "the bare-`/` line is the observed one (§1.3)"
+    );
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn disable_slash_commands_empties_the_registry() {
+    let home = scratch("flag");
+    write_probe_skill(&home);
+
+    // A real, discovered skill resolves — the run then needs a provider, so assert only that the
+    // dispatcher did NOT answer `Unknown skill`. (The dead base URL makes the failure fast.)
+    let (_, stdout, stderr) = run(&home, &["-p", "/probe-skill", "--output-format", "json"]);
+    assert!(
+        !stdout.contains("Unknown skill: probe-skill"),
+        "a discovered skill must resolve without the flag: stdout={stdout:?} stderr={stderr:?}"
+    );
+
+    // ... and the observed flag turns the SAME name into an unknown skill, exit 0.
+    let (code, stdout, stderr) = run(
+        &home,
+        &[
+            "--disable-slash-commands",
+            "-p",
+            "/probe-skill",
+            "--output-format",
+            "json",
+        ],
+    );
+    assert_eq!(code, 0, "the flag run is answered locally (stderr={stderr:?})");
+    let record: Value = serde_json::from_str(stdout.trim()).expect("one JSON result");
+    assert_eq!(record["result"], "Unknown skill: probe-skill");
+    assert_eq!(record["num_turns"], 1);
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn a_bundled_skill_is_unknown_when_the_registry_is_emptied() {
+    // The reference's probe used a real, listed skill (`/update-config`) — Jack's equivalent is a
+    // compiled-in bundled skill. `board` ships in every build (#176).
+    let home = scratch("bundled");
+
+    let (_, stdout, _) = run(&home, &["-p", "/board", "--output-format", "json"]);
+    assert!(
+        !stdout.contains("Unknown skill: board"),
+        "a bundled skill must resolve without the flag: {stdout:?}"
+    );
+
+    let (code, stdout, _) = run(
+        &home,
+        &[
+            "--disable-slash-commands",
+            "-p",
+            "/board",
+            "--output-format",
+            "json",
+        ],
+    );
+    assert_eq!(code, 0);
+    let record: Value = serde_json::from_str(stdout.trim()).expect("one JSON result");
+    assert_eq!(record["result"], "Unknown skill: board");
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn a_doubled_slash_is_model_bound_and_not_a_lookup() {
+    let home = scratch("escape");
+    // `/probe-skill` would resolve, but `//probe-skill` is the literal escape: it must NOT be
+    // answered with `Unknown skill`, and it must not be answered as the skill either.
+    let (_, stdout, _) = run(&home, &["-p", "//probe-skill", "--output-format", "json"]);
+    assert!(
+        !stdout.contains("Unknown skill"),
+        "a doubled slash is model-bound, not a lookup (§1.2): {stdout:?}"
+    );
+    std::fs::remove_dir_all(&home).ok();
+}

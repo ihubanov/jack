@@ -81,7 +81,7 @@ records what the help text states about each flag.
 | `--no-guardrails` | — | Bypass all permission checks | implemented | `main.rs:515` (Jack's own flag, #143) |
 | `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering | implemented | `main.rs:239` (#165) |
 | `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) | implemented | `main.rs:245` (#165) |
-| `--disable-slash-commands` | — | Disable all skills | gap | no parser field; declared `core-planned` — `surface-gaps.txt:33` (#155) |
+| `--disable-slash-commands` | — | Disable all skills | implemented | `main.rs:264` (#171) — empties the skill registry (`slash-dispatch.md` §1.4); built-ins disabled too as a Jack design choice (§3.5) |
 | `--disallowedTools`, `--disallowed-tools` | `<tools...>` | Comma/space-separated list of tool names to deny | implemented | `main.rs:280` (kebab long + visible camelCase alias, #164) |
 | `--effort` | `<level>` | Effort level (low, medium, high, max) | implemented | `main.rs:320` (#167) |
 | `--fallback-model` | `<model>` | Auto fallback model when default is overloaded (only with `--print`) | implemented | `main.rs` parser field, carried to the turn (#167) — an OVERLOADED primary call (`529`/`503`) is retried once against this model; the name is NOT validated (observed) |

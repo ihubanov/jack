@@ -3549,3 +3549,71 @@ fn gate44_entering_bypass_requires_a_one_time_confirmation() {
     );
     sess.quit();
 }
+
+/// GATE 46 (#171) — `/exit` is the OBSERVED command name and it ENDS the session.
+///
+/// Spec `core/slash-dispatch.md` §2.4: the reference's command is `/exit` (displayed `(quit)`), and
+/// the architect ruled Jack accepts `/quit` as an alias. Gate 20 pins the alias; this pins the
+/// exact name. A local dispatch, not a farewell the model could role-play (#213).
+#[test]
+fn gate46_exit_ends_the_session() {
+    let _serial = pty_lock();
+    let (base, _hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
+    let sess = Session::start(&base, &temp_home());
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"/exit" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    assert!(
+        sess.wait_exit(8),
+        "`/exit` did not end the session — the observed command name must dispatch locally (#171):\n{}",
+        sess.grid_text()
+    );
+}
+
+/// GATE 47 (#171) — `--disable-slash-commands` empties the registry for the INTERACTIVE surface
+/// too, so a built-in resolves as an unknown name — locally, never at the provider.
+///
+/// Spec §1.4/§3.5: the skill half is observed; disabling built-ins is Jack's design choice
+/// (inferred from the flag's name), declared non-coverage against the reference. This gate pins
+/// Jack's own half: with the flag, `/help` must NOT open the help panel, must answer
+/// `Unknown skill: help`, and must send no request (#213's rule).
+#[test]
+fn gate47_disable_slash_commands_refuses_interactive_builtins() {
+    let _serial = pty_lock();
+    let (base, hits) = serve_bodies_counted(Some(text_turn_body("SHOULD_NOT_RUN")), None);
+    let sess = Session::start_with(&base, &temp_home(), &["--disable-slash-commands"]);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    for b in b"/help" {
+        sess.send(&[*b]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    sess.send(b"\r"); // submit
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Unknown skill: help")),
+        "the emptied registry did not answer `Unknown skill: help` (#171):\n{}",
+        sess.grid_text()
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        *hits.lock().unwrap(),
+        0,
+        "a disabled built-in reached the PROVIDER — the model would role-play it (#213)"
+    );
+    assert!(
+        !sess.grid_text().contains("SHOULD_NOT_RUN"),
+        "the model ran for a disabled built-in (#171):\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
