@@ -245,8 +245,8 @@ pub fn result_rows(tool: Option<&str>, outcome: &ToolOutcome) -> Vec<ToolRow> {
 #[must_use]
 pub fn headless_summary(tool: Option<&str>, outcome: &ToolOutcome) -> String {
     match outcome {
-        ToolOutcome::Error { message } => return format!("error: {message}"),
-        ToolOutcome::Denied { reason } => return format!("denied: {reason}"),
+        ToolOutcome::Error { message } => format!("error: {message}"),
+        ToolOutcome::Denied { reason } => format!("denied: {reason}"),
         ToolOutcome::Ok { content, data } => match ToolKind::from_name(tool) {
             ToolKind::Grep
             | ToolKind::Glob
@@ -828,7 +828,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.text.contains("read 2 of 5 lines")));
     }
 
-    /// Edit renders a diff, Write a create summary — both skip the reference-free plain sentence.
+    /// Edit renders a diff, Write a create summary — both skip the tool's plain summary sentence.
     #[test]
     fn edit_renders_a_diff_and_write_a_summary() {
         let edit = result_rows(
