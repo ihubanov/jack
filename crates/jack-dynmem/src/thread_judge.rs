@@ -369,13 +369,30 @@ impl Drop for LiveTransport {
 #[cfg(feature = "live-transport")]
 #[must_use]
 pub fn live_thread_judge(cfg: JudgeConfig) -> HttpThreadJudge {
+    live_thread_judge_with(cfg, crate::judge_child::JudgeProvision::from_env())
+}
+
+/// [`live_thread_judge`] with the child provision supplied explicitly, so the mode dispatch is
+/// testable without reading the process environment.
+///
+/// **Run this off the session's async runtime** for the HTTP arm (its transport `block_on`s a
+/// private runtime).
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn live_thread_judge_with(
+    cfg: JudgeConfig,
+    provision: crate::judge_child::JudgeProvision,
+) -> HttpThreadJudge {
     // #224: the mode selects the transport. `Library` is the warm in-process judge child over
-    // stdio; its entry point and **managed config file** come from provisioning, which Jack does
-    // NOT do as a network side-door (docs/provenance/dynmem.md) — so with no child provisioned the
-    // library transport is absent, and absence is fail-open: the tier is a quiet no-op. The seam is
-    // live so the child transport can land without a second config change.
+    // stdio; its entry point and managed config file are **paths** from provisioning (Jack does
+    // NOT provision as a network side-door — #202), so with no child provisioned the library
+    // transport is absent, and absence is fail-open: the tier is a quiet no-op.
     if cfg.mode == crate::judge::JudgeMode::Library {
-        return HttpThreadJudge::new(NoTransport);
+        if !provision.is_available() {
+            return HttpThreadJudge::new(NoTransport);
+        }
+        let library = crate::judge_child::LibraryTransport::new(cfg, provision);
+        return HttpThreadJudge::new(library);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -394,6 +411,17 @@ pub fn live_thread_judge(_cfg: JudgeConfig) -> HttpThreadJudge {
     HttpThreadJudge::new(NoTransport)
 }
 
+/// Without the `live-transport` feature the live judge is **absent**, whatever the provision says:
+/// absence is fail-open (`None` on every check).
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub fn live_thread_judge_with(
+    _cfg: JudgeConfig,
+    _provision: crate::judge_child::JudgeProvision,
+) -> HttpThreadJudge {
+    HttpThreadJudge::new(NoTransport)
+}
+
 /// The **live** judge transport for the report-back gate (#223): the same mode→transport policy as
 /// [`live_thread_judge`], but returned as the raw [`JudgeTransport`] the gate drives directly — its
 /// question is a one-off content read ([`did_report_back`]), not an objective judgement, so it does
@@ -407,8 +435,23 @@ pub fn live_thread_judge(_cfg: JudgeConfig) -> HttpThreadJudge {
 #[cfg(feature = "live-transport")]
 #[must_use]
 pub fn live_judge_transport(cfg: JudgeConfig) -> Box<dyn JudgeTransport> {
+    live_judge_transport_with(cfg, crate::judge_child::JudgeProvision::from_env())
+}
+
+/// [`live_judge_transport`] with the child provision supplied explicitly, so the mode dispatch is
+/// testable without reading the process environment.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn live_judge_transport_with(
+    cfg: JudgeConfig,
+    provision: crate::judge_child::JudgeProvision,
+) -> Box<dyn JudgeTransport> {
     if cfg.mode == crate::judge::JudgeMode::Library {
-        return Box::new(NoTransport);
+        if !provision.is_available() {
+            return Box::new(NoTransport);
+        }
+        let library = crate::judge_child::LibraryTransport::new(cfg, provision);
+        return Box::new(library);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -422,6 +465,17 @@ pub fn live_judge_transport(cfg: JudgeConfig) -> Box<dyn JudgeTransport> {
 #[cfg(not(feature = "live-transport"))]
 #[must_use]
 pub fn live_judge_transport(_cfg: JudgeConfig) -> Box<dyn JudgeTransport> {
+    Box::new(NoTransport)
+}
+
+/// Without the `live-transport` feature the gate's judge is **absent**, whatever the provision
+/// says: absence is fail-open (`None`), so the gate never fires.
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub fn live_judge_transport_with(
+    _cfg: JudgeConfig,
+    _provision: crate::judge_child::JudgeProvision,
+) -> Box<dyn JudgeTransport> {
     Box::new(NoTransport)
 }
 
@@ -602,7 +656,9 @@ mod tests {
 
     /// #224: selecting the library mode on a build with no provisioned judge child must be
     /// **fail-open** — the transport is absent, the tier is a quiet no-op, the turn is never an
-    /// error. (The library child itself is not provisioned by a network side-door.)
+    /// error. The provision is supplied explicitly so process env (`JACK_JUDGE_CHILD`) cannot make
+    /// this assertion depend on the machine. (The library child itself is not provisioned by a
+    /// network side-door.)
     #[cfg(feature = "live-transport")]
     #[test]
     fn library_mode_without_a_provisioned_child_is_fail_open() {
@@ -612,7 +668,7 @@ mod tests {
             api_key: None,
             mode: crate::judge::JudgeMode::Library,
         };
-        let j = live_thread_judge(cfg);
+        let j = live_thread_judge_with(cfg, crate::judge_child::JudgeProvision::default());
         let mut st = ThreadState::new(true);
         assert_eq!(
             st.observe_turn("t1", "build the table", &j),

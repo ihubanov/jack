@@ -1,0 +1,605 @@
+//! The warm **in-process library judge child** (#224) — the transport behind
+//! [`JudgeMode::Library`](crate::judge::JudgeMode).
+//!
+//! One child per transport, spawned lazily on the first judgement and kept warm over stdin/stdout
+//! newline-delimited JSON-RPC. There is **no daemon and no port**: the child dies with the session
+//! (this transport's `Drop` kills it). Calls are serialized by a mutex, so there is one request in
+//! flight and a response can never be matched to the wrong call.
+//!
+//! # The managed-config-file rule (the trap #224 already paid for)
+//!
+//! The child is spawned as `<child> --config <managed-config>`, and the model is written **into
+//! that file** from [`JudgeConfig::model`], never passed through an environment variable: an
+//! env-only spawn silently falls back to a low-accuracy single-token mode, and the judge then looks
+//! like it works while being much worse. Env vars here carry **paths only**
+//! ([`jack_config::JUDGE_CHILD_KEYS`], [`jack_config::JUDGE_MANAGED_CONFIG_KEYS`],
+//! [`jack_config::JUDGE_MANIFEST_KEYS`]).
+//!
+//! # Release lock, with an offline fallback
+//!
+//! Provisioning records the child release `ref` it resolved and an offline `fallback_ref` in a
+//! manifest ([`JudgeManifest`]). [`resolve_child_ref`] is the whole reader: the exact recorded ref
+//! wins, and the fallback is used only when the recorded ref is the offline sentinel
+//! ([`OFFLINE_REF_SENTINEL`]). Jack performs no network resolution and no provisioning side-door
+//! (#202).
+//!
+//! # Fail-open
+//!
+//! Every failure — no provisioned child, an unwritable managed config, a spawn error, a write or
+//! read error, a timeout, malformed JSON, an id mismatch, or a JSON-RPC `error` — returns `None`.
+//! The call sites already run the judge off the session runtime, and both the active-thread tier
+//! and the report-back gate treat `None` as "don't act".
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::judge::{check_value, parse_yes_no_results, Effort, JudgeConfig, YesNoCheck};
+use crate::thread_judge::JudgeTransport;
+
+/// The provision manifest's marker for "the release source was unreachable at provision time"; the
+/// reader then uses [`JudgeManifest::fallback_ref`] instead.
+pub const OFFLINE_REF_SENTINEL: &str = "offline";
+
+/// The provision manifest's **release lock** (#224).
+///
+/// Provisioning resolves the latest child release into `ref`; when it could not reach the release
+/// source it records [`OFFLINE_REF_SENTINEL`] and relies on `fallback_ref` — the last known-good
+/// release installed offline. Jack reads the pair with [`resolve_child_ref`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct JudgeManifest {
+    /// The exact release resolved at provision time (`ref` on the wire; `ref` is a Rust keyword, so
+    /// the field is renamed).
+    #[serde(default, rename = "ref")]
+    pub pinned_ref: Option<String>,
+    /// The last known-good release for offline provisioning, used only when `pinned_ref` is absent
+    /// or is [`OFFLINE_REF_SENTINEL`].
+    #[serde(default)]
+    pub fallback_ref: Option<String>,
+}
+
+/// The release ref a session is locked to: the exact provisioned `ref` wins; the offline
+/// `fallback_ref` is used when the recorded ref is the sentinel or is blank. `None` means the
+/// manifest names nothing usable — not a spawn failure, just no ref to record in the managed config.
+#[must_use]
+pub fn resolve_child_ref(manifest: &JudgeManifest) -> Option<String> {
+    let usable = |candidate: Option<&String>| {
+        candidate
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty() && *value != OFFLINE_REF_SENTINEL)
+            .map(str::to_string)
+    };
+    usable(manifest.pinned_ref.as_ref()).or_else(|| usable(manifest.fallback_ref.as_ref()))
+}
+
+/// The **paths** provisioning supplies for the library child (#224). Behaviour is never here: the
+/// model and the release lock go into the managed config file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JudgeProvision {
+    /// The installed child executable ([`jack_config::JUDGE_CHILD_KEYS`]).
+    pub child: Option<PathBuf>,
+    /// The managed JSON config the child is launched with
+    /// ([`jack_config::JUDGE_MANAGED_CONFIG_KEYS`]).
+    pub managed_config: Option<PathBuf>,
+    /// The provision manifest carrying the release lock
+    /// ([`jack_config::JUDGE_MANIFEST_KEYS`]); optional.
+    pub manifest: Option<PathBuf>,
+}
+
+impl JudgeProvision {
+    /// Resolve the provision paths from the process environment. Only **paths** are read.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_getter(jack_config::env_first_set)
+    }
+
+    /// Resolve the provision paths through a caller-supplied key getter — the pure, testable core
+    /// of [`JudgeProvision::from_env`].
+    #[must_use]
+    pub fn from_getter(get: impl Fn(&[&str]) -> Option<String>) -> Self {
+        let path = |keys: &[&str]| {
+            get(keys)
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            child: path(jack_config::JUDGE_CHILD_KEYS),
+            managed_config: path(jack_config::JUDGE_MANAGED_CONFIG_KEYS),
+            manifest: path(jack_config::JUDGE_MANIFEST_KEYS),
+        }
+    }
+
+    /// Whether the two paths the child needs to launch are present. A half-provisioned pair is
+    /// treated as absent, so the library transport stays fail-open.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.child.is_some() && self.managed_config.is_some()
+    }
+}
+
+/// The managed config body: the model **only when set** (unset lets the child apply its own/session
+/// default) and the locked release ref when the manifest named one. No model name is ever invented.
+#[must_use]
+pub fn managed_config_value(model: Option<&str>, child_ref: Option<&str>) -> Value {
+    let mut body = Map::new();
+    if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
+        body.insert("model".to_string(), Value::String(model.to_string()));
+    }
+    if let Some(child_ref) = child_ref {
+        body.insert("ref".to_string(), Value::String(child_ref.to_string()));
+    }
+    Value::Object(body)
+}
+
+/// Write the managed config at `path`, preserving any other fields provisioning put there.
+///
+/// `model` is **written or removed**: `Some` sets it, `None` removes a stale value so the child's
+/// own/session default applies. `child_ref` is written when present; when absent the file's
+/// existing value is left alone, so a missing manifest never erases provisioning's lock.
+fn write_managed_config(
+    path: &Path,
+    model: Option<&str>,
+    child_ref: Option<&str>,
+) -> std::io::Result<()> {
+    let mut body = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    match model.filter(|model| !model.trim().is_empty()) {
+        Some(model) => {
+            body.insert("model".to_string(), Value::String(model.to_string()));
+        }
+        None => {
+            body.remove("model");
+        }
+    }
+    if let Some(child_ref) = child_ref {
+        body.insert("ref".to_string(), Value::String(child_ref.to_string()));
+    }
+    let bytes = serde_json::to_vec_pretty(&Value::Object(body)).map_err(std::io::Error::other)?;
+    std::fs::write(path, bytes)
+}
+
+/// The warm in-process child transport (#224): one child, spawned on the first judgement, reused for
+/// every later one, and killed when this value drops.
+pub struct LibraryTransport {
+    cfg: JudgeConfig,
+    provision: JudgeProvision,
+    child: Mutex<Option<ChildHandle>>,
+}
+
+impl LibraryTransport {
+    /// A transport over the provisioned paths. Construction is inert: the child is spawned lazily on
+    /// the first judgement, so an unused judge costs nothing.
+    #[must_use]
+    pub fn new(cfg: JudgeConfig, provision: JudgeProvision) -> Self {
+        Self {
+            cfg,
+            provision,
+            child: Mutex::new(None),
+        }
+    }
+
+    /// The locked release ref from the optional manifest. An absent or unreadable manifest is not a
+    /// failure — it simply names no ref for the managed config.
+    fn locked_ref(&self) -> Option<String> {
+        let path = self.provision.manifest.as_deref()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let manifest: JudgeManifest = serde_json::from_str(&text).ok()?;
+        resolve_child_ref(&manifest)
+    }
+
+    /// Spawn the child against the managed config file. Every failure is `None`; the caller stays
+    /// fail-open.
+    fn spawn(&self) -> Option<ChildHandle> {
+        let child_path = self.provision.child.as_deref()?;
+        let config_path = self.provision.managed_config.as_deref()?;
+        let child_ref = self.locked_ref();
+        write_managed_config(config_path, self.cfg.model.as_deref(), child_ref.as_deref()).ok()?;
+        let mut child = Command::new(child_path)
+            .arg("--config")
+            .arg(config_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let (tx, lines) = mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .name("jack-judge-child-lines".to_string())
+            .spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        if reader.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        Some(ChildHandle {
+            child,
+            stdin,
+            lines,
+            next_id: 0,
+        })
+    }
+}
+
+impl JudgeTransport for LibraryTransport {
+    fn judge(
+        &self,
+        context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        effort: Option<Effort>,
+        timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        if checks.is_empty() {
+            return Some(BTreeMap::new());
+        }
+        // A poisoned lock would mean a panic we deliberately never take; fail open rather than
+        // propagate it.
+        let mut slot = self.child.lock().ok()?;
+        if slot.is_none() {
+            *slot = self.spawn();
+        }
+        let outcome = {
+            let handle = slot.as_mut()?;
+            handle.exchange(context, checks, effort, timeout_ms)
+        };
+        match outcome {
+            Ok(verdict) => verdict,
+            // A timeout, IO error, or desync: drop the child (its `Drop` kills it) so the next call
+            // respawns from a clean protocol state.
+            Err(()) => {
+                let _ = slot.take();
+                None
+            }
+        }
+    }
+}
+
+impl Drop for LibraryTransport {
+    fn drop(&mut self) {
+        let slot = match self.child.get_mut() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = slot.take();
+    }
+}
+
+/// One warm child: the process, its stdin, and the reader thread's line channel.
+struct ChildHandle {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    next_id: u64,
+}
+
+impl ChildHandle {
+    /// One request/response exchange. `Ok(None)` is a well-correlated JSON-RPC `error` (the child is
+    /// still in sync, so it is kept); `Err(())` is a timeout, IO error, or desync (the caller drops
+    /// the child).
+    fn exchange(
+        &mut self,
+        context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        effort: Option<Effort>,
+        timeout_ms: u64,
+    ) -> Result<Option<BTreeMap<String, f64>>, ()> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let request = request_value(id, context, checks, effort);
+        let mut line = serde_json::to_string(&request).map_err(|_| ())?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|_| ())?;
+        let raw = self
+            .lines
+            .recv_timeout(Duration::from_millis(timeout_ms))
+            .map_err(|_| ())?;
+        let response: Value = serde_json::from_str(&raw).map_err(|_| ())?;
+        if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(());
+        }
+        if response.get("id").and_then(Value::as_u64) != Some(id) {
+            return Err(());
+        }
+        if response.get("error").is_some() {
+            return Ok(None);
+        }
+        let Some(result) = response.get("result") else {
+            return Err(());
+        };
+        Ok(parse_yes_no_results(result))
+    }
+}
+
+impl Drop for ChildHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One JSON-RPC request object: `{"jsonrpc":"2.0","id":<n>,"method":"judge","params":{...}}`.
+fn request_value(
+    id: u64,
+    context: &Value,
+    checks: &BTreeMap<String, YesNoCheck>,
+    effort: Option<Effort>,
+) -> Value {
+    let mut check_map = Map::new();
+    for (check_id, check) in checks {
+        check_map.insert(check_id.clone(), check_value(check));
+    }
+    let mut params = Map::new();
+    params.insert("context".to_string(), context.clone());
+    params.insert("checks".to_string(), Value::Object(check_map));
+    if let Some(effort) = effort {
+        params.insert(
+            "effort".to_string(),
+            Value::String(effort.as_str().to_string()),
+        );
+    }
+    let mut request = Map::new();
+    request.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
+    request.insert("id".to_string(), Value::from(id));
+    request.insert("method".to_string(), Value::String("judge".to_string()));
+    request.insert("params".to_string(), Value::Object(params));
+    Value::Object(request)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::judge::{JudgeMode, DEFAULT_JUDGE_URL};
+    use crate::thread::{ThreadState, ThreadUpdate};
+    use crate::thread_judge::HttpThreadJudge;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let pid = std::process::id();
+        let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jack-judge-child-{pid}-{tag}-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn child_script(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("judge-child.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    /// A fake child that answers one verdict per request, echoing the request id. Responses go
+    /// through `/bin/echo` (an external process flushes on exit) rather than a shell builtin, whose
+    /// stdout buffer could hold a short line in a long-running loop.
+    fn answering_child(dir: &Path, spawn_log: &Path) -> PathBuf {
+        let body = r#"/bin/echo spawn >> '__SPAWNS__'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"pin\":{\"p_yes\":0.9},\"switch\":{\"p_yes\":0.1}}}}"
+done"#
+            .replace("__SPAWNS__", &spawn_log.display().to_string());
+        child_script(dir, &body)
+    }
+
+    fn provision(dir: &Path, child: &Path, manifest: Option<&str>) -> JudgeProvision {
+        let manifest = manifest.map(|body| {
+            let path = dir.join("manifest.json");
+            std::fs::write(&path, body).unwrap();
+            path
+        });
+        JudgeProvision {
+            child: Some(child.to_path_buf()),
+            managed_config: Some(dir.join("managed.json")),
+            manifest,
+        }
+    }
+
+    fn cfg() -> JudgeConfig {
+        JudgeConfig {
+            url: DEFAULT_JUDGE_URL.to_string(),
+            model: Some("session-main".to_string()),
+            api_key: None,
+            mode: JudgeMode::Library,
+        }
+    }
+
+    fn checks() -> BTreeMap<String, YesNoCheck> {
+        let mut checks = BTreeMap::new();
+        checks.insert("pin".to_string(), YesNoCheck::new("pin?", "yes", "no"));
+        checks.insert(
+            "switch".to_string(),
+            YesNoCheck::new("switch?", "yes", "no"),
+        );
+        checks
+    }
+
+    #[test]
+    fn the_child_stays_warm_and_reaches_the_live_judge() {
+        let dir = temp_dir("happy");
+        let spawn_log = dir.join("spawns");
+        let child = answering_child(&dir, &spawn_log);
+        let manifest = r#"{"ref":"judge-v9.9.9","fallback_ref":"judge-offline"}"#;
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, Some(manifest)));
+
+        let context = json!({"turn": "build the table"});
+        let verdict = transport.judge(&context, &checks(), Some(Effort::High), 5_000);
+        let verdict = verdict.expect("the fake child answers");
+        assert_eq!(verdict["pin"], 0.9);
+        assert_eq!(verdict["switch"], 0.1);
+        // A second call reuses the warm child: one spawn, not two.
+        let again = transport.judge(&json!({"turn": "again"}), &checks(), None, 5_000);
+        assert!(again.is_some());
+        let spawns = std::fs::read_to_string(&spawn_log).unwrap();
+        assert_eq!(
+            spawns.lines().count(),
+            1,
+            "one child per transport, kept warm"
+        );
+
+        // The managed config carries the session's model and the provisioned ref — never env-only.
+        let managed = std::fs::read_to_string(dir.join("managed.json")).unwrap();
+        let managed: Value = serde_json::from_str(&managed).unwrap();
+        assert_eq!(managed["model"], "session-main");
+        assert_eq!(managed["ref"], "judge-v9.9.9");
+
+        // The same transport answers the tier's own checks through the live judge.
+        let judge = HttpThreadJudge::new(transport);
+        let mut state = ThreadState::new(true);
+        let update = state.observe_turn("t1", "build the table", &judge);
+        assert!(matches!(update, ThreadUpdate::Pinned { .. }), "{update:?}");
+        assert_eq!(state.pins().len(), 1);
+
+        drop(judge);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_timeout_is_fail_open_and_drops_the_child() {
+        let dir = temp_dir("timeout");
+        let child = child_script(&dir, "while IFS= read -r line; do sleep 2; done");
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        let started = std::time::Instant::now();
+        let verdict = transport.judge(&json!({}), &checks(), None, 100);
+        assert!(verdict.is_none());
+        assert!(started.elapsed() < Duration::from_millis(1_500));
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_and_error_replies_are_fail_open() {
+        let dir = temp_dir("malformed");
+        let child = child_script(
+            &dir,
+            "while IFS= read -r line; do /bin/echo 'not-json'; done",
+        );
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        let verdict = transport.judge(&json!({}), &checks(), None, 5_000);
+        assert!(verdict.is_none());
+        drop(transport);
+
+        let err_dir = temp_dir("error");
+        let err_child = child_script(
+            &err_dir,
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":1,\"message\":\"no\"}}"
+done"#,
+        );
+        let transport = LibraryTransport::new(cfg(), provision(&err_dir, &err_child, None));
+        let verdict = transport.judge(&json!({}), &checks(), None, 5_000);
+        assert!(verdict.is_none());
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&err_dir);
+    }
+
+    #[test]
+    fn a_missing_provision_is_fail_open() {
+        let transport = LibraryTransport::new(cfg(), JudgeProvision::default());
+        let verdict = transport.judge(&json!({}), &checks(), None, 1_000);
+        assert!(verdict.is_none());
+        // A half-provisioned pair is absent too, not a spawn attempt.
+        let half = JudgeProvision {
+            child: Some(PathBuf::from("/nonexistent/judge")),
+            ..JudgeProvision::default()
+        };
+        assert!(!half.is_available());
+        let transport = LibraryTransport::new(cfg(), half);
+        let verdict = transport.judge(&json!({}), &checks(), None, 1_000);
+        assert!(verdict.is_none());
+    }
+
+    #[test]
+    fn the_release_lock_prefers_the_exact_ref_and_falls_back_offline() {
+        let manifest = |pinned: Option<&str>, fallback: Option<&str>| JudgeManifest {
+            pinned_ref: pinned.map(str::to_string),
+            fallback_ref: fallback.map(str::to_string),
+        };
+        let exact = resolve_child_ref(&manifest(Some("v2"), Some("v1")));
+        assert_eq!(exact.as_deref(), Some("v2"));
+        let offline = resolve_child_ref(&manifest(Some(OFFLINE_REF_SENTINEL), Some("v1")));
+        assert_eq!(offline.as_deref(), Some("v1"));
+        let absent = resolve_child_ref(&manifest(None, Some("v1")));
+        assert_eq!(absent.as_deref(), Some("v1"));
+        let blank = resolve_child_ref(&manifest(Some("  "), Some("v1")));
+        assert_eq!(blank.as_deref(), Some("v1"));
+        let none = resolve_child_ref(&manifest(Some(OFFLINE_REF_SENTINEL), None));
+        assert_eq!(none, None);
+        assert_eq!(resolve_child_ref(&manifest(None, None)), None);
+    }
+
+    #[test]
+    fn the_managed_config_never_hardcodes_a_model() {
+        let body = managed_config_value(None, Some("v1"));
+        assert!(
+            body.get("model").is_none(),
+            "no model name is invented: {body}"
+        );
+        assert_eq!(body["ref"], "v1");
+        let body = managed_config_value(Some("session-main"), None);
+        assert_eq!(body["model"], "session-main");
+        assert!(body.get("ref").is_none());
+    }
+
+    #[test]
+    fn a_stale_managed_model_is_removed_when_jack_has_none() {
+        let dir = temp_dir("stale-model");
+        std::fs::write(dir.join("managed.json"), r#"{"model":"stale","other":1}"#).unwrap();
+        let child = child_script(
+            &dir,
+            "while IFS= read -r line; do /bin/echo 'not-json'; done",
+        );
+        let cfg = JudgeConfig {
+            model: None,
+            ..cfg()
+        };
+        let transport = LibraryTransport::new(cfg, provision(&dir, &child, None));
+        let verdict = transport.judge(&json!({}), &checks(), None, 2_000);
+        assert!(verdict.is_none());
+        let managed = std::fs::read_to_string(dir.join("managed.json")).unwrap();
+        let managed: Value = serde_json::from_str(&managed).unwrap();
+        assert!(
+            managed.get("model").is_none(),
+            "child default applies: {managed}"
+        );
+        assert_eq!(managed["other"], 1, "provisioning's other fields survive");
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

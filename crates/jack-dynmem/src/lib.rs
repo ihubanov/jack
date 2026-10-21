@@ -56,6 +56,7 @@ pub mod embed;
 pub mod groups;
 pub mod hybrid;
 pub mod judge;
+pub mod judge_child;
 pub mod thread;
 pub mod thread_judge;
 pub mod vector;
@@ -76,6 +77,10 @@ pub use judge::{
     parse_yes_no_results, Effort, JudgeConfig, JudgeMode, YesNoCheck, DEFAULT_JUDGE_TIMEOUT_MS,
     DEFAULT_JUDGE_URL, UNSURE_HIGH, UNSURE_LOW,
 };
+pub use judge_child::{
+    managed_config_value, resolve_child_ref, JudgeManifest, JudgeProvision, LibraryTransport,
+    OFFLINE_REF_SENTINEL,
+};
 pub use thread::{
     done_ledger, falsy, format_resolved, groups_enabled, groups_enabled_from, inject_heads_first,
     inject_pins_first, log_pins, rank_pins, standing_ledger, thread_enabled, thread_enabled_from,
@@ -84,11 +89,11 @@ pub use thread::{
     THREAD_PIN_HEADER,
 };
 pub use thread_judge::{
-    did_report_back, head_check, live_judge_transport, live_thread_judge, objective_from_verdict,
-    pin_check, report_back_check, report_back_from_verdict, reportback_enabled,
-    reportback_enabled_from, retire_check, retired_from_verdicts, switch_check, topic_key,
-    HttpThreadJudge, JudgeTransport, NoTransport, JUDGE_BAR, PIN_TIMEOUT_MS,
-    REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
+    did_report_back, head_check, live_judge_transport, live_judge_transport_with,
+    live_thread_judge, live_thread_judge_with, objective_from_verdict, pin_check,
+    report_back_check, report_back_from_verdict, reportback_enabled, reportback_enabled_from,
+    retire_check, retired_from_verdicts, switch_check, topic_key, HttpThreadJudge, JudgeTransport,
+    NoTransport, JUDGE_BAR, PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
 };
 pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
 pub use virtualize::{
