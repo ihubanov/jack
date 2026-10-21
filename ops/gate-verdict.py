@@ -51,8 +51,10 @@ past the verdict.
 ## API
 
 Out of band (the default): /tmp/jack-fleet/glapi, `glapi` on PATH, or $GATE_VERDICT_API_CMD.
-In CI: CI_API_V4_URL + GITLAB_TOKEN (preferred) or CI_JOB_TOKEN, via urllib. The job token is
-NOT sufficient: it is 403 on `/projects/:id/pipelines`, the read this gate is built on.
+In CI: CI_API_V4_URL + GITLAB_TOKEN (preferred) or CI_JOB_TOKEN, via urllib — under an explicit
+User-Agent, because the Cloudflare edge in front of this GitLab answers urllib's DEFAULT UA with
+403 "error code: 1010" before auth runs. GITLAB_TOKEN is preferred because `/projects/:id/pipelines`
+is outside CI_JOB_TOKEN's allowlist.
 
 ## Known limits (declared, not hidden)
 
@@ -74,6 +76,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+# The edge in front of this GitLab is Cloudflare and it BANS urllib's default User-Agent:
+# `Python-urllib/3.x` gets 403 text/plain "error code: 1010", while curl — and urllib carrying any
+# explicit UA — gets GitLab's 401 application/json. Measured 2026-10-21 (and known in this repo
+# since 2026-09-30: `ops/jack_ops.py` shells out to curl for exactly this reason). Because the
+# ban is emitted BEFORE auth, no token change can fix it: the gate's --probe sends NO token on
+# /version and got the same 1010 (job 68355, main 026264fb). One identity for every route.
+UA = "jack-gate-verdict/1.0 (CI)"
 
 PROJECT_DEFAULT = os.environ.get("CI_PROJECT_ID", "13")
 REF_DEFAULT = os.environ.get("CI_DEFAULT_BRANCH", "main")
@@ -109,13 +119,14 @@ def _api_cmd():
 def credential(environ=None):
     """Return (header, token) for the API. An explicit API token WINS over the job token.
 
-    They are NOT interchangeable. `CI_JOB_TOKEN` authorises a narrow allowlist (repository,
-    artifacts, packages, releases) and answers **403 Forbidden** on `/projects/:id/pipelines` —
-    measured on the first run of the `gate-verdict` job (job 66443, pipeline 5436, main
-    ae8e33ed), which is the read this gate exists to perform. So the old
-    `CI_JOB_TOKEN or GITLAB_TOKEN` order was not merely a preference: in CI `CI_JOB_TOKEN` is
-    always set, which meant setting a real `GITLAB_TOKEN` changed the token but not the header
-    and still lost. When both are present, send the explicit one as PRIVATE-TOKEN.
+    The two are NOT interchangeable: `/projects/:id/pipelines` — the read this gate is built on —
+    is outside `CI_JOB_TOKEN`'s allowlist (repository, artifacts, packages, releases). The first
+    run (job 66443, pipeline 5436, main ae8e33ed) failed there with 403, which was read as that
+    allowlist; the cause is now known to have been the edge User-Agent ban instead (see UA above),
+    so the allowlist claim stands on GitLab's documented scope, not on that measurement. The
+    precedence is kept regardless: in CI `CI_JOB_TOKEN` is always set, so the old
+    `CI_JOB_TOKEN or GITLAB_TOKEN` order meant setting a real `GITLAB_TOKEN` changed the token but
+    not the header and still lost. When both are present, send the explicit one as PRIVATE-TOKEN.
     """
     env = os.environ if environ is None else environ
     explicit = env.get("GITLAB_TOKEN")
@@ -125,6 +136,19 @@ def credential(environ=None):
     if job:
         return "JOB-TOKEN", job
     return None, None
+
+
+def request(url, extra=None):
+    """Build every outbound Request here, so ONE client identity reaches the edge.
+
+    Both the verdict read and the `--probe` routes go through this: a UA set only on the pipelines
+    call would leave `--probe` reporting a 1010-class red that no longer names the real client.
+    """
+    import urllib.request
+    headers = {"User-Agent": UA}
+    if extra:
+        headers.update(extra)
+    return urllib.request.Request(url, headers=headers)
 
 
 def api_get(path):
@@ -152,9 +176,8 @@ def api_get(path):
         raise ApiError("no API access: set GATE_VERDICT_API_CMD, or CI_API_V4_URL with "
                        "CI_JOB_TOKEN/GITLAB_TOKEN")
     import urllib.error
-    import urllib.request
 
-    req = urllib.request.Request(base + path, headers={header: token})
+    req = request(base + path, {header: token})
     host = base.split("://", 1)[-1].split("/", 1)[0]
 
     # Route EXPLICITLY: the environment's NO_PROXY is wrong for this job, and by inheritance it
@@ -241,15 +264,15 @@ def probe():
       1. /version with NO token — GitLab answers 401 JSON; an egress proxy answers its own page.
       2. the pipelines list WITH the configured token — the read the verdict actually needs.
     Each is tried on every route. Output is read-only and carries no secrets (host:port only,
-    token never printed)."""
+    token never printed; the UA is printed because it is itself a discriminator — a default
+    `Python-urllib` UA draws 403 "error code: 1010" from the edge before auth)."""
     import urllib.error
-    import urllib.request
     base = os.environ.get("CI_API_V4_URL", "").rstrip("/")
     header, token = credential()  # same precedence as the verdict read, or the probe lies
     proxy = (os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
              or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy"))
-    print("probe: base=%s token=%s" % (base or "<unset>",
-                                       "present" if token else "ABSENT"))
+    print("probe: base=%s token=%s ua=%s" % (base or "<unset>",
+                                             "present" if token else "ABSENT", UA))
     if not base:
         print("probe: no CI_API_V4_URL — nothing to probe")
         return 0
@@ -262,7 +285,7 @@ def probe():
     for path, tok in cases:
         headers = {header: tok} if tok else {}
         for label, opener in _routes(proxy):
-            req = urllib.request.Request(base + path, headers=headers)
+            req = request(base + path, headers)
             try:
                 with opener.open(req, timeout=30) as resp:
                     print("probe: %-14s %-22s -> %d (content-type: %s)"
@@ -804,9 +827,10 @@ def self_test(argv):
         shutil.rmtree(tmp, ignore_errors=True)
 
     # Credential precedence. In CI `CI_JOB_TOKEN` is ALWAYS set, so a plain `or` chain means an
-    # explicit GITLAB_TOKEN can never take effect — measured as a 403 on /projects/:id/pipelines
-    # (job 66443, pipeline 5436, main ae8e33ed). The explicit token must win, and with it the
-    # header, because the two credentials are not interchangeable.
+    # explicit GITLAB_TOKEN can never take effect: the 403 that first surfaced this (job 66443,
+    # pipeline 5436, main ae8e33ed) is now attributed to the edge UA ban, not to the token — but
+    # the precedence is still required, because the header is chosen by *which* credential wins
+    # and the two credentials are not interchangeable.
     cred_cases = [
         ({}, (None, None)),
         ({"CI_JOB_TOKEN": "jt"}, ("JOB-TOKEN", "jt")),
@@ -820,6 +844,17 @@ def self_test(argv):
                   % (sorted(env) or "no env", got, want)); fails += 1
         else:
             print("  ok:   credential %s -> %s" % ("+".join(sorted(env)) or "none", want[0]))
+
+    # Client identity. The edge in front of this GitLab answers urllib's DEFAULT UA with 403
+    # "error code: 1010" BEFORE auth, so a correct token can never show up in a trace. Assert the
+    # helper actually carries the explicit UA — a request built anywhere else would regress it.
+    got_ua = request("https://example.invalid/x").get_header("User-agent")
+    if got_ua != UA:
+        print("  FAIL: request() UA is %r, want %r" % (got_ua, UA)); fails += 1
+    else:
+        print("  ok:   request() carries UA %r (never urllib's default)" % UA)
+    if "urllib" in UA.lower():
+        print("  FAIL: UA %r still names urllib — the edge bans that signature" % UA); fails += 1
 
     if fails:
         print("SELF-TEST FAIL: %d case(s)" % fails)
