@@ -913,8 +913,7 @@ pub async fn run_interactive(
                         // restores that turn directly, no picker. Handled out of the match below
                         // because it can emit several lines and it drives a modal.
                         if word == "rewind" {
-                            rewind_begin(&ui, file_history.as_ref(), cmd, &mut rewind_open)
-                                .await;
+                            rewind_begin(&ui, file_history.as_ref(), cmd, &mut rewind_open).await;
                             continue;
                         }
                         let reply = match word {

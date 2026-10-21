@@ -128,13 +128,19 @@ mod tests {
     fn a_name_in_the_skill_registry_resolves() {
         assert_eq!(classify("/board", &skills(&["board"])), Dispatch::Skill);
         // Arguments do not change the lookup: only the first word is the name.
-        assert_eq!(classify("/board now please", &skills(&["board"])), Dispatch::Skill);
+        assert_eq!(
+            classify("/board now please", &skills(&["board"])),
+            Dispatch::Skill
+        );
     }
 
     #[test]
     fn an_emptied_registry_makes_every_name_unknown() {
         // `--disable-slash-commands` is modelled as an empty registry (§1.4).
-        assert_eq!(classify("/board now", &[]), Dispatch::Unknown("board".into()));
+        assert_eq!(
+            classify("/board now", &[]),
+            Dispatch::Unknown("board".into())
+        );
     }
 
     #[test]

@@ -83,14 +83,21 @@ fn the_observed_five_names_are_unknown_skills_with_no_model_request() {
         let (code, stdout, stderr) = run(&home, &["-p", input, "--output-format", "json"]);
         let record: Value = match serde_json::from_str(stdout.trim()) {
             Ok(record) => record,
-            Err(err) => panic!(
-                "{input}: stdout is not one JSON result ({err}): {stdout:?} / {stderr:?}"
-            ),
+            Err(err) => {
+                panic!("{input}: stdout is not one JSON result ({err}): {stdout:?} / {stderr:?}")
+            }
         };
 
         let expected_exit = case["exit"].as_i64().expect("fixture exit") as i32;
         assert_eq!(code, expected_exit, "{input}: exit (stderr={stderr:?})");
-        for field in ["type", "subtype", "is_error", "num_turns", "duration_api_ms", "result"] {
+        for field in [
+            "type",
+            "subtype",
+            "is_error",
+            "num_turns",
+            "duration_api_ms",
+            "result",
+        ] {
             assert_eq!(record[field], case[field], "{input}: field {field}");
         }
     }
@@ -133,7 +140,10 @@ fn disable_slash_commands_empties_the_registry() {
             "json",
         ],
     );
-    assert_eq!(code, 0, "the flag run is answered locally (stderr={stderr:?})");
+    assert_eq!(
+        code, 0,
+        "the flag run is answered locally (stderr={stderr:?})"
+    );
     let record: Value = serde_json::from_str(stdout.trim()).expect("one JSON result");
     assert_eq!(record["result"], "Unknown skill: probe-skill");
     assert_eq!(record["num_turns"], 1);
