@@ -716,6 +716,15 @@ enum SageCommand {
     /// after a SIGKILLed Jack, whose stale claim ages out rather than pinning the node forever.
     /// Argument-less: Jack runs ONE node per config home, so there is no session to select.
     Stop,
+    /// Empty the brain under Jack's data root and stop its node: a board read after the wipe
+    /// returns nothing where it previously returned rows. Destructive and irreversible, so it
+    /// requires `--yes`; without it the command refuses and changes nothing. Keeps `bin/` (the
+    /// bundled node) and `agent.key` (the user's one signing key, #238).
+    Wipe {
+        /// Confirm the destructive wipe. Without it nothing is stopped and nothing is removed.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 /// The `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
@@ -841,6 +850,28 @@ async fn run(cli: Cli) -> ExitCode {
                     ExitCode::from(1)
                 }
             },
+            // #261: destructive, so the CLI refuses before touching anything unless `--yes` was
+            // passed. The confirmation lives HERE, not in `sage_node::wipe`, so the node module
+            // keeps one unconditional operation.
+            SageCommand::Wipe { yes } => {
+                if !yes {
+                    eprintln!(
+                        "jack: `sage wipe` empties the brain and cannot be undone; re-run with \
+                         --yes to confirm"
+                    );
+                    return ExitCode::from(1);
+                }
+                match sage_node::wipe() {
+                    Ok(msg) => {
+                        println!("{msg}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
         };
     }
     // #169: Jack's OWN `agents` command ACTS — dispatch it BEFORE the refusal block, like `sage`.
