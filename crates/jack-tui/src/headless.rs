@@ -196,8 +196,8 @@ impl HeadlessUi {
             // `TurnStarted`/`TurnFinished` are superseded by the run-level `RunResult` here, and
             // `UserTurn` (a TUI-transcript attribution aid, #145) has no stream-json frame.
             // T-24: thinking is display-only and the stream-json vocabulary has no reasoning
-            // frame, so a `-p` run never invents one (the reference's frame set was never
-            // observed to carry it).
+            // frame, so a `-p` run never invents one (no observed frame in that vocabulary
+            // carries it).
             UiEvent::ThinkingDelta { .. }
             | UiEvent::ThinkingDone { .. }
             | UiEvent::TurnStarted { .. }
