@@ -82,10 +82,13 @@ signing fence**, and the board cannot tell them apart — so *"it works"* and *"
 identical until you look closely.
 
 **Contract (operator ruling, 2026-10-21 — "One key per user"):** a user has **one** signing key. Jack
-mints it once under its own data root (`crates/jack-cli/src/sage_node.rs:354-356`,
-`crates/jack-cli/src/sage.rs:393-399`) and never overwrites an existing key
-(`jack_sage::ensure_agent_key`, `crates/jack-sage/src/wire.rs:564`). Concurrent sessions therefore
-sign with the same key and are indistinguishable at the wire, and they contend for it.
+mints it once under its own data root (`crates/jack-cli/src/sage_node.rs:354-356`) unless
+`SAGE_AGENT_KEY` already names a key (`crates/jack-cli/src/sage.rs:394-399`), and never overwrites an
+existing key (`jack_sage::ensure_agent_key`, `crates/jack-sage/src/wire.rs:564`). Concurrent sessions
+therefore sign with the same key — cryptographically indistinguishable at the wire — and they contend
+for it. Sessions are distinguished by their **minted registration** (the agent name), never by the
+signing key: sharing the key is the design, and the fence serializes the writes it would otherwise
+race.
 
 The defence is shipped, not promised: at most **one write in flight per process**
 (`crates/jack-sage/src/wire.rs:617`; the lock is taken at `:874-879`), and across processes the
