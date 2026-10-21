@@ -306,6 +306,7 @@ pub async fn run_interactive(
     trust: WorkspaceTrust,
     effort: &str,
     provider_name: &str,
+    disable_slash_commands: bool,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -801,6 +802,19 @@ pub async fn run_interactive(
     // #247: the checkpoint list backing an OPEN /rewind picker, if any. Set when the picker is
     // rendered; consumed when the key reader resolves it (`RewindResolved`).
     let mut rewind_open: Option<Vec<Checkpoint>> = None;
+    // #171 S9: the skills half of the interactive resolver (`built-ins ∪ skills`, spec
+    // `core/slash-dispatch.md` §1.1/§3.1). An EMPTY list when `--disable-slash-commands` is set: the
+    // flag empties the registry, and Jack disables its own built-ins with it (§1.4/§3.5 — a design
+    // choice, declared non-coverage against the observed CLI).
+    let slash_skills: Vec<String> = if disable_slash_commands {
+        Vec::new()
+    } else {
+        crate::skills::discovered(&config_home, &cwd)
+            .skills()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect()
+    };
     loop {
         // #252: a prompt typed while a turn was running was deposited on `queued_prompts` (below)
         // rather than dropped. Once the turn settles, give the OLDEST such prompt its own turn
@@ -814,7 +828,7 @@ pub async fn run_interactive(
             }
         };
         match event {
-            InputEvent::Submit { text } => {
+            InputEvent::Submit { mut text } => {
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -863,55 +877,86 @@ pub async fn run_interactive(
                 // convincingly (`/quit` made the model role-play ending the session while the
                 // session continued). Jack answers here, so the model is never in a position to
                 // impersonate a command; `/help` and `/effort` are the operator's asks.
-                if let Some(cmd) = text.trim_start().strip_prefix('/') {
+                //
+                // §1.2/§3.3: a DOUBLED leading slash is the escape for literal text — it is
+                // model-bound, not a lookup. Drop the escape slash and fall through.
+                let trimmed = text.trim_start();
+                if trimmed.starts_with("//") {
+                    let offset = text.len() - trimmed.len();
+                    let leading = text[..offset].to_string();
+                    let rest = text[offset + 1..].to_string();
+                    text = format!("{leading}{rest}");
+                } else if let Some(cmd) = trimmed.strip_prefix('/') {
                     let word = cmd.split_whitespace().next().unwrap_or("");
-                    // #247/#232: `/rewind` opens the graphical picker (Up/Down move, Enter
-                    // restores, Esc cancels) and restores the chosen checkpoint; `/rewind <n>`
-                    // restores that turn directly, no picker. Handled out of the match below
-                    // because it can emit several lines and it drives a modal.
-                    if word == "rewind" {
-                        rewind_begin(&ui, file_history.as_ref(), cmd, &mut rewind_open).await;
-                        continue;
-                    }
-                    let reply = match word {
-                        "quit" | "exit" => {
-                            ui.emit(UiEvent::Notice {
-                                level: jack_tui::NoticeLevel::Info,
-                                message: "exiting".into(),
-                            })
-                            .await;
-                            break;
-                        }
-                        // #212: the help must tell the TRUTH. `/notacommand` is now INTERCEPTED
-                        // and refused (see the `_` arm below), so the old sentence — "no other
-                        // slash command is built yet" — was a lie the user could disprove in one
-                        // keystroke. Name the implemented set AND the refusal the user will see.
-                        "help" => Some(
-                            "/help — implemented: /help, /effort, /rewind, /quit, /exit. Any other \
-                             /word is refused by Jack (named unimplemented); it is never sent to \
-                             the model."
-                                .to_string(),
-                        ),
-                        "effort" => Some(format!("effort: {effort}")),
-                        _ => {
-                            ui.emit(UiEvent::Error {
-                                message: format!(
-                                    "/{word} is not implemented — press Ctrl-C to exit (Ctrl-C also \
-                                     cancels a running turn)"
-                                ),
-                            })
-                            .await;
-                            None
-                        }
-                    };
-                    if let Some(message) = reply {
-                        ui.emit(UiEvent::Notice {
-                            level: jack_tui::NoticeLevel::Info,
-                            message,
+                    // #171 S9: with `--disable-slash-commands` the registry is empty, so every
+                    // built-in resolves as an unknown name. The wording is the observed unknown
+                    // result (§1.2); "not implemented" would claim Jack lacks a command the user
+                    // merely disabled.
+                    if disable_slash_commands {
+                        ui.emit(UiEvent::Error {
+                            message: format!("Unknown skill: {word}"),
                         })
                         .await;
+                        continue;
                     }
-                    continue;
+                    // #171 §3.1: the interactive surface resolves `built-ins ∪ skills`, with the
+                    // built-in table FIRST (the union's precedence is not observed; the table is
+                    // the one Jack ships). A name that resolves ONLY to a loaded skill is NOT
+                    // intercepted — Jack's system prompt tells the model to invoke user skills
+                    // with the Skill tool. Its `<command-message>` expansion is #177's contract,
+                    // not re-observed here.
+                    let is_builtin = matches!(word, "quit" | "exit" | "help" | "effort" | "rewind");
+                    let is_skill = slash_skills.iter().any(|s| s.as_str() == word);
+                    if is_builtin || !is_skill {
+                        // #247/#232: `/rewind` opens the graphical picker (Up/Down move, Enter
+                        // restores, Esc cancels) and restores the chosen checkpoint; `/rewind <n>`
+                        // restores that turn directly, no picker. Handled out of the match below
+                        // because it can emit several lines and it drives a modal.
+                        if word == "rewind" {
+                            rewind_begin(&ui, file_history.as_ref(), cmd, &mut rewind_open).await;
+                            continue;
+                        }
+                        let reply = match word {
+                            "quit" | "exit" => {
+                                ui.emit(UiEvent::Notice {
+                                    level: jack_tui::NoticeLevel::Info,
+                                    message: "exiting".into(),
+                                })
+                                .await;
+                                break;
+                            }
+                            // #212: the help must tell the TRUTH. `/notacommand` is now
+                            // INTERCEPTED and refused (see the `_` arm below), so the old sentence
+                            // — "no other slash command is built yet" — was a lie the user could
+                            // disprove in one keystroke. Name the implemented set AND the refusal
+                            // the user will see (#171 adds the skills half of the resolver).
+                            "help" => Some(
+                                "/help — implemented: /help, /effort, /rewind, /quit, /exit, plus \
+                                 loaded skills. Any other /word is refused by Jack (named \
+                                 unimplemented); it is never sent to the model."
+                                    .to_string(),
+                            ),
+                            "effort" => Some(format!("effort: {effort}")),
+                            _ => {
+                                ui.emit(UiEvent::Error {
+                                    message: format!(
+                                        "/{word} is not implemented — press Ctrl-C to exit \
+                                         (Ctrl-C also cancels a running turn)"
+                                    ),
+                                })
+                                .await;
+                                None
+                            }
+                        };
+                        if let Some(message) = reply {
+                            ui.emit(UiEvent::Notice {
+                                level: jack_tui::NoticeLevel::Info,
+                                message,
+                            })
+                            .await;
+                        }
+                        continue;
+                    }
                 }
                 turn += 1;
                 // #232: open the file-edit turn before the tools run, so each Edit/Write snapshots

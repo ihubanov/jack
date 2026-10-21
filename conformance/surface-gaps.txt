@@ -3,8 +3,8 @@
 # The DECLARED side of the ledger. It DERIVES from the surface-scope split (docs/surface-scope.md), but
 # its COUNTS are re-measured from the rows below, never asserted — a header that names a count is a
 # CLAIM, and this one had gone stale more than once. Re-count with
-# `grep -cE '^(flag|command|subcommand|subsubcommand)\|'`. Current: 3 flag · 2 command ·
-# 12 subcommand · 16 subsubcommand = 33 declared. Rows LEAVE this file as items land (#164/#165 landed
+# `grep -cE '^(flag|command|subcommand|subsubcommand)\|'`. Current: 2 flag · 2 command ·
+# 12 subcommand · 16 subsubcommand = 32 declared. Rows LEAVE this file as items land (#164/#165 landed
 # the tools + debug flags on main; #155 buckets A+D landed ten flags and four commands; #169 landed
 # `agents` + `--agent`/`--agents`; #170 landed the `mcp` command and 7 of its 8 subcommands; !489 landed
 # the 7 `mcp/*` level-3 twins that outlived that landing) — the count only
@@ -32,9 +32,8 @@
 # #165 landed `--debug` / `--debug-file`; #166 landed `--include-hook-events` /
 # `--include-partial-messages` / `--json-schema` (S4); #167 S5 landed `--fallback-model` /
 # `--worktree`; #168 S6 landed `--setting-sources` / `--strict-mcp-config` /
-# `--messaging-socket-path` — the count only goes down.
+# `--messaging-socket-path`; #171 landed `--disable-slash-commands` — the count only goes down.
 flag|--tools|core-planned|#155
-flag|--disable-slash-commands|core-planned|#155
 flag|--plugin-dir|core-planned|#155
 command|plugin|core-planned|#155
 #
