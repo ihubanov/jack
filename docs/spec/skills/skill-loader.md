@@ -145,3 +145,99 @@ authoring convenience (all four target kinds exist in Jack).
 - The **on-disk `scaffold.sh` bytes** were **not read** (clean-room discipline — the reference's own
   asset); only its existence, size, and mode were observed. Everything above is the *observed*
   behaviour of the skill, not a transcription of its implementation.
+
+---
+
+## 7. Jack's bundled skills — `board`, `team`, `peers` (#176)
+
+**Scope.** This section records **Jack's shipped tree**, not a reference capture. All three skills
+are Jack-authored (classified OURS in the live fork diff, `docs/claude-local-inventory.md` §2) and
+were re-authored in Jack's voice from Jack's OWN surfaces. Nothing here is a parity claim against the
+reference's own board/team/peers commands, and no reference source was read.
+
+### 7.1 Where they ship (observed)
+
+| Skill | Tracked body | Registration |
+|---|---|---|
+| `board` | `crates/jack-skills/bundled/board/SKILL.md` | `crates/jack-skills/src/bundled.rs` — the `BUNDLED` array |
+| `team` | `crates/jack-skills/bundled/team/SKILL.md` | same |
+| `peers` | `crates/jack-skills/bundled/peers/SKILL.md` | same |
+
+Each entry is `BundledSkill { name, body }`, the body compiled in with `include_str!`. **None is
+DECLARED-MISSING**: all three directories are tracked on `origin/main` and all three are registered.
+Jack has **no runtime extraction directory** — the `<tmp>/bundled-skills/<version>/<hash>/<skill>/`
+mechanism observed for the reference in §6 does not exist here, because Jack's bundled layer carries
+no companion files (and these three need none).
+
+Exposure has two surfaces, both observed:
+
+- **Accounting** — `jack --dump-skills [--json]` reports the compiled-in names under `bundled`
+  (`crates/jack-cli/src/dump.rs`, `dump_skills`). `discover_bundled()` parses each body through the
+  same `parse()` as an on-disk `SKILL.md`; `SkillSource::Bundled` is the **lowest** precedence and
+  `discover_layers()` starts from it (`crates/jack-skills/src/lib.rs`).
+- **Delivery** — `skills_section()` appends a `## Skills` section naming every discovered skill and
+  carrying its body, and `session_facts::compose()` appends that to the system prompt
+  (`crates/jack-cli/src/skills.rs`, `crates/jack-cli/src/session_facts.rs`). `--dump-system-prompt`
+  prints the same composed bytes a turn sends, so a skill that renders there is a skill the model
+  receives. This is a **deliberate divergence**: the reference delivers a lightweight summary and
+  loads bodies on demand (§4), whereas Jack discloses summary and body up front (documented in
+  `skills.rs`; #187).
+
+### 7.2 Per-skill observed behaviour
+
+Each row is what the shipped body tells the model, the Jack surface it names, and where that surface
+is implemented.
+
+| Skill | What the body instructs | Surface named | Implemented at |
+|---|---|---|---|
+| `board` | Treat the board as SAGE-backed: a task is a **memory**, never deleted, moving by `status` (`planned` → `in_progress` → `done`, or `dropped`). Read with `sage_backlog`; create/advance with `sage_task` (omit `memory_id` to create; pass it + a status to advance); recall/record mid-turn with `sage_turn`; reflect with `sage_reflect` (`dos`/`donts`). States the **empty-vs-broken** contract: a read that succeeded and found nothing is distinct from one that could not be made, and a failure must be reported, never "no tasks". Forbids a second board on disk. | `sage_backlog`, `sage_task`, `sage_turn`, `sage_reflect` | `crates/jack-cli/src/sage.rs` — the four tools' descriptions/schemas; the `status` enum matches the skill's create/advance wording |
+| `team` | You are one **named session** in a team. Send with the `SendMessage` tool, targeting a teammate's name or a `uds:` address; the receiver sees the sender's identity and can reply on the same channel. Keep your name stable; address one teammate at a time (no implicit broadcast); when coordinating, hand out self-contained work. Not for subagents or other machines. | `SendMessage` | `crates/jack-core/src/team.rs` — `SEND_MESSAGE_TOOL_NAME`, address parsing, `SendMessageRunner` over the file inbox |
+| `peers` | Other Jack sessions on this machine publish a registry entry `sessions/<pid>.json` under the config home carrying `name` and `messagingSocketPath`; every live-pid entry is a peer. Message one with `SendMessage` to `uds:<messagingSocketPath>`; the peer may reply to the sender's advertised socket. A dead pid is not a peer; a live pid without a socket is listed but not addressable. | `SendMessage` + the peer registry fields | `crates/jack-cli/src/peer.rs` — `<config-home>/sessions/<pid>.json` with `messagingSocketPath`, and the `uds:<path>` transport |
+
+**`board`'s contract is the implemented one.** The row that first shipped `board` recorded #185 as an
+open defect (a process-local store answering an absent node as an empty board). The fix is now
+**merged on main** — `fix(#185): route the kanban tools to the node; delete the process-local
+KanbanStore` (`7e9c8068`) and `fix(#185): assert what the MODEL receives; announce the node on the
+ordinary screen` (`7835b979`) — and is guarded by `crates/jack-cli/tests/sage_board.rs`. `sage.rs`
+no longer special-cases the kanban tools, so all four route through the SAGE node and an absent node
+is an error. Issue #185 remains board-open; closure is the architect's.
+
+### 7.3 Placement — operator-ruled: **SHIP**
+
+The operator ruled on 2026-10-13 (`1a37ce3`) that `board`, `team`, `peers` ship; recorded in
+`docs/operator-decisions.md` and `docs/claude-local-inventory.md` §5. The tree matches the ruling:
+all three are tracked and registered. This is **not AWAITING a ruling** — the placement decision is
+the operator's and predates this examination. `takeover`/`herdr-browser` are nice-to-have and
+`scaffold` is architect-ruled nice-to-have (§6); none are in this section's scope.
+
+### 7.4 Acceptance cases
+
+Four **active** `jack-internal` fixtures in `conformance/fixtures/skills/`, replayed by the
+`conformance` CI job against the built binary:
+
+| Fixture | Asserts |
+|---|---|
+| `bundled-board.meta.json` | the delivered system prompt contains `### board (bundled)` and the body's `sage_backlog` |
+| `bundled-team.meta.json` | the delivered system prompt contains `### team (bundled)` and the body's `SendMessage` |
+| `bundled-peers.meta.json` | the delivered system prompt contains `### peers (bundled)` and the body's `messagingSocketPath` |
+| `bundled-skills-registered.meta.json` | `--dump-skills --json` reports exactly `"bundled":["board","peers","team"]` |
+
+All four run with a scratch config home and cwd, so the `bundled` layer is the only populated one.
+They are **Jack-surface smoke cases**, not reference parity (`source: jack-internal`,
+`captured_against_commit: n/a`). They verify **registration + delivery**; they do **not** verify that
+`sage_backlog` reaches a live SAGE node, that `SendMessage` delivers to a real teammate, or that a
+peer socket answers — those belong to their own subsystem tests (`crates/jack-cli/tests/sage_board.rs`,
+the `jack-core` team tests, and the peer/messaging tests).
+
+### 7.5 Declared limits
+
+- **No reference-side capture** of `board`/`team`/`peers` content, and none is claimed: the bodies
+  are Jack's own re-authoring, so there is no reference behaviour to parity-check.
+- **Delivery shape is a divergence** (§7.1): Jack sends the full body up front; the reference sends a
+  summary and loads on demand (§4). The fixtures pin Jack's shape, not the reference's.
+- The **content of each skill** is observed by reading the shipped `SKILL.md`; whether a model
+  *follows* it is not observable here.
+- `board`'s empty-vs-broken contract is established by the #185 fix and its integration test, not by
+  a live SAGE round-trip in this lane.
+- `team`'s `SendMessage` target syntax and `peers`' registry fields are established from the shipped
+  implementations named in §7.2; the conformance cases assert only that the skill text is delivered.

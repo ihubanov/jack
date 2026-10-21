@@ -1,0 +1,23 @@
+{
+  "name": "bundled-skills-registered",
+  "kind": "cli",
+  "status": "active",
+  "source": "jack-internal",
+  "captured_against_commit": "n/a (jack-internal)",
+  "spec": "docs/spec/skills/skill-loader.md \u00a77.1, \u00a77.4",
+  "setup": {
+    "config_home": {},
+    "cwd": {}
+  },
+  "runner": {
+    "args": ["--dump-skills", "--json"]
+  },
+  "expect": {
+    "exit_code": 0,
+    "stdout": {
+      "compare": "contains",
+      "value": "\"bundled\":[\"board\",\"peers\",\"team\"]"
+    }
+  },
+  "notes": "Jack-internal acceptance for the bundled layer (#176): `--dump-skills --json` must account EXACTLY board, peers and team under `bundled` (the compiled-in set, sorted). The scratch config home has no on-disk skills, so the `bundled` array is the only populated layer. This asserts the registration surface, not delivery (see `bundled-board`/`bundled-team`/`bundled-peers`)."
+}
