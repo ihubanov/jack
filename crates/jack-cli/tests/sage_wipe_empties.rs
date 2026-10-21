@@ -444,12 +444,15 @@ fn reinstalling_the_executable_changes_the_destination_inode() {
     let path = dir.join("probe-bin");
     let body = "#!/bin/sh\nexit 0\n";
     write_executable(&path, body);
-    let first = std::fs::metadata(&path).expect("stat the first install").ino();
+    let first = std::fs::metadata(&path)
+        .expect("stat the first install")
+        .ino();
     write_executable(&path, body);
-    let second = std::fs::metadata(&path).expect("stat the second install").ino();
+    let second = std::fs::metadata(&path)
+        .expect("stat the second install")
+        .ino();
     assert_ne!(
-        first,
-        second,
+        first, second,
         "a reinstall kept the destination inode — the executable is being opened for writing"
     );
 }
@@ -514,8 +517,7 @@ fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
         panic!("spawn failed for a reason other than ETXTBSY: {err}");
     }
     assert_eq!(
-        busy,
-        0,
+        busy, 0,
         "ETXTBSY on {busy}/{ATTEMPTS} execs: a concurrent write fd reached the executable"
     );
 }
