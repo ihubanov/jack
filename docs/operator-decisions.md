@@ -1003,3 +1003,17 @@ a prettier version of the wrong screen.
 - **TUI:** the layout, components, affordances and behaviours in `TUI_ARCHITECTURE_SPEC.md` are built as written. The "hacky" look is a style applied to that structure, not a replacement for it.
 - **Harness:** the behaviours in `AGENTIC_HARNESS_SPEC.md` are built as written, with one earlier ruling kept: dynamic memories replaces conversation compaction (M13).
 - **Deviations:** any departure needs a written reason in the matching register row (`docs/harness-implementation-plan.md`, `docs/tui-implementation-plan.md`, `docs/prompt-assembly-plan.md`). An unexplained deviation is a defect. Where a spec and an earlier convention in this repo disagree, the spec wins and the conflict is noted in the register. *(This last sentence is the supervisor's reading of "closely followed", not the operator's words.)*
+
+---
+
+## Two spec-vs-code questions settled — 2026-10-21
+
+Relayed by the supervisor. The operator's words:
+
+> *"1. no cut but full sounds better to me... why cutting it?"*
+> *"2. One key per user"*
+
+**Status: RULED.**
+
+- **#258: mid-turn peek (AGENTIC_HARNESS_SPEC.md §4.7).** The queued user prompt is folded into the turn **whole, never truncated**, and is deduped once per run (the #252 fix). The spec text "truncated to 2,000 chars, once per turn" is amended to match. The operator questioned the cut itself, so no character cap is added back.
+- **SAGE setup §5 assertion 4: keys.** **One signing key per user** (this restates the 2026-10-18 ruling, #238). Sessions are told apart only by their minted registration, and concurrent writes are serialized. The assertion is rewritten to say that; per-session keys are not a goal.
