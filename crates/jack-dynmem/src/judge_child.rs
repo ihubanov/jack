@@ -264,9 +264,7 @@ impl JudgeTransport for LibraryTransport {
             *slot = self.spawn();
         }
         let outcome = {
-            let Some(handle) = slot.as_mut() else {
-                return None;
-            };
+            let handle = slot.as_mut()?;
             handle.exchange(context, checks, effort, timeout_ms)
         };
         match outcome {
