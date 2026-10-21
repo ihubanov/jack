@@ -55,6 +55,11 @@ const USER_CONT: &str = "        ";
 /// SPACES — no `│`/`▎` — so a drag-select copies the text, never a frame glyph.
 const ASSISTANT_PREFIX: &str = " jack \u{25b8} ";
 
+/// The thinking-block lead-in (`⋯`) — **T-24**. It sits in a 2-space indent, quieter than the
+/// ` jack ▸ ` prose gutter, because reasoning is context, not the answer; no frame glyph, so a
+/// drag-select copies only the text (#173).
+const THINKING_PREFIX: &str = "  \u{22ef} ";
+
 /// The tool-call header bullet (`●`) — Jack's shape for a tool-use line: a one-line
 /// `● Name(args)` header at column 0, distinct from the ` you ▸ `/` jack ▸ ` prose gutter.
 const TOOL_BULLET: &str = "\u{25cf} ";
@@ -152,6 +157,21 @@ fn longest_common_prefix(ms: &[String]) -> Option<String> {
     (end > 0).then(|| first[..end].to_string())
 }
 
+/// A committed thinking block's footprint in the transcript (**T-24**).
+///
+/// The transcript is a flat `Vec<Line>`, so to let `Ctrl-R` expand a block after it finished there
+/// is no substitute for keeping its source text and the row range it currently occupies: the toggle
+/// splices the new rendering into that range and shifts every later block's `start` by the delta.
+#[derive(Debug, Clone)]
+struct ThinkingBlock {
+    /// First transcript row of the block.
+    start: usize,
+    /// Rows the block currently occupies (1 when collapsed, one per line when expanded).
+    len: usize,
+    /// The block's source text, re-rendered on a toggle.
+    text: String,
+}
+
 /// The interactive renderer: a transcript pane over a one-line status bar.
 ///
 /// Generic over the ratatui [`Backend`] so it can drive the real terminal
@@ -246,6 +266,21 @@ pub struct TuiUi<B: Backend> {
     /// truncates back to here and re-emits, so the message is drawn exactly once and updated in
     /// place as more text arrives.
     assistant_start: Mutex<usize>,
+    /// Buffered reasoning text for the current thinking block (**T-24**). Re-rendered in place as
+    /// each delta arrives, exactly like [`TuiUi::assistant_buf`] — but drawn dimmed and, when the
+    /// user collapsed it, as one summary row. Empty means no live block.
+    thinking_buf: Mutex<String>,
+    /// The transcript length at which the live thinking block begins.
+    thinking_start: Mutex<usize>,
+    /// Transcript rows the live thinking block currently occupies (1 when collapsed).
+    thinking_len: Mutex<usize>,
+    /// Committed thinking blocks, in transcript order, so `Ctrl-R` can rewrite a finished block
+    /// (expand it after the fact) rather than only the one still streaming.
+    thinking_blocks: Mutex<Vec<ThinkingBlock>>,
+    /// Whether thinking is drawn collapsed (a one-line summary) rather than expanded. Flipped by
+    /// `Ctrl-R` (`ComposerKey::ToggleThinking`); the same preference applies to blocks committed
+    /// later in the session.
+    thinking_collapsed: Mutex<bool>,
     /// Lines scrolled **up** from the auto-anchored tail (#200): 0 follows the newest content.
     /// Wheel up increments, wheel down decrements — the transcript is otherwise tail-anchored.
     scroll_back: Mutex<u16>,
@@ -307,6 +342,11 @@ impl<B: Backend> TuiUi<B> {
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
+            thinking_buf: Mutex::new(String::new()),
+            thinking_start: Mutex::new(0),
+            thinking_len: Mutex::new(0),
+            thinking_blocks: Mutex::new(Vec::new()),
+            thinking_collapsed: Mutex::new(false),
             scroll_back: Mutex::new(0),
             composer_cursor: Mutex::new(0),
             perm_mode: Mutex::new("default".to_string()),
@@ -934,6 +974,127 @@ impl<B: Backend> TuiUi<B> {
     fn seal_assistant_block(&self) {
         self.assistant_buf.lock().unwrap().clear();
         *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
+    }
+
+    /// Render the **live** thinking block in place (**T-24**): truncate back to
+    /// [`TuiUi::thinking_start`] and re-emit the whole dimmed block, so reasoning streams visibly
+    /// and a collapse toggle mid-stream rewrites the same rows instead of appending a second copy.
+    /// `clipped` hides the partial final line while the stream is in flight (the T-18 rule).
+    fn render_thinking(&self, clipped: bool) {
+        let buf = self.thinking_buf.lock().unwrap().clone();
+        if buf.is_empty() {
+            return;
+        }
+        let text: &str = if clipped {
+            clip_streaming_tail(&buf)
+        } else {
+            &buf
+        };
+        if text.is_empty() {
+            return;
+        }
+        let collapsed = *self.thinking_collapsed.lock().unwrap();
+        let lines = thinking_lines(text, collapsed, &self.theme.lock().unwrap());
+        let start = *self.thinking_start.lock().unwrap();
+        let n = lines.len();
+        let mut t = self.transcript.lock().unwrap();
+        if start <= t.len() {
+            t.truncate(start);
+        }
+        t.extend(lines);
+        drop(t);
+        *self.thinking_len.lock().unwrap() = n;
+        self.bump_transcript();
+    }
+
+    /// Commit the live thinking block, if one is open (**T-24**), recording its transcript range so
+    /// the collapse toggle can rewrite it later — then point the assistant block at the tail so the
+    /// answer (which follows reasoning) starts below it.
+    fn seal_thinking_block(&self) {
+        let text = std::mem::take(&mut *self.thinking_buf.lock().unwrap());
+        if text.is_empty() {
+            // Nothing open: leave the assistant bookkeeping untouched — a streaming assistant
+            // message re-renders in place, and resetting its start here would duplicate every line.
+            return;
+        }
+        let start = *self.thinking_start.lock().unwrap();
+        let len = *self.thinking_len.lock().unwrap();
+        self.thinking_blocks
+            .lock()
+            .unwrap()
+            .push(ThinkingBlock { start, len, text });
+        // Read the length first: `assistant_start` then `transcript` in one expression would nest
+        // the two locks in the opposite order to `rerender_committed_thinking` (transcript →
+        // assistant_start), and the key reader and the turn loop run on different threads.
+        let end = self.transcript.lock().unwrap().len();
+        *self.assistant_start.lock().unwrap() = end;
+    }
+
+    /// Collapse/expand the rendered thinking blocks (**T-24**) — the effect behind `Ctrl-R`.
+    ///
+    /// Rewrites the live block (if reasoning is still streaming) and every committed block in place;
+    /// the transcript's flat rows are spliced, so no thinking block is ever drawn twice.
+    pub fn toggle_thinking(&self) {
+        {
+            let mut collapsed = self.thinking_collapsed.lock().unwrap();
+            *collapsed = !*collapsed;
+        }
+        // A block that is still streaming keeps its partial-tail clip (the T-18 rule): the summary
+        // counts the rows the block actually holds, so an unclipped rewrite would claim a line that
+        // is not drawn yet. A sealed block has an empty `thinking_buf`; its rows are rewritten from
+        // the recorded range by `rerender_committed_thinking` below.
+        let live = !self.thinking_buf.lock().unwrap().is_empty();
+        self.render_thinking(live);
+        self.rerender_committed_thinking();
+        self.draw();
+    }
+
+    /// Whether thinking is currently drawn collapsed (**T-24**).
+    #[must_use]
+    pub fn thinking_collapsed(&self) -> bool {
+        *self.thinking_collapsed.lock().unwrap()
+    }
+
+    /// Re-render every committed thinking block at the current collapse setting (**T-24**).
+    ///
+    /// Walks the blocks **last first**, so a splice only ever shifts rows of blocks that have
+    /// already been rewritten; after each splice the later blocks' `start` (and the assistant
+    /// block's anchor, when it sits below) move by the same delta.
+    fn rerender_committed_thinking(&self) {
+        let collapsed = *self.thinking_collapsed.lock().unwrap();
+        let theme = self.theme.lock().unwrap().clone();
+        let mut blocks = self.thinking_blocks.lock().unwrap();
+        if blocks.is_empty() {
+            return;
+        }
+        let mut t = self.transcript.lock().unwrap();
+        let mut assistant_start = self.assistant_start.lock().unwrap();
+        for i in (0..blocks.len()).rev() {
+            let new_lines = thinking_lines(&blocks[i].text, collapsed, &theme);
+            let start = blocks[i].start;
+            let old_len = blocks[i].len;
+            let end = (start + old_len).min(t.len());
+            if start > end {
+                continue;
+            }
+            // The `Splice` applies on drop; drop it before touching `t` again.
+            drop(t.splice(start..end, new_lines.iter().cloned()));
+            let new_len = new_lines.len();
+            blocks[i].len = new_len;
+            let delta = new_len as isize - old_len as isize;
+            if delta != 0 {
+                for later in blocks.iter_mut().skip(i + 1) {
+                    later.start = (later.start as isize + delta) as usize;
+                }
+                if *assistant_start > start {
+                    *assistant_start = (*assistant_start as isize + delta) as usize;
+                }
+            }
+        }
+        drop(assistant_start);
+        drop(t);
+        drop(blocks);
+        self.bump_transcript();
     }
 
     /// Append a tool result as a **bounded, multi-line** block (#189, #199).
@@ -1738,6 +1899,24 @@ fn clip_streaming_tail(text: &str) -> &str {
     }
 }
 
+/// Render one thinking block (**T-24**): dimmed, indented, one row per physical line — or a single
+/// summary row when collapsed. Reasoning is deliberately **not** markdown-rendered: it is context,
+/// not an answer, and tokenising it would let a stray ``` or `|` restyle the transcript.
+fn thinking_lines(text: &str, collapsed: bool, theme: &Theme) -> Vec<Line<'static>> {
+    let style = Style::default().fg(theme.resolve(Token::DimDetail));
+    if collapsed {
+        let n = text.lines().count().max(1);
+        let plural = if n == 1 { "" } else { "s" };
+        return vec![Line::from(Span::styled(
+            format!("{THINKING_PREFIX}thinking ({n} line{plural} hidden)"),
+            style,
+        ))];
+    }
+    text.lines()
+        .map(|line| Line::from(Span::styled(format!("{THINKING_PREFIX}{line}"), style)))
+        .collect()
+}
+
 /// The text of an ATX heading (`## Title` → `Title`), or `None` if `line` is not a heading.
 fn heading_text(line: &str) -> Option<String> {
     let t = line.trim_start();
@@ -1986,6 +2165,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
     async fn emit(&self, event: UiEvent) {
         match event {
             UiEvent::TurnStarted { turn } => {
+                // T-24: a turn that ended mid-reasoning still has a live block — commit it before
+                // the new turn's frame, so its rows are not reclaimed by the next block's anchor.
+                self.seal_thinking_block();
                 // #12: the bottom row becomes the live spinner for this turn's life. Clear any
                 // lingering stop label (from the previous turn) so `status` does not out-rank the
                 // working row, and record the wall-clock start so the elapsed column ticks.
@@ -1997,6 +2179,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // The user's own turn, attributed (#145). Drawn as its own line with the `You:` label
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
+                self.seal_thinking_block();
                 // T-11: a multiline prompt renders one row per physical line — the ` you ▸ `
                 // attribution on the first, an 8-space continuation indent on the rest. Pushing the
                 // raw text as a single `Line` would weld the lines (`Line` eats `\n`, the #186
@@ -2010,7 +2193,35 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 }
                 self.seal_assistant_block();
             }
+            UiEvent::ThinkingDelta { text, .. } => {
+                // T-24: accumulate then re-render the reasoning block in place, the same
+                // progressive model as assistant text (#189). The first delta anchors the block at
+                // the current tail — after any assistant text already open (defensive: reasoning
+                // precedes the answer), which is committed rather than reclaimed by the re-render.
+                let opening = {
+                    let mut buf = self.thinking_buf.lock().unwrap();
+                    let opening = buf.is_empty();
+                    buf.push_str(&text);
+                    opening
+                };
+                if opening {
+                    self.seal_assistant_block();
+                    // Read the tail first, then move the anchor: never hold `thinking_start`
+                    // while waiting on the transcript (the key reader locks both).
+                    let tail = self.transcript.lock().unwrap().len();
+                    *self.thinking_start.lock().unwrap() = tail;
+                    *self.thinking_len.lock().unwrap() = 0;
+                }
+                self.render_thinking(true);
+            }
+            UiEvent::ThinkingDone { .. } => {
+                // Draw the whole block (unclipped) and commit its row range, so `Ctrl-R` can
+                // expand or collapse it once the answer has started.
+                self.render_thinking(false);
+                self.seal_thinking_block();
+            }
             UiEvent::AssistantTextDelta { text, .. } => {
+                self.seal_thinking_block();
                 // Accumulate then RE-RENDER the message in place (#189): plain text appears on the
                 // first delta (never withheld until the message ends — that blanked a completed
                 // turn, gate7/gate8), and markdown structure — a pipe table — resolves as soon as it
@@ -2019,6 +2230,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.rerender_assistant();
             }
             UiEvent::AssistantTextDone { .. } => {
+                self.seal_thinking_block();
                 // The text is already drawn progressively, but the partial final line was hidden
                 // while streaming (T-18) — draw the WHOLE message now that the turn is complete, so
                 // the committed transcript carries every line. Sealing ends this message block, so
@@ -2033,6 +2245,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 input,
                 ..
             } => {
+                self.seal_thinking_block();
                 self.tool_names
                     .lock()
                     .unwrap()
@@ -2049,6 +2262,7 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             UiEvent::ToolCallFinished {
                 call_id, outcome, ..
             } => {
+                self.seal_thinking_block();
                 let tool = self.tool_names.lock().unwrap().get(&call_id).cloned();
                 let rendered_patch = match &outcome {
                     crate::ToolOutcome::Ok { data: Some(d), .. }
@@ -2074,14 +2288,19 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.seal_assistant_block();
             }
             UiEvent::Notice { message, .. } => {
+                self.seal_thinking_block();
                 self.push_line(format!("[note] {message}"));
                 self.seal_assistant_block();
             }
             UiEvent::Error { message } => {
+                self.seal_thinking_block();
                 self.push_line(format!("[error] {message}"));
                 self.seal_assistant_block();
             }
             UiEvent::TurnFinished { stop_reason, .. } => {
+                // T-24: an aborted turn may still have an open reasoning block; commit it so its
+                // rows survive the next turn's anchor.
+                self.seal_thinking_block();
                 // The turn's spinner ends (#12): drop the working row so the bottom row falls back
                 // to the idle hints, then show the stop label as precedence when there is one.
                 *self.working.lock().unwrap() = None;
@@ -3533,5 +3752,115 @@ mod tests {
         ui.set_composer("look @Car");
         assert_eq!(ui.slash_accept().as_deref(), Some("look @Cargo.toml"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The foreground of the thinking glyph `⋯` in the current frame — the dimmed-reasoning pin.
+    fn thinking_glyph_fg(ui: &TuiUi<TestBackend>) -> Color {
+        ui.draw();
+        let term = ui.terminal.lock().unwrap();
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                if buf[(x, y)].symbol() == "\u{22ef}" {
+                    return buf[(x, y)].fg;
+                }
+            }
+        }
+        panic!("the thinking glyph `\u{22ef}` is not drawn");
+    }
+
+    /// T-24: reasoning renders **dimmed** and the collapse toggle rewrites the rendered rows. The
+    /// assertion reads the frame (the glyph's colour, the row text) rather than a helper, so a
+    /// toggle that stops repainting fails here — the #145/T-50 dead-key discipline.
+    #[tokio::test]
+    async fn thinking_renders_dimmed_and_can_be_collapsed() {
+        let ui = TuiUi::new(TestBackend::new(60, 16));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ThinkingDelta {
+            turn: 1,
+            text: "pondering the question\nchecking the edge case".to_string(),
+        })
+        .await;
+
+        // While streaming, the first (complete) line is visible and painted the dim detail colour.
+        let streaming = frame(&ui);
+        assert!(
+            streaming.contains("pondering the question"),
+            "reasoning streams visibly: {streaming:?}"
+        );
+        assert_eq!(
+            thinking_glyph_fg(&ui),
+            Theme::dark().resolve(Token::DimDetail),
+            "reasoning is dimmed detail text, not ordinary assistant text"
+        );
+
+        // Collapse mid-stream: the same rows become one summary line.
+        ui.toggle_thinking();
+        let collapsed = frame(&ui);
+        assert!(ui.thinking_collapsed());
+        assert!(
+            !collapsed.contains("pondering the question"),
+            "a collapsed block hides its text: {collapsed:?}"
+        );
+        assert!(
+            collapsed.contains("1 line hidden"),
+            "the summary counts the rows the streaming block actually holds: {collapsed:?}"
+        );
+
+        // Expand again mid-stream: the block returns, and only once (in-place, not appended).
+        ui.toggle_thinking();
+        let expanded = frame(&ui);
+        assert!(!ui.thinking_collapsed());
+        assert!(
+            expanded.contains("pondering the question"),
+            "expanding restores the text: {expanded:?}"
+        );
+        assert_eq!(
+            expanded.matches("pondering the question").count(),
+            1,
+            "the block is re-rendered in place: {expanded:?}"
+        );
+
+        // Done draws the WHOLE buffer (the streaming clip hid the partial tail), then the toggle
+        // rewrites the **committed** block from its recorded row range.
+        ui.emit(UiEvent::ThinkingDone { turn: 1 }).await;
+        let done = frame(&ui);
+        assert!(done.contains("checking the edge case"), "{done:?}");
+        ui.toggle_thinking();
+        let committed = frame(&ui);
+        assert!(
+            !committed.contains("checking the edge case"),
+            "a finished block collapses too: {committed:?}"
+        );
+        assert!(committed.contains("2 lines hidden"), "{committed:?}");
+    }
+
+    /// T-24: the answer is drawn **below** the committed reasoning block, and committing the block
+    /// does not let the assistant's in-place re-render reclaim (or duplicate) its rows.
+    #[tokio::test]
+    async fn the_answer_is_drawn_below_the_committed_thinking_block() {
+        let ui = TuiUi::new(TestBackend::new(60, 16));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ThinkingDelta {
+            turn: 1,
+            text: "reasoning-here\n".to_string(),
+        })
+        .await;
+        ui.emit(UiEvent::ThinkingDone { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "the answer".to_string(),
+        })
+        .await;
+
+        let text = frame(&ui);
+        let reasoning = text.find("reasoning-here").expect("reasoning is drawn");
+        let answer = text.find("the answer").expect("the answer is drawn");
+        assert!(reasoning < answer, "thinking precedes the answer: {text:?}");
+        assert_eq!(
+            text.matches("reasoning-here").count(),
+            1,
+            "the assistant re-render must not duplicate the committed block: {text:?}"
+        );
     }
 }

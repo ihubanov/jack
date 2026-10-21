@@ -195,7 +195,12 @@ impl HeadlessUi {
             // than invented. Per-turn
             // `TurnStarted`/`TurnFinished` are superseded by the run-level `RunResult` here, and
             // `UserTurn` (a TUI-transcript attribution aid, #145) has no stream-json frame.
-            UiEvent::TurnStarted { .. }
+            // T-24: thinking is display-only and the stream-json vocabulary has no reasoning
+            // frame, so a `-p` run never invents one (no observed frame in that vocabulary
+            // carries it).
+            UiEvent::ThinkingDelta { .. }
+            | UiEvent::ThinkingDone { .. }
+            | UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::TurnFinished { .. }
             | UiEvent::ToolCallRequested { .. }
@@ -230,6 +235,10 @@ impl HeadlessUi {
             UiEvent::TurnFinished { stop_reason, .. } => {
                 writeln!(out, "[turn ended: {stop_reason:?}]")?;
             }
+            // T-24: thinking is a renderer-side reasoning block; the plain-text sink renders only
+            // the answer, so a `-p` transcript stays byte-identical whether or not the model
+            // reasoned first.
+            UiEvent::ThinkingDelta { .. } | UiEvent::ThinkingDone { .. } => {}
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::ToolCallStarted { .. }

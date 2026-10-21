@@ -216,6 +216,23 @@ pub enum UiEvent {
         /// The turn this belongs to.
         turn: TurnId,
     },
+    /// A chunk of streamed **thinking** (reasoning) text (**T-24**). Zero or more per turn, before
+    /// the turn's answer or its first tool call.
+    ///
+    /// Display-only: thinking is never echoed back to the model, so it has no wire block
+    /// representation — a renderer draws it dimmed and may let the user collapse it. A renderer
+    /// must not treat it as assistant text: the model may restate the same words in its answer.
+    ThinkingDelta {
+        /// The turn this belongs to.
+        turn: TurnId,
+        /// The text chunk.
+        text: String,
+    },
+    /// The assistant's thinking for this turn is complete; the answer (or a tool call) follows.
+    ThinkingDone {
+        /// The turn this belongs to.
+        turn: TurnId,
+    },
     /// The model asked to call a tool. The loop is paused pending permission/execution.
     ToolCallRequested {
         /// The turn this belongs to.
