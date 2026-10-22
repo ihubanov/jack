@@ -37,20 +37,35 @@ any run-to-run variance (each latency row is one sample, no repeat, no spread).
   ("`finish_reason == length` with `completion_tokens == 1` — the constraint **bound**") measured the
   budget, not the constraint. The B0/B2/B3/B4 rows differ in exactly that: the constraint is present
   in one and absent in the other, and every observable is identical.
-- **The H-01 exit test as written in `docs/harness-implementation-plan.md` ("a self-test proving the
-  single-token constraint binds") is unsatisfiable on this gateway** and must be restated in the
-  deliberate shape ("the verdict token, not the opener, carries the constraint"). That row is
-  spec/architect-owned; this fragment records the measurement, it does not edit the register.
+- **The H-01 exit test as written in the H-01 register row of
+  `docs/harness-implementation-plan.md` ("a self-test proving the single-token constraint binds") is
+  unsatisfiable on this gateway.** That row is spec/architect-owned and its rewording lands with
+  them; this fragment records the measurement and deliberately does not propose replacement
+  wording, so the two do not diverge.
 - **A FAIL from a stub-based self-test is not evidence about the gateway.** `hunch.pyz --selftest`
   runs against an in-process stub and the wrapper scrubs `ANTHROPIC_BASE_URL`/`HUNCH_*`;
   `crates/jack-dynmem/tests/hunch_e2e.rs` serves a local `TcpListener`. Both are correct as offline
   tests; neither can be cited as a gateway measurement.
 
-**What this fragment does NOT certify.** It answers H-01's *measurement input* only. No judge
-service is delivered here, and the register rows (`H-01` **TODO**, §7.5 `hunch judge service |
-absent`) are **not** made obsolete by it — an answered probe question is not a built service, and
-saying otherwise would be an indicator certifying a scope it does not own. What the measurement
-falsifies is the H-01 **exit test wording** (above), not the status.
+**What this fragment does NOT certify.** It answers H-01's *measurement input* only, and no judge
+service is delivered here. The status split, measured against `origin/main` `8106bf7c` and recorded
+here so a reader does not take one word for four:
+
+- **judge client — PRESENT in-tree.** `crates/jack-dynmem/src/judge.rs` (451 lines) opens "The
+  **judge client** (#221/#224) … A port of the operator's own `judge/hunch.ts`" and pins the
+  contract this fragment measures: one `POST /v1/judge` over `YesNoCheck`s → `{results:{id:{p_yes}}}`
+  with `None` on every failure. `judge_child.rs` (605) and `thread_judge.rs` (680) are its
+  caller-side surfaces. H-60's `{question,yes_if,no_if}` → `p_yes` shape is therefore in the tree;
+  what remains for H-60 is the §7.7 pin check (`v1.6.2`), not an implementation.
+- **judge service — ABSENT in-repo by design.** It is external and per-machine; §7.5's `absent`
+  survives only in that narrow sense.
+- **§7.5's consequence "judge blocked" — STALE.** The client and its fail-open path exist, so that
+  clause is the part that must change.
+- **H-01 — the *"port the hunch client"* clause is delivered**, so `TODO` is no longer accurate as
+  written; the row needs a status review that lands with the exit-test rewording, not before it.
+
+An answered probe question is not a built service, and this fragment does not edit the register.
+What it falsifies is the H-01 **exit test wording** (above), not the client.
 
 **What a client must do, from these rows.** One `POST /v1/chat/completions` with `logprobs:true`,
 `temperature:0`, and a **deliberate** budget (not 1); read the verdict token's
