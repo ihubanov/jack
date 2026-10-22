@@ -148,6 +148,12 @@ STUBS="$SB/stubs"
 mkdir -p "$HOME_DIR" "$TMPDIR_SB" "$UNPACK" "$WORK" "$STUBS"
 
 MIN_PATH="/usr/local/bin:/usr/bin:/bin"
+# Every invocation of the SHIPPED binary in an arm is bounded. Without it a turn that never
+# returns ends on the 60-minute job timeout, and a killed job never reaches the classifier — the
+# row is lost instead of becoming a RED that carries its own bound. `--kill-after` covers a binary
+# that ignores TERM. The bound is an INSTRUMENT, not a verdict: rc 124 is a FAIL whose text names
+# the number, and a kill nobody here caused (rc 128+n) is an ARM REFUSED, never a product red.
+TURN_BOUND=300
 say "artifact  $ART"
 say "sandbox   $SB"
 
@@ -172,6 +178,9 @@ for f in jack sage-gui hunch.pyz bundle.lock; do
 done
 command -v python3 >/dev/null 2>&1 ||
     refuse "python3 not on PATH — the bundled judge cannot run, so this arm asserts nothing here"
+# The bound below is only real if the binary that enforces it is on the SAME PATH the arms use.
+PATH="$MIN_PATH" command -v timeout >/dev/null 2>&1 ||
+    refuse "coreutils timeout is not on the runner's PATH — the shipped binary cannot be bounded, so a hang would consume the job instead of emitting a token"
 
 if ! env -i HOME="$HOME_DIR" PATH="$MIN_PATH" TMPDIR="$TMPDIR_SB" \
         sh "$UNPACK/install.sh" --prefix "$PREFIX"; then
@@ -310,14 +319,22 @@ PY
 MODEL_PORT_FILE="$SB/model.port"
 JUDGE_PORT_FILE="$SB/judge.port"
 MODEL_ROUNDS="$SB/model.rounds"
+# Sets JUDGE_STUB_URL in the CALLER's shell; it must NOT echo its URL. Called as
+# `$(judge_stub …)` the backgrounded stub inherits the substitution's stdout and holds it open for
+# its whole lifetime, so the substitution never sees EOF, the URL is never assigned, and `jack` is
+# never launched — the 72598/72650 deadlock (11.5 and 28 minutes, unblocked only by a cancel that
+# killed the stub). No run of this script ever produced a verdict on its own; both verdicts in the
+# record were cancel-manufactured, and arms 1 and 2 are the only arms ever observed by anyone.
+# Running in the caller's shell also keeps `PIDS+=($!)` real: inside a substitution it appends to
+# a subshell copy, so `cleanup` could not reap the stub either.
 judge_stub() {
     # $1 = log file; a fresh stub per arm so a negative control cannot read the positive arm's log.
     local log=$1 port_file="$1.port"
     rm -f "$port_file" "$log"
-    python3 "$STUBS/judge_stub.py" "$port_file" "$log" 0.9 &
+    python3 "$STUBS/judge_stub.py" "$port_file" "$log" 0.9 </dev/null >/dev/null &
     PIDS+=($!)
     wait_port "$port_file"
-    printf 'http://127.0.0.1:%s' "$(cat "$port_file")"
+    JUDGE_STUB_URL="http://127.0.0.1:$(cat "$port_file")"
 }
 wait_port() {
     local tries=0
@@ -330,7 +347,7 @@ wait_port() {
 }
 
 rm -f "$MODEL_PORT_FILE" "$MODEL_ROUNDS"
-python3 "$STUBS/model_stub.py" "$MODEL_PORT_FILE" "$MODEL_ROUNDS" 3 &
+python3 "$STUBS/model_stub.py" "$MODEL_PORT_FILE" "$MODEL_ROUNDS" 3 </dev/null >/dev/null &
 PIDS+=($!)
 wait_port "$MODEL_PORT_FILE"
 MODEL_URL="http://127.0.0.1:$(cat "$MODEL_PORT_FILE")"
@@ -362,6 +379,7 @@ run_turn() {
         JACK_SAGE_BIN="$PREFIX/bin/sage-gui" \
         JACK_JUDGE_MODE="library" JACK_JUDGE_CHILD="$child" \
         JACK_JUDGE_MANAGED_CONFIG="$managed" JACK_JUDGE_MODEL="smoke-model" \
+        timeout --signal=TERM --kill-after=10 "$TURN_BOUND" \
         "$PREFIX/bin/jack" --print --output-format json \
         "Use the sage_turn tool for the topic 'bundle session smoke'." \
         >"$out" 2>"$out.err" )
@@ -369,17 +387,43 @@ run_turn() {
 
 # #188: the trust gate refuses a non-TTY run in a fresh directory by design; record it first, with
 # the SAME config home the turn will use.
-if ! env -i HOME="$HOME_DIR" JACK_CONFIG_DIR="$HOME_DIR/.jack" TMPDIR="$TMPDIR_SB" \
+env -i HOME="$HOME_DIR" JACK_CONFIG_DIR="$HOME_DIR/.jack" TMPDIR="$TMPDIR_SB" \
         PATH="$PREFIX/bin:$MIN_PATH" \
+        timeout --signal=TERM --kill-after=10 "$TURN_BOUND" \
         sh -c 'cd "$1" && "$2" --trust-workspace' _ "$WORK" "$PREFIX/bin/jack" \
-        >/dev/null 2>&1; then
+        >/dev/null 2>&1; rc=$?
+if [ "$rc" -ne 0 ]; then
+    # A timeout HERE is environmental by construction: this is the trust gate, not the turn, so
+    # expiry is an ARM REFUSED and never a product verdict.
+    if [ "$rc" -eq 124 ]; then
+        refuse "could not record workspace trust for $WORK within ${TURN_BOUND}s (timeout) — a host problem, so the turn cannot be run here"
+    fi
     refuse "could not record workspace trust for $WORK — a non-TTY fresh directory (#188), so the turn cannot be run here"
 fi
 
-JUDGE_URL="$(judge_stub "$SB/judge-positive.log")"
+judge_stub "$SB/judge-positive.log"; JUDGE_URL=$JUDGE_STUB_URL
+# An empty URL stops the arm HERE. Launching a turn against one is exactly how the deadlock above
+# once surfaced as a product-looking transport error instead of a harness refusal.
+[ -n "$JUDGE_URL" ] ||
+    refuse "the judge stub published no URL — the harness could not stand its backend up, so this turn asserts nothing"
+
 say "session   one jack turn through the shipped binary"
-if ! run_turn "$JUDGE_URL" "$PREFIX/bin/jack-hunch" "$SB/turn.json"; then
+run_turn "$JUDGE_URL" "$PREFIX/bin/jack-hunch" "$SB/turn.json"; rc=$?
+if [ "$rc" -ne 0 ]; then
     sed 's/^/  /' "$SB/turn.json.err" >&2 || true
+    # The stubs' own logs are the liveness witness: an EMPTY model round log means the turn never
+    # reached its wire, which is a different break from a request that was sent and failed. Say
+    # EMPTY explicitly so "no request" and "no file" cannot read as the same thing.
+    if [ -s "$MODEL_ROUNDS" ]; then sed 's/^/  rounds: /' "$MODEL_ROUNDS" >&2
+    else say "stubs     model round log is EMPTY — no request reached the model stub"; fi
+    if [ -s "$SB/judge-positive.log" ]; then sed 's/^/  judge: /' "$SB/judge-positive.log" >&2
+    else say "stubs     judge stub log is EMPTY — no verdict request reached the backend"; fi
+    if [ "$rc" -eq 124 ]; then
+        die "the shipped jack turn did not return within ${TURN_BOUND}s (timeout; stderr above)"
+    fi
+    if [ "$rc" -ge 128 ]; then
+        refuse "the turn was killed by signal $((rc - 128)) — external teardown, so it never made its assertion (stderr above)"
+    fi
     die "the shipped jack turn FAILED (its stderr is above)"
 fi
 TRANSCRIPT="$(cat "$SB/turn.json")"
@@ -399,11 +443,19 @@ say "sage      the shipped jack completed a sage_turn against the bundled node"
 
 # The recall surface is separately observable (and needs no provider), so it is a second, cheaper
 # witness that the node itself answered rather than the tool form merely parsing.
-if ! env -i HOME="$HOME_DIR" JACK_CONFIG_DIR="$HOME_DIR/.jack" TMPDIR="$TMPDIR_SB" \
+env -i HOME="$HOME_DIR" JACK_CONFIG_DIR="$HOME_DIR/.jack" TMPDIR="$TMPDIR_SB" \
         PATH="$PREFIX/bin:$MIN_PATH" JACK_SAGE_BIN="$PREFIX/bin/sage-gui" \
+        timeout --signal=TERM --kill-after=10 "$TURN_BOUND" \
         "$PREFIX/bin/jack" --sage-recall "bundle session smoke" \
-        >"$SB/recall.out" 2>"$SB/recall.err"; then
+        >"$SB/recall.out" 2>"$SB/recall.err"; rc=$?
+if [ "$rc" -ne 0 ]; then
     sed 's/^/  /' "$SB/recall.err" >&2 || true
+    if [ "$rc" -eq 124 ]; then
+        die "SAGE: --sage-recall did not return within ${TURN_BOUND}s (timeout; stderr above)"
+    fi
+    if [ "$rc" -ge 128 ]; then
+        refuse "SAGE: --sage-recall was killed by signal $((rc - 128)) — external teardown, no verdict"
+    fi
     die "SAGE: --sage-recall failed against the bundled node (recall BROKEN)"
 fi
 RECALL="$(cat "$SB/recall.out")"
@@ -428,7 +480,9 @@ judge_answered "$SB/judge-positive.log" ||
 
 # NEGATIVE CONTROL — the acceptance. With the child removed the same turn MUST leave the stub
 # untouched. If it does not, the positive assertion above proves nothing and this script says so.
-NEG_URL="$(judge_stub "$SB/judge-negative.log")"
+judge_stub "$SB/judge-negative.log"; NEG_URL=$JUDGE_STUB_URL
+[ -n "$NEG_URL" ] ||
+    refuse "the negative-control stub published no URL — the control cannot run here, so this arm asserts nothing"
 if run_turn "$NEG_URL" "$SB/absent/jack-hunch" "$SB/turn-negative.json" 2>/dev/null; then
     sleep 2  # give a wrongly-provisioned child the same window the positive arm had
     if judge_answered "$SB/judge-negative.log"; then
@@ -464,7 +518,9 @@ fi
 # User config only: the backend endpoint and the child's calibration mode, in the FILE (the #224
 # contract — paths in env, behaviour in the file). jack's rewrite preserves both keys; it only
 # touches `model`/`ref` (crates/jack-dynmem/src/judge_child.rs:140-171).
-DEFAULT_URL="$(judge_stub "$SB/judge-defaults.log")"
+judge_stub "$SB/judge-defaults.log"; DEFAULT_URL=$JUDGE_STUB_URL
+[ -n "$DEFAULT_URL" ] ||
+    refuse "the defaults stub published no URL — the harness could not stand its backend up, so this arm asserts nothing"
 cat > "$INSTALLED_MANAGED" <<JSON
 {"mode": "one_token", "base_url": "$DEFAULT_URL"}
 JSON
@@ -477,13 +533,21 @@ defaults_turn() {
         PATH="$PREFIX/bin:$MIN_PATH" \
         JACK_BASE_URL="$MODEL_URL" JACK_MODEL="smoke-model" JACK_API_KEY="smoke" \
         JACK_SAGE_BIN="$PREFIX/bin/sage-gui" \
+        timeout --signal=TERM --kill-after=10 "$TURN_BOUND" \
         "$PREFIX/bin/jack" --print --output-format json \
         "Use the sage_turn tool for the topic 'bundle session smoke'." \
         >"$out" 2>"$out.err" )
 }
 say "defaults  no judge env at all; backend endpoint only in the installed managed config"
-if ! defaults_turn "$SB/turn-defaults.json"; then
+defaults_turn "$SB/turn-defaults.json"; rc=$?
+if [ "$rc" -ne 0 ]; then
     sed 's/^/  /' "$SB/turn-defaults.json.err" >&2 || true
+    if [ "$rc" -eq 124 ]; then
+        die "defaults: the shipped jack turn did not return within ${TURN_BOUND}s (timeout; stderr above)"
+    fi
+    if [ "$rc" -ge 128 ]; then
+        refuse "defaults: the turn was killed by signal $((rc - 128)) — external teardown, no verdict"
+    fi
 fi
 
 deadline=$((SECONDS + 60))
