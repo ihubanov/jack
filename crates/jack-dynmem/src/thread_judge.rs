@@ -396,11 +396,11 @@ fn effective_mode(
     }
 }
 
-/// A thread judge built from an explicit [`JudgeConfig`] and
-/// [`crate::judge_child::JudgeProvision`], so an embedding host can name its own child and managed
-/// config instead of resolving them from the environment (#272). The mode is still resolved by
-/// `effective_mode`: an explicit `mode` wins, and an available provision selects the library
-/// transport.
+/// [`live_thread_judge`] with the child provision supplied explicitly, so the mode dispatch is
+/// testable without reading the process environment (#272).
+///
+/// **Run this off the session's async runtime** for the HTTP arm (its transport `block_on`s a
+/// private runtime).
 #[cfg(feature = "live-transport")]
 #[must_use]
 pub fn live_thread_judge_with(
