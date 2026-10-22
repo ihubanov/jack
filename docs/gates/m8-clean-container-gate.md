@@ -98,10 +98,16 @@ default branch or a tag): a branch/MR pipeline rebuilds the tarball from its *ow
 red every code MR. Both are the #196 lesson applied to this job: a check whose verdict does not
 depend on the branch must not block the branch.
 
-**Where it blocks (#196).** BLOCKING on a **tag/release** pipeline — a provisional verdict must stop a
-ship. **Reporting** (`allow_failure: true`) everywhere else, **including MR pipelines**: the check is
-branch-independent, so blocking an MR on it is the wall this reduces. The job's rules are deliberately
-**not** narrowed to a `changes:` list — the job must always fire, so it can never quietly stop running.
+**Where it blocks (#196).** `m8-gate-staleness` is BLOCKING on a **tag/release** pipeline — a
+provisional verdict must stop a ship — and **reporting** (`allow_failure: true`) everywhere else,
+**including MR pipelines**: the check is branch-independent, so blocking an MR on it is the wall this
+reduces. Its rule is **unfiltered** (no `changes:`), so it fires on every pipeline.
+
+The two `--check` jobs are **not** unfiltered: `.evidence-shared` narrows them to an 11-path
+`changes:` list — the evidence file, `ops/m8-evidence-generate.py`, the two gate scripts
+(`ops/m8_clean_container_gate.py`, `ops/m8-clean-container-gate.sh`), `install.sh`, `bootstrap.sh`,
+`ops/release.sh`, `Cargo.toml`, `Cargo.lock`, `crates/**/*`, and `.gitlab-ci.yml`. **This document is
+not in that list**, so a commit that edits only this file runs **no** evidence check.
 
 
 ---
