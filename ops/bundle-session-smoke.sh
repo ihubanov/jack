@@ -352,7 +352,10 @@ run_turn() {
     # $1 = judge backend URL, $2 = judge child path, $3 = stdout file
     local judge_url=$1 child=$2 out=$3 managed="$SB/managed.json"
     write_managed "$managed" "$judge_url"
-    env -i \
+    # The turn MUST run in $WORK: that is the directory :369 recorded trust for, and the #188 gate
+    # refuses any other. Without this cd the turn inherits the CI checkout (never trusted) and arms
+    # 3-6 fail deterministically — a harness bug, not a product red.
+    ( cd "$WORK" && env -i \
         HOME="$HOME_DIR" JACK_CONFIG_DIR="$HOME_DIR/.jack" TMPDIR="$TMPDIR_SB" \
         PATH="$PREFIX/bin:$MIN_PATH" \
         JACK_BASE_URL="$MODEL_URL" JACK_MODEL="smoke-model" JACK_API_KEY="smoke" \
@@ -361,7 +364,7 @@ run_turn() {
         JACK_JUDGE_MANAGED_CONFIG="$managed" JACK_JUDGE_MODEL="smoke-model" \
         "$PREFIX/bin/jack" --print --output-format json \
         "Use the sage_turn tool for the topic 'bundle session smoke'." \
-        >"$out" 2>"$out.err"
+        >"$out" 2>"$out.err" )
 }
 
 # #188: the trust gate refuses a non-TTY run in a fresh directory by design; record it first, with
@@ -469,14 +472,14 @@ JSON
 defaults_turn() {
     # Identical to run_turn MINUS every judge knob, and without setting a managed-config path.
     local out=$1
-    env -i \
+    ( cd "$WORK" && env -i \
         HOME="$HOME_DIR" JACK_CONFIG_DIR="$HOME_DIR/.jack" TMPDIR="$TMPDIR_SB" \
         PATH="$PREFIX/bin:$MIN_PATH" \
         JACK_BASE_URL="$MODEL_URL" JACK_MODEL="smoke-model" JACK_API_KEY="smoke" \
         JACK_SAGE_BIN="$PREFIX/bin/sage-gui" \
         "$PREFIX/bin/jack" --print --output-format json \
         "Use the sage_turn tool for the topic 'bundle session smoke'." \
-        >"$out" 2>"$out.err"
+        >"$out" 2>"$out.err" )
 }
 say "defaults  no judge env at all; backend endpoint only in the installed managed config"
 if ! defaults_turn "$SB/turn-defaults.json"; then
