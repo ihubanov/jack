@@ -210,6 +210,11 @@ fn write_managed_config(
 pub struct LibraryTransport {
     cfg: JudgeConfig,
     provision: JudgeProvision,
+    /// #272: the session's own configured model, used **only** as the managed file's `model` when
+    /// [`JudgeConfig::model`] named none (`JACK_JUDGE_MODEL` unset). It never reaches the HTTP
+    /// body — the service's own default there is already the session model, so an explicit send
+    /// would be a wire change with no measurement behind it.
+    session_model: Option<String>,
     child: Mutex<Option<ChildHandle>>,
 }
 
@@ -221,8 +226,23 @@ impl LibraryTransport {
         Self {
             cfg,
             provision,
+            session_model: None,
             child: Mutex::new(None),
         }
+    }
+
+    /// Carry the session's configured model (#272). The record's decision is *"model from the
+    /// session's own config"*, so when the judge override named nothing the managed file names the
+    /// session's model instead of leaving the child model-less — which measurably produces no
+    /// constrained call at all (`ops/bundle-session-smoke.sh` arm 6 cells: child + managed config
+    /// with no model ⇒ 0 `JUDGED`; the identical turn with the model ⇒ 3, in ~6s). A blank value is
+    /// absent, and an explicit [`JudgeConfig::model`] always wins.
+    #[must_use]
+    pub fn with_session_model(mut self, model: Option<&str>) -> Self {
+        self.session_model = model
+            .filter(|model| !model.trim().is_empty())
+            .map(str::to_string);
+        self
     }
 
     /// The locked release ref from the optional manifest. An absent or unreadable manifest is not a
@@ -240,7 +260,9 @@ impl LibraryTransport {
         let child_path = self.provision.child.as_deref()?;
         let config_path = self.provision.managed_config.as_deref()?;
         let child_ref = self.locked_ref();
-        write_managed_config(config_path, self.cfg.model.as_deref(), child_ref.as_deref()).ok()?;
+        // #272: the override wins; the session's own model is the fallback the record names.
+        let model = self.cfg.model.as_deref().or(self.session_model.as_deref());
+        write_managed_config(config_path, model, child_ref.as_deref()).ok()?;
         let mut child = Command::new(child_path)
             .arg("--config")
             .arg(config_path)
@@ -694,6 +716,60 @@ done"#,
             "child default applies: {managed}"
         );
         assert_eq!(managed["other"], 1, "provisioning's other fields survive");
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_session_model_is_written_when_the_judge_override_is_unset() {
+        // #272: the record's decision is "model from the session's own config". A managed file
+        // with no model makes the child yield no constrained call at all (arm 6 measured 0
+        // `JUDGED`), so the session model must fill it — no invented name, and only the file.
+        let dir = temp_dir("session-model");
+        std::fs::write(dir.join("managed.json"), "{}").unwrap();
+        let child = child_script(
+            &dir,
+            "while IFS= read -r line; do /bin/echo 'not-json'; done",
+        );
+        let cfg = JudgeConfig {
+            model: None,
+            ..cfg()
+        };
+        let transport = LibraryTransport::new(cfg, provision(&dir, &child, None))
+            .with_session_model(Some("session-main"));
+        let verdict = transport.judge(&json!({}), &checks(), None, 2_000);
+        assert!(verdict.is_none());
+        let managed = std::fs::read_to_string(dir.join("managed.json")).unwrap();
+        let managed: Value = serde_json::from_str(&managed).unwrap();
+        assert_eq!(
+            managed["model"], "session-main",
+            "the session's own model fills an unset judge override: {managed}"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_judge_override_wins_over_the_session_model() {
+        let dir = temp_dir("override-wins");
+        std::fs::write(dir.join("managed.json"), "{}").unwrap();
+        let child = child_script(
+            &dir,
+            "while IFS= read -r line; do /bin/echo 'not-json'; done",
+        );
+        let cfg = JudgeConfig {
+            model: Some("judge-override".to_string()),
+            ..cfg()
+        };
+        let transport = LibraryTransport::new(cfg, provision(&dir, &child, None))
+            .with_session_model(Some("session-main"));
+        let _ = transport.judge(&json!({}), &checks(), None, 2_000);
+        let managed = std::fs::read_to_string(dir.join("managed.json")).unwrap();
+        let managed: Value = serde_json::from_str(&managed).unwrap();
+        assert_eq!(
+            managed["model"], "judge-override",
+            "an explicit JACK_JUDGE_MODEL is never replaced: {managed}"
+        );
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
     }

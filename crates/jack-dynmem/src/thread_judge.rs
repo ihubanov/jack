@@ -407,6 +407,22 @@ pub fn live_thread_judge_with(
     cfg: JudgeConfig,
     provision: crate::judge_child::JudgeProvision,
 ) -> HttpThreadJudge {
+    live_thread_judge_with_model(cfg, provision, None)
+}
+
+/// [`live_thread_judge_with`] that also carries the **session's** configured model (#272), so the
+/// library child's managed file names a model when `JACK_JUDGE_MODEL` did not. File-only: the HTTP
+/// arm ignores it entirely. An explicit [`JudgeConfig::model`] always wins.
+///
+/// **Run this off the session's async runtime** for the HTTP arm (its transport `block_on`s a
+/// private runtime).
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn live_thread_judge_with_model(
+    cfg: JudgeConfig,
+    provision: crate::judge_child::JudgeProvision,
+    session_model: Option<&str>,
+) -> HttpThreadJudge {
     // #224: the mode selects the transport. `Library` is the warm in-process judge child over
     // stdio; its entry point and managed config file are **paths** from provisioning (Jack does
     // NOT provision as a network side-door — #202), so with no child provisioned the library
@@ -415,7 +431,8 @@ pub fn live_thread_judge_with(
         if !provision.is_available() {
             return HttpThreadJudge::new(NoTransport);
         }
-        let library = crate::judge_child::LibraryTransport::new(cfg, provision);
+        let library = crate::judge_child::LibraryTransport::new(cfg, provision)
+            .with_session_model(session_model);
         return HttpThreadJudge::new(library);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -446,6 +463,18 @@ pub fn live_thread_judge_with(
     HttpThreadJudge::new(NoTransport)
 }
 
+/// Without `live-transport` there is no client to carry a session model to, so this is the same
+/// fail-open [`NoTransport`] as [`live_thread_judge_with`] (#272).
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub fn live_thread_judge_with_model(
+    _cfg: JudgeConfig,
+    _provision: crate::judge_child::JudgeProvision,
+    _session_model: Option<&str>,
+) -> HttpThreadJudge {
+    HttpThreadJudge::new(NoTransport)
+}
+
 /// The **live** judge transport for the report-back gate (#223): the same mode→transport policy as
 /// [`live_thread_judge`], but returned as the raw [`JudgeTransport`] the gate drives directly — its
 /// question is a one-off content read ([`did_report_back`]), not an objective judgement, so it does
@@ -470,11 +499,24 @@ pub fn live_judge_transport_with(
     cfg: JudgeConfig,
     provision: crate::judge_child::JudgeProvision,
 ) -> Box<dyn JudgeTransport> {
+    live_judge_transport_with_model(cfg, provision, None)
+}
+
+/// [`live_judge_transport_with`] that also carries the session's configured model (#272) for the
+/// library child's managed file. File-only: the HTTP arm ignores it.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn live_judge_transport_with_model(
+    cfg: JudgeConfig,
+    provision: crate::judge_child::JudgeProvision,
+    session_model: Option<&str>,
+) -> Box<dyn JudgeTransport> {
     if effective_mode(&cfg, &provision) == crate::judge::JudgeMode::Library {
         if !provision.is_available() {
             return Box::new(NoTransport);
         }
-        let library = crate::judge_child::LibraryTransport::new(cfg, provision);
+        let library = crate::judge_child::LibraryTransport::new(cfg, provision)
+            .with_session_model(session_model);
         return Box::new(library);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -499,6 +541,17 @@ pub fn live_judge_transport(_cfg: JudgeConfig) -> Box<dyn JudgeTransport> {
 pub fn live_judge_transport_with(
     _cfg: JudgeConfig,
     _provision: crate::judge_child::JudgeProvision,
+) -> Box<dyn JudgeTransport> {
+    Box::new(NoTransport)
+}
+
+/// Without `live-transport` the gate's judge is absent whatever the session model says (#272).
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub fn live_judge_transport_with_model(
+    _cfg: JudgeConfig,
+    _provision: crate::judge_child::JudgeProvision,
+    _session_model: Option<&str>,
 ) -> Box<dyn JudgeTransport> {
     Box::new(NoTransport)
 }
