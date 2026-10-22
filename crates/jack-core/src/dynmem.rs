@@ -347,11 +347,7 @@ static RESIDENT_STATS_TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::At
 /// Format: `RESIDENT-STATS turn=<n> pre=<bytes> post=<bytes> rss_kb=<n|na> budget_kib=<n>`. The
 /// `RESIDENT-STATS` prefix is load-bearing: an unanchored `turn=` read out of a pty stream is the
 /// same confound as an unanchored `ok:` grep.
-pub fn resident_stats_line(
-    enabled_kib: Option<usize>,
-    pre: usize,
-    post: usize,
-) -> Option<String> {
+pub fn resident_stats_line(enabled_kib: Option<usize>, pre: usize, post: usize) -> Option<String> {
     let budget_kib = enabled_kib?;
     let turn = RESIDENT_STATS_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let rss = rss_kb().map_or_else(|| "na".to_string(), |k| k.to_string());
