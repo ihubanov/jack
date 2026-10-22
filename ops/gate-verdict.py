@@ -439,10 +439,10 @@ def check_coverage(verdict_sha, tip, cwd, entries=None):
 
     hits = [path for path in changed if any(glob_matches(path, pat) for pat in entries)]
     if not hits:
-        return False, ["coverage: %d commit/change(s) between %s..%s; none touch a release input — "
+        return False, ["coverage: %d changed path(s) between %s..%s; none touch a release input — "
                        "the verdict still covers the tip"
                        % (len(changed), verdict_sha[:8], tip[:8])]
-    lines = ["coverage: STALE — %d release-input change(s) after the verdict sha:"
+    lines = ["coverage: STALE — %d release-input path(s) after the verdict sha:"
              % len(hits)]
     lines += ["  - " + path for path in hits[:12]]
     if len(hits) > 12:
