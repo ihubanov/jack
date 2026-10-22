@@ -768,7 +768,7 @@ impl Agent {
         let mut state = jack_dynmem::ThreadState::new(true).with_done_log(done_log);
         // #225 part 1: resolve the debug sink ONCE for this session. It is a file (`None` when the
         // env names none), so every tier/fold diagnostic below is legible in an interactive session
-        // the TUI owns — the failure the reference harness hit when it wrote to patched stderr.
+        // the TUI owns — the failure the source CLI hit when it wrote to patched stderr.
         let sink_path = jack_dynmem::sink();
         // Cold start: restore the newest finished objectives for this session before any new turn
         // is judged (the done ledger, slice 6).

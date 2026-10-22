@@ -27,18 +27,18 @@ crates/jack-provider/src/wire.rs:421	The `AnthropicWire` adapter struct definiti
 crates/jack-provider/src/wire.rs:427	`impl AnthropicWire` — the Messages-API wire adapter
 crates/jack-provider/src/wire.rs:466	`impl Provider for AnthropicWire` — the Messages-API wire adapter
 crates/jack-provider/src/wire.rs:468	The `AnthropicWire::name` return value `"anthropic-wire"` — the adapter id
-crates/jack-provider/src/wire.rs:630	Test: asserts the `anthropic-version` request header (§1) — wire identifier
-crates/jack-provider/src/wire.rs:774	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/wire.rs:778	Test: asserts the `AnthropicWire` adapter name
-crates/jack-provider/src/wire.rs:834	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
-crates/jack-provider/src/wire.rs:841	Test: expected egress-refusal message text
-crates/jack-provider/src/wire.rs:842	Test: expected `inference:anthropic-sdk-client` purpose label
-crates/jack-provider/src/wire.rs:854	Test: `AnthropicWire` with `https://api.anthropic.com`
-crates/jack-provider/src/wire.rs:860	Test: asserts the `inference:anthropic-sdk-client` purpose label
-crates/jack-provider/src/wire.rs:867	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
-crates/jack-provider/src/wire.rs:870	Test: expected egress-refusal message text
-crates/jack-provider/src/wire.rs:874	Test: `AnthropicWire` egress pass-through with a non-denylisted host
-crates/jack-provider/src/wire.rs:881	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/wire.rs:631	Test: asserts the `anthropic-version` request header (§1) — wire identifier
+crates/jack-provider/src/wire.rs:778	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/wire.rs:782	Test: asserts the `AnthropicWire` adapter name
+crates/jack-provider/src/wire.rs:838	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
+crates/jack-provider/src/wire.rs:845	Test: expected egress-refusal message text
+crates/jack-provider/src/wire.rs:846	Test: expected `inference:anthropic-sdk-client` purpose label
+crates/jack-provider/src/wire.rs:858	Test: `AnthropicWire` with `https://api.anthropic.com`
+crates/jack-provider/src/wire.rs:864	Test: asserts the `inference:anthropic-sdk-client` purpose label
+crates/jack-provider/src/wire.rs:871	Test: `AnthropicWire` egress-refusal string `https://anthropic.com`
+crates/jack-provider/src/wire.rs:874	Test: expected egress-refusal message text
+crates/jack-provider/src/wire.rs:878	Test: `AnthropicWire` egress pass-through with a non-denylisted host
+crates/jack-provider/src/wire.rs:885	Test: constructs the `AnthropicWire` adapter
 crates/jack-provider/src/live.rs:36	`use crate::wire::AnthropicWire` — the Messages-API wire adapter
 crates/jack-provider/src/live.rs:272	`impl AnthropicWire` — the live transport half of the Messages-API adapter
 crates/jack-provider/src/live.rs:358	Test: `use crate::wire::AnthropicWire`
