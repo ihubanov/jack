@@ -1110,7 +1110,11 @@ hunch-zipapp:
     # is the only place the Rust transport meets the shipped zipapp. `--ignored` is the gate:
     # the test FAILS (never skips) when JACK_HUNCH_E2E is unset, and the trace must show a
     # non-zero test count — `0 tests` here is a vacuous pass, not evidence.
-    - JACK_HUNCH_E2E=hunch.pyz cargo test -p jack-dynmem --test hunch_e2e -- --ignored
+    #
+    # The path MUST be absolute: cargo runs a test binary with its CWD set to the PACKAGE root
+    # (`crates/jack-dynmem`), not the workspace root, so a bare `hunch.pyz` resolves to
+    # `crates/jack-dynmem/hunch.pyz` and the test correctly panics "not a file" (p5642/70773).
+    - JACK_HUNCH_E2E="$CI_PROJECT_DIR/hunch.pyz" cargo test -p jack-dynmem --test hunch_e2e -- --ignored
   artifacts:
     paths: [hunch.pyz]
     expire_in: 1 week

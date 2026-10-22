@@ -130,7 +130,11 @@ fn checks() -> BTreeMap<String, YesNoCheck> {
     let mut checks = BTreeMap::new();
     checks.insert(
         "pin".to_string(),
-        YesNoCheck::new("Should this turn be pinned?", "it states a durable fact", "no"),
+        YesNoCheck::new(
+            "Should this turn be pinned?",
+            "it states a durable fact",
+            "no",
+        ),
     );
     checks
 }
@@ -199,11 +203,19 @@ fn the_bundled_hunch_answers_a_judge_call_through_the_library_transport() {
             .expect("managed config is JSON");
     assert_eq!(written["model"], "stub-model");
     assert_eq!(written["mode"], "one_token");
-    assert!(written["base_url"].as_str().unwrap_or_default().starts_with("http://127.0.0.1:"));
+    assert!(written["base_url"]
+        .as_str()
+        .unwrap_or_default()
+        .starts_with("http://127.0.0.1:"));
 
     // A real request reached the stub: the child did not answer from a cache or a fallback.
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1, "stub saw {} requests, expected exactly 1", seen.len());
+    assert_eq!(
+        seen.len(),
+        1,
+        "stub saw {} requests, expected exactly 1",
+        seen.len()
+    );
 
     drop(transport);
     let _ = std::fs::remove_dir_all(&dir);
