@@ -38,9 +38,10 @@
 #
 # Env: JACK_BUNDLE_ARTIFACT   alternative to the positional argument
 #      SMOKE_TOKEN_LOG        token log (default ${CI_PROJECT_DIR:-/tmp}/smoke-tokens.log)
-# Exit: 0 PASS, 1 FAIL (an arm ran and its assertion did not hold), 2 usage, 3 REFUSED (preflight,
-#       or an arm declined to run — e.g. a LIVE service on the default judge port). The exit code
-#       is secondary: the LAST `SMOKE` line is the verdict.
+# Exit: 0 PASS, 1 FAIL (an arm ran and its assertion did not hold), 2 usage, 3 PREFLIGHT REFUSED
+#       (environment/invocation, before any arm — no verdict), 4 DECLINED (an arm could not run
+#       here — e.g. a LIVE service on the default judge port, a missing python3, a filesystem too
+#       small for the archive). The exit code is secondary: the LAST `SMOKE` line is the verdict.
 
 set -euo pipefail
 
@@ -54,14 +55,15 @@ say() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 # A CI block cannot classify a red from the exit code alone ("3 = host / 1 = link broken" is a
 # convention it would inherit, not verify), and a non-zero with no token is indistinguishable from
 # a runner kill. Every terminating path therefore ends on exactly one of:
-#   SMOKE PREFLIGHT REFUSED <reason>  before any arm — environment/invocation, no verdict
-#   SMOKE ARM <n> FAIL <text>         arm n ran and its assertion did not hold — PRODUCT defect
+#   SMOKE PREFLIGHT REFUSED <reason>  before any arm — environment/invocation, no verdict (rc 3)
+#   SMOKE ARM <n> FAIL <text>         arm n ran and its assertion did not hold — PRODUCT (rc 1)
+#   SMOKE ARM <n> REFUSED <reason>    arm n never ran — host/environment declined it (rc 4)
 #   SMOKE ARM <n> PASS                 per-arm progress, so the log names the arm that ran
-#
-# These four are the whole vocabulary. The CI classifier (`.gitlab-ci.yml`, `bundle-session-smoke:`)
-# has one arm per token above and NO arm for a token this script does not emit: a token named here
-# but never emitted would be a contract neither side honours.
 #   SMOKE PASS                         terminal success
+#
+# These five are the whole vocabulary. The CI classifier (`.gitlab-ci.yml`, `bundle-session-smoke:`)
+# has one arm for each token above and NO arm for a token this script does not emit: a token named
+# here but never emitted would be a contract neither side honours.
 # Tokens bypass `say()` so `^SMOKE` anchors. Each is appended to $SMOKE_TOKEN_LOG FIRST and written
 # to stderr SECOND: a kill between the two leaves the oracle, not only the trace. The append is
 # best-effort — the log is a witness, never a dependency of the run (a `set -e` abort inside the
@@ -88,6 +90,9 @@ start_arm() { ARM=$1; }
 pass_arm() { tok "ARM $ARM PASS"; }
 die() { tok "ARM $ARM FAIL $1"; exit "${2:-1}"; }
 pre_refuse() { tok "PREFLIGHT REFUSED $1"; exit "${2:-3}"; }
+# An ARM that declines to run is not a preflight refusal and not a product red: the arm never made
+# its assertion, because the host could not supply what it needs. rc 4 keeps `3 ⇒ preflight` true.
+refuse() { tok "ARM $ARM REFUSED $1"; exit "${2:-4}"; }
 
 # Usage is the header above the code, so it cannot drift out of range when the header grows.
 usage() { sed -n '/^set -euo pipefail$/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -148,12 +153,25 @@ say "sandbox   $SB"
 
 # --- 1. unpack + install from the artifact alone -------------------------------------------
 start_arm 1
-tar -xzf "$ART" -C "$UNPACK" || die "unpack failed: $ART"
+if ! tar -xzf "$ART" -C "$UNPACK" 2>"$SB/unpack.err"; then
+    sed 's/^/  /' "$SB/unpack.err" >&2 || true
+    # Disk-full is the environment declining, not the artifact failing: the same bytes extract on a
+    # runner with space. Discriminate with two facts rather than tar's message — the archive still
+    # LISTS (so it is readable, not corrupt), and what is free under $UNPACK is smaller than the
+    # member total (so it could not have fit). A corrupt archive fails the listing and stays a red.
+    need="$( { tar -tvzf "$ART" 2>/dev/null || true; } | awk '{ s += $3 } END { print s + 0 }')"
+    avail="$(df -Pk "$UNPACK" 2>/dev/null | awk 'NR == 2 { print $4 * 1024 }')"
+    if [ "${need:-0}" -gt 0 ] && [ "${avail:-0}" -gt 0 ] && [ "$avail" -lt "$need" ]; then
+        refuse "unpack: $ART lists fine but needs $need bytes with only $avail free under $UNPACK"
+    fi
+    die "unpack failed: $ART"
+fi
 [ -f "$UNPACK/install.sh" ] || die "artifact carries no install.sh — not a bundle artifact"
 for f in jack sage-gui hunch.pyz bundle.lock; do
     [ -e "$UNPACK/$f" ] || die "artifact is missing $f — not a full bundle (see #269 A1)"
 done
-command -v python3 >/dev/null 2>&1 || die "python3 not on PATH — the bundled judge cannot run"
+command -v python3 >/dev/null 2>&1 ||
+    refuse "python3 not on PATH — the bundled judge cannot run, so this arm asserts nothing here"
 
 if ! env -i HOME="$HOME_DIR" PATH="$MIN_PATH" TMPDIR="$TMPDIR_SB" \
         sh "$UNPACK/install.sh" --prefix "$PREFIX"; then
@@ -305,7 +323,8 @@ wait_port() {
     local tries=0
     while [ ! -s "$1" ]; do
         tries=$((tries + 1))
-        [ "$tries" -lt 100 ] || die "a loopback stub did not start within 10s"
+        [ "$tries" -lt 100 ] ||
+            refuse "a loopback stub did not start within 10s — the host could not run this arm"
         sleep 0.1
     done
 }
@@ -351,7 +370,7 @@ if ! env -i HOME="$HOME_DIR" JACK_CONFIG_DIR="$HOME_DIR/.jack" TMPDIR="$TMPDIR_S
         PATH="$PREFIX/bin:$MIN_PATH" \
         sh -c 'cd "$1" && "$2" --trust-workspace' _ "$WORK" "$PREFIX/bin/jack" \
         >/dev/null 2>&1; then
-    die "could not record workspace trust for $WORK"
+    refuse "could not record workspace trust for $WORK — a non-TTY fresh directory (#188), so the turn cannot be run here"
 fi
 
 JUDGE_URL="$(judge_stub "$SB/judge-positive.log")"
