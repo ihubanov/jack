@@ -54,6 +54,7 @@ use jack_dynmem::{
     add_chunk, chunk_candidate, open_vector_store, search_scoped, Chunk, RecallDeps, RecallSource,
     RecalledItem, VectorStore,
 };
+use jack_provider::Message;
 
 /// The **recall scope** a reader may draw candidates from (#220 slice 4; ledger #228 row 21, the
 /// read-scoping half). Two sessions sharing one cwd and one store must never recall each other.
@@ -305,6 +306,143 @@ impl DynmemStore {
 #[must_use]
 pub fn store_recall(config_home: impl AsRef<Path>) -> Box<dyn RecallDeps + Send + Sync> {
     Box::new(StoreRecall::open(config_home.as_ref().join("dynmem")))
+}
+
+/// #277: bound the **resident** conversation's memory. The fold shrinks the wire with a copy; the
+/// live `Vec<Message>` keeps every past tool result (text, a Read tool's base64 image, a document
+/// Read's transcript-only binary) until the process exits, so RSS climbs per turn. This releases
+/// old payloads to small stubs in place — the full content is already in the session transcript —
+/// and is called at the top of every turn ([`crate::Agent::run_with`]), after the previous turn was
+/// persisted and before this turn adds anything, so no on-disk record is ever stubbed.
+///
+/// The budget is **bytes** ([`jack_dynmem::DEFAULT_RESIDENT_BUDGET_BYTES`]), not tokens: the token
+/// ruler prices an image at a flat 2 000 tokens by design (spec §15.6), which is why the token-based
+/// fold trigger is size-blind and could not be the release's gate.
+pub fn release_resident(messages: &mut [Message]) -> jack_dynmem::ResidentStats {
+    jack_dynmem::evict_resident_payloads(messages, jack_dynmem::ResidentLimits::default())
+}
+
+#[cfg(test)]
+mod resident_growth_tests {
+    //! #277's CI measurement: drive N turns whose tool results carry a large text payload **and** a
+    //! base64 image, record the retained payload bytes per turn, and assert growth is bounded. The
+    //! control arm runs the same driver with the release disabled and must red the same assertion —
+    //! otherwise the bound would be vacuously true.
+
+    use super::*;
+    use jack_dynmem::{retained_payload_bytes, ResidentLimits};
+    use jack_provider::{ContentBlock, Role};
+    use serde_json::{json, Value};
+
+    /// Per-turn payloads: 128 KiB of text plus a 512 KiB base64 image (the shape a Read of an image
+    /// produces — the exact payload the token ruler underprices).
+    const TEXT_BYTES: usize = 128 * 1024;
+    const IMAGE_BYTES: usize = 512 * 1024;
+    const TURNS: usize = 40;
+    const BUDGET: usize = 2 * 1024 * 1024;
+    const KEEP_RECENT: usize = 4;
+
+    fn turn_messages(turn: usize) -> [Message; 2] {
+        let id = format!("t{turn}");
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: json!({ "file_path": "img.png" }),
+                }],
+                is_meta: false,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::Array(vec![
+                        json!({ "type": "text", "text": "x".repeat(TEXT_BYTES) }),
+                        json!({
+                            "type": "image",
+                            "source": { "type": "base64", "media_type": "image/png",
+                                        "data": "A".repeat(IMAGE_BYTES) },
+                        }),
+                    ]),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+            },
+        ]
+    }
+
+    /// The shared driver: one turn (a tool call + its heavy result), then the release pass, then a
+    /// retained-bytes measurement. `limits` is the only variable between the two arms.
+    fn drive(limits: ResidentLimits) -> (Vec<usize>, Vec<Message>) {
+        let mut history = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: "go".into() }],
+            is_meta: false,
+        }];
+        let mut per_turn = Vec::with_capacity(TURNS);
+        for turn in 0..TURNS {
+            history.extend(turn_messages(turn));
+            jack_dynmem::evict_resident_payloads(&mut history, limits);
+            per_turn.push(retained_payload_bytes(&history));
+        }
+        (per_turn, history)
+    }
+
+    /// **The** assertion, evaluated by both arms.
+    fn growth_is_bounded(per_turn: &[usize], bound: usize) -> bool {
+        per_turn.iter().all(|&bytes| bytes <= bound)
+    }
+
+    #[test]
+    fn retained_bytes_stay_bounded_across_turns() {
+        let limits = ResidentLimits {
+            budget_bytes: BUDGET,
+            keep_recent: KEEP_RECENT,
+            stub_head_bytes: 512,
+        };
+        let (per_turn, history) = drive(limits);
+        assert!(
+            growth_is_bounded(&per_turn, BUDGET),
+            "retained payload must stay within the byte budget: {per_turn:?}"
+        );
+        // The release is the reason: without it, the same driver is far over the bound (next test).
+        // Structure is preserved: one user message + two per turn, every tool_use still paired.
+        assert_eq!(history.len(), 1 + 2 * TURNS);
+        for pair in history[1..].chunks(2) {
+            let ContentBlock::ToolUse { id, .. } = &pair[0].content[0] else {
+                panic!("tool_use preserved in place");
+            };
+            let ContentBlock::ToolResult { tool_use_id, .. } = &pair[1].content[0] else {
+                panic!("tool_result preserved in place");
+            };
+            assert_eq!(id, tool_use_id, "tool pairing survives the release");
+        }
+        // The recent window is verbatim: its images are still images.
+        let last = history.last().unwrap();
+        let ContentBlock::ToolResult { content, .. } = &last.content[0] else {
+            panic!("recent result preserved");
+        };
+        assert_eq!(content[1]["type"], "image", "recent context stays verbatim");
+    }
+
+    #[test]
+    fn the_same_bound_reds_with_the_release_disabled() {
+        // Control arm: identical driver, release disabled. The assertion above must be FALSE here,
+        // proving it is measuring the release and not passing vacuously.
+        let (per_turn, _) = drive(ResidentLimits::disabled());
+        assert!(
+            !growth_is_bounded(&per_turn, BUDGET),
+            "control must exceed the bound without the release: last = {:?}",
+            per_turn.last()
+        );
+        assert!(
+            *per_turn.last().unwrap() > BUDGET,
+            "the disabled arm retains every byte"
+        );
+    }
 }
 
 #[cfg(test)]
