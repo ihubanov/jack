@@ -260,7 +260,33 @@ Advisory. The mock broadcasts `participants` when a **new `say` author** appears
 `type === "participants"`). A lone Jack session need not emit it — or may send `["<its author>"]`.
 Nothing depends on it.
 
+### 10.6 Subscribe before snapshot — `ready.seq` must not predate the subscription
+
+§6 makes `seq` gapless **per connection**, which constrains *when* a producer may take the
+high-water mark, not only what it writes:
+
+- The connection's subscriber MUST be registered **before or atomically with** the snapshot that
+  fixes `ready.seq`. Snapshot-then-subscribe leaves a window in which a frame is numbered and
+  written to nobody; the client cannot detect the gap and cannot replay past it, because it never
+  learned the frame existed.
+- `ready.seq = H` is a promise: *every* frame with `seq > H` will be delivered live on this
+  connection, and every frame `≤ H` is available for replay. A producer that cannot hold that
+  promise across its own subscription window MUST NOT advance past it.
+
+**Producer contract:** hold the registry write lock across (attach subscriber → read high-water →
+enqueue `ready`). Releasing the lock in order to *send* `ready` reopens the window; number and
+enqueue inside it, send outside it.
+
+**Basis — derived, not observed.** §9 records that the observed CLI serves none of this, so there
+is no producer there to capture. This is a producer-contract requirement under §10, derived from
+§6's invariant plus a measured defect in Jack's own producer:
+`server::tests::hello_gets_ready_then_live_frames` hung for 23.5 min at `ad3f1efd` because the
+subscriber was attached after the snapshot — the frames under test had already been numbered and
+dropped, so nothing but the timeout terminalled the test. The fix changed lock discipline only;
+the wire frames are unchanged, which is why this is a contract clause rather than a new capture.
+
 > **Observation basis:** consumer source read (herdr-web-jack, a *separate* project — the
 > interoperating client, not the observed CLI's tree); mock-producer emit; the frame
 > payloads in `herdr/agent-stream-frames.log`. The observed CLI itself serves none of this (§9).
+> §10.6 alone is a producer-contract derivation, per its own basis note.
 
