@@ -103,7 +103,7 @@ records what the help text states about each flag.
 | `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:540` |
 | `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:218`; choice check `main.rs:700` |
 | `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:508`; choice check `main.rs:724` |
-| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | gap | no parser field; declared `core-planned` — `surface-gaps.txt:35` (#155) |
+| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | dropped-with-ruling | present + REFUSED (#172, routed scope: presence not discovery) — `main.rs` `plugin_dir` field, `plugin_cmd.rs::plugin_dir_refused` |
 | `-p`, `--print` | — | Print response and exit. Workspace trust dialog skipped in this mode | implemented | `main.rs:214` |
 | `--replay-user-messages` | — | Re-emit user messages from stdin (with `--input-format=stream-json` + `--output-format=stream-json`) | implemented | `main.rs:227` |
 | `-r`, `--resume` | `[value]` | Resume by session ID, or open picker | implemented | `main.rs:528` |
@@ -234,7 +234,7 @@ the exit-1 rejection, and emits `output_config.effort`; its resolved value is ob
 | `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:605` |
 | `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:601` |
 | `mcp` | Configure and manage MCP servers (`add`, …) | gap | no `Subcommand` variant; declared `core-planned` — `surface-gaps.txt:38` (#155) |
-| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | gap | no `Subcommand` variant; declared `core-planned` — `surface-gaps.txt:37` (#155) |
+| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | dropped-with-ruling | present + REFUSED (#172, routed scope: presence not discovery) — `main.rs` `TopSubcommand::Plugin` (visible, `visible_alias = "plugins"`), `plugin_cmd.rs` |
 | `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:607` |
 | `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:603` |
 
