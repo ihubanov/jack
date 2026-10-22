@@ -94,6 +94,11 @@ pub struct AgentConfig {
     /// model name — that is the observed contract (`--fallback-model nosuchmodel -p hi` → a turn
     /// runs, `docs/spec/core/observation-sweep-noninteractive.md` §#167).
     pub fallback_model: Option<String>,
+    /// **#277 witness** (`--resident-stats <budget_kib>`, hidden): sample the resident tool-result
+    /// payload on BOTH sides of the release at each `run_with` entry, and use `budget_kib` KiB as
+    /// the release budget instead of the shipped default. `None` (the default) is every existing
+    /// path, byte-identical: no sampling, shipped budget.
+    pub resident_stats_kib: Option<usize>,
 }
 
 impl Default for AgentConfig {
@@ -109,6 +114,7 @@ impl Default for AgentConfig {
             agent_id: None,
             dynmem_scope: crate::dynmem::ScopeMode::Session,
             fallback_model: None,
+            resident_stats_kib: None,
         }
     }
 }
@@ -940,7 +946,27 @@ impl Agent {
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
         // tool-result payloads here can never stub an on-disk record; this turn's messages do not
         // exist yet. The fold shrinks only the wire copy — this shrinks the live history.
-        crate::dynmem::release_resident(&mut messages);
+        //
+        // `--resident-stats <budget_kib>` (hidden witness): sample BOTH sides of the release. A
+        // post-only line cannot distinguish "eviction worked" from "nothing ever accumulated", so
+        // the harness requires an observed `pre > post` drop before it may report PASS.
+        let stats_kib = self.config.resident_stats_kib;
+        let pre_bytes = stats_kib.map(|_| jack_dynmem::retained_payload_bytes(&messages));
+        let stats = crate::dynmem::release_resident_with(
+            &mut messages,
+            stats_kib.map_or_else(jack_dynmem::ResidentLimits::default, |kib| {
+                jack_dynmem::ResidentLimits {
+                    budget_bytes: kib.saturating_mul(1024),
+                    ..jack_dynmem::ResidentLimits::default()
+                }
+            }),
+        );
+        if let Some(pre) = pre_bytes {
+            let line = crate::dynmem::resident_stats_line(stats_kib, pre, stats.after_bytes);
+            if let Some(line) = line {
+                eprintln!("{line}");
+            }
+        }
         // #253: a resumed lead must learn its in-process teammates ended with the restart — folded
         // once, before the first turn, from the **restored** history alone (see `fold_teams_ended`).
         self.fold_teams_ended(&mut messages);

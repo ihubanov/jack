@@ -542,6 +542,27 @@ token trigger and the `IMAGE_DOC_TOKENS` constant are deliberately unchanged (se
 is not sampled by the test: the measured quantity is retained payload bytes, which is the quantity
 the fix controls.
 
+# Provenance — dynmem — the resident release's CADENCE and its witness (#277, slice 2)
+
+**Jack's own design, measured on Jack.** The sibling harness's leak is the motivation in the issue
+body, not a source. Every row here was read or run at the revision named in the row.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-22 | **The release runs once per RUN, not once per turn.** `Agent::run_with` calls `release_resident` BEFORE its loop, so an interactive session releases at the start of each user prompt, and a `-p` turn releases once, on the history it restored. There is exactly one production call site; every other caller is a test. | Read at `eeaa0d17`: `crates/jack-core/src/agent.rs:949` (the single call, above the loop) — `grep -rn release_resident crates/` returns no other production site. | — | — |
+| 2026-10-22 | **The non-interactive path can never exercise the release, by construction.** `-p` sets `max_turns: 8`, so a run holds at most `1 + 2×8 = 17` messages; the release never touches the last `keep_recent: 16` messages. Only the Text prompt falls outside the window and it carries no tool-result payload, so evictable bytes are 0 at any payload size. A `-p` witness would report green on a release that never ran. | Read at `eeaa0d17`: `crates/jack-cli/src/turn.rs:719` (`max_turns: 8`), `crates/jack-dynmem/src/resident.rs:56` (`DEFAULT_RESIDENT_KEEP_RECENT = 16`), `resident.rs:160` (`cut = total − keep_recent`). | — | — |
+| 2026-10-22 | **The shipped unit test's cadence differs from production.** `resident_growth_tests::drive` calls `evict_resident_payloads` once per turn inside its loop; production calls it once per run. The test remains a valid, non-vacuous test of the eviction FUNCTION (its disabled arm must exceed the bound), but its result does not certify the session's per-run cadence. | `crates/jack-core/src/dynmem.rs` `resident_growth_tests::drive` (the call inside the turn loop) vs `crates/jack-core/src/agent.rs:949`. | — | — |
+| 2026-10-22 | **Per-turn eviction mid-run cannot be adopted without changing persistence.** The interactive driver persists only the messages a run ADDED, after the run returns (`start = history.len()` … `record_message` for `result.messages[start + 1..]` … `history = result.messages`). Stubbing mid-run would write the stubs to the transcript, breaking the on-disk-complete requirement. Per-run is therefore the design, not an oversight. | Read at `eeaa0d17`: `crates/jack-cli/src/interactive.rs:980`, `:1183`, `:1203`. | — | — |
+| 2026-10-22 | **The witness is opt-in and samples BOTH sides of the release.** `--resident-stats <budget_kib>` (hidden) prints one `RESIDENT-STATS turn=<n> pre=<bytes> post=<bytes> rss_kb=<n\|na> budget_kib=<n>` line at each run entry, `pre` before the release and `post` after, and lowers the release budget so the pass is reachable in a bounded number of prompts. Absent, no line is emitted and every run is byte-identical. | `crates/jack-core/src/dynmem.rs` `resident_stats_line` + `resident_stats_tests::the_flag_being_absent_emits_no_line`, `the_line_is_prefixed_and_carries_both_sides_and_the_budget`; wired at `crates/jack-core/src/agent.rs` (the `resident_stats_kib` branch at the release seam), `crates/jack-cli/src/main.rs` (`--resident-stats`, `hide = true`), `crates/jack-cli/src/turn.rs`, `crates/jack-cli/src/interactive.rs`. | — | — |
+| 2026-10-22 | **The harness verdict cannot pass vacuously.** `ops/dynmem-resident-budget.sh` drives N prompts of one session through the shipped binary against a loopback stub (a 1.2 MB single-line text Read and a 1.08 MB PNG Read, alternating), and requires at least one observed DROP (`pre > post`) AND every post-drop sample under the limit for PASS; no drop is INCONCLUSIVE. Its `--self-test` proves the FAIL path fires on a planted 2 MiB/turn series. | `ops/dynmem_resident_budget.py --self-test`: bounded series PASS, planted-growth FAIL, no-drop INCONCLUSIVE, short series INCONCLUSIVE, parser rows as printed. | — | — (stub fixtures generated in-job) |
+
+**Scope of this slice / non-coverage.** The witness runs at a REDUCED budget (`budget_kib=` is on
+every line): it proves the mechanism and the bound, not the shipped 64 MiB default's value — that
+default only decides WHEN eviction starts. It witnesses per-RUN (per-prompt) boundedness, which is
+production's cadence; it does not claim per-turn shedding, which rows 1 and 4 rule out by design.
+`rss_kb` is recorded for context and is not the assertion (allocator retention makes RSS a noisy
+quantity; the assertion is on retained payload bytes, the quantity the release controls).
+
 # Provenance — dynmem — the embedding client + transcript vector store
 
 **Ported from the operator's own code, not from the running reference.** The source is the staged
