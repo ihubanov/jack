@@ -73,8 +73,10 @@ Ordered by how much of the comparator each one would have to invent.
    capability verdict.
 4. **Reference-side skill/agent roster (T05)** — two pending manifests are all that stand between
    this map and a compared row.
-5. **Tool-result truncation (#199)** — captured, never replayed. No manifest and no source
-   reference to the payload (grep over `crates/`, `conformance/`, `ops/`).
+5. **Tool-result truncation (#199)** — captured, never replayed. The payload is declared by
+   `fixtures/tui/199-tool-result-truncation.meta.json`, but nothing executes that declaration: no
+   runner driver produces the next-request `tool_result` observable, and `ops/parity` has no CI
+   job at this sha. Consumer gap: #192 open item 1.
 6. **Successful Edit/Write bytes (T02, T10)** — only refusal/gating paths have manifests.
 7. **Positive Glob listing (T01)** — only the no-match contract is executed.
 8. **MCP bridging, SAGE onboarding, stream-json** — pending manifests, one of them behind a
