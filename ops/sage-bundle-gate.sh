@@ -229,7 +229,7 @@ _self_test() {
         printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
         mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
         cp "$LOCK" "$tmp/stage/sage-version.lock"
-        printf 'HUNCH_TAG=%s\nHUNCH_SHA=%s\nHUNCH_REQUIRED=1\n' "$tag" "$sha" >"$tmp/stage/bundle.lock"
+        printf 'HUNCH_TAG=%s\nHUNCH_SHA=%s\nHUNCH_REQUIRED=%s\n' "$tag" "$sha" "${5:-1}" >"$tmp/stage/bundle.lock"
         # NON-empty: the gate checks `-s`, so a zero-byte member must not be the fixture norm —
         # otherwise every drop-member case would red on the fixture rather than on the gate.
         printf '# fixture member\n' >"$tmp/stage/ops/sage-pin-check.sh"
@@ -381,8 +381,78 @@ _self_test() {
         echo "FAIL: LEGACY artifact with a baked endpoint NOT caught (scan is inside the else)"; fails=$((fails + 1))
     else echo "ok:   baked endpoint rejected in a LOCKLESS artifact"; fi
 
+    # --- #276: four branches the mutation audit proved UNASSERTED ---------------------------
+    # Each could have its EFFECT replaced and the suite still went green, because no fixture
+    # reached it. Every fixture below asserts the branch's OWN message (or, for the note, its
+    # text AND the green), not just rc: an exit-code-only fixture is how a sibling branch rots
+    # behind another (same lesson as the "not executable" fixture at (3) above).
+
+    # (a) :34 — the existence guard. Delete it and the call still reds one step later
+    # ("contains no ./sage-gui"), so only the message proves THIS branch ran.
+    local ntout ntrc=0
+    ntout="$(check_bundle "$tmp/no-such-tarball.tgz" 2>&1)" || ntrc=$?
+    if [ "$ntrc" -eq 0 ]; then
+        echo "FAIL: absent tarball NOT caught"; fails=$((fails + 1))
+    elif ! printf '%s' "$ntout" | grep -q 'no tarball at'; then
+        echo "FAIL: absent tarball red for the WRONG reason (existence guard rotted): $ntout"; fails=$((fails + 1))
+    else echo "ok:   absent tarball rejected AS missing"; fi
+
+    # (b) :50 — the member is LISTED but cannot be EXTRACTED. A hardlink entry to a missing
+    # target is the only shape that passes the presence grep and then fails extraction: GNU tar
+    # resolves hardlinks inside an archive regardless of argv order, so a pure-tar fixture cannot
+    # reach this branch (measured). Delete the branch and the call reds one step later ("not
+    # executable"), so the message is the control.
+    python3 - "$tmp/unlinkable.tgz" <<'PY276'
+import sys, tarfile
+t = tarfile.open(sys.argv[1], "w:gz")
+ti = tarfile.TarInfo("./sage-gui"); ti.type = tarfile.LNKTYPE; ti.linkname = "./absent"; ti.size = 0
+t.addfile(ti); t.close()
+PY276
+    local uxout uxrc=0
+    uxout="$(check_bundle "$tmp/unlinkable.tgz" 2>&1)" || uxrc=$?
+    if [ "$uxrc" -eq 0 ]; then
+        echo "FAIL: unextractable ./sage-gui NOT caught"; fails=$((fails + 1))
+    elif ! printf '%s' "$uxout" | grep -q 'could not extract ./sage-gui from'; then
+        echo "FAIL: unextractable member red for the WRONG reason (extract branch rotted): $uxout"; fails=$((fails + 1))
+    else echo "ok:   unextractable ./sage-gui rejected AS unextractable"; fi
+
+    # (c) :75 — the FULL-archive extraction. ./sage-gui extracts fine on its own, so the member
+    # branch is not what reds here: a second, broken hardlink member makes the whole-archive
+    # extract fail while the single-member extract succeeds.
+    python3 - "$tmp/broken_member.tgz" "$tag" "$short" <<'PY276'
+import sys, tarfile, io
+path, tag, short = sys.argv[1], sys.argv[2], sys.argv[3]
+t = tarfile.open(path, "w:gz")
+data = ("#!/bin/sh\necho \"sage-gui %s (commit %s)\"\n" % (tag, short)).encode()
+ti = tarfile.TarInfo("./sage-gui"); ti.size = len(data); ti.mode = 0o755
+t.addfile(ti, io.BytesIO(data))
+b = tarfile.TarInfo("./broken"); b.type = tarfile.LNKTYPE; b.linkname = "./absent"; b.size = 0
+t.addfile(b); t.close()
+PY276
+    local fxout fxrc=0
+    fxout="$(check_bundle "$tmp/broken_member.tgz" 2>&1)" || fxrc=$?
+    if [ "$fxrc" -eq 0 ]; then
+        echo "FAIL: archive whose FULL extract fails was accepted"; fails=$((fails + 1))
+    elif ! printf '%s' "$fxout" | grep -q 'could not extract'; then
+        echo "FAIL: full-extract failure red for the WRONG reason: $fxout"; fails=$((fails + 1))
+    elif printf '%s' "$fxout" | grep -q 'could not extract ./sage-gui from'; then
+        echo "FAIL: full-extract fixture red on the MEMBER branch, not the full-archive branch: $fxout"; fails=$((fails + 1))
+    else echo "ok:   failing FULL extract rejected AS full-extract failure"; fi
+
+    # (d) :104 — HUNCH_REQUIRED=0 with no hunch.pyz is a NOTE and the gate must stay GREEN.
+    # Both halves are asserted: rc 0 (kills a mutant that turns the note into a failure) AND the
+    # note text (kills a mutant that drops the statement while staying green).
+    mkfull "$tmp/hunch_optional.tgz" "hunch $tag+$sha" "hunch.pyz" "" 0
+    local orc=0 oout
+    oout="$(check_bundle "$tmp/hunch_optional.tgz" 2>&1)" || orc=$?
+    if [ "$orc" -ne 0 ]; then
+        echo "FAIL: HUNCH_REQUIRED=0 without hunch.pyz was rejected (rc=$orc)"; fails=$((fails + 1))
+    elif ! printf '%s' "$oout" | grep -q 'HUNCH_REQUIRED=0 and ./hunch.pyz absent'; then
+        echo "FAIL: optional-hunch artifact did not STATE that the judge was skipped: $oout"; fails=$((fails + 1))
+    else echo "ok:   HUNCH_REQUIRED=0 without hunch.pyz accepted AND stated"; fi
+
     if [ "$fails" -eq 0 ]; then
-        echo "SELF-TEST PASS: matching accepted; missing/!exec/INCOMPLETE-PIN (all by message)/drift; large artifact not false-FAILed (ordering asserted); every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact; doc placeholder tolerated; legacy terminal line honest"
+        echo "SELF-TEST PASS: matching accepted; missing/!exec/INCOMPLETE-PIN (all by message)/drift; large artifact not false-FAILed (ordering asserted); every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact; doc placeholder tolerated; legacy terminal line honest; #276 four branches by message (absent tarball, unextractable member, failing FULL extract, HUNCH_REQUIRED=0 note AND green)"
         exit 0
     fi
     echo "SELF-TEST FAIL: $fails case(s)"; exit 1
