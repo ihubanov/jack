@@ -29,6 +29,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// A `sage-gui serve` stand-in: answers the board read with the tasks seeded for the caller's
@@ -124,21 +125,37 @@ fn scratch(tag: &str) -> PathBuf {
 /// The bytes land in a sibling temp file that is chmod'd and then renamed over `path`. Writing
 /// `path` in place leaves a window where it is open for writing; a concurrent `fork()` from
 /// another test thread inherits that fd, and the child's `execve` of `path` then fails with
-/// ETXTBSY ("Text file busy"). `rename` never opens the target for writing, so the window does
-/// not exist. Two controls back it: `reinstalling_the_executable_changes_the_destination_inode`
+/// ETXTBSY ("Text file busy").
+///
+/// `rename` alone is **not** enough: the rename installs the *staging inode*, so a write fd for
+/// staging held by THIS process is a write fd for the executable itself once the rename lands.
+/// Rust opens files `O_CLOEXEC`, which closes the fd only at `execve` — after the kernel's
+/// ETXTBSY check — so a fork that copies the fd still poisons the exec. Job 73289 measured
+/// exactly that: `spawn stand-in node: Os { code: 26, kind: ExecutableFileBusy }` after the
+/// rename-only fix. So the write runs in a **short-lived child** (`sh` below), which exits before
+/// `write_executable` returns; the installing process then never holds a write fd for the inode
+/// at `path`, and there is nothing for a concurrent fork to copy.
+///
+/// Two controls back it: `reinstalling_the_executable_changes_the_destination_inode`
 /// (deterministic) and `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail`.
 fn write_executable(path: &Path, body: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create stand-in dir");
     }
     let staging = path.with_extension("tmp-stand-in");
-    std::fs::write(&staging, body).expect("write stand-in node");
-    let mut perms = std::fs::metadata(&staging)
-        .expect("stat stand-in")
-        .permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&staging, perms).expect("make stand-in executable");
-    std::fs::rename(&staging, path).expect("install stand-in node");
+    // Paths and body travel as positional args, never interpolated into the script.
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(concat!(
+            "set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\""
+        ))
+        .arg("sh")
+        .arg(&staging)
+        .arg(body)
+        .arg(path)
+        .status()
+        .expect("install stand-in node");
+    assert!(status.success(), "the stand-in installer failed: {status}");
     path.to_path_buf()
 }
 
@@ -535,6 +552,67 @@ fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
     assert_eq!(
         busy, 0,
         "ETXTBSY on {busy}/{ATTEMPTS} execs: a concurrent write fd reached the executable"
+    );
+}
+
+/// Control for the helper as the suite actually calls it: reinstall and spawn from the **same**
+/// process, where the child-installer is what closes the window.
+///
+/// `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail` installs from a separate
+/// process, so it cannot see an fd inherited by the spawner's own child. This one calls the real
+/// helper on a thread while the main thread execs the same path: with an in-process
+/// `std::fs::write` of the staging file, a fork during that write copies the staging fd, the
+/// rename lands it at `path`, and `execve(path)` fails ETXTBSY — the job 73289 red. With the
+/// install in a short-lived child, this process never holds that fd, so the count must be 0.
+///
+/// Same two vacuity hazards are closed as in the sibling control: a writer-side failure panics
+/// (the helper asserts its child's status), and any error other than ETXTBSY is a distinct panic.
+#[test]
+fn installing_the_executable_in_process_never_poisons_a_concurrent_spawn() {
+    const ATTEMPTS: usize = 200;
+    /// `ETXTBSY` from `execve` — the write fd reaching the exec.
+    const ETXTBSY: i32 = 26;
+
+    let dir = scratch("install-race");
+    let path = dir.join("probe-bin");
+    let body = "#!/bin/sh\nexit 0\n";
+    write_executable(&path, body);
+
+    let stop = AtomicBool::new(false);
+    // The installer loop is also deadline-bounded: a panic below must fail the test, not hang it
+    // waiting for a thread whose stop flag is never set.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut busy = 0;
+    let mut other: Option<std::io::Error> = None;
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                write_executable(&path, body);
+            }
+        });
+        for _ in 0..ATTEMPTS {
+            match Command::new(&path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(_) => {}
+                Err(err) if err.raw_os_error() == Some(ETXTBSY) => busy += 1,
+                Err(err) => {
+                    other = Some(err);
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+
+    if let Some(err) = other {
+        panic!("spawn failed for a reason other than ETXTBSY: {err}");
+    }
+    assert_eq!(
+        busy, 0,
+        "ETXTBSY on {busy}/{ATTEMPTS} execs: an in-process write fd reached the executable"
     );
 }
 
