@@ -54,8 +54,10 @@ mod http;
 mod request;
 mod response;
 // The SAGE memory-WRITE result classifier (#210, H-57) — ported from the operator's
-// `memory-orchestration/sageSubmitClassify.ts`. The write ROUTE is not wired yet; this is the half
-// the spec says a naive port gets wrong, and it is asserted independently of the wire.
+// `memory-orchestration/sageSubmitClassify.ts`, and wired into the transport: every
+// `/v1/memory/submit` answer is classified before it is acted on, so an indeterminate write is
+// never resubmitted and a generic 503 is never blind-retried. The failure is no longer discarded
+// (the `sage_remember` caller reports it), and `JACK_SAGE_VERIFY_WRITE` opts into a read-back.
 mod submit_class;
 mod wire;
 

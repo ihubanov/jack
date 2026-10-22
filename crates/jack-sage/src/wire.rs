@@ -102,6 +102,10 @@ pub const RECALL_MODE_SEMANTIC: &str = "semantic_only";
 pub const RECALL_MODE_KEYWORD: &str = "keyword_only";
 /// The observed agent-key env (an explicit override of the default key path).
 pub const AGENT_KEY_ENV: &str = "SAGE_AGENT_KEY";
+/// Opt-in read-back of a committed write (#210): a 2xx proves the call was accepted, not that the
+/// memory is readable. `1`/`true` enables one signed embed+query round-trip after a successful
+/// submit and a loud line when the content is not visible.
+pub const VERIFY_WRITE_ENV: &str = "JACK_SAGE_VERIFY_WRITE";
 
 /// Build the exact bytes signed for one request (the **observed** canonicalisation).
 ///
@@ -448,6 +452,13 @@ pub struct HttpSageConfig {
     /// Whether `sage_remember` also submits the fact to the node (the commit half of the round
     /// trip). The write shape is observed in the same capture (`POST /v1/memory/submit`).
     pub commit_on_remember: bool,
+    /// Opt-in read-back of a just-committed write (`JACK_SAGE_VERIFY_WRITE`, #210).
+    ///
+    /// A 2xx from `/v1/memory/submit` proves the node *accepted* the call, not that the memory is
+    /// readable. When set, a successful commit is followed by one signed embed+query round-trip and
+    /// a loud line when the content is not visible. Off by default: it doubles the write's
+    /// round-trips and needs a working embedder.
+    pub verify_write: bool,
 }
 
 impl HttpSageConfig {
@@ -469,16 +480,27 @@ impl HttpSageConfig {
             return Ok(None);
         }
         let endpoint = endpoint.trim_end_matches('/').to_string();
-        let embed_endpoint = std::env::var(EMBED_URL_ENV)
+        // #226: the installer records the embedder it found (`<exe_dir>/../etc/jack/
+        // embed-managed.json`). The env is the override and wins; the file only fills an unset
+        // env — the same precedence the judge's managed config uses (#272).
+        let managed = managed_embed_path().and_then(|p| embed_from_managed(&p));
+        let embed_env = std::env::var(EMBED_URL_ENV)
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty());
+        let embed_url = embed_env.clone().or_else(|| {
+            managed
+                .as_ref()
+                .map(|m| m.url.trim().to_string())
+                .filter(|u| !u.is_empty())
+        });
+        let embed_endpoint = embed_url
+            .as_deref()
             .map(|s| s.trim_end_matches('/').to_string())
             .unwrap_or_else(|| endpoint.clone());
-        // A dedicated embedder is "configured" when `JACK_EMBED_URL` is set non-empty. Retain the
-        // raw presence (not `embed_endpoint != endpoint`) so an embedder at the node's own URL
-        // still counts as configured — see the field docs (#226).
-        let embed_env = std::env::var(EMBED_URL_ENV).ok();
-        let embedder_configured = embed_env.is_some_and(|s| !s.trim().is_empty());
+        // A dedicated embedder is "configured" when the URL came from the env OR the install
+        // record — not inferred from `embed_endpoint != endpoint`, so an embedder at the node's
+        // own URL still counts as configured (see the field docs, #226).
+        let embedder_configured = embed_url.is_some();
         let agent_seed = read_agent_seed()?;
         let embedding_provider = std::env::var("JACK_SAGE_EMBEDDING_PROVIDER")
             .ok()
@@ -501,6 +523,11 @@ impl HttpSageConfig {
             provider: OBSERVED_PROVIDER.to_string(),
             domain_tag,
             commit_on_remember: true,
+            // #210: the write's read-back is opt-in. Absent/false keeps the write a single
+            // round-trip; `1`/`true` asks for the landing assertion.
+            verify_write: std::env::var(VERIFY_WRITE_ENV)
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")),
         }))
     }
 
@@ -514,6 +541,39 @@ impl HttpSageConfig {
     pub fn semantic_degraded(&self) -> bool {
         !self.embedder_configured
     }
+}
+
+/// The install-written embedder record (#226), relative to the executable's directory — the same
+/// `<exe_dir>/../etc/jack/` layout the installer uses for `judge-managed.json` (#272).
+const EMBED_MANAGED_REL: &str = "../etc/jack/embed-managed.json";
+
+/// What the installer recorded about the embedder it found at install time (#226).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+struct ManagedEmbed {
+    /// The OpenAI-compatible base URL the install probe reached.
+    #[serde(default)]
+    url: String,
+    /// The model that endpoint serves (recorded so the store can tell vector spaces apart, #227).
+    /// Not consumed by the client yet — vectors from two embedders are not comparable, so the
+    /// consumer that needs it is the store, not this transport.
+    #[serde(default)]
+    #[allow(dead_code)]
+    model: String,
+}
+
+/// Read an install-written embedder record. Absent, unreadable, non-JSON, or a record with an empty
+/// `url` all mean **no embedder** — the honest keyword-only state, never a guessed endpoint.
+fn embed_from_managed(path: &Path) -> Option<ManagedEmbed> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let record: ManagedEmbed = serde_json::from_str(&text).ok()?;
+    (!record.url.trim().is_empty()).then_some(record)
+}
+
+/// Where the installer writes the embedder record for THIS executable layout.
+fn managed_embed_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(EMBED_MANAGED_REL)))
 }
 
 fn read_agent_seed() -> Result<Vec<u8>, SageError> {
@@ -927,6 +987,23 @@ impl HttpSageTransport {
         Ok((response.status, parsed))
     }
 
+    /// Read back what was just written (#210): embed the submitted content and run
+    /// one signed query for it, then look for the exact text among the returned records.
+    ///
+    /// This is the only assertion that distinguishes "the node accepted the call" from "the memory
+    /// is there" — a `sage_remember` that reported success and did not land is the silence this
+    /// check exists to forbid. Opt-in via the config's `verify_write` (`JACK_SAGE_VERIFY_WRITE`),
+    /// because it costs an embed + a query round-trip on every write.
+    fn write_is_visible(&self, request: &RememberRequest) -> Result<bool, SageError> {
+        let embedding = self.embed(&request.content)?;
+        let query = RecallRequest::new(request.content.clone());
+        let response = self.query(&query, embedding)?;
+        Ok(response
+            .results
+            .iter()
+            .any(|record| record.content.trim() == request.content.trim()))
+    }
+
     /// The board **read**: a signed `GET /v1/memory/tasks` (observed shape). The node returns
     /// `{returned, total, scan_capped, tasks:[{memory_id, content, domain_tag, task_status,
     /// assignee, confidence_score, created_at}]}`; a bare array is also accepted. The task list is
@@ -1033,7 +1110,32 @@ impl SageTransport for HttpSageTransport {
                     // Best-effort commit: the *staging* contract is client-side and does not
                     // depend on the node, so a failed write still returns the observed staging
                     // result (a node that is down must not turn "record" into a hard error).
-                    let _ = self.submit(&request);
+                    //
+                    // It is NOT silent, though (#210): a discarded error made "the write landed"
+                    // and "the write was refused" produce byte-identical results. The failure and
+                    // the opt-in read-back both go to stderr, where the session log keeps them.
+                    match self.submit(&request) {
+                        Ok(()) => {
+                            if self.config.verify_write {
+                                match self.write_is_visible(&request) {
+                                    Ok(true) => {}
+                                    Ok(false) => eprintln!(
+                                        "sage-remember: WRITE NOT VISIBLE ON READ-BACK — the node \
+                                         accepted the submit but the content did not come back from \
+                                         the query; treat the record as staged-client-only"
+                                    ),
+                                    Err(e) => eprintln!(
+                                        "sage-remember: read-back could not run ({e}); the write's \
+                                         landing is unverified"
+                                    ),
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!(
+                            "sage-remember: commit failed ({e}); the record is staged client-side \
+                             only and is NOT in the node"
+                        ),
+                    }
                 }
                 serde_json::to_value(StagedRecord::ungrounded()).map_err(|e| SageError::Malformed {
                     tool: tool.to_string(),
@@ -1084,6 +1186,7 @@ mod egress_tests {
             provider: "test".into(),
             domain_tag: None,
             commit_on_remember: false,
+            verify_write: false,
         };
         HttpSageTransport::new(config).unwrap()
     }
@@ -1312,6 +1415,126 @@ mod egress_tests {
             seen.lock().unwrap().len(),
             2,
             "1 attempt + 1 retry, then stop"
+        );
+    }
+
+    /// #210 exit test (3a): a fence that never releases is retried **exactly three** times — four
+    /// attempts in total — and then stops. One more response is scripted than the schedule, so a
+    /// fourth retry would consume it and show up as a fifth request.
+    #[test]
+    fn a_write_is_retried_exactly_three_times_then_stops() {
+        let held = || http_response("503 Service Unavailable", r#"{"reason_code":"held"}"#);
+        let ok = || http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![held(), held(), held(), held(), ok()]);
+        let t = transport(&endpoint);
+        let request = RememberRequest::new("x");
+        let err = t
+            .submit_with_schedule(&request, &[Duration::ZERO, Duration::ZERO, Duration::ZERO])
+            .unwrap_err();
+        assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            4,
+            "1 attempt + exactly 3 retries, then stop (the 5th response must stay unconsumed)"
+        );
+    }
+
+    /// #210 exit test (3b): a **generic** 503 names no fence, so it is not retried at all — a blind
+    /// retry of an unknown 503 is how a write path hammers a node that is simply unavailable.
+    #[test]
+    fn a_generic_503_is_not_retried() {
+        let generic = http_response("503 Service Unavailable", r#"{"detail":"unavailable"}"#);
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![generic, ok()]);
+        let t = transport(&endpoint);
+        let err = t
+            .submit_with_schedule(&RememberRequest::new("x"), &[Duration::ZERO])
+            .unwrap_err();
+        assert!(matches!(err, SageError::Rejected { .. }), "{err:?}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "a generic 503 must fall through to Fail, never be retried"
+        );
+    }
+
+    /// #226: the install record is adopted only when it names a URL, and every other state is the
+    /// honest "no embedder" — an absent file, JSON that is not an object, and an empty `url` must
+    /// not be rounded up to a configured embedder.
+    #[test]
+    fn the_install_record_is_adopted_only_when_it_names_a_url() {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-sage-embed-managed-{}-{}",
+            std::process::id(),
+            "a"
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("embed-managed.json");
+
+        assert_eq!(embed_from_managed(&path), None, "absent → no embedder");
+
+        std::fs::write(&path, "{}").unwrap();
+        assert_eq!(
+            embed_from_managed(&path),
+            None,
+            "empty record → no embedder"
+        );
+
+        std::fs::write(&path, r#"{"url":"  ","model":"m"}"#).unwrap();
+        assert_eq!(
+            embed_from_managed(&path),
+            None,
+            "a blank url is not an embedder"
+        );
+
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(embed_from_managed(&path), None, "garbage → no embedder");
+
+        std::fs::write(
+            &path,
+            r#"{"url":"http://192.0.2.10:9501","model":"gte-Qwen2-1.5B-instruct"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            embed_from_managed(&path),
+            Some(ManagedEmbed {
+                url: "http://192.0.2.10:9501".into(),
+                model: "gte-Qwen2-1.5B-instruct".into(),
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #210 exit test (1): the opt-in read-back distinguishes "the node accepted the call" from
+    /// "the memory is there". Both halves are asserted, because a check that only ever answers
+    /// `true` cannot detect the defect it exists for.
+    #[test]
+    fn the_read_back_reports_landing_and_absence() {
+        let embed = http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#);
+        let found = http_response(
+            "200 OK",
+            r#"{"results":[{"memory_id":"m1","content":"a fact","memory_type":"fact",
+                "confidence_score":0.9}],"total_count":1,"filtered":{}}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![embed.clone(), found]);
+        let t = transport(&endpoint);
+        assert!(
+            t.write_is_visible(&RememberRequest::new("a fact")).unwrap(),
+            "the submitted content came back from the query"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2, "one embed + one query");
+
+        let embed = http_response("200 OK", r#"{"embedding":[0.1,0.2,0.3],"len":3}"#);
+        let other = http_response(
+            "200 OK",
+            r#"{"results":[{"memory_id":"m2","content":"a different fact","memory_type":"fact",
+                "confidence_score":0.9}],"total_count":1,"filtered":{}}"#,
+        );
+        let (endpoint, _) = serve_scripted(vec![embed, other]);
+        let t = transport(&endpoint);
+        assert!(
+            !t.write_is_visible(&RememberRequest::new("a fact")).unwrap(),
+            "a write that did not land must be reported as absent, not rounded up to success"
         );
     }
 

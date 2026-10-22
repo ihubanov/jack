@@ -62,6 +62,33 @@ correct for a private, local brain, so a user who answers nothing still gets one
 
 The wipe command must **actually empty the brain** (gate §5), not merely hide it.
 
+### 2.2 The embedding tier — probed, not asked (#226)
+
+Recall has two modes: semantic (an embedder is behind the node) and **keyword-only** (token
+overlap). The second mode is a valid state, but only if the product **says** it is in it — a report
+that always claims `semantic_only` makes a degraded brain indistinguishable from a working one (the
+#217 defect class). The contract:
+
+1. **The installer probes; the user is not asked.** If an OpenAI-compatible base is named
+   (`JACK_EMBED_URL`) and its `/v1/models` answers, the install records the **base URL** and the
+   **model it serves** in `<prefix>/etc/jack/embed-managed.json` — next to the judge's managed
+   config, and never baked into the artifact (`ops/sage-bundle-gate.sh` rejects a baked endpoint).
+   `install.sh:238-286` writes it; an existing record is the user's and is kept.
+2. **No reachable endpoint ⇒ no record, and a loud line.** The install says recall will be
+   KEYWORD-ONLY rather than guessing an endpoint.
+3. **The runtime adopts the record only when the env is unset.** `HttpSageConfig::from_env`
+   (`crates/jack-sage/src/wire.rs:548-573`) fills the embed URL from the record; the env still wins.
+   An absent, unreadable, or URL-less record means *no embedder* — tested by
+   `the_install_record_is_adopted_only_when_it_names_a_url`.
+4. **The envelope reports the mode it actually ran in.** `semantic_degraded` / `recall_mode` are
+   derived from whether an embedder is configured (`wire.rs:507-517`), not hardcoded.
+
+**Status (2026-10-22): DONE for the probe + record + report halves.** **REMAINING — jack-spec, next
+wave:** the reranker reuse half of #226 (`SAGE_RERANK_*`: reuse an engine/model already present
+instead of fetching 635 MB, and a configured fallback for the `managed` refusal). It needs a
+consumer on the spawn side (`crates/jack-cli/src/sage_node.rs` sets six env vars and none of the
+`SAGE_RERANK_*`), which is a design decision this page does not pre-empt.
+
 ---
 
 ## 3. Onboarding an agent added later

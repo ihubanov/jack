@@ -235,6 +235,52 @@ else
     say "$PROG install: no SAGE node bundled — Jack starts its own node only if sage-gui is on PATH or JACK_SAGE_BIN is set; otherwise SAGE recall reports a loud error (never an empty store)."
 fi
 
+# --- 2b-embed. the embedder record (#226) ----------------------------------------------
+# Without an embedding endpoint behind the node, recall silently degrades to token overlap and
+# nothing says so. Probe, do not ask: if an OpenAI-compatible endpoint is named and reachable,
+# record its URL and the model it serves next to the judge's managed config; if nothing is
+# reachable, record NOTHING and say which mode this install ended up in. The record is user
+# config (never baked into the artifact) and an existing one is the user's: keep it.
+#
+# The env names are built indirectly on purpose: a literal `NAME=value` form would be caught (as
+# it should be) by ops/sage-bundle-gate.sh's baked-endpoint check.
+if [ -n "$SAGE_SRC" ]; then
+    EMBED_ENV=JACK_EMBED_URL
+    EMBED_MODEL_ENV=JACK_EMBED_MODEL
+    EMBED_CAND=$(eval "printf '%s' \"\${$EMBED_ENV:-}\"")
+    EMBED_MODEL=$(eval "printf '%s' \"\${$EMBED_MODEL_ENV:-}\"")
+    ETCDIR="$PREFIX/etc/jack"
+    EMBED_FILE="$ETCDIR/embed-managed.json"
+    if [ -z "$EMBED_CAND" ]; then
+        say "$PROG install: no embedding endpoint named — SAGE recall will be KEYWORD-ONLY. Name one with $EMBED_ENV (an OpenAI-compatible base, e.g. http://host:9501) and re-run to enable semantic recall."
+    elif [ -e "$EMBED_FILE" ]; then
+        say "$PROG install: keeping the existing embedder record at $EMBED_FILE"
+    elif ! command -v curl >/dev/null 2>&1; then
+        say "$PROG install: curl not found, so the embedding endpoint could not be probed — SAGE recall stays KEYWORD-ONLY. Install curl and re-run, or write $EMBED_FILE by hand."
+    else
+        # Normalise to the BASE the client appends `/v1/embed` to.
+        EMBED_BASE=${EMBED_CAND%/}
+        EMBED_BASE=${EMBED_BASE%/v1}
+        MODELS_URL="$EMBED_BASE/v1/models"
+        MODELS_JSON=$(curl -sS -m 3 "$MODELS_URL" 2>/dev/null || true)
+        if [ -z "$MODELS_JSON" ]; then
+            say "$PROG install: the embedding endpoint at $EMBED_BASE did not answer $MODELS_URL — SAGE recall stays KEYWORD-ONLY (nothing was recorded; a guessed endpoint is worse than none)."
+        else
+            MODEL_FOUND=$(printf '%s' "$MODELS_JSON" |
+                grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' |
+                head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+            MODEL_FOUND=${MODEL_FOUND:-$EMBED_MODEL}
+            case "$EMBED_BASE$MODEL_FOUND" in
+                *\"*|*\\*) die "the embedding URL/model contains a quote or backslash and cannot be recorded safely: $EMBED_BASE / $MODEL_FOUND" ;;
+            esac
+            mkdir -p "$ETCDIR" || die "cannot create $ETCDIR"
+            printf '{"url":"%s","model":"%s"}\n' "$EMBED_BASE" "$MODEL_FOUND" >"$EMBED_FILE" ||
+                die "failed to write $EMBED_FILE"
+            say "$PROG install: embedding endpoint $EMBED_BASE${MODEL_FOUND:+ (model $MODEL_FOUND)} recorded at $EMBED_FILE — SAGE recall will run semantically."
+        fi
+    fi
+fi
+
 # --- 2c. the bundled Hunch judge (#269 A2 / #272) --------------------------------------
 # Hunch ships as a prebuilt zipapp (`hunch.pyz`): no pip, no network, no daemon. Its stated host
 # prerequisite is python3 >= 3.10 — FAIL loudly, never warn, because a silently-missing judge

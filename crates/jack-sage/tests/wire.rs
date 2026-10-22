@@ -96,6 +96,7 @@ fn config(endpoint: String) -> HttpSageConfig {
         provider: "beast-sage".into(),
         domain_tag: None,
         commit_on_remember: false,
+        verify_write: false,
     }
 }
 
