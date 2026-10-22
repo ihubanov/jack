@@ -8,8 +8,9 @@
 //!     (`conformance/fixtures/core/cli-help.txt`, alias-expanded) — no flag lacks a row, and no
 //!     row names a flag the fixture does not have;
 //!   * the §4 table's command set equals the fixture's command set;
-//!   * every row carries a Disposition in `{implemented, gap, dropped-with-ruling}` **and** a
-//!     non-empty Grounding (a `file:line` citation or a cited ruling);
+//!   * every row carries a Disposition in
+//!     `{implemented, gap, dropped-with-ruling, surface-only-pending}` **and** a non-empty Grounding
+//!     (a `file:line` citation or a cited ruling);
 //!   * the two counts are the pinned `52 flags` / `8 subcommands` (H-05S) — a shrunk fixture or a
 //!     dropped row is a failure, not a quiet pass.
 //!
@@ -27,8 +28,20 @@ const FIXTURE: &str = include_str!("../../../conformance/fixtures/core/cli-help.
 /// The spec page whose §3/§4 tables carry the disposition column.
 const SPEC: &str = include_str!("../../../docs/spec/core/cli-surface.md");
 
-/// The only three accepted disposition values (H-05S).
-const DISPOSITIONS: [&str; 3] = ["implemented", "gap", "dropped-with-ruling"];
+/// The accepted disposition values (H-05S, extended 2026-10-22 by #172). All four are in use on
+/// the page: `implemented` and `gap` on the ordinary rows, `dropped-with-ruling` on the `auth` and
+/// #155 bucket-D rows, `surface-only-pending` on `--plugin-dir` and `plugin`/`plugins`.
+///
+/// `surface-only-pending` is the token for a surface present in the parser whose `--help` renders
+/// but whose runtime behaviour is not established; the row's Grounding cell says **how** it
+/// responds — refuses by name, or accepted-and-ignored. It asserts **no** ruling — that is what
+/// separates it from `dropped-with-ruling`, which carries an operator or #155 bucket-D decision.
+const DISPOSITIONS: [&str; 4] = [
+    "implemented",
+    "gap",
+    "dropped-with-ruling",
+    "surface-only-pending",
+];
 
 /// The pinned surface size (H-05S): 52 long flags (aliases counted separately) and 8 subcommands.
 const EXPECTED_FLAGS: usize = 52;

@@ -182,6 +182,107 @@ fn the_four_refused_commands_refuse_by_name() {
 }
 
 #[test]
+fn the_plugin_surface_refuses_by_name() {
+    // #172, surface parity S10. Every `plugin` name EXISTS (so the surface gate counts it present)
+    // and REFUSES, naming the operation and what Jack does instead — never accept-and-ignore, never
+    // discovery. `plugins` is the advertised alias. `--plugin-dir` refuses too.
+    for args in [
+        vec!["plugin"],
+        vec!["plugins"],
+        vec!["plugin", "disable"],
+        vec!["plugin", "enable"],
+        vec!["plugin", "install", "demo"],
+        vec!["plugin", "list"],
+        vec!["plugin", "uninstall", "demo"],
+        vec!["plugin", "update", "demo"],
+        vec!["plugin", "validate", "path"],
+        vec!["plugin", "marketplace"],
+        vec!["plugin", "marketplace", "add", "src"],
+        vec!["plugin", "marketplace", "list"],
+        vec!["plugin", "marketplace", "remove", "m"],
+        vec!["plugin", "marketplace", "update"],
+        vec!["--plugin-dir", "/tmp/nowhere"],
+    ] {
+        let (code, stdout, err) = run(&args);
+        assert_ne!(code, Some(0), "`{}` must refuse, not act", args.join(" "));
+        assert_eq!(
+            stdout,
+            "",
+            "`{}` must print nothing to stdout",
+            args.join(" ")
+        );
+        assert!(
+            err.contains("not supported") && err.contains("Jack"),
+            "`{}` must name the non-coverage and what Jack does instead: {err:?}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn plugin_is_a_real_subcommand_in_help() {
+    // #172: the plugin subtree is VISIBLE surface — the level-2 and level-3 checks in
+    // `ops/surface-coverage-gate.sh` read exactly these Usage lines and Commands blocks.
+    let (code, top, _) = run(&["--help"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        top.contains("plugin"),
+        "top-level help must list `plugin`: {top}"
+    );
+    assert!(
+        top.contains("--plugin-dir"),
+        "top-level help must advertise `--plugin-dir`: {top}"
+    );
+
+    let (code, plugin, _) = run(&["plugin", "--help"]);
+    assert_eq!(code, Some(0), "{plugin:?}");
+    assert!(
+        plugin.contains("jack plugin"),
+        "usage names the subcommand: {plugin:?}"
+    );
+    for leaf in [
+        "disable",
+        "enable",
+        "install",
+        "list",
+        "marketplace",
+        "uninstall",
+        "update",
+        "validate",
+    ] {
+        assert!(
+            plugin.contains(leaf),
+            "`jack plugin --help` must advertise `{leaf}`: {plugin:?}"
+        );
+    }
+
+    let (code, market, _) = run(&["plugin", "marketplace", "--help"]);
+    assert_eq!(code, Some(0), "{market:?}");
+    for leaf in ["add", "list", "remove", "update"] {
+        assert!(
+            market.contains(leaf),
+            "`jack plugin marketplace --help` must advertise `{leaf}`: {market:?}"
+        );
+    }
+
+    // Level 3 also proves the LEAF's own surface exists one level deeper, not just the parent's
+    // advertisement — so each `--help` must exit 0 with its full path in the Usage line.
+    for path in [
+        "plugin disable",
+        "plugin marketplace",
+        "plugin marketplace add",
+    ] {
+        let args: Vec<&str> = path.split(' ').chain(std::iter::once("--help")).collect();
+        let (code, out, _) = run(&args);
+        assert_eq!(code, Some(0), "`jack {path} --help` must exit 0: {out:?}");
+        assert!(
+            out.contains(&format!("jack {path}")),
+            "`jack {path} --help` must name the full path: {out:?}"
+        );
+    }
+}
+
+#[test]
 fn help_exposes_the_held_session_surface() {
     // #96 / M6 gate contract C1: the long-lived session needs both flags visible.
     let (code, stdout, _) = run(&["--help"]);
