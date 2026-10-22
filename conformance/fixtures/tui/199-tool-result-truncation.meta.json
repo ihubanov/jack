@@ -1,0 +1,11 @@
+{
+  "name": "199-tool-result-truncation",
+  "kind": "http",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "payload": "199-tool-result-truncation.json",
+  "spec": "docs/spec/tui/tool-result-truncation.md §1.1, §1.2",
+  "reason": "Nothing executes this yet: it is a declaration, not a verified pin. The payload asserts the model-facing `tool_result` in the NEXT request's `messages`, captured from a full reference `-p` turn through `conformance/tools/wire_capture_proxy.py`. No driver in this runner produces that observable — `tool` drives a single `jack --invoke-tool`, which is below the turn-layer persistence the first case measures, and the `http` driver is not implemented (see meta.schema.json). Consumer gap: #192 item 1 — `ops/parity` has no CI job at this sha, so neither the free `--self-test` half nor a wire comparator exists to grade this payload.",
+  "notes": "#199 is CLOSED (2026-10-19) — this manifest is a grading target for shipped behaviour, not a reopening. Two cases in the payload: a large Bash result arrives as a `<persisted-output>` block (size, saved `tool-results/<id>.txt` path, 2KB preview) and a 620KB `Read` is refused with its size and the offset/limit remedy. Jack's own renderer cap (12 lines) and its `… +N lines` wording are Jack design, not a reference pin — they are graded by jack-tui's unit/pty gates (docs/provenance/tui/199-tool-result-cap.md), a different axis from this wire capture."
+}
