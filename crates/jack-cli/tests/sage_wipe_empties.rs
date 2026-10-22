@@ -136,8 +136,14 @@ fn scratch(tag: &str) -> PathBuf {
 /// `write_executable` returns; the installing process then never holds a write fd for the inode
 /// at `path`, and there is nothing for a concurrent fork to copy.
 ///
-/// Two controls back it: `reinstalling_the_executable_changes_the_destination_inode`
-/// (deterministic) and `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail`.
+/// `fsync` is deliberately NOT part of the install: it buys crash durability, which a scratch
+/// fixture does not need, and it is the fd *close* that closes the ETXTBSY window. Adding GNU
+/// `sync FILE` would add a portability requirement for no property this test depends on.
+///
+/// Three controls back it: `reinstalling_the_executable_changes_the_destination_inode`
+/// (deterministic), `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail`, and the
+/// negative control `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`, which
+/// proves the failure this helper prevents is reachable in the environment running the suite.
 fn write_executable(path: &Path, body: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create stand-in dir");
@@ -621,6 +627,65 @@ fn installing_the_executable_in_process_never_poisons_a_concurrent_spawn() {
         busy, 0,
         "ETXTBSY on {busy}/{ATTEMPTS} execs: an in-process write fd reached the executable"
     );
+}
+
+/// Negative control for the class, executed in place: exec'ing a file that has a write handle open
+/// MUST fail, and the failure MUST name ETXTBSY.
+///
+/// A green count in the two controls above is also consistent with an environment that cannot hit
+/// the window at all — job 73289 measured a cross-process control *passing at the instant the real
+/// path failed*. So plant the failure instead of waiting for it: open the executable's own inode
+/// for writing, keep that handle open across the spawn, and require the spawn to fail. The
+/// assertion is on the message, not just a non-zero rc: a planted control that only checks "it did
+/// not work" passes vacuously when it fails for the wrong reason (permissions, a missing file, a
+/// truncation). Dropping the handle must restore the exec, which pins the handle — not the file's
+/// contents or mode — as the cause.
+#[test]
+fn an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy() {
+    /// `ETXTBSY` from `execve` — the write fd reaching the exec.
+    const ETXTBSY: i32 = 26;
+
+    let dir = scratch("in-place-negative");
+    let path = dir.join("probe-bin");
+    write_executable(&path, "#!/bin/sh\nexit 0\n");
+
+    // In place: this handle is for the executable's own inode, not a staging path.
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open the executable for writing");
+
+    let err = Command::new(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect_err("exec while a write handle is open must fail with ETXTBSY");
+
+    assert_eq!(
+        err.raw_os_error(),
+        Some(ETXTBSY),
+        "the spawn failed for a reason other than ETXTBSY: {err:?}"
+    );
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::ExecutableFileBusy,
+        "code 26 must NAME ExecutableFileBusy, not just be non-zero: {err:?}"
+    );
+    // The exact shape the issue measured: `Os { code: 26, kind: ExecutableFileBusy, ... }`.
+    let debug = format!("{err:?}");
+    assert!(
+        debug.contains("ExecutableFileBusy") && debug.contains("Text file busy"),
+        "the error must name ExecutableFileBusy and \"Text file busy\": {debug}"
+    );
+
+    // Cause, not correlation: closing the writer restores the exec.
+    drop(writer);
+    let status = Command::new(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("with the write handle closed the executable must spawn");
+    assert!(status.success(), "the executable ran but did not exit 0: {status}");
 }
 
 /// Poll `addr` until it accepts a connection, bounded — a stand-in that never binds must fail the
