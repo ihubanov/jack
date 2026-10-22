@@ -62,6 +62,33 @@ correct for a private, local brain, so a user who answers nothing still gets one
 
 The wipe command must **actually empty the brain** (gate §5), not merely hide it.
 
+### 2.2 The embedding tier — probed, not asked (#226)
+
+Recall has two modes: semantic (an embedder is behind the node) and **keyword-only** (token
+overlap). The second mode is a valid state, but only if the product **says** it is in it — a report
+that always claims `semantic_only` makes a degraded brain indistinguishable from a working one (the
+#217 defect class). The contract:
+
+1. **The installer probes; the user is not asked.** If an OpenAI-compatible base is named
+   (`JACK_EMBED_URL`) and its `/v1/models` answers, the install records the **base URL** and the
+   **model it serves** in `<prefix>/etc/jack/embed-managed.json` — next to the judge's managed
+   config, and never baked into the artifact (`ops/sage-bundle-gate.sh` rejects a baked endpoint).
+   `install.sh:238-282` writes it; an existing record is the user's and is kept.
+2. **No reachable endpoint ⇒ no record, and a loud line.** The install says recall will be
+   KEYWORD-ONLY rather than guessing an endpoint.
+3. **The runtime adopts the record only when the env is unset.** `HttpSageConfig::from_env`
+   (`crates/jack-sage/src/wire.rs:486-503`) fills the embed URL from the record; the env still wins.
+   An absent, unreadable, or URL-less record means *no embedder* — tested by
+   `the_install_record_is_adopted_only_when_it_names_a_url`.
+4. **The envelope reports the mode it actually ran in.** `semantic_degraded` / `recall_mode` are
+   derived from whether an embedder is configured (`wire.rs:541-543`), not hardcoded.
+
+**Status (2026-10-22): DONE for the probe + record + report halves.** **REMAINING — jack-spec, next
+wave:** the reranker reuse half of #226 (`SAGE_RERANK_*`: reuse an engine/model already present
+instead of fetching 635 MB, and a configured fallback for the `managed` refusal). It needs a
+consumer on the spawn side (`crates/jack-cli/src/sage_node.rs` sets six env vars and none of the
+`SAGE_RERANK_*`), which is a design decision this page does not pre-empt.
+
 ---
 
 ## 3. Onboarding an agent added later
@@ -84,16 +111,16 @@ identical until you look closely.
 **Contract (operator ruling, 2026-10-21 — "One key per user"):** a user has **one** signing key. Jack
 mints it once under its own data root (`crates/jack-cli/src/sage_node.rs:354-356`) unless
 `SAGE_AGENT_KEY` already names a key (`crates/jack-cli/src/sage.rs:394-399`), and never overwrites an
-existing key (`jack_sage::ensure_agent_key`, `crates/jack-sage/src/wire.rs:564`). Concurrent sessions
+existing key (`jack_sage::ensure_agent_key`, `crates/jack-sage/src/wire.rs:624`). Concurrent sessions
 therefore sign with the same key — cryptographically indistinguishable at the wire — and they contend
 for it. Sessions are distinguished by their **minted registration** (the agent name), never by the
 signing key: sharing the key is the design, and the fence serializes the writes it would otherwise
 race.
 
 The defence is shipped, not promised: at most **one write in flight per process**
-(`crates/jack-sage/src/wire.rs:617`; the lock is taken at `:874-879`), and across processes the
+(`crates/jack-sage/src/wire.rs:674-677`; the lock is taken at `:936-939`), and across processes the
 **fence** is handled by an identical-call held-retry at 2/4/6 s
-(`crates/jack-sage/src/wire.rs:853-861`, retry loop `:889-895`). §5 asserts this contract, not distinct
+(`crates/jack-sage/src/wire.rs:687`, retry loop `:949-960`). §5 asserts this contract, not distinct
 per-agent key paths.
 
 ---
