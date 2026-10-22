@@ -475,14 +475,21 @@ done"#
         std::fs::create_dir_all(&etc).unwrap();
 
         let bare = JudgeProvision::default().with_exe_defaults(&bin);
-        assert_eq!(bare, JudgeProvision::default(), "nothing installed ⇒ nothing named");
+        assert_eq!(
+            bare,
+            JudgeProvision::default(),
+            "nothing installed ⇒ nothing named"
+        );
         assert!(!bare.is_available());
 
         std::fs::write(bin.join("jack-hunch"), "#!/bin/sh\n").unwrap();
         std::fs::write(etc.join("judge-managed.json"), "{}\n").unwrap();
         let installed = JudgeProvision::default().with_exe_defaults(&bin);
         assert_eq!(installed.child, Some(bin.join("jack-hunch")));
-        let managed = installed.managed_config.clone().expect("managed config adopted");
+        let managed = installed
+            .managed_config
+            .clone()
+            .expect("managed config adopted");
         assert!(managed.is_file(), "resolves through `..` to the etc path");
         assert!(installed.is_available());
     }
