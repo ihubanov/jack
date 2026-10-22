@@ -245,6 +245,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         content: vec![ContentBlock::Text {
             text: prompt.to_string(),
         }],
+        is_meta: false,
     });
     let initial_len = messages.len();
 
@@ -493,6 +494,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         messages.push(Message {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.clone() }],
+            is_meta: false,
         });
         if let Some(session) = prep.session.as_mut() {
             if let Err(err) = session.record_prompt(&text) {
@@ -2624,12 +2626,14 @@ mod hook_event_tests {
                 content: vec![ContentBlock::Text {
                     text: PROMPT.to_owned(),
                 }],
+                is_meta: false,
             },
             Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text {
                     text: REPLY_MARKER.to_owned(),
                 }],
+                is_meta: false,
             },
         ];
         finish_turn(

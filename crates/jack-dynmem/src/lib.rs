@@ -89,19 +89,20 @@ pub use thread::{
     THREAD_PIN_HEADER,
 };
 pub use thread_judge::{
-    did_report_back, head_check, live_judge_transport, live_judge_transport_with,
+    did_recall_suffice, did_report_back, head_check, live_judge_transport, live_judge_transport_with,
     live_judge_transport_with_model, live_thread_judge, live_thread_judge_with,
     live_thread_judge_with_model, objective_from_verdict, pin_check, report_back_check,
     report_back_from_verdict, reportback_enabled, reportback_enabled_from, retire_check,
-    retired_from_verdicts, switch_check, topic_key, HttpThreadJudge, JudgeTransport, NoTransport,
-    JUDGE_BAR, PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS, RETIRE_TIMEOUT_MS,
+    retired_from_verdicts, sufficiency_check, sufficiency_from_verdict, switch_check, topic_key,
+    HttpThreadJudge, JudgeTransport, NoTransport, JUDGE_BAR, PIN_TIMEOUT_MS, REPORT_BACK_TIMEOUT_MS,
+    RETIRE_TIMEOUT_MS, SUFFICIENCY_TIMEOUT_MS,
 };
 pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
 pub use virtualize::{
     chunk_candidate, combine_recall, fold_history, last_user_text, qexpand_enabled,
     qexpand_enabled_from, recall_for_request, recall_for_request_anchored, resolve_cue,
-    should_virtualize, split_tail, split_tail_safe, FoldCache, FoldOutcome, FoldRefusal,
-    HistoryItem, RecallDeps, RecallOptions, RecallSource, RecalledItem, ThreadKey, DEFAULT_BUDGET,
-    DEFAULT_CAP, DEFAULT_DECISIONS_K, DEFAULT_TAIL, DEFAULT_TOKEN_CAP, DEFAULT_TRANSCRIPT_K,
-    MIN_CHUNK_CHARS,
+    should_virtualize, split_tail, split_tail_safe, trim_tail_to_cap, FoldCache, FoldLimits,
+    FoldOutcome, FoldRefusal, HistoryItem, RecallDeps, RecallOptions, RecallSource, RecalledItem,
+    ThreadKey, DEFAULT_BUDGET, DEFAULT_CAP, DEFAULT_DECISIONS_K, DEFAULT_TAIL, DEFAULT_TOKEN_CAP,
+    DEFAULT_TRANSCRIPT_K, MIN_CHUNK_CHARS,
 };

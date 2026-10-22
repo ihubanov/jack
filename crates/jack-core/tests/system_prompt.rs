@@ -33,6 +33,7 @@ fn request_with(system: Option<String>) -> Request {
             content: vec![ContentBlock::Text {
                 text: "who are you?".into(),
             }],
+            is_meta: false,
         }],
         tools: vec![],
         max_tokens: 16,

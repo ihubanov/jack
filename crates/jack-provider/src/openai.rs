@@ -792,6 +792,7 @@ mod tests {
             messages: vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
             }],
             tools: vec![ToolDefinition {
                 name: "get_weather".into(),
@@ -862,6 +863,7 @@ mod tests {
                     tool_use_result: None,
                     is_error: false,
                 }],
+                is_meta: false,
             }],
             tools: vec![],
             max_tokens: 16,
@@ -897,6 +899,7 @@ mod tests {
                     tool_use_result: None,
                     is_error: false,
                 }],
+                is_meta: false,
             }],
             tools: vec![],
             max_tokens: 16,

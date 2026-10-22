@@ -24,6 +24,14 @@ pub struct Message {
     pub role: Role,
     /// The message content, as an ordered list of blocks.
     pub content: Vec<ContentBlock>,
+    /// Whether this is a **synthetic/meta** user message rather than the user's own words — a
+    /// folded background report, a resume note, the report-back nudge, or the recalled-memory
+    /// attachment (ledger #228 row `a93727b`). A meta message is sent to the model exactly like any
+    /// other (the wire encoding ignores this field), but the dynmem tier must never treat it as the
+    /// user's ask: it is neither a recall cue nor an objective pin. Defaults to `false` for
+    /// transcripts written before the field existed.
+    #[serde(default)]
+    pub is_meta: bool,
 }
 
 /// One block of message content.

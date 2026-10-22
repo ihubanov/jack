@@ -162,6 +162,53 @@ pub fn did_report_back(
     report_back_from_verdict(&verdict)
 }
 
+/// Budget for the **sufficiency** check (#225 part 2) — one fire-and-forget read per fold, off the
+/// turn path, sized like the other single-read checks.
+pub const SUFFICIENCY_TIMEOUT_MS: u64 = 30_000;
+
+/// The **sufficiency** check (#225 part 2) — after a fold, was the recalled context enough to
+/// address the user's latest ask? The rate of low `p` across many real folds is the decision gate
+/// for a heavier agentic context-builder, so the wording names the near-miss (recalled material
+/// that is merely adjacent to the ask) explicitly.
+#[must_use]
+pub fn sufficiency_check() -> YesNoCheck {
+    YesNoCheck::new(
+        "Do the recalled memories contain what is needed to address the user's latest ask?",
+        "the recalled items carry the ask's subject, prior decisions, or facts the answer depends \
+         on",
+        "the recalled items are only adjacent to the ask — a related topic, a stale objective, or \
+         generic conversation — and the ask needs context that is not there",
+    )
+}
+
+/// Interpret the sufficiency verdict: the judge's yes-probability, or `None` (fail-open) when the
+/// check was not answered. Pure, so the line's `p=` value is testable with no network.
+#[must_use]
+pub fn sufficiency_from_verdict(verdict: &BTreeMap<String, f64>) -> Option<f64> {
+    verdict.get("sufficiency").copied()
+}
+
+/// Judge the recalled context against the cue (#225 part 2). `None` — fail-open — when the judge is
+/// unreachable or does not answer. The caller logs `sufficiency: p=… recalled=N`; `p=null` is the
+/// honest form of "not measured", never a fabricated `0.0`.
+#[must_use]
+pub fn did_recall_suffice(
+    transport: &dyn JudgeTransport,
+    cue: &str,
+    recalled: &str,
+) -> Option<f64> {
+    let mut checks = BTreeMap::new();
+    checks.insert("sufficiency".to_string(), sufficiency_check());
+    let context = json!({ "asked": cue, "recalled": recalled });
+    let verdict = transport.judge(
+        &context,
+        &checks,
+        Some(Effort::High),
+        SUFFICIENCY_TIMEOUT_MS,
+    )?;
+    sufficiency_from_verdict(&verdict)
+}
+
 /// Check 2 — does this turn **resolve or complete** the objective carried by `old`? The retired pin's
 /// verbatim text is named in the question so one batched request can ask about every pin.
 ///

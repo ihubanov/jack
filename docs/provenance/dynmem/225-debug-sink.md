@@ -24,3 +24,12 @@ previously recorded here as AWAITING OPERATOR): the tag for fold/recall lines st
 names it for itself, not the upstream's `[sharpshooter]` — and the two knob names stay
 `JACK_DYN_MEM_DEBUG` / `JACK_DYN_MEM_DEBUG_FILE`. These remain a one-line change if the operator
 later rules otherwise, but they are not held open.
+
+**Sufficiency judge now wired (2026-10-22).** The non-coverage above is closed: the live fold seam
+(`agent.rs`) resolves the file sink once per session and, when it exists, arms `dynmem_judge` and
+spawns one fire-and-forget `did_recall_suffice` per fold on a dedicated OS thread (the live judge
+`block_on`s its own runtime, which would panic inside the session's async runtime). Its only sink is
+the debug file; `p=null` still means "not measured". The judge is armed **only** when a sink exists —
+an instrument that is logged nowhere is not worth a model call.
+
+| 2026-10-22 | **One sufficiency judgement per fold, off the turn path.** `did_recall_suffice(transport, cue, recalled)` asks the dedicated `sufficiency_check` (near-miss: recalled material merely adjacent to the ask) at `Effort::High` with `SUFFICIENCY_TIMEOUT_MS = 30_000`; `None` (unreachable/unanswered) logs as `p=null`. The FOLD line is numbered by a per-thread `FoldCache` fold count (`folds`/`note_fold`, non-main threads refused), and the recall counts come from the fold's own merge. | Ported from `logRecallSufficiency`; graded by `thread_judge::sufficiency_check` wording + `agent::tests` on the gate's fail-open shape and `virtualize::tests::fold_twice_keeps_the_cue_alive_zero_failopen` (asserts the fold counter). | — | — (unit fixtures) |

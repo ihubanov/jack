@@ -1164,6 +1164,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             content: vec![ContentBlock::Text {
                 text: spec.prompt.clone(),
             }],
+            is_meta: false,
         }];
         let run = child.run(messages).await;
         let last_message = match &run {
@@ -1658,6 +1659,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "delegate this".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -1699,6 +1701,7 @@ mod tests {
         Message {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
         }
     }
 
