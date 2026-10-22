@@ -118,6 +118,33 @@ case "${1:-}" in
       bad "always-ok stub: failed for the WRONG reason: $out"
     fi
 
+    # Probe 3 has TWO failure branches and the pre-#127 stub above only reaches the first: it names
+    # neither port, so it reds on "error did not name" and never exercises the forbid check. The
+    # fixture greps only the label prefix, so deleting the forbid branch leaves the suite green.
+    # This stub resolves JACK correctly AND still echoes the ANTHROPIC URL — the shape the forbid
+    # branch exists for — so probe 3 reaches that branch and only that branch.
+    cat > "$tmp/names-both" <<'STUB'
+#!/bin/sh
+if [ -n "${JACK_BASE_URL:-}" ] && [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
+  echo "transport error: ${JACK_BASE_URL}/v1/messages (also saw ${ANTHROPIC_BASE_URL}/v1/messages)" >&2
+elif [ -n "${JACK_BASE_URL:-}" ]; then
+  echo "transport error: ${JACK_BASE_URL}/v1/messages" >&2
+else
+  echo "error: no base URL set" >&2
+fi
+exit 1
+STUB
+    chmod +x "$tmp/names-both"
+    if out="$(JACK_BIN="$tmp/names-both" run_live 2>&1)"; then
+      bad "names-both stub: expected FAIL, got PASS"
+    elif ! printf '%s' "$out" | grep -qF "error named ':53994/', which must NOT be the resolved URL"; then
+      bad "names-both stub: probe 3 did not trip the forbid branch: $out"
+    elif printf '%s' "$out" | grep -qF "error did not name"; then
+      bad "names-both stub: probe 3 failed for the WRONG reason (want-check rotted): $out"
+    else
+      ok "harness fires — a JACK-resolving binary that still names the vendor URL trips the forbid branch"
+    fi
+
     [ "$fails" -eq 0 ] || { echo "SELF-TEST FAIL: $fails case(s) failed." >&2; exit 1; }
     echo "SELF-TEST PASS: the probes fire on a pre-#127 binary and on an always-succeeding one."
     exit 0
