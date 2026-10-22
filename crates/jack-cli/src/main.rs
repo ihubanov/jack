@@ -48,6 +48,8 @@ mod trust;
 mod skills;
 // Slash-command dispatch (#171, S9): the non-interactive resolver and its locally-answered results.
 mod slash;
+// `/orchestrate <args>` — the exploration-step expansion (#177, slice 2).
+mod orchestrate;
 // Session facts — the resolved per-session values the conditional prompt sections render from
 // (P-12/14/15/16/17/18), and the ONE composer shared by the live turn and `--dump-system-prompt`.
 mod session_facts;
@@ -1393,6 +1395,9 @@ async fn run(cli: Cli) -> ExitCode {
             // `<command-message>` expansion is observed (#177), and it supplies its own text.
             slash::Dispatch::Skill => prompt,
             slash::Dispatch::Orchestrate(block) => block,
+            // The with-arguments form explores the cwd for real; its synthesis paragraph is a
+            // declared non-coverage, so the block carries evidence only.
+            slash::Dispatch::OrchestrateArgs(args) => orchestrate::expand(&args, &cwd),
             slash::Dispatch::Usage => {
                 slash::emit(slash::USAGE, &format);
                 return ExitCode::SUCCESS;

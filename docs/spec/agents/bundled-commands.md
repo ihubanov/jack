@@ -95,7 +95,7 @@ same discipline #176 used to re-author `peers`/`team` from Jack's own surfaces
 
 | command | exposed by the reference (§2) | behaviour observed | in Jack today |
 |---|---|---|---|
-| `orchestrate` | **yes** — `slash_commands` **and** `skills` | **yes** — usage template (no args); `# Orchestrated Analysis:` block (with args) (§5) | ABSENT |
+| `orchestrate` | **yes** — `slash_commands` **and** `skills` | **yes** — usage template (no args); `# Orchestrated Analysis:` block (with args) (§5) | **yes** (`-p`) — both forms; the synthesis paragraph is a declared non-coverage (§5.3) |
 | `remember` | **no** — neither array, and **`Unknown skill` when invoked** (§2.1) | no — unreached | ABSENT |
 | `verify` | **no** — neither array, and **`Unknown skill` when invoked** (§2.1) | no — unreached | ABSENT |
 | `loop` | **no** — neither array, and **`Unknown skill` when invoked** (§2.1) | no — unreached | ABSENT |
