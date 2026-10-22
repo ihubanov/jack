@@ -50,6 +50,16 @@ fn user_tool_result(id: &str) -> Message {
     }
 }
 
+/// A two-message verbatim tail, so this six-message history actually splits into
+/// `older` + `tail`. `FoldLimits::default()` keeps sixteen, which would leave all six
+/// items in the tail and correctly return `Unchanged` — the fold never engages.
+fn fold_limits() -> FoldLimits {
+    FoldLimits {
+        tail_count: 2,
+        ..FoldLimits::default()
+    }
+}
+
 /// FOLD, FOLD, and the next turn still resolves its cue — zero fail-open — over real `Message`s.
 #[test]
 fn fold_twice_on_real_messages_keeps_the_cue() {
@@ -69,7 +79,7 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
         &thread,
         &h1,
         DEFAULT_BUDGET + 1,
-        FoldLimits::default(),
+        fold_limits(),
         |m| m.content.len(),
         Some(attachment1.clone()),
         &mut cache,
@@ -90,7 +100,7 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
         &thread,
         &h2,
         DEFAULT_BUDGET + 1,
-        FoldLimits::default(),
+        fold_limits(),
         |m| m.content.len(),
         Some(assistant_text("relevant-memories-2")),
         &mut cache,
