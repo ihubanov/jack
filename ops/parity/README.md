@@ -9,6 +9,9 @@ bash ops/parity/run.sh --self-test     # no model calls; proves the scorers disc
 bash ops/parity/run.sh --jack ./jack --ref claude --out /tmp/parity
 ```
 
+The behaviour → golden-fixture coverage map (what `conformance/` already pins, and what has no
+fixture at all) is in [`COVERAGE.md`](COVERAGE.md).
+
 ## What it measures, and what it refuses to measure
 
 It measures **capability**: did the thing happen. It does not measure prose, tone or formatting —
