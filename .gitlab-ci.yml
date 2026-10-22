@@ -1085,7 +1085,7 @@ conformance:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-session-smoke.sh", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -1298,6 +1298,69 @@ bundle-smoke:
     - 'echo "bundle-smoke artifact $ART"'
     - python3 --version
     - bash ops/bundle-smoke.sh "$ART"
+
+# --- #272: the SHIPPED jack in ONE turn, against the SHIPPED SAGE node and the SHIPPED judge ----
+# bundle-smoke proves the artifact INSTALLS and health-checks; it never starts a session. The hunch
+# child-contract test proves the judge inside the BUILD image; the session is proven with the judge
+# absent. Neither is "a clean-machine install that then runs a real session" — this row is, and it
+# is the operator's definition of ready (#270 bundle -> #272 install -> one turn with SAGE + judge).
+# Subject is the tarball, exactly what an outside tester gets; nothing here is built from target/.
+#
+# THE VERDICT IS THE LAST `^SMOKE` TOKEN, NEVER THE EXIT CODE. `tok()` appends each token to
+# SMOKE_TOKEN_LOG FIRST and writes it to stderr SECOND, so a kill between the two leaves the log as
+# the witness; a non-zero with NO terminal token is a runner kill or an abort, not a product red,
+# and is reported as such. Only `tok()` writes at column 0 — prose is `bundle-session-smoke: ...`
+# and the artifact's own output is re-emitted indented — so nothing else can be mistaken for a
+# token. An unwritable token log is the one refusal that reaches stderr only (it cannot reach the
+# log), so the 2>&1 capture is the fallback source; that is why both are read.
+bundle-session-smoke:
+  extends: .artifact-gate
+  allow_failure: false
+  script:
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "bundle-session-smoke artifact $ART"'
+    - python3 --version
+    - |
+      set +e
+      set -uo pipefail
+      TOKEN_LOG="${CI_PROJECT_DIR:-/tmp}/smoke-tokens.log"
+      OUT="${CI_PROJECT_DIR:-/tmp}/smoke-session.log"
+      # Anti-laundering: a stale token log would be read as THIS run's verdict. The script
+      # truncates its own log, but it cannot truncate anything if it fails to start at all.
+      rm -f "$TOKEN_LOG" "$OUT"
+      if [ -e "$TOKEN_LOG" ]; then
+        echo "bundle-session-smoke: REFUSED — could not clear $TOKEN_LOG before the run"
+        exit 1
+      fi
+      SMOKE_TOKEN_LOG="$TOKEN_LOG" bash ops/bundle-session-smoke.sh "$ART" >"$OUT" 2>&1
+      rc=$?
+      cat "$OUT"
+      if [ -s "$TOKEN_LOG" ]; then tokens=$(grep -E '^SMOKE ' "$TOKEN_LOG" || true)
+      else tokens=$(grep -E '^SMOKE ' "$OUT" || true); fi
+      last=$(printf '%s\n' "$tokens" | tail -1)
+      echo "bundle-session-smoke rc=$rc token='${last}'"
+      # SIX CLASSES, only ONE of them a #272 defect. The script emits five token SHAPES
+      # (`SMOKE PASS`, `SMOKE ARM <n> PASS`, `SMOKE ARM <n> FAIL <text>`, `SMOKE ARM <n> REFUSED
+      # <text>`, `SMOKE PREFLIGHT REFUSED <text>`), so every arm below fires from a path that
+      # exists. An ARM REFUSED means the arm declined to run here — a non-TTY, no disk, no
+      # python3 — so it asserts nothing about #272 and must not reach the catch-all, which is
+      # reserved for a genuine product red. A runner kill mid-run leaves an ARM-progress token as
+      # the LAST line; calling that a product red sends the reader after a defect that does not
+      # exist, and on a loaded queue it is the LIKELIEST first row.
+      case "$last" in
+        'SMOKE PASS')
+          echo "bundle-session-smoke: PASS — terminal token SMOKE PASS (rc=$rc)" ;;
+        '')
+          echo "bundle-session-smoke: NO TERMINAL TOKEN — killed or aborted before a verdict (rc=$rc); this is NOT a product red"; exit 1 ;;
+        *'PREFLIGHT REFUSED'*)
+          echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$last' (rc=$rc); the smoke could not run here, so this is NOT a #272 verdict"; exit 1 ;;
+        'SMOKE ARM '*' PASS')
+          echo "bundle-session-smoke: KILLED — last token is arm progress ('$last', rc=$rc); the run died before a verdict, NOT a product red — retry the job"; exit 1 ;;
+        'SMOKE ARM '*' REFUSED'*)
+          echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$last' (rc=$rc); the arm never ran here, so this is NOT a #272 verdict"; exit 1 ;;
+        *)
+          echo "bundle-session-smoke: RED — terminal token '$last' (rc=$rc)"; exit 1 ;;
+      esac
 
 # --- #203: the four ops/ gates that ask the SHIPPED BINARY a question and ran NOWHERE. --------
 # They were written, reviewed and merged; `gate-wiring` reported 9-of-9 green while looking in one

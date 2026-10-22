@@ -377,21 +377,62 @@ pub fn live_thread_judge(cfg: JudgeConfig) -> HttpThreadJudge {
 ///
 /// **Run this off the session's async runtime** for the HTTP arm (its transport `block_on`s a
 /// private runtime).
+/// The mode actually used (#272): an explicit [`JudgeConfig::mode`] wins; otherwise an installed
+/// judge child selects [`JudgeMode::Library`], and its absence leaves the fail-safe
+/// [`JudgeMode::Http`]. Without the second rule an install that ships `bin/jack-hunch` +
+/// `etc/jack/judge-managed.json` would only use it if the user exported a knob — the product's own
+/// wiring would be inert.
+#[cfg(feature = "live-transport")]
+fn effective_mode(
+    cfg: &JudgeConfig,
+    provision: &crate::judge_child::JudgeProvision,
+) -> crate::judge::JudgeMode {
+    if cfg.mode_explicit {
+        cfg.mode
+    } else if provision.is_available() {
+        crate::judge::JudgeMode::Library
+    } else {
+        crate::judge::JudgeMode::Http
+    }
+}
+
+/// [`live_thread_judge`] with the child provision supplied explicitly, so the mode dispatch is
+/// testable without reading the process environment (#272).
+///
+/// **Run this off the session's async runtime** for the HTTP arm (its transport `block_on`s a
+/// private runtime).
 #[cfg(feature = "live-transport")]
 #[must_use]
 pub fn live_thread_judge_with(
     cfg: JudgeConfig,
     provision: crate::judge_child::JudgeProvision,
 ) -> HttpThreadJudge {
+    live_thread_judge_with_model(cfg, provision, None)
+}
+
+/// [`live_thread_judge_with`] that also carries the **session's** configured model (#272), so the
+/// library child's managed file names a model when `JACK_JUDGE_MODEL` did not. File-only: the HTTP
+/// arm ignores it entirely. An explicit [`JudgeConfig::model`] always wins.
+///
+/// **Run this off the session's async runtime** for the HTTP arm (its transport `block_on`s a
+/// private runtime).
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn live_thread_judge_with_model(
+    cfg: JudgeConfig,
+    provision: crate::judge_child::JudgeProvision,
+    session_model: Option<&str>,
+) -> HttpThreadJudge {
     // #224: the mode selects the transport. `Library` is the warm in-process judge child over
     // stdio; its entry point and managed config file are **paths** from provisioning (Jack does
     // NOT provision as a network side-door — #202), so with no child provisioned the library
     // transport is absent, and absence is fail-open: the tier is a quiet no-op.
-    if cfg.mode == crate::judge::JudgeMode::Library {
+    if effective_mode(&cfg, &provision) == crate::judge::JudgeMode::Library {
         if !provision.is_available() {
             return HttpThreadJudge::new(NoTransport);
         }
-        let library = crate::judge_child::LibraryTransport::new(cfg, provision);
+        let library = crate::judge_child::LibraryTransport::new(cfg, provision)
+            .with_session_model(session_model);
         return HttpThreadJudge::new(library);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -422,6 +463,18 @@ pub fn live_thread_judge_with(
     HttpThreadJudge::new(NoTransport)
 }
 
+/// Without `live-transport` there is no client to carry a session model to, so this is the same
+/// fail-open [`NoTransport`] as [`live_thread_judge_with`] (#272).
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub fn live_thread_judge_with_model(
+    _cfg: JudgeConfig,
+    _provision: crate::judge_child::JudgeProvision,
+    _session_model: Option<&str>,
+) -> HttpThreadJudge {
+    HttpThreadJudge::new(NoTransport)
+}
+
 /// The **live** judge transport for the report-back gate (#223): the same mode→transport policy as
 /// [`live_thread_judge`], but returned as the raw [`JudgeTransport`] the gate drives directly — its
 /// question is a one-off content read ([`did_report_back`]), not an objective judgement, so it does
@@ -446,11 +499,24 @@ pub fn live_judge_transport_with(
     cfg: JudgeConfig,
     provision: crate::judge_child::JudgeProvision,
 ) -> Box<dyn JudgeTransport> {
-    if cfg.mode == crate::judge::JudgeMode::Library {
+    live_judge_transport_with_model(cfg, provision, None)
+}
+
+/// [`live_judge_transport_with`] that also carries the session's configured model (#272) for the
+/// library child's managed file. File-only: the HTTP arm ignores it.
+#[cfg(feature = "live-transport")]
+#[must_use]
+pub fn live_judge_transport_with_model(
+    cfg: JudgeConfig,
+    provision: crate::judge_child::JudgeProvision,
+    session_model: Option<&str>,
+) -> Box<dyn JudgeTransport> {
+    if effective_mode(&cfg, &provision) == crate::judge::JudgeMode::Library {
         if !provision.is_available() {
             return Box::new(NoTransport);
         }
-        let library = crate::judge_child::LibraryTransport::new(cfg, provision);
+        let library = crate::judge_child::LibraryTransport::new(cfg, provision)
+            .with_session_model(session_model);
         return Box::new(library);
     }
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -475,6 +541,17 @@ pub fn live_judge_transport(_cfg: JudgeConfig) -> Box<dyn JudgeTransport> {
 pub fn live_judge_transport_with(
     _cfg: JudgeConfig,
     _provision: crate::judge_child::JudgeProvision,
+) -> Box<dyn JudgeTransport> {
+    Box::new(NoTransport)
+}
+
+/// Without `live-transport` the gate's judge is absent whatever the session model says (#272).
+#[cfg(not(feature = "live-transport"))]
+#[must_use]
+pub fn live_judge_transport_with_model(
+    _cfg: JudgeConfig,
+    _provision: crate::judge_child::JudgeProvision,
+    _session_model: Option<&str>,
 ) -> Box<dyn JudgeTransport> {
     Box::new(NoTransport)
 }
@@ -667,6 +744,7 @@ mod tests {
             model: None,
             api_key: None,
             mode: crate::judge::JudgeMode::Library,
+            mode_explicit: true,
         };
         let j = live_thread_judge_with(cfg, crate::judge_child::JudgeProvision::default());
         let mut st = ThreadState::new(true);
@@ -676,5 +754,50 @@ mod tests {
             "absent library transport is fail-open"
         );
         assert!(st.pins().is_empty());
+    }
+
+    /// #272: an install that ships `bin/jack-hunch` + `etc/jack/judge-managed.json` must use them
+    /// without the user exporting a knob; an explicit mode always wins; no installed child leaves
+    /// the fail-safe HTTP default.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn an_installed_child_selects_library_unless_the_mode_was_named() {
+        let dir = std::env::temp_dir().join(format!("jack-effective-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = dir.join("jack-hunch");
+        let managed = dir.join("judge-managed.json");
+        std::fs::write(&child, "#!/bin/sh\n").unwrap();
+        std::fs::write(&managed, "{}\n").unwrap();
+        let installed = crate::judge_child::JudgeProvision {
+            child: Some(child),
+            managed_config: Some(managed),
+            manifest: None,
+        };
+        let cfg = |mode, mode_explicit| JudgeConfig {
+            url: String::new(),
+            model: None,
+            api_key: None,
+            mode,
+            mode_explicit,
+        };
+        assert_eq!(
+            effective_mode(&cfg(crate::judge::JudgeMode::Http, false), &installed),
+            crate::judge::JudgeMode::Library,
+            "an installed child is used without an exported knob"
+        );
+        assert_eq!(
+            effective_mode(&cfg(crate::judge::JudgeMode::Http, true), &installed),
+            crate::judge::JudgeMode::Http,
+            "an explicit mode wins, including an explicit http"
+        );
+        assert_eq!(
+            effective_mode(
+                &cfg(crate::judge::JudgeMode::Library, false),
+                &crate::judge_child::JudgeProvision::default()
+            ),
+            crate::judge::JudgeMode::Http,
+            "no installed child leaves the fail-safe HTTP default"
+        );
     }
 }

@@ -94,10 +94,41 @@ pub struct JudgeProvision {
 }
 
 impl JudgeProvision {
-    /// Resolve the provision paths from the process environment. Only **paths** are read.
+    /// Resolve the provision paths from the process environment, then fill whatever the environment
+    /// did not name from the install layout ([`Self::with_exe_defaults`]). An explicit path always
+    /// wins, so an embedding host can still point jack at its own child.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_getter(jack_config::env_first_set)
+        let provision = Self::from_getter(jack_config::env_first_set);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        match exe_dir {
+            Some(dir) => provision.with_exe_defaults(&dir),
+            None => provision,
+        }
+    }
+
+    /// Fill the paths the environment left unset from the layout an install puts beside the binary
+    /// (#272): the child at `<exe_dir>/jack-hunch`, the managed config at
+    /// `<exe_dir>/../etc/jack/judge-managed.json`. A candidate is adopted only when it **exists**,
+    /// so a tree with no bundled judge keeps the HTTP default instead of naming a phantom child;
+    /// and a path the environment DID name is never replaced.
+    #[must_use]
+    pub fn with_exe_defaults(mut self, exe_dir: &Path) -> Self {
+        if self.child.is_none() {
+            let candidate = exe_dir.join("jack-hunch");
+            if candidate.is_file() {
+                self.child = Some(candidate);
+            }
+        }
+        if self.managed_config.is_none() {
+            let candidate = exe_dir.join("../etc/jack/judge-managed.json");
+            if candidate.is_file() {
+                self.managed_config = Some(candidate);
+            }
+        }
+        self
     }
 
     /// Resolve the provision paths through a caller-supplied key getter — the pure, testable core
@@ -116,11 +147,14 @@ impl JudgeProvision {
         }
     }
 
-    /// Whether the two paths the child needs to launch are present. A half-provisioned pair is
-    /// treated as absent, so the library transport stays fail-open.
+    /// Whether the two paths the child needs to launch are present **on disk**. A half-provisioned
+    /// or dangling pair is treated as absent, so the library transport stays fail-open instead of
+    /// dying inside a spawn on a path that was named but never installed (#272: a path in the
+    /// environment is not a file in the prefix).
     #[must_use]
     pub fn is_available(&self) -> bool {
-        self.child.is_some() && self.managed_config.is_some()
+        let present = |path: &Option<PathBuf>| path.as_ref().is_some_and(|path| path.is_file());
+        present(&self.child) && present(&self.managed_config)
     }
 }
 
@@ -176,6 +210,11 @@ fn write_managed_config(
 pub struct LibraryTransport {
     cfg: JudgeConfig,
     provision: JudgeProvision,
+    /// #272: the session's own configured model, used **only** as the managed file's `model` when
+    /// [`JudgeConfig::model`] named none (`JACK_JUDGE_MODEL` unset). It never reaches the HTTP
+    /// body — the service's own default there is already the session model, so an explicit send
+    /// would be a wire change with no measurement behind it.
+    session_model: Option<String>,
     child: Mutex<Option<ChildHandle>>,
 }
 
@@ -187,8 +226,23 @@ impl LibraryTransport {
         Self {
             cfg,
             provision,
+            session_model: None,
             child: Mutex::new(None),
         }
+    }
+
+    /// Carry the session's configured model (#272). The record's decision is *"model from the
+    /// session's own config"*, so when the judge override named nothing the managed file names the
+    /// session's model instead of leaving the child model-less — which measurably produces no
+    /// constrained call at all (`ops/bundle-session-smoke.sh` arm 6 cells: child + managed config
+    /// with no model ⇒ 0 `JUDGED`; the identical turn with the model ⇒ 3, in ~6s). A blank value is
+    /// absent, and an explicit [`JudgeConfig::model`] always wins.
+    #[must_use]
+    pub fn with_session_model(mut self, model: Option<&str>) -> Self {
+        self.session_model = model
+            .filter(|model| !model.trim().is_empty())
+            .map(str::to_string);
+        self
     }
 
     /// The locked release ref from the optional manifest. An absent or unreadable manifest is not a
@@ -206,7 +260,9 @@ impl LibraryTransport {
         let child_path = self.provision.child.as_deref()?;
         let config_path = self.provision.managed_config.as_deref()?;
         let child_ref = self.locked_ref();
-        write_managed_config(config_path, self.cfg.model.as_deref(), child_ref.as_deref()).ok()?;
+        // #272: the override wins; the session's own model is the fallback the record names.
+        let model = self.cfg.model.as_deref().or(self.session_model.as_deref());
+        write_managed_config(config_path, model, child_ref.as_deref()).ok()?;
         let mut child = Command::new(child_path)
             .arg("--config")
             .arg(config_path)
@@ -429,12 +485,73 @@ done"#
         }
     }
 
+    /// #272: the install layout is `<prefix>/bin/jack-hunch` + `<prefix>/etc/jack/
+    /// judge-managed.json`, beside the running binary. The defaults are adopted ONLY when the files
+    /// exist — a tree with no bundled judge must keep the HTTP path rather than name a phantom.
+    #[test]
+    fn exe_relative_defaults_are_adopted_only_when_the_files_exist() {
+        let dir = temp_dir("exe-defaults");
+        let bin = dir.join("bin");
+        let etc = dir.join("etc/jack");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+
+        let bare = JudgeProvision::default().with_exe_defaults(&bin);
+        assert_eq!(
+            bare,
+            JudgeProvision::default(),
+            "nothing installed ⇒ nothing named"
+        );
+        assert!(!bare.is_available());
+
+        std::fs::write(bin.join("jack-hunch"), "#!/bin/sh\n").unwrap();
+        std::fs::write(etc.join("judge-managed.json"), "{}\n").unwrap();
+        let installed = JudgeProvision::default().with_exe_defaults(&bin);
+        assert_eq!(installed.child, Some(bin.join("jack-hunch")));
+        let managed = installed
+            .managed_config
+            .clone()
+            .expect("managed config adopted");
+        assert!(managed.is_file(), "resolves through `..` to the etc path");
+        assert!(installed.is_available());
+    }
+
+    #[test]
+    fn an_explicit_path_wins_and_a_named_but_absent_path_is_not_available() {
+        let dir = temp_dir("explicit-wins");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("jack-hunch"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin.join("other-hunch"), "#!/bin/sh\n").unwrap();
+        let explicit = JudgeProvision {
+            child: Some(bin.join("other-hunch")),
+            ..JudgeProvision::default()
+        }
+        .with_exe_defaults(&bin);
+        assert_eq!(
+            explicit.child,
+            Some(bin.join("other-hunch")),
+            "a path the environment named is never replaced by a default"
+        );
+
+        let dangling = JudgeProvision {
+            child: Some(bin.join("absent-jack-hunch")),
+            managed_config: Some(bin.join("absent.json")),
+            manifest: None,
+        };
+        assert!(
+            !dangling.is_available(),
+            "a path string is not a file in the prefix"
+        );
+    }
+
     fn cfg() -> JudgeConfig {
         JudgeConfig {
             url: DEFAULT_JUDGE_URL.to_string(),
             model: Some("session-main".to_string()),
             api_key: None,
             mode: JudgeMode::Library,
+            mode_explicit: true,
         }
     }
 
@@ -599,6 +716,60 @@ done"#,
             "child default applies: {managed}"
         );
         assert_eq!(managed["other"], 1, "provisioning's other fields survive");
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_session_model_is_written_when_the_judge_override_is_unset() {
+        // #272: the record's decision is "model from the session's own config". A managed file
+        // with no model makes the child yield no constrained call at all (arm 6 measured 0
+        // `JUDGED`), so the session model must fill it — no invented name, and only the file.
+        let dir = temp_dir("session-model");
+        std::fs::write(dir.join("managed.json"), "{}").unwrap();
+        let child = child_script(
+            &dir,
+            "while IFS= read -r line; do /bin/echo 'not-json'; done",
+        );
+        let cfg = JudgeConfig {
+            model: None,
+            ..cfg()
+        };
+        let transport = LibraryTransport::new(cfg, provision(&dir, &child, None))
+            .with_session_model(Some("session-main"));
+        let verdict = transport.judge(&json!({}), &checks(), None, 2_000);
+        assert!(verdict.is_none());
+        let managed = std::fs::read_to_string(dir.join("managed.json")).unwrap();
+        let managed: Value = serde_json::from_str(&managed).unwrap();
+        assert_eq!(
+            managed["model"], "session-main",
+            "the session's own model fills an unset judge override: {managed}"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_judge_override_wins_over_the_session_model() {
+        let dir = temp_dir("override-wins");
+        std::fs::write(dir.join("managed.json"), "{}").unwrap();
+        let child = child_script(
+            &dir,
+            "while IFS= read -r line; do /bin/echo 'not-json'; done",
+        );
+        let cfg = JudgeConfig {
+            model: Some("judge-override".to_string()),
+            ..cfg()
+        };
+        let transport = LibraryTransport::new(cfg, provision(&dir, &child, None))
+            .with_session_model(Some("session-main"));
+        let _ = transport.judge(&json!({}), &checks(), None, 2_000);
+        let managed = std::fs::read_to_string(dir.join("managed.json")).unwrap();
+        let managed: Value = serde_json::from_str(&managed).unwrap();
+        assert_eq!(
+            managed["model"], "judge-override",
+            "an explicit JACK_JUDGE_MODEL is never replaced: {managed}"
+        );
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
     }

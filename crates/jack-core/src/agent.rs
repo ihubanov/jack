@@ -760,7 +760,15 @@ impl Agent {
         // Cold start: restore the newest finished objectives for this session before any new turn
         // is judged (the done ledger, slice 6). No sink here — it is a diagnostics-only emit.
         state.restore_done(None);
-        let judge = jack_dynmem::live_thread_judge(jack_dynmem::judge_config());
+        // #272: carry the session's own model. The judge override (`JACK_JUDGE_MODEL`) wins; when
+        // it names nothing the library child's managed file names this value — the record's
+        // decision ("model from the session's own config"), and what a model-less file measurably
+        // fails to produce (0 `JUDGED` at the stub).
+        let judge = jack_dynmem::live_thread_judge_with_model(
+            jack_dynmem::judge_config(),
+            jack_dynmem::JudgeProvision::from_env(),
+            Some(self.config.model.as_str()),
+        );
         self.with_thread_tier(state, Some(Arc::new(judge)))
     }
 
@@ -788,7 +796,11 @@ impl Agent {
         if !jack_dynmem::reportback_enabled() {
             return self;
         }
-        let transport = jack_dynmem::live_judge_transport(jack_dynmem::judge_config());
+        let transport = jack_dynmem::live_judge_transport_with_model(
+            jack_dynmem::judge_config(),
+            jack_dynmem::JudgeProvision::from_env(),
+            Some(self.config.model.as_str()),
+        );
         self.with_report_back(Some(Arc::from(transport)))
     }
 

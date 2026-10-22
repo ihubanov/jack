@@ -9,7 +9,13 @@ sets the window size, but it was only ever pointed at the REFERENCE. This gate p
 same mechanics at Jack and diffs the two rendered grids.
 
     tui_parity_gate.py --ref CMD --jack CMD [--script FILE] [--outdir DIR]
+    tui_parity_gate.py --baseline DIR --jack CMD [--script FILE] [--outdir DIR]
+    tui_parity_gate.py --record DIR --jack CMD [--script FILE]     # oracle -> baseline
     tui_parity_gate.py --self-test
+
+Two oracle forms: a LIVE reference (`--ref`, flaky at startup, retried) or RECORDED reference grids
+(`--baseline`, the stable form used in CI: `conformance/fixtures/tui/parity`). Take the baseline
+with `--record DIR --jack <reference>` — the recorded grids are normalised at write time.
 
 Scope vs `crates/jack-cli/tests/tui_pty.rs` (#132/#230): that in-tree test asserts JACK-ONLY
 byte/grid properties (echo, alternate screen in/out, no erase residue, no `EndTurn` leak,
@@ -22,13 +28,35 @@ What is compared: for each step of the script (paint, type, submit, Ctrl-C) the 
 grid is snapshotted, NORMALISED, and compared line-for-line. Timing, cursor parking, the
 version string, session ids and JS stack noise differ legitimately and are masked; **what
 the screen contains after each keystroke must not**. A step whose grid is empty on one side
-is a divergence, never a skip (the empty-vs-broken trap). A deterministic mock gateway serves
-the `submit` turn, so the post-turn transcript is identical on both sides (a real gateway
-streams model-dependent text and makes even reference-vs-reference nondeterministic).
+is a divergence, never a skip (the empty-vs-broken trap). The gate also starts a deterministic
+mock gateway for the `submit` turn, but the local reference IGNORES it (measured: 0 requests, a
+live-model greeting) because its own configured endpoint wins — the turn is live model output.
+So post-submit frames are not grid-compared: they are reduced to their STABLE STRUCTURE (the
+typed prompt appears in the transcript, the composer is cleared) and that projection must match.
+Measured: without it, two reference runs of the same script produced different reply lengths,
+tool rows and spinner rows — reference-vs-reference was not comparable.
+
+Declared non-comparison, measured on both sides: (1) the startup BANNER — the reference opens
+with a framed welcome box (wordmark, logo, tips, model card), Jack with a one-line identity
+header and rule; (2) the composer HINT/status row — `? for shortcuts … ● high ·` against
+`↑↓ scroll · / cmds · ⇥ complete · ^C cancel · ^D exit`. Both are product copy, not the
+interactive grid, and matching them would mean cloning the other product's wordmark and
+keymap text, so each collapses to one marker (`<BANNER>`, `<HINTS>`) and the marker ROW is then
+dropped from both sides before the line-by-line compare: the presence of a banner is not a
+property of the implementation either — measured, the SAME reference binary renders its welcome
+box on the first run per `HOME` and not on later ones, so comparing it compares the caller's home
+directory (this is how the recorded baseline first broke its own PASS control). Everything
+between them — turn history, the composer and the keys echoed into it — IS compared. The
+reference also pads the prompt with NBSP instead of a space; that is a rendering artifact and
+normalises to a space.
 
 Non-coverage: a grid diff proves the two commands emit the same screen for THIS scripted
 input at ONE window size. It does not cover resize, scrollback, wide/CJK characters, or any
 key sequence not in the script.
+
+The child inherits the caller's environment (only TERM, the mock endpoint and model/token are
+overridden), so the reference wrapper can find its runtime. Export CLAUDE_LOCAL_NO_AUTO_UPDATE=1
+before running, or the oracle wrapper will try to rebuild itself on launch.
 
 Exit: 0 all steps equal; 1 a step diverged; 2 usage/precondition error (never a vacuous pass).
 """
@@ -36,10 +64,13 @@ Exit: 0 all steps equal; 1 a step diverged; 2 usage/precondition error (never a 
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 COLS, ROWS = 120, 40
-DEFAULT_SETTLE = 0.6      # seconds to let the screen settle after a keystroke
+DEFAULT_SETTLE = 0.6      # seconds of QUIET (no new bytes) that counts as settled
 DEFAULT_READY = 25.0      # seconds to wait for the composer before snapshotting "paint"
 DEFAULT_EXIT = 8.0        # seconds to wait for the process to exit after Ctrl-C
 DEFAULT_TURN = 20.0       # seconds to wait for the submitted turn to complete
@@ -59,26 +90,130 @@ _HEXID = re.compile(r"\b[0-9a-fA-F]{32,}\b")
 # process noise, not UI, and is absent from a clean reference. DROP it (a treating-as-<NOISE>
 # would leave the ref three rows taller than a side that has no such crash).
 _JSERR = re.compile(r"Unhandled promise rejection|^\s+at\s+.*cli\.mjs")
+# The local reference WRAPPER prints a plugin/launcher banner (`[beast-sage] …`, `[peering] …`,
+# `[claude-local] …`) to stderr before the TUI takes the alternate screen. It is launcher chrome,
+# not UI, and a unit under test (Jack) has no such wrapper — DROP it so row counts stay aligned
+# instead of the reference being three rows taller for reasons the screen does not show.
+_LAUNCHER = re.compile(r"^\[(?:beast-sage|peering|claude-local)\]")
 # The working spinner's VERB is random per run ("Cogitating…", "Pondering…") — same glyph, random
-# word. Mask the whole line; a side with NO spinner still diverges because the row is absent.
-_SPINNER = re.compile(r"^\S+\s+\S+…\s*$")
+# word, and it carries a trailing status ("(Checking work before concluding…… 2/4 · thinking)").
+# Mask the whole line; a side with NO spinner still diverges because the row is absent.
+_SPINNER = re.compile(r"^\s*[\u2731\u273b\u2733\u273d\u00b7]\s+\S+…")
+# The assistant's REPLY wording is MODEL OUTPUT, not UI. The gate's mock cannot intercept the
+# local reference (measured: 0 mock hits and a live-model greeting, because the reference's own
+# configured endpoint wins over ANTHROPIC_BASE_URL), so the words differ run to run and would make
+# even reference-vs-reference nondeterministic. Keep the block's PRESENCE and position (`● ` prefix)
+# and mask only the text after it: a side that renders no reply block still diverges.
+_REPLY = re.compile(r"^(●\s).+$")
+# A reply longer than the column budget WRAPS: the renderer indents continuation rows by two
+# spaces. The wrap point is a property of the (masked) model text, not of the TUI, so a
+# continuation row is unmatched noise that shifts every row below it (measured: a one-line vs a
+# two-line greeting made reference-vs-reference fail). DROP continuations, but only while inside
+# a reply block — which a blank row ends — and never a status-bar row, whose own layout is UI.
+_STATUSISH = re.compile(r"⏵|esc to interrupt|\? for shortcuts|❯")
+# `1 MCP server failed · /mcp` is the MCP supervisor's startup verdict for the CALLER's config,
+# not TUI behaviour; it appears on whichever side won the startup race (measured: one side only).
+_MCPFAIL = re.compile(r"\s*·?\s*\d+ MCP servers? failed · /mcp\s*")
+# Everything ABOVE the first TUI row is the reference wrapper's launcher preamble. It WRAPS (a
+# long `[beast-sage] …` line continues on the next row with no prefix), so dropping only the
+# `[tag]` rows leaves orphan continuation text that shifts the whole grid (measured: ref line 0 was
+# `ALL=0)`, the tail of a banner line). Slice from the first row of the actual UI instead.
+_TUI_ANCHOR = re.compile(r"[❯│╭╰┌└]|\? for shortcuts|^\s*[✱✻✳✽·]\s+\S+…|^● ")
+# The startup BANNER is a declared non-comparison region (see the module docstring): the reference
+# opens with a framed welcome box, Jack with a one-line identity header + rule. Collapse each side's
+# banner to one marker so rows below stay aligned. Restrict the reference side to row 0 so a LATER
+# boxed component (e.g. a permission prompt framed with ╭) is not swallowed as a banner.
+_BANNER_REF_START = re.compile(r"^\s*╭")
+_BANNER_REF_END = re.compile(r"^\s*╰")
+_BANNER_JACK = re.compile(r"^jack · |^jack─+\s*$")
+# The composer's HINT/status row is product copy (keymap summary, model/effort chip): declared
+# non-comparison, same class as the banner. Both sides render exactly one such row; collapsing it
+# to a marker keeps a side that renders none a divergence.
+_HINTS = re.compile(r"\? for shortcuts|↑↓ scroll|esc to interrupt|\? for help")
+# Jack right-aligns a permission-MODE chip (measured: `default`) on the composer row the reference
+# leaves bare. Same class as the hint copy. The tail must be a known mode word so typed text with
+# runs of spaces is never mistaken for a chip; an unlisted chip makes the gate RED rather than
+# silently masking. Typed echo LEFT of it is still compared.
+_CHIP = re.compile(r"^(❯ .*?)\s{2,}(?:default|plan|acceptEdits|bypass|auto|ask)\s*$")
+# The reference's right-aligned model chip (`● high · /effort`) appears on the row below the
+# composer once the hint text is gone (measured: present on the `type` step, absent at `paint` —
+# timing, not TUI). Right-aligned only: a REPLY row starts `● ` at column 0 and is content.
+_STATUSCHIP = re.compile(r"^\s+●\s.*·")
+
+
+def _collapse_banner(lines: list[str]) -> list[str]:
+    out: list[str] = []
+    in_box = emitted = False
+    # A row-0 box is the banner ONLY if it closes: an unclosed `╭` row is ordinary content (a
+    # composer/prompt box), and collapsing it would erase the grid instead of masking a banner.
+    row0_box = bool(lines and _BANNER_REF_START.match(lines[0])
+                    and any(_BANNER_REF_END.match(ln) for ln in lines[1:]))
+    for i, line in enumerate(lines):
+        if i == 0 and row0_box:
+            in_box = True
+            if not emitted:
+                out.append("<BANNER>")
+                emitted = True
+            continue
+        if in_box:
+            if _BANNER_REF_END.match(line):
+                in_box = False
+            continue
+        if _BANNER_JACK.match(line):
+            if not emitted:
+                out.append("<BANNER>")
+                emitted = True
+            continue
+        out.append(line)
+    return out
 
 
 def normalise(text: str) -> list[str]:
     out = []
-    for line in text.split("\n"):
-        if _JSERR.search(line):
+    in_reply = False
+    lines = text.split("\n")
+    # Slice the preamble ONLY when a launcher row actually precedes a UI row. Slicing at the first
+    # anchor unconditionally cuts a unit's own transcript: Jack's grid has no launcher and its first
+    # `❯` is the composer BELOW the turn history (measured: that hid `you ▸ hello world` and
+    # `jack ▸ PARITYOK`, making a rendered turn look like an empty screen).
+    first_launcher = next((i for i, ln in enumerate(lines) if _LAUNCHER.match(ln)), None)
+    if first_launcher is not None:
+        for i in range(first_launcher + 1, len(lines)):
+            if _TUI_ANCHOR.search(lines[i]):
+                lines = lines[i:]
+                break
+    for line in _collapse_banner(lines):
+        if _JSERR.search(line) or _LAUNCHER.match(line):
+            in_reply = False
             continue                       # process noise: drop, so row counts stay aligned
-        line = line.rstrip()               # cursor parking: trailing pad differs
-        if not line:
+        line = line.replace("\u00a0", " ").rstrip()  # cursor parking: NBSP pad and trailing pad
+        chip = _CHIP.match(line)
+        if chip:
+            line = chip.group(1).rstrip()
+        if _HINTS.search(line) or _STATUSCHIP.match(line):
+            in_reply = False
+            out.append("<HINTS>")          # declared non-comparison: product hint copy
+            continue
+        if not line.strip():
+            in_reply = False               # blank row closes the reply block
             continue                       # blank rows carry no content
         if _SPINNER.match(line):
+            in_reply = False
             out.append("<SPINNER>")
             continue
+        reply = _REPLY.match(line)
+        if reply:
+            in_reply = True
+            out.append(f"{reply.group(1)}<REPLY>")
+            continue
+        if in_reply and line[:1].isspace() and not _STATUSISH.search(line):
+            continue                       # wrapped continuation of the reply block
+        in_reply = False
+        line = _MCPFAIL.sub("", line)
         line = _VERSION.sub("<V>", line)
         line = _UUID.sub("<SID>", line)
         line = _HEXID.sub("<SID>", line)
-        out.append(line)
+        out.append(line.rstrip())
     return out
 
 
@@ -153,14 +288,30 @@ class _MockGateway:
 
 
 # --- PTY driver -------------------------------------------------------------------------------
-def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait):
+def child_env(parent: dict, overrides: dict) -> dict:
+    """The environment a driven command runs with: the CALLER's, with the gate's overrides on top.
+
+    A hard whitelist (clear + set five vars) is wrong: the reference wrapper needs PATH to find
+    `bun`/its runtime and needs HOME/config to start, so a whitelist turns every run into
+    `INVALID` (exit 2) instead of a scoreable PASS/FAIL. capture_tui.py inherits env for the same
+    reason. The caller must still export CLAUDE_LOCAL_NO_AUTO_UPDATE=1 so the oracle runs rather
+    than rebuilding itself on launch.
+    """
+    merged = dict(parent)
+    merged.update(overrides)
+    return merged
+
+
+def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
 
+    parent_env = dict(os.environ)
     pid, fd = pty.fork()
     if pid == 0:  # child
         os.environ.clear()
-        os.environ.update(env)
+        os.environ.update(child_env(parent_env, env))
+        os.chdir(cwd)  # the gate's own tree must never be the fixture (see fixture_cwd)
         os.execvp(cmd[0], cmd)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 
@@ -183,6 +334,28 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait):
                 stream.feed(c.decode("utf-8", "replace"))
         return True
 
+    def quiet(sec, cap=10.0):
+        """Pump until no byte has arrived for `sec` — a FIXED sleep snapshots mid-redraw.
+        The git-aware greeting and status bar are filled in asynchronously; under load the gap
+        between the first paint and that fill exceeded a fixed 0.6 s window (measured)."""
+        last = time.time()
+        end = time.time() + cap
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if r:
+                try:
+                    c = os.read(fd, 65536)
+                except OSError:
+                    return False
+                if not c:
+                    return False
+                raw.extend(c)
+                stream.feed(c.decode("utf-8", "replace"))
+                last = time.time()
+            elif time.time() - last >= sec:
+                return True
+        return True
+
     def grid():
         return "\n".join(screen.display)
 
@@ -201,20 +374,20 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait):
     for cmd_name, arg in steps:
         if cmd_name == "paint":
             painted = wait_for(lambda g: "❯" in g or "? for shortcuts" in g, ready)
-            pump(settle)
+            quiet(settle)
         elif cmd_name == "type":
             os.write(fd, arg.encode())
             # Wait for the echoed text to appear before snapshotting — otherwise the grid is
             # caught mid-redraw and even reference-vs-reference differs. A side that does NOT echo
             # (the old defect) times out and is snapshotted without it — a divergence, as intended.
             wait_for(lambda g: arg in g, ECHO_WAIT)
-            pump(settle)
+            quiet(settle)
         elif cmd_name == "submit":
             os.write(fd, b"\r")
             # Wait for the deterministic mock reply to land, so the post-turn grid is settled
             # rather than caught mid-stream (the timing-dependent divergence).
             wait_for(lambda g: MOCK_REPLY in g, turn_wait)
-            pump(settle)
+            quiet(settle)
         elif cmd_name == "wait":
             pump(float(arg))
         elif cmd_name == "ctrl-c":
@@ -245,33 +418,210 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait):
     return snaps, exited, bytes(raw), painted
 
 
-def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait):
+def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd):
     """Drive `cmd`; retry when the process dies BEFORE it ever paints (a startup crash, not a
     rendering divergence). The reference oracle crashes ~1 run in 4 at startup; a retry makes the
     oracle deterministic without masking a side that renders the WRONG thing."""
     last = None
     for attempt in range(attempts):
-        snaps, exited, raw, painted = _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait)
+        snaps, exited, raw, painted = _drive_once(
+            cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd)
         last = (snaps, exited, raw, painted)
         if painted or attempt == attempts - 1:
             return last
     return last
 
 
+# The reference's HOME state decides its STARTUP FRAME: measured here, the same binary renders
+# its framed welcome panel on the first launch per `HOME` and a bare composer on later launches
+# (the box is a first-run affordance, not a property of the product). A baseline recorded in one
+# home state therefore diverged against the other — the recorded-baseline PASS control caught it.
+# Seeding a fresh HOME per side makes every run a first run, so the frame is a constant.
+_SEED_CLAUDE_JSON = {
+    "hasCompletedOnboarding": True,   # without it the reference opens the theme picker instead
+    "numStartups": 999,
+    "theme": "dark",
+    # Notice/upsell counters: each unset one makes the reference open with a "what's new" row
+    # (measured: `↑ Opus now defaults to 1M context` came from `lastReleaseNotesSeen`). These are
+    # the reference's own release-note state, never TUI behaviour, so they must be constant.
+    "lastReleaseNotesSeen": "9999.9.9",
+    "hasSeenTasksHint": True,
+    "hasSeenAutoDefaultNotice": True,
+    "fullscreenUpsellSeenCount": 3,
+    "opus1mMergeNoticeSeenCount": 6,
+    "showSpinnerTree": False,
+}
+
+
+def seeded_home(base: str, side: str, project_cwd: str) -> str:
+    """A fresh HOME for one side of the comparison, seeded so first-run UI is deterministic.
+
+    Two first-run prompts are pre-answered, both measured: the theme picker (a truly empty HOME
+    never reaches the composer — all four steps captured the picker) and the folder-trust dialog
+    (with onboarding answered but no per-project entry, every step captured `Do you trust this
+    folder?`). Everything else is empty, so per-project history cannot accumulate between runs and
+    flip the startup frame. The home lives OUTSIDE the driven repo: a directory inside it would
+    show up as an untracked file in the product's git-aware greeting.
+    """
+    home = os.path.join(base, f"home-{side}")
+    shutil.rmtree(home, ignore_errors=True)
+    cfg = os.path.join(home, ".claude-local")
+    os.makedirs(cfg, exist_ok=True)
+    seed = dict(_SEED_CLAUDE_JSON)
+    seed["projects"] = {os.path.realpath(project_cwd): {"hasTrustDialogAccepted": True}}
+    with open(os.path.join(cfg, ".claude.json"), "w") as f:
+        json.dump(seed, f)
+    return home
+
+
+def fixture_cwd() -> str:
+    """A fresh, CLEAN git repo as the driven commands' working directory.
+
+    Running in the gate's own tree makes the fixture self-referential: the session greeting and
+    branch notice quote whatever the caller has modified — and the caller is editing the gate, so
+    every edit moves the screen (measured: `with a modified conformance/tools/tui_parity_gate.py
+    and untracked .tmp/, _r340/`). A clean repo with a fixed branch, file and commit date makes the
+    greeting deterministic. TUI_PARITY_CWD overrides it for a caller-provided fixture.
+    """
+    override = os.environ.get("TUI_PARITY_CWD")
+    if override:
+        os.makedirs(override, exist_ok=True)
+        return override
+    path = os.path.join(tempfile.gettempdir(), "tui-parity-fixture")
+    shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(path)
+    env = dict(os.environ,
+               GIT_AUTHOR_NAME="parity", GIT_AUTHOR_EMAIL="parity@example.invalid",
+               GIT_COMMITTER_NAME="parity", GIT_COMMITTER_EMAIL="parity@example.invalid",
+               GIT_AUTHOR_DATE="2020-01-01T00:00:00Z",
+               GIT_COMMITTER_DATE="2020-01-01T00:00:00Z")
+    quiet_kw = dict(check=False, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.run(["git", "init", "-q", "-b", "main", path], **quiet_kw)
+        with open(os.path.join(path, "README.md"), "w") as f:
+            f.write("tui parity fixture\n")
+        subprocess.run(["git", "-C", path, "add", "README.md"], **quiet_kw)
+        subprocess.run(["git", "-C", path, "commit", "-q", "-m", "fixture"], **quiet_kw)
+    except OSError:
+        pass                              # no git: a plain empty dir is still deterministic
+    return path
+
+
+# --- recorded baseline ------------------------------------------------------------------------
+def step_labels(steps):
+    return [f"{c} {a}".strip() for c, a in steps]
+
+
+def _step_file(dir_path, label):
+    return os.path.join(dir_path, re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-") + ".txt")
+
+
+def load_baseline(dir_path, steps):
+    """The recorded reference grids: the ORACLE when no live --ref is given.
+
+    A missing step file is exit 2, never a skip: a baseline that cannot answer for a step would
+    make the gate vacuously green on exactly the step it failed to record.
+    """
+    snaps = []
+    for label in step_labels(steps):
+        fn = _step_file(dir_path, label)
+        if not os.path.exists(fn):
+            sys.exit(f"tui_parity_gate: baseline has no {fn!r} — refusing a vacuous PASS")
+        with open(fn) as f:
+            snaps.append((label, f.read().rstrip("\n")))
+    return snaps
+
+
+def record_baseline(dir_path, steps, snaps, oracle, exited):
+    """Write the oracle's grids, NORMALISED, plus a manifest naming window/script/oracle."""
+    os.makedirs(dir_path, exist_ok=True)
+    for label, grid in snaps:
+        with open(_step_file(dir_path, label), "w") as f:
+            f.write("\n".join(normalise(grid)) + "\n")
+    with open(os.path.join(dir_path, "manifest.json"), "w") as f:
+        json.dump({
+            "window": [COLS, ROWS],
+            "script": step_labels(steps),
+            "oracle": oracle,
+            "oracle_exited_on_ctrl_c": exited,
+            "format": "normalised pyte grid (tui_parity_gate.normalise), one line per row",
+        }, f, indent=2)
+        f.write("\n")
+
+
 # --- diff -------------------------------------------------------------------------------------
+# The two implementations render the SUBMITTED user message in different conventions, and both
+# are correct for their own UI: the reference re-draws it as a `❯ <text>` row in its transcript,
+# Jack scrolls it as `you ▸ <text>`. A projection that only knows `❯ ` reads Jack's rendered turn
+# as an empty screen (measured: `prompt_in_transcript=False` on a grid that visibly contains
+# `you ▸ hello world`). Accept either shape, and ONLY a user-row shape — so a reply that happens
+# to quote the prompt (`jack ▸ …`) cannot satisfy it.
+_USER_ROW = re.compile(r"^(?:\u276f\s|.*\byou\s*\u25b8)")
+
+
+def _is_user_row(line, typed):
+    s = line.strip()
+    return bool(typed) and typed in s and bool(_USER_ROW.match(s))
+
+
+def project_post_turn(lines, typed):
+    """The stable structure of a frame AFTER a submitted turn.
+
+    A submitted turn streams LIVE MODEL OUTPUT (and, on the reference, arbitrary tool calls whose
+    count and wrapping vary run to run) — that is not UI and cannot be grid-compared: measured,
+    the same reference produced a 1-line reply in one run and three reply lines + a tool row +
+    a spinner in the next. What IS UI and must match is structural: the typed prompt appears in
+    the transcript, and the composer is cleared. Compare that projection, cell-exact elsewhere.
+    """
+    composer = None
+    for i, ln in enumerate(lines):
+        if ln.lstrip().startswith("❯"):
+            composer = i
+    composer_line = lines[composer] if composer is not None else ""
+    before = lines[:composer] if composer is not None else lines
+    return [
+        f"prompt_in_transcript={any(_is_user_row(ln, typed) for ln in before)}",
+        f"composer_cleared={typed not in composer_line}",
+    ]
+
+
+# Rows that stand for a DECLARED non-comparison region (see the module docstring). Their CONTENT is
+# already masked to one marker; their PRESENCE must be dropped too, because it is not a property of
+# the implementation: measured, the SAME reference binary renders the welcome box on its first run
+# per `HOME` and not on later runs, so comparing the marker compares the caller's home directory.
+# Dropping the marker keeps the rows below it aligned, which is what the grid comparison is about.
+_DECLARED_MARKS = ("<BANNER>",)
+
+
+def _drop_declared(lines: list[str]) -> list[str]:
+    return [ln for ln in lines if ln not in _DECLARED_MARKS]
+
+
 def diff_steps(ref_snaps, jack_snaps, ref_exited, jack_exited):
     """Return a list of human-readable divergences (empty == parity)."""
     problems = []
     if len(ref_snaps) != len(jack_snaps):
         problems.append(f"step count differs: ref {len(ref_snaps)} vs jack {len(jack_snaps)}")
         return problems
+    typed = ""
+    post_turn = False
     for (rlabel, rgrid), (jlabel, jgrid) in zip(ref_snaps, jack_snaps):
-        rn, jn = normalise(rgrid), normalise(jgrid)
+        rn, jn = _drop_declared(normalise(rgrid)), _drop_declared(normalise(jgrid))
         if not rn and not jn:
             continue
         if not rn or not jn:
             side = "reference" if not rn else "jack"
             problems.append(f"[{rlabel}] {side} rendered NOTHING (empty grid) — divergence, not a skip")
+            continue
+        if rlabel.startswith("type "):
+            typed = rlabel[5:]
+        if rlabel.startswith("submit"):
+            post_turn = True
+        if post_turn:
+            rp, jp = project_post_turn(rn, typed), project_post_turn(jn, typed)
+            if rp != jp:
+                problems.append(f"[{rlabel}] post-turn structure differs: "
+                                f"ref={rp} jack={jp}")
             continue
         if rn != jn:
             for i in range(max(len(rn), len(jn))):
@@ -280,7 +630,8 @@ def diff_steps(ref_snaps, jack_snaps, ref_exited, jack_exited):
                 if rl != jl:
                     problems.append(f"[{rlabel}] line {i}: ref={rl!r} jack={jl!r}")
                     break
-    if ref_exited != jack_exited:
+    # A recorded baseline carries no exit state; only a live oracle can compare it.
+    if ref_exited is not None and jack_exited is not None and ref_exited != jack_exited:
         problems.append(f"Ctrl-C exit: reference exited={ref_exited}, jack exited={jack_exited}")
     return problems
 
@@ -336,6 +687,26 @@ def self_test():
     else:
         bad("diff should FAIL on a diverged step")
 
+    # After a submit, the LIVE turn text is not comparable; the stable structure is: the prompt is
+    # in the transcript and the composer is cleared.
+    head = [("paint", "❯\n? for shortcuts"), ("type hello world", "❯ hello world")]
+    ref_t = head + [("submit", "❯ hello world\n● live reply A\n────\n❯\n────\n  ? for shortcuts")]
+    jac_t = head + [("submit", "you ▸ hello world\njack ▸ reply B\n────\n❯\n────\n hint")]
+    if diff_steps(ref_t, jac_t, True, True) == []:
+        ok("post-turn steps compare structure, not the live model's text")
+    else:
+        bad(f"post-turn projection should ignore reply text: {diff_steps(ref_t, jac_t, True, True)}")
+    jac_noprompt = head + [("submit", "jack ▸ reply\n────\n❯\n────\n hint")]
+    if diff_steps(ref_t, jac_noprompt, True, True):
+        ok("a post-turn frame with no prompt in the transcript still diverges")
+    else:
+        bad("a missing prompt echo after submit must diverge")
+    jac_uncleared = head + [("submit", "you ▸ hello world\n────\n❯ hello world\n────\n hint")]
+    if diff_steps(ref_t, jac_uncleared, True, True):
+        ok("a composer that is not cleared after submit still diverges")
+    else:
+        bad("an uncleared composer after submit must diverge")
+
     # An empty grid on one side is a divergence, not a skip.
     empty = [("paint", ""), ("type hello world", "❯ hello world")]
     if diff_steps(base, empty, True, True):
@@ -348,6 +719,167 @@ def self_test():
         ok("diff FAILS when Ctrl-C exits on one side only")
     else:
         bad("an exit mismatch must be a divergence")
+
+    # The child INHERITS the caller's environment (a hard whitelist made the oracle unlaunchable:
+    # no PATH for `bun`, no CLAUDE_LOCAL_NO_AUTO_UPDATE → wrapper tried to rebuild → exit before
+    # paint → INVALID). Overrides apply on top; everything else survives.
+    ce = child_env(
+        {"PATH": "/home/u/.bun/bin:/usr/bin", "CLAUDE_LOCAL_NO_AUTO_UPDATE": "1", "HOME": "/home/u"},
+        {"TERM": "xterm-256color", "HOME": "/home/u"})
+    if (ce["PATH"] == "/home/u/.bun/bin:/usr/bin" and ce["CLAUDE_LOCAL_NO_AUTO_UPDATE"] == "1"
+            and ce["TERM"] == "xterm-256color"):
+        ok("child env inherits the caller's PATH/toggles and applies the gate's overrides")
+    else:
+        bad(f"child env must inherit the parent environment: {ce}")
+
+    # Model reply wording is masked (nondeterministic); a MISSING reply block still diverges.
+    if normalise("● Hello. Ready.") == normalise("● Hi! What next?") == ["● <REPLY>"]:
+        ok("normalise masks the model's reply wording")
+    else:
+        bad(f"reply wording should be masked, got {normalise('● Hello. Ready.')}")
+    if diff_steps([("submit", "● Hello")], [("submit", "")], True, True):
+        ok("a missing reply block still diverges")
+    else:
+        bad("a missing reply block must be a divergence")
+
+    # Launcher banner lines are process noise, not UI: dropped without hiding screen content.
+    if normalise("[beast-sage] enabled — effort=high") == [] and normalise("[peering] on") == []:
+        ok("normalise drops the reference wrapper's launcher banner")
+    else:
+        bad("the launcher banner must be masked as process noise")
+
+    # A WRAPPED reply's continuation rows are part of the masked model text; the status bar that
+    # follows the block is NOT (it is UI). Measured: a two-line greeting vs a one-line greeting
+    # made reference-vs-reference fail on the continuation row.
+    wrapped = "● Hello. Working directory is /x on branch main, with a modified\n  y. What next?\n\n  ⏵⏵ bypass permissions on"
+    if normalise(wrapped) == ["● <REPLY>", "  ⏵⏵ bypass permissions on"]:
+        ok("normalise drops a wrapped reply continuation and keeps the status bar")
+    else:
+        bad(f"reply continuations must be dropped, status kept: {normalise(wrapped)}")
+    if normalise("● one line") != normalise("● one line\n  leaked second line"):
+        bad("a continuation row was wrongly kept as content")
+    else:
+        ok("a reply block's continuation rows collapse into the masked block")
+
+    # The launcher preamble is dropped WHOLE, including its wrapped continuation rows (which carry
+    # no `[tag]` prefix) — the grid starts at the first row of the UI.
+    pre = "[beast-sage] a long line\nALL=0)\n[peering] x\nmore text\n╭──╮\n│ ❯ │"
+    if normalise(pre) == ["╭──╮", "│ ❯ │"]:
+        ok("normalise drops the launcher preamble's wrapped rows, keeping the UI")
+    else:
+        bad(f"the launcher preamble must be dropped whole: {normalise(pre)}")
+    # ...but a grid with NO launcher keeps its transcript above the composer. Slicing at the first
+    # `❯` unconditionally made a rendered turn look like an empty screen (measured on Jack).
+    uut = "jack · m · /x · main\njack────\n  you ▸ hello world\n jack ▸ PARITYOK\n\n❯ \n↑↓ scroll"
+    if normalise(uut) == ["<BANNER>", "  you ▸ hello world",
+                          " jack ▸ PARITYOK", "❯", "<HINTS>"]:
+        ok("a grid without a launcher keeps its transcript above the composer")
+    else:
+        bad(f"a unit's transcript must not be sliced away: {normalise(uut)}")
+
+    # The startup banner is a DECLARED non-comparison region: framed welcome box on the reference,
+    # one-line identity header on Jack. Each collapses to one marker so the rows below align.
+    ref_banner = "╭─── claude-local ───╮\n│ Welcome back!      │\n│  logo              │\n╰────────────────────╯\n❯ \n↑↓ scroll"
+    if normalise(ref_banner) == ["<BANNER>", "❯", "<HINTS>"]:
+        ok("normalise collapses the reference's welcome box to one banner marker")
+    else:
+        bad(f"the reference welcome box must collapse to <BANNER>: {normalise(ref_banner)}")
+    # A boxed component that is NOT row 0 (a permission prompt drawn with ╭) must not be swallowed.
+    prompt = "jack · m · /x · main\njack────\n╭─ Allow? ─╮\n│ [1] Yes  │\n╰──────────╯\n❯ "
+    if normalise(prompt) == ["<BANNER>", "╭─ Allow? ─╮", "│ [1] Yes  │", "╰──────────╯", "❯"]:
+        ok("a later boxed prompt is not swallowed as a banner")
+    else:
+        bad(f"only the opening banner may be collapsed: {normalise(prompt)}")
+    # The declared divergence must not hide the grid: different banners + a different composer row
+    # still diverge, and equal banners + equal grid are parity.
+    if diff_steps([("paint", ref_banner)], [("paint", prompt.replace("╭─ Allow? ─╮", "❯"))], None, None):
+        ok("masking the banner still compares the grid below it")
+    else:
+        bad("a grid difference below the banner was swallowed")
+    if diff_steps([("paint", ref_banner)], [("paint", "jack · x\njack────\n❯ \n↑↓ scroll")], None, None) == []:
+        ok("two different product banners with the same grid are parity")
+    else:
+        bad("declared banner divergence must not fail parity")
+    # The banner's PRESENCE is HOME state, not the implementation: measured, the same reference
+    # binary shows the welcome box on its first run per `HOME` and not on later runs. A recorded
+    # baseline therefore must not diverge against a returning-user launch of that same oracle.
+    if diff_steps([("paint", ref_banner)], [("paint", "❯ \n↑↓ scroll")], None, None) == []:
+        ok("a banner on one side only is NOT a divergence (declared non-comparison region)")
+    else:
+        bad(f"banner presence (HOME state) must not fail parity: "
+            f"{diff_steps([('paint', ref_banner)], [('paint', '❯ \n↑↓ scroll')], None, None)}")
+
+    # The reference pads the prompt with NBSP (measured); NBSP is a rendering artifact, a space is
+    # legible content. The hint/status row is product copy on both sides -> one marker.
+    if normalise("❯\u00a0hello world") == ["❯ hello world"]:
+        ok("normalise maps the reference's NBSP prompt pad to a space")
+    else:
+        bad(f"NBSP pad must normalise to a space: {normalise('❯\u00a0hello world')}")
+    if normalise("  ? for shortcuts                ● high ·") == ["<HINTS>"] and \
+            normalise("↑↓ scroll · / cmds · ⇥ complete · ^C cancel · ^D exit") == ["<HINTS>"]:
+        ok("normalise collapses the composer hint/status row to one marker")
+    else:
+        bad("the hint/status row must collapse to <HINTS>")
+    if diff_steps([("paint", "❯\n────────\n  ? for shortcuts")],
+                  [("paint", "❯\n────────\n  ↑↓ scroll")], None, None) == []:
+        ok("two different hint rows with the same composer row are parity")
+    else:
+        bad("declared hint-copy divergence must not fail parity")
+    if diff_steps([("paint", "❯\n  ? for shortcuts")], [("paint", "❯")], None, None):
+        ok("a side rendering NO hint row still diverges")
+    else:
+        bad("<HINTS> must not be fabricated for a side with no hint row")
+
+    # Jack's right-aligned mode chip is chrome; typed echo left of it is content. A run of spaces
+    # inside typed text must NOT be mistaken for a chip, and an unknown chip must stay visible.
+    if normalise("❯ hello world                                             default") == ["❯ hello world"]:
+        ok("normalise masks the composer's right-aligned mode chip")
+    else:
+        bad(f"the mode chip must be masked: {normalise('❯ hello world' + ' '*45 + 'default')}")
+    if normalise("❯ keep  these  spaces       word") == ["❯ keep  these  spaces       word"]:
+        ok("typed text with runs of spaces is not mistaken for a chip")
+    else:
+        bad(f"typed interior spaces were eaten: {normalise('❯ keep  these  spaces       word')}")
+    if normalise("❯ x       frozenmode") == ["❯ x       frozenmode"]:
+        ok("an unlisted chip stays VISIBLE (gate goes red, never a silent mask)")
+    else:
+        bad("an unknown chip must not be masked")
+
+    # The reference's right-aligned model chip is timing-dependent chrome; a reply row at column 0
+    # that happens to contain ` · ` is content and must survive.
+    if normalise("                                         ● high · /effort") == ["<HINTS>"]:
+        ok("normalise masks the right-aligned model chip")
+    else:
+        bad(f"the model chip must be masked: {normalise('    ● high · /effort')}")
+    if normalise("● a reply with · a middle dot") == ["● <REPLY>"]:
+        ok("a reply row is still content, not a status chip")
+    else:
+        bad("a reply row was mistaken for a status chip")
+
+    # The MCP supervisor's startup verdict is environment, not TUI: it appears on whichever side
+    # won the startup race (measured: one side only).
+    if normalise("  ⏵⏵ bypass · esc to interrupt   1 MCP server failed · /mcp") == \
+            normalise("  ⏵⏵ bypass · esc to interrupt"):
+        ok("normalise masks the transient MCP startup verdict")
+    else:
+        bad("the MCP startup verdict must be masked as environment noise")
+
+    # A recorded baseline round-trips, and a missing step is a hard error — never a vacuous PASS.
+    with tempfile.TemporaryDirectory() as td:
+        st = [("paint", ""), ("type hello world", "")]
+        grids = [("paint", "❯\n? for shortcuts"), ("type hello world", "❯ hello world")]
+        record_baseline(td, st, grids, "oracle", False)
+        if diff_steps(load_baseline(td, st), grids, None, None) == []:
+            ok("record -> load round-trips as parity (the recorded oracle form)")
+        else:
+            bad(f"a recorded baseline must match itself: "
+                f"{diff_steps(load_baseline(td, st), grids, None, None)}")
+        os.remove(_step_file(td, "paint"))
+        try:
+            load_baseline(td, st)
+            bad("a missing baseline step must not load")
+        except SystemExit:
+            ok("a missing baseline step is exit 2, not a skip")
 
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s) failed.", file=sys.stderr)
@@ -371,7 +903,7 @@ def main(argv):
         usage()
         return 0
 
-    ref = jack = script = outdir = None
+    ref = jack = script = outdir = baseline = record = None
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
     turn_wait, use_mock = DEFAULT_TURN, True
     i = 0
@@ -386,6 +918,10 @@ def main(argv):
             script = v
         elif k == "--outdir":
             outdir = v
+        elif k == "--baseline":
+            baseline = v
+        elif k == "--record":
+            record = v
         elif k == "--settle":
             settle = float(v)
         elif k == "--ready":
@@ -401,9 +937,12 @@ def main(argv):
         else:
             sys.exit(f"tui_parity_gate: unknown option {k!r}")
         i += 2
-    if not (ref and jack and script):
+    if not (jack and script and (ref or baseline or record)):
         usage()
         return 2
+    if ref and (baseline or record):
+        sys.exit("tui_parity_gate: --ref is the live oracle; it cannot be combined with "
+                 "--baseline/--record (the recorded oracle IS the reference)")
 
     # pyte is required; re-exec under the conventional venv if it is missing.
     try:
@@ -421,36 +960,69 @@ def main(argv):
     mock = _MockGateway() if use_mock else None
     endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
-    cwd = os.environ.get("TUI_PARITY_CWD", os.getcwd())
-    if not os.path.isdir(cwd):
-        os.makedirs(cwd, exist_ok=True)
+    cwd = fixture_cwd()
+    # Jack asks a first-run workspace-trust question the reference does not; pre-record the fixture
+    # as trusted in a scratch config home so the comparison is of the MAIN UI, not a modal. The
+    # reference ignores JACK_CONFIG_DIR. First-run onboarding is declared non-coverage.
+    jack_cfg = os.path.join(cwd, ".jack-cfg")
+    os.makedirs(jack_cfg, exist_ok=True)
+    with open(os.path.join(jack_cfg, "trusted-workspaces.json"), "w") as f:
+        json.dump([os.path.realpath(cwd)], f)
     env = {
+        # PATH is deliberately NOT overridden: the reference wrapper looks up `bun` on the
+        # inherited PATH, and `/usr/bin:/bin` has neither bun nor the caller's toolchain.
         "TERM": "xterm-256color",
-        "PATH": "/usr/bin:/bin",
-        "HOME": os.path.expanduser("~"),
+        "JACK_CONFIG_DIR": jack_cfg,
         "ANTHROPIC_BASE_URL": endpoint, "JACK_BASE_URL": endpoint,
         "ANTHROPIC_MODEL": model, "JACK_MODEL": model,
         "ANTHROPIC_AUTH_TOKEN": os.environ.get("ANTHROPIC_AUTH_TOKEN", "placeholder"),
     }
 
+    # Each side gets its OWN fresh seeded HOME. The reference's startup FRAME is a function of
+    # HOME history, not of the TUI: measured here, the SAME reference binary draws its framed
+    # welcome panel on the first launch per HOME and a bare composer on later launches, so a
+    # baseline recorded against one home state diverged against the other (the recorded-baseline
+    # PASS control failed on exactly this). A per-side scratch HOME makes every run a first run.
+    homes = tempfile.mkdtemp(prefix="tui-parity-homes-")
+    ref_env = dict(env, HOME=seeded_home(homes, "ref", cwd))
+    jack_env = dict(env, HOME=seeded_home(homes, "jack", cwd))
+
     try:
-        ref_snaps, ref_exited, ref_raw, ref_painted = drive(
-            ref.split(), steps, env, settle, ready, exit_wait, attempts, turn_wait)
-        # The reference is the ORACLE: if it never rendered (after retries) the run is not
-        # scoreable — a blank oracle must never be read as a parity PASS (the empty-vs-broken trap).
-        if not ref_painted:
-            print("tui_parity_gate: INVALID — the reference oracle never rendered "
-                  "(no composer after retries); the run is not scoreable.", file=sys.stderr)
+        if baseline:
+            ref_snaps = load_baseline(baseline, steps)
+            ref_exited = ref_raw = None
+        elif record:
+            ref_snaps = ref_exited = ref_raw = None   # the UUT IS the oracle being recorded
+        else:
+            ref_snaps, ref_exited, ref_raw, ref_painted = drive(
+                ref.split(), steps, ref_env, settle, ready, exit_wait, attempts, turn_wait, cwd)
+            # The reference is the ORACLE: if it never rendered (after retries) the run is not
+            # scoreable — a blank oracle must never be read as a parity PASS (the empty-vs-broken
+            # trap). The same rule holds for a recorded baseline (load_baseline exits 2).
+            if not ref_painted:
+                print("tui_parity_gate: INVALID — the reference oracle never rendered "
+                      "(no composer after retries); the run is not scoreable.", file=sys.stderr)
+                return 2
+        jack_snaps, jack_exited, jack_raw, jack_painted = drive(
+            jack.split(), steps, jack_env, settle, ready, exit_wait, attempts, turn_wait, cwd)
+        if record and not jack_painted:
+            print("tui_parity_gate: INVALID — refusing to record a baseline from a unit that "
+                  "never rendered; the run is not scoreable.", file=sys.stderr)
             return 2
-        jack_snaps, jack_exited, jack_raw, _ = drive(
-            jack.split(), steps, env, settle, ready, exit_wait, attempts, turn_wait)
     finally:
         if mock:
             mock.close()
 
+    if record:
+        record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited)
+        print(f"[tui_parity_gate] recorded {len(jack_snaps)} step(s) from {jack} -> {record}")
+        return 0
+
     if outdir:
-        for name, (snaps, exited, raw) in (("reference", (ref_snaps, ref_exited, ref_raw)),
-                                           ("jack", (jack_snaps, jack_exited, jack_raw))):
+        sides = [("jack", (jack_snaps, jack_exited, jack_raw))]
+        if ref_raw is not None:
+            sides.insert(0, ("reference", (ref_snaps, ref_exited, ref_raw)))
+        for name, (snaps, exited, raw) in sides:
             d = os.path.join(outdir, name)
             os.makedirs(d, exist_ok=True)
             open(os.path.join(d, "raw.ansi"), "wb").write(raw)

@@ -69,6 +69,10 @@ mod turn;
 // runs the real handshake through the MCP client, which is a `live-transport` dependency.
 #[cfg(feature = "live-transport")]
 mod mcp_cmd;
+// The `plugin` surface (#172, S10). UNCONDITIONAL: every leaf is a refusal, so the default build's
+// `--help` (and the surface gate, which reads that help) must see it — unlike `mcp`, nothing here
+// spawns a process.
+mod plugin_cmd;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
@@ -525,6 +529,13 @@ struct Cli {
     #[arg(long = "mcp-config", value_name = "configs")]
     mcp_config: Option<String>,
 
+    /// Load plugins from a directory for this session only (#172, surface parity S10).
+    /// Repeatable — one path per occurrence (observed: the flag repeats). Jack loads no plugins, so
+    /// supplying this REFUSES with a named reason (`run`); it is visible here so the surface gate
+    /// counts it present, exactly like the bucket-D refusals.
+    #[arg(long = "plugin-dir", value_name = "path")]
+    plugin_dir: Vec<PathBuf>,
+
     /// Comma-separated list of setting sources to load (#168, surface parity S6): `user`, `project`,
     /// `local`. This value is **validated** — an unknown source is refused with a named
     /// error and exit 1 — while the sibling `--messaging-socket-path` is **not** validated. The next
@@ -706,6 +717,16 @@ enum TopSubcommand {
         )]
         setting_sources: Option<String>,
     },
+    /// Manage plugins (#172, surface parity S10). PRESENCE + REFUSAL, not discovery: Jack loads no
+    /// plugins, so every leaf exists only to say so and exit 1. VISIBLE in `--help` — the `plugin`
+    /// command and its subtree are a core surface item, not a #155 hidden refusal. The child is
+    /// `Option` so bare `jack plugin` reaches `run` and refuses instead of failing in clap. The
+    /// `plugins` alias is what the captured surface advertises (`plugin|plugins`).
+    #[command(visible_alias = "plugins")]
+    Plugin {
+        #[command(subcommand)]
+        cmd: Option<crate::plugin_cmd::PluginCommand>,
+    },
 }
 
 /// Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
@@ -764,6 +785,12 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // ever called. Reaching here would mean the dispatch order regressed, so fail loudly
             // rather than print a refusal for a command that is supposed to work.
             unreachable!("`mcp` acts; refused_reason is never called with TopSubcommand::Mcp")
+        }
+        TopSubcommand::Plugin { .. } => {
+            // #172: `plugin` REFUSES, but in its own module — each leaf's sentence names its own
+            // operation, which a single generic arm here could not. `run()` dispatches it before
+            // this is ever called, so reaching here means the dispatch order regressed.
+            unreachable!("`plugin` refuses in plugin_cmd; refused_reason is never called with TopSubcommand::Plugin")
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -907,6 +934,16 @@ async fn run(cli: Cli) -> ExitCode {
     #[cfg(feature = "live-transport")]
     if let Some(TopSubcommand::Mcp { cmd }) = &cli.command {
         return mcp_cmd::run(cmd, cli.mcp_config.as_deref(), cli.strict_mcp_config).await;
+    }
+    // #172: the `plugin` surface is PRESENCE + REFUSAL. Dispatch it BEFORE the bucket-D block so
+    // each leaf prints its OWN sentence (naming the operation) rather than one generic reason.
+    if let Some(TopSubcommand::Plugin { cmd }) = &cli.command {
+        return plugin_cmd::run(cmd.as_ref());
+    }
+    // #172: `--plugin-dir` is present in the surface and REFUSES when supplied — Jack does not load
+    // plugins from directories. Checked before the turn so it can never be silently ignored.
+    if !cli.plugin_dir.is_empty() {
+        return plugin_cmd::plugin_dir_refused();
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.

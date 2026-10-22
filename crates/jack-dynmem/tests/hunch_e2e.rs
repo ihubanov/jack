@@ -170,6 +170,7 @@ fn the_bundled_hunch_answers_a_judge_call_through_the_library_transport() {
         model: Some("stub-model".to_string()),
         api_key: None,
         mode: JudgeMode::Library,
+        mode_explicit: true,
     };
     let provision = JudgeProvision {
         child: Some(bundle),
