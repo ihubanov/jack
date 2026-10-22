@@ -224,7 +224,7 @@ _self_test() {
         echo "ok:   drifting sage-gui rejected"; fi
 
     # --- bundle members (#269): the lock says "every member is mandatory" -----------------
-    mkfull() {  # mkfull <tar> <hunch-version-output> <drop-member|-> [embed-line]
+    mkfull() {  # mkfull <tar> <hunch-version-output> <drop-member|-> [embed-line] [hunch-required]
         rm -rf "$tmp/stage"; mkdir -p "$tmp/stage/ops" "$tmp/stage/THIRD-PARTY-LICENSES"
         printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
         mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755

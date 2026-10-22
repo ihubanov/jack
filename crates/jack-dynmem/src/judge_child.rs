@@ -441,6 +441,12 @@ mod tests {
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
+    /// #275: the fake child answers in milliseconds, so this is a CEILING, never a budget. A slow
+    /// runner must DELAY the happy-path test rather than fail it; at the ceiling the transport
+    /// fails open (`None`), and the assert names the ceiling so a genuine hang is not mistaken for
+    /// a budget race.
+    const ANSWER_CEILING_MS: u64 = 120_000;
+
     fn temp_dir(tag: &str) -> PathBuf {
         let pid = std::process::id();
         let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
@@ -574,12 +580,19 @@ done"#
         let transport = LibraryTransport::new(cfg(), provision(&dir, &child, Some(manifest)));
 
         let context = json!({"turn": "build the table"});
-        let verdict = transport.judge(&context, &checks(), Some(Effort::High), 5_000);
-        let verdict = verdict.expect("the fake child answers");
+        let verdict = transport.judge(&context, &checks(), Some(Effort::High), ANSWER_CEILING_MS);
+        let verdict = verdict.unwrap_or_else(|| {
+            panic!("the fake child did not answer within the {ANSWER_CEILING_MS} ms CEILING")
+        });
         assert_eq!(verdict["pin"], 0.9);
         assert_eq!(verdict["switch"], 0.1);
         // A second call reuses the warm child: one spawn, not two.
-        let again = transport.judge(&json!({"turn": "again"}), &checks(), None, 5_000);
+        let again = transport.judge(
+            &json!({"turn": "again"}),
+            &checks(),
+            None,
+            ANSWER_CEILING_MS,
+        );
         assert!(again.is_some());
         let spawns = std::fs::read_to_string(&spawn_log).unwrap();
         assert_eq!(
@@ -602,6 +615,35 @@ done"#
         assert_eq!(state.pins().len(), 1);
 
         drop(judge);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #275 control: the defect was a fixed 5 s budget, so the control must exceed it and still
+    /// answer. A revert of `ANSWER_CEILING_MS` to the old budget makes this case `None` and reds
+    /// here, on the ceiling assertion — not somewhere downstream.
+    #[test]
+    fn a_stall_longer_than_the_old_budget_is_absorbed() {
+        let dir = temp_dir("stall");
+        let child = child_script(
+            &dir,
+            r#"while IFS= read -r line; do
+  sleep 6
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  /bin/echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"results\":{\"pin\":{\"p_yes\":0.9},\"switch\":{\"p_yes\":0.1}}}}"
+done"#,
+        );
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+        let started = std::time::Instant::now();
+        let verdict = transport.judge(&json!({"turn": "slow"}), &checks(), None, ANSWER_CEILING_MS);
+        assert!(
+            verdict.is_some(),
+            "a 6 s stall is inside the {ANSWER_CEILING_MS} ms CEILING, not a failure"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_secs(6),
+            "the stall was actually taken, not skipped"
+        );
+        drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
