@@ -109,12 +109,25 @@ gate() {
 
 # ---- self-test: the RED branch must be reachable, or a GREEN means nothing --------------------
 # Run in a subshell so a precondition refusal (`exit 2`) cannot tear down the self-test itself.
-_scan() { ( gate "$1" ) >/dev/null 2>&1; }  # 0 PASS / non-zero FAIL/refuse
+_run() { ( gate "$1" ) 2>&1; }  # capture BOTH streams; the rc is the gate's own
 
+# A self-test that only reads `$?` cannot tell "named the right thing" from "named nothing", so
+# every case below asserts the MESSAGE the gate printed, and the negative cases assert a sibling
+# assertion is NOT implicated. Each knob defaults to the faithful value: a case changes exactly
+# ONE answer and the gate must red on THAT line.
+#
 # A stand-in "binary" driven by the same env/flags the real one reads, so the gate's questions are
 # answerable and a planted defect turns it RED.
+#   $2 openai-compat auth line   $3 anthropic-wire auth line
+#   $4 parallel tool calls replayed by tool-two   $5 honor --provider (1/0)
 write_fake() {
-  local path="$1" openai_auth="$2"
+  local path="$1"
+  local openai_auth="${2:-authorization: Bearer probe-key}"
+  local anthropic_auth="${3:-x-api-key: probe-key}"
+  local tool_two="${4:-2}"
+  local honor_provider="${5:-1}"
+  local two_blocks='{"type":"tool_use","name":"get_weather"},{"type":"tool_use","name":"get_weather"}'
+  [ "$tool_two" = 2 ] || two_blocks='{"type":"tool_use","name":"get_weather"}'
   cat > "$path" <<FAKE
 #!/usr/bin/env bash
 prov="\${JACK_PROVIDER:-anthropic-wire}"
@@ -123,13 +136,13 @@ while [ \$# -gt 0 ]; do
   case "\$1" in
     --dump-provider) mode=dump ;;
     --replay-provider) shift; mode=replay; replay="\$1" ;;
-    --provider) shift; prov="\$1" ;;
+    --provider) shift; [ "${honor_provider}" = 1 ] && prov="\$1" ;;
   esac
   shift
 done
 if [ "\$mode" = dump ]; then
   case "\$prov" in
-    anthropic-wire) printf 'provider: anthropic-wire\nurl: http://localhost/v1/messages?beta=true\nauth: x-api-key: probe-key\nbody: {"max_tokens":16}\n' ;;
+    anthropic-wire) printf 'provider: anthropic-wire\nurl: http://localhost/v1/messages?beta=true\nauth: ${anthropic_auth}\nbody: {"max_tokens":16}\n' ;;
     openai-compat)  printf 'provider: openai-compat\nurl: http://localhost/v1/chat/completions\nauth: ${openai_auth}\nbody: {"max_tokens":16}\n' ;;
   esac
 elif [ "\$mode" = replay ]; then
@@ -140,7 +153,7 @@ elif [ "\$mode" = replay ]; then
         *plain-stream*)    printf '{"provider":"openai-compat","stop_reason":"EndTurn","input_tokens":null,"output_tokens":null,"blocks":[{"type":"text","text":"Alright"}]}\n' ;;
         *plain-nonstream*) printf '{"provider":"openai-compat","stop_reason":"EndTurn","input_tokens":36,"output_tokens":3,"blocks":[{"type":"text","text":"Okay."}]}\n' ;;
         *tool-one*)        printf '{"provider":"openai-compat","stop_reason":"ToolUse","blocks":[{"type":"tool_use","name":"get_weather"}]}\n' ;;
-        *tool-two*)        printf '{"provider":"openai-compat","stop_reason":"ToolUse","blocks":[{"type":"tool_use","name":"get_weather"},{"type":"tool_use","name":"get_weather"}]}\n' ;;
+        *tool-two*)        printf '{"provider":"openai-compat","stop_reason":"ToolUse","blocks":[${two_blocks}]}\n' ;;
       esac ;;
   esac
 fi
@@ -154,16 +167,109 @@ do_self_test() {
   ok()  { echo "  ok:   $1"; }
   bad() { echo "  FAIL: $1" >&2; fails=$((fails + 1)); }
 
-  # (a) a faithful fake → the gate PASSES (the assertions are answerable).
-  write_fake "$tmp/jack-good" "authorization: Bearer probe-key"
-  if _scan "$tmp/jack-good"; then ok "faithful fake -> PASS"; else bad "faithful fake must PASS"; fi
+  # (a) a faithful fake → the gate PASSES *and says why*, so a GREEN reached by asserting nothing
+  # cannot pass this case: the rc alone would be satisfied by a gate whose `bad` calls all vanished.
+  write_fake "$tmp/jack-good"
+  if out="$(_run "$tmp/jack-good")"; then
+    if grep -qF 'GREEN — both adapters named, with their distinct auth (Bearer vs x-api-key), and both replay their captures.' <<<"$out"; then
+      ok "faithful fake -> PASS with the GREEN line"
+    else
+      bad "faithful fake passed but did NOT print the GREEN line"
+    fi
+  else
+    bad "faithful fake must PASS (rc=$?)"
+  fi
 
-  # (b) the same fake with the WRONG per-adapter auth (Bearer for anthropic) → the gate FAILS.
+  # (b) the same fake with the WRONG per-adapter auth on the OPENAI side → the gate FAILS, and the
+  # failure NAMES that assertion and does not implicate the anthropic one.
   write_fake "$tmp/jack-bad-auth" "x-api-key: probe-key"
-  if _scan "$tmp/jack-bad-auth"; then bad "wrong openai auth must go RED"; else ok "wrong openai auth -> RED"; fi
+  if out="$(_run "$tmp/jack-bad-auth")"; then
+    bad "wrong openai auth must go RED"
+  else
+    if grep -qF 'anthropic-wire must send x-api-key' <<<"$out"; then
+      bad "wrong openai auth must NOT implicate the anthropic assertion"
+    elif grep -qF 'openai-compat must send Authorization: Bearer' <<<"$out"; then
+      ok "wrong openai auth -> RED on the openai line"
+    else
+      bad "wrong openai auth must red on the openai auth assertion"
+    fi
+  fi
 
-  # (c) a non-executable path → usage/precondition refusal (exit 2), never a vacuous PASS.
-  if _scan "$tmp/does-not-exist"; then bad "a missing binary must never PASS"; else ok "missing binary -> refuse"; fi
+  # (c) the mirror assertion: Bearer on the anthropic side. No case above can red this line.
+  write_fake "$tmp/jack-anth-bearer" "authorization: Bearer probe-key" "Bearer probe-key"
+  if out="$(_run "$tmp/jack-anth-bearer")"; then
+    bad "anthropic Bearer must go RED"
+  else
+    if grep -qF 'anthropic-wire must NOT use Bearer' <<<"$out"; then
+      ok "anthropic Bearer -> RED on its own line"
+    else
+      bad "anthropic Bearer must red on its own assertion"
+    fi
+  fi
+
+  # (d) anthropic-wire sends neither x-api-key nor Bearer → it must red on the POSITIVE auth
+  # assertion (line 51) alone, not on the Bearer negative: this pins the two apart.
+  write_fake "$tmp/jack-anth-custom" "authorization: Bearer probe-key" "X-Custom: probe-key"
+  if out="$(_run "$tmp/jack-anth-custom")"; then
+    bad "a custom anthropic auth header must go RED"
+  else
+    if grep -qF 'anthropic-wire must NOT use Bearer' <<<"$out"; then
+      bad "a custom anthropic header must NOT implicate the Bearer negative"
+    elif grep -qF 'anthropic-wire must send x-api-key' <<<"$out"; then
+      ok "custom anthropic header -> RED on the positive auth line"
+    else
+      bad "custom anthropic header must red on the positive auth assertion"
+    fi
+  fi
+
+  # (e) a binary that NAMES NOTHING: the shape the old rc-only self-test could not see. It must go
+  # RED (not PASS), name the missing adapter, and never reach the GREEN sentence.
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/jack-mute"; chmod +x "$tmp/jack-mute"
+  rc=0; out="$(_run "$tmp/jack-mute")" || rc=$?
+  if [ "$rc" = 1 ]; then
+    if grep -qF 'GREEN' <<<"$out"; then
+      bad "a binary that names nothing must not reach GREEN"
+    elif grep -qF 'anthropic-wire name absent' <<<"$out"; then
+      ok "names nothing -> RED naming the missing adapter"
+    else
+      bad "naming-nothing RED must name the missing adapter"
+    fi
+  else
+    bad "a binary that names nothing must go RED rc=1 (got $rc)"
+  fi
+
+  # (f) tool-two replays ONE parallel call → the count assertion (the two-tool-call capture) must red.
+  write_fake "$tmp/jack-one-tool" "authorization: Bearer probe-key" "x-api-key: probe-key" 1
+  if out="$(_run "$tmp/jack-one-tool")"; then
+    bad "one parallel tool call must go RED"
+  else
+    if grep -qF 'expected TWO parallel tool calls, got 1' <<<"$out"; then
+      ok "one parallel tool call -> RED on the count"
+    else
+      bad "one parallel tool call must red on the count assertion"
+    fi
+  fi
+
+  # (g) a binary that ignores `--provider` → explicit selection must red, not be masked by env.
+  write_fake "$tmp/jack-ignores-flag" "authorization: Bearer probe-key" "x-api-key: probe-key" 2 0
+  if out="$(_run "$tmp/jack-ignores-flag")"; then
+    bad "ignoring --provider must go RED"
+  else
+    if grep -qF -- '--provider must win over JACK_PROVIDER' <<<"$out"; then
+      ok "ignores --provider -> RED on precedence"
+    else
+      bad "ignoring --provider must red on the precedence assertion"
+    fi
+  fi
+
+  # (h) a non-executable path → precondition refusal (exit 2 exactly), never a vacuous PASS.
+  rc=0; out="$(_run "$tmp/does-not-exist")" || rc=$?
+  if [ "$rc" = 2 ]; then
+    grep -qF 'not found/executable' <<<"$out" || bad "refusal must name the binary precondition"
+    ok "missing binary -> refuse (exit 2)"
+  else
+    bad "a missing binary must refuse with exit 2 (got $rc)"
+  fi
 
   if [ "$fails" -eq 0 ]; then
     echo "openai-adapter-gate: self-test OK"
