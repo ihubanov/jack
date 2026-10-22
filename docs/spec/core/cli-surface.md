@@ -68,55 +68,55 @@ records what the help text states about each flag.
 
 | Flag (aliases) | Argument | Help-text semantics | Disposition | Grounding |
 |---|---|---|---|---|
-| `--add-dir` | `<directories...>` | Additional directories to allow tool access to | implemented | `main.rs:352` |
-| `--agent` | `<agent>` | Agent for the current session. Overrides the `agent` setting | implemented | `main.rs:270` — accepted, no-op (#169): an unknown agent name is NOT an error |
-| `--agents` | `<json>` | JSON object defining custom agents | implemented | `main.rs:277` — accepted, no-op (#169): a non-JSON value is silently ignored |
-| `--allow-no-guardrails` | — | Enable bypassing all permission checks as an option, without it being enabled by default | implemented | `main.rs:520` (Jack's own flag, #143) |
-| `--allowedTools`, `--allowed-tools` | `<tools...>` | Comma/space-separated list of tool names to allow | implemented | `main.rs:267` (kebab long + visible camelCase alias, #164) |
-| `--append-system-prompt` | `<prompt>` | Append a system prompt to the default system prompt | implemented | `main.rs:259` (#155 S1) |
-| `--bare` | — | Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain reads, and CLAUDE.md auto-discovery. Sets `CLAUDE_CODE_SIMPLE=1` | implemented | `main.rs:586` — accepted, no-op (#155 bucket A) |
-| `--betas` | `<betas...>` | Beta headers to include in API requests (API key users only) | implemented | `main.rs:578` — accepted, no-op (#155 bucket A) |
-| `--chrome` / `--no-chrome` | — | Enable / disable Claude in Chrome integration | implemented | `main.rs:557` / `main.rs:560` — accepted, no-op (#155 bucket A) |
-| `-c`, `--continue` | — | Continue the most recent conversation in the current directory | implemented | `main.rs:524` |
-| `--no-guardrails` | — | Bypass all permission checks | implemented | `main.rs:515` (Jack's own flag, #143) |
-| `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering | implemented | `main.rs:239` (#165) |
-| `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) | implemented | `main.rs:245` (#165) |
-| `--disable-slash-commands` | — | Disable all skills | implemented | `main.rs:264` (#171) — empties the skill registry (`slash-dispatch.md` §1.4); built-ins disabled too as a Jack design choice (§3.5) |
-| `--disallowedTools`, `--disallowed-tools` | `<tools...>` | Comma/space-separated list of tool names to deny | implemented | `main.rs:280` (kebab long + visible camelCase alias, #164) |
-| `--effort` | `<level>` | Effort level (low, medium, high, max) | implemented | `main.rs:320` (#167) |
-| `--fallback-model` | `<model>` | Auto fallback model when default is overloaded (only with `--print`) | implemented | `main.rs` parser field, carried to the turn (#167) — an OVERLOADED primary call (`529`/`503`) is retried once against this model; the name is NOT validated (observed) |
-| `--file` | `<specs...>` | File resources to download at startup (`file_id:relative_path`) | implemented | `main.rs:582` — accepted, no-op (#155 bucket A) |
-| `--fork-session` | — | When resuming, create a new session ID (with `--resume`/`--continue`) | implemented | `main.rs:536` |
-| `--from-pr` | `[value]` | Resume a session linked to a PR by number/URL, or open picker | implemented | `main.rs:570` — accepted, no-op (#155 bucket A) |
-| `-h`, `--help` | — | Display help for command | implemented | `clap` built-in (`Cli` derive, `main.rs:206`) |
-| `--ide` | — | Auto-connect to IDE if exactly one valid IDE is available | implemented | `main.rs:563` — accepted, no-op (#155 bucket A) |
-| `--include-hook-events` | — | Include hook lifecycle events in the output stream (only with `--output-format=stream-json`) | implemented | `main.rs:294` (#166) |
-| `--include-partial-messages` | — | Include partial message chunks (only with `--print` + `--output-format=stream-json`) | implemented | `main.rs:304` (#166) |
-| `--input-format` | `<format>` | `text` (default) or `stream-json` (only with `--print`) | implemented | `main.rs:222` |
-| `--json-schema` | `<schema>` | JSON Schema for structured output validation | implemented | `main.rs:314` (#166) |
-| `--max-budget-usd` | `<amount>` | Max dollar spend on API calls (only with `--print`) | implemented | `main.rs:574` — accepted, no-op (#155 bucket A) |
-| `--mcp-config` | `<configs...>` | Load MCP servers from JSON files or strings | implemented | `main.rs:474` |
-| `--mcp-debug` | — | **[DEPRECATED. Use `--debug` instead]** | implemented | `main.rs:590` — accepted, no-op (#155 bucket A) |
-| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:502` (#168) |
-| `--model` | `<model>` | Model alias (`sonnet`, `opus`) or full name | implemented | `main.rs:249` |
-| `-n`, `--name` | `<name>` | Display name for this session | implemented | `main.rs:345` (#142; no `-n` alias, by ruling) |
-| `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:540` |
-| `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:218`; choice check `main.rs:700` |
-| `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:508`; choice check `main.rs:724` |
-| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `main.rs` `plugin_dir` field, `plugin_cmd.rs::plugin_dir_refused`; implementation tracked in milestone 10 Plugins (#158–#161) |
-| `-p`, `--print` | — | Print response and exit. Workspace trust dialog skipped in this mode | implemented | `main.rs:214` |
-| `--replay-user-messages` | — | Re-emit user messages from stdin (with `--input-format=stream-json` + `--output-format=stream-json`) | implemented | `main.rs:227` |
-| `-r`, `--resume` | `[value]` | Resume by session ID, or open picker | implemented | `main.rs:528` |
-| `--session-id` | `<uuid>` | Use a specific session ID (must be a valid UUID) | implemented | `main.rs:532` |
-| `--setting-sources` | `<sources>` | Comma-separated setting sources to load (user, project, local) | implemented | `main.rs:484`; validation `main.rs:793` (#168) |
-| `--settings` | `<file-or-json>` | Path to a settings JSON file or a JSON string | implemented | `main.rs:468` |
-| `--strict-mcp-config` | — | Only use MCP servers from `--mcp-config`, ignoring all others | implemented | `main.rs:495` (#168) |
-| `--system-prompt` | `<prompt>` | System prompt to use for the session | implemented | `main.rs:254` (#155 S1) |
-| `--tmux` | — | Create a tmux session for the worktree (requires `--worktree`) | implemented | `main.rs:566` — accepted, no-op (#155 bucket A) |
+| `--add-dir` | `<directories...>` | Additional directories to allow tool access to | implemented | `main.rs:410` |
+| `--agent` | `<agent>` | Agent for the current session. Overrides the `agent` setting | implemented | `main.rs:295` — accepted, no-op (#169): an unknown agent name is NOT an error |
+| `--agents` | `<json>` | JSON object defining custom agents | implemented | `main.rs:302` — accepted, no-op (#169): a non-JSON value is silently ignored |
+| `--allow-no-guardrails` | — | Enable bypassing all permission checks as an option, without it being enabled by default | implemented | `main.rs:585` (Jack's own flag, #143) |
+| `--allowedTools`, `--allowed-tools` | `<tools...>` | Comma/space-separated list of tool names to allow | implemented | `main.rs:310` (kebab long + visible camelCase alias, #164) |
+| `--append-system-prompt` | `<prompt>` | Append a system prompt to the default system prompt | implemented | `main.rs:288` (#155 S1) |
+| `--bare` | — | Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain reads, and CLAUDE.md auto-discovery. Sets `CLAUDE_CODE_SIMPLE=1` | implemented | `main.rs:652` — accepted, no-op (#155 bucket A) |
+| `--betas` | `<betas...>` | Beta headers to include in API requests (API key users only) | implemented | `main.rs:644` — accepted, no-op (#155 bucket A) |
+| `--chrome` / `--no-chrome` | — | Enable / disable Claude in Chrome integration | implemented | `main.rs:623` / `main.rs:626` — accepted, no-op (#155 bucket A) |
+| `-c`, `--continue` | — | Continue the most recent conversation in the current directory | implemented | `main.rs:589` |
+| `--no-guardrails` | — | Bypass all permission checks | implemented | `main.rs:580` (Jack's own flag, #143) |
+| `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering | implemented | `main.rs:259` (#165) |
+| `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) | implemented | `main.rs:265` (#165) |
+| `--disable-slash-commands` | — | Disable all skills | implemented | `main.rs:274` (#171) — empties the skill registry (`slash-dispatch.md` §1.4); built-ins disabled too as a Jack design choice (§3.5) |
+| `--disallowedTools`, `--disallowed-tools` | `<tools...>` | Comma/space-separated list of tool names to deny | implemented | `main.rs:323` (kebab long + visible camelCase alias, #164) |
+| `--effort` | `<level>` | Effort level (low, medium, high, max) | implemented | `main.rs:363` (#167) |
+| `--fallback-model` | `<model>` | Auto fallback model when default is overloaded (only with `--print`) | implemented | `main.rs:371` parser field, carried to the turn (#167) — an OVERLOADED primary call (`529`/`503`) is retried once against this model; the name is NOT validated (observed) |
+| `--file` | `<specs...>` | File resources to download at startup (`file_id:relative_path`) | implemented | `main.rs:648` — accepted, no-op (#155 bucket A) |
+| `--fork-session` | — | When resuming, create a new session ID (with `--resume`/`--continue`) | implemented | `main.rs:601` |
+| `--from-pr` | `[value]` | Resume a session linked to a PR by number/URL, or open picker | implemented | `main.rs:636` — accepted, no-op (#155 bucket A) |
+| `-h`, `--help` | — | Display help for command | implemented | `clap` built-in (`Cli` derive, `main.rs:226`) |
+| `--ide` | — | Auto-connect to IDE if exactly one valid IDE is available | implemented | `main.rs:629` — accepted, no-op (#155 bucket A) |
+| `--include-hook-events` | — | Include hook lifecycle events in the output stream (only with `--output-format=stream-json`) | implemented | `main.rs:337` (#166) |
+| `--include-partial-messages` | — | Include partial message chunks (only with `--print` + `--output-format=stream-json`) | implemented | `main.rs:347` (#166) |
+| `--input-format` | `<format>` | `text` (default) or `stream-json` (only with `--print`) | implemented | `main.rs:242` |
+| `--json-schema` | `<schema>` | JSON Schema for structured output validation | implemented | `main.rs:357` (#166) |
+| `--max-budget-usd` | `<amount>` | Max dollar spend on API calls (only with `--print`) | implemented | `main.rs:640` — accepted, no-op (#155 bucket A) |
+| `--mcp-config` | `<configs...>` | Load MCP servers from JSON files or strings | implemented | `main.rs:532` |
+| `--mcp-debug` | — | **[DEPRECATED. Use `--debug` instead]** | implemented | `main.rs:656` — accepted, no-op (#155 bucket A) |
+| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:567` (#168) |
+| `--model` | `<model>` | Model alias (`sonnet`, `opus`) or full name | implemented | `main.rs:278` |
+| `-n`, `--name` | `<name>` | Display name for this session | implemented | `main.rs:403` (#142; no `-n` alias, by ruling) |
+| `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:605` |
+| `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:238`; choice check `main.rs:970` |
+| `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:573`; choice check `main.rs:994` |
+| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `main.rs:539` (`plugin_dir` field), `plugin_cmd.rs::plugin_dir_refused`; implementation tracked in milestone 10 Plugins (#158–#161) |
+| `-p`, `--print` | — | Print response and exit. Workspace trust dialog skipped in this mode | implemented | `main.rs:234` |
+| `--replay-user-messages` | — | Re-emit user messages from stdin (with `--input-format=stream-json` + `--output-format=stream-json`) | implemented | `main.rs:247` |
+| `-r`, `--resume` | `[value]` | Resume by session ID, or open picker | implemented | `main.rs:593` |
+| `--session-id` | `<uuid>` | Use a specific session ID (must be a valid UUID) | implemented | `main.rs:597` |
+| `--setting-sources` | `<sources>` | Comma-separated setting sources to load (user, project, local) | implemented | `main.rs:549`; validation `main.rs:1063` (#168) |
+| `--settings` | `<file-or-json>` | Path to a settings JSON file or a JSON string | implemented | `main.rs:528` |
+| `--strict-mcp-config` | — | Only use MCP servers from `--mcp-config`, ignoring all others | implemented | `main.rs:560` (#168) |
+| `--system-prompt` | `<prompt>` | System prompt to use for the session | implemented | `main.rs:283` (#155 S1) |
+| `--tmux` | — | Create a tmux session for the worktree (requires `--worktree`) | implemented | `main.rs:632` — accepted, no-op (#155 bucket A) |
 | `--tools` | `<tools...>` | List of available built-in tools (`""` = none, `default` = all, or names) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:35` (#155). **Observed contract:** accepted with **no validation** (`--tools nosuchtool -p hi` → exit 0, a turn runs) — sweep §#164; the *selection* effect (empty/`default`/subset on the wire) is unprobed and declared non-coverage in `docs/spec/tools/tool-set.md` §5 |
-| `--verbose` | — | Override verbose mode setting from config | implemented | `main.rs:232` |
-| `-v`, `--version` | — | Output the version number | implemented | `main.rs:356` (`-v`, `-V`, `--version`, §3.1) |
-| `-w`, `--worktree` | `[name]` | Create a new git worktree for this session (optional name) | implemented | `main.rs` parser field (#167) — accepted; under `--print` NO worktree is created (observed). Worktree creation (location + branch) is unobserved and has no Jack convention to reuse → **declared non-coverage**, not a silent no-op |
+| `--verbose` | — | Override verbose mode setting from config | implemented | `main.rs:252` |
+| `-v`, `--version` | — | Output the version number | implemented | `main.rs:414` (`-v`, `-V`, `--version`, §3.1) |
+| `-w`, `--worktree` | `[name]` | Create a new git worktree for this session (optional name) | implemented | `main.rs:378` parser field (#167) — accepted; under `--print` NO worktree is created (observed). Worktree creation (location + branch) is unobserved and has no Jack convention to reuse → **declared non-coverage**, not a silent no-op |
 
 **Observation for the whole table:** `--help` stdout. Fixture `cli-help.txt`.
 
