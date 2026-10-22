@@ -1339,10 +1339,22 @@ bundle-session-smoke:
       else tokens=$(grep -E '^SMOKE ' "$OUT" || true); fi
       last=$(printf '%s\n' "$tokens" | tail -1)
       echo "bundle-session-smoke rc=$rc token='${last}'"
+      # FIVE CLASSES, only ONE of them a #272 defect. The script emits exactly four tokens
+      # (`SMOKE PASS`, `SMOKE ARM <n> PASS`, `SMOKE ARM <n> FAIL <text>`, `SMOKE PREFLIGHT REFUSED
+      # <text>`), so every arm below fires from a path that exists. A runner kill mid-run leaves an
+      # ARM-progress token as the LAST line; calling that a product red sends the reader after a
+      # defect that does not exist, and on a loaded queue it is the LIKELIEST first row.
       case "$last" in
-        'SMOKE PASS') echo "bundle-session-smoke: PASS — terminal token SMOKE PASS (rc=$rc)" ;;
-        '') echo "bundle-session-smoke: NO TERMINAL TOKEN — killed or aborted before a verdict (rc=$rc); this is NOT a product red"; exit 1 ;;
-        *) echo "bundle-session-smoke: RED — terminal token '${last}' (rc=$rc)"; exit 1 ;;
+        'SMOKE PASS')
+          echo "bundle-session-smoke: PASS — terminal token SMOKE PASS (rc=$rc)" ;;
+        '')
+          echo "bundle-session-smoke: NO TERMINAL TOKEN — killed or aborted before a verdict (rc=$rc); this is NOT a product red"; exit 1 ;;
+        *'PREFLIGHT REFUSED'*)
+          echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$last' (rc=$rc); the smoke could not run here, so this is NOT a #272 verdict"; exit 1 ;;
+        'SMOKE ARM '*' PASS')
+          echo "bundle-session-smoke: KILLED — last token is arm progress ('$last', rc=$rc); the run died before a verdict, NOT a product red — retry the job"; exit 1 ;;
+        *)
+          echo "bundle-session-smoke: RED — terminal token '$last' (rc=$rc)"; exit 1 ;;
       esac
 
 # --- #203: the four ops/ gates that ask the SHIPPED BINARY a question and ran NOWHERE. --------

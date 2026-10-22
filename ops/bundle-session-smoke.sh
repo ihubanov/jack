@@ -56,9 +56,11 @@ say() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 # a runner kill. Every terminating path therefore ends on exactly one of:
 #   SMOKE PREFLIGHT REFUSED <reason>  before any arm — environment/invocation, no verdict
 #   SMOKE ARM <n> FAIL <text>         arm n ran and its assertion did not hold — PRODUCT defect
-#   (the classifier also knows `SMOKE ARM <n> REFUSED <text>`; no path emits it today, so it is
-#   defensive there, not a token this script promises)
 #   SMOKE ARM <n> PASS                 per-arm progress, so the log names the arm that ran
+#
+# These four are the whole vocabulary. The CI classifier (`.gitlab-ci.yml`, `bundle-session-smoke:`)
+# has one arm per token above and NO arm for a token this script does not emit: a token named here
+# but never emitted would be a contract neither side honours.
 #   SMOKE PASS                         terminal success
 # Tokens bypass `say()` so `^SMOKE` anchors. Each is appended to $SMOKE_TOKEN_LOG FIRST and written
 # to stderr SECOND: a kill between the two leaves the oracle, not only the trace. The append is
