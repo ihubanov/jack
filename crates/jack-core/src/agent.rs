@@ -760,16 +760,27 @@ impl Agent {
         config_home: impl AsRef<std::path::Path>,
         session_id: impl AsRef<str>,
     ) -> Self {
+        // #225 part 1: resolve the debug sink ONCE for this session. It is a file (`None` when the
+        // env names none), so every tier/fold diagnostic below is legible in an interactive session
+        // the TUI owns — the failure the source CLI hit when it wrote to patched stderr. The
+        // resolution is a seam so the arm condition (`sink` ⇒ judge) is testable both ways without
+        // racing the process environment.
+        let sink_path = jack_dynmem::sink();
+        self.with_thread_tier_for_session_sink(config_home, session_id, sink_path)
+    }
+
+    fn with_thread_tier_for_session_sink(
+        self,
+        config_home: impl AsRef<std::path::Path>,
+        session_id: impl AsRef<str>,
+        sink_path: Option<std::path::PathBuf>,
+    ) -> Self {
         let sid = session_id.as_ref();
         if sid.is_empty() || !jack_dynmem::thread_enabled() {
             return self;
         }
         let done_log = jack_dynmem::DoneLog::new(config_home.as_ref().join("dynmem"), sid);
         let mut state = jack_dynmem::ThreadState::new(true).with_done_log(done_log);
-        // #225 part 1: resolve the debug sink ONCE for this session. It is a file (`None` when the
-        // env names none), so every tier/fold diagnostic below is legible in an interactive session
-        // the TUI owns — the failure the source CLI hit when it wrote to patched stderr.
-        let sink_path = jack_dynmem::sink();
         // Cold start: restore the newest finished objectives for this session before any new turn
         // is judged (the done ledger, slice 6).
         state.restore_done(sink_path.as_deref());
@@ -3551,6 +3562,50 @@ mod tests {
         assert!(
             armed.thread_state.is_some(),
             "a session id must arm the tier (default ON)"
+        );
+    }
+
+    /// #225 arm condition, both branches: the sufficiency judge is armed **only** when a debug sink
+    /// exists. Driven through the sink seam, so the negative arm is executed rather than implied by
+    /// an `if` that can never be false.
+    #[test]
+    fn the_sufficiency_judge_is_armed_only_when_a_debug_sink_exists() {
+        let dir = std::env::temp_dir().join(format!("jack-225-arm-{}", std::process::id()));
+
+        let no_sink = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier_for_session_sink(&dir, "sess-225", None);
+        assert!(
+            no_sink.dynmem_judge.is_none(),
+            "no sink means no sufficiency judge — the instrument would log nowhere"
+        );
+        assert!(
+            no_sink.dynmem_debug.is_none(),
+            "no sink is remembered as none"
+        );
+
+        let sink = dir.join("debug.log");
+        let with_sink = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier_for_session_sink(&dir, "sess-225", Some(sink.clone()));
+        assert!(
+            with_sink.dynmem_judge.is_some(),
+            "a sink arms the sufficiency judge"
+        );
+        assert_eq!(
+            with_sink.dynmem_debug.as_deref(),
+            Some(sink.as_path()),
+            "the resolved sink is the one remembered for this session"
         );
     }
 
