@@ -1339,11 +1339,14 @@ bundle-session-smoke:
       else tokens=$(grep -E '^SMOKE ' "$OUT" || true); fi
       last=$(printf '%s\n' "$tokens" | tail -1)
       echo "bundle-session-smoke rc=$rc token='${last}'"
-      # FIVE CLASSES, only ONE of them a #272 defect. The script emits exactly four tokens
-      # (`SMOKE PASS`, `SMOKE ARM <n> PASS`, `SMOKE ARM <n> FAIL <text>`, `SMOKE PREFLIGHT REFUSED
-      # <text>`), so every arm below fires from a path that exists. A runner kill mid-run leaves an
-      # ARM-progress token as the LAST line; calling that a product red sends the reader after a
-      # defect that does not exist, and on a loaded queue it is the LIKELIEST first row.
+      # SIX CLASSES, only ONE of them a #272 defect. The script emits five token SHAPES
+      # (`SMOKE PASS`, `SMOKE ARM <n> PASS`, `SMOKE ARM <n> FAIL <text>`, `SMOKE ARM <n> REFUSED
+      # <text>`, `SMOKE PREFLIGHT REFUSED <text>`), so every arm below fires from a path that
+      # exists. An ARM REFUSED means the arm declined to run here — a non-TTY, no disk, no
+      # python3 — so it asserts nothing about #272 and must not reach the catch-all, which is
+      # reserved for a genuine product red. A runner kill mid-run leaves an ARM-progress token as
+      # the LAST line; calling that a product red sends the reader after a defect that does not
+      # exist, and on a loaded queue it is the LIKELIEST first row.
       case "$last" in
         'SMOKE PASS')
           echo "bundle-session-smoke: PASS — terminal token SMOKE PASS (rc=$rc)" ;;
@@ -1353,6 +1356,8 @@ bundle-session-smoke:
           echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$last' (rc=$rc); the smoke could not run here, so this is NOT a #272 verdict"; exit 1 ;;
         'SMOKE ARM '*' PASS')
           echo "bundle-session-smoke: KILLED — last token is arm progress ('$last', rc=$rc); the run died before a verdict, NOT a product red — retry the job"; exit 1 ;;
+        'SMOKE ARM '*' REFUSED'*)
+          echo "bundle-session-smoke: ENVIRONMENT REFUSAL — '$last' (rc=$rc); the arm never ran here, so this is NOT a #272 verdict"; exit 1 ;;
         *)
           echo "bundle-session-smoke: RED — terminal token '$last' (rc=$rc)"; exit 1 ;;
       esac
