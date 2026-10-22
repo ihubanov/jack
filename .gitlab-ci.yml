@@ -1067,6 +1067,12 @@ conformance:
 # without it the binary has no interactive path and the gate fails with an empty grid, which is a
 # divergence, not a skip. Non-coverage (declared): resize, scrollback, wide/CJK text, any key
 # sequence not in `tui_parity_script.txt`, and live-model reply wording (masked to `<REPLY>`).
+#
+# `jack-core`/`jack-provider` are inputs too, and leaving them out was a measured hole: the loop and
+# the streaming wire decide WHAT the TUI renders (row kinds, thinking/status rows, reply framing), so
+# a core-only change could reach green main having never been rendered through this gate. Cost is
+# honest: it now fires on most core MRs. This gate is the only thing measuring Jack's rendered grid,
+# so that is the price of the measurement being real.
 tui-parity:
   extends: .cargo-job
   stage: conformance
@@ -1074,6 +1080,8 @@ tui-parity:
     - changes:
         - "crates/jack-tui/**/*"
         - "crates/jack-cli/**/*"
+        - "crates/jack-core/**/*"
+        - "crates/jack-provider/**/*"
         - "conformance/tools/tui_parity_gate.py"
         - "conformance/tools/tui_parity_script.txt"
         - "conformance/tools/capture_tui.py"
@@ -1134,11 +1142,16 @@ tui-parity:
 #     and kanban-e2e above, and ci-freshness, which #257 adds);
 #   * the data those gates MEASURE: conformance/surface-gaps.txt and the whole
 #     conformance/fixtures/{core,provider}/ trees (surface-coverage reads the captured help blocks,
-#     openai-adapter reads the provider SSE fixtures, vendor-voice scans fixtures/ as its subject).
-# DELIBERATELY NOT included: `docs/**` and `docs/provenance/**`. vendor-voice-gate reads provenance
-# as a SUBJECT, not as its control input; a provenance-only merge is generated-by-drift-check
-# material and #150 measured the queue cost of rebuilding on bookkeeping commits. The ratchet is
-# restored by the next code-changing merge, and the `provenance` lint job drift-checks every MR.
+#     openai-adapter reads the provider SSE fixtures). vendor-voice is NOT among the readers that
+#     justify these paths, and the earlier wording saying it "scans fixtures/ as its subject" was
+#     wrong: its tree pass (`scan_direction_b_static`) only proves the load-bearing strings are
+#     PRESENT, and it never flags a vendor word in a tree.
+# DELIBERATELY NOT included: `docs/**` and `docs/provenance/**` — a QUEUE decision, not a scope one.
+# A provenance-only merge is generated-by-drift-check material, and #150 measured the cost of
+# rebuilding on bookkeeping commits; the `provenance` lint job drift-checks every MR. It is also not
+# a gate input: vendor-voice does not read provenance as a SUBJECT either (that earlier claim was
+# wrong), and TREE_VENDOR_EXCLUDE already names `conformance/fixtures` and `docs/provenance` as the
+# paths any future tree vendor-scan must prune.
 .release-inputs: &release-inputs
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
@@ -1694,6 +1707,12 @@ publish:
 # supersede, and a job that lands permanently red teaches nobody anything. Tightening 3/5 is a
 # later ratchet, not this landing.
 #
+# `when: always` is load-bearing, not decoration: a rule with no `when:` defaults to `on_success`,
+# so without it a RED main pipeline SKIPS this job — the verdict job would be absent exactly when a
+# verdict is needed, which is the failure #217 exists to expose one level up. It sits in `.post` with
+# no `needs:` key, so it still waits for stage order; `when: always` only lifts the earlier-stage
+# success requirement.
+#
 # The `CI_JOB_TOKEN` read on `/pipelines/:id/jobs` is the one thing `POST /ci/lint` cannot verify;
 # the first main run proves it. `GIT_DEPTH: "0"` is required for the STALE coverage walk.
 gate-verdict:
@@ -1720,6 +1739,7 @@ gate-verdict:
   interruptible: false
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: always
   script:
     - |
       # This job's INPUT is the GitLab API, so — unlike every other job in this file — it must
