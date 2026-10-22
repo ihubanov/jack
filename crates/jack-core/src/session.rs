@@ -489,6 +489,7 @@ impl Session {
             content: vec![ContentBlock::Text {
                 text: text.to_string(),
             }],
+            is_meta: false,
         };
         let mut record = self.envelope("user", &message);
         record["permissionMode"] = json!(self.permission_mode);
@@ -744,10 +745,21 @@ fn message_to_wire(message: &Message) -> Value {
     // block array (spec §4.2/§4.3).
     if message.role == Role::User {
         if let [ContentBlock::Text { text }] = message.content.as_slice() {
-            return json!({ "role": "user", "content": text });
+            // A meta turn must survive `--resume` as meta, or the dynmem tier would treat the
+            // harness's own report as the user's ask after a restart (#228 row a93727b). Ordinary
+            // turns keep the bare-string shape, byte-identical to before.
+            let mut obj = json!({ "role": "user", "content": text });
+            if message.is_meta {
+                obj["is_meta"] = json!(true);
+            }
+            return obj;
         }
     }
-    json!({ "role": role_str(message.role), "content": blocks })
+    let mut obj = json!({ "role": role_str(message.role), "content": blocks });
+    if message.is_meta {
+        obj["is_meta"] = json!(true);
+    }
+    obj
 }
 
 /// Decode a stored `message` back into a [`Message`], tolerating both string and array content.
@@ -762,7 +774,15 @@ fn message_from_wire(value: &Value) -> Option<Message> {
         Value::Array(blocks) => blocks.iter().filter_map(block_from_wire).collect(),
         _ => Vec::new(),
     };
-    Some(Message { role, content })
+    let is_meta = value
+        .get("is_meta")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(Message {
+        role,
+        content,
+        is_meta,
+    })
 }
 
 fn role_str(role: Role) -> &'static str {
@@ -981,6 +1001,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "Got it.".into(),
                 }],
+                is_meta: false,
             })
             .unwrap();
         session
@@ -992,6 +1013,7 @@ mod tests {
                     tool_use_result: None,
                     is_error: false,
                 }],
+                is_meta: false,
             })
             .unwrap();
         session
@@ -1014,6 +1036,38 @@ mod tests {
             }
             other => panic!("expected tool result, got {other:?}"),
         }
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn meta_turn_round_trips_as_meta_while_ordinary_turns_keep_the_bare_string() {
+        let home = scratch("meta-roundtrip");
+        let cwd = home.join("cwd");
+        let store = SessionStore::new(home.clone(), cwd.clone());
+        let id = new_session_id();
+        let mut session = store.create(&id).unwrap();
+
+        session.record_prompt("ship the ledger").unwrap();
+        session
+            .record_message(&Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "report: folded 3 turns".into(),
+                }],
+                is_meta: true,
+            })
+            .unwrap();
+
+        let messages = store.load_messages(&id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(!messages[0].is_meta, "an ordinary prompt stays ordinary");
+        assert!(messages[1].is_meta, "a meta turn survives --resume as meta");
+
+        let raw = std::fs::read_to_string(session.path()).unwrap();
+        assert!(
+            !raw.lines().next().unwrap().contains("\"is_meta\""),
+            "the ordinary user turn keeps its pre-#228 wire shape"
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 
@@ -1072,6 +1126,7 @@ mod tests {
             s.record_message(&Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "one".into() }],
+                is_meta: false,
             })
             .unwrap();
         }
@@ -1090,6 +1145,7 @@ mod tests {
             s.record_message(&Message {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "two".into() }],
+                is_meta: false,
             })
             .unwrap();
         }
@@ -1132,6 +1188,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "parent".into(),
                 }],
+                is_meta: false,
             })
             .unwrap();
         }
@@ -1154,6 +1211,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "fork".into(),
                 }],
+                is_meta: false,
             })
             .unwrap();
 

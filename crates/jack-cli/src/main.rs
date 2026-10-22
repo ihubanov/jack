@@ -130,6 +130,7 @@ fn provider_dump(name: &str) -> ExitCode {
         messages: vec![Message {
             role: Role::User,
             content: vec![ContentBlock::Text { text: "hi".into() }],
+            is_meta: false,
         }],
         tools: vec![],
         max_tokens: 16,

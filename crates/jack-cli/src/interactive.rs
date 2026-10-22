@@ -981,6 +981,7 @@ pub async fn run_interactive(
                 history.push(Message {
                     role: Role::User,
                     content: vec![ContentBlock::Text { text: text.clone() }],
+                    is_meta: false,
                 });
                 if let Some(session) = session.as_mut() {
                     if let Err(err) = session.record_prompt(&text) {
@@ -1148,6 +1149,7 @@ pub async fn run_interactive(
                             content: vec![ContentBlock::Text {
                                 text: CANCELLED_TURN.to_string(),
                             }],
+                            is_meta: false,
                         };
                         // #229 req 3: a partial answer that already streamed is KEPT. Seal it first
                         // so the cancellation marker is committed as its own line, not appended to

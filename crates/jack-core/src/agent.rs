@@ -662,6 +662,13 @@ pub struct Agent {
     /// finished background *work* report is judged for whether its final message actually reported
     /// the outcome; if not, the gate forces exactly **one** more turn (main thread only, fail-open).
     report_back_gate: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #225 part 1: the dynmem debug sink — a **file**, resolved once per agent
+    /// (`JACK_DYN_MEM_DEBUG_FILE`). `None` means instrumentation is off, and no I/O is ever done.
+    /// A file is the contract, not stderr: the TUI owns the terminal and would swallow it.
+    dynmem_debug: Option<std::path::PathBuf>,
+    /// #225 part 2: the per-fold **sufficiency** judge. Armed only when a debug sink exists — an
+    /// instrument that is logged nowhere is not worth a model call.
+    dynmem_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
 }
 
 impl Agent {
@@ -681,6 +688,8 @@ impl Agent {
             thread_state: None,
             thread_judge: None,
             report_back_gate: None,
+            dynmem_debug: None,
+            dynmem_judge: None,
         }
     }
 
@@ -751,6 +760,21 @@ impl Agent {
         config_home: impl AsRef<std::path::Path>,
         session_id: impl AsRef<str>,
     ) -> Self {
+        // #225 part 1: resolve the debug sink ONCE for this session. It is a file (`None` when the
+        // env names none), so every tier/fold diagnostic below is legible in an interactive session
+        // the TUI owns — the failure the source CLI hit when it wrote to patched stderr. The
+        // resolution is a seam so the arm condition (`sink` ⇒ judge) is testable both ways without
+        // racing the process environment.
+        let sink_path = jack_dynmem::sink();
+        self.with_thread_tier_for_session_sink(config_home, session_id, sink_path)
+    }
+
+    fn with_thread_tier_for_session_sink(
+        self,
+        config_home: impl AsRef<std::path::Path>,
+        session_id: impl AsRef<str>,
+        sink_path: Option<std::path::PathBuf>,
+    ) -> Self {
         let sid = session_id.as_ref();
         if sid.is_empty() || !jack_dynmem::thread_enabled() {
             return self;
@@ -758,8 +782,8 @@ impl Agent {
         let done_log = jack_dynmem::DoneLog::new(config_home.as_ref().join("dynmem"), sid);
         let mut state = jack_dynmem::ThreadState::new(true).with_done_log(done_log);
         // Cold start: restore the newest finished objectives for this session before any new turn
-        // is judged (the done ledger, slice 6). No sink here — it is a diagnostics-only emit.
-        state.restore_done(None);
+        // is judged (the done ledger, slice 6).
+        state.restore_done(sink_path.as_deref());
         // #272: carry the session's own model. The judge override (`JACK_JUDGE_MODEL`) wins; when
         // it names nothing the library child's managed file names this value — the record's
         // decision ("model from the session's own config"), and what a model-less file measurably
@@ -769,7 +793,20 @@ impl Agent {
             jack_dynmem::JudgeProvision::from_env(),
             Some(self.config.model.as_str()),
         );
-        self.with_thread_tier(state, Some(Arc::new(judge)))
+        let mut agent = self.with_thread_tier(state, Some(Arc::new(judge)));
+        // #225 part 2: arm the sufficiency judge only when it has somewhere to write. Both share
+        // the session's model (`JACK_JUDGE_MODEL` still wins) so the measurement reads what the
+        // session would have read.
+        if sink_path.is_some() {
+            let transport = jack_dynmem::live_judge_transport_with_model(
+                jack_dynmem::judge_config(),
+                jack_dynmem::JudgeProvision::from_env(),
+                Some(agent.config.model.as_str()),
+            );
+            agent.dynmem_judge = Some(Arc::from(transport));
+        }
+        agent.dynmem_debug = sink_path;
+        agent
     }
 
     /// Arm the **report-back gate** (#223) with its judge. When armed, a tool-free turn driven by a
@@ -906,6 +943,10 @@ impl Agent {
         // #252: the peek keys already surfaced THIS run — uuid-else-text, so a prompt with no id
         // still surfaces, and the same prompt never double-surfaces across the run's tool rounds.
         let mut surfaced: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // #223: a folded background report stays pending until a tool-free turn is judged for it.
+        // It must survive intervening tool rounds — a report answered with a tool call and then a
+        // silent final turn is exactly the swallow the gate exists to prevent.
+        let mut pending_report: Option<String> = None;
 
         loop {
             if turns >= self.config.max_turns {
@@ -919,7 +960,12 @@ impl Agent {
             // Fold any teammate that finished since the last turn back into the lead's context,
             // before the model is asked again. This is how a background report reaches the lead
             // without a user prompt (§4.1: required result-return; §7 invariant 9).
-            let folded_report = self.fold_background_reports(&mut messages);
+            if let Some(text) = self.fold_background_reports(&mut messages) {
+                pending_report = Some(match pending_report.take() {
+                    Some(prev) => format!("{prev}\n\n{text}"),
+                    None => text,
+                });
+            }
             // #252: peek the queued-user-prompt channel at the SAME seam, so a prompt typed into a
             // busy REPL surfaces at the next tool round even when it carries no id. Non-destructive:
             // the prompt stays queued and still gets its own turn.
@@ -970,6 +1016,7 @@ impl Agent {
             messages.push(Message {
                 role: Role::Assistant,
                 content: turn.blocks.clone(),
+                is_meta: false,
             });
             // #220 end-of-iteration seam: keep the per-thread cue fed from the LIVE transcript, so
             // the cache holds the last text-bearing user turn (the user's prompt) even on turns that
@@ -1006,6 +1053,7 @@ impl Agent {
                 messages.push(Message {
                     role: Role::User,
                     content: results,
+                    is_meta: false,
                 });
                 // #220: the tool-result turn is a text-less user turn; re-resolve so the cue stays
                 // the last TEXT-bearing user turn, not this tool traffic.
@@ -1015,14 +1063,17 @@ impl Agent {
 
             // #223 report-back gate: a tool-free turn driven by a finished background work report
             // must tell the user the outcome. If the model's final message did not, force exactly one
-            // more turn — once per folded report, main thread only, fail-open.
-            if let Some(folded) = folded_report.as_deref() {
-                if self.report_back_gate_fires(folded, &messages) {
+            // more turn — once per folded report, main thread only, fail-open. The pending report is
+            // consumed HERE (once it has been judged, fired or not), so the gate cannot judge it twice.
+            if let Some(folded) = pending_report.take() {
+                if self.report_back_gate_fires(&folded, &messages) {
                     messages.push(Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
                             text: REPORT_BACK_NUDGE.to_string(),
                         }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
                     });
                     continue;
                 }
@@ -1096,7 +1147,8 @@ impl Agent {
             return messages.to_vec();
         };
         let tokens = history_tokens(messages);
-        if !jack_dynmem::should_virtualize(tokens, jack_dynmem::DEFAULT_BUDGET) {
+        let limits = jack_dynmem::FoldLimits::default();
+        if !jack_dynmem::should_virtualize(tokens, limits.budget) {
             return messages.to_vec();
         }
         let mut cache = self.fold_cache.lock().expect("dynmem fold cache poisoned");
@@ -1107,9 +1159,10 @@ impl Agent {
             return messages.to_vec();
         }
         // Build the recalled-memory attachment only on the FIRST fold: a cached stable prefix is
-        // reused verbatim, so the request prefix stays prompt-cache-hot between folds.
-        let prefix = if cache.stable_prefix(&thread).is_some() {
-            None
+        // reused verbatim, so the request prefix stays prompt-cache-hot between folds. `counts` is
+        // the #225 recall record, available only when recall actually ran this fold.
+        let (prefix, counts) = if cache.stable_prefix(&thread).is_some() {
+            (None, None)
         } else {
             let deps: &dyn jack_dynmem::RecallDeps = &**recall;
             let opts = jack_dynmem::RecallOptions::default()
@@ -1144,22 +1197,65 @@ impl Agent {
                 }
                 None => recalled,
             };
+            let qexpand = anchors.len();
+            let count = |source: jack_dynmem::RecallSource| {
+                merged.iter().filter(|i| i.source == source).count()
+            };
+            let thread_items = count(jack_dynmem::RecallSource::Standing)
+                + count(jack_dynmem::RecallSource::Pin)
+                + count(jack_dynmem::RecallSource::Resolved);
+            let counts = (
+                merged.len(),
+                count(jack_dynmem::RecallSource::Pin),
+                count(jack_dynmem::RecallSource::Resolved),
+                thread_items,
+                qexpand,
+            );
             if merged.is_empty() {
-                None
+                (None, None)
             } else {
-                Some(attachment_message(&merged))
+                (Some(attachment_message(&merged)), Some(counts))
             }
         };
         match jack_dynmem::fold_history(
             &thread,
             messages,
             tokens,
-            jack_dynmem::DEFAULT_BUDGET,
-            jack_dynmem::DEFAULT_TAIL,
+            limits,
+            // The tail's hard token cap is measured with the same ruler as the trigger, so the
+            // two knobs cannot disagree about what a token is.
+            |m: &Message| jack_context::estimate_tokens(&m.content) as usize,
             prefix,
             &mut cache,
         ) {
             jack_dynmem::FoldOutcome::Folded { prefix, tail } => {
+                // #225: the fold + recall records go to the FILE sink (never stderr — the TUI owns
+                // the terminal), and each fold gets one fire-and-forget sufficiency judgement.
+                if let Some(path) = self.dynmem_debug.as_deref() {
+                    let sid = thread.session_id();
+                    let older = messages.len().saturating_sub(tail.len());
+                    jack_dynmem::emit(
+                        Some(path),
+                        &jack_dynmem::fold_line(
+                            sid,
+                            "main",
+                            cache.folds(&thread),
+                            older,
+                            tail.len(),
+                            recalled_items(&prefix),
+                            jack_dynmem::DEFAULT_TOKEN_CAP,
+                        ),
+                    );
+                    if let Some((total, pins, done, inject, qexpand)) = counts {
+                        jack_dynmem::emit(
+                            Some(path),
+                            &jack_dynmem::recalled_line(
+                                sid, "main", total, pins, done, inject, qexpand,
+                            ),
+                        );
+                    }
+                }
+                self.judge_sufficiency(&thread, &cue, &prefix);
                 let mut out = Vec::with_capacity(tail.len() + 1);
                 out.push(prefix);
                 out.extend(tail);
@@ -1168,6 +1264,33 @@ impl Agent {
             // Unchanged / Refused: send the full history (fail-open).
             _ => messages.to_vec(),
         }
+    }
+
+    /// #225 part 2: one **fire-and-forget** sufficiency judgement per fold — was the recalled
+    /// context enough to address the cue? It runs on a dedicated OS thread (the live judge
+    /// `block_on`s its own runtime, which would panic inside this session's async runtime — the
+    /// same reason [`Self::record_tier`] forks), and its only sink is the debug file. A `None`
+    /// verdict is logged as `p=null`: "not measured", never a fabricated zero.
+    fn judge_sufficiency(&self, thread: &jack_dynmem::ThreadKey, cue: &str, attachment: &Message) {
+        let Some(judge) = self.dynmem_judge.clone() else {
+            return;
+        };
+        let sink = self.dynmem_debug.clone();
+        let sid = thread.session_id().to_string();
+        let cue = cue.to_string();
+        let text = message_text(attachment);
+        let recalled = recalled_items(attachment);
+        let _ = std::thread::Builder::new()
+            .name("jack-dynmem-sufficiency".to_string())
+            .spawn(move || {
+                let p = jack_dynmem::did_recall_suffice(judge.as_ref(), &cue, &text);
+                if let Some(path) = sink.as_deref() {
+                    jack_dynmem::emit(
+                        Some(path),
+                        &jack_dynmem::sufficiency_line(&sid, "main", p, recalled),
+                    );
+                }
+            });
     }
 
     /// #220 end-of-iteration seam: refresh the per-thread cue cache from the live transcript. No-op
@@ -1206,18 +1329,22 @@ impl Agent {
             return;
         };
         // The objective candidate is the last TEXT-bearing user turn (the user's own ask) — the
-        // same turn the cue resolves from, so a trailing tool-result (text-less) turn is skipped.
+        // same turn the cue resolves from, so a trailing tool-result (text-less) turn is skipped,
+        // and a **meta** turn (folded report, resume note, nudge — ledger #228 row a93727b) is
+        // never the user's objective.
         let Some((index, text)) = messages
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, m)| m.is_user_turn() && !m.user_text().is_empty())
+            .find(|(_, m)| m.is_user_turn() && !m.is_meta() && !m.user_text().is_empty())
             .map(|(i, m)| (i, m.user_text().into_owned()))
         else {
             return;
         };
         let session = thread.session_id().to_string();
         let turn_id = format!("{session}:u{index}");
+        // #225: the tier's pin record goes to the resolved FILE sink (never stderr).
+        let sink = self.dynmem_debug.clone();
         // Cheap pre-check so a turn already judged never spawns a thread. The state re-checks under
         // its lock in `observe_turn`, which is the authoritative guard against double-judging.
         if state.lock().expect("thread tier poisoned").seen(&turn_id) {
@@ -1228,7 +1355,7 @@ impl Agent {
             .spawn(move || {
                 let mut st = state.lock().expect("thread tier poisoned");
                 let _ = st.observe_turn(&turn_id, &text, judge.as_ref());
-                jack_dynmem::log_pins(None, &session, "main", st.pins());
+                jack_dynmem::log_pins(sink.as_deref(), &session, "main", st.pins());
             });
     }
 
@@ -1249,7 +1376,9 @@ impl Agent {
         };
         let session = thread.session_id();
         for (index, message) in messages.iter().enumerate() {
-            if !message.is_user_turn() {
+            // A meta turn is harness feedback, not "a message you sent" (#228 row a93727b) — it
+            // must not seed the recall store, or the harness would recall its own scaffolding.
+            if !message.is_user_turn() || message.is_meta() {
                 continue;
             }
             let text = message.user_text();
@@ -1305,6 +1434,8 @@ impl Agent {
             _ => messages.push(Message {
                 role: Role::User,
                 content: vec![block],
+                // Harness feedback, not the user's words: never a cue or a pin (#228).
+                is_meta: true,
             }),
         }
         // #223: the folded text is the *outcome* the report-back gate checks the model's final
@@ -1387,6 +1518,8 @@ impl Agent {
             _ => messages.push(Message {
                 role: Role::User,
                 content: vec![block],
+                // Harness feedback, not the user's words: never a cue or a pin (#228).
+                is_meta: true,
             }),
         }
     }
@@ -1424,6 +1557,7 @@ impl Agent {
             _ => messages.push(Message {
                 role: Role::User,
                 content: vec![block],
+                is_meta: false,
             }),
         }
     }
@@ -1639,7 +1773,30 @@ fn attachment_message(items: &[jack_dynmem::RecalledItem]) -> Message {
     Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text }],
+        // The recall attachment is harness memory, never the user's ask (#228 row a93727b).
+        is_meta: true,
     }
+}
+
+/// The text of a message's text blocks, joined by newlines (the judge/logging view).
+fn message_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How many recalled items an attachment carries — one `- ` line per item (#225's `recalled=N`).
+fn recalled_items(attachment: &Message) -> usize {
+    message_text(attachment)
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .count()
 }
 
 /// Extract `(id, name, input)` for every tool call in the turn, in order.
@@ -1896,6 +2053,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "read a.rs".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -2347,6 +2505,7 @@ mod tests {
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -2382,6 +2541,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "spawn a helper".into(),
                 }],
+                is_meta: false,
             },
             Message {
                 role: Role::Assistant,
@@ -2394,6 +2554,7 @@ mod tests {
                         "run_in_background": true
                     }),
                 }],
+                is_meta: false,
             },
             Message {
                 role: Role::User,
@@ -2406,6 +2567,7 @@ mod tests {
                     tool_use_result: None,
                     is_error: false,
                 }],
+                is_meta: false,
             },
         ];
         if report {
@@ -2417,6 +2579,7 @@ mod tests {
                         REPORT_MARKER, "spawn-7", "find the bug"
                     ),
                 }],
+                is_meta: false,
             });
         }
         messages.push(Message {
@@ -2424,6 +2587,7 @@ mod tests {
             content: vec![ContentBlock::Text {
                 text: "any news?".into(),
             }],
+            is_meta: false,
         });
         messages
     }
@@ -2549,6 +2713,7 @@ mod tests {
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -2592,6 +2757,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "status?".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -2685,6 +2851,7 @@ mod tests {
         vec![Message {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
         }]
     }
 
@@ -2818,6 +2985,58 @@ mod tests {
         assert_eq!(provider.requests().len(), 1);
     }
 
+    #[tokio::test]
+    async fn report_back_gate_survives_a_tool_call_between_the_fold_and_the_final_turn() {
+        // The lead answers the folded report with a tool call, then a silent final turn. Before
+        // the fix the report was a per-iteration local, recomputed as `None` on the next round, so
+        // the tool-free turn was never judged — the exact swallow the gate exists to prevent.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "call_1".into(),
+                        name: Some("Read".into()),
+                        arguments_json: "{}".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(text_turn("Ok."))
+                .with_script(text_turn("The bug was on line 7 — it is fixed.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                session_id: Some("sess-1".into()),
+                ..Default::default()
+            },
+        )
+        .with_background_reports(one_work_report())
+        .with_report_back(Some(Arc::new(FixedJudge(0.0))));
+
+        let result = agent.run(user_prompt("hi")).await.unwrap();
+
+        assert_eq!(
+            result.turns, 3,
+            "tool round + silent turn + one forced turn"
+        );
+        let requests = provider.requests();
+        let last = requests.last().expect("a third request");
+        let nudged = last
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match (&m.role, &m.content[0]) {
+                (Role::User, ContentBlock::Text { text }) => Some(text.as_str()),
+                _ => None,
+            });
+        assert!(
+            nudged.is_some_and(|t| t.contains("[report-back]")),
+            "the pending report survived the tool round and forced its one turn"
+        );
+    }
+
     #[test]
     fn report_back_verdict_interpretation_is_pure() {
         use std::collections::BTreeMap;
@@ -2894,6 +3113,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "read a.rs".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -3040,6 +3260,7 @@ mod tests {
             .run(vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -3127,6 +3348,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "fold this long session".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -3260,6 +3482,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "sub-agent task".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -3342,6 +3565,50 @@ mod tests {
         );
     }
 
+    /// #225 arm condition, both branches: the sufficiency judge is armed **only** when a debug sink
+    /// exists. Driven through the sink seam, so the negative arm is executed rather than implied by
+    /// an `if` that can never be false.
+    #[test]
+    fn the_sufficiency_judge_is_armed_only_when_a_debug_sink_exists() {
+        let dir = std::env::temp_dir().join(format!("jack-225-arm-{}", std::process::id()));
+
+        let no_sink = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier_for_session_sink(&dir, "sess-225", None);
+        assert!(
+            no_sink.dynmem_judge.is_none(),
+            "no sink means no sufficiency judge — the instrument would log nowhere"
+        );
+        assert!(
+            no_sink.dynmem_debug.is_none(),
+            "no sink is remembered as none"
+        );
+
+        let sink = dir.join("debug.log");
+        let with_sink = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_thread_tier_for_session_sink(&dir, "sess-225", Some(sink.clone()));
+        assert!(
+            with_sink.dynmem_judge.is_some(),
+            "a sink arms the sufficiency judge"
+        );
+        assert_eq!(
+            with_sink.dynmem_debug.as_deref(),
+            Some(sink.as_path()),
+            "the resolved sink is the one remembered for this session"
+        );
+    }
+
     /// The tier's READ side, wired into request assembly (#221): a pinned objective is injected in
     /// the recalled-memory attachment **FIRST, ahead of the store recall**. This is the acceptance
     /// the merged tier library never met on the live path — before this wiring `request_messages`
@@ -3395,12 +3662,14 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: format!("assistant {i} ").repeat(200),
                 }],
+                is_meta: false,
             });
             history.push(Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: format!("user {i} ").repeat(200),
                 }],
+                is_meta: false,
             });
         }
         history.push(Message {
@@ -3408,6 +3677,7 @@ mod tests {
             content: vec![ContentBlock::Text {
                 text: "add the export filter".into(),
             }],
+            is_meta: false,
         });
 
         let out = agent.request_messages(&history);
@@ -3493,12 +3763,14 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: format!("assistant {i} ").repeat(200),
                 }],
+                is_meta: false,
             });
             history.push(Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: format!("user {i} ").repeat(200),
                 }],
+                is_meta: false,
             });
         }
         history.push(Message {
@@ -3506,6 +3778,7 @@ mod tests {
             content: vec![ContentBlock::Text {
                 text: "do that too".into(),
             }],
+            is_meta: false,
         });
 
         let out = agent.request_messages(&history);
@@ -3541,6 +3814,7 @@ mod tests {
             content: vec![ContentBlock::Text {
                 text: "rename the crate".into(),
             }],
+            is_meta: false,
         }]);
 
         let state = agent.thread_state.clone().expect("tier armed");
@@ -3577,6 +3851,7 @@ mod tests {
             content: vec![ContentBlock::Text {
                 text: "sub-agent task prompt".into(),
             }],
+            is_meta: false,
         }]);
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
@@ -3628,6 +3903,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "the operator's own turn text".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -3694,6 +3970,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "sub-agent task prompt".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();
@@ -3770,6 +4047,7 @@ mod tests {
                 content: vec![ContentBlock::Text {
                     text: "recall ORANGES42 across sessions".into(),
                 }],
+                is_meta: false,
             }])
             .await
             .unwrap();

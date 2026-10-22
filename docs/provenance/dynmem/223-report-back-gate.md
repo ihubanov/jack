@@ -20,3 +20,4 @@ journaled as a chain root, `session.rs`), so there is no fold for the gate to ke
 lands with whatever wires the teammate inbox into the live turn. The "fire only on finished work, not
 an idle/heartbeat ping" filter is therefore **vacuous today by construction** — no idle/heartbeat
 notification type exists — and becomes load-bearing only when such a source appears.
+| 2026-10-22 | **The folded report survives intervening tool rounds.** The gate keys on a `pending_report` drained at the fold seam, not on the immediately preceding turn: a report followed by a tool call and then a silent final turn is exactly the swallow the gate exists to prevent. The report is consumed (taken) only when a tool-free turn is judged, so it can never be judged twice, and two reports folded before the judgement compose in order. | Issue #223 contract; graded by `agent::tests::report_back_gate_survives_a_tool_call_between_the_fold_and_the_final_turn`. | — | — (unit fixture) |

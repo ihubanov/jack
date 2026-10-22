@@ -49,6 +49,31 @@ pub const DEFAULT_TOKEN_CAP: usize = 8_000;
 /// A chunk shorter than this is not worth storing — the operator's `min-chunk 16 chars`.
 pub const MIN_CHUNK_CHARS: usize = 16;
 
+/// The fold's three knobs, so the trigger (`budget`), the count ceiling (`tail_count`) and the
+/// **hard token cap** (`tail_token_cap`) travel together. [`Default`] is the shipped policy
+/// ([`DEFAULT_BUDGET`]/[`DEFAULT_TAIL`]/[`DEFAULT_TOKEN_CAP`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoldLimits {
+    /// History tokens above which the fold engages ([`DEFAULT_BUDGET`]).
+    pub budget: usize,
+    /// The verbatim tail's message-count ceiling ([`DEFAULT_TAIL`]).
+    pub tail_count: usize,
+    /// The verbatim tail's **token** ceiling (#220's `CAP = 8000`) — the hard cap the count
+    /// ceiling alone cannot enforce, because a handful of tool results can carry most of the
+    /// window. `0` disables the token trim.
+    pub tail_token_cap: usize,
+}
+
+impl Default for FoldLimits {
+    fn default() -> Self {
+        Self {
+            budget: DEFAULT_BUDGET,
+            tail_count: DEFAULT_TAIL,
+            tail_token_cap: DEFAULT_TOKEN_CAP,
+        }
+    }
+}
+
 /// Which tier a recalled item came from. Ordering matters: decisions outrank transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecallSource {
@@ -352,6 +377,15 @@ pub trait HistoryItem {
     /// joined with a space.
     fn user_text(&self) -> Cow<'_, str>;
 
+    /// Whether this item is a **synthetic/meta** user message rather than the user's own words
+    /// (ledger #228 row `a93727b`): a folded background report, a resume note, the report-back
+    /// nudge, or the recalled-memory attachment itself. A meta message is still sent to the model,
+    /// but it is **never** a recall cue and never a pin candidate — otherwise the harness's own
+    /// feedback would define (and later recall) the user's objective.
+    fn is_meta(&self) -> bool {
+        false
+    }
+
     /// Whether this item contains a `tool_use` block.
     fn is_tool_use(&self) -> bool {
         !self.tool_use_ids().is_empty()
@@ -376,6 +410,8 @@ pub trait HistoryItem {
 pub struct FoldCache<T> {
     prefixes: HashMap<ThreadKey, T>,
     cues: HashMap<ThreadKey, String>,
+    /// How many folds this thread has performed — the `#<n>` in the debug FOLD line (#225).
+    folds: HashMap<ThreadKey, usize>,
 }
 
 impl<T> Default for FoldCache<T> {
@@ -391,7 +427,27 @@ impl<T> FoldCache<T> {
         Self {
             prefixes: HashMap::new(),
             cues: HashMap::new(),
+            folds: HashMap::new(),
         }
+    }
+
+    /// How many folds `thread` has performed so far. Refuses a non-main thread (`0`).
+    #[must_use]
+    pub fn folds(&self, thread: &ThreadKey) -> usize {
+        if !thread.is_main() {
+            return 0;
+        }
+        self.folds.get(thread).copied().unwrap_or(0)
+    }
+
+    /// Record one performed fold for `thread`. Refuses a non-main thread: nothing is written and
+    /// `false` is returned.
+    pub fn note_fold(&mut self, thread: &ThreadKey) -> bool {
+        if !thread.is_main() {
+            return false;
+        }
+        *self.folds.entry(thread.clone()).or_insert(0) += 1;
+        true
     }
 
     /// The stable prefix stored for `thread`, or `None`. Refuses (returns `None`) for a non-main
@@ -440,16 +496,18 @@ impl<T> FoldCache<T> {
         }
         self.prefixes.remove(thread);
         self.cues.remove(thread);
+        self.folds.remove(thread);
     }
 }
 
 /// The most recent user turn's text, or the empty string when no user turn carries any. Scans from
 /// the end, skipping text-less user turns (a tool-result-only user message is a user turn with no
-/// text).
+/// text) **and meta turns** (ledger #228 row `a93727b`): a folded report or a reminder is not the
+/// user's ask, so it can never become the recall cue or an objective pin.
 #[must_use]
 pub fn last_user_text<T: HistoryItem>(history: &[T]) -> String {
     for m in history.iter().rev() {
-        if m.is_user_turn() {
+        if m.is_user_turn() && !m.is_meta() {
             let t = m.user_text();
             let t = t.trim();
             if !t.is_empty() {
@@ -538,6 +596,42 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
     (messages[..cut].to_vec(), messages[cut..].to_vec())
 }
 
+/// Enforce the tail's **hard token cap** (#220's `CAP = 8000`) by moving the oldest tail items
+/// into `older`. Returns how many items were trimmed.
+///
+/// The trim is monotone and pair-safe: a leading item is dropped only when no remaining tail item
+/// answers a `tool_use` it carries (never orphan a `tool_result`), and the last item is never
+/// dropped (the final user turn stays — [`split_tail_safe`] already kept it, and a tail of `1` is
+/// the floor). `estimate` is the caller's token ruler, so `jack-dynmem` stays free of a tokenizer
+/// dependency.
+pub fn trim_tail_to_cap<T: HistoryItem>(
+    tail: &mut Vec<T>,
+    tail_token_cap: usize,
+    estimate: impl Fn(&T) -> usize,
+) -> usize {
+    if tail_token_cap == 0 {
+        return 0;
+    }
+    let mut total: usize = tail.iter().map(&estimate).sum();
+    let mut trimmed = 0;
+    while total > tail_token_cap && tail.len() > 1 {
+        let first = &tail[0];
+        let use_ids = first.tool_use_ids();
+        let pair_bound = !use_ids.is_empty()
+            && tail[1..]
+                .iter()
+                .any(|m| m.tool_result_ids().iter().any(|id| use_ids.contains(id)));
+        if pair_bound {
+            // Dropping this item would orphan a tool_result that stays in the tail.
+            break;
+        }
+        total = total.saturating_sub(estimate(first));
+        tail.remove(0);
+        trimmed += 1;
+    }
+    trimmed
+}
+
 /// Why the fold refused to act on a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoldRefusal {
@@ -587,8 +681,8 @@ pub fn fold_history<T: HistoryItem + Clone>(
     thread: &ThreadKey,
     history: &[T],
     history_tokens: usize,
-    budget: usize,
-    tail_count: usize,
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
     prefix: Option<T>,
     cache: &mut FoldCache<T>,
 ) -> FoldOutcome<T> {
@@ -597,14 +691,17 @@ pub fn fold_history<T: HistoryItem + Clone>(
             reason: FoldRefusal::NonMainThread,
         };
     }
-    if !should_virtualize(history_tokens, budget) {
+    if !should_virtualize(history_tokens, limits.budget) {
         return FoldOutcome::Unchanged(history.to_vec());
     }
     if resolve_cue(history, thread, cache).is_empty() {
         // No cue → no recall → nothing to fold against.
         return FoldOutcome::Unchanged(history.to_vec());
     }
-    let (older, tail) = split_tail_safe(history, tail_count);
+    let (older, mut tail) = split_tail_safe(history, limits.tail_count);
+    // #220's hard cap: the count ceiling alone lets a few large tool results carry most of the
+    // window, so the verbatim tail is also bounded by tokens.
+    let _ = trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate);
     if older.is_empty() {
         return FoldOutcome::Unchanged(history.to_vec());
     }
@@ -620,6 +717,8 @@ pub fn fold_history<T: HistoryItem + Clone>(
             None => return FoldOutcome::Unchanged(history.to_vec()),
         },
     };
+    // #225: count the fold so the debug FOLD line can number it.
+    cache.note_fold(thread);
     FoldOutcome::Folded {
         prefix: chosen,
         tail,
@@ -655,6 +754,10 @@ impl HistoryItem for jack_provider::Message {
 
     fn is_user_turn(&self) -> bool {
         self.role == jack_provider::Role::User
+    }
+
+    fn is_meta(&self) -> bool {
+        self.is_meta
     }
 
     fn user_text(&self) -> Cow<'_, str> {
@@ -972,6 +1075,7 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     enum TItem {
         UserText(&'static str),
+        MetaUserText(&'static str),
         AssistantText(&'static str),
         ToolUse(&'static str),
         ToolResult(&'static str),
@@ -991,18 +1095,39 @@ mod tests {
             }
         }
         fn is_user_turn(&self) -> bool {
-            matches!(self, TItem::UserText(_) | TItem::ToolResult(_))
+            matches!(
+                self,
+                TItem::UserText(_) | TItem::MetaUserText(_) | TItem::ToolResult(_)
+            )
         }
         fn user_text(&self) -> Cow<'_, str> {
             match self {
-                TItem::UserText(t) => Cow::Borrowed(*t),
+                TItem::UserText(t) | TItem::MetaUserText(t) => Cow::Borrowed(*t),
                 _ => Cow::Borrowed(""),
             }
+        }
+        fn is_meta(&self) -> bool {
+            matches!(self, TItem::MetaUserText(_))
         }
     }
 
     fn main_thread() -> ThreadKey {
         ThreadKey::main("sess-1")
+    }
+
+    /// A fold at `budget`/`tail_count` with the token trim off — the behaviour the policy tests
+    /// below assert independently of the #220 hard cap.
+    fn limits(budget: usize, tail_count: usize) -> FoldLimits {
+        FoldLimits {
+            budget,
+            tail_count,
+            tail_token_cap: 0,
+        }
+    }
+
+    /// The test ruler: every item costs one token, so a token cap reads as an item count.
+    fn unit_estimate(_: &TItem) -> usize {
+        1
     }
 
     #[test]
@@ -1119,8 +1244,8 @@ mod tests {
             &thread,
             &h1,
             budget + 1,
-            budget,
-            2,
+            limits(budget, 2),
+            unit_estimate,
             Some(prefix1.clone()),
             &mut cache,
         );
@@ -1129,6 +1254,7 @@ mod tests {
             other => panic!("first fold should fold, got {other:?}"),
         };
         assert_eq!(folded_prefix, prefix1);
+        assert_eq!(cache.folds(&thread), 1, "#225 numbers the FOLD line");
 
         // The folded request the next turn sees: [attachment, ...tail].
         let mut h2 = vec![folded_prefix.clone()];
@@ -1147,8 +1273,8 @@ mod tests {
             &thread,
             &h2,
             budget + 1,
-            budget,
-            2,
+            limits(budget, 2),
+            unit_estimate,
             Some(prefix2),
             &mut cache,
         );
@@ -1164,6 +1290,63 @@ mod tests {
     }
 
     #[test]
+    fn tail_token_cap_trims_the_oldest_items_and_keeps_the_final_user_turn() {
+        // Six one-token items, cap four: the two oldest move into `older` and the newest user turn
+        // survives. (#220's CAP = 8000 — the count ceiling alone cannot enforce it.)
+        let mut tail = vec![
+            TItem::AssistantText("a"),
+            TItem::AssistantText("b"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::AssistantText("c"),
+            TItem::UserText("the ask"),
+        ];
+        let trimmed = trim_tail_to_cap(&mut tail, 4, unit_estimate);
+        assert_eq!(trimmed, 2, "two oldest items are evicted to `older`");
+        assert_eq!(tail.last(), Some(&TItem::UserText("the ask")));
+        assert_eq!(tail.len(), 4);
+    }
+
+    #[test]
+    fn tail_token_cap_never_orphans_a_tool_result() {
+        // The leading tool_use is still answered inside the tail: it may not be dropped, even
+        // though dropping it would bring the tail under the cap.
+        let mut tail = vec![
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::UserText("the ask"),
+        ];
+        let trimmed = trim_tail_to_cap(&mut tail, 1, unit_estimate);
+        assert_eq!(trimmed, 0, "the pair is inseparable");
+        assert_eq!(
+            tail.as_slice(),
+            &[
+                TItem::ToolUse("t1"),
+                TItem::ToolResult("t1"),
+                TItem::UserText("the ask"),
+            ]
+        );
+        // A cap of zero disables the trim entirely.
+        let mut all = vec![TItem::UserText("x"), TItem::UserText("y")];
+        assert_eq!(trim_tail_to_cap(&mut all, 0, unit_estimate), 0);
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn a_meta_turn_is_never_the_cue() {
+        // Ledger #228 row a93727b: harness feedback (a folded report or reminder) is not the
+        // user's ask, so it must not become the recall cue.
+        let h = [
+            TItem::UserText("the real ask"),
+            TItem::MetaUserText("A background teammate finished: the bug is on line 7."),
+        ];
+        assert_eq!(last_user_text(&h), "the real ask");
+        // With no real user text left, the cue is empty — the meta turn is not a substitute.
+        let only_meta = [TItem::MetaUserText("reminder: keep going")];
+        assert_eq!(last_user_text(&only_meta), "");
+    }
+
+    #[test]
     fn fold_is_byte_identical_below_budget() {
         let thread = main_thread();
         let mut cache: FoldCache<TItem> = FoldCache::new();
@@ -1172,8 +1355,8 @@ mod tests {
             &thread,
             &h,
             DEFAULT_BUDGET,
-            DEFAULT_BUDGET,
-            2,
+            limits(DEFAULT_BUDGET, 2),
+            unit_estimate,
             None,
             &mut cache,
         );
@@ -1191,8 +1374,8 @@ mod tests {
             &thread,
             &h,
             DEFAULT_BUDGET + 1,
-            DEFAULT_BUDGET,
-            1,
+            limits(DEFAULT_BUDGET, 1),
+            unit_estimate,
             None,
             &mut cache,
         );
@@ -1209,8 +1392,8 @@ mod tests {
             &sub,
             &h,
             DEFAULT_BUDGET + 1,
-            DEFAULT_BUDGET,
-            1,
+            limits(DEFAULT_BUDGET, 1),
+            unit_estimate,
             Some(TItem::AssistantText("attach")),
             &mut cache,
         );
@@ -1266,6 +1449,7 @@ mod tests {
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
             }
         }
         fn assistant_tool_use(id: &str) -> Message {
@@ -1276,6 +1460,7 @@ mod tests {
                     name: "Bash".into(),
                     input: serde_json::json!({}),
                 }],
+                is_meta: false,
             }
         }
         fn user_tool_result(id: &str) -> Message {
@@ -1287,6 +1472,7 @@ mod tests {
                     tool_use_result: None,
                     is_error: false,
                 }],
+                is_meta: false,
             }
         }
 

@@ -95,6 +95,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 content: vec![ContentBlock::Text {
                     text: job.prompt.clone(),
                 }],
+                is_meta: false,
             }];
             let (report, is_error) = match job.child.run(messages).await {
                 Ok(result) => (crate::turn::final_text(&result.messages), false),
@@ -389,6 +390,7 @@ mod tests {
             content: vec![ContentBlock::Text {
                 text: spec.prompt.clone(),
             }],
+            is_meta: false,
         }];
         let _ = child.run(messages).await;
     }

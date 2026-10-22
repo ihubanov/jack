@@ -71,6 +71,7 @@ async fn agent_completes_a_streamed_turn_and_calls_a_tool() {
             content: vec![ContentBlock::Text {
                 text: "run it".into(),
             }],
+            is_meta: false,
         }])
         .await
         .expect("the turn completes");

@@ -187,6 +187,10 @@ behavioural gate (drive the built binary through enough turns to fold twice, sen
 bounded instead of monotone) are **slice 2**. The decisions tier also needs a signed SAGE
 memory-write route Jack does not yet have. Virtualization remains **default-off**.
 
+| 2026-10-22 | **A hard TOKEN cap on the verbatim tail.** The count ceiling alone cannot bound the window — a handful of large tool results can carry most of it — so `FoldLimits { budget, tail_count, tail_token_cap }` travels the three knobs together and `trim_tail_to_cap` moves the oldest tail items into `older` until the tail's estimated tokens fit (default `DEFAULT_TOKEN_CAP = 8_000`; `0` disables). The trim never orphans a `tool_result` (an item carrying a `tool_use` is kept when a remaining tail item answers it) and never drops the last item, so the final user turn survives; the caller supplies the estimator, keeping `jack-dynmem` tokenizer-free. The live seam measures with the SAME ruler as the trigger (`jack_context::estimate_tokens`) so the two knobs cannot disagree about what a token is. | Ported from `requestVirtualize.ts` `CAP`; graded by `virtualize::tests::tail_token_cap_trims_the_oldest_items_and_keeps_the_final_user_turn` and `virtualize::tests::tail_token_cap_never_orphans_a_tool_result`. | — (operator-authored port) | — (unit fixtures) |
+| 2026-10-22 | **The fold's knobs are one value.** `fold_history` takes `FoldLimits` (not two loose `usize`s), so budget / count ceiling / token cap cannot be threaded inconsistently; `FoldLimits::default()` is the shipped policy (`DEFAULT_BUDGET`/`DEFAULT_TAIL`/`DEFAULT_TOKEN_CAP`). | Jack's own shape for #220; graded by every `fold_history` caller in `virtualize::tests` + `jack-core/tests/dynmem_fold_message.rs`. | — | — (unit + integration fixtures) |
+| 2026-10-22 | **The integration fixture must shorten the tail to fold at all.** `jack-core/tests/dynmem_fold_message.rs` drives six messages against the real `jack_provider::Message`; with `FoldLimits::default()` the 16-item tail keeps all six, `older` is empty and `fold_history` correctly returns `Unchanged`. The fixture therefore passes `FoldLimits { tail_count: 2, .. }`, the same shape as `virtualize::tests::fold_twice_keeps_the_cue_alive_zero_failopen`. | Jack's own fixture for the `provider-msg` adapter; graded by `jack-core/tests/dynmem_fold_message.rs::fold_twice_on_real_messages_keeps_the_cue`. | — | — (integration fixture) |
+
 # Provenance — dynmem — the active-thread tier (#221)
 
 **Ported from the operator's own code, not from the running reference.** The source is the
@@ -358,6 +362,7 @@ journaled as a chain root, `session.rs`), so there is no fold for the gate to ke
 lands with whatever wires the teammate inbox into the live turn. The "fire only on finished work, not
 an idle/heartbeat ping" filter is therefore **vacuous today by construction** — no idle/heartbeat
 notification type exists — and becomes load-bearing only when such a source appears.
+| 2026-10-22 | **The folded report survives intervening tool rounds.** The gate keys on a `pending_report` drained at the fold seam, not on the immediately preceding turn: a report followed by a tool call and then a silent final turn is exactly the swallow the gate exists to prevent. The report is consumed (taken) only when a tool-free turn is judged, so it can never be judged twice, and two reports folded before the judgement compose in order. | Issue #223 contract; graded by `agent::tests::report_back_gate_survives_a_tool_call_between_the_fold_and_the_final_turn`. | — | — (unit fixture) |
 
 # Provenance — dynmem — the judge mode seam and the library child (#224)
 
@@ -455,6 +460,27 @@ previously recorded here as AWAITING OPERATOR): the tag for fold/recall lines st
 names it for itself, not the upstream's `[sharpshooter]` — and the two knob names stay
 `JACK_DYN_MEM_DEBUG` / `JACK_DYN_MEM_DEBUG_FILE`. These remain a one-line change if the operator
 later rules otherwise, but they are not held open.
+
+**Sufficiency judge now wired (2026-10-22).** The non-coverage above is closed: the live fold seam
+(`agent.rs`) resolves the file sink once per session and, when it exists, arms `dynmem_judge` and
+spawns one fire-and-forget `did_recall_suffice` per fold on a dedicated OS thread (the live judge
+`block_on`s its own runtime, which would panic inside the session's async runtime). Its only sink is
+the debug file; `p=null` still means "not measured". The judge is armed **only** when a sink exists —
+an instrument that is logged nowhere is not worth a model call.
+
+| 2026-10-22 | **One sufficiency judgement per fold, off the turn path.** `did_recall_suffice(transport, cue, recalled)` asks the dedicated `sufficiency_check` (near-miss: recalled material merely adjacent to the ask) at `Effort::High` with `SUFFICIENCY_TIMEOUT_MS = 30_000`; `None` (unreachable/unanswered) logs as `p=null`. The FOLD line is numbered by a per-thread `FoldCache` fold count (`folds`/`note_fold`, non-main threads refused), and the recall counts come from the fold's own merge. | Ported from `logRecallSufficiency`; graded by `thread_judge::sufficiency_check` wording + `agent::tests` on the gate's fail-open shape and `virtualize::tests::fold_twice_keeps_the_cue_alive_zero_failopen` (asserts the fold counter). | — | — (unit fixtures) |
+
+# Provenance — dynmem — the meta-turn ledger (#228)
+
+**Ported from the operator's own claude-local dynmem tier**, not from the running reference
+(operator-authored, so the clean-room discipline is not engaged; there is no reference observation
+to pin). The parity rows live in the lane's MR body; this fragment carries the one behaviour whose
+absence is a correctness bug rather than a cosmetic gap.
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-22 | **Harness feedback is marked, never mistaken for the user's words.** `jack_provider::Message` carries `is_meta` (`#[serde(default)]`, so transcripts written before the field decode as ordinary). The dynmem tier skips meta turns as a recall cue (`last_user_text`), as an objective pin (`observe_turn`'s candidate scan) and as a recall-store seed (`record_turns_to_store`) — otherwise the harness's own folded report, resume note, report-back nudge or recalled-memory attachment would define, and later recall, the user's objective. A meta message is still sent to the model exactly like any other; the wire encoding ignores the field. | Ledger row `a93727b` (#228); graded by `virtualize::tests::a_meta_turn_is_never_the_cue`, `session::tests::meta_turn_round_trips_as_meta_while_ordinary_turns_keep_the_bare_string`, and the `is_meta` arms in `agent::tests`. | — (operator-authored port) | — (unit fixtures) |
+| 2026-10-22 | **Meta survives `--resume`.** The transcript wire keeps the bare-string shape for an ordinary user text turn (byte-identical to pre-#228) and adds `"is_meta": true` only for a meta turn; `message_from_wire` reads it back and defaults absent to `false`. Without this, a restart would re-read the harness's own report as the user's ask. | The `--resume` round-trip is the observable; graded by `session::tests::meta_turn_round_trips_as_meta_while_ordinary_turns_keep_the_bare_string`. | — | — (unit fixture) |
 
 # Provenance — dynmem — install-time judge wiring and the bundle session smoke (#272)
 

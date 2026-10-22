@@ -609,6 +609,7 @@ mod tests {
             messages: vec![Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
+                is_meta: false,
             }],
             tools: vec![ToolDefinition {
                 name: "Bash".into(),
@@ -686,6 +687,7 @@ mod tests {
                         tool_use_result: None,
                         is_error: false,
                     }],
+                    is_meta: false,
                 },
                 Message {
                     role: Role::User,
@@ -695,6 +697,7 @@ mod tests {
                         tool_use_result: None,
                         is_error: false,
                     }],
+                    is_meta: false,
                 },
             ],
             tools: vec![],
@@ -738,6 +741,7 @@ mod tests {
                     tool_use_result: Some(json!([pdf.clone()])),
                     is_error: false,
                 }],
+                is_meta: false,
             }],
             tools: vec![],
             max_tokens: 16,

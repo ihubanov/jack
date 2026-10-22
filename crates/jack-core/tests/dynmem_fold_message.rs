@@ -5,7 +5,7 @@
 //! This is the pure, unwired core: the agent-loop seams (`agent.rs`) are slice 2. Nothing here is
 //! added to the live request path.
 
-use jack_dynmem::{fold_history, FoldCache, FoldOutcome, ThreadKey, DEFAULT_BUDGET};
+use jack_dynmem::{fold_history, FoldCache, FoldLimits, FoldOutcome, ThreadKey, DEFAULT_BUDGET};
 use jack_provider::{ContentBlock, Message, Role};
 use serde_json::json;
 
@@ -13,6 +13,7 @@ fn user_text(text: &str) -> Message {
     Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
+        is_meta: false,
     }
 }
 
@@ -20,6 +21,7 @@ fn assistant_text(text: &str) -> Message {
     Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text { text: text.into() }],
+        is_meta: false,
     }
 }
 
@@ -31,6 +33,7 @@ fn assistant_tool_use(id: &str) -> Message {
             name: "Bash".into(),
             input: json!({}),
         }],
+        is_meta: false,
     }
 }
 
@@ -43,6 +46,17 @@ fn user_tool_result(id: &str) -> Message {
             tool_use_result: None,
             is_error: false,
         }],
+        is_meta: false,
+    }
+}
+
+/// A two-message verbatim tail, so this six-message history actually splits into
+/// `older` + `tail`. `FoldLimits::default()` keeps sixteen, which would leave all six
+/// items in the tail and correctly return `Unchanged` — the fold never engages.
+fn fold_limits() -> FoldLimits {
+    FoldLimits {
+        tail_count: 2,
+        ..FoldLimits::default()
     }
 }
 
@@ -65,8 +79,8 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
         &thread,
         &h1,
         DEFAULT_BUDGET + 1,
-        DEFAULT_BUDGET,
-        2,
+        fold_limits(),
+        |m| m.content.len(),
         Some(attachment1.clone()),
         &mut cache,
     );
@@ -86,8 +100,8 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
         &thread,
         &h2,
         DEFAULT_BUDGET + 1,
-        DEFAULT_BUDGET,
-        2,
+        fold_limits(),
+        |m| m.content.len(),
         Some(assistant_text("relevant-memories-2")),
         &mut cache,
     );
@@ -121,8 +135,8 @@ fn sub_agent_thread_is_refused_on_real_messages() {
         &sub,
         &h,
         DEFAULT_BUDGET + 1,
-        DEFAULT_BUDGET,
-        1,
+        FoldLimits::default(),
+        |m| m.content.len(),
         Some(assistant_text("sub-prefix")),
         &mut cache,
     );
