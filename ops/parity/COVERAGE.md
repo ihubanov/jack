@@ -8,6 +8,7 @@
 `conformance/fixtures/**/*.meta.json` — the conformance runner's only unit of execution (67
 manifests at this sha: 50 active, 17 pending; 30 `source: reference`, 37 `jack-internal`); the
 gates under `conformance/gates/**` and `ops/*gate*.sh`; and the job names in `.gitlab-ci.yml`.
+**Paths in the tables below are relative to `conformance/`** (fixtures, gates and tools alike).
 
 ## How to read this
 
@@ -43,11 +44,11 @@ Already deterministic somewhere; listed so the absent column is not read as the 
 
 | behaviour | where it already lives | cover |
 |---|---|---|
-| CLI surface, exit codes, flag parsing | `fixtures/core/cli-exit-codes.meta.json` (active, 9 cases), `cli-subcommands-runtime.meta.json` (active); `fixtures/harness/*` (30 active, jack-internal); help/version manifests (4) pending on program-name divergence; gate `ops/surface-coverage-gate.sh` + ledger `conformance/surface-gaps.txt` | strong |
+| CLI surface, exit codes, flag parsing | `fixtures/core/cli-exit-codes.meta.json` (active, 9 cases), `cli-subcommands-runtime.meta.json` (active); `fixtures/harness/*` (25 active, jack-internal); help/version manifests (4) pending on program-name divergence; gate `ops/surface-coverage-gate.sh` + ledger `conformance/surface-gaps.txt` | strong |
 | non-interactive slash dispatch | payload `fixtures/core/171-slash-dispatch-noninteractive.json`; driver `crates/jack-cli/tests/slash_dispatch.rs` | payload + Rust test, no manifest |
 | session store and `--resume` | `fixtures/session/session-resume.meta.json` (active, 1 of 3 cases active — 2 pending with reasons), `dump-session.meta.json` (active) | strong |
 | hooks firing | `fixtures/hooks/dump-hooks.meta.json`, `dump-hooks-via-config.meta.json` (active); `subagent-start.meta.json` (pending) | partial |
-| MCP discovery / roster / bridging | `fixtures/mcp/mcp-discovery-project.meta.json` (active); `mcp-builtin-roster` (pending); `mcp-bridging` (pending — kind `socket` has no driver) | partial |
+| MCP discovery / roster / bridging | `fixtures/mcp/invoke-discovery-project.meta.json` (manifest name `mcp-discovery-project`, active); `mcp-builtin-roster` (pending); `mcp-bridging` (pending — kind `socket` has no driver) | partial |
 | provider wire + quirks | `fixtures/provider/sse-text-turn.sse`, `sse-tool-turn.sse`, `fixtures/provider/openai/*` — crate tests + `openai-adapter-gate` | no manifest layer |
 | tool-result truncation (#199) | payload `fixtures/tui/199-tool-result-truncation.json`; cited by spec and provenance | **captured, never replayed** |
 | workspace / folder trust (#188) | payloads `fixtures/tui/pty/workspace-trust.txt`, `20261014-09..11-onboarding-*.txt`, `fixtures/tui/workspace-trust-record.json`; gate `ops/workspace-trust-gate.sh` (CI `workspace-trust-gate`). Non-interactive trust semantics were proved **inconclusive**, not "trust gates nothing" (`docs/spec/tui/workspace-trust.md` §4.1–§5) | interactive yes; `-p` inconclusive |
