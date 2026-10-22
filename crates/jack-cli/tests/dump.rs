@@ -295,6 +295,41 @@ fn dump_system_prompt_carries_the_environment_section_to_the_lead() {
 }
 
 #[test]
+fn dump_system_prompt_carries_every_spec_section_in_order() {
+    // #230 acceptance row: "`jack --dump-system-prompt` shows every section in the spec's order".
+    // The unit-level golden test pins the `SPEC_*` constants against the document, but only the
+    // SHIPPED binary proves the *assembled* body still carries them, in order, at the same
+    // `session_facts::compose` seam the live turn and the TUI send. Each heading is asserted
+    // separately (a dropped section names itself), then the order is asserted as a whole.
+    let s = Scratch::new("section-order");
+    let (code, stdout, stderr) = s.jack(&["--dump-system-prompt", "--model", "jack-test"]);
+    assert_eq!(code, Some(0), "stderr: {stderr}");
+    // P-05 → P-13, the lead's sections in `docs/HARNESS_AGENT_PROMPTS.md` assembly order; P-11 and
+    // P-13 are the dynamic tail, so this also asserts the boundary is between P-10 and P-11.
+    let headings = [
+        "# System",
+        "# Doing tasks",
+        "# Executing actions with care",
+        "# Using your tools",
+        "# Tone and style",
+        "# Output efficiency",
+        "# Session-specific guidance",
+        "# Environment",
+    ];
+    let mut last = 0;
+    for heading in headings {
+        let at = stdout.find(heading).unwrap_or_else(|| {
+            panic!("the lead's system prompt is missing the `{heading}` section:\n{stdout}")
+        });
+        assert!(
+            at >= last,
+            "`{heading}` is out of spec order in the assembled prompt:\n{stdout}"
+        );
+        last = at;
+    }
+}
+
+#[test]
 fn dump_system_prompt_emits_a_configured_knowledge_cutoff() {
     // #248: `build_facts` set the cutoff fact empty unconditionally, so the renderer's
     // `Your knowledge cutoff is …` sentence (`prompt::environment`) was unreachable from the
