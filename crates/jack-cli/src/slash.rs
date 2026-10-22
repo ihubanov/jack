@@ -19,9 +19,10 @@
 //!
 //! **Non-coverage:** skill expansion into a `<command-message>` block is #177's contract, not
 //! re-observed here — a *named* skill is passed through as the model-bound prompt. The one bundled
-//! command whose expansion IS observed (`/orchestrate`, #177) expands below; its with-arguments
-//! form is deferred (`docs/spec/agents/bundled-commands.md` §5.C: the exploration-step contents are
-//! cwd-dependent and the synthesis line is a declared instrument artifact). Whether `//text`
+//! command whose expansion IS observed (`/orchestrate`, #177) expands here: the no-argument form
+//! below, the with-arguments form in `orchestrate.rs` (`docs/spec/agents/bundled-commands.md`
+//! §5.3 — the exploration steps run for real and the synthesis paragraph is a declared
+//! non-coverage, since the successful synthesis text was never observed). Whether `//text`
 //! reaches the model with one slash stripped (the escape's reading) or both is not pinned by the
 //! capture — one is stripped, and that reading is stated, not presented as observed.
 
@@ -39,6 +40,8 @@ pub(crate) enum Dispatch {
     Skill,
     /// `/orchestrate` with no arguments — the observed bundled-command expansion, model-bound.
     Orchestrate(String),
+    /// `/orchestrate <args>` — the exploration block, built from the process cwd at dispatch.
+    OrchestrateArgs(String),
 }
 
 /// The observed bare-`/` line (`docs/spec/core/observation-sweep-noninteractive.md` §1.3).
@@ -80,11 +83,15 @@ pub(crate) fn classify(input: &str, skills: &[String], slash_commands: bool) -> 
     }
     let name = after.split_whitespace().next().unwrap_or("");
     // #177: the bundled command occupies its name ahead of the discovered-skill table, the way
-    // the observed CLI exposes it in its own `skills` array. The with-arguments form is deferred —
-    // it needs the exploration-step engine and a synthesis sub-call, neither of which is in this
-    // slice; unresolved here means the pre-#177 behaviour, not a fabricated analysis block.
-    if slash_commands && name == ORCHESTRATE && after.trim() == ORCHESTRATE {
-        return Dispatch::Orchestrate(ORCHESTRATE_USAGE.to_string());
+    // the observed CLI exposes it in its own `skills` array. With arguments it resolves to the
+    // exploration block, whose steps are executed (not fabricated) at the dispatch site, which is
+    // the only place that knows the process cwd.
+    if slash_commands && name == ORCHESTRATE {
+        let args = after[ORCHESTRATE.len()..].trim();
+        if args.is_empty() {
+            return Dispatch::Orchestrate(ORCHESTRATE_USAGE.to_string());
+        }
+        return Dispatch::OrchestrateArgs(args.to_string());
     }
     if skills.iter().any(|s| s.as_str() == name) {
         Dispatch::Skill
@@ -228,13 +235,22 @@ Example: /orchestrate find all API endpoints and document their authentication m
         );
     }
 
-    /// DECLARED NON-COVERAGE (slice boundary): the with-arguments form needs the exploration-step
-    /// engine and a synthesis sub-call. Until then it keeps the pre-#177 answer rather than
-    /// injecting an analysis block whose "3 successful" claim would be fabricated.
+    /// The with-arguments form resolves to the exploration block — never to the bare usage
+    /// template, and never to `Unknown skill` (#177, slice 2).
     #[test]
-    fn orchestrate_with_arguments_is_deferred_to_the_pre_177_answer() {
+    fn orchestrate_with_arguments_resolves_to_the_exploration_block() {
         assert_eq!(
             classify("/orchestrate list the files", &[], true),
+            Dispatch::OrchestrateArgs("list the files".into())
+        );
+        // Surrounding whitespace is not part of the arguments; interior spacing is preserved.
+        assert_eq!(
+            classify("  /orchestrate   list   the files  ", &[], true),
+            Dispatch::OrchestrateArgs("list   the files".into())
+        );
+        // `--disable-slash-commands` still empties the registry, with or without arguments.
+        assert_eq!(
+            classify("/orchestrate list the files", &[], false),
             Dispatch::Unknown(ORCHESTRATE.into())
         );
     }
