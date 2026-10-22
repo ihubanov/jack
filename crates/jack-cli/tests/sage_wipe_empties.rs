@@ -685,7 +685,10 @@ fn an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy() {
         .stderr(Stdio::null())
         .status()
         .expect("with the write handle closed the executable must spawn");
-    assert!(status.success(), "the executable ran but did not exit 0: {status}");
+    assert!(
+        status.success(),
+        "the executable ran but did not exit 0: {status}"
+    );
 }
 
 /// Poll `addr` until it accepts a connection, bounded — a stand-in that never binds must fail the
