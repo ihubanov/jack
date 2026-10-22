@@ -487,7 +487,7 @@ impl HttpSageConfig {
         let embed_env = std::env::var(EMBED_URL_ENV)
             .ok()
             .filter(|s| !s.trim().is_empty());
-        let embed_url = embed_env.clone().or_else(|| {
+        let embed_url = embed_env.or_else(|| {
             managed
                 .as_ref()
                 .map(|m| m.url.trim().to_string())
@@ -1445,7 +1445,7 @@ mod egress_tests {
     fn a_generic_503_is_not_retried() {
         let generic = http_response("503 Service Unavailable", r#"{"detail":"unavailable"}"#);
         let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
-        let (endpoint, seen) = serve_scripted(vec![generic, ok()]);
+        let (endpoint, seen) = serve_scripted(vec![generic, ok]);
         let t = transport(&endpoint);
         let err = t
             .submit_with_schedule(&RememberRequest::new("x"), &[Duration::ZERO])
