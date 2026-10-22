@@ -3,6 +3,27 @@
 # workspace lands (M1) and never blocks early board/plugin commits.
 stages: [lint, test, conformance, build]
 
+# CARGO CACHE WRITE POLICY — P0, 2026-10-22. The shared runner host ran out of disk: every rust job
+# pulled the ~2.4 GB `0_Cargo-*` cache and RE-ZIPPED it on exit, several jobs in parallel
+# (cache-extractor / cache-archiver at 100% volume util, ~600 MB/s writes), which stalled unrelated
+# production workloads on the same host. Concurrency is NOT capped (operator ruling) — the cache is
+# the fix, so the write side is narrowed to ONE job on main:
+#   * `CACHE_POLICY` = `pull`: every job RESTORES the cargo cache and never writes it.
+#   * Exactly ONE job overrides it to `pull-push` — `test`, and only on a default-branch push (see its
+#     `rules:variables:` below). No MR pipeline ever writes the cache.
+#   * The key `prefix` rolls the old 2.4 GB blob out of service, so no job extracts it once more while
+#     the smaller archive is being rebuilt by that one job.
+# `cache:policy` accepts a CI/CD variable, so the single writer is a rules-variable on the existing job
+# rather than a duplicated job definition. The top-level value is the fallback: if the job-level
+# variable ever fails to resolve, every job is `pull` — the safe direction, no writes.
+variables:
+  CACHE_POLICY: "pull"
+  # Runner-side cheap wins: FastZip and the fastest compression level. Both are read by the RUNNER
+  # (not the job script) when it packs/unpacks the cache; with one writer per main push the cost is
+  # paid once instead of per job.
+  FF_USE_FASTZIP: "true"
+  CACHE_COMPRESSION_LEVEL: "fastest"
+
 # #206 stage 1 — the OpenAI-compatible wire capture harness. `local:` include (job-only file) keeps
 # this single-writer file's diff to one line and lets the job inherit `default:` rather than
 # re-declaring it. The job fires only on a change to the capture INPUTS (its rules anchor), never on
@@ -68,11 +89,19 @@ default:
       fi
       export NO_PROXY="gitlab,$CI_SERVER_HOST,localhost,127.0.0.1"
       export no_proxy="$NO_PROXY"
+    # Debug info is ~most of what makes `target/` huge, and CI never uses it: the tests read
+    # assertions, not backtraces from an optimized DWARF line table. `debug = 0` on both profiles
+    # shrinks the cached target/ (and every cache transfer) without changing what a job proves.
     - export CARGO_HOME="$CI_PROJECT_DIR/.cargo" CARGO_INCREMENTAL=0
+    - export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
   cache:
     key:
       files: [Cargo.lock]
+      # v2: a new archive, so the pre-policy 2.4 GB `0_Cargo-*` blob is never extracted again.
+      prefix: cargo-v2
     paths: [.cargo/registry/, target/]
+    # Read-only for every job (see `variables:` above). Exactly one job writes this archive.
+    policy: $CACHE_POLICY
 
 # Always-on smoke job: proves the runner EXECUTES jobs end-to-end. Named `runner-smoke` for what
 # it does — it is NOT a bootstrap check (it installs nothing, touches no bootstrap.sh); a job name
@@ -86,6 +115,9 @@ runner-smoke:
   # the commit. Gate it to the default branch: main keeps the probe, MR pushes stop paying for it.
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  # Prints two version strings and nothing else — it inherits `default:` only for tags/before_script,
+  # so without this it restored the multi-GB cargo cache purely to run `rustc --version`.
+  cache: { key: "runner-smoke", paths: [] }
   script:
     - rustc --version
     - cargo --version
@@ -705,7 +737,21 @@ fmt-clippy:
 test:
   extends: .cargo-job
   stage: test
+  # THE ONE CACHE WRITER (see `variables:` at the top of this file). This is the only job that
+  # uploads the cargo archive, and only from a default-branch push: it compiles exactly the
+  # dev/test profile every MR job pulls, so main keeps the cache warm and MR pipelines only read.
+  # `rules:variables:` is evaluated before the job runs, so `cache:policy` resolves `pull-push`
+  # here and `pull` everywhere else. The `exists:` arm preserves `.cargo-job`'s original gate.
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables:
+        CACHE_POLICY: "pull-push"
+    - exists: [Cargo.toml]
   script:
+    # Printed BEFORE the build so the trace says which policy this job resolved: the runner's own
+    # "Checking cache for ..." / "Not uploading because of policy" lines are the proof of the
+    # write side, and this line is the proof of what the job asked for.
+    - 'echo "cargo cache policy for this job: ${CACHE_POLICY:-<unset>}"'
     - cargo test --workspace
 
 # MSRV floor (#111, #124). A declared `rust-version` is only true if a job BUILDS ON IT — CI's
