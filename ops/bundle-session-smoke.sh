@@ -54,9 +54,10 @@ say() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 # A CI block cannot classify a red from the exit code alone ("3 = host / 1 = link broken" is a
 # convention it would inherit, not verify), and a non-zero with no token is indistinguishable from
 # a runner kill. Every terminating path therefore ends on exactly one of:
-#   SMOKE PREFLIGHT REFUSED: <reason>  before any arm — environment/invocation, no verdict
-#   SMOKE ARM <n> REFUSED: <text>      arm n declined to run
-#   SMOKE ARM <n> FAIL: <text>         arm n ran and its assertion did not hold — PRODUCT defect
+#   SMOKE PREFLIGHT REFUSED <reason>  before any arm — environment/invocation, no verdict
+#   SMOKE ARM <n> FAIL <text>         arm n ran and its assertion did not hold — PRODUCT defect
+#   (the classifier also knows `SMOKE ARM <n> REFUSED <text>`; no path emits it today, so it is
+#   defensive there, not a token this script promises)
 #   SMOKE ARM <n> PASS                 per-arm progress, so the log names the arm that ran
 #   SMOKE PASS                         terminal success
 # Tokens bypass `say()` so `^SMOKE` anchors. Each is appended to $SMOKE_TOKEN_LOG FIRST and written
@@ -76,15 +77,15 @@ tok() {
 # die before the preflight token, and the row would read "interrupted" — the misclassification the
 # tokens exist to remove.
 if ! : >"$TOKEN_LOG" 2>/dev/null; then
-    printf 'SMOKE PREFLIGHT REFUSED: token log not writable: %s\n' "$TOKEN_LOG" >&2
+    printf 'SMOKE PREFLIGHT REFUSED token log not writable: %s\n' "$TOKEN_LOG" >&2
     exit 3
 fi
 
 ARM=0
 start_arm() { ARM=$1; }
 pass_arm() { tok "ARM $ARM PASS"; }
-die() { tok "ARM $ARM FAIL: $1"; exit "${2:-1}"; }
-pre_refuse() { tok "PREFLIGHT REFUSED: $1"; exit "${2:-3}"; }
+die() { tok "ARM $ARM FAIL $1"; exit "${2:-1}"; }
+pre_refuse() { tok "PREFLIGHT REFUSED $1"; exit "${2:-3}"; }
 
 # Usage is the header above the code, so it cannot drift out of range when the header grows.
 usage() { sed -n '/^set -euo pipefail$/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }
