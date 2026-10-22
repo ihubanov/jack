@@ -63,7 +63,7 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 
 | ID | Item | Gap | Dep | Owner | Status | Exit test |
 |---|---|---|---|---|---|---|
-| H-01 | Calibrated judge service — **port the hunch client** | A1 | H-43 **(confirmed)**, H-60 | core | **REVIEW** — client half landed (#221/#224) | live-gateway probe at answer length (>=2 tokens): `choice` / `json_schema` / `grammar` each return exactly the constrained literal; the short-answer case is a known-negative control that must NOT be scored as failure; a null-on-timeout case; both answer orders |
+| H-01 | Calibrated judge service — **port the hunch client** | A1 | H-43 **(confirmed)**, H-60 | core | **DOING** — client half landed (#221/#224) | live-gateway probe with a budget large enough to reach the answer (measured: `max_tokens: 2048`): `choice` / `json_schema` / `grammar` each return exactly the constrained literal; the short-answer case (1–2 tokens) is a known-negative control that must NOT be scored as failure; a null-on-timeout case; both answer orders |
 | H-02 | Token estimation fallback — **the port names this as Jack's to supply** | B23 | — | tools | **DOING** | gate asserting the per-block sums and the 2,000-flat image constant |
 | H-03 | Thresholds + **hard ceiling** (§5.1) — the floor under virtualization | A2 | H-02 | tools | **DOING** | gate on each threshold boundary, incl. the negative-clamp |
 | H-04 | Full compaction + nine-section summary | A2 | H-03 | core | TODO | a session driven past the threshold compacts and continues; transcript on disk byte-identical |
