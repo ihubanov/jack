@@ -1,6 +1,6 @@
 //! The `plugin` surface (#172, surface parity S10): **presence + refusal**, never discovery.
 //!
-//! The reference CLI advertises a top-level `plugin`/`plugins` command with eight leaves, a
+//! The observed CLI advertises a top-level `plugin`/`plugins` command with eight leaves, a
 //! `marketplace` group of four more, and a top-level `--plugin-dir` flag. Jack loads no plugins: it
 //! runs the tools and commands it ships. So every name here EXISTS — it appears in `--help` and the
 //! surface gate counts it present — and every name REFUSES with a sentence naming that

@@ -530,7 +530,7 @@ struct Cli {
     mcp_config: Option<String>,
 
     /// Load plugins from a directory for this session only (#172, surface parity S10).
-    /// Repeatable — one path per occurrence, as the reference advertises. Jack loads no plugins, so
+    /// Repeatable — one path per occurrence (observed: the flag repeats). Jack loads no plugins, so
     /// supplying this REFUSES with a named reason (`run`); it is visible here so the surface gate
     /// counts it present, exactly like the bucket-D refusals.
     #[arg(long = "plugin-dir", value_name = "path")]
