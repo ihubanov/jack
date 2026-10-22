@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# #277 witness — does the SHIPPED binary bound its resident tool-result payload across prompts?
+#
+#   ops/dynmem-resident-budget.sh --binary <path/to/jack> [--turns N] [--budget-kib N]
+#   ops/dynmem-resident-budget.sh --self-test
+#
+# Drives N prompts of ONE session through the shipped binary against a loopback stub model
+# (a large text Read and a large image Read, alternating), reads the `RESIDENT-STATS` line the
+# binary prints on both sides of the per-run release, and prints one machine line per turn plus a
+# terminal `BOUND:` line. Verdict: PASS only with at least one observed drop AND every post-drop
+# sample under the limit; no drop is INCONCLUSIVE, never a pass.
+#
+# Named WITHOUT "gate" on purpose: this is a measurement harness, not a gate, and the meta-gate's
+# gate-wiring check keys on the FNMATCH pattern `ops/*gate*` — a false wiring RED here would be the
+# gate inventing a job it cannot judge.
+#
+# The logic lives in dynmem_resident_budget.py (python3, stdlib only). Exit: 0 PASS · 1 FAIL ·
+# 2 INCONCLUSIVE · 3 harness error.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+exec python3 "$HERE/dynmem_resident_budget.py" "$@"

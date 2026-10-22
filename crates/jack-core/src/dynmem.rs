@@ -312,14 +312,57 @@ pub fn store_recall(config_home: impl AsRef<Path>) -> Box<dyn RecallDeps + Send 
 /// live `Vec<Message>` keeps every past tool result (text, a Read tool's base64 image, a document
 /// Read's transcript-only binary) until the process exits, so RSS climbs per turn. This releases
 /// old payloads to small stubs in place — the full content is already in the session transcript —
-/// and is called at the top of every turn ([`crate::Agent::run_with`]), after the previous turn was
-/// persisted and before this turn adds anything, so no on-disk record is ever stubbed.
+/// and is called at the top of every **run** ([`crate::Agent::run_with`]), after the previous run
+/// was persisted and before this run adds anything, so no on-disk record is ever stubbed.
+///
+/// Per **run**, not per turn, is deliberate: the interactive driver persists only the messages a
+/// run ADDED, after the run returns (`interactive.rs` `start = history.len()` … `history =
+/// result.messages`), so a mid-run stub would be written to the transcript. In the REPL one run is
+/// one user prompt, so the release bounds retained state **across prompts**.
 ///
 /// The budget is **bytes** ([`jack_dynmem::DEFAULT_RESIDENT_BUDGET_BYTES`]), not tokens: the token
 /// ruler prices an image at a flat 2 000 tokens by design (spec §15.6), which is why the token-based
 /// fold trigger is size-blind and could not be the release's gate.
 pub fn release_resident(messages: &mut [Message]) -> jack_dynmem::ResidentStats {
-    jack_dynmem::evict_resident_payloads(messages, jack_dynmem::ResidentLimits::default())
+    release_resident_with(messages, jack_dynmem::ResidentLimits::default())
+}
+
+/// [`release_resident`] with an explicit policy — the seam the `--resident-stats` witness uses to
+/// lower the budget so the release is reachable in a bounded number of prompts. The shipped path
+/// passes [`jack_dynmem::ResidentLimits::default`].
+pub fn release_resident_with(
+    messages: &mut [Message],
+    limits: jack_dynmem::ResidentLimits,
+) -> jack_dynmem::ResidentStats {
+    jack_dynmem::evict_resident_payloads(messages, limits)
+}
+
+/// The per-process run counter the witness line carries, so one interactive session's samples are
+/// numbered across prompts (`turn=1`, `turn=2`, …).
+static RESIDENT_STATS_TURN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The `--resident-stats` witness line, or `None` when the flag is absent — which is what keeps
+/// every existing run byte-identical (no sampling output at all).
+///
+/// Format: `RESIDENT-STATS turn=<n> pre=<bytes> post=<bytes> rss_kb=<n|na> budget_kib=<n>`. The
+/// `RESIDENT-STATS` prefix is load-bearing: an unanchored `turn=` read out of a pty stream is the
+/// same confound as an unanchored `ok:` grep.
+pub fn resident_stats_line(enabled_kib: Option<usize>, pre: usize, post: usize) -> Option<String> {
+    let budget_kib = enabled_kib?;
+    let turn = RESIDENT_STATS_TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let rss = rss_kb().map_or_else(|| "na".to_string(), |k| k.to_string());
+    Some(format!(
+        "RESIDENT-STATS turn={turn} pre={pre} post={post} rss_kb={rss} budget_kib={budget_kib}"
+    ))
+}
+
+/// This process's resident set size in KiB, from `/proc/self/status` (`VmRSS:`), or `None` where
+/// that file does not exist. Diagnostic only — nothing in the turn path depends on it.
+#[must_use]
+pub fn rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(test)]
@@ -442,6 +485,32 @@ mod resident_growth_tests {
             *per_turn.last().unwrap() > BUDGET,
             "the disabled arm retains every byte"
         );
+    }
+}
+
+#[cfg(test)]
+mod resident_stats_tests {
+    //! The `--resident-stats` witness line: absent flag ⇒ NO line at all (the byte-identical
+    //! guarantee), present flag ⇒ a prefixed, single-line sample carrying both sides of the release.
+
+    use super::*;
+
+    #[test]
+    fn the_flag_being_absent_emits_no_line() {
+        assert!(resident_stats_line(None, 10_000, 10_000).is_none());
+    }
+
+    #[test]
+    fn the_line_is_prefixed_and_carries_both_sides_and_the_budget() {
+        let line = resident_stats_line(Some(4_096), 10_000, 2_000).expect("flag on ⇒ a line");
+        assert!(
+            line.starts_with("RESIDENT-STATS turn="),
+            "anchored prefix is load-bearing: {line}"
+        );
+        assert!(line.contains("pre=10000"), "{line}");
+        assert!(line.contains("post=2000"), "{line}");
+        assert!(line.contains("budget_kib=4096"), "{line}");
+        assert!(line.contains("rss_kb="), "{line}");
     }
 }
 

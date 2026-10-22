@@ -425,6 +425,13 @@ struct Cli {
     #[arg(long = "input", value_name = "json", hide = true)]
     input: Option<String>,
 
+    /// Jack's own test surface (#277): sample the resident tool-result payload on both sides of the
+    /// per-run release, one `RESIDENT-STATS` line per run (per user prompt in the REPL), and use
+    /// `<budget_kib>` as the release budget instead of the shipped 64 MiB. Hidden, opt-in, and
+    /// interactive-path only; absent, every run is byte-identical to today.
+    #[arg(long = "resident-stats", value_name = "budget_kib", hide = true)]
+    resident_stats: Option<usize>,
+
     /// Jack's own test surface (#103): drive a SAGE **recall** through the SAGE client and print
     /// the classified outcome. Empty and broken are distinct (empty prints the "no memories
     /// matched" line and exits 0 with no sentinel; broken prints an error and exits 1). Hidden —
@@ -1106,7 +1113,8 @@ async fn run(cli: Cli) -> ExitCode {
         }
     }
 
-    // Hidden test-only surfaces (#56), siblings of `--invoke-tool`.
+    // Hidden test-only surfaces (#56), siblings of `--invoke-tool`. `--resident-stats` (#277) is
+    // not dispatched here: it rides into the interactive agent's config, where the release runs.
     if cli.dump_effort {
         return dump::dump_effort(&effort, cli.json);
     }
@@ -1303,6 +1311,7 @@ async fn run(cli: Cli) -> ExitCode {
                     effort: effort.as_str(),
                     provider: &provider_name,
                     fallback_model: cli.fallback_model.as_deref(),
+                    resident_stats: cli.resident_stats,
                 },
             )
             .await;
@@ -1351,6 +1360,7 @@ async fn run(cli: Cli) -> ExitCode {
                 effort.as_str(),
                 &provider_name,
                 cli.disable_slash_commands,
+                cli.resident_stats,
             )
             .await;
         }
@@ -1435,6 +1445,7 @@ async fn run(cli: Cli) -> ExitCode {
                 effort: effort.as_str(),
                 provider: &provider_name,
                 fallback_model: cli.fallback_model.as_deref(),
+                resident_stats: cli.resident_stats,
             },
         )
         .await

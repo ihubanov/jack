@@ -92,6 +92,9 @@ pub struct Launch<'a> {
     /// — `--fallback-model nosuchmodel -p hi` runs a turn,
     /// `docs/spec/core/observation-sweep-noninteractive.md` §#167).
     pub fallback_model: Option<&'a str>,
+    /// `--resident-stats <budget_kib>` (#277 witness, hidden): sample the per-run resident release
+    /// on both sides and lower its budget. `None` on every ordinary launch.
+    pub resident_stats: Option<usize>,
 }
 
 /// Build the live provider for `name` (the resolved adapter), reading the base URL from the
@@ -204,6 +207,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         effort,
         provider,
         fallback_model,
+        resident_stats,
         ..
     } = launch;
     let mut prep = match prepare(
@@ -221,6 +225,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         effort,
         provider,
         fallback_model,
+        resident_stats,
     )
     .await
     {
@@ -356,6 +361,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         effort,
         provider,
         fallback_model,
+        resident_stats,
         ..
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
@@ -375,6 +381,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         effort,
         provider,
         fallback_model,
+        resident_stats,
     )
     .await
     {
@@ -625,6 +632,7 @@ async fn prepare(
     effort: &str,
     provider_name: &str,
     fallback_model: Option<&str>,
+    resident_stats: Option<usize>,
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
     // `Arc` (a provider is not `Clone`; see `subagents::shared_provider`). #181. The adapter is the
@@ -717,6 +725,7 @@ async fn prepare(
     let mut agent_config = AgentConfig {
         model: model.clone(),
         max_turns: 8,
+        resident_stats_kib: resident_stats,
         ..Default::default()
     };
     // #167: the resolved `--effort` level (default `high`) rides to the provider as

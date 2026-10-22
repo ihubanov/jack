@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""#277 witness: does the SHIPPED binary bound its resident tool-result payload across prompts?
+
+WHAT IS MEASURED.  The release (`jack_dynmem::evict_resident_payloads`, wired at the top of
+`Agent::run_with`) runs once per RUN — one user prompt in the REPL, one `-p` turn — over the
+history the session carried in. This harness drives N PROMPTS of one session with the shipped
+binary and a local stub model, and reads the `RESIDENT-STATS` line the binary prints at each run
+entry, on BOTH sides of the release: `pre` (carried in) and `post` (left after eviction). A
+large text Read and a large image Read alternate, so both payload kinds are covered.
+
+WHY BOTH SIDES.  A `post`-only series cannot distinguish "eviction worked" from "nothing ever
+accumulated" — it would report a bound that was never under pressure. PASS therefore requires at
+least one observed DROP (`pre > post`) AND every post-drop sample under the limit. No drop is
+INCONCLUSIVE, not PASS: a harness that cannot reach the informative branch must not go green.
+
+WHY A REDUCED BUDGET.  The shipped budget is 64 MiB, which a CI run cannot cross in a bounded
+number of prompts. `--budget-kib` lowers it so the pass is REACHABLE here; the mechanism and the
+bound are what this witnesses, not the default's value. The line says `budget_kib=` on its face.
+
+WHY `-p --resume` AND NOT A PTY.  Each `-p --resume` invocation restores the session history and
+starts one `run_with`, which is exactly the per-run cadence under test — no TUI needed, and the
+release is the same production call site. (A single `-p` run cannot witness it: `max_turns` is 8,
+so at most 17 messages exist and `keep_recent` is 16 — nothing is ever evictable.)
+
+USAGE
+  ops/dynmem-resident-budget.sh --binary ./bin/jack [--turns 12] [--budget-kib 20480]
+  ops/dynmem-resident-budget.sh --self-test      # analyzer only: proves the FAIL path can fire
+
+EXIT  0 PASS · 1 FAIL · 2 INCONCLUSIVE · 3 harness error (bad binary, no samples, stub down)
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TEXT_BYTES = 1_200_000
+PNG_SIDE = 600
+PREFIX = "RESIDENT-STATS"
+
+
+# --------------------------------------------------------------------------- payload generation
+def make_text_file(path: str) -> None:
+    # ONE line: Read's 2000-line cap must not truncate the payload.
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("x" * TEXT_BYTES)
+
+
+def make_png(path: str, side: int = PNG_SIDE) -> None:
+    """A valid, large PNG built with stdlib only (zlib level 0: stored, so the file stays big)."""
+    raw = bytearray()
+    for y in range(side):
+        raw.append(0)  # filter type: none
+        raw.extend(((x * 7 + y * 13) & 0xFF) for x in range(side * 3))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            len(data).to_bytes(4, "big")
+            + kind
+            + data
+            + zlib.crc32(kind + data).to_bytes(4, "big")
+        )
+
+    ihdr = (
+        side.to_bytes(4, "big")
+        + side.to_bytes(4, "big")
+        + bytes([8, 2, 0, 0, 0])  # 8-bit RGB
+    )
+    body = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 0))
+        + chunk(b"IEND", b"")
+    )
+    with open(path, "wb") as fh:
+        fh.write(body)
+
+
+# --------------------------------------------------------------------------- stub model server
+class Stub:
+    """Serves `tool_use` then `end_turn` per prompt; alternates a text Read and an image Read."""
+
+    def __init__(self, text_path: str, png_path: str):
+        self.text_path = text_path
+        self.png_path = png_path
+        self.served = 0
+        self.lock = threading.Lock()
+
+    def next_response(self):
+        with self.lock:
+            idx = self.served
+            self.served += 1
+        turn = idx // 2  # two model calls per prompt: one tool turn, one text turn
+        if idx % 2 == 0:
+            path = self.text_path if turn % 2 == 0 else self.png_path
+            return _sse_tool_use(f"toolu_{idx}", path)
+        return _sse_text("read it")
+
+    @property
+    def prompts_served(self) -> int:
+        return self.served // 2
+
+
+def _sse(events) -> bytes:
+    out = []
+    for name, payload in events:
+        out.append(f"event: {name}\ndata: {json.dumps(payload)}\n\n")
+    return "".join(out).encode()
+
+
+def _start(model="stub-model"):
+    return (
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_stub",
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "model": model,
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 0},
+            },
+        },
+    )
+
+
+def _sse_tool_use(tool_id: str, path: str) -> bytes:
+    partial = json.dumps({"file_path": path})
+    return _sse(
+        [
+            _start(),
+            (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "content_block": {"type": "tool_use", "id": tool_id, "name": "Read", "input": {}},
+                    "index": 0,
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "delta": {"type": "input_json_delta", "partial_json": partial},
+                    "index": 0,
+                },
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "tool_use"},
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+    )
+
+
+def _sse_text(text: str) -> bytes:
+    return _sse(
+        [
+            _start(),
+            (
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "content_block": {"type": "text", "text": ""},
+                    "index": 0,
+                },
+            ),
+            (
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": text},
+                    "index": 0,
+                },
+            ),
+            ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+            (
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"input_tokens": 10, "output_tokens": 2},
+                },
+            ),
+            ("message_stop", {"type": "message_stop"}),
+        ]
+    )
+
+
+def serve(stub: Stub):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):  # noqa: N802 (http.server contract)
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            body = stub.next_response()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def log_message(self, *_args):  # silence per-request logging
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+# --------------------------------------------------------------------------- parsing + verdict
+def parse_sample(stderr: str):
+    """Every `RESIDENT-STATS` line, as dicts of ints. Ignores all other output, anchored on PREFIX."""
+    rows = []
+    for line in stderr.splitlines():
+        line = line.strip()
+        if not line.startswith(PREFIX + " "):
+            continue
+        row = {}
+        for token in line[len(PREFIX) + 1 :].split():
+            key, _, value = token.partition("=")
+            if key and value.isdigit():
+                row[key] = int(value)
+        if {"pre", "post"} <= row.keys():
+            rows.append(row)
+    return rows
+
+
+def classify(rows, turns: int, limit: int):
+    """The verdict. `limit` is the resident budget in BYTES (the same quantity as pre/post)."""
+    if len(rows) < turns:
+        return "INCONCLUSIVE", {"reason": "fewer prompts observed than requested"}
+    drop_at = next((i for i, r in enumerate(rows) if r["pre"] > r["post"]), None)
+    if drop_at is None:
+        return "INCONCLUSIVE", {"reason": "no drop observed: the release never had pressure"}
+    post = [r["post"] for r in rows[drop_at:]]
+    max_post = max(post)
+    if max_post > limit:
+        return "FAIL", {"reason": "post-release payload exceeded the limit", "max_post": max_post}
+    return "PASS", {"max_post": max_post}
+
+
+def report(rows, verdict, detail, limit, budget_kib) -> str:
+    max_delta = max((r["pre"] - r["post"]) for r in rows) if rows else 0
+    max_post = detail.get("max_post", max((r["post"] for r in rows), default=0))
+    return (
+        f"BOUND: max_delta={max_delta} max_post={max_post} limit={limit} "
+        f"prompts={len(rows)} budget_kib={budget_kib} {verdict}"
+        + (f" ({detail['reason']})" if detail.get("reason") else "")
+    )
+
+
+# --------------------------------------------------------------------------- self-test
+def self_test() -> int:
+    limit = 20 * 1024 * 1024
+    ok = True
+
+    # pre grows with every prompt; post tracks pre until the untouched recent window fills, then
+    # plateaus (that window is bounded) — one observed drop, every later post under the limit.
+    bounded = [
+        {
+            "pre": 3_000_000 * i,
+            "post": 3_000_000 * i if 3_000_000 * i <= 16_000_000 else 15_000_000,
+        }
+        for i in range(1, 13)
+    ]
+    verdict, detail = classify(bounded, 12, limit)
+    print(f"self-test bounded-with-drop   -> {verdict} ({report(bounded, verdict, detail, limit, 20480)})")
+    ok &= verdict == "PASS"
+
+    # Planted 2 MiB/turn growth that never comes back under the limit: must FAIL, not pass.
+    planted = [
+        {"pre": 2_000_000 * i, "post": (2_000_000 * i) if i < 6 else 2_000_000 * i - 1_000}
+        for i in range(1, 13)
+    ]
+    verdict, detail = classify(planted, 12, limit)
+    print(f"self-test planted-growth       -> {verdict} ({report(planted, verdict, detail, limit, 20480)})")
+    ok &= verdict == "FAIL"
+
+    # No drop at all: the vacuous-green class. Must be INCONCLUSIVE, never PASS.
+    flat = [{"pre": 1000, "post": 1000} for _ in range(12)]
+    verdict, detail = classify(flat, 12, limit)
+    print(f"self-test no-drop              -> {verdict}")
+    ok &= verdict == "INCONCLUSIVE"
+
+    short = bounded[:5]
+    verdict, _ = classify(short, 12, limit)
+    print(f"self-test too-few-prompts      -> {verdict}")
+    ok &= verdict == "INCONCLUSIVE"
+
+    sample = (
+        "noise line\n"
+        f"{PREFIX} turn=1 pre=10 post=10 rss_kb=123 bad=nan budget_kib=20480\n"
+        f"  {PREFIX} turn=2 pre=20 post=5 rss_kb=na budget_kib=20480\n"
+    )
+    rows = parse_sample(sample)
+    print(f"self-test parse                -> {rows}")
+    ok &= len(rows) == 2 and rows[1]["pre"] == 20 and rows[1]["post"] == 5
+
+    print("SELF-TEST " + ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------------- the run
+def drive(binary: str, turns: int, budget_kib: int) -> int:
+    work = tempfile.mkdtemp(prefix="dynmem-resident-")
+    text_path = os.path.join(work, "heavy.txt")
+    png_path = os.path.join(work, "big.png")
+    config_home = os.path.join(work, "config")
+    os.makedirs(config_home, exist_ok=True)
+    make_text_file(text_path)
+    make_png(png_path)
+
+    stub = Stub(text_path, png_path)
+    server = serve(stub)
+    port = server.server_address[1]
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+    }
+    env.update(
+        {
+            "JACK_BASE_URL": f"http://127.0.0.1:{port}",
+            "JACK_API_KEY": "witness-not-a-key",
+            "JACK_MODEL": "stub-model",
+            "JACK_PROVIDER": "anthropic",
+            "JACK_CONFIG_DIR": config_home,
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+        }
+    )
+
+    # #188: `--trust-workspace` RECORDS the cwd as trusted and EXITS — it is a pre-step, not a
+    # per-turn flag. Without it the tool invocation is refused in a fresh directory.
+    trusted = subprocess.run(
+        [binary, "--trust-workspace"], env=env, cwd=work, capture_output=True, text=True, timeout=60
+    )
+    if trusted.returncode != 0:
+        print(f"HARNESS-ERROR: --trust-workspace rc={trusted.returncode}")
+        print("\n".join(trusted.stderr.strip().splitlines()[-12:]))
+        server.shutdown()
+        return 3
+
+    session = str(uuid.uuid4())
+    rows = []
+    try:
+        for turn in range(1, turns + 1):
+            args = [
+                binary,
+                "-p",
+                f"read file {turn} and report",
+                "--resident-stats",
+                str(budget_kib),
+                "--allowed-tools",
+                "Read",
+                "--model",
+                "stub-model",
+            ]
+            args += ["--session-id", session] if turn == 1 else ["--resume", session]
+            proc = subprocess.run(
+                args, env=env, cwd=work, capture_output=True, text=True, timeout=180
+            )
+            found = parse_sample(proc.stderr)
+            if proc.returncode != 0 or not found:
+                tail = "\n".join(proc.stderr.strip().splitlines()[-12:])
+                print(f"turn={turn} HARNESS-ERROR rc={proc.returncode}")
+                print(tail)
+                return 3
+            row = found[-1]
+            row["turn"] = turn
+            rows.append(row)
+            print(
+                f"turn={turn} pre={row['pre']} post={row['post']} "
+                f"rss_kb={row.get('rss_kb', 'na')} budget_kib={budget_kib}",
+                flush=True,
+            )
+    finally:
+        server.shutdown()
+
+    limit = budget_kib * 1024
+    verdict, detail = classify(rows, turns, limit)
+    print(report(rows, verdict, detail, limit, budget_kib))
+    if stub.prompts_served < turns:
+        print(f"NOTE: stub served {stub.prompts_served} prompts, expected {turns}")
+    shutil.rmtree(work, ignore_errors=True)
+    return {"PASS": 0, "FAIL": 1}.get(verdict, 2)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--binary", help="the SHIPPED jack binary under test")
+    ap.add_argument("--turns", type=int, default=12, help="prompts (one run_with each)")
+    ap.add_argument("--budget-kib", type=int, default=20480, help="release budget override, KiB")
+    ap.add_argument("--self-test", action="store_true", help="analyzer checks only, no binary")
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    if not args.binary or not os.access(args.binary, os.X_OK):
+        print(f"HARNESS-ERROR: --binary is missing or not executable: {args.binary!r}")
+        return 3
+    return drive(os.path.abspath(args.binary), args.turns, args.budget_kib)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

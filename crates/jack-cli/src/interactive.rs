@@ -307,6 +307,7 @@ pub async fn run_interactive(
     effort: &str,
     provider_name: &str,
     disable_slash_commands: bool,
+    resident_stats: Option<usize>,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -545,6 +546,10 @@ pub async fn run_interactive(
     // #220 slice 4: session-scoped recall by default (two sessions in one cwd/store never recall
     // each other); `JACK_DYNMEM_SCOPE=project` opts back into whole-cwd recall.
     agent_config.dynmem_scope = jack_core::dynmem::scope_mode_from_env();
+    // #277 witness (hidden): `--resident-stats <budget_kib>` samples the release on both sides at
+    // each prompt and lowers the budget so the pass is reachable in a bounded number of prompts.
+    // `None` is every ordinary launch — no sampling line, shipped 64 MiB budget.
+    agent_config.resident_stats_kib = resident_stats;
     // The system prompt a turn sends (#335): the assembled prompt from this session's resolved
     // facts, or the #155 S1 `--system-prompt` override, plus the #187 skills section — the same
     // composition the `-p` turn and `--dump-system-prompt` use (`crate::session_facts`).
