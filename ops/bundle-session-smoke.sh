@@ -723,7 +723,7 @@ fi
 judge_answered "$SB/judge-defaults.log" || {
     transcript_errors "$SB/turn-defaults.json"
     turn_diag 6 "$rc" "$((SECONDS - t6))" "$DEFAULT_URL" "$SB/judge-defaults.log"
-    die "defaults: stub half RED — the file half PASSED (the managed config names the session's 'smoke-model') but no constrained Y/N call reached the stub in $((SECONDS - t6))s (turn rc=$rc). The install-only links are present and the file names a model, so the remaining fork is downstream of the model: child spawn, or the child's structured-output wiring. This arm's cells excluded exe-relative resolution and the Http fall-through; the diag above says whether a request arrived at all. Silent fail-open — #272's remaining gap"
+    die "defaults: stub half RED — the file half PASSED (the managed config names the session's 'smoke-model') but no constrained Y/N call reached the stub in $((SECONDS - t6))s (turn rc=$rc). The install-only links are present and the file names a model, so the remaining fork is downstream of the model: child spawn, or the child's structured-output wiring. This arm's cells excluded exe-relative resolution and the Http fall-through; the diag above says whether a request arrived at all. Silent fail-open by shape, but not a known gap — install.sh ships this wiring (#272 slice B) and the CI gate exercises this arm, so a red here is a genuine defect in the installed default judge resolution"
 }
 say "defaults  the install's own defaults REACHED and ANSWERED at the judge backend (no JACK_JUDGE_* env)"
 pass_arm
