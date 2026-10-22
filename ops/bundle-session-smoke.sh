@@ -23,27 +23,69 @@
 # by the stubs (bind :0), no inherited environment (env -i). Nothing off-host is reachable — which
 # is also the CI shape (`before_script: []`), so an accidental egress shows up as a loud failure.
 #
-# THREE ARMS, and only the third is a gate about the INSTALL. Arms 1-2 run the turn under judge env
-# (`JACK_JUDGE_MODE=library`, `JACK_JUDGE_CHILD=<prefix>/bin/jack-hunch`); that proves the pieces
-# COMPOSE, not that an installed jack reaches them on its own. Arm 3 drops EVERY judge PATH/MODE
-# knob (`JACK_JUDGE_MODE`/`HUNCH_MODE`, `_CHILD`, `_MANAGED_CONFIG`, `_MANIFEST`, `_URL`, `_MODEL`,
-# `_API_KEY` — crates/jack-config/src/lib.rs:191-215, judge.rs:42) and keeps only the user-config
-# model wire, with the judge's backend endpoint in the managed config FILE. The turn must still land
-# a `JUDGED` line at the stub. It REDS today, by design, and that red is #272's remaining gap
-# (install-time default wiring), never a flake: do not restore env to green it.
+# SIX NUMBERED SECTIONS, and only the last is a gate about the INSTALL. Sections 3-5 run the turn
+# under judge env (`JACK_JUDGE_MODE=library`, `JACK_JUDGE_CHILD=<prefix>/bin/jack-hunch`); that
+# proves the pieces COMPOSE, not that an installed jack reaches them on its own. Section 6 drops
+# EVERY judge PATH/MODE knob (`JACK_JUDGE_MODE`/`HUNCH_MODE`, `_CHILD`, `_MANAGED_CONFIG`,
+# `_MANIFEST`, `_URL`, `_MODEL`, `_API_KEY` — crates/jack-config/src/lib.rs:191-215, judge.rs:42)
+# and keeps only the user-config model wire, with the judge's backend endpoint in the managed config
+# FILE. The turn must still land a `JUDGED` line at the stub.
+#
+# The token `SMOKE ARM <n>` names the SECTION, not a claim: a red then says which stage failed.
 #
 # Usage:
 #   ops/bundle-session-smoke.sh <artifact.tar.gz> [--keep]
 #
-# Env: JACK_BUNDLE_ARTIFACT (alternative to the positional argument)
-# Exit: 0 PASS, 1 FAIL (named component), 2 usage, 3 REFUSED (a LIVE service on the default judge
-#       port — arm 3 must not fire at it; run that arm in CI).
+# Env: JACK_BUNDLE_ARTIFACT   alternative to the positional argument
+#      SMOKE_TOKEN_LOG        token log (default ${CI_PROJECT_DIR:-/tmp}/smoke-tokens.log)
+# Exit: 0 PASS, 1 FAIL (an arm ran and its assertion did not hold), 2 usage, 3 REFUSED (preflight,
+#       or an arm declined to run — e.g. a LIVE service on the default judge port). The exit code
+#       is secondary: the LAST `SMOKE` line is the verdict.
 
 set -euo pipefail
 
 PROG=bundle-session-smoke
+# ONE STREAM: every line this script prints — tokens and prose — goes to stderr via `say()`.
+# Do NOT add stdout prose. The CI block classifies from the token log and aligns it against a
+# `2>&1` capture; splitting the streams makes that alignment stop being ordered.
 say() { printf '%s: %s\n' "$PROG" "$*" >&2; }
-die() { say "$1"; exit "${2:-1}"; }
+
+# --- output contract: ONE TOKEN per terminating path; nothing is inferred from rc ------------
+# A CI block cannot classify a red from the exit code alone ("3 = host / 1 = link broken" is a
+# convention it would inherit, not verify), and a non-zero with no token is indistinguishable from
+# a runner kill. Every terminating path therefore ends on exactly one of:
+#   SMOKE PREFLIGHT REFUSED <reason>  before any arm — environment/invocation, no verdict
+#   SMOKE ARM <n> FAIL <text>         arm n ran and its assertion did not hold — PRODUCT defect
+#   (the classifier also knows `SMOKE ARM <n> REFUSED <text>`; no path emits it today, so it is
+#   defensive there, not a token this script promises)
+#   SMOKE ARM <n> PASS                 per-arm progress, so the log names the arm that ran
+#   SMOKE PASS                         terminal success
+# Tokens bypass `say()` so `^SMOKE` anchors. Each is appended to $SMOKE_TOKEN_LOG FIRST and written
+# to stderr SECOND: a kill between the two leaves the oracle, not only the trace. The append is
+# best-effort — the log is a witness, never a dependency of the run (a `set -e` abort inside the
+# emitter would kill the assertion that was about to report its own result).
+TOKEN_LOG="${SMOKE_TOKEN_LOG:-${CI_PROJECT_DIR:-/tmp}/smoke-tokens.log}"
+tok() {
+    local line="SMOKE $*"
+    { printf '%s\n' "$line" >>"$TOKEN_LOG"; } 2>/dev/null || true
+    printf '%s\n' "$line" >&2
+}
+# Truncate BEFORE the first token so a run cannot classify against a previous run's file. The
+# caller's *verified* `rm -f` is the guarantee (anti-laundering); this is the belt for a hand run, a
+# second invocation in one job, or a caller that drops its rm. Neither is redundant.
+# An unwritable log is an ENVIRONMENT refusal, not an abort: under `set -e` a bare redirect would
+# die before the preflight token, and the row would read "interrupted" — the misclassification the
+# tokens exist to remove.
+if ! : >"$TOKEN_LOG" 2>/dev/null; then
+    printf 'SMOKE PREFLIGHT REFUSED token log not writable: %s\n' "$TOKEN_LOG" >&2
+    exit 3
+fi
+
+ARM=0
+start_arm() { ARM=$1; }
+pass_arm() { tok "ARM $ARM PASS"; }
+die() { tok "ARM $ARM FAIL $1"; exit "${2:-1}"; }
+pre_refuse() { tok "PREFLIGHT REFUSED $1"; exit "${2:-3}"; }
 
 # Usage is the header above the code, so it cannot drift out of range when the header grows.
 usage() { sed -n '/^set -euo pipefail$/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -53,13 +95,31 @@ KEEP=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --keep)    KEEP=1; shift ;;
-        -h|--help) usage; exit 0 ;;
-        -*)        die "usage error: unknown option '$1'" 2 ;;
-        *)         [ -z "$ART" ] || die "usage error: more than one artifact given" 2; ART=$1; shift ;;
+        -h|--help) usage; exit 0 ;;   # humans only: the CI block never passes it (rc 0 iff PASS)
+        -*)        pre_refuse "usage error: unknown option '$1'" 2 ;;
+        *)         [ -z "$ART" ] || pre_refuse "usage error: more than one artifact given" 2
+                   ART=$1; shift ;;
     esac
 done
-[ -n "$ART" ] || { usage; exit 2; }
-[ -f "$ART" ] || die "artifact not found: $ART — this smoke installs a REAL tarball, it builds nothing" 2
+[ -n "$ART" ] || { usage; pre_refuse "no artifact given (usage: <artifact.tar.gz>)" 2; }
+[ -f "$ART" ] || pre_refuse "artifact not found: $ART — this smoke installs a REAL tarball, it builds nothing" 2
+
+# PREFLIGHT, not an arm: the 8791 guard is host state, independent of the artifact, so it must
+# refuse in milliseconds instead of after a session, a SAGE turn and a judge round-trip. With no
+# judge env the compiled default is http://127.0.0.1:8791 (judge.rs:36); a fall-through would fire
+# at a service we do not own. A CI runner has nothing there, so the defaults arm still runs where
+# it must. Pure local read of the kernel's listening-socket table: no packet is sent.
+port_is_listening() {
+    local hex
+    hex="$(printf '%04X' "$1")"
+    awk -v port=":$hex" '
+        FNR > 1 && $2 ~ port "$" && $4 == "0A" { found = 1 }
+        END { exit(found ? 0 : 1) }
+    ' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+if port_is_listening 8791; then
+    pre_refuse "something is LISTENING on 127.0.0.1:8791; the no-env arm would fall through to the Http default and fire at it. Run this arm in CI (clean runner)." 3
+fi
 
 SB="$(mktemp -d "${TMPDIR:-/tmp}/jack-bundle-session-smoke.XXXXXX")"
 PIDS=()
@@ -85,6 +145,7 @@ say "artifact  $ART"
 say "sandbox   $SB"
 
 # --- 1. unpack + install from the artifact alone -------------------------------------------
+start_arm 1
 tar -xzf "$ART" -C "$UNPACK" || die "unpack failed: $ART"
 [ -f "$UNPACK/install.sh" ] || die "artifact carries no install.sh — not a bundle artifact"
 for f in jack sage-gui hunch.pyz bundle.lock; do
@@ -100,8 +161,10 @@ for f in "$PREFIX/bin/jack" "$PREFIX/bin/sage-gui" "$PREFIX/bin/jack-hunch" "$PR
     [ -e "$f" ] || die "missing component: $f"
 done
 say "installed jack + sage-gui + hunch.pyz + jack-hunch from the artifact"
+pass_arm
 
 # --- 2. loopback stubs: the model wire and the judge's OpenAI backend ------------------------
+start_arm 2
 # Model stub: a turn's FIRST request asks for `sage_turn`; its follow-up answers text after a pause.
 cat > "$STUBS/model_stub.py" <<'PY'
 import json, sys, time
@@ -245,25 +308,13 @@ wait_port() {
     done
 }
 
-# Pure local read of the kernel's listening-socket table: no packet is sent, so asking this cannot
-# touch a service. It matters because the DEFAULT judge endpoint with no env is
-# http://127.0.0.1:8791 (crates/jack-dynmem/src/judge.rs:36), and on the operator's machine that
-# port is a LIVE hunch — arm 3 must refuse rather than fire at somebody else's judge.
-port_is_listening() {
-    local hex
-    hex="$(printf '%04X' "$1")"
-    awk -v port=":$hex" '
-        FNR > 1 && $2 ~ port "$" && $4 == "0A" { found = 1 }
-        END { exit(found ? 0 : 1) }
-    ' /proc/net/tcp /proc/net/tcp6 2>/dev/null
-}
-
 rm -f "$MODEL_PORT_FILE" "$MODEL_ROUNDS"
 python3 "$STUBS/model_stub.py" "$MODEL_PORT_FILE" "$MODEL_ROUNDS" 3 &
 PIDS+=($!)
 wait_port "$MODEL_PORT_FILE"
 MODEL_URL="http://127.0.0.1:$(cat "$MODEL_PORT_FILE")"
 say "stubs     model $MODEL_URL, judge backends allocated loopback-only"
+pass_arm
 
 # The managed config is the #224 contract: paths in env, behaviour in the file. `base_url` and
 # `mode` survive jack's own rewrite (crates/jack-dynmem/src/judge_child.rs:140-171 only touches
@@ -275,6 +326,7 @@ JSON
 }
 
 # --- 3. one session, run exactly as a user would --------------------------------------------
+start_arm 3
 run_turn() {
     # $1 = judge backend URL, $2 = judge child path, $3 = stdout file
     local judge_url=$1 child=$2 out=$3 managed="$SB/managed.json"
@@ -307,8 +359,10 @@ if ! run_turn "$JUDGE_URL" "$PREFIX/bin/jack-hunch" "$SB/turn.json"; then
     die "the shipped jack turn FAILED (its stderr is above)"
 fi
 TRANSCRIPT="$(cat "$SB/turn.json")"
+pass_arm
 
 # --- 4. SAGE: observed IN the transcript ----------------------------------------------------
+start_arm 4
 case "$TRANSCRIPT" in
     *sage_turn*) ;;
     *) die "SAGE: the turn never advertised/dispatched the sage_turn tool" ;;
@@ -334,8 +388,10 @@ case "$RECALL" in
     *) die "SAGE: --sage-recall answered with neither records nor the explicit no-match line" ;;
 esac
 say "sage      --sage-recall answered (records or the explicit no-match line)"
+pass_arm
 
 # --- 5. JUDGE: asserted at the stub, plus the negative control that makes it discriminating ---
+start_arm 5
 judge_answered() { grep -q '^JUDGED ' "$1" 2>/dev/null; }
 
 deadline=$((SECONDS + 60))
@@ -361,11 +417,14 @@ else
         die "judge: NEGATIVE CONTROL FAILED — a turn with no judge child still reached the backend"
     say "judge     negative control: no child, turn refused/failed, no verdict"
 fi
+pass_arm
 
 # --- 6. DEFAULTS: the INSTALL's own judge wiring, every judge knob unset (#272 gap) ------------
-# Arms 1-2 above prove the pieces COMPOSE under env the product does not ship. This arm is the gate
+start_arm 6
+# Sections 3-5 prove the pieces COMPOSE under env the product does not ship. This one is the gate
 # about the INSTALL: no `JACK_JUDGE_*` / `HUNCH_MODE` at all. The judge's backend endpoint is USER
 # config, so it lives in the managed config FILE the installer must provide — never in the env.
+# The 8791 guardrail is NOT here: it is host state, so it fires in the preflight before section 1.
 INSTALLED_MANAGED="$PREFIX/etc/jack/judge-managed.json"
 
 # The installer's half of the wiring (#272, jack-tools' contract): install.sh writes this file. If
@@ -376,14 +435,6 @@ if [ ! -f "$INSTALLED_MANAGED" ]; then
 fi
 if [ ! -x "$PREFIX/bin/jack-hunch" ]; then
     die "defaults: no executable child at $PREFIX/bin/jack-hunch. Break: link 1 (no default judge child in the prefix)"
-fi
-
-# Guardrail (non-negotiable): with no judge env the compiled default is Http to
-# DEFAULT_JUDGE_URL. If anything is already LISTENING on that port, a fall-through to Http would
-# fire at a service we do not own — refuse instead of guessing. A CI runner has nothing there, so
-# the arm still runs where it has to.
-if port_is_listening 8791; then
-    die "defaults: REFUSED to run the no-env arm — something is LISTENING on 127.0.0.1:8791, and a fall-through to the Http default would fire at it. Run this arm in CI (clean runner)." 3
 fi
 
 # User config only: the backend endpoint and the child's calibration mode, in the FILE (the #224
@@ -419,5 +470,7 @@ done
 judge_answered "$SB/judge-defaults.log" ||
     die "defaults: no JUDGED line at the stub with every judge knob unset. The two installed files ARE present ($PREFIX/bin/jack-hunch and $INSTALLED_MANAGED), so the install-only links are not the break — the break is inside jack's default resolution: with no env it either did not resolve <exe_dir>/jack-hunch + <exe_dir>/../etc/jack/judge-managed.json, or the mode fell through to Http and dialled 127.0.0.1:8791 (fail-open, silent). That is #272's remaining gap, RED by design — not a flake, and not fixable from this script's env"
 say "defaults  the install's own defaults REACHED and ANSWERED at the judge backend (no JACK_JUDGE_* env)"
+pass_arm
 
 say "PASS: session smoke green — the shipped jack drove the bundled SAGE node and the bundled judge answered, from the artifact alone, and its own installed defaults reached the judge with no judge env"
+tok PASS

@@ -270,6 +270,19 @@ exec python3 "$DIR/../lib/jack/hunch.pyz" "$@"
 SHIM
     chmod 0755 "$DESTDIR/jack-hunch" || die "failed to make $DESTDIR/jack-hunch executable"
     say "$PROG install: installed the bundled Hunch judge (hunch.pyz) to $LIBDIR/hunch.pyz"
+
+    # The managed config is the OTHER half of the install-time wiring (#272 / #224). A path in
+    # the environment is not a file in the prefix: jack adopts `<exe_dir>/jack-hunch` +
+    # `<exe_dir>/../etc/jack/judge-managed.json` only when BOTH exist, and only when no
+    # JACK_JUDGE_* path was exported. Behaviour (model, ref) stays jack's to fill at spawn —
+    # install writes `{}` and never invents a model. An existing file is the user's: keep it.
+    ETCDIR="$PREFIX/etc/jack"
+    mkdir -p "$ETCDIR" || die "cannot create $ETCDIR"
+    if [ ! -e "$ETCDIR/judge-managed.json" ]; then
+        printf '{}\n' >"$ETCDIR/judge-managed.json" ||
+            die "failed to write $ETCDIR/judge-managed.json"
+        say "$PROG install: wrote the judge managed config to $ETCDIR/judge-managed.json"
+    fi
 fi
 
 # --- 2d. the SHIPPED bundle checks (#269 A1 / #272) ------------------------------------

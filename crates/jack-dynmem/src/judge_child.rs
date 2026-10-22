@@ -94,10 +94,41 @@ pub struct JudgeProvision {
 }
 
 impl JudgeProvision {
-    /// Resolve the provision paths from the process environment. Only **paths** are read.
+    /// Resolve the provision paths from the process environment, then fill whatever the environment
+    /// did not name from the install layout ([`Self::with_exe_defaults`]). An explicit path always
+    /// wins, so an embedding host can still point jack at its own child.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_getter(jack_config::env_first_set)
+        let provision = Self::from_getter(jack_config::env_first_set);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        match exe_dir {
+            Some(dir) => provision.with_exe_defaults(&dir),
+            None => provision,
+        }
+    }
+
+    /// Fill the paths the environment left unset from the layout an install puts beside the binary
+    /// (#272): the child at `<exe_dir>/jack-hunch`, the managed config at
+    /// `<exe_dir>/../etc/jack/judge-managed.json`. A candidate is adopted only when it **exists**,
+    /// so a tree with no bundled judge keeps the HTTP default instead of naming a phantom child;
+    /// and a path the environment DID name is never replaced.
+    #[must_use]
+    pub fn with_exe_defaults(mut self, exe_dir: &Path) -> Self {
+        if self.child.is_none() {
+            let candidate = exe_dir.join("jack-hunch");
+            if candidate.is_file() {
+                self.child = Some(candidate);
+            }
+        }
+        if self.managed_config.is_none() {
+            let candidate = exe_dir.join("../etc/jack/judge-managed.json");
+            if candidate.is_file() {
+                self.managed_config = Some(candidate);
+            }
+        }
+        self
     }
 
     /// Resolve the provision paths through a caller-supplied key getter — the pure, testable core
@@ -116,11 +147,14 @@ impl JudgeProvision {
         }
     }
 
-    /// Whether the two paths the child needs to launch are present. A half-provisioned pair is
-    /// treated as absent, so the library transport stays fail-open.
+    /// Whether the two paths the child needs to launch are present **on disk**. A half-provisioned
+    /// or dangling pair is treated as absent, so the library transport stays fail-open instead of
+    /// dying inside a spawn on a path that was named but never installed (#272: a path in the
+    /// environment is not a file in the prefix).
     #[must_use]
     pub fn is_available(&self) -> bool {
-        self.child.is_some() && self.managed_config.is_some()
+        let present = |path: &Option<PathBuf>| path.as_ref().is_some_and(|path| path.is_file());
+        present(&self.child) && present(&self.managed_config)
     }
 }
 
@@ -429,12 +463,73 @@ done"#
         }
     }
 
+    /// #272: the install layout is `<prefix>/bin/jack-hunch` + `<prefix>/etc/jack/
+    /// judge-managed.json`, beside the running binary. The defaults are adopted ONLY when the files
+    /// exist — a tree with no bundled judge must keep the HTTP path rather than name a phantom.
+    #[test]
+    fn exe_relative_defaults_are_adopted_only_when_the_files_exist() {
+        let dir = temp_dir("exe-defaults");
+        let bin = dir.join("bin");
+        let etc = dir.join("etc/jack");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&etc).unwrap();
+
+        let bare = JudgeProvision::default().with_exe_defaults(&bin);
+        assert_eq!(
+            bare,
+            JudgeProvision::default(),
+            "nothing installed ⇒ nothing named"
+        );
+        assert!(!bare.is_available());
+
+        std::fs::write(bin.join("jack-hunch"), "#!/bin/sh\n").unwrap();
+        std::fs::write(etc.join("judge-managed.json"), "{}\n").unwrap();
+        let installed = JudgeProvision::default().with_exe_defaults(&bin);
+        assert_eq!(installed.child, Some(bin.join("jack-hunch")));
+        let managed = installed
+            .managed_config
+            .clone()
+            .expect("managed config adopted");
+        assert!(managed.is_file(), "resolves through `..` to the etc path");
+        assert!(installed.is_available());
+    }
+
+    #[test]
+    fn an_explicit_path_wins_and_a_named_but_absent_path_is_not_available() {
+        let dir = temp_dir("explicit-wins");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("jack-hunch"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin.join("other-hunch"), "#!/bin/sh\n").unwrap();
+        let explicit = JudgeProvision {
+            child: Some(bin.join("other-hunch")),
+            ..JudgeProvision::default()
+        }
+        .with_exe_defaults(&bin);
+        assert_eq!(
+            explicit.child,
+            Some(bin.join("other-hunch")),
+            "a path the environment named is never replaced by a default"
+        );
+
+        let dangling = JudgeProvision {
+            child: Some(bin.join("absent-jack-hunch")),
+            managed_config: Some(bin.join("absent.json")),
+            manifest: None,
+        };
+        assert!(
+            !dangling.is_available(),
+            "a path string is not a file in the prefix"
+        );
+    }
+
     fn cfg() -> JudgeConfig {
         JudgeConfig {
             url: DEFAULT_JUDGE_URL.to_string(),
             model: Some("session-main".to_string()),
             api_key: None,
             mode: JudgeMode::Library,
+            mode_explicit: true,
         }
     }
 

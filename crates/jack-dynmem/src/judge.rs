@@ -157,6 +157,12 @@ pub struct JudgeConfig {
     pub api_key: Option<String>,
     /// How the judge is reached ([`JUDGE_MODE_KEYS`], #224); defaults to [`JudgeMode::Http`].
     pub mode: JudgeMode,
+    /// Whether [`JudgeConfig::mode`] was **named** by the environment. When it was not, the
+    /// transport may still select [`JudgeMode::Library`] if an installed child is present (#272):
+    /// an install that ships `bin/jack-hunch` + `etc/jack/judge-managed.json` must use it without
+    /// asking the user to export a knob. An explicit value always wins, including an explicit
+    /// `http`.
+    pub mode_explicit: bool,
 }
 
 /// Resolve the judge config through a caller-supplied key getter — the pure, testable core of
@@ -170,14 +176,15 @@ pub fn judge_config_with(get: impl Fn(&[&str]) -> Option<String>) -> JudgeConfig
         .unwrap_or_else(|| DEFAULT_JUDGE_URL.to_string());
     let model = get(JUDGE_MODEL_KEYS).filter(|m| !m.is_empty());
     let api_key = get(JUDGE_API_KEY_KEYS).filter(|k| !k.is_empty());
-    let mode = get(JUDGE_MODE_KEYS)
-        .map(|m| parse_judge_mode(&m))
-        .unwrap_or_default();
+    let mode_env = get(JUDGE_MODE_KEYS);
+    let mode_explicit = mode_env.is_some();
+    let mode = mode_env.map(|m| parse_judge_mode(&m)).unwrap_or_default();
     JudgeConfig {
         url,
         model,
         api_key,
         mode,
+        mode_explicit,
     }
 }
 
@@ -426,6 +433,7 @@ mod tests {
             model: None,
             api_key: None,
             mode: JudgeMode::Http,
+            mode_explicit: true,
         };
         let empty = BTreeMap::new();
         assert_eq!(
@@ -442,6 +450,7 @@ mod tests {
             model: None,
             api_key: None,
             mode: JudgeMode::Http,
+            mode_explicit: true,
         };
         assert_eq!(
             judge_yes_no(&json!({}), &checks(), &cfg, None, 1000).await,
