@@ -41,16 +41,23 @@
 //!
 //! `detach_on_exit` only runs when `run` RETURNS, which a terminating signal does not let it do —
 //! so a `timeout`, a killed tmux pane, or a closed tab (which deliver `SIGTERM`/`SIGHUP`) left the
-//! node running. Two independent mechanisms now cover it:
+//! node running. [`install_shutdown_teardown`] arms `SIGTERM`/`SIGHUP`/`SIGINT`: an
+//! async-signal-safe handler RECORDS the signal and a watcher thread runs the SAME
+//! [`detach_on_exit`] a clean exit runs, then re-raises so the exit status still reflects the
+//! signal.
 //!
-//! - [`install_shutdown_teardown`] arms `SIGTERM`/`SIGHUP`/`SIGINT`: an async-signal-safe handler
-//!   RECORDS the signal and a watcher thread runs the SAME [`detach_on_exit`] a clean exit runs,
-//!   then re-raises so the exit status still reflects the signal.
-//! - [`arm_parent_death_signal`] sets `PR_SET_PDEATHSIG` on the child, so the node dies when Jack
-//!   does even if NO handler runs (a `SIGKILL`, the OOM killer).
+//! **The node outlives ANY single attacher — including the one that started it (#260).** The
+//! lifetime is owned by the attacher SET, not by one process: a later session joins the same brain
+//! and keeps using it after the session that spawned it exits. A `PR_SET_PDEATHSIG` backstop used
+//! to sit here; the kernel delivers that signal when the parent *thread* terminates for **any**
+//! reason, a clean exit included, so it killed the node under a live second attacher and
+//! contradicted this lease. It is deliberately NOT used. The residual case it covered — a Jack
+//! killed with **no** handler (`SIGKILL`, the OOM killer) — is #218's documented path: its claim
+//! ages out ([`live_attachers`]) and the node is stopped by the next attacher's exit or by
+//! [`stop`] (`jack sage stop`). A START that never becomes ready does not rely on any of this:
+//! [`spawn_and_wait`] kills and reaps that child before retrying.
 
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -188,6 +195,11 @@ const LOCK_STALE: Duration = Duration::from_secs(120);
 /// whether it owns a claim to drop. Cleared by [`detach_on_exit`] so a double call is a no-op.
 static ATTACHED: AtomicBool = AtomicBool::new(false);
 
+/// Whether this process ATTACHED to a node that was already running, rather than starting one.
+/// A later session reads this once to say, on one line, that it joined the existing brain
+/// (#260 §3); a starter stays silent so the first-run output is unchanged.
+static ATTACHED_EXISTING: AtomicBool = AtomicBool::new(false);
+
 /// The `sage-gui` child THIS process spawned, if it is the one that **started** the node. Holding
 /// it lets the starter `kill` + `wait` (reap) instead of reparenting on exit (#218 item 3). A
 /// process that only *attached* has no child and stops the node by pid signal.
@@ -226,8 +238,10 @@ pub(crate) extern "C" fn record_fatal_signal(sig: libc::c_int) {
 /// **no** cleanup at all: [`detach_on_exit`] never fired, so the node Jack started kept running (15
 /// such orphans were the load-39 cause). Here the handler only RECORDS the signal and a watcher
 /// thread then calls [`detach_on_exit`] and RE-RAISES with the default disposition, so the exit
-/// status still reflects the signal — just after the node is down. The backstop for a jack that runs
-/// no handler at all (a `SIGKILL`) is [`arm_parent_death_signal`] on the child.
+/// status still reflects the signal — just after the node is down. A jack that runs no handler at
+/// all (a `SIGKILL`) deliberately leaves its claim behind instead: [`live_attachers`] ages it out
+/// and the node is stopped by the next attacher's exit or by [`stop`] (#218). The node must NOT die
+/// with one attacher — a later session of the same identity may still be using it (#260).
 pub(crate) fn install_shutdown_teardown() {
     if SHUTDOWN_ARMED.swap(true, Ordering::SeqCst) {
         return;
@@ -464,7 +478,9 @@ pub(crate) fn ensure() -> Result<String, String> {
     // Serialise the whole attach-or-start against concurrent attachers and a possible teardown.
     let lock = home.join("start.lock");
     let _held = acquire_lock(&lock)?;
-    if !node_is_jacks(&home) {
+    // Retain WHICH path this was: the session announces an attach, never a start (#260 §3).
+    let already_running = node_is_jacks(&home);
+    if !already_running {
         if addr_answers(&home) {
             return Err(format!(
                 "a SAGE node is listening on {} but it is not Jack's (no live node sentinel at {}); \
@@ -477,7 +493,14 @@ pub(crate) fn ensure() -> Result<String, String> {
     }
     register_attacher(&home)?;
     ATTACHED.store(true, Ordering::SeqCst);
+    ATTACHED_EXISTING.store(already_running, Ordering::SeqCst);
     Ok(node_url(&home))
+}
+
+/// Did this process attach to an already-running node (rather than start one)? Read by the session
+/// to print the one-line join notice (#260 §3).
+pub(crate) fn attached_existing() -> bool {
+    ATTACHED_EXISTING.load(Ordering::SeqCst)
 }
 
 /// Record THIS process as an attacher of Jack's node, pruning claims whose process has exited
@@ -819,43 +842,11 @@ fn spawn_command(bin: &Path, home: &Path, ports: NodePorts) -> Command {
             format!("tcp://127.0.0.1:{}", ports.cmt_p2p),
         )
         .env("SAGE_NO_BROWSER", "1");
-    arm_parent_death_signal(&mut cmd);
+    // No `PR_SET_PDEATHSIG` here (#260): the node's lifetime is the attacher LEASE (#218), so a
+    // clean exit of the session that spawned it must not take the node down under the others. A
+    // start that fails readiness is still killed and reaped by `spawn_and_wait` before the next
+    // attempt, so this signal is not what prevents an orphaned failed start.
     cmd
-}
-
-/// #239: make the node die with Jack even when Jack dies running NO hook.
-///
-/// `PR_SET_PDEATHSIG` asks the kernel to deliver `SIGTERM` to the child when its parent *thread*
-/// dies — the backstop for a jack that is `SIGKILL`ed (or otherwise killed without a handler, e.g.
-/// the OOM killer). It must be set in the CHILD, after `fork` and before `exec`, which is what
-/// [`Command::pre_exec`] is for; only async-signal-safe calls may run there, so this closure
-/// allocates nothing.
-///
-/// The `getppid` check closes the fork/exec race: if Jack already died in the window between `fork`
-/// and `prctl`, the death signal would never be delivered and the child would orphan — so it exits
-/// instead.
-fn arm_parent_death_signal(cmd: &mut Command) {
-    let parent = std::process::id();
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::prctl(
-                libc::PR_SET_PDEATHSIG,
-                libc::SIGTERM as libc::c_ulong,
-                0,
-                0,
-                0,
-            ) != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent as libc::pid_t {
-                return Err(std::io::Error::other(
-                    "Jack exited before its node armed the parent-death signal",
-                ));
-            }
-            Ok(())
-        });
-    }
 }
 
 /// Spawn `sage-gui serve` on `ports`, record the ownership sentinel, and wait for readiness. On a

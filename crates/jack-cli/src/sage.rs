@@ -364,6 +364,7 @@ impl SageSurface {
                         // process only; no global config is written.
                         std::env::set_var("JACK_SAGE_URL", &url);
                         Self::ensure_key();
+                        Self::announce_join();
                         match HttpSageTransport::from_env()? {
                             Some(live) => CliTransport::new(TransportMode::Live(live)),
                             None => CliTransport::new(TransportMode::Staging(
@@ -380,6 +381,22 @@ impl SageSurface {
             }
         };
         Ok(Self::wrap(transport))
+    }
+
+    /// #260 §3: when this session ATTACHED to a brain another Jack session already started, say so
+    /// once, on one line, naming the agent id the board will record. The operator ruling is ONE key
+    /// per user (#238), so "a later agent" is a later session of the same identity — there is no
+    /// second key and nothing to copy. A starter stays silent; the first-run output is unchanged.
+    fn announce_join() {
+        if !crate::sage_node::attached_existing() {
+            return;
+        }
+        static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+        ANNOUNCED.call_once(|| {
+            if let Some(line) = join_line() {
+                eprintln!("{line}");
+            }
+        });
     }
 
     /// Make sure a readable agent key is available to the wire: if `SAGE_AGENT_KEY` is unset or
@@ -713,6 +730,22 @@ async fn board_step(set: &ToolSet, tool: &str, input: Value) -> Value {
             json!({ "tool": tool, "status": "denied", "content": reason, "data": Value::Null })
         }
     }
+}
+
+/// The one-line join notice: the 12-hex prefix of the agent id the shared key derives (#260 §3).
+/// `None` when no readable 32-byte key is available — the wire reports a missing identity loudly on
+/// its own, so this notice never invents one.
+fn join_line() -> Option<String> {
+    let key = std::env::var("SAGE_AGENT_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())?;
+    let seed = std::fs::read(std::path::PathBuf::from(key.trim())).ok()?;
+    let id = jack_sage::SageSigner::from_seed(&seed)
+        .ok()?
+        .agent_id()
+        .to_string();
+    let prefix = id.get(..12).unwrap_or(&id);
+    Some(format!("SAGE: joined the running brain as agent {prefix}…"))
 }
 
 /// A loud startup notice when SAGE cannot reach its node (#185/#147): an absent brain is announced
