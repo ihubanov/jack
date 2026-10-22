@@ -194,12 +194,17 @@ pass_arm
 
 # --- 2. loopback stubs: the model wire and the judge's OpenAI backend ------------------------
 start_arm 2
-# Model stub: a turn's FIRST request asks for `sage_turn`; its follow-up answers text after a pause.
+# Model stub, three model steps per turn: (1) ask for `sage_turn` — the kanban WRITE route the
+# shipped product refuses BY DESIGN (#185, crates/jack-sage/src/wire.rs:1053-1062), so arm 4
+# asserts that refusal instead of hiding it; (2) ask for `sage_backlog` — the board READ route the
+# same comment names as shipped, so arm 4 also proves a real tool step through the bundled node;
+# (3) answer text after a pause.
 cat > "$STUBS/model_stub.py" <<'PY'
 import json, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port_file, rounds_file, pause = sys.argv[1], sys.argv[2], float(sys.argv[3])
+tool_file = sys.argv[4]
 rounds = 0
 
 def tool_turn():
@@ -212,6 +217,22 @@ def tool_turn():
         ("content_block_delta", {"type": "content_block_delta", "index": 0,
             "delta": {"type": "input_json_delta",
                       "partial_json": json.dumps({"topic": "bundle session smoke"})}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join("event: %s\ndata: %s\n\n" % (n, json.dumps(d)) for n, d in events)
+
+def backlog_turn():
+    events = [
+        ("message_start", {"type": "message_start", "message": {"id": "msg-3", "type": "message",
+            "role": "assistant", "content": [], "model": "smoke-model", "stop_reason": None,
+            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_backlog", "name": "sage_backlog", "input": {}}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": json.dumps({"limit": 5})}}),
         ("content_block_stop", {"type": "content_block_stop", "index": 0}),
         ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
             "usage": {"input_tokens": 1, "output_tokens": 1}}),
@@ -244,9 +265,11 @@ class Handler(BaseHTTPRequestHandler):
         rounds += 1
         with open(rounds_file, "a", encoding="utf-8") as fh:
             fh.write("ROUND %d\n" % rounds)
-        # Stateless per REQUEST, not per server, so every arm gets the same first round. A follow-up
-        # request already carries the assistant's tool_use turn; a turn's first request has only
-        # user messages.
+        # Stateless per REQUEST, not per server. A turn's first request asks for the tool the
+        # CALLER selected in tool_file — arm 3 asks for `sage_turn` (the write route the product
+        # refuses by design), arm 4 for `sage_backlog` (the read route that ships) — and its
+        # follow-up answers text. One single-step turn per arm, so no arm depends on a multi-step
+        # sequence and the stub shape stays the same as before.
         try:
             msgs = json.loads(body or b"{}").get("messages") or []
         except ValueError:
@@ -256,7 +279,11 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(pause)
             payload = text_turn()
         else:
-            payload = tool_turn()
+            try:
+                want = open(tool_file, encoding="utf-8").read().strip()
+            except OSError:
+                want = "sage_turn"
+            payload = backlog_turn() if want == "sage_backlog" else tool_turn()
         raw = payload.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -265,13 +292,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
         self.wfile.flush()
-
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-server.daemon_threads = True
-with open(port_file, "w", encoding="utf-8") as fh:
-    fh.write(str(server.server_address[1]))
-server.serve_forever()
-PY
+        # Same two-point rule as the judge stub (#109): ROUND alone is "received", ROUND+SENT is
+        # "answered". A request that got ROUND but no SENT died inside the stub, which is a
+        # different break from one that got both and still failed on the client side.
+        with open(rounds_file, "a", encoding="utf-8") as fh:
+            fh.write("SENT %d\n" % len(raw))
+        # CALLER selected in tool_file — arm 3 asks for `sage_turn` (the write route the product
 
 # Judge backend stub: OpenAI-compatible. Only a constrained Y/N call counts as an ANSWER (hunch's
 # mode="auto" probe is unconstrained and gets a 400, exactly as ops/hunch-child-contract-test.py).
@@ -284,6 +310,11 @@ port_file, log_file, yes = sys.argv[1], sys.argv[2], float(sys.argv[3])
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *_a): pass
+    def _log(self, line):
+        # Two log points, not one (#109): a receipt alone cannot separate "the stub swallowed it"
+        # from "the stub answered and the client discarded it" — identical logs, opposite verdicts.
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
     def _send(self, code, body):
         raw = json.dumps(body).encode()
         self.send_response(code)
@@ -291,8 +322,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+        self.wfile.flush()
+        self._log("SENT %d %d" % (code, len(raw)))
     def do_POST(self):  # noqa: N802
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        length = int(self.headers.get("Content-Length") or 0)
+        self._log("RECV %s %d" % (self.path, length))
+        body = json.loads(self.rfile.read(length) or b"{}")
         if self.path != "/v1/chat/completions":
             self._send(404, {"error": self.path}); return
         if (body.get("structured_outputs") or {}).get("choice") != ["Y", "N"]:
@@ -319,6 +354,10 @@ PY
 MODEL_PORT_FILE="$SB/model.port"
 JUDGE_PORT_FILE="$SB/judge.port"
 MODEL_ROUNDS="$SB/model.rounds"
+# Which tool the NEXT turn asks for. Written by the arm before it runs the turn (arm 3:
+# `sage_turn`, the write route refused by design; arm 4: `sage_backlog`, the read route that
+# ships), so a single-step stub serves both without a multi-step sequence.
+MODEL_TOOL_FILE="$SB/model.tool"
 # Sets JUDGE_STUB_URL in the CALLER's shell; it must NOT echo its URL. Called as
 # `$(judge_stub …)` the backgrounded stub inherits the substitution's stdout and holds it open for
 # its whole lifetime, so the substitution never sees EOF, the URL is never assigned, and `jack` is
@@ -347,7 +386,8 @@ wait_port() {
 }
 
 rm -f "$MODEL_PORT_FILE" "$MODEL_ROUNDS"
-python3 "$STUBS/model_stub.py" "$MODEL_PORT_FILE" "$MODEL_ROUNDS" 3 </dev/null >/dev/null &
+printf 'sage_turn\n' >"$MODEL_TOOL_FILE"
+python3 "$STUBS/model_stub.py" "$MODEL_PORT_FILE" "$MODEL_ROUNDS" 3 "$MODEL_TOOL_FILE" </dev/null >/dev/null &
 PIDS+=($!)
 wait_port "$MODEL_PORT_FILE"
 MODEL_URL="http://127.0.0.1:$(cat "$MODEL_PORT_FILE")"
@@ -361,6 +401,58 @@ write_managed() {
     cat > "$1" <<JSON
 {"model": "smoke-model", "ref": "smoke", "mode": "one_token", "base_url": "$2"}
 JSON
+}
+
+# #109: on ANY turn failure, the trace must carry enough to decide product-vs-harness. The sandbox
+# is reclaimed after the job, so every fact is printed HERE rather than left on the runner.
+#   $1 label  $2 rc  $3 elapsed-seconds  $4 stub URL  $5 stub log
+# The turn itself runs under `env -i`, so the proxy vars that could otherwise route loopback are
+# the SCRIPT's; both are printed, and NO_PROXY coverage of 127.0.0.1 is stated explicitly because
+# the recorded failure class (`.artifact-gate`) is a proxied call that DNS-fails and exits 0.
+turn_diag() {
+    local label=$1 rc=$2 elapsed=$3 url=$4 log=$5 port=${4##*:}
+    {
+        printf 'diag %s: rc=%s elapsed=%ss stub=%s\n' "$label" "$rc" "$elapsed" "$url"
+        local penv; penv="$(env | grep -i 'proxy' | tr '\n' ' ' || true)"
+        printf 'diag %s: proxy env: %s\n' "$label" "${penv:-(none)}"
+        case "${NO_PROXY:-${no_proxy:-}}" in
+            "") printf 'diag %s: NO_PROXY unset — nothing excludes loopback\n' "$label" ;;
+            *127.0.0.1*|*localhost*) printf 'diag %s: NO_PROXY covers loopback: yes\n' "$label" ;;
+            *) printf 'diag %s: NO_PROXY covers loopback: NO\n' "$label" ;;
+        esac
+        if [ -s "$log" ]; then
+            printf 'diag %s: stub log (%s lines):\n' "$label" "$(grep -c . "$log")"
+            sed 's/^/  /' "$log"
+        else
+            printf 'diag %s: stub log EMPTY — no request reached the stub at all\n' "$label"
+        fi
+        printf 'diag %s: listener on :%s: ' "$label" "$port"
+        if port_is_listening "$port"; then printf 'LISTENING\n'; else printf 'NOT LISTENING\n'; fi
+        printf 'diag %s: direct curl: ' "$label"
+        curl -sS -m 3 -o /dev/null -w 'http_code=%{http_code} connect=%{time_connect}s\n' "$url/v1/chat/completions" 2>&1 ||
+            printf 'curl failed\n'
+    } >&2
+}
+
+# The transcript is the only place a tool ERROR is visible; `die` used to discard it, which made
+# CI-red vs local-green undecidable from the job (spec's read of arm 4).
+transcript_errors() {
+    python3 - "$1" <<'PY' 2>/dev/null || printf '  transcript unreadable: %s\n' "$1"
+import json, sys
+try:
+    doc = json.load(open(sys.argv[1]))
+except Exception as exc:  # noqa: BLE001 - any unreadable transcript is a datum
+    print("  transcript unreadable: %s" % exc)
+    raise SystemExit(0)
+for msg in doc.get("messages", []):
+    for part in msg.get("content", []):
+        res = part.get("ToolResult")
+        if res and res.get("is_error"):
+            print("  tool error (%s): %s" % (res.get("tool_use_id"), str(res.get("content"))[:500]))
+        use = part.get("ToolUse")
+        if use:
+            print("  tool call: %s" % use.get("name"))
+PY
 }
 
 # --- 3. one session, run exactly as a user would --------------------------------------------
@@ -408,9 +500,12 @@ judge_stub "$SB/judge-positive.log"; JUDGE_URL=$JUDGE_STUB_URL
     refuse "the judge stub published no URL — the harness could not stand its backend up, so this turn asserts nothing"
 
 say "session   one jack turn through the shipped binary"
+t3=$SECONDS
 run_turn "$JUDGE_URL" "$PREFIX/bin/jack-hunch" "$SB/turn.json"; rc=$?
 if [ "$rc" -ne 0 ]; then
     sed 's/^/  /' "$SB/turn.json.err" >&2 || true
+    transcript_errors "$SB/turn.json"
+    turn_diag 3 "$rc" "$((SECONDS - t3))" "$JUDGE_URL" "$SB/judge-positive.log"
     # The stubs' own logs are the liveness witness: an EMPTY model round log means the turn never
     # reached its wire, which is a different break from a request that was sent and failed. Say
     # EMPTY explicitly so "no request" and "no file" cannot read as the same thing.
@@ -426,20 +521,61 @@ if [ "$rc" -ne 0 ]; then
     fi
     die "the shipped jack turn FAILED (its stderr is above)"
 fi
+# Kept for arm 4: this transcript is the write-route witness (the stub asked for `sage_turn`).
 TRANSCRIPT="$(cat "$SB/turn.json")"
 pass_arm
 
-# --- 4. SAGE: observed IN the transcript ----------------------------------------------------
+# --- 4. SAGE: the shipped surface, asserted at the integration seam -------------------------
 start_arm 4
+# Arm 3's transcript is the write-route witness; arm 4 runs its OWN turn for the read route.
+# The kanban WRITE routes (sage_task/sage_reflect/sage_turn) are refused BY DESIGN — a loud
+# Transport error, never a silent success (#185, crates/jack-sage/src/wire.rs:1053-1062, with the
+# contract pinned by the test at :1152-1165) — so this arm must not demand a completed sage_turn:
+# that line is impossible on a correct product. What it asserts, in the directions that can differ:
+#   * the shipped binary REFUSED sage_turn verbatim. That does not test the node — the refusal is a
+#     local `match` on the tool name (:1057) and returns before any contact. It pins the SHIPPED
+#     BINARY: a bundle whose jack attempts a write route or silently no-ops reds here.
+#   * a turn that asks for the board READ (`sage_backlog`, the one kanban route that ships) is
+#     dispatched and is NOT answered with `SAGE transport error`. Success-vs-transport-error is the
+#     predicate on purpose, not "non-empty": a healthy node with an empty board returns an empty
+#     backlog, and a payload-shape assertion would red on a good install.
+# The `say` below is PROSE: it is emitted on every run and cannot fail; the contract that can fail
+# is wire.rs:1152-1165 plus the clauses below.
+say "sage      declared divergence: sage_turn write route: NOT AVAILABLE BY DESIGN (#185)"
 case "$TRANSCRIPT" in
-    *sage_turn*) ;;
-    *) die "SAGE: the turn never advertised/dispatched the sage_turn tool" ;;
+    *"write RPC"*) ;;
+    *) die "SAGE: the shipped jack did not refuse sage_turn by design (no 'write RPC' in the transcript)" ;;
 esac
 case "$TRANSCRIPT" in
-    *"SAGE turn recorded for topic: bundle session smoke"*) ;;
-    *) die "SAGE: the shipped jack did not complete a SAGE turn through the bundled node" ;;
+    *"SAGE turn recorded for topic:"*)
+        die "SAGE: the transcript claims a completed sage_turn, which the shipped product cannot produce" ;;
 esac
-say "sage      the shipped jack completed a sage_turn against the bundled node"
+
+printf 'sage_backlog\n' >"$MODEL_TOOL_FILE"
+t4=$SECONDS
+run_turn "$JUDGE_URL" "$PREFIX/bin/jack-hunch" "$SB/turn-read.json"; read_rc=$?
+if [ "$read_rc" -ne 0 ]; then
+    sed 's/^/  /' "$SB/turn-read.json.err" >&2 || true
+    transcript_errors "$SB/turn-read.json"
+    turn_diag 4 "$read_rc" "$((SECONDS - t4))" "$JUDGE_URL" "$SB/judge-positive.log"
+    if [ "$read_rc" -eq 124 ]; then
+        die "SAGE: the board-read turn did not return within ${TURN_BOUND}s (timeout; stderr above)"
+    fi
+    if [ "$read_rc" -ge 128 ]; then
+        refuse "SAGE: the board-read turn was killed by signal $((read_rc - 128)) — external teardown, no verdict"
+    fi
+    die "SAGE: the board-read turn FAILED (its stderr is above)"
+fi
+READ_TRANSCRIPT="$(cat "$SB/turn-read.json")"
+case "$READ_TRANSCRIPT" in
+    *sage_backlog*) ;;
+    *) die "SAGE: the turn never dispatched a sage_backlog read through the bundled node" ;;
+esac
+case "$READ_TRANSCRIPT" in
+    *"SAGE transport error"*)
+        die "SAGE: the bundled node did not answer the sage_backlog read (transport error in the tool result)" ;;
+esac
+say "sage      the bundled node answered the sage_backlog read (no transport error)"
 
 # The recall surface is separately observable (and needs no provider), so it is a second, cheaper
 # witness that the node itself answered rather than the tool form merely parsing.
@@ -483,17 +619,21 @@ judge_answered "$SB/judge-positive.log" ||
 judge_stub "$SB/judge-negative.log"; NEG_URL=$JUDGE_STUB_URL
 [ -n "$NEG_URL" ] ||
     refuse "the negative-control stub published no URL — the control cannot run here, so this arm asserts nothing"
-if run_turn "$NEG_URL" "$SB/absent/jack-hunch" "$SB/turn-negative.json" 2>/dev/null; then
+run_turn "$NEG_URL" "$SB/absent/jack-hunch" "$SB/turn-negative.json" 2>/dev/null; neg_rc=$?
+if [ "$neg_rc" -eq 0 ]; then
     sleep 2  # give a wrongly-provisioned child the same window the positive arm had
     if judge_answered "$SB/judge-negative.log"; then
         die "judge: NEGATIVE CONTROL FAILED — a turn with no judge child still reached the backend, so the positive assertion is not discriminating"
     fi
     say "judge     negative control: no child, no verdict — the positive assertion discriminates"
 else
-    # A failing turn without a judge is acceptable too, as long as no verdict was produced.
     judge_answered "$SB/judge-negative.log" &&
         die "judge: NEGATIVE CONTROL FAILED — a turn with no judge child still reached the backend"
-    say "judge     negative control: no child, turn refused/failed, no verdict"
+    # #104: a turn that FAILED for any other reason (a signal, a broken bundle, a missing tool)
+    # leaves the control untested. "No verdict" is only evidence if the turn RAN and the absent
+    # judge child was the only thing missing — and jack's judge is fail-open and SILENT, so there
+    # is no stderr to grep. An unrelated failure is INCONCLUSIVE, never a pass.
+    die "judge: NEGATIVE CONTROL INCONCLUSIVE — the turn exited $neg_rc without a verdict, so the absent judge child is not the proven cause; the control asserts nothing"
 fi
 pass_arm
 
@@ -539,9 +679,12 @@ defaults_turn() {
         >"$out" 2>"$out.err" )
 }
 say "defaults  no judge env at all; backend endpoint only in the installed managed config"
+t6=$SECONDS
 defaults_turn "$SB/turn-defaults.json"; rc=$?
 if [ "$rc" -ne 0 ]; then
     sed 's/^/  /' "$SB/turn-defaults.json.err" >&2 || true
+    transcript_errors "$SB/turn-defaults.json"
+    turn_diag 6 "$rc" "$((SECONDS - t6))" "$DEFAULT_URL" "$SB/judge-defaults.log"
     if [ "$rc" -eq 124 ]; then
         die "defaults: the shipped jack turn did not return within ${TURN_BOUND}s (timeout; stderr above)"
     fi
@@ -555,8 +698,24 @@ until judge_answered "$SB/judge-defaults.log"; do
     [ "$SECONDS" -lt "$deadline" ] || break
     sleep 0.5
 done
-judge_answered "$SB/judge-defaults.log" ||
-    die "defaults: no JUDGED line at the stub with every judge knob unset. The two installed files ARE present ($PREFIX/bin/jack-hunch and $INSTALLED_MANAGED), so the install-only links are not the break — the break is inside jack's default resolution: with no env it either did not resolve <exe_dir>/jack-hunch + <exe_dir>/../etc/jack/judge-managed.json, or the mode fell through to Http and dialled 127.0.0.1:8791 (fail-open, silent). That is #272's remaining gap, RED by design — not a flake, and not fixable from this script's env"
+# Acceptance has TWO halves (#272), and a red must say which one failed:
+#   file half  — the managed config, after the turn, names the SESSION's model;
+#   stub half  — at least one constrained Y/N call reached the stub.
+# "No JUDGED" alone cannot separate a model-less child from a resolve failure or an Http
+# fall-through, so both facts are read and named.
+file_model="$(python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("model") or "")
+except Exception: print("")' "$INSTALLED_MANAGED" 2>/dev/null || true)"
+if [ "$file_model" != "smoke-model" ]; then
+    transcript_errors "$SB/turn-defaults.json"
+    turn_diag 6 "$rc" "$((SECONDS - t6))" "$DEFAULT_URL" "$SB/judge-defaults.log"
+    die "defaults: file half RED — the managed config after the turn names model='${file_model:-<none>}', not the session's 'smoke-model' (stub JUDGED lines: $(grep -c '^JUDGED ' "$SB/judge-defaults.log" 2>/dev/null || echo 0)). The session model must fill an unset judge override on the spawn path (#272)"
+fi
+judge_answered "$SB/judge-defaults.log" || {
+    transcript_errors "$SB/turn-defaults.json"
+    turn_diag 6 "$rc" "$((SECONDS - t6))" "$DEFAULT_URL" "$SB/judge-defaults.log"
+    die "defaults: stub half RED — the file half PASSED (the managed config names the session's 'smoke-model') but no constrained Y/N call reached the stub in $((SECONDS - t6))s (turn rc=$rc). The install-only links are present and the file names a model, so the remaining fork is downstream of the model: child spawn, or the child's structured-output wiring. This arm's cells excluded exe-relative resolution and the Http fall-through; the diag above says whether a request arrived at all. Silent fail-open — #272's remaining gap"
+}
 say "defaults  the install's own defaults REACHED and ANSWERED at the judge backend (no JACK_JUDGE_* env)"
 pass_arm
 
