@@ -63,9 +63,10 @@ script — nothing wider.
 (771 B, blob `4e4070f1`), and `manifest.json` records `oracle_exited_on_ctrl_c: false` — the
 reference neither exited nor changed its grid, so the step is a no-op on both sides and a Jack
 whose Ctrl-C does nothing passes it for exactly the same reason. This baseline is therefore
-**not coverage for T-38's dialog semantics** (Ctrl-C resolving an open dialog); the discriminating step — Ctrl-C with a dialog open, asserting the process exits — is a
-new capture belonging to #133/T-38, not to this fixture set. Do not cite this gate as T-38
-coverage, and do not "fix" it by editing `ctrl-c.txt`.
+**not coverage for T-38's dialog semantics** (Ctrl-C resolving an open dialog); the discriminating
+step — Ctrl-C with a dialog open, asserting a specific recorded observable (dismiss / exit /
+no-op), with no preference among the three — is a new capture belonging to #133/T-38, not to this
+fixture set. Do not cite this gate as T-38 coverage, and do not "fix" it by editing `ctrl-c.txt`.
 
 ## Re-recording
 
