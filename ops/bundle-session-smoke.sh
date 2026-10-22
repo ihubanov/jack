@@ -649,7 +649,7 @@ INSTALLED_MANAGED="$PREFIX/etc/jack/judge-managed.json"
 # it is absent, the run must stop HERE — launching a turn whose default is Http to 8791 is exactly
 # what the guardrail forbids, and the missing file is already the named break.
 if [ ! -f "$INSTALLED_MANAGED" ]; then
-    die "defaults: the installed product ships no $INSTALLED_MANAGED — no install-time judge wiring, so an installed jack never learns its own judge child. Break: link 2 (no managed config resolved; install.sh must write '{}' there). #272's remaining gap, RED by design"
+    die "defaults: the installed product ships no $INSTALLED_MANAGED — no install-time judge wiring, so an installed jack never learns its own judge child. Break: link 2 (no managed config resolved). install.sh writes this file on main (#272 slice B), so absence here means the prefix came from an install that did not write it — a REGRESSION in the shipped install, or a stale prefix, never a known gap"
 fi
 if [ ! -x "$PREFIX/bin/jack-hunch" ]; then
     die "defaults: no executable child at $PREFIX/bin/jack-hunch. Break: link 1 (no default judge child in the prefix)"
@@ -691,6 +691,9 @@ if [ "$rc" -ne 0 ]; then
     if [ "$rc" -ge 128 ]; then
         refuse "defaults: the turn was killed by signal $((rc - 128)) — external teardown, no verdict"
     fi
+    # A plain non-zero is still a FAILED turn. Without this the arm could fall through to the poll
+    # and pass on a turn that wrote the model and logged JUDGED before dying — rc is a third half.
+    die "defaults: the shipped jack turn FAILED (rc=$rc; its stderr is above)"
 fi
 
 deadline=$((SECONDS + 60))
