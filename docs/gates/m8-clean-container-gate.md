@@ -103,11 +103,21 @@ provisional verdict must stop a ship — and **reporting** (`allow_failure: true
 **including MR pipelines**: the check is branch-independent, so blocking an MR on it is the wall this
 reduces. Its rule is **unfiltered** (no `changes:`), so it fires on every pipeline.
 
-The two `--check` jobs are **not** unfiltered: `.evidence-shared` narrows them to an 11-path
-`changes:` list — the evidence file, `ops/m8-evidence-generate.py`, the two gate scripts
+The two `--check` jobs are **not** unfiltered. `m8-evidence-drift` inherits `.evidence-shared`'s
+12-path `changes:` list — the evidence file, `ops/m8-evidence-generate.py`, the two gate scripts
 (`ops/m8_clean_container_gate.py`, `ops/m8-clean-container-gate.sh`), `install.sh`, `bootstrap.sh`,
-`ops/release.sh`, `Cargo.toml`, `Cargo.lock`, `crates/**/*`, and `.gitlab-ci.yml`. **This document is
-not in that list**, so a commit that edits only this file runs **no** evidence check.
+`ops/release.sh`, `Cargo.toml`, `Cargo.lock`, `licensing/**/*`, `crates/**/*`, and `.gitlab-ci.yml`.
+`m8-evidence-staleness` does **not** inherit it: it re-declares the list wholesale, because its
+`rules:` must also carry the tag case — so a path added to one copy and not the other silently stops
+firing that half of the check. **This document is in neither copy**, so on a pipeline whose filter
+narrows, a commit that edits only this file runs **no** evidence check.
+
+The filter narrows on **MR pipelines** and on **incremental pushes to an existing ref** (diff vs
+`before_sha`). On a **push that creates a new ref** there is no diff base, every listed path counts
+as changed, and both jobs run regardless of what the push touched. Measured at `cd6ee38e`: the MR
+pipeline `5889` created neither job, while the push pipeline `5888` — same sha, `before_sha`
+all-zero — created both, `m8-evidence-drift` (76303) and `m8-evidence-staleness` (76304). "This file
+runs no evidence check" is therefore a claim about a narrowing pipeline, not about every pipeline.
 
 
 ---
