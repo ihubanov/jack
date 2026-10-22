@@ -103,7 +103,7 @@ records what the help text states about each flag.
 | `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:540` |
 | `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:218`; choice check `main.rs:700` |
 | `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:508`; choice check `main.rs:724` |
-| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | refused-pending | present + REFUSED (#172, routed scope: presence not discovery) — `main.rs` `plugin_dir` field, `plugin_cmd.rs::plugin_dir_refused`; implementation tracked in milestone 10 Plugins (#158–#161) |
+| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `main.rs` `plugin_dir` field, `plugin_cmd.rs::plugin_dir_refused`; implementation tracked in milestone 10 Plugins (#158–#161) |
 | `-p`, `--print` | — | Print response and exit. Workspace trust dialog skipped in this mode | implemented | `main.rs:214` |
 | `--replay-user-messages` | — | Re-emit user messages from stdin (with `--input-format=stream-json` + `--output-format=stream-json`) | implemented | `main.rs:227` |
 | `-r`, `--resume` | `[value]` | Resume by session ID, or open picker | implemented | `main.rs:528` |
@@ -131,9 +131,12 @@ records what the help text states about each flag.
 - **`gap`** — the observed CLI has the flag, no parser field exists anywhere under `crates/`, and it is
   declared item-by-item in `conformance/surface-gaps.txt` as `core-planned` (tracked under #155).
   A flag that were neither in the parser nor declared would still be a `gap`; none is.
-- **`refused-pending`** — the flag is present in the parser and refuses by name, but the feature
-  behind it is scoped rather than ruled out (milestone 10 Plugins is `active`; #158–#161 are
-  `opened`). This asserts **no** ruling, unlike `dropped-with-ruling`.
+- **`surface-only-pending`** — the flag is present in the parser and its `--help` renders, but no
+  runtime behaviour behind it is established; the row's Grounding cell says **how** it responds.
+  `--plugin-dir` **refuses by name**; a surface that parses a request and then ignores it is
+  **accepted-and-ignored** — the same token, because it makes one claim about the *declaration*,
+  not about the response. It asserts **no** ruling, unlike `dropped-with-ruling`; the tracking
+  milestone and issues are cited per row (here milestone 10 Plugins, #158–#161).
 - This page records no `dropped-with-ruling` **flag** row: the two reference flags Jack dropped by
   ruling (`--dangerously-skip-permissions` / `--allow-dangerously-skip-permissions`) were *replaced*
   in the surface by `--no-guardrails` / `--allow-no-guardrails` (§3 note above), so the ruling is
@@ -237,16 +240,17 @@ the exit-1 rejection, and emits `output_config.effort`; its resolved value is ob
 | `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:605` |
 | `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:601` |
 | `mcp` | Configure and manage MCP servers (`add`, …) | gap | no `Subcommand` variant; declared `core-planned` — `surface-gaps.txt:38` (#155) |
-| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | refused-pending | present + REFUSED (#172, routed scope: presence not discovery) — `main.rs` `TopSubcommand::Plugin` (visible, `visible_alias = "plugins"`), `plugin_cmd.rs`; implementation tracked in milestone 10 Plugins (#158–#161) |
+| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `main.rs` `TopSubcommand::Plugin` (visible, `visible_alias = "plugins"`), `plugin_cmd.rs`; implementation tracked in milestone 10 Plugins (#158–#161) |
 | `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:607` |
 | `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:603` |
 
 **Disposition (commands).** `main.rs:NNN` cites the `RefusedCommand` variant that makes the shipped
 binary refuse the command **by name** (non-zero exit + a reason naming what Jack does instead,
 `#155` bucket D). `gap` names a command with no `Subcommand` variant at all, declared `core-planned`
-in `conformance/surface-gaps.txt`. **`refused-pending`** names a command whose surface is present and
-refuses by name while its implementation is still scoped (milestone 10 Plugins, #158–#161) — presence
-is not a ruling that the feature was dropped. The `auth` ruling is the operator's 2026-10-14 decision
+in `conformance/surface-gaps.txt`. **`surface-only-pending`** names a command whose surface is
+present and whose `--help` renders while its implementation is still scoped — the Grounding cell
+says whether it **refuses by name** or is **accepted-and-ignored**, and presence is not a ruling
+that the feature was dropped. The `auth` ruling is the operator's 2026-10-14 decision
 (`docs/surface-plan.md`): Jack fronts no LLM account, so login/logout/token flows are a permanent
 non-goal.
 
