@@ -119,12 +119,28 @@ sends** is recorded — for a command, the expansion is what it injects into the
 2. **Behaviour — `orchestrate` (done).** `-p "/orchestrate"` (no args) injects the usage template;
    `-p "/orchestrate <args>"` injects the `# Orchestrated Analysis: <args>` block. Both differ from a
    plain `-p "hello"` control, which carries no `<command-message>`. Fixture §B / §C.
-3. **Remaining (not capturable as the reference stands).** The synthesis *content* `orchestrate` produces
-   (the §C `Synthesis failed` line is an **instrument** artifact — the gateway answers with an SSE
-   stream the synthesis sub-call cannot JSON-parse), and any behaviour of the three unreachable names.
-
-**Non-coverage:** §B/§C observe the **instruction** the command places in the turn, not what the model
-does with it — the gateway returns a canned turn, so no model output is observed.
+3. **Declared divergence — the synthesis paragraph of `/orchestrate <args>` is NOT observed.**
+   **Observed, and the part Jack implements:** the wrapper the command injects (`<command-message>`,
+   `<command-name>`, `<command-args>`, the `# Orchestrated Analysis: <args>` heading and
+   `*Executed 3 exploration steps (3 successful)*`) and the exploration steps themselves — the three
+   observed bodies are `### List top-level files`, `### Find source files` and
+   `### Search for keywords`. Their *results* read `No files found` / `No matches found` only because
+   the capture ran in an empty scratch cwd (fixture metadata, NON-COVERAGE (2)), not because the steps
+   return nothing by design.
+   **Not observed, therefore not emitted:** the synthesis paragraph that would follow those step
+   bodies. The §C line `Synthesis failed (SyntaxError: Unexpected token 'e', "event: mes"…)` is an
+   **artifact of the capture instrument, not a Jack defect** — `capture_gateway.py` answers with an
+   Anthropic SSE stream and the command's synthesis sub-call tries to JSON-parse it, so the
+   reference's successful synthesis text and format were never captured.
+   **This is non-coverage, not a parity gap.** A Jack output that ends after the exploration steps,
+   with no synthesis paragraph, must **not** be scored as a regression, and no fixture may be invented
+   to green it. Evidence: `conformance/fixtures/agents/177-bundled-command-behaviour.txt` §C and that
+   fixture's `.meta.json` `notes` → NON-COVERAGE (3), captured against the held pin `77c04285`. The gap
+   closes only on a **real-backend capture of a successful synthesis** — the reference pointed at a
+   backend that returns JSON its synthesis sub-call can parse, recorded as a new fixture section — and
+   only then does this row become a parity statement.
+4. **Remaining — the three unreachable names.** Any behaviour of `remember`/`verify`/`loop` (§2.1):
+   invoking each resolves to no skill, so there is no reference behaviour to capture.
 
 **Launch protocol (fleet rules; `conformance/fixtures/tui/pty/README.md`, §"2026-10-14 first-run").** A
 reference launch must be run under the fleet interlock and **network-isolated**, because a bare launch was
@@ -138,3 +154,15 @@ Use a scratch environment where onboarding must not interfere, and `CLAUDE_LOCAL
 launcher uses the prebuilt `dist/cli.mjs` rather than rebuilding. Route every observed-binary launch
 through `/tmp/jack-fleet/probe-run` (a launch outside it is a fleet-policy violation, not just a style
 one).
+
+## 6. Non-coverage
+
+- **`/orchestrate` synthesis paragraph — declared divergent, not parity (§5 item 3).** The successful
+  synthesis was never observed: the §C `Synthesis failed` line is a capture-gateway artifact, not a
+  reference defect and not a Jack defect. Jack emits no synthesis paragraph, and an output without one
+  **must not** be scored as a regression — no fixture may be invented to green it. Closes only on a
+  real-backend capture of a successful synthesis.
+- **`remember`/`verify`/`loop` — unreached, not observed-empty (§5 item 4).** Each returns
+  `Unknown skill: <name>` with no model request, so a rebuild has no reference behaviour to match.
+- **Instruction, not model output (§5).** §B/§C observe the *instruction* the command places in the
+  turn; the gateway returns a canned turn, so what a model does with that instruction is not observed.
