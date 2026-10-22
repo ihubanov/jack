@@ -1076,11 +1076,16 @@ conformance:
 #     and kanban-e2e above, and ci-freshness, which #257 adds);
 #   * the data those gates MEASURE: conformance/surface-gaps.txt and the whole
 #     conformance/fixtures/{core,provider}/ trees (surface-coverage reads the captured help blocks,
-#     openai-adapter reads the provider SSE fixtures, vendor-voice scans fixtures/ as its subject).
-# DELIBERATELY NOT included: `docs/**` and `docs/provenance/**`. vendor-voice-gate reads provenance
-# as a SUBJECT, not as its control input; a provenance-only merge is generated-by-drift-check
-# material and #150 measured the queue cost of rebuilding on bookkeeping commits. The ratchet is
-# restored by the next code-changing merge, and the `provenance` lint job drift-checks every MR.
+#     openai-adapter reads the provider SSE fixtures).
+# DELIBERATELY NOT included: `docs/**` and `docs/provenance/**`. vendor-voice-gate's direction A
+# reads the BUILT BINARY (`strings` plus --help/--version), never the tree, and its direction B greps
+# the tree only to assert REQUIRED strings are PRESENT — never to flag one. So neither fixtures/ nor
+# provenance is its subject, and a gate that pressured someone into editing either would turn a
+# fixture that can fail into one that proves whatever Jack happens to do (`ops/vendor-voice-gate.sh`
+# SCOPE, and `TREE_VENDOR_EXCLUDE`, which guards any FUTURE tree vendor-scan). A provenance-only merge
+# is generated-by-drift-check material and #150 measured the queue cost of rebuilding on bookkeeping
+# commits. The ratchet is restored by the next code-changing merge, and the `provenance` lint job
+# drift-checks every MR.
 .release-inputs: &release-inputs
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
@@ -1558,6 +1563,13 @@ sage-url-ownership:
   # `optional: true` above is #198 flaw 2: an evidence-only commit gets a `changes:` match here but no
   # `build` to need, so `--check` derives only the git fields and leaves the artifact lines committed.)
   rules:
+    # A TAG must create BOTH m8 jobs. `changes:` compares a tag against its PARENT commit, so a tag cut
+    # from a commit that touched none of these paths would create NO drift row at all — silently, on
+    # the one pipeline where the artifact claim actually SHIPS. (The staleness job overrides `rules:`
+    # wholesale at its own definition, so this rule reaches drift only; staleness already has its tag
+    # rule with `allow_failure: false`.) UNMEASURED INSURANCE: no tag has ever been cut in this project
+    # (#115), so this branch has never executed — it is coverage for a path, not a verified path.
+    - if: '$CI_COMMIT_TAG'
     - changes: ["docs/gates/m8-clean-container-gate.evidence", "ops/m8-evidence-generate.py", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", "install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
 
 # (1) FALSIFICATION — a GIT-AXIS field disagrees with what THIS tree derives: a false git claim,

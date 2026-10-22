@@ -20,6 +20,16 @@ scoping `--check` with `--only`: `m8-evidence-drift` (`--only git`) BLOCKS every
 tags-only publish path). A single job with `allow_failure.exit_codes` was tried and does not work: the
 object is IGNORED when `rules:` is present. `ci_wiring_ok()` gates that wiring.
 
+**A GREEN LINE THAT ASSERTS A COMPARISON IT DID NOT TAKE IS THE SAME DEFECT CLASS** (on pipeline 5636,
+2026-10-22). Two live instances: `--only git` compared its two keys and still printed "no artifact
+this pipeline" on a main push whose sibling `m8-evidence-staleness` job had just derived the artifact
+trio from the SAME workspace (jobs 70572 vs 70573); and `--only artifact` with zero keys printed OK,
+which is the #198 flaw-2 skip on an evidence-only commit but a BROKEN BUILD on a tag. Both were hidden
+because the wording lived inline in `main()`, where no negative control could reach it. So `report()`
+is now the single pure function deciding `(exit_code, message)` from `(scope, pipeline kind, dist
+state, keys compared)`, and `--self-test` asserts every reachable cell by substring — including what
+each line must NOT say.
+
 WHY (#198, operator ruling 2026-10-14). `docs/gates/m8-clean-container-gate.evidence` is a GENERATED
 file nobody was generating, and it went stale FOUR times in one day — hand-maintaining a mirror of a
 moving target. Five of its values are derivable from the pipeline that built the artifact, so they
@@ -73,8 +83,31 @@ def _sh(root: pathlib.Path, *args: str) -> str:
     ).stdout.strip()
 
 
+def pipeline_kind() -> str:
+    """WHICH kind of pipeline this is: 'tag' | 'default' | 'branch' | 'mr' | 'local'.
+
+    `shipping_pipeline()` says WHETHER the artifact trio is compared; this says WHICH case, because a
+    single boolean conflates states with OPPOSITE meanings when zero keys are derived: a tag is
+    GUARANTEED a build (`.release-inputs` matches every tag), a default-branch commit may be
+    evidence-only (the diff missed `.release-inputs`, so no build ran — #198 flaw 2), a branch/MR
+    tarball is a THROWAWAY built from its own commit, and a local run built nothing unless the caller
+    did. "Zero artifact keys" is a broken build in the first case and a normal skip in the others.
+    """
+    if os.environ.get("CI_COMMIT_TAG"):
+        return "tag"
+    branch = os.environ.get("CI_COMMIT_BRANCH")
+    if branch is not None:
+        return "default" if branch == os.environ.get("CI_DEFAULT_BRANCH") else "branch"
+    if os.environ.get("CI"):
+        # On an MR pipeline GitLab leaves `CI_COMMIT_BRANCH` UNSET (the source branch lives in
+        # `CI_MERGE_REQUEST_SOURCE_BRANCH_NAME`), so "no branch" in CI means a NON-SHIPPING pipeline —
+        # never "no CI". Only a genuinely LOCAL run has no `CI` at all.
+        return "mr"
+    return "local"
+
+
 def shipping_pipeline() -> bool:
-    """Is THIS pipeline the one whose artifact SHIPS (the default branch or a tag)?
+    """Is THIS pipeline the one whose artifact SHIPS (the default branch, a tag, or a local run)?
 
     The artifact-bound fields describe the SHIPPING artifact. A branch/MR pipeline rebuilds the
     tarball from its OWN commit (`version = v<ver>-g<short-sha>`, ops/release.sh:92), so its artifact
@@ -82,17 +115,29 @@ def shipping_pipeline() -> bool:
     MR, which is the wall #196 removed. Only the default branch and tags produce the artifact the
     evidence is about; everywhere else the check is the git-derived fields alone.
 
-    On an MR pipeline GitLab leaves `CI_COMMIT_BRANCH` UNSET (the source branch lives in
-    `CI_MERGE_REQUEST_SOURCE_BRANCH_NAME`), so "no branch" is NOT the same as "no CI": in CI it means
-    a non-shipping pipeline. Only a genuinely LOCAL run (no `CI`) is trusted to mean the caller built
-    the real thing.
+    Derived from `pipeline_kind()` so the two can never disagree about what "shipping" means.
     """
-    if os.environ.get("CI_COMMIT_TAG"):
-        return True
-    branch = os.environ.get("CI_COMMIT_BRANCH")
-    if branch is not None:
-        return branch == os.environ.get("CI_DEFAULT_BRANCH")
-    return not os.environ.get("CI")
+    return pipeline_kind() in ("tag", "default", "local")
+
+
+def _dist_scan(root: pathlib.Path) -> tuple[list[pathlib.Path], str]:
+    """`(tarballs, state)` with state 'complete' | 'partial' | 'absent'.
+
+    Read from the WORKSPACE, never from the `--only`-filtered dict: the filtered view drops the
+    artifact key on `--only git`, which is precisely the job whose message must not claim the
+    artifact was absent (live case: job 70572 said "no artifact this pipeline" while its sibling
+    derived the trio from the same `dist/`).
+
+    'partial' is a REAL failure worth separating from 'absent': the build wrote a tarball but no
+    `.sha256` sidecar, so no artifact key can be derived. That is the same zero-key shape as "no
+    build ran" with the opposite meaning, and the exit code must differ (see `report`).
+    """
+    dist = root / "dist"
+    tarballs = sorted(dist.glob("jack-*-linux-x64.tar.gz")) if dist.is_dir() else []
+    if not tarballs:
+        return tarballs, "absent"
+    sidecar = dist / (tarballs[-1].name + ".sha256")
+    return tarballs, "complete" if sidecar.is_file() else "partial"
 
 
 def derive(root: pathlib.Path, commit: str, include_artifact: bool = True) -> dict[str, str]:
@@ -142,17 +187,15 @@ def derive(root: pathlib.Path, commit: str, include_artifact: bool = True) -> di
         ),
         "gate_runner_sha": _sh(root, "log", "-1", "--no-merges", "--format=%H", "--", *RUNNER_FILES),
     }
-    dist = root / "dist"
-    tarballs = sorted(dist.glob("jack-*-linux-x64.tar.gz")) if dist.is_dir() else []
-    if tarballs and include_artifact:
+    tarballs, state = _dist_scan(root)
+    if state == "complete" and include_artifact:
         tarball = tarballs[-1]
-        sha_file = dist / (tarball.name + ".sha256")
-        if sha_file.is_file():
-            fields["artifact"] = tarball.name
-            fields["artifact_sha256"] = sha_file.read_text().split()[0]
-            # The commit the ARTIFACT was built from — stable across evidence-only commits, because
-            # those do not rebuild (the evidence is not a build input).
-            fields["artifact_source_sha"] = commit
+        sha_file = root / "dist" / (tarball.name + ".sha256")
+        fields["artifact"] = tarball.name
+        fields["artifact_sha256"] = sha_file.read_text().split()[0]
+        # The commit the ARTIFACT was built from — stable across evidence-only commits, because
+        # those do not rebuild (the evidence is not a build input).
+        fields["artifact_source_sha"] = commit
     return fields
 
 
@@ -226,6 +269,62 @@ def remedy(verdict: str, detail: str) -> str:
     return (
         "DRIFT (#198): a GIT-AXIS field disagrees with what this tree derives — a false git claim.\n"
         "  regenerate: ops/m8-evidence-generate.py --write, then commit the result.\n" + detail
+    )
+
+
+def _artifact_desc(state: str) -> str:
+    return {
+        "complete": "artifact present",
+        "partial": "artifact INCOMPLETE (tarball, no .sha256)",
+        "absent": "artifact absent",
+    }[state]
+
+
+def report(scope: str, kind: str, state: str, n_git: int, n_art: int) -> tuple[int, str]:
+    """`(exit_code, line)` for a `--check` run: the ONE place the wording and code are decided.
+
+    Every line names BOTH quantities — how many keys were compared, split by axis, and whether an
+    artifact was present — because the defect this replaces was a line asserting one while measuring
+    the other. The three inputs that actually decide the outcome are `scope` (`--only`), `kind`
+    (`pipeline_kind()`), and `state` (`_dist_scan`); none alone suffices:
+      * `scope` alone cannot: `--only artifact` on a shipping pipeline compares zero keys for two
+        opposite reasons — no build ran (N/A) vs a partial build (BROKEN).
+      * `shipping` alone cannot: a non-shipping pipeline derives zero artifact keys BY DESIGN.
+      * the compared count alone cannot: 0 keys is healthy in three cells and a defect in two.
+    """
+    counts = (
+        f"{n_git + n_art} key(s) compared (git: {n_git}, artifact: {n_art}); "
+        f"{_artifact_desc(state)}"
+    )
+    if n_art:
+        return 0, f"OK — {counts}"
+    if scope == "git":
+        # The artifact axis is out of scope BY FLAG, not absent. Never "no artifact this pipeline":
+        # on job 70572 (main push, build 70561 green) the artifact existed and that line denied it.
+        return 0, f"OK — {counts}; artifact axis out of scope (--only git)"
+    if kind == "tag":
+        return 1, (
+            f"ERROR — {counts}: the build is guaranteed on a tag (.release-inputs matches every tag), "
+            "so zero artifact keys means a missing or PARTIAL dist/ — a broken build, not a skip"
+        )
+    if kind == "default" and state == "partial":
+        return 1, (
+            f"ERROR — partial build: {counts}: dist/ holds a tarball with no .sha256 sidecar, so no "
+            "artifact key can be derived — the build broke, it did not skip"
+        )
+    if kind == "default":
+        return 0, (
+            f"N/A — {counts}: no artifact this commit (the diff missed .release-inputs, so no build "
+            "ran); the artifact lines stay as committed"
+        )
+    if kind == "local":
+        return 0, (
+            f"N/A — {counts}: local run with nothing in dist/ — build the release to compare the trio; "
+            "the artifact lines stay as committed"
+        )
+    return 0, (
+        f"N/A — {counts}: non-shipping pipeline — a branch/MR tarball is a throwaway built from its "
+        "own commit and is never compared"
     )
 
 
@@ -347,6 +446,80 @@ def self_test() -> int:
     else:
         bad("the DRIFT remedy must recommend --write")
 
+    # THE GREEN-LINE CELLS. A line that asserts a comparison it did NOT take is the same defect as a
+    # wrong red. Every reachable cell is asserted by EXACT substring, including what it must NOT say:
+    # the first cell is the live 70572 case — a main push that BUILT, whose sibling job derived the
+    # artifact trio from the same dist/, while this line claimed "no artifact this pipeline".
+    for desc, cell, want_code, musts, must_not in (
+        (
+            "--only git on a pipeline that BUILT (live 70572)",
+            ("git", "default", "complete", 2, 0), 0,
+            ("2 key(s) compared (git: 2, artifact: 0); artifact present",
+             "artifact axis out of scope (--only git)"),
+            "no artifact this pipeline",
+        ),
+        (
+            "--only git, no build this commit",
+            ("git", "default", "absent", 2, 0), 0,
+            ("2 key(s) compared (git: 2, artifact: 0); artifact absent",),
+            "artifact present",
+        ),
+        (
+            "--only artifact with the trio compared",
+            ("artifact", "default", "complete", 0, 3), 0,
+            ("OK — 3 key(s) compared (git: 0, artifact: 3); artifact present",),
+            "five",
+        ),
+        (
+            "branch/MR: zero keys is a THROWAWAY, not a broken build",
+            ("artifact", "mr", "complete", 0, 0), 0,
+            ("N/A — 0 key(s) compared (git: 0, artifact: 0); artifact present",
+             "a branch/MR tarball is a throwaway"),
+            "ERROR",
+        ),
+        (
+            "evidence-only commit on main: no build ran",
+            ("artifact", "default", "absent", 0, 0), 0,
+            ("N/A — 0 key(s) compared", "the diff missed .release-inputs"),
+            "ERROR",
+        ),
+        (
+            "partial build on main: tarball without a sidecar is BROKEN",
+            ("artifact", "default", "partial", 0, 0), 1,
+            ("ERROR — partial build", "no .sha256 sidecar"),
+            "N/A",
+        ),
+        (
+            "a TAG with zero artifact keys: the build is guaranteed, so it BROKE",
+            ("artifact", "tag", "absent", 0, 0), 1,
+            ("ERROR — 0 key(s) compared (git: 0, artifact: 0); artifact absent",
+             "a broken build, not a skip"),
+            "N/A",
+        ),
+        (
+            "local run, nothing built: N/A, never a green artifact claim",
+            ("artifact", "local", "absent", 0, 0), 0,
+            ("N/A — 0 key(s) compared", "local run with nothing in dist/"),
+            "OK",
+        ),
+        (
+            "--only both, artifact present: names all five",
+            ("both", "default", "complete", 2, 3), 0,
+            ("OK — 5 key(s) compared (git: 2, artifact: 3); artifact present",),
+            "",
+        ),
+    ):
+        code, line = report(*cell)
+        missing = [m for m in musts if m not in line]
+        if code != want_code:
+            bad(f"report {desc}: exit {code}, want {want_code} — {line!r}")
+        elif missing:
+            bad(f"report {desc}: message lacks {missing!r} — got {line!r}")
+        elif must_not and must_not in line:
+            bad(f"report {desc}: message MUST NOT say {must_not!r} — got {line!r}")
+        else:
+            ok(f"report: {desc}")
+
     # WIRING GATE (#198 ruling): ONE job per kind — falsification BLOCKS, staleness REPORTS off-tag.
     if ci_wiring_ok():
         ok(".gitlab-ci.yml: drift job blocks; staleness job is allow_failure off-tag, blocks on a tag")
@@ -434,25 +607,30 @@ def self_test() -> int:
     # Exercise the CI env matrix directly: no git, no build, no engine needed.
     saved = dict(os.environ)
 
-    def ships(**env: str) -> bool:
+    def ships(**env: str) -> tuple[bool, str]:
         for k in ("CI_COMMIT_TAG", "CI_COMMIT_BRANCH", "CI_DEFAULT_BRANCH", "CI", "CI_PIPELINE_SOURCE"):
             os.environ.pop(k, None)
         os.environ.update(env)
-        return shipping_pipeline()
+        return shipping_pipeline(), pipeline_kind()
 
+    SHIPPING_KINDS = ("tag", "default", "local")
     try:
-        for name, env, want in (
-            ("a tag", dict(CI_COMMIT_TAG="v1", CI="true"), True),
-            ("the default branch", dict(CI_COMMIT_BRANCH="main", CI_DEFAULT_BRANCH="main", CI="true"), True),
-            ("a feature branch", dict(CI_COMMIT_BRANCH="feat", CI_DEFAULT_BRANCH="main", CI="true"), False),
-            ("a merge-request pipeline", dict(CI="true", CI_PIPELINE_SOURCE="merge_request_event"), False),
-            ("a local run", {}, True),
+        for name, env, want, want_kind in (
+            ("a tag", dict(CI_COMMIT_TAG="v1", CI="true"), True, "tag"),
+            ("the default branch", dict(CI_COMMIT_BRANCH="main", CI_DEFAULT_BRANCH="main", CI="true"), True, "default"),
+            ("a feature branch", dict(CI_COMMIT_BRANCH="feat", CI_DEFAULT_BRANCH="main", CI="true"), False, "branch"),
+            ("a merge-request pipeline", dict(CI="true", CI_PIPELINE_SOURCE="merge_request_event"), False, "mr"),
+            ("a local run", {}, True, "local"),
         ):
-            got = ships(**env)
-            if got == want:
-                ok(f"shipping_pipeline: {name} -> {got}")
+            got, got_kind = ships(**env)
+            if got == want and got_kind == want_kind:
+                ok(f"shipping_pipeline: {name} -> {got} ({got_kind})")
             else:
-                bad(f"shipping_pipeline: {name} want {want}, got {got}")
+                bad(f"shipping_pipeline: {name} want {want}/{want_kind}, got {got}/{got_kind}")
+            # The two must not disagree about what "shipping" MEANS — `report` keys its wording on
+            # `kind` while `derive` keys its artifact comparison on `shipping`.
+            if got != (got_kind in SHIPPING_KINDS):
+                bad(f"shipping_pipeline and pipeline_kind disagree for {name}: {got} vs {got_kind}")
     finally:
         os.environ.clear()
         os.environ.update(saved)
@@ -495,6 +673,11 @@ def main() -> int:
     if ci := os.environ.get("CI_COMMIT_SHA"):
         commit = ci
 
+    kind = pipeline_kind()
+    # BOTH inputs read BEFORE the `--only` filter: the filter drops the artifact key on `--only git`,
+    # so anything read off the filtered dict would report "no artifact" in exactly the job that must
+    # describe the artifact it is not comparing.
+    state = _dist_scan(root)[1]
     fields = derive(root, commit, include_artifact=shipping_pipeline())
     # Scope to ONE kind of wrong (the two CI jobs). A scoped check exits 1 on its own failure, so the
     # job that owns the kind can carry a boolean allow_failure — `rules:allow_failure` takes only a
@@ -503,26 +686,34 @@ def main() -> int:
         fields = {k: v for k, v in fields.items() if k in GIT_AXES}
     elif args.only == "artifact":
         fields = {k: v for k, v in fields.items() if k not in GIT_AXES}
+    n_git = sum(1 for k in fields if k in GIT_AXES)
+    n_art = len(fields) - n_git
     committed = ev.read_text()
     if args.write:
         # --write clears the GIT AXES only. It PRESERVES nonce + container_image, so it must never be
         # used to "clear" a stale artifact trio: that would assert a PASS the A5 gate never took.
         ev.write_text(render(committed, fields))
-        print(f"regenerated {len(GENERATED)} git-derived fields in {EVIDENCE} (nonce/container_image preserved)")
+        print(
+            f"regenerated {len(fields)} of {len(GENERATED)} generated fields in {EVIDENCE} "
+            f"(nonce/container_image preserved)"
+        )
         return 0
+    # ZERO artifact keys (and artifact is in scope): `classify` would say OK for the trivial reason
+    # that the artifact lines are not in `fields` — it never looked at them. That green line is the
+    # defect; the code and the wording come from `report`, which distinguishes the skip from the break.
+    if args.only != "git" and n_art == 0:
+        code, line = report(args.only, kind, state, n_git, n_art)
+        print(f"{EVIDENCE}: {line}", file=sys.stderr if code else sys.stdout)
+        return code
+    _, line = report(args.only, kind, state, n_git, n_art)
     verdict, detail = classify(committed, fields)
     if verdict == "OK":
-        # No-artifact pipeline (#198 flaw 2): only the git-derived fields were available, so the
-        # artifact lines were left exactly as committed — say so, rather than claim a check we did not do.
-        if "artifact" in fields:
-            print(f"{EVIDENCE}: OK — all five derivable fields agree with the built artifact")
-        else:
-            print(f"{EVIDENCE}: OK — git-derived fields agree (no artifact this pipeline; artifact lines kept as committed)")
+        print(f"{EVIDENCE}: {line}")
         return 0
     # Non-OK => exit 1. WHICH job runs this decides what a failure means (#198 ruling): the
     # FALSIFICATION job (`--only git`) BLOCKS everywhere; the STALENESS job (`--only artifact`) is
     # `allow_failure` off-tag and blocking on a tag. The verdict itself (DRIFT/STALE) is in the message.
-    print(f"{EVIDENCE}:", file=sys.stderr)
+    print(f"{EVIDENCE} — {line}", file=sys.stderr)
     print(remedy(verdict, detail), file=sys.stderr)
     return 1
 
