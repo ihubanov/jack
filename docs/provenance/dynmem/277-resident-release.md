@@ -1,0 +1,20 @@
+# Provenance — dynmem — the resident-memory release (#277)
+
+**Jack's own design, not a port.** The sibling harness's resident tool-result eviction is the
+motivation recorded in the issue body, not a source: the mechanism here is derived from Jack's own
+fold boundary (`crates/jack-dynmem/src/virtualize.rs`) and the token ruler it uses
+(`crates/jack-context/src/estimate.rs`).
+
+| Date | Behavior | Established by | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-22 | **The fold shrinks the wire, never the resident history.** `Agent::request_messages` returns a *copy* (`FoldOutcome::Folded`) and the live `Vec<Message>` keeps every past tool result — text, a Read tool's base64 image, a document Read's `tool_use_result`. This is the #277 leak's shape in Jack. | Read at `cca6bd69`: `crates/jack-core/src/agent.rs:1220` (fold over `messages`, returns a new vector) and `crates/jack-cli/src/interactive.rs:1203` (`history = result.messages` retains it across turns). | — | — |
+| 2026-10-22 | **The fold trigger is size-blind for images by design.** The token ruler prices an image/document block at a flat 2 000 tokens (spec §15.6), so megabytes of base64 never cross the 16 000-token budget. The **release** therefore gates on **bytes** (`ResidentLimits::budget_bytes`, default 64 MiB); the fold trigger is unchanged — it answers a different question (the model's window), and the operator's spec pins the image constant. | `crates/jack-context/src/estimate.rs:70-88` (flat `IMAGE_DOC_TOKENS` for `image`/`document`, never payload length) and `crates/jack-dynmem/src/virtualize.rs:112` (`should_virtualize` on tokens). | §15.6 | — |
+| 2026-10-22 | **Old tool-result payloads are released in memory only.** `evict_resident_payloads` stubs the oldest payloads beyond the last `keep_recent` messages (16, the fold's verbatim tail) until the retained payload is within budget; a text result keeps its leading 2 KiB and gains a marker naming the evicted size, an image/document block becomes a one-line text marker, and a document Read's transcript-only binary is dropped. No message is removed and every `tool_use` stays paired with its `tool_result`. | `crates/jack-dynmem/src/resident.rs`; graded by `resident::tests::old_payloads_shrink_and_the_recent_window_stays_verbatim`, `the_document_read_binary_is_released_from_memory`, `a_second_pass_is_idempotent`, and `below_the_budget_is_byte_identical` (a short session is untouched). | — | — (in-process fixtures) |
+| 2026-10-22 | **The release runs after persistence, so the on-disk transcript stays complete.** `Agent::run_with` releases before the first request of a turn; the previous turn was already written by the caller (`turn.rs::finish_turn` records `messages[initial_len..]`; the interactive loop records `result.messages[start + 1..]`), and the current turn's messages do not exist yet. `--resume` therefore replays the full history. | `crates/jack-core/src/agent.rs` (`release_resident` at the top of `run_with`), `crates/jack-cli/src/turn.rs:158-179`, `crates/jack-cli/src/interactive.rs:980-1203`. | — | — |
+| 2026-10-22 | **Bounded growth is measured, and the measurement is non-vacuous.** A driver adds 40 turns of one tool call + a result carrying 128 KiB of text and a 512 KiB base64 image, and records retained payload bytes per turn: with the release armed every turn stays within the byte budget; with the release disabled (`ResidentLimits::disabled`) the same assertion is false. | `jack_core::dynmem::resident_growth_tests::retained_bytes_stay_bounded_across_turns` and `the_same_bound_reds_with_the_release_disabled` (runs in the existing `cargo test --workspace` job; in-process, deterministic, no network). | — | — (in-process fixtures) |
+
+**Scope of this slice / non-coverage.** The release bounds **tool-result payloads** — the space the
+leak was measured in. Message envelope growth (roles, ids, short text) is untouched. The fold's
+token trigger and the `IMAGE_DOC_TOKENS` constant are deliberately unchanged (see row 2). RSS itself
+is not sampled by the test: the measured quantity is retained payload bytes, which is the quantity
+the fix controls.

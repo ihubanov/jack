@@ -57,6 +57,10 @@ pub mod groups;
 pub mod hybrid;
 pub mod judge;
 pub mod judge_child;
+/// #277: the resident-memory release (bounded in-memory tool-result payloads). The concrete
+/// `jack_provider::Message` rewrite needs the `provider-msg` feature, like the fold adapter.
+#[cfg(feature = "provider-msg")]
+pub mod resident;
 pub mod thread;
 pub mod thread_judge;
 pub mod vector;
@@ -80,6 +84,12 @@ pub use judge::{
 pub use judge_child::{
     managed_config_value, resolve_child_ref, JudgeManifest, JudgeProvision, LibraryTransport,
     OFFLINE_REF_SENTINEL,
+};
+#[cfg(feature = "provider-msg")]
+pub use resident::{
+    block_payload_bytes, evict_resident_payloads, message_payload_bytes, retained_payload_bytes,
+    ResidentLimits, ResidentStats, DEFAULT_RESIDENT_BUDGET_BYTES, DEFAULT_RESIDENT_KEEP_RECENT,
+    DEFAULT_RESIDENT_STUB_HEAD_BYTES, MIN_EVICT_BYTES, RESIDENT_EVICTED_TAG,
 };
 pub use thread::{
     done_ledger, falsy, format_resolved, groups_enabled, groups_enabled_from, inject_heads_first,

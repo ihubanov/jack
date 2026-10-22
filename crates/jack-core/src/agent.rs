@@ -936,6 +936,11 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
     ) -> Result<RunResult, ProviderError> {
         let mut messages = messages;
+        // #277: bound resident memory before the turn starts. The previous turn was already
+        // persisted in full by the caller (session write precedes the next `run`), so releasing old
+        // tool-result payloads here can never stub an on-disk record; this turn's messages do not
+        // exist yet. The fold shrinks only the wire copy — this shrinks the live history.
+        crate::dynmem::release_resident(&mut messages);
         // #253: a resumed lead must learn its in-process teammates ended with the restart — folded
         // once, before the first turn, from the **restored** history alone (see `fold_teams_ended`).
         self.fold_teams_ended(&mut messages);
