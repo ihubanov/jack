@@ -23,11 +23,21 @@
 # by the stubs (bind :0), no inherited environment (env -i). Nothing off-host is reachable — which
 # is also the CI shape (`before_script: []`), so an accidental egress shows up as a loud failure.
 #
+# THREE ARMS, and only the third is a gate about the INSTALL. Arms 1-2 run the turn under judge env
+# (`JACK_JUDGE_MODE=library`, `JACK_JUDGE_CHILD=<prefix>/bin/jack-hunch`); that proves the pieces
+# COMPOSE, not that an installed jack reaches them on its own. Arm 3 drops EVERY judge PATH/MODE
+# knob (`JACK_JUDGE_MODE`/`HUNCH_MODE`, `_CHILD`, `_MANAGED_CONFIG`, `_MANIFEST`, `_URL`, `_MODEL`,
+# `_API_KEY` — crates/jack-config/src/lib.rs:191-215, judge.rs:42) and keeps only the user-config
+# model wire, with the judge's backend endpoint in the managed config FILE. The turn must still land
+# a `JUDGED` line at the stub. It REDS today, by design, and that red is #272's remaining gap
+# (install-time default wiring), never a flake: do not restore env to green it.
+#
 # Usage:
 #   ops/bundle-session-smoke.sh <artifact.tar.gz> [--keep]
 #
 # Env: JACK_BUNDLE_ARTIFACT (alternative to the positional argument)
-# Exit: 0 PASS, 1 FAIL (named component), 2 usage.
+# Exit: 0 PASS, 1 FAIL (named component), 2 usage, 3 REFUSED (a LIVE service on the default judge
+#       port — arm 3 must not fire at it; run that arm in CI).
 
 set -euo pipefail
 
@@ -35,7 +45,8 @@ PROG=bundle-session-smoke
 say() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 die() { say "$1"; exit "${2:-1}"; }
 
-usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
+# Usage is the header above the code, so it cannot drift out of range when the header grows.
+usage() { sed -n '/^set -euo pipefail$/q;2,$p' "$0" | sed 's/^# \{0,1\}//'; }
 
 ART="${JACK_BUNDLE_ARTIFACT:-}"
 KEEP=0
@@ -91,7 +102,7 @@ done
 say "installed jack + sage-gui + hunch.pyz + jack-hunch from the artifact"
 
 # --- 2. loopback stubs: the model wire and the judge's OpenAI backend ------------------------
-# Model stub: round 1 asks for `sage_turn`; every later round answers text after a pause.
+# Model stub: a turn's FIRST request asks for `sage_turn`; its follow-up answers text after a pause.
 cat > "$STUBS/model_stub.py" <<'PY'
 import json, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -141,12 +152,19 @@ class Handler(BaseHTTPRequestHandler):
         rounds += 1
         with open(rounds_file, "a", encoding="utf-8") as fh:
             fh.write("ROUND %d\n" % rounds)
-        if rounds == 1:
-            payload = tool_turn()
-        else:
+        # Stateless per REQUEST, not per server, so every arm gets the same first round. A follow-up
+        # request already carries the assistant's tool_use turn; a turn's first request has only
+        # user messages.
+        try:
+            msgs = json.loads(body or b"{}").get("messages") or []
+        except ValueError:
+            msgs = []
+        if any(m.get("role") == "assistant" for m in msgs):
             # The pause is not a race workaround: it makes the judge's window deterministic.
             time.sleep(pause)
             payload = text_turn()
+        else:
+            payload = tool_turn()
         raw = payload.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -225,6 +243,19 @@ wait_port() {
         [ "$tries" -lt 100 ] || die "a loopback stub did not start within 10s"
         sleep 0.1
     done
+}
+
+# Pure local read of the kernel's listening-socket table: no packet is sent, so asking this cannot
+# touch a service. It matters because the DEFAULT judge endpoint with no env is
+# http://127.0.0.1:8791 (crates/jack-dynmem/src/judge.rs:36), and on the operator's machine that
+# port is a LIVE hunch — arm 3 must refuse rather than fire at somebody else's judge.
+port_is_listening() {
+    local hex
+    hex="$(printf '%04X' "$1")"
+    awk -v port=":$hex" '
+        FNR > 1 && $2 ~ port "$" && $4 == "0A" { found = 1 }
+        END { exit(found ? 0 : 1) }
+    ' /proc/net/tcp /proc/net/tcp6 2>/dev/null
 }
 
 rm -f "$MODEL_PORT_FILE" "$MODEL_ROUNDS"
@@ -331,4 +362,62 @@ else
     say "judge     negative control: no child, turn refused/failed, no verdict"
 fi
 
-say "PASS: session smoke green — the shipped jack drove the bundled SAGE node and the bundled judge answered, from the artifact alone"
+# --- 6. DEFAULTS: the INSTALL's own judge wiring, every judge knob unset (#272 gap) ------------
+# Arms 1-2 above prove the pieces COMPOSE under env the product does not ship. This arm is the gate
+# about the INSTALL: no `JACK_JUDGE_*` / `HUNCH_MODE` at all. The judge's backend endpoint is USER
+# config, so it lives in the managed config FILE the installer must provide — never in the env.
+INSTALLED_MANAGED="$PREFIX/etc/jack/judge-managed.json"
+
+# The installer's half of the wiring (#272, jack-tools' contract): install.sh writes this file. If
+# it is absent, the run must stop HERE — launching a turn whose default is Http to 8791 is exactly
+# what the guardrail forbids, and the missing file is already the named break.
+if [ ! -f "$INSTALLED_MANAGED" ]; then
+    die "defaults: the installed product ships no $INSTALLED_MANAGED — no install-time judge wiring, so an installed jack never learns its own judge child. Break: link 2 (no managed config resolved; install.sh must write '{}' there). #272's remaining gap, RED by design"
+fi
+if [ ! -x "$PREFIX/bin/jack-hunch" ]; then
+    die "defaults: no executable child at $PREFIX/bin/jack-hunch. Break: link 1 (no default judge child in the prefix)"
+fi
+
+# Guardrail (non-negotiable): with no judge env the compiled default is Http to
+# DEFAULT_JUDGE_URL. If anything is already LISTENING on that port, a fall-through to Http would
+# fire at a service we do not own — refuse instead of guessing. A CI runner has nothing there, so
+# the arm still runs where it has to.
+if port_is_listening 8791; then
+    die "defaults: REFUSED to run the no-env arm — something is LISTENING on 127.0.0.1:8791, and a fall-through to the Http default would fire at it. Run this arm in CI (clean runner)." 3
+fi
+
+# User config only: the backend endpoint and the child's calibration mode, in the FILE (the #224
+# contract — paths in env, behaviour in the file). jack's rewrite preserves both keys; it only
+# touches `model`/`ref` (crates/jack-dynmem/src/judge_child.rs:140-171).
+DEFAULT_URL="$(judge_stub "$SB/judge-defaults.log")"
+cat > "$INSTALLED_MANAGED" <<JSON
+{"mode": "one_token", "base_url": "$DEFAULT_URL"}
+JSON
+
+defaults_turn() {
+    # Identical to run_turn MINUS every judge knob, and without setting a managed-config path.
+    local out=$1
+    env -i \
+        HOME="$HOME_DIR" JACK_CONFIG_DIR="$HOME_DIR/.jack" TMPDIR="$TMPDIR_SB" \
+        PATH="$PREFIX/bin:$MIN_PATH" \
+        JACK_BASE_URL="$MODEL_URL" JACK_MODEL="smoke-model" JACK_API_KEY="smoke" \
+        JACK_SAGE_BIN="$PREFIX/bin/sage-gui" \
+        "$PREFIX/bin/jack" --print --output-format json \
+        "Use the sage_turn tool for the topic 'bundle session smoke'." \
+        >"$out" 2>"$out.err"
+}
+say "defaults  no judge env at all; backend endpoint only in the installed managed config"
+if ! defaults_turn "$SB/turn-defaults.json"; then
+    sed 's/^/  /' "$SB/turn-defaults.json.err" >&2 || true
+fi
+
+deadline=$((SECONDS + 60))
+until judge_answered "$SB/judge-defaults.log"; do
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 0.5
+done
+judge_answered "$SB/judge-defaults.log" ||
+    die "defaults: no JUDGED line at the stub with every judge knob unset. The two installed files ARE present ($PREFIX/bin/jack-hunch and $INSTALLED_MANAGED), so the install-only links are not the break — the break is inside jack's default resolution: with no env it either did not resolve <exe_dir>/jack-hunch + <exe_dir>/../etc/jack/judge-managed.json, or the mode fell through to Http and dialled 127.0.0.1:8791 (fail-open, silent). That is #272's remaining gap, RED by design — not a flake, and not fixable from this script's env"
+say "defaults  the install's own defaults REACHED and ANSWERED at the judge backend (no JACK_JUDGE_* env)"
+
+say "PASS: session smoke green — the shipped jack drove the bundled SAGE node and the bundled judge answered, from the artifact alone, and its own installed defaults reached the judge with no judge env"
