@@ -377,6 +377,7 @@ mod tests {
 
     fn req(command: &str) -> PermissionRequest {
         PermissionRequest {
+            call_id: "test-call".into(),
             tool: "Bash".into(),
             input: json!({ "command": command }),
         }
@@ -478,6 +479,7 @@ mod tests {
         );
         // A non-Bash tool is untouched by the decorator.
         let read = PermissionRequest {
+            call_id: "test-call".into(),
             tool: "Read".into(),
             input: json!({ "file_path": "/w/x" }),
         };
@@ -497,6 +499,7 @@ mod tests {
         });
         let engine = ReadOnlyBashEngine::new(Arc::new(inner));
         let read = PermissionRequest {
+            call_id: "test-call".into(),
             tool: "Read".into(),
             input: json!({ "file_path": "/w/x" }),
         };

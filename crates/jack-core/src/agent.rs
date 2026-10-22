@@ -482,11 +482,15 @@ impl PromptQueue {
     }
 }
 
-/// Executes a tool call for the loop: name + parsed input → [`ToolOutput`].
+/// Executes a tool call for the loop: id + name + parsed input → [`ToolOutput`].
 #[async_trait]
 pub trait ToolRunner: Send + Sync {
     /// Run the named tool with the given parsed input.
-    async fn run(&self, tool: &str, input: &Value) -> ToolOutput;
+    ///
+    /// `call_id` is the model's tool-call id, passed through **opaquely**: core neither mints
+    /// nor interprets it. Runners that reach a permission decision must carry it into that
+    /// decision (#273) so an answer can be attributed to the call that produced it.
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput;
 }
 
 /// The terminal state of a [`Agent::run`] call.
@@ -972,7 +976,7 @@ impl Agent {
                     if let Some(obs) = observer {
                         obs.tool_call(&id, &name, &input);
                     }
-                    let out = self.runner.run(&name, &input).await;
+                    let out = self.runner.run(&id, &name, &input).await;
                     // One transcript. `content` is what the model receives (a block array for an
                     // image, else the string); `tool_use_result` is the transcript-only payload (a
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
@@ -1546,7 +1550,7 @@ struct NoToolRunner;
 
 #[async_trait]
 impl ToolRunner for NoToolRunner {
-    async fn run(&self, tool: &str, _input: &Value) -> ToolOutput {
+    async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
         ToolOutput {
             content: format!("no tool runner configured; cannot run `{tool}`"),
             blocks: None,
@@ -1779,6 +1783,70 @@ mod tests {
             vec![read_file_tool()],
             Box::new(StubToolRunner::returning("line 1")),
         )
+    }
+
+    /// #273: the loop must hand the *assembled provider id* to the runner. This id is the
+    /// identity a permission ask later carries, so dropping it exactly here is the defect — a
+    /// runner that receives a sentinel (or nothing) cannot attribute its own ask.
+    #[tokio::test]
+    async fn tool_runner_receives_the_assembled_call_id() {
+        struct RecordingRunner(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        #[async_trait]
+        impl ToolRunner for RecordingRunner {
+            async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                self.0.lock().unwrap().push(call_id.to_string());
+                ToolOutput {
+                    content: "ok".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                }
+            }
+        }
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "call_a".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::ToolCallDelta {
+                    id: "call_b".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(RecordingRunner(seen.clone())),
+        );
+        agent.run(vec![]).await.expect("stub turn runs");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["call_a", "call_b"],
+            "the runner must see the provider's own ids, in order"
+        );
     }
 
     #[tokio::test]

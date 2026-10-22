@@ -304,10 +304,12 @@ impl SendMessageRunner {
 
 #[async_trait]
 impl ToolRunner for SendMessageRunner {
-    async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         if tool != SEND_MESSAGE_TOOL_NAME {
             return match &self.inner {
-                Some(inner) => inner.run(tool, input).await,
+                // The bus path never prompts, but the id still travels with the call so a
+                // permission-bearing inner runner can attribute its ask (#273).
+                Some(inner) => inner.run(call_id, tool, input).await,
                 None => ToolOutput {
                     content: format!("no tool runner configured; cannot run `{tool}`"),
                     blocks: None,
@@ -689,14 +691,14 @@ mod tests {
         let bus = TeammateBus::new("/cfg", DEFAULT_SENDER, DEFAULT_TEAM);
         let runner = SendMessageRunner::new(bus);
         let out = runner
-            .run(SEND_MESSAGE_TOOL_NAME, &json!({"to": "x"}))
+            .run("call_1", SEND_MESSAGE_TOOL_NAME, &json!({"to": "x"}))
             .await;
         assert!(out.is_error);
         let out = runner
-            .run(SEND_MESSAGE_TOOL_NAME, &json!({"message": "hi"}))
+            .run("call_2", SEND_MESSAGE_TOOL_NAME, &json!({"message": "hi"}))
             .await;
         assert!(out.is_error);
-        let out = runner.run("Other", &json!({})).await;
+        let out = runner.run("call_3", "Other", &json!({})).await;
         assert!(out.is_error);
     }
 }

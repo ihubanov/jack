@@ -151,7 +151,7 @@ impl StubToolRunner {
 
 #[async_trait]
 impl ToolRunner for StubToolRunner {
-    async fn run(&self, _tool: &str, _input: &Value) -> ToolOutput {
+    async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
         self.output.clone()
     }
 }

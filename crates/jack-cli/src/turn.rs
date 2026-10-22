@@ -1222,17 +1222,17 @@ struct McpRunner {
 
 #[async_trait]
 impl ToolRunner for McpRunner {
-    async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
             let ctx = ToolContext {
                 workspace_root: self.permitted.cwd.clone(),
                 cwd: self.permitted.cwd.clone(),
-                call_id: String::new(),
+                call_id: call_id.to_string(),
                 allowed_roots: self.permitted.allowed_roots.clone(),
             };
             return tool_output(mcp.call(input.clone(), &ctx).await);
         }
-        self.permitted.run(tool, input).await
+        self.permitted.run(call_id, tool, input).await
     }
 }
 
@@ -1291,11 +1291,11 @@ impl PermittedRunner {
 
 #[async_trait]
 impl ToolRunner for PermittedRunner {
-    async fn run(&self, tool: &str, input: &serde_json::Value) -> ToolOutput {
+    async fn run(&self, call_id: &str, tool: &str, input: &serde_json::Value) -> ToolOutput {
         let ctx = jack_tools::ToolContext {
             workspace_root: self.cwd.clone(),
             cwd: self.cwd.clone(),
-            call_id: String::new(),
+            call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
         };
         tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
@@ -1647,6 +1647,7 @@ mod engine_tests {
 
     fn request(tool: &str) -> PermissionRequest {
         PermissionRequest {
+            call_id: "test-call".into(),
             tool: tool.into(),
             input: json!({}),
         }
@@ -1723,6 +1724,7 @@ mod engine_tests {
 
     fn bash(command: &str) -> PermissionRequest {
         PermissionRequest {
+            call_id: "test-call".into(),
             tool: "Bash".into(),
             input: json!({ "command": command }),
         }
@@ -1772,6 +1774,7 @@ mod engine_tests {
 
     fn exit_plan() -> PermissionRequest {
         PermissionRequest {
+            call_id: "test-call".into(),
             tool: EXIT_PLAN_TOOL.into(),
             input: json!({ "plan": "1. read the code 2. write the fix" }),
         }
