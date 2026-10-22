@@ -29,7 +29,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// A `sage-gui serve` stand-in: answers the board read with the tasks seeded for the caller's
@@ -146,9 +146,7 @@ fn write_executable(path: &Path, body: &str) -> PathBuf {
     // Paths and body travel as positional args, never interpolated into the script.
     let status = Command::new("sh")
         .arg("-c")
-        .arg(concat!(
-            "set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\""
-        ))
+        .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
         .arg("sh")
         .arg(&staging)
         .arg(body)
@@ -579,6 +577,9 @@ fn installing_the_executable_in_process_never_poisons_a_concurrent_spawn() {
     write_executable(&path, body);
 
     let stop = AtomicBool::new(false);
+    // `busy == 0` is only evidence if the installer actually ran: a starved installer thread
+    // leaves the destination untouched and the assertion passes vacuously.
+    let installs = AtomicUsize::new(0);
     // The installer loop is also deadline-bounded: a panic below must fail the test, not hang it
     // waiting for a thread whose stop flag is never set.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -588,6 +589,7 @@ fn installing_the_executable_in_process_never_poisons_a_concurrent_spawn() {
         scope.spawn(|| {
             while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
                 write_executable(&path, body);
+                installs.fetch_add(1, Ordering::Relaxed);
             }
         });
         for _ in 0..ATTEMPTS {
@@ -610,6 +612,11 @@ fn installing_the_executable_in_process_never_poisons_a_concurrent_spawn() {
     if let Some(err) = other {
         panic!("spawn failed for a reason other than ETXTBSY: {err}");
     }
+    let installs = installs.load(Ordering::Relaxed);
+    assert!(
+        installs > 0,
+        "the installer loop never completed an install within the window, so busy == 0 proves nothing"
+    );
     assert_eq!(
         busy, 0,
         "ETXTBSY on {busy}/{ATTEMPTS} execs: an in-process write fd reached the executable"
