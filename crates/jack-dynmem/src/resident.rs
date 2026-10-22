@@ -238,12 +238,12 @@ fn stub_element(item: &Value, head_chars: usize) -> Value {
     let tag = RESIDENT_EVICTED_TAG;
     let kind = item.get("type").and_then(Value::as_str);
     match kind {
-        Some("image") | Some("document") => {
+        Some(k @ ("image" | "document")) => {
             let bytes = value_bytes(item);
             json!({
                 "type": "text",
                 "text": format!(
-                    "{tag}: {kind} ({bytes} bytes) — the full result is in the session transcript]"
+                    "{tag}: {k} ({bytes} bytes) — the full result is in the session transcript]"
                 ),
             })
         }
