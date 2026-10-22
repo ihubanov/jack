@@ -5,12 +5,16 @@ Shipped modes (all offline; every dependency is vendored under ``_vendor/``):
   python3 hunch.pyz --version
       One line, exit 0: ``hunch v1.6.2+<40-hex sha>``.
 
-  python3 hunch.pyz --selftest
+  python3 hunch.pyz --selftest [--stub-fault=<http status>]
       SELF-CONTAINED health check. Starts an in-process stub OpenAI-compatible endpoint on an
       ephemeral 127.0.0.1 port, drives one real judge round-trip through it, and exits 0 on pass.
       Endpoint/model/key environment variables are deliberately cleared first: a configured
       endpoint must never redirect the self-test. Exit 0 pass, 1 assertion failed (named on
       stderr), 2 the stub could not start.
+      ``--stub-fault`` is the negative control (#271 acceptance b): the stub endpoint answers
+      that HTTP status instead of a verdict, so a plain ``--selftest`` MUST exit non-zero with a
+      named reason. ``ops/hunch-child-contract-test.py`` runs it in CI, which is what proves the
+      fail path fires rather than merely existing.
 
   python3 hunch.pyz --config <managed.json>
       The warm library judge child of #224: newline-delimited JSON-RPC over stdin/stdout, no
@@ -99,7 +103,12 @@ class _StubState:
 _STATE = _StubState()
 
 
-def _make_handler(state: _StubState):
+# The `--stub-fault` statuses a negative control may ask for. A tiny allow-list, not a free-form
+# code, so a typo is refused instead of quietly testing a status nobody thought about.
+_FAULT_CODES = {"500": 500, "503": 503}
+
+
+def _make_handler(state: _StubState, fault: int | None = None):
     import math
     from http.server import BaseHTTPRequestHandler
 
@@ -128,6 +137,11 @@ def _make_handler(state: _StubState):
                 self._send(404, {"error": f"unexpected path {self.path}"})
                 return
             state.calls.append(body)
+            if fault is not None:
+                # The negative control's broken endpoint: it never yields a verdict, so the
+                # round-trip below must fail with a named reason instead of passing quietly.
+                self._send(fault, {"error": f"deliberate stub fault: HTTP {fault}"})
+                return
             choices = (body.get("structured_outputs") or {}).get("choice")
             if choices != ["Y", "N"]:
                 self._send(400, {"error": f"expected a constrained Y/N choice, got {choices!r}"})
@@ -164,7 +178,7 @@ def _make_handler(state: _StubState):
     return Handler
 
 
-def run_selftest() -> int:
+def run_selftest(fault: int | None = None) -> int:
     from http.server import ThreadingHTTPServer
     import threading
 
@@ -176,7 +190,7 @@ def run_selftest() -> int:
 
     state = _StubState()
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state, fault))
     except OSError as exc:
         print(f"selftest: cannot start the stub endpoint: {exc}", file=sys.stderr)
         return 2
@@ -218,6 +232,11 @@ def run_selftest() -> int:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+    if fault is not None and not failures:
+        # The negative control's whole point: a broken endpoint must be DETECTED. If it is not,
+        # this run is itself a failure (and it is a failure *of the detection*, not of the stub).
+        failures.append(f"stub fault HTTP {fault} was NOT detected — the round-trip still passed")
 
     if failures:
         for failure in failures:
@@ -350,7 +369,21 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "--version":
         return print_version()
     if args and args[0] == "--selftest":
-        return run_selftest()
+        fault = None
+        for arg in args[1:]:
+            if not arg.startswith("--stub-fault="):
+                print(f"hunch: unknown --selftest argument {arg!r}", file=sys.stderr)
+                return 2
+            name = arg.split("=", 1)[1]
+            if name not in _FAULT_CODES:
+                print(
+                    f"hunch: unknown --stub-fault {name!r} "
+                    f"(known: {', '.join(sorted(_FAULT_CODES))})",
+                    file=sys.stderr,
+                )
+                return 2
+            fault = _FAULT_CODES[name]
+        return run_selftest(fault)
 
     if args and (args[0] == "--config" or args[0].startswith("--config=")):
         if args[0] == "--config":

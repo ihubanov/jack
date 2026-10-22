@@ -10,7 +10,9 @@ Drives the archive exactly the way `crates/jack-dynmem/src/judge_child.rs` does:
 It starts an in-process stub OpenAI-compatible endpoint, checks that the model named in the
 MANAGED CONFIG FILE wins over a conflicting `HUNCH_BACKEND_MODEL` environment value (#224's
 env-only trap), that one warm child answers two calls, and that the fail-open paths still return
-None when the bundle is absent or half-provisioned.
+None when the bundle is absent or half-provisioned. It also runs `--selftest --stub-fault=500`
+and requires a named non-zero failure, so "exits non-zero against a broken endpoint" is watched
+to fire rather than assumed (#271 acceptance b).
 
     python3 ops/hunch-child-contract-test.py dist/hunch.pyz
 
@@ -244,6 +246,22 @@ def main(argv: list[str]) -> int:
         if half is not None:
             failures.append("a half-provisioned (no managed config) child was spawned")
 
+    # The self-test's FAIL path, watched to fire (#271 acceptance b): a broken endpoint must make
+    # `--selftest` exit non-zero with a named reason. Without this, that acceptance line is a claim
+    # about code nothing executed — green because nothing ran it.
+    broken = subprocess.run(
+        [sys.executable, bundle, "--selftest", "--stub-fault=500"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if broken.returncode == 0:
+        failures.append("--selftest against a broken (HTTP 500) stub exited 0, expected non-zero")
+    elif "selftest: FAIL" not in broken.stderr:
+        failures.append(
+            f"--selftest failed without a named reason; stderr was {broken.stderr.strip()!r}"
+        )
+
     server.shutdown()
     server.server_close()
 
@@ -251,7 +269,10 @@ def main(argv: list[str]) -> int:
         for failure in failures:
             print(f"contract-test: FAIL: {failure}", file=sys.stderr)
         return 1
-    print("CONTRACT TEST PASSED: managed config wins, warm child, fail-open absent/half-provisioned")
+    print(
+        "CONTRACT TEST PASSED: managed config wins, warm child, fail-open absent/half-provisioned, "
+        "selftest fail path fires"
+    )
     return 0
 
 
