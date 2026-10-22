@@ -280,13 +280,17 @@ def _artifact_desc(state: str) -> str:
     }[state]
 
 
-def report(scope: str, kind: str, state: str, n_git: int, n_art: int) -> tuple[int, str]:
+def report(
+    scope: str, kind: str, state: str, n_git: int, n_art: int, verdict: str = "OK"
+) -> tuple[int, str]:
     """`(exit_code, line)` for a `--check` run: the ONE place the wording and code are decided.
 
     Every line names BOTH quantities — how many keys were compared, split by axis, and whether an
     artifact was present — because the defect this replaces was a line asserting one while measuring
-    the other. The three inputs that actually decide the outcome are `scope` (`--only`), `kind`
-    (`pipeline_kind()`), and `state` (`_dist_scan`); none alone suffices:
+    the other. The status word is the VERDICT, never a default: a line that said "OK — 5 key(s)
+    compared" over a live DRIFT named a comparison that had just failed. `check` owns the order;
+    this function only words the outcome it is handed. The three inputs that shape a ZERO-key run are
+    `scope` (`--only`), `kind` (`pipeline_kind()`), and `state` (`_dist_scan`); none alone suffices:
       * `scope` alone cannot: `--only artifact` on a shipping pipeline compares zero keys for two
         opposite reasons — no build ran (N/A) vs a partial build (BROKEN).
       * `shipping` alone cannot: a non-shipping pipeline derives zero artifact keys BY DESIGN.
@@ -296,12 +300,18 @@ def report(scope: str, kind: str, state: str, n_git: int, n_art: int) -> tuple[i
         f"{n_git + n_art} key(s) compared (git: {n_git}, artifact: {n_art}); "
         f"{_artifact_desc(state)}"
     )
-    if n_art:
-        return 0, f"OK — {counts}"
     if scope == "git":
         # The artifact axis is out of scope BY FLAG, not absent. Never "no artifact this pipeline":
         # on job 70572 (main push, build 70561 green) the artifact existed and that line denied it.
-        return 0, f"OK — {counts}; artifact axis out of scope (--only git)"
+        return (0 if verdict == "OK" else 1), (
+            f"{verdict} — {counts}; artifact axis out of scope (--only git)"
+        )
+    if verdict != "OK":
+        # The comparison itself answered. The skip prose below explains a run that compared ZERO keys,
+        # so printing it over a verdict that found a disagreeing key would deny the measurement.
+        return 1, f"{verdict} — {counts}"
+    if n_art:
+        return 0, f"OK — {counts}"
     if kind == "tag":
         return 1, (
             f"ERROR — {counts}: the build is guaranteed on a tag (.release-inputs matches every tag), "
@@ -326,6 +336,26 @@ def report(scope: str, kind: str, state: str, n_git: int, n_art: int) -> tuple[i
         f"N/A — {counts}: non-shipping pipeline — a branch/MR tarball is a throwaway built from its "
         "own commit and is never compared"
     )
+
+
+def check(
+    scope: str, kind: str, state: str, committed: str, fields: dict[str, str]
+) -> tuple[int, str, str | None]:
+    """ONE `--check` decision: compare EVERY axis in `fields`, THEN describe the run.
+
+    The order is the whole point. `classify` sees exactly the axes that are IN `fields`, so a run with
+    zero artifact keys still holds a real comparison of the git axes — and `--only both` (the default)
+    is precisely that run on a commit that did not build. Describing the run first and returning on
+    "zero artifact keys" answered "N/A — 0 keys" rc 0 over a git drift nobody had looked for, making
+    the default scope WEAKER than the union of the two CI jobs. `self_test` asserts this order.
+
+    Returns `(exit_code, line, remedy_or_None)`; the remedy is non-None only for DRIFT/STALE.
+    """
+    n_git = sum(1 for k in fields if k in GIT_AXES)
+    n_art = len(fields) - n_git
+    verdict, detail = classify(committed, fields)
+    code, line = report(scope, kind, state, n_git, n_art, verdict)
+    return code, line, (remedy(verdict, detail) if verdict != "OK" else None)
 
 
 def _job_block(src: str, name: str) -> str | None:
@@ -508,6 +538,27 @@ def self_test() -> int:
             ("OK — 5 key(s) compared (git: 2, artifact: 3); artifact present",),
             "",
         ),
+        # The three cells the wording could reach but nothing asserted (!587 review). Each is a ZERO-key
+        # cell whose answer differs from its neighbours only by `kind`/`state` — the axis the old
+        # "no artifact this pipeline" line collapsed.
+        (
+            "a TAG with a PARTIAL build: still BROKEN, and named for the tag",
+            ("artifact", "tag", "partial", 0, 0), 1,
+            ("ERROR — 0 key(s) compared", "artifact INCOMPLETE", "a broken build, not a skip"),
+            "N/A",
+        ),
+        (
+            "--only artifact, branch with a dist/ present: the throwaway is never compared",
+            ("artifact", "branch", "complete", 0, 0), 0,
+            ("N/A — 0 key(s) compared", "artifact present", "never compared"),
+            "OK —",
+        ),
+        (
+            "--only artifact, MR with a PARTIAL dist/: a throwaway, not a main-stage break",
+            ("artifact", "mr", "partial", 0, 0), 0,
+            ("N/A — 0 key(s) compared", "a branch/MR tarball is a throwaway"),
+            "ERROR",
+        ),
     ):
         code, line = report(*cell)
         missing = [m for m in musts if m not in line]
@@ -519,6 +570,43 @@ def self_test() -> int:
             bad(f"report {desc}: message MUST NOT say {must_not!r} — got {line!r}")
         else:
             ok(f"report: {desc}")
+
+    # ORDER (!587 review): every axis IN `fields` is compared BEFORE the run is described. A zero-artifact
+    # `--only both` run (the argparse default — a bare `--check` on a commit with no build) must report the
+    # DRIFT and exit 1; the cell an answer-first short-circuit turned into "N/A — 0 keys" rc 0.
+    git_only = {"gate_sha": "aaaa", "gate_runner_sha": "bbbb"}
+    drifted_git = good.replace("gate_sha: aaaa", "gate_sha: zzzz")
+    code_o, line_o, rem_o = check("both", "default", "absent", drifted_git, git_only)
+    if code_o != 1:
+        bad(f"check --only both, 0 artifact keys, git drift: exit {code_o}, want 1 — {line_o!r}")
+    elif not line_o.startswith("DRIFT — 2 key(s) compared (git: 2, artifact: 0)"):
+        bad(f"check --only both, 0 artifact keys: the line must name DRIFT + counts — {line_o!r}")
+    elif rem_o is None or "--write" not in rem_o:
+        bad("check --only both, git drift: the DRIFT remedy (--write) must be emitted")
+    else:
+        ok("default --only both, 0 artifact keys: a git DRIFT exits 1 with --write, never N/A")
+
+    want_g = (
+        "DRIFT — 2 key(s) compared (git: 2, artifact: 0); artifact present; "
+        "artifact axis out of scope (--only git)"
+    )
+    code_g, line_g, _ = check("git", "default", "complete", drifted_git, git_only)
+    if code_g == 1 and line_g == want_g:
+        ok("--only git: a DRIFT still names the artifact axis it did NOT compare (70572 wording)")
+    else:
+        bad(f"check --only git, git drift: want {want_g!r}, got {line_g!r} (exit {code_g})")
+
+    # The staleness job's live shape: the trio disagrees, the git axes agree -> STALE, and the line says
+    # so instead of "OK — 3 key(s) compared" (the old non-OK branch's status word).
+    art_only = {
+        "artifact": "jack-v0.2.0-gBBBB-linux-x64.tar.gz", "artifact_sha256": "22",
+        "artifact_source_sha": "BBBB",
+    }
+    code_s, line_s, rem_s = check("artifact", "default", "complete", trio_stale, art_only)
+    if code_s == 1 and line_s.startswith("STALE — 3 key(s) compared") and rem_s and "--write" not in rem_s:
+        ok("--only artifact: a STALE names its verdict (never 'OK —') and the remedy bans --write")
+    else:
+        bad(f"check --only artifact, stale trio: exit {code_s}, line {line_s!r}, remedy {rem_s!r}")
 
     # WIRING GATE (#198 ruling): ONE job per kind — falsification BLOCKS, staleness REPORTS off-tag.
     if ci_wiring_ok():
@@ -686,8 +774,6 @@ def main() -> int:
         fields = {k: v for k, v in fields.items() if k in GIT_AXES}
     elif args.only == "artifact":
         fields = {k: v for k, v in fields.items() if k not in GIT_AXES}
-    n_git = sum(1 for k in fields if k in GIT_AXES)
-    n_art = len(fields) - n_git
     committed = ev.read_text()
     if args.write:
         # --write clears the GIT AXES only. It PRESERVES nonce + container_image, so it must never be
@@ -698,24 +784,15 @@ def main() -> int:
             f"(nonce/container_image preserved)"
         )
         return 0
-    # ZERO artifact keys (and artifact is in scope): `classify` would say OK for the trivial reason
-    # that the artifact lines are not in `fields` — it never looked at them. That green line is the
-    # defect; the code and the wording come from `report`, which distinguishes the skip from the break.
-    if args.only != "git" and n_art == 0:
-        code, line = report(args.only, kind, state, n_git, n_art)
-        print(f"{EVIDENCE}: {line}", file=sys.stderr if code else sys.stdout)
-        return code
-    _, line = report(args.only, kind, state, n_git, n_art)
-    verdict, detail = classify(committed, fields)
-    if verdict == "OK":
-        print(f"{EVIDENCE}: {line}")
-        return 0
-    # Non-OK => exit 1. WHICH job runs this decides what a failure means (#198 ruling): the
-    # FALSIFICATION job (`--only git`) BLOCKS everywhere; the STALENESS job (`--only artifact`) is
-    # `allow_failure` off-tag and blocking on a tag. The verdict itself (DRIFT/STALE) is in the message.
-    print(f"{EVIDENCE} — {line}", file=sys.stderr)
-    print(remedy(verdict, detail), file=sys.stderr)
-    return 1
+    # `check` compares EVERY in-scope axis before it describes the run, so a zero-artifact `--only
+    # both` run cannot answer "N/A" over a git drift. WHICH job runs this decides what a failure
+    # means (#198 ruling): the FALSIFICATION job (`--only git`) BLOCKS everywhere; the STALENESS job
+    # (`--only artifact`) is `allow_failure` off-tag and blocking on a tag.
+    code, line, rem = check(args.only, kind, state, committed, fields)
+    print(f"{EVIDENCE}: {line}", file=sys.stderr if code else sys.stdout)
+    if rem:
+        print(rem, file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
