@@ -51,10 +51,10 @@ fn serve_stub() -> (String, Arc<Mutex<Vec<String>>>) {
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { break };
             let request = read_request(&mut sock);
-            let body = request
-                .split_once("\r\n\r\n")
-                .map(|(_, body)| body.to_string())
-                .unwrap_or_default();
+            let body = match request.split_once("\r\n\r\n") {
+                Some((_, body)) => body.to_string(),
+                None => String::new(),
+            };
             seen_in_server.lock().unwrap().push(body);
 
             let payload = json!({
@@ -106,8 +106,10 @@ fn read_request(sock: &mut std::net::TcpStream) -> String {
                 .lines()
                 .find_map(|line| {
                     let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse::<usize>().ok())?
+                    if !name.eq_ignore_ascii_case("content-length") {
+                        return None;
+                    }
+                    value.trim().parse::<usize>().ok()
                 })
                 .unwrap_or(0);
             if buf.len() >= pos + 4 + len {
