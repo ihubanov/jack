@@ -59,6 +59,33 @@ Window resize, scrollback, wide/CJK text, any key sequence not in the script, fi
 onboarding/trust flows, and live-model reply text. A PASS here is 120×40 parity for this one
 script — nothing wider.
 
+**This gate cannot fail a no-op Ctrl-C.** `ctrl-c.txt` is byte-identical to `submit.txt`
+(771 B, blob `4e4070f1`), and `manifest.json` records `oracle_exited_on_ctrl_c: false` — the
+reference neither exited nor changed its grid, so the step is a no-op on both sides and a Jack
+whose Ctrl-C does nothing passes it for exactly the same reason. This baseline is therefore
+**not coverage for T-38's dialog semantics** (Ctrl-C resolving an open dialog); the discriminating
+step — Ctrl-C with a dialog open, asserting a specific recorded observable (dismiss / exit /
+no-op), with no preference among the three — is a new capture belonging to #133/T-38, not to this
+fixture set. Do not cite this gate as T-38 coverage, and do not "fix" it by editing `ctrl-c.txt`.
+
+## CI wiring (and what it was measured against)
+
+The `tui-parity` job in `.gitlab-ci.yml` runs `--self-test` and then the recorded-baseline form on
+every change to the TUI crates, this tool, the script, or these fixtures. It builds the binary with
+`-p jack-cli --features tui` — a build without that feature has no interactive path, so the gate
+would report an empty grid (a divergence, correctly, but a meaningless one).
+
+`pyte` is pinned to **0.8.2**, the version that recorded these grids. Both sides are rendered by
+the same emulator, so a version change could move cells on BOTH sides and still compare equal —
+a vacuous PASS. If the pin moves, re-record and re-prove the controls.
+
+Measured 2026-10-22 against the **CI-built shipped binary** from `main` `36250de7` (the `build`
+job's artifact, not a local build): **`TUI PARITY: PASS`**. The paired control is the same binary
+built WITHOUT `--features tui`: **`TUI PARITY: FAIL`**, `[paint] jack rendered NOTHING (empty
+grid) — divergence, not a skip`. The historical FAIL-on-Jack evidence (the gate's first run at
+`236f12a`) stays in `docs/provenance/ci/133-tui-parity-gate.md`; this section records that the
+gate is now wired, not that Jack always failed.
+
 ## Re-recording
 
 ```

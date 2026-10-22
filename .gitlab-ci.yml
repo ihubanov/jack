@@ -161,6 +161,12 @@ gate-wiring:
   stage: lint
   script:
     - bash conformance/gates/gate-wiring/check.sh --self-test
+    # #205 — the pty-suite meta-check lives INSIDE this directory, where check.sh's directory
+    # enumeration cannot see it, so it must be invoked BY PATH (its header says so). It keeps the
+    # gate1..gate54 suite NAMED by a job (`feature-tui`), pins the fn count to 54, and bans the
+    # fixed-tick waits — the three ways the suite can read green while running nothing.
+    - bash conformance/gates/gate-wiring/tui-pty-coverage.sh --self-test
+    - bash conformance/gates/gate-wiring/tui-pty-coverage.sh
 
 # needs-coherence (#204). `gate-wiring` answers "is every gate RUN?"; this answers the question one
 # level down — "can the pipeline that runs them EXIST?". A job that carries `needs: [X]` but is
@@ -1039,6 +1045,58 @@ conformance:
     # Absolute path: the runner `cd`s into conformance/, so a relative JACK_BIN would resolve
     # under conformance/ and miss the repo-root binary.
     - JACK_BIN="$CI_PROJECT_DIR/target/debug/jack" bash conformance/run.sh
+
+# TUI parity gate (#133, closes M5) — drives JACK's OWN TUI through the same real-PTY, 120x40
+# mechanics the reference harness `conformance/tools/capture_tui.py` was built with, and diffs
+# its rendered pyte grid step-by-step against the RECORDED reference grids in
+# `conformance/fixtures/tui/parity`. This is the gate #72 never had: M5 closed green while the
+# TUI could not echo a keystroke, because the suite compared Jack to a spec written from partial
+# observation, never to the thing Jack reimplements.
+#
+# Recorded oracle, not the live one: the reference is a ~1-in-4 startup-crash flaky oracle, and
+# even reference-vs-reference diverged under a fixed settle window. The baseline removes it from
+# the scored path while `--self-test` proves the diff still discriminates (a diverged step, an
+# empty grid, and an exit mismatch are each rejected before the real run).
+#
+# pyte is pinned to 0.8.2 — the version in the venv that RECORDED the baseline. Both sides must
+# be rendered by the same emulator: a different pyte could change cells on BOTH sides and still
+# compare equal, turning a version drift into a vacuous PASS. Re-record the baseline if the pin
+# moves (see conformance/fixtures/tui/parity/README.md).
+#
+# The pipeline is built with the SAME feature gate as `feature-tui` (`-p jack-cli --features tui`):
+# without it the binary has no interactive path and the gate fails with an empty grid, which is a
+# divergence, not a skip. Non-coverage (declared): resize, scrollback, wide/CJK text, any key
+# sequence not in `tui_parity_script.txt`, and live-model reply wording (masked to `<REPLY>`).
+tui-parity:
+  extends: .cargo-job
+  stage: conformance
+  rules:
+    - changes:
+        - "crates/jack-tui/**/*"
+        - "crates/jack-cli/**/*"
+        - "conformance/tools/tui_parity_gate.py"
+        - "conformance/tools/tui_parity_script.txt"
+        - "conformance/tools/capture_tui.py"
+        - "conformance/fixtures/tui/parity/**/*"
+        - ".gitlab-ci.yml"
+        - Cargo.toml
+        - Cargo.lock
+  script:
+    # python3 itself is not in the rust image (same reason `hunch-zipapp` installs it); egress
+    # runs through the default authenticated proxy. `git` is needed by the gate's clean-repo
+    # fixture, not by the build.
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv git
+    - python3 -m venv /tmp/ptyenv
+    - /tmp/ptyenv/bin/pip install --quiet "pyte==0.8.2"
+    - cargo build -p jack-cli --features tui
+    # Prove the gate discriminates BEFORE scoring the product: pure python, no PTY.
+    - /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --self-test
+    # The measurement. `--baseline` compares against the committed reference grids; a FAIL here
+    # is a finding about Jack's rendered grid, not a gate bug (the control above rules that out).
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --baseline conformance/fixtures/tui/parity
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_script.txt
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all

@@ -806,15 +806,20 @@ def self_test():
     if diff_steps([("paint", ref_banner)], [("paint", "❯ \n↑↓ scroll")], None, None) == []:
         ok("a banner on one side only is NOT a divergence (declared non-comparison region)")
     else:
-        bad(f"banner presence (HOME state) must not fail parity: "
-            f"{diff_steps([('paint', ref_banner)], [('paint', '❯ \n↑↓ scroll')], None, None)}")
+        # Hoisted out of the f-string: a backslash inside an f-string expression part is a
+        # SyntaxError before Python 3.12 (PEP 701), and the CI gate image runs 3.11.
+        got = diff_steps([("paint", ref_banner)], [("paint", "❯ \n↑↓ scroll")], None, None)
+        bad(f"banner presence (HOME state) must not fail parity: {got}")
 
     # The reference pads the prompt with NBSP (measured); NBSP is a rendering artifact, a space is
     # legible content. The hint/status row is product copy on both sides -> one marker.
-    if normalise("❯\u00a0hello world") == ["❯ hello world"]:
+    nbsp_pad = normalise("❯\u00a0hello world")
+    if nbsp_pad == ["❯ hello world"]:
         ok("normalise maps the reference's NBSP prompt pad to a space")
     else:
-        bad(f"NBSP pad must normalise to a space: {normalise('❯\u00a0hello world')}")
+        # Hoisted: a \u escape inside an f-string expression part is a SyntaxError before
+        # Python 3.12 (PEP 701), and the CI gate image runs 3.11.
+        bad(f"NBSP pad must normalise to a space: {nbsp_pad}")
     if normalise("  ? for shortcuts                ● high ·") == ["<HINTS>"] and \
             normalise("↑↓ scroll · / cmds · ⇥ complete · ^C cancel · ^D exit") == ["<HINTS>"]:
         ok("normalise collapses the composer hint/status row to one marker")
