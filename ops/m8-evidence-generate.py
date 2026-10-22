@@ -513,6 +513,17 @@ def self_test() -> int:
             "ERROR",
         ),
         (
+            # The live shape of the MR row (job 71046 on p5650): same throwaway sentence as the cell
+            # above, but with the 'artifact absent' descriptor because there is no build to download.
+            # The branch was pinned with 'complete' and the descriptor elsewhere; this pins the
+            # composition CI actually prints, so a wording drift on the absent MR row cannot pass.
+            "MR pipeline with an empty dist/: throwaway sentence with the absent descriptor",
+            ("artifact", "mr", "absent", 0, 0), 0,
+            ("N/A — 0 key(s) compared (git: 0, artifact: 0); artifact absent",
+             "a branch/MR tarball is a throwaway"),
+            "ERROR",
+        ),
+        (
             "zero artifact keys on a default-branch push: dist/ is empty, cause NOT asserted",
             ("artifact", "default", "absent", 0, 0), 0,
             ("N/A — 0 key(s) compared", "dist/ holds no tarball for this pipeline"),
