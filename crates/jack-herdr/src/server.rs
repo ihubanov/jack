@@ -23,7 +23,7 @@
 //! the `stream_sock` pane-metadata token, never a reconstructed one. Callers pass a path; the
 //! pane-metadata advertisement (`pane report-metadata`, §2) is a follow-up.
 
-use crate::hub::Hub;
+use crate::hub::{frame_seq, Hub};
 use crate::{encode, AgentFrame, ClientFrame, PROTO};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -107,12 +107,12 @@ impl Producer {
         rx
     }
 
-    fn ready(&self, replay: bool) -> AgentFrame {
+    fn ready(&self, seq: u64, replay: bool) -> AgentFrame {
         AgentFrame::Ready {
             proto: PROTO,
             agent: self.inner.agent.clone(),
             session: self.inner.session.clone(),
-            seq: self.high_water(),
+            seq,
             replay,
             participants: Vec::new(),
             pending: Vec::new(),
@@ -192,22 +192,36 @@ fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<(
         }
     };
 
-    // `ready` first, carrying the HIGH-WATER mark; `replay` marks a catch-up connection (§6).
-    let ready = producer.ready(from_seq.is_some());
-    writer.write_all(encode(&ready)?.as_bytes())?;
-
-    // Subscribe BEFORE replaying so no live frame is missed between the two.
+    // Subscribe BEFORE the `ready` snapshot. A publish landing between the snapshot and the
+    // subscribe would be recorded (raising the high-water mark) yet never fanned out to this
+    // connection — the client would then wait forever for a frame the server never sends.
     let rx = producer.subscribe();
 
+    // Snapshot the high-water mark and the replay set under one lock so the two agree.
+    let (high_water, replay) = {
+        let hub = producer.inner.hub.lock().unwrap();
+        let replay: Vec<AgentFrame> = from_seq
+            .map(|from| hub.replay_from(from).into_iter().cloned().collect())
+            .unwrap_or_default();
+        (hub.high_water(), replay)
+    };
+
+    // `ready` first, carrying the HIGH-WATER mark; `replay` marks a catch-up connection (§6).
+    let ready = producer.ready(high_water, from_seq.is_some());
+    writer.write_all(encode(&ready)?.as_bytes())?;
+
     // Replay held frames with `seq > from_seq` (§6).
-    if let Some(from) = from_seq {
-        for f in producer.inner.hub.lock().unwrap().replay_from(from) {
-            writer.write_all(encode(f)?.as_bytes())?;
-        }
+    for f in &replay {
+        writer.write_all(encode(f)?.as_bytes())?;
     }
 
-    // Live: stream frames until the client disconnects.
+    // Live: stream frames until the client disconnects. A catch-up connection subscribed
+    // before the snapshot, so frames at or below the high-water mark can also arrive on the
+    // channel; those were replayed above, so skip them rather than send them twice.
     for frame in rx {
+        if from_seq.is_some() && frame_seq(&frame).is_some_and(|seq| seq <= high_water) {
+            continue;
+        }
         if writer.write_all(encode(&frame)?.as_bytes()).is_err() {
             break;
         }
@@ -220,6 +234,7 @@ fn serve_connection(producer: Producer, stream: UnixStream) -> std::io::Result<(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
 
     fn tmp_sock(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -232,10 +247,26 @@ mod tests {
         ))
     }
 
+    /// A test-side client with bounded waits. A blocking `UnixStream` read on a server that
+    /// never writes would hang the job until GitLab reclaims it; with a timeout it is a
+    /// failing test in ~2s that names the wait.
+    fn connect(path: &Path) -> UnixStream {
+        let client = UnixStream::connect(path).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("set write timeout");
+        client
+    }
+
     fn read_frame(r: &mut BufReader<UnixStream>) -> AgentFrame {
         let mut line = String::new();
-        r.read_line(&mut line).expect("read line");
-        serde_json::from_str(line.trim_end()).expect("parse frame")
+        match r.read_line(&mut line) {
+            Ok(_) => serde_json::from_str(line.trim_end()).expect("parse frame"),
+            Err(e) => panic!("read frame: the server wrote nothing within the test timeout: {e}"),
+        }
     }
 
     #[test]
@@ -245,7 +276,7 @@ mod tests {
         let producer = server.producer();
 
         // A subscriber connects and says hello (live-only, no from_seq).
-        let client = UnixStream::connect(&path).expect("connect");
+        let client = connect(&path);
         let mut w = client.try_clone().unwrap();
         w.write_all(
             encode(&ClientFrame::Hello {
@@ -277,6 +308,42 @@ mod tests {
         }
     }
 
+    /// Regression: a publish racing the handshake must still reach the subscriber. The server
+    /// used to snapshot `ready` (and the high-water mark) BEFORE subscribing, so a publish in
+    /// that gap was recorded but never fanned out — and the client blocked forever on its next
+    /// read. Each round publishes the instant `ready` is seen, which is exactly that gap.
+    #[test]
+    fn a_frame_published_right_after_ready_is_not_lost() {
+        let path = tmp_sock("handshake-race");
+        let server = Server::bind(&path, "jack", "s4").expect("bind");
+        let producer = server.producer();
+        for round in 1..=20 {
+            let client = connect(&path);
+            let mut w = client.try_clone().unwrap();
+            w.write_all(
+                encode(&ClientFrame::Hello {
+                    proto: PROTO,
+                    client: "herdr-web".into(),
+                    from_seq: None,
+                    id: None,
+                })
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut r = BufReader::new(client.try_clone().unwrap());
+            match read_frame(&mut r) {
+                AgentFrame::Ready { .. } => {}
+                other => panic!("expected ready, got {other:?}"),
+            }
+            producer.publish(json!({"type": "assistant", "round": round}), None);
+            match read_frame(&mut r) {
+                AgentFrame::Frame { msg, .. } => assert_eq!(msg["round"], json!(round)),
+                other => panic!("expected frame, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn replay_honours_from_seq() {
         let path = tmp_sock("replay");
@@ -288,7 +355,7 @@ mod tests {
         assert_eq!(p.high_water(), 8);
 
         // A catch-up subscriber asks from_seq=6 → ready(high-water=8) then replay seq 7,8.
-        let client = UnixStream::connect(&path).expect("connect");
+        let client = connect(&path);
         let mut w = client.try_clone().unwrap();
         w.write_all(
             encode(&ClientFrame::Hello {
