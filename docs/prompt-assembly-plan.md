@@ -6,19 +6,23 @@ this file is the durable index. Same status vocabulary and the same four-count r
 
 ---
 
-## 0. Where Jack stands today
+## 0. Where Jack stood when this register was filed (2026-10-15)
 
-Jack sends **one flat constant** as the request `system` on every turn —
-`JACK_SYSTEM_PROMPT`, `crates/jack-core/src/agent.rs:35-41`, four sentences of identity. There is
-no assembler, no section list, no cache boundary, no environment block, no memory injection, and no
-tool policy in the prompt at all.
+*(Kept as the baseline the rows below were scored against; the current state is the §2/§3 status
+columns, not this paragraph — re-measured 2026-10-22, when every lead section P-04…P-13 and the
+sub-agent prompts were present at the shipped seam.)*
 
-Sub-agents are worse than partial. `crates/jack-core/src/agents.rs` knows subagent **types** and
+Jack then sent **one flat constant** as the request `system` on every turn —
+`JACK_SYSTEM_PROMPT`, `crates/jack-core/src/agent.rs:35-41` at filing (now `:37-52`), four sentences
+of identity. There was no assembler, no section list, no cache boundary, no environment block, no
+memory injection, and no tool policy in the prompt at all.
+
+Sub-agents were worse than partial. `crates/jack-core/src/agents.rs` knew subagent **types** and
 their tool allowlists (`tool_allowlist`, `:163`) because the `Agent` tool's description was
-observed — but the file contains no `system` field anywhere. **A spawned sub-agent is sent no system
-prompt of its own.** Every sub-agent behaviour the harness spec relies on — Explore's read-only
-discipline, Plan's refusal to write, the verifier's `VERDICT:` contract — is unenforced by
-construction.
+observed — but the file contained no `system` field anywhere. **A spawned sub-agent was sent no
+system prompt of its own.** Every sub-agent behaviour the harness spec relies on — Explore's
+read-only discipline, Plan's refusal to write, the verifier's `VERDICT:` contract — was unenforced
+by construction.
 
 ## 1. The one decision that is not mine (AWAITING OPERATOR)
 
@@ -69,8 +73,8 @@ Jack's text for the "not reproduced in full" gap), §8 (the *generalised* text i
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| P-01 | A prompt **assembler**: ordered named sections concatenated per session, replacing the single constant | `IN-FLIGHT` | `prompt.rs` registry; **wired** by `jack-core/p-conditional-sections` — the live `-p` turn, the interactive launch and `--dump-system-prompt` now all compose through `session_facts::compose`, so the assembler is no longer dead (`git grep 'prompt::assemble' crates/jack-cli` hits) |
-| P-02 | A **static/dynamic boundary**: everything above it is identical across sessions and cacheable, everything below is per-session | `IN-FLIGHT` | enforced in `assemble_with`; the boundary property test + a conditional-section-above-the-line refusal test pin it — wired by the same MR as P-01 |
+| P-01 | A prompt **assembler**: ordered named sections concatenated per session, replacing the single constant | `PRESENT` | `prompt.rs` registry; the live `-p` turn, the interactive launch and `--dump-system-prompt` all compose through `session_facts::compose`. Pinned at the shipped-binary seam by `crates/jack-cli/tests/dump.rs::dump_system_prompt_carries_every_spec_section_in_order` — the assembled body carries P-05…P-13 in the document's order, not a flat constant |
+| P-02 | A **static/dynamic boundary**: everything above it is identical across sessions and cacheable, everything below is per-session | `PRESENT` | enforced in `assemble_with`; `the_static_prefix_is_byte_identical_across_sessions` (static prefix) and the conditional-section-above-the-line refusal test pin it; the shipped-binary order test above also pins the split between P-10 and P-11 (the dynamic tail starts there). **Non-coverage:** the wire still sends one `system` block with no `cache_control` marker — the boundary is ordering-only today (`docs/spec/core/system-prompt.md`) |
 | P-03 | Identity preamble, with the interactive and non-interactive variants distinguished | `PARTIAL` | `SPEC_IDENTITY` is the §2.1 fence verbatim; **non-coverage:** only the interactive variant is shipped — SDK/non-interactive variants are not distinguished |
 | P-04 | Intro section, including the security-testing posture and the no-guessed-URLs rule | `PRESENT` | `SPEC_INTRO` = §2.2 fence verbatim; **non-coverage:** the Output Style first-sentence rewrite (couples with P-15) is not implemented |
 | P-05 | `# System` — output is user-visible, permission modes and denial handling, `<system-reminder>` tags are system-sourced, suspected injection in tool results is flagged to the user, hook feedback counts as the user's, context is compacted automatically | `PRESENT` | `SPEC_SYSTEM` = §2.3 fence verbatim; pinned by `golden_assembled_prompt_bytes` (!343 text, measured this MR) |
