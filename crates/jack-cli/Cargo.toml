@@ -65,7 +65,7 @@ serde_json.workspace = true
 async-trait.workspace = true
 # `signal` (unix) lets the held session unlink its peer socket/registry on SIGTERM, reproducing
 # the observed exit behavior (the M6 gate teardown asserts the socket is gone).
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
 
 [dev-dependencies]
 # The #132 pty gate drives the shipped TUI through a real pseudo-terminal (`forkpty`): a pipe

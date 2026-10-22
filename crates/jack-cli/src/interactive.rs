@@ -1532,7 +1532,9 @@ impl PermissionEngine for UiEngine {
                 let (reply, answer) = tokio::sync::oneshot::channel();
                 let ask = AskRequest {
                     request: jack_tui::PermissionRequest {
-                        call_id: String::new(),
+                        // #273: the dialog answers for the call that produced the ask, not for
+                        // an anonymous empty id.
+                        call_id: request.call_id.clone(),
                         tool: request.tool.clone(),
                         input: request.input.clone(),
                         reason,
@@ -2123,16 +2125,169 @@ struct SessionRunner {
 
 #[async_trait]
 impl ToolRunner for SessionRunner {
-    async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         let ctx = ToolContext {
             workspace_root: self.cwd.clone(),
             cwd: self.cwd.clone(),
-            call_id: String::new(),
+            call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
         };
         if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
             return crate::turn::tool_output(mcp.call(input.clone(), &ctx).await);
         }
         crate::turn::tool_output(self.runtime.invoke(tool, input.clone(), &ctx).await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jack_core::testing::StubProvider;
+    use jack_provider::{Event, Quirks};
+
+    /// A registered tool whose body is never reached while the policy asks.
+    struct Noop;
+
+    #[async_trait]
+    impl jack_tools::Tool for Noop {
+        fn name(&self) -> &str {
+            "Noop"
+        }
+        fn description(&self) -> &str {
+            "ask fixture"
+        }
+        fn schema(&self) -> Value {
+            serde_json::json!({ "type": "object" })
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> jack_tools::Outcome {
+            jack_tools::Outcome::ok("it ran")
+        }
+    }
+
+    /// A policy that always escalates, so every call produces a dialog ask.
+    struct AlwaysAsk;
+
+    #[async_trait]
+    impl PermissionEngine for AlwaysAsk {
+        async fn evaluate(
+            &self,
+            request: &jack_perm::PermissionRequest,
+            _ctx: &PermissionContext,
+        ) -> Decision {
+            Decision::Ask {
+                reason: format!("approve {}?", request.tool),
+            }
+        }
+        fn dangerous_patterns(&self) -> &[jack_perm::DangerousPattern] {
+            &[]
+        }
+    }
+
+    /// Records the ids the loop announces to the renderer. The ask must agree with this
+    /// observation, so the assertion is made at the child seam rather than against the code
+    /// under test reading its own value back.
+    struct CallIds(std::sync::Mutex<Vec<String>>);
+
+    impl jack_core::TurnObserver for CallIds {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, call_id: &str, _name: &str, _input: &Value) {
+            self.0.lock().unwrap().push(call_id.to_string());
+        }
+        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+    }
+
+    /// #273 acceptance. Two asks for the **same tool** in one turn reach the dialog carrying the
+    /// provider's own, distinct call ids — the oracle is the scripted `ToolCallDelta` ids, owned
+    /// by this test, not read back from the code under test. An empty-id sentinel fails the first
+    /// assertion; a shared id fails the distinctness assertion; an id minted inside the ask is
+    /// caught by exact equality to the scripted values. The `tool_call` observation is compared
+    /// too, so the producer and the dialog are shown to agree on the same identity.
+    #[tokio::test]
+    async fn permission_dialog_receives_the_models_call_id() {
+        let provider = StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "call_a".into(),
+                    name: Some("Noop".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::ToolCallDelta {
+                    id: "call_b".into(),
+                    name: Some("Noop".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: jack_provider::StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: jack_provider::StopReason::EndTurn,
+                },
+            ]);
+
+        let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<AskRequest>();
+        let mut set = jack_tools::ToolSet::new();
+        set.register(Arc::new(Noop));
+        let runtime = jack_tools::ToolRuntime::new(
+            set,
+            Arc::new(UiEngine {
+                inner: Arc::new(AlwaysAsk),
+                asks: ask_tx,
+            }),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        );
+        // The production interactive runner: this is the seam that used to stamp `String::new()`.
+        let agent = Agent::new(Box::new(provider), AgentConfig::default()).with_tools(
+            vec![],
+            Box::new(SessionRunner {
+                runtime,
+                mcp: Vec::new(),
+                cwd: std::env::temp_dir(),
+                allowed_roots: Vec::new(),
+            }),
+        );
+
+        // Answer each ask as it arrives. The agent awaits the reply inside `evaluate`, so the
+        // two futures must be driven concurrently; `join!` (not `spawn`) keeps the test free of
+        // `Send` bounds. Timeouts make a broken wiring fail the test instead of hanging CI.
+        let serve = async move {
+            let mut seen = Vec::new();
+            for n in 1..=2 {
+                match tokio::time::timeout(std::time::Duration::from_secs(10), ask_rx.recv()).await
+                {
+                    Ok(Some(ask)) => {
+                        seen.push(ask.request.call_id.clone());
+                        assert_eq!(ask.request.tool, "Noop");
+                        let _ = ask.reply.send(PermissionDecision::Allow);
+                    }
+                    Ok(None) => panic!("ask channel closed before ask #{n}"),
+                    Err(_) => panic!("timed out waiting for ask #{n}"),
+                }
+            }
+            seen
+        };
+        let observer = CallIds(std::sync::Mutex::new(Vec::new()));
+        let (turn, seen) = tokio::join!(agent.run_with(vec![], Some(&observer)), serve);
+        turn.expect("stub turn completes");
+        assert_eq!(
+            seen,
+            vec!["call_a", "call_b"],
+            "each ask must carry the provider's own call id"
+        );
+        assert_eq!(
+            *observer.0.lock().unwrap(),
+            seen,
+            "the dialog must answer with the id the loop announced for that call"
+        );
+        assert_ne!(
+            seen[0], seen[1],
+            "two asks must be independently identifiable"
+        );
     }
 }

@@ -71,6 +71,10 @@ impl ToolRuntime {
         };
 
         let request = PermissionRequest {
+            // #273: the ask is identified by the model's call id, carried on the context that
+            // every runner constructs. Never `String::new()` here — an empty id would collide
+            // two asks for the same tool.
+            call_id: ctx.call_id.clone(),
             tool: name.to_string(),
             input: input.clone(),
         };
@@ -155,6 +159,48 @@ mod tests {
             std::env::temp_dir(),
             WorkspaceTrust::Trusted,
         )
+    }
+
+    /// #273: the request handed to the policy engine must carry the context's call id. This is
+    /// the producer seam — an empty id here is what made every ask indistinguishable downstream.
+    #[tokio::test]
+    async fn permission_request_carries_the_context_call_id() {
+        struct Recording(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        #[async_trait]
+        impl PermissionEngine for Recording {
+            async fn evaluate(
+                &self,
+                request: &PermissionRequest,
+                _ctx: &PermissionContext,
+            ) -> Decision {
+                self.0.lock().unwrap().push(request.call_id.clone());
+                Decision::Deny {
+                    reason: "recorded".into(),
+                }
+            }
+            fn dangerous_patterns(&self) -> &[DangerousPattern] {
+                &[]
+            }
+        }
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut set = ToolSet::new();
+        set.register(Arc::new(Counting {
+            runs: Arc::new(AtomicUsize::new(0)),
+        }));
+        let rt = ToolRuntime::new(
+            set,
+            Arc::new(Recording(seen.clone())),
+            std::env::temp_dir(),
+            WorkspaceTrust::Trusted,
+        );
+        let _ = rt.invoke("Counting", json!({}), &ctx()).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["rt"],
+            "the policy must see the same id the caller put on the ToolContext"
+        );
     }
 
     #[tokio::test]

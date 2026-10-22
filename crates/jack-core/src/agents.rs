@@ -1268,7 +1268,7 @@ impl<S: SubagentSpawner> AgentToolRunner<S> {
 
 #[async_trait]
 impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
-    async fn run(&self, tool: &str, input: &Value) -> ToolOutput {
+    async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         if tool == AGENT_TOOL_NAME {
             return match SubagentSpec::from_input(input) {
                 Ok(spec) => self.spawner.spawn(spec).await,
@@ -1281,7 +1281,9 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
             };
         }
         match &self.inner {
-            Some(inner) => inner.run(tool, input).await,
+            // The Agent tool itself never prompts; every other tool is delegated with the id
+            // intact so a permission-bearing inner runner can attribute its ask (#273).
+            Some(inner) => inner.run(call_id, tool, input).await,
             None => ToolOutput {
                 content: format!("no tool runner configured; cannot run `{tool}`"),
                 blocks: None,

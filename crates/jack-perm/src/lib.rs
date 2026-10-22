@@ -72,6 +72,13 @@ pub enum WorkspaceTrust {
 /// A proposed tool call awaiting a permission verdict.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRequest {
+    /// The model's tool-call id for this invocation (#273).
+    ///
+    /// This is the identity of the ask, not a label: a consumer that keys an answer by call id
+    /// must be able to tell two asks for the same tool apart. It is threaded from the turn loop
+    /// through every caller; an empty value is a producer defect, never a legal "anonymous"
+    /// request.
+    pub call_id: String,
     /// The name of the tool being proposed.
     pub tool: String,
     /// The raw arguments the model supplied.

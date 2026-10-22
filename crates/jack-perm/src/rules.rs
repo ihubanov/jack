@@ -91,6 +91,7 @@ mod tests {
 
     fn req(tool: &str) -> PermissionRequest {
         PermissionRequest {
+            call_id: "test-call".into(),
             tool: tool.into(),
             input: json!({ "command": "echo hi" }),
         }
