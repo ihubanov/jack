@@ -26,7 +26,7 @@
 //! OS-assigned port. The operator's live node is never read, written, or health-checked.
 
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -119,18 +119,32 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
-/// Write the stand-in node and make it executable.
-fn write_stand_in(path: &Path) -> PathBuf {
+/// Install `body` at `path` and make it executable.
+///
+/// The bytes land in a sibling temp file that is chmod'd and then renamed over `path`. Writing
+/// `path` in place leaves a window where it is open for writing; a concurrent `fork()` from
+/// another test thread inherits that fd, and the child's `execve` of `path` then fails with
+/// ETXTBSY ("Text file busy"). `rename` never opens the target for writing, so the window does
+/// not exist. Two controls back it: `reinstalling_the_executable_changes_the_destination_inode`
+/// (deterministic) and `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail`.
+fn write_executable(path: &Path, body: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create stand-in dir");
     }
-    std::fs::write(path, STAND_IN_NODE).expect("write stand-in node");
-    let mut perms = std::fs::metadata(path)
+    let staging = path.with_extension("tmp-stand-in");
+    std::fs::write(&staging, body).expect("write stand-in node");
+    let mut perms = std::fs::metadata(&staging)
         .expect("stat stand-in")
         .permissions();
     perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).expect("make stand-in executable");
+    std::fs::set_permissions(&staging, perms).expect("make stand-in executable");
+    std::fs::rename(&staging, path).expect("install stand-in node");
     path.to_path_buf()
+}
+
+/// Write the stand-in node and make it executable.
+fn write_stand_in(path: &Path) -> PathBuf {
+    write_executable(path, STAND_IN_NODE)
 }
 
 /// The agent id the shipped binary will send: the Ed25519 id of the one key.
@@ -414,6 +428,114 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
         "a refused wipe deleted the brain's state anyway"
     );
     drop(stand_in);
+}
+
+/// The mechanism, deterministically: a reinstall must leave a NEW inode at the destination.
+///
+/// `rename` installs the staged inode, so the destination is never opened for writing. Writing in
+/// place would keep one inode for the file's whole life. This is a property of the implementation
+/// rather than of a lucky interleave, and it is the check that would catch the two latent helpers
+/// (`sage_node_signal.rs`, `sage_setup.rs`) if either ever raced a spawn.
+#[test]
+fn reinstalling_the_executable_changes_the_destination_inode() {
+    let dir = scratch("ino-change");
+    let path = dir.join("probe-bin");
+    let body = "#!/bin/sh\nexit 0\n";
+    write_executable(&path, body);
+    let first = std::fs::metadata(&path)
+        .expect("stat the first install")
+        .ino();
+    write_executable(&path, body);
+    let second = std::fs::metadata(&path)
+        .expect("stat the second install")
+        .ino();
+    assert_ne!(
+        first, second,
+        "a reinstall kept the destination inode — the executable is being opened for writing"
+    );
+}
+
+/// Control for `write_executable`: a spawn concurrent with a reinstall must never fail.
+///
+/// The red this guards (job 68968) is a *window*, not a deadline — a passing suite is equally
+/// consistent with "the window was never hit", so a green `cargo test` is not by itself a causal
+/// proof that the race is gone. This test hits the window deliberately: an installer reinstalls
+/// the executable continuously while the main thread execs the same path. On the write-in-place
+/// helper the installer holds `path` open for writing, and `execve` refuses a file that any
+/// process has open for writing (ETXTBSY); the rename helper only ever writes the staging inode,
+/// so the inode at `path` never has a writer.
+///
+/// The installer runs in a **child process**, deliberately. `rename` guarantees the cross-process
+/// property the fix is about: no process holds a write fd for the inode at `path`. Within one
+/// process that guarantee does not exist — `fork()` copies every fd, so the spawner's own child
+/// can inherit the installer thread's staging fd and then `execve` the inode `rename` just put at
+/// `path`. A same-process installer thread measures that unfixable window instead of the fix (it
+/// measured 8/200 ETXTBSY at d26cc58a).
+///
+/// Two ways this could green vacuously, both closed here: a *writer*-side failure is not silently
+/// ignored (the installer's exit status is checked and a panic fails the test, instead of leaving
+/// a static file that spawns cleanly forever), and the spawn is asserted on *any* error, not only
+/// ETXTBSY — a spawn that lands mid-write on a truncated image fails as a torn read (`ENOEXEC`),
+/// which is the same defect wearing another errno.
+#[test]
+fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
+    const ATTEMPTS: usize = 200;
+    /// `ETXTBSY` from `execve` — the write fd reaching the exec.
+    const ETXTBSY: i32 = 26;
+
+    let dir = scratch("exec-race");
+    let path = dir.join("probe-bin");
+    let body = "#!/bin/sh\nexit 0\n";
+    write_executable(&path, body);
+
+    // The installer: a child shell reinstalling `path` the way the helper does until the stop file
+    // appears. Paths and body travel as positional args, never interpolated into the script.
+    let stop = dir.join("stop");
+    let mut installer = Command::new("sh")
+        .arg("-c")
+        .arg(concat!(
+            "while [ ! -e \"$3\" ]; do ",
+            "printf '%s' \"$2\" > \"$1.tmp-stand-in\"; ",
+            "chmod 0755 \"$1.tmp-stand-in\"; ",
+            "mv -f \"$1.tmp-stand-in\" \"$1\"; ",
+            "done"
+        ))
+        .arg("sh")
+        .arg(&path)
+        .arg(body)
+        .arg(&stop)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start reinstall shell");
+
+    let mut busy = 0;
+    let mut other: Option<std::io::Error> = None;
+    for _ in 0..ATTEMPTS {
+        match Command::new(&path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(_) => {}
+            Err(err) if err.raw_os_error() == Some(ETXTBSY) => busy += 1,
+            Err(err) => {
+                other = Some(err);
+                break;
+            }
+        }
+    }
+    std::fs::write(&stop, b"").expect("stop the installer");
+    let status = installer.wait().expect("reinstall shell");
+    assert!(status.success(), "the installer shell failed: {status}");
+
+    if let Some(err) = other {
+        panic!("spawn failed for a reason other than ETXTBSY: {err}");
+    }
+    assert_eq!(
+        busy, 0,
+        "ETXTBSY on {busy}/{ATTEMPTS} execs: a concurrent write fd reached the executable"
+    );
 }
 
 /// Poll `addr` until it accepts a connection, bounded — a stand-in that never binds must fail the
