@@ -1067,6 +1067,12 @@ conformance:
 # without it the binary has no interactive path and the gate fails with an empty grid, which is a
 # divergence, not a skip. Non-coverage (declared): resize, scrollback, wide/CJK text, any key
 # sequence not in `tui_parity_script.txt`, and live-model reply wording (masked to `<REPLY>`).
+#
+# `jack-core`/`jack-provider` are inputs too, and leaving them out was a measured hole: the loop and
+# the streaming wire decide WHAT the TUI renders (row kinds, thinking/status rows, reply framing), so
+# a core-only change could reach green main having never been rendered through this gate. Cost is
+# honest: it now fires on most core MRs. This gate is the only thing measuring Jack's rendered grid,
+# so that is the price of the measurement being real.
 tui-parity:
   extends: .cargo-job
   stage: conformance
@@ -1074,6 +1080,8 @@ tui-parity:
     - changes:
         - "crates/jack-tui/**/*"
         - "crates/jack-cli/**/*"
+        - "crates/jack-core/**/*"
+        - "crates/jack-provider/**/*"
         - "conformance/tools/tui_parity_gate.py"
         - "conformance/tools/tui_parity_script.txt"
         - "conformance/tools/capture_tui.py"
