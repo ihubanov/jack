@@ -89,7 +89,7 @@ def pipeline_kind() -> str:
     `shipping_pipeline()` says WHETHER the artifact trio is compared; this says WHICH case, because a
     single boolean conflates states with OPPOSITE meanings when zero keys are derived: a tag is
     GUARANTEED a build (`.release-inputs` matches every tag), a default-branch commit may be
-    evidence-only (the diff missed `.release-inputs`, so no build ran — #198 flaw 2), a branch/MR
+    evidence-only (no build ran — #198 flaw 2), a branch/MR
     tarball is a THROWAWAY built from its own commit, and a local run built nothing unless the caller
     did. "Zero artifact keys" is a broken build in the first case and a normal skip in the others.
     """
@@ -323,9 +323,14 @@ def report(
             "artifact key can be derived — the build broke, it did not skip"
         )
     if kind == "default":
+        # No cause is asserted here, on purpose. `_dist_scan` sees an empty `dist/` and nothing else:
+        # this job reads no diff, no build status, and no artifact record, so it cannot distinguish
+        # "the diff missed .release-inputs" (no build created) from "the build ran and delivered
+        # nothing". Naming the first as THE cause would be this gate's own defect class — a line
+        # asserting a measurement it did not take.
         return 0, (
-            f"N/A — {counts}: no artifact this commit (the diff missed .release-inputs, so no build "
-            "ran); the artifact lines stay as committed"
+            f"N/A — {counts}: dist/ holds no tarball for this pipeline, so the artifact axis had "
+            "nothing to compare; the artifact lines stay as committed"
         )
     if kind == "local":
         return 0, (
@@ -508,10 +513,10 @@ def self_test() -> int:
             "ERROR",
         ),
         (
-            "evidence-only commit on main: no build ran",
+            "zero artifact keys on a default-branch push: dist/ is empty, cause NOT asserted",
             ("artifact", "default", "absent", 0, 0), 0,
-            ("N/A — 0 key(s) compared", "the diff missed .release-inputs"),
-            "ERROR",
+            ("N/A — 0 key(s) compared", "dist/ holds no tarball for this pipeline"),
+            "no build ran",
         ),
         (
             "partial build on main: tarball without a sidecar is BROKEN",
