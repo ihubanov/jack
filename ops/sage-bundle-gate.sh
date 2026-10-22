@@ -372,14 +372,38 @@ _self_test() {
 
     # ...and a LEGACY artifact carrying a baked endpoint must still RED: the scan is a property
     # of the artifact, not of the lock's presence. This is the gap that shipped before this fix.
+    # The install.sh must be the SHIPPED one, not a one-line stub: check_bundle is a
+    # `grep -rqaE` over the whole artifact, so a stub proves only that the pattern matches at
+    # line 1 — never that the scan covers a real installer with the embed line buried at the
+    # end. Assert the fixture is in that shape (same lesson as the SIGPIPE fixture at (3)
+    # above): a re-stubbed one-liner would silently stop the mutant from killing the scan.
     rm -rf "$tmp/stage"; mkdir -p "$tmp/stage"
     printf '#!/bin/sh\necho jack\n' >"$tmp/stage/jack"; chmod 755 "$tmp/stage/jack"
     mksage "sage-gui $tag (commit $short)" "$tmp/stage/sage-gui" 755
-    printf 'export JACK_EMBED_URL="https://baked.example/v1/embeddings"\n' >"$tmp/stage/install.sh"
+    cp "$ROOT/install.sh" "$tmp/stage/install.sh"
+    mkstage "$tmp/legacy_shipped.tgz"
+    # Control 1: the SHIPPED installer bakes nothing, so this shape must be GREEN. A red here
+    # means the fixture is broken (or install.sh really did ship a baked endpoint) — either way
+    # the baked-endpoint row below would no longer be evidence.
+    if ! check_bundle "$tmp/legacy_shipped.tgz" >/dev/null 2>&1; then
+        echo "FAIL: legacy artifact with the SHIPPED install.sh rejected — the fixture itself reds"; fails=$((fails + 1))
+    else echo "ok:   legacy artifact with the SHIPPED install.sh accepted"; fi
+    # Control 2: append the baked line at the END of that same file, so a scan that reads only
+    # the head of the file cannot pass this row.
+    printf 'export JACK_EMBED_URL="https://baked.example/v1/embeddings"\n' >>"$tmp/stage/install.sh"
+    local llines
+    llines="$(wc -l <"$tmp/stage/install.sh")"
+    if [ "$llines" -lt 100 ]; then
+        echo "FAIL: legacy baked fixture DISARMED — install.sh has $llines lines, so the baked line is near the top (a stub only proves the pattern matches)"; fails=$((fails + 1))
+    fi
     mkstage "$tmp/legacy_baked.tgz"
-    if check_bundle "$tmp/legacy_baked.tgz" >/dev/null 2>&1; then
+    local lbout lbrc=0
+    lbout="$(check_bundle "$tmp/legacy_baked.tgz" 2>&1)" || lbrc=$?
+    if [ "$lbrc" -eq 0 ]; then
         echo "FAIL: LEGACY artifact with a baked endpoint NOT caught (scan is inside the else)"; fails=$((fails + 1))
-    else echo "ok:   baked endpoint rejected in a LOCKLESS artifact"; fi
+    elif ! printf '%s' "$lbout" | grep -q 'BAKES an embedding endpoint'; then
+        echo "FAIL: legacy baked endpoint red for the WRONG reason: $lbout"; fails=$((fails + 1))
+    else echo "ok:   baked endpoint rejected in a LOCKLESS artifact (SHIPPED install.sh shape)"; fi
 
     # --- #276: four branches the mutation audit proved UNASSERTED ---------------------------
     # Each could have its EFFECT replaced and the suite still went green, because no fixture
@@ -452,7 +476,7 @@ PY276
     else echo "ok:   HUNCH_REQUIRED=0 without hunch.pyz accepted AND stated"; fi
 
     if [ "$fails" -eq 0 ]; then
-        echo "SELF-TEST PASS: matching accepted; missing/!exec/INCOMPLETE-PIN (all by message)/drift; large artifact not false-FAILed (ordering asserted); every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact; doc placeholder tolerated; legacy terminal line honest; #276 four branches by message (absent tarball, unextractable member, failing FULL extract, HUNCH_REQUIRED=0 note AND green)"
+        echo "SELF-TEST PASS: matching accepted; missing/!exec/INCOMPLETE-PIN (all by message)/drift; large artifact not false-FAILed (ordering asserted); every member row (missing AND empty); required hunch; tag/sha drift separately (sage+hunch); baked endpoint unquoted, double-quoted and IN A LEGACY artifact with the SHIPPED install.sh (no stub; line position asserted); doc placeholder tolerated; legacy terminal line honest; #276 four branches by message (absent tarball, unextractable member, failing FULL extract, HUNCH_REQUIRED=0 note AND green)"
         exit 0
     fi
     echo "SELF-TEST FAIL: $fails case(s)"; exit 1
