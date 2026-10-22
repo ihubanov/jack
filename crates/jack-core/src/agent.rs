@@ -3010,7 +3010,8 @@ mod tests {
             result.turns, 3,
             "tool round + silent turn + one forced turn"
         );
-        let last = provider.requests().last().expect("a third request");
+        let requests = provider.requests();
+        let last = requests.last().expect("a third request");
         let nudged = last
             .messages
             .iter()
