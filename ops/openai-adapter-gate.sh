@@ -265,8 +265,12 @@ do_self_test() {
   # (h) a non-executable path → precondition refusal (exit 2 exactly), never a vacuous PASS.
   rc=0; out="$(_run "$tmp/does-not-exist")" || rc=$?
   if [ "$rc" = 2 ]; then
-    grep -qF 'not found/executable' <<<"$out" || bad "refusal must name the binary precondition"
-    ok "missing binary -> refuse (exit 2)"
+    # One row, one verdict: a missing message must NOT also print an `ok`.
+    if grep -qF 'not found/executable' <<<"$out"; then
+      ok "missing binary -> refuse (exit 2), naming the binary precondition"
+    else
+      bad "refusal must name the binary precondition"
+    fi
   else
     bad "a missing binary must refuse with exit 2 (got $rc)"
   fi
