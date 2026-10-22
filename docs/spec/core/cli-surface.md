@@ -235,24 +235,26 @@ the exit-1 rejection, and emits `output_config.effort`; its resolved value is ob
 
 | Command | Purpose | Disposition | Grounding |
 |---|---|---|---|
-| `agents [options]` | List configured agents | implemented | `main.rs:667` `Subcommand` variant + `dump.rs:741` roster (#169) — User/Plugin/Built-in groups |
-| `auth` | Manage authentication (`login`, `logout`, `status`, `help`) | dropped-with-ruling | operator ruling 2026-10-14 (`docs/surface-plan.md` §RULING); refused by name — `main.rs:614` |
-| `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:605` |
-| `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:601` |
-| `mcp` | Configure and manage MCP servers (`add`, …) | gap | no `Subcommand` variant; declared `core-planned` — `surface-gaps.txt:38` (#155) |
-| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `main.rs` `TopSubcommand::Plugin` (visible, `visible_alias = "plugins"`), `plugin_cmd.rs`; implementation tracked in milestone 10 Plugins (#158–#161) |
-| `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:607` |
-| `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — `main.rs:603` |
+| `agents [options]` | List configured agents | implemented | `TopSubcommand::Agents` — `main.rs:708`, dispatched at `main.rs:908`; roster `dump.rs:761` `agent_roster()` (#169) — User/Plugin/Built-in groups |
+| `auth` | Manage authentication (`login`, `logout`, `status`, `help`) | dropped-with-ruling | operator ruling 2026-10-14 (`docs/surface-plan.md` §RULING); refused by name — variant `main.rs:681`, reason `main.rs:810` |
+| `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:672`, reason `main.rs:804` |
+| `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:668`, reason `main.rs:798` |
+| `mcp` | Configure and manage MCP servers (`add`, …) | implemented | `TopSubcommand::Mcp` — `main.rs:699`, dispatched at `main.rs:938` to `mcp_cmd.rs` (`list`/`add` act; `remove`/`add-json`/`serve` accepted-and-ignored). The variant is `#[cfg(feature = "live-transport")]` and `default = []` (`crates/jack-cli/Cargo.toml`), so the default rustc-1.87 build has no `mcp`; the release artifact this gate reads is built with it. One `mcp` leaf stays declared: `subcommand\|mcp/add-from-claude-desktop` and its level-3 twin in `conformance/surface-gaps.txt` — architect-ruled permanent DECLARED-MISSING (#170) |
+| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `TopSubcommand::Plugin` (`main.rs:729`, visible, `visible_alias = "plugins"`), dispatched at `main.rs:943`; refusal `plugin_cmd.rs:194` `run` → `refusal` (`:122`); implementation tracked in milestone 10 Plugins (#158–#161) |
+| `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:674`, reason `main.rs:807` |
+| `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:670`, reason `main.rs:801` |
 
-**Disposition (commands).** `main.rs:NNN` cites the `RefusedCommand` variant that makes the shipped
-binary refuse the command **by name** (non-zero exit + a reason naming what Jack does instead,
-`#155` bucket D). `gap` names a command with no `Subcommand` variant at all, declared `core-planned`
-in `conformance/surface-gaps.txt`. **`surface-only-pending`** names a command whose surface is
-present and whose `--help` renders while its implementation is still scoped — the Grounding cell
-says whether it **refuses by name** or is **accepted-and-ignored**, and presence is not a ruling
-that the feature was dropped. The `auth` ruling is the operator's 2026-10-14 decision
-(`docs/surface-plan.md`): Jack fronts no LLM account, so login/logout/token flows are a permanent
-non-goal.
+**Disposition (commands).** `main.rs:NNN` cites the `TopSubcommand` variant that carries the
+command; a refusal cites both that variant and the `refused_reason()` arm that makes the shipped
+binary refuse it **by name** (non-zero exit + a reason naming what Jack does instead, `#155` bucket
+D) — there is no `RefusedCommand` type. `gap` names a command with no `Subcommand` variant at all,
+declared `core-planned` in `conformance/surface-gaps.txt`; no §4 row carries `gap` at this
+revision. `implemented` names a command that ACTS rather than refuses (`agents`, `mcp`).
+**`surface-only-pending`** names a command whose surface is present and whose `--help` renders
+while its implementation is still scoped — the Grounding cell says whether it **refuses by name**
+or is **accepted-and-ignored**, and presence is not a ruling that the feature was dropped. The
+`auth` ruling is the operator's 2026-10-14 decision (`docs/surface-plan.md`): Jack fronts no LLM
+account, so login/logout/token flows are a permanent non-goal.
 
 **Observation:** each `<command> --help` executed and captured; exit 0 for all.
 Fixture `cli-subcommands-help.txt`. The top-level command list is in `cli-help.txt`.
