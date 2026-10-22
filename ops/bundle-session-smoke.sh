@@ -297,7 +297,13 @@ class Handler(BaseHTTPRequestHandler):
         # different break from one that got both and still failed on the client side.
         with open(rounds_file, "a", encoding="utf-8") as fh:
             fh.write("SENT %d\n" % len(raw))
-        # CALLER selected in tool_file — arm 3 asks for `sage_turn` (the write route the product
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(str(server.server_address[1]))
+server.serve_forever()
+PY
 
 # Judge backend stub: OpenAI-compatible. Only a constrained Y/N call counts as an ANSWER (hunch's
 # mode="auto" probe is unconstrained and gets a 400, exactly as ops/hunch-child-contract-test.py).
