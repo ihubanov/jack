@@ -32,13 +32,15 @@ they are the attestation, not a citation.
 ## Why `--self-test` matters
 
 A green run is worthless if the scan matches nothing. `--self-test` copies the corpus to a scratch
-tree and runs **the script itself**, asserting its **exit code** — so it proves the gate CAN FAIL, not
-just that the pattern compiles:
+tree and runs **the script itself**, asserting the **message** as well as the exit code — an exit
+code alone is satisfied by a traceback (a) or by never opening the planted file (b):
 
-1. a **clean** corpus → **exit 0** (the scan is not over-broad);
-2. a **planted** row whose basis is `claude-local/src/foo.ts` → **exit NON-ZERO** (the gate fails on a
-   real defect — without this, 0-of-169 is indistinguishable from a scan that matches nothing);
-3. a clean-room **negation** row → **exit 0** (attestations are not citations).
+1. a **clean** corpus → **exit 0**, and the OK line reports a parseable `scanned N provenance rows`;
+2. a **planted** row whose basis is `claude-local/src/foo.ts` → **exit NON-ZERO** *and* the output
+   names it (`FLAG …/999-selftest.md`, the planted basis text) — rc alone proves nothing;
+3. a clean-room **negation** row → **exit 0** *and* the OK line's count is case (1)'s count **+ 1**,
+   i.e. the planted row is inside the scan. The count is asserted relatively, so adding provenance
+   rows upstream never rots the control.
 
 CI runs `--self-test` before the live scan, so the gate can never pass vacuously.
 

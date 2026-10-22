@@ -118,18 +118,27 @@ def _report(flags, spec_flags):
     return 0
 
 
+SCANNED = re.compile(r"scanned (\d+) provenance rows")
+
+
 def self_test():
-    """Prove the GATE CAN FAIL: run the *script* (exit code, like the m6 gate's negatives)
-    over a scratch copy that is (1) clean -> exit 0, (2) planted with a reference-source row
-    -> exit NON-ZERO, (3) planted with a clean-room negation -> exit 0. Without (2) a clean
-    169-of-169 result is indistinguishable from a scan whose pattern never matches."""
+    """Prove the GATE CAN FAIL, and that its output NAMES what it found: run the *script*
+    over a scratch copy that is (1) clean -> exit 0 with a parseable row count, (2) planted
+    with a reference-source row -> exit NON-ZERO *and* print `FLAG <...999-selftest.md>` plus
+    that row's basis, (3) planted with a clean-room negation -> exit 0 *and* the OK line's
+    `scanned N provenance rows` is (1)'s count + 1.
+
+    rc alone is not enough in either direction: a traceback satisfies (2) without ever
+    flagging a row, and a scan that never opens the planted file satisfies (3) without ever
+    reading it. The (3) count is asserted RELATIVE to (1)'s so the control does not rot when
+    rows are added upstream."""
     here = os.path.abspath(__file__)                                    # .../conformance/gates/ip-provenance/scan.py
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(here))))
     tmp = tempfile.mkdtemp(prefix="ip-gate-")
 
-    def rc(path):
-        return subprocess.run([sys.executable, here, path],
-                              capture_output=True, text=True).returncode
+    def run(path):
+        p = subprocess.run([sys.executable, here, path], capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
 
     try:
         shutil.copytree(os.path.join(root, "docs", "provenance"),
@@ -140,26 +149,52 @@ def self_test():
             if os.path.isdir(d):
                 victim = os.path.join(d, "999-selftest.md")
                 break
-        # (1) clean corpus -> exit 0 (the scan is not over-broad)
-        if rc(tmp) != 0:
-            print("SELF-TEST FAIL: clean corpus exited non-zero (scan is over-broad).")
+        # (1) clean corpus -> exit 0 (the scan is not over-broad) AND a parseable count
+        clean_rc, clean_out = run(tmp)
+        clean_m = SCANNED.search(clean_out)
+        if clean_rc != 0 or clean_m is None:
+            print("SELF-TEST FAIL: clean corpus exited non-zero (scan is over-broad), or "
+                  "printed no `scanned N provenance rows` count.")
             return 1
-        # (2) planted reference-source row -> exit NON-ZERO (the gate CAN fail)
+        base_rows = int(clean_m.group(1))
+        # (2) planted reference-source row -> exit NON-ZERO and the row is NAMED.
+        plant_basis = "read the reference source `claude-local/src/foo.ts`"
         with open(victim, "w", encoding="utf-8") as fh:
-            fh.write("| 2026-01-01 | planted bad row | read the reference source "
-                     "`claude-local/src/foo.ts` to establish this | §0 | — |\n")
-        if rc(tmp) == 0:
+            fh.write(f"| 2026-01-01 | planted bad row | {plant_basis} "
+                     "to establish this | §0 | — |\n")
+        rc2, out2 = run(tmp)
+        if rc2 == 0:
             print("SELF-TEST FAIL: planted reference-source row did NOT exit non-zero.")
             return 1
-        # (3) clean-room negation -> exit 0 (attestations are not citations)
+        missing = [tok for tok in ("FLAG ", "999-selftest.md", plant_basis)
+                   if tok not in out2]
+        if missing:
+            print(f"SELF-TEST FAIL: planted row exited {rc2} but its output never named it "
+                  f"(missing: {'; '.join(missing)}) — rc alone is satisfied by a traceback.")
+            return 1
+        # (3) clean-room negation -> exit 0 (attestations are not citations) AND the planted
+        # file is inside the scanned-row count, relative to (1).
         with open(victim, "w", encoding="utf-8") as fh:
             fh.write("| 2026-01-01 | attestation row | observed by running the reference; "
                      "no reference source read | §0 | — |\n")
-        if rc(tmp) != 0:
+        rc3, out3 = run(tmp)
+        if rc3 != 0:
             print("SELF-TEST FAIL: a clean-room negation row exited non-zero.")
             return 1
-        print("SELF-TEST PASS: clean corpus exit 0; planted reference-source row exit "
-              "NON-ZERO; clean-room negation exit 0.")
+        neg_m = SCANNED.search(out3)
+        if neg_m is None:
+            print("SELF-TEST FAIL: negation run exited 0 but printed no "
+                  "`scanned N provenance rows` count.")
+            return 1
+        planted_rows = int(neg_m.group(1))
+        if planted_rows != base_rows + 1:
+            print(f"SELF-TEST FAIL: negation run scanned {planted_rows} provenance rows, "
+                  f"expected {base_rows + 1} (clean {base_rows} + the planted row) — the "
+                  "count does not include the planted file, so exit 0 proves it was never read.")
+            return 1
+        print(f"SELF-TEST PASS: clean corpus exit 0 (scanned {base_rows} rows); planted "
+              "reference-source row exit NON-ZERO and FLAGs `999-selftest.md` with its basis; "
+              f"clean-room negation exit 0 (scanned {planted_rows} rows = {base_rows} + 1).")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
