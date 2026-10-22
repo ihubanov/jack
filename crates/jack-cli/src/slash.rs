@@ -18,9 +18,12 @@
 //! shared *classification* so the two surfaces cannot disagree about what a leading slash means.
 //!
 //! **Non-coverage:** skill expansion into a `<command-message>` block is #177's contract, not
-//! re-observed here; a resolved skill is therefore passed through as the model-bound prompt.
-//! Whether `//text` reaches the model with one slash stripped (the escape's reading) or both is not
-//! pinned by the capture — one is stripped, and that reading is stated, not presented as observed.
+//! re-observed here — a *named* skill is passed through as the model-bound prompt. The one bundled
+//! command whose expansion IS observed (`/orchestrate`, #177) expands below; its with-arguments
+//! form is deferred (`docs/spec/agents/bundled-commands.md` §5.C: the exploration-step contents are
+//! cwd-dependent and the synthesis line is a declared instrument artifact). Whether `//text`
+//! reaches the model with one slash stripped (the escape's reading) or both is not pinned by the
+//! capture — one is stripped, and that reading is stated, not presented as observed.
 
 /// What a submitted `-p` prompt means.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,17 +37,34 @@ pub(crate) enum Dispatch {
     Unknown(String),
     /// `/name` resolved to a skill. The prompt is passed through: its expansion is #177.
     Skill,
+    /// `/orchestrate` with no arguments — the observed bundled-command expansion, model-bound.
+    Orchestrate(String),
 }
 
 /// The observed bare-`/` line (`docs/spec/core/observation-sweep-noninteractive.md` §1.3).
 pub(crate) const USAGE: &str = "Commands are in the form `/command [args]`";
 
+/// The bundled command this module can expand (#177).
+pub(crate) const ORCHESTRATE: &str = "orchestrate";
+
+/// `/orchestrate` with no arguments: the exact user-message block the observed CLI injects
+/// (`docs/spec/agents/bundled-commands.md` §5.B; fixture
+/// `conformance/fixtures/agents/177-bundled-command-behaviour.txt` §B). Every byte is observed —
+/// no part is reconstructed from a source file.
+pub(crate) const ORCHESTRATE_USAGE: &str = "\
+<command-message>orchestrate</command-message>
+<command-name>/orchestrate</command-name>
+Usage: /orchestrate <your request>
+
+Example: /orchestrate find all API endpoints and document their authentication methods";
+
 /// Classify one non-interactive prompt against the **skill registry only**.
 ///
-/// `skills` is the loaded skill names; pass an empty slice for `--disable-slash-commands` (the flag
-/// empties the registry — §1.4). Built-in names are deliberately NOT consulted: on `-p` every
-/// built-in is `Unknown skill` (§1.3).
-pub(crate) fn classify(input: &str, skills: &[String]) -> Dispatch {
+/// `skills` is the loaded skill names; pass an empty slice and `slash_commands = false` for
+/// `--disable-slash-commands` (the flag empties the registry — §1.4). Built-in names are
+/// deliberately NOT consulted: on `-p` every built-in is `Unknown skill` (§1.3). The single
+/// exception is the bundled `/orchestrate`, which the observed CLI exposes as a **skill** (#177).
+pub(crate) fn classify(input: &str, skills: &[String], slash_commands: bool) -> Dispatch {
     let trimmed = input.trim_start();
     if !trimmed.starts_with('/') {
         return Dispatch::Message(input.to_string());
@@ -59,6 +79,13 @@ pub(crate) fn classify(input: &str, skills: &[String]) -> Dispatch {
         return Dispatch::Usage;
     }
     let name = after.split_whitespace().next().unwrap_or("");
+    // #177: the bundled command occupies its name ahead of the discovered-skill table, the way
+    // the observed CLI exposes it in its own `skills` array. The with-arguments form is deferred —
+    // it needs the exploration-step engine and a synthesis sub-call, neither of which is in this
+    // slice; unresolved here means the pre-#177 behaviour, not a fabricated analysis block.
+    if slash_commands && name == ORCHESTRATE && after.trim() == ORCHESTRATE {
+        return Dispatch::Orchestrate(ORCHESTRATE_USAGE.to_string());
+    }
     if skills.iter().any(|s| s.as_str() == name) {
         Dispatch::Skill
     } else {
@@ -97,39 +124,48 @@ mod tests {
 
     #[test]
     fn a_plain_prompt_is_model_bound_unchanged() {
-        assert_eq!(classify("hello", &[]), Dispatch::Message("hello".into()));
-        assert_eq!(classify("", &[]), Dispatch::Message(String::new()));
+        assert_eq!(
+            classify("hello", &[], true),
+            Dispatch::Message("hello".into())
+        );
+        assert_eq!(classify("", &[], true), Dispatch::Message(String::new()));
     }
 
     #[test]
     fn a_doubled_slash_is_literal_and_loses_the_escape_slash() {
-        assert_eq!(classify("//zzz", &[]), Dispatch::Message("/zzz".into()));
         assert_eq!(
-            classify("  //two words", &skills(&["two"])),
+            classify("//zzz", &[], true),
+            Dispatch::Message("/zzz".into())
+        );
+        assert_eq!(
+            classify("  //two words", &skills(&["two"]), true),
             Dispatch::Message("  /two words".into())
         );
     }
 
     #[test]
     fn a_bare_slash_is_the_usage_line() {
-        assert_eq!(classify("/", &[]), Dispatch::Usage);
-        assert_eq!(classify("   /  ", &[]), Dispatch::Usage);
+        assert_eq!(classify("/", &[], true), Dispatch::Usage);
+        assert_eq!(classify("   /  ", &[], true), Dispatch::Usage);
     }
 
     #[test]
     fn built_in_names_do_not_exist_on_the_noninteractive_surface() {
         for name in ["help", "model", "clear", "exit", "quit"] {
             let input = format!("/{name}");
-            assert_eq!(classify(&input, &[]), Dispatch::Unknown(name.into()));
+            assert_eq!(classify(&input, &[], true), Dispatch::Unknown(name.into()));
         }
     }
 
     #[test]
     fn a_name_in_the_skill_registry_resolves() {
-        assert_eq!(classify("/board", &skills(&["board"])), Dispatch::Skill);
+        assert_eq!(
+            classify("/board", &skills(&["board"]), true),
+            Dispatch::Skill
+        );
         // Arguments do not change the lookup: only the first word is the name.
         assert_eq!(
-            classify("/board now please", &skills(&["board"])),
+            classify("/board now please", &skills(&["board"]), true),
             Dispatch::Skill
         );
     }
@@ -138,13 +174,68 @@ mod tests {
     fn an_emptied_registry_makes_every_name_unknown() {
         // `--disable-slash-commands` is modelled as an empty registry (§1.4).
         assert_eq!(
-            classify("/board now", &[]),
+            classify("/board now", &[], false),
             Dispatch::Unknown("board".into())
         );
     }
 
     #[test]
     fn leading_whitespace_does_not_hide_a_command() {
-        assert_eq!(classify("  /zzz", &[]), Dispatch::Unknown("zzz".into()));
+        assert_eq!(
+            classify("  /zzz", &[], true),
+            Dispatch::Unknown("zzz".into())
+        );
+    }
+
+    /// The expansion is pinned to the bytes the observed CLI injected, not to the constant under
+    /// test (`docs/spec/agents/bundled-commands.md` §5.B; fixture §B).
+    #[test]
+    fn orchestrate_with_no_arguments_expands_to_the_observed_block() {
+        let observed = "\
+<command-message>orchestrate</command-message>
+<command-name>/orchestrate</command-name>
+Usage: /orchestrate <your request>
+
+Example: /orchestrate find all API endpoints and document their authentication methods";
+        assert_eq!(ORCHESTRATE_USAGE, observed);
+        assert_eq!(
+            classify("/orchestrate", &[], true),
+            Dispatch::Orchestrate(observed.to_string())
+        );
+        // Trailing whitespace is not an argument.
+        assert_eq!(
+            classify("/orchestrate   ", &[], true),
+            Dispatch::Orchestrate(observed.to_string())
+        );
+    }
+
+    /// The bundled command is reachable without any *discovered* skill being present — it is a
+    /// skill in the observed CLI's own registry, not a file on disk.
+    #[test]
+    fn orchestrate_needs_no_discovered_skill() {
+        assert!(matches!(
+            classify("/orchestrate", &[], true),
+            Dispatch::Orchestrate(_)
+        ));
+    }
+
+    /// `--disable-slash-commands` empties the registry, so the bundled command is unreachable too.
+    #[test]
+    fn orchestrate_is_unreachable_when_slash_commands_are_disabled() {
+        assert_eq!(
+            classify("/orchestrate", &[], false),
+            Dispatch::Unknown(ORCHESTRATE.into())
+        );
+    }
+
+    /// DECLARED NON-COVERAGE (slice boundary): the with-arguments form needs the exploration-step
+    /// engine and a synthesis sub-call. Until then it keeps the pre-#177 answer rather than
+    /// injecting an analysis block whose "3 successful" claim would be fabricated.
+    #[test]
+    fn orchestrate_with_arguments_is_deferred_to_the_pre_177_answer() {
+        assert_eq!(
+            classify("/orchestrate list the files", &[], true),
+            Dispatch::Unknown(ORCHESTRATE.into())
+        );
     }
 }

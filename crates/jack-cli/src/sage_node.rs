@@ -364,7 +364,10 @@ pub(crate) fn sage_home() -> Option<PathBuf> {
     config_home().map(|c| c.join("sage"))
 }
 
-/// Jack's client key for the node: `SAGE_AGENT_KEY` if set, else `<data root>/agent.key`.
+/// Jack's **default** client key path, `<data root>/agent.key` (#267). The `SAGE_AGENT_KEY`
+/// override is resolved where the key is read, not here: `jack_sage` honours it in
+/// `read_agent_seed` (`jack-sage/src/wire.rs`), and this path is only passed to
+/// `jack_sage::ensure_agent_key` when that env is unset.
 pub(crate) fn agent_key_path() -> Option<PathBuf> {
     sage_home().map(|h| h.join("agent.key"))
 }
