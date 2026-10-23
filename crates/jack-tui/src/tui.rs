@@ -2588,9 +2588,7 @@ mod tests {
             !text.contains("failed"),
             "the bare `failed` label must not be drawn when a cause is known:\n{text}"
         );
-        witness(&format!(
-            "WITNESS #290 A: status row carries the cause; footer_no_longer_bare_failed=true"
-        ));
+        witness("WITNESS #290 A: status row carries the cause; footer_no_longer_bare_failed=true");
     }
 
     #[tokio::test]
