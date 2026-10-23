@@ -1205,7 +1205,7 @@ impl<B: Backend> TuiUi<B> {
             // cells of text per row. It kept a top rule as a substitute; that half is gone, and the
             // reason is measured, not stylistic: the composer directly below already draws a rule
             // above and below itself (#200), so `Borders::TOP` here produced two stacked rules where
-            // the reference draws one. Dropping only the border TITLE (#295/U5's first commit) made
+            // one belongs. Dropping only the border TITLE (#295/U5's first commit) made
             // that duplicate visible — `jack────…` had been the top rule all along. What remains is
             // the rule inventory `conformance/fixtures/tui/parity/paint.txt` records: none above the
             // transcript, one above and one below the input. #173's substantive half — selectable
