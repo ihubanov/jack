@@ -204,6 +204,11 @@ pub fn plugin_dir_refused() -> ExitCode {
     ))
 }
 
+/// The manifest directory name every plugin root carries (spec §2) — the on-disk format name the
+/// load path opens. Defined once: the value is a captured identifier, not prose, and the publish
+/// voice allowlist excuses exactly this line.
+const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
+
 /// The `--plugin-dir` load path (#158): one roster row per agent, across every named root.
 ///
 /// The observed contract (`docs/spec/plugins/plugin-load-path.md` §2; fixture E2–E4): each flag
@@ -230,7 +235,7 @@ pub fn plugin_agents(roots: &[std::path::PathBuf]) -> Vec<(String, String)> {
 
 /// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
 fn plugin_name(root: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(".claude-plugin").join("plugin.json")).ok()?;
+    let text = std::fs::read_to_string(root.join(PLUGIN_MANIFEST_DIR).join("plugin.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
     let name = manifest.get("name")?.as_str()?.trim();
     (!name.is_empty()).then(|| name.to_string())
