@@ -41,7 +41,7 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 
 | ID | Item | Gap | Owner | Status | Exit test |
 |---|---|---|---|---|---|
-| H-00 | Track the spec in git | — | supervisor | **GATED** | `docs/AGENTIC_HARNESS_SPEC.md` on main (MR !317) |
+| H-00 | Track the spec in git | — | supervisor | **DONE** | `docs/AGENTIC_HARNESS_SPEC.md` on main — verified present at `3d5ba138` (MR !317 merged `001e2c20`, 2026-10-14) |
 | H-01S | Spec: judge client contract against this gateway | A1 | operator | SPEC | a written §8 addendum naming the API that constrains output to one token |
 | H-02S | Spec: provider plurality (OpenAI + Anthropic) | C2 | operator | SPEC | #206 has a spec page, not just my ruling |
 | H-03S | Spec: brain-ownership rule | C3 | operator | SPEC | "provably Jack's own node" defined gate-ably |
@@ -137,7 +137,7 @@ Everything the operator can *feel* (the TUI, C1) is deliberately **not** gated b
 | H-38 | Folder-trust modal (#202) | C1, C7 | H-08S | tui | **DOING** | a keyboard-driven modal naming the path and each consequence |
 | H-39 | Slash-command dispatch (#134/#171) | C1 | — | tui | TODO | `/help` and `/effort` dispatch; filters as you type |
 | H-40 | Dense/hacky look (#190) | C1 | H-04S | tui | TODO | one opinionated default, no theme switch |
-| H-41 | Bounded tool output + Read gutter (#199) | C1 | — | tui | **GATED** | !308 green |
+| H-41 | Bounded tool output + Read gutter (#199) | C1 | — | tui | **DONE** | !308 merged `157e9eb1` (2026-10-15) — the bounded-output + Read-gutter change is on main |
 | H-42 | Restored-session rendering (#149) | C1, C6 | H-07S | tui | TODO | `--continue`/`--resume` renders the transcript |
 | H-43 | Provider plurality (#206) | C2 | H-02S | core | **DOING** | both adapters reachable from the shipped binary, adapter name and auth header asserted |
 | H-44 | CLI surface to zero declared gaps | C4 | H-05S | architect | **DOING** | three counts print; every non-goal demonstrates its absence |

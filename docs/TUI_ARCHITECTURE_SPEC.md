@@ -248,16 +248,22 @@ the turn loop.
 
 ### 3.3 Input history (Up / Down)
 
-A separate hook tracks previously submitted prompts and maps **Up/Down** to older/newer entries. History
-navigation is **suppressed while a multi-item suggestion dropdown is open** (there, Up/Down move the
-selection instead).
+A separate hook tracks previously submitted prompts and maps **Up/Down** to older/newer entries, but
+**only while the composer is non-empty**. On an empty composer, Up/Down scroll the transcript instead
+(reading), so the keys are state-dependent: **empty = scroll, non-empty = history** (#215 — the shipped
+rule). History navigation is **suppressed while a multi-item suggestion dropdown is open** (there,
+Up/Down move the selection instead).
+
+> **Shipped rule.** The unconditional default map in §10 (captured as `up: historyPrev` /
+> `down: historyNext`) is superseded by #215's composer-state classifier. The mechanism below is
+> unchanged; its `enabled` predicate gains the non-empty-composer term.
 
 ```ts
 // Illustrative
 const { onHistoryUp, onHistoryDown, resetHistory } = useArrowKeyHistory({
   entries: submittedPrompts,
   onPick: text => setValue(text),
-  enabled: !(suggestions.open && suggestions.count > 1),
+  enabled: value.length > 0 && !(suggestions.open && suggestions.count > 1),
 })
 ```
 
@@ -279,8 +285,11 @@ onPasteEnd() {
 
 ### 3.5 Double-Escape
 
-Pressing **Esc twice quickly** clears the current input and pushes it into history (so an accidental
-clear is recoverable with Up). A single Esc, while a turn is streaming, is an **interrupt** (see §9).
+Pressing **Esc twice quickly** clears the current input and pushes it into history. A single Esc, while
+a turn is streaming, is an **interrupt** (see §9).
+
+The cleared text is recallable — but, under §3.3's shipped classifier, not from the now-empty composer:
+type any character to make the composer non-empty, then Up.
 
 ---
 
@@ -628,6 +637,8 @@ const defaults = {
   'ctrl+c':    'app:interrupt',
   'ctrl+d':    'app:exit',
   'shift+tab': 'chat:cycleMode',
+  // Shipped rule (#215): resolved only while the composer is non-empty; an empty
+  // composer scrolls the transcript instead. See §3.3.
   'up':        'input:historyPrev',
   'down':      'input:historyNext',
   'escape':    'app:cancelOrBack',
