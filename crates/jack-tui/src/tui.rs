@@ -1199,19 +1199,19 @@ impl<B: Backend> TuiUi<B> {
                 Paragraph::new(Span::styled(header, Style::default().fg(Color::DarkGray))),
                 chunks[0],
             );
-            // The transcript is a **top rule only** (#173), never a box. `Block::bordered()` drew
-            // all four sides, so every transcript row was flanked by `│` cells and a terminal-native
-            // drag to select a line copied the frame too — the operator's complaint. Selectable
-            // content is never boxed: Jack draws a horizontal rule, not a box, above/below
-            // the input region (the captured frame `conformance/fixtures/tui/pty/main-ui.txt`), and
-            // reserving the side columns for `│` costs two cells of text on every row. Bordered
-            // boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
-            // The rule carries NO title (#295/U5): `.title("jack")` drew `jack` over the first cells
-            // of the border row, so the head of the rule read `jack────…`. The identity row above
-            // (chunks[0], `status.rs`) already says what this is; labelling the rule just punched a
-            // hole in it.
-            let body_block = Block::default().borders(Borders::TOP);
-            let inner = body_block.inner(chunks[1]);
+            // The transcript is **frameless** (#173 "never a box", extended by #295/U5). #173 banned
+            // the four-sided `Block::bordered()` that flanked every row with `│` cells — a
+            // terminal-native drag to select a line copied the frame, and the side columns cost two
+            // cells of text per row. It kept a top rule as a substitute; that half is gone, and the
+            // reason is measured, not stylistic: the composer directly below already draws a rule
+            // above and below itself (#200), so `Borders::TOP` here produced two stacked rules where
+            // the reference draws one. Dropping only the border TITLE (#295/U5's first commit) made
+            // that duplicate visible — `jack────…` had been the top rule all along. What remains is
+            // the rule inventory `conformance/fixtures/tui/parity/paint.txt` records: none above the
+            // transcript, one above and one below the input. #173's substantive half — selectable
+            // content is never boxed — is untouched; there is no box and now no frame row either.
+            // Bordered boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
+            let inner = chunks[1];
             // Auto-scroll to the newest content (#186), measured through the **cached** per-line
             // wrapped heights (T-20/T-22) rather than by re-wrapping the whole history every frame.
             // The pane is a fixed height; a top-anchored paragraph silently *clips* everything past
@@ -1228,7 +1228,7 @@ impl<B: Backend> TuiUi<B> {
             let start = start.min(end);
             let window: Vec<Line<'static>> = transcript[start..end].to_vec();
             let body = Paragraph::new(window).wrap(Wrap { trim: false });
-            f.render_widget(body.scroll((inner_scroll, 0)).block(body_block), chunks[1]);
+            f.render_widget(body.scroll((inner_scroll, 0)), chunks[1]);
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
             // and skips blank cells, so a plain ASCII space after `❯` is never emitted (the row
