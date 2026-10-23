@@ -235,6 +235,7 @@ pub(crate) fn compose(
     facts: &Facts,
     config_home: &Path,
     cwd: &Path,
+    plugin_dirs: &[PathBuf],
 ) -> String {
     let mut base = match system_override {
         Some(prompt) => prompt.to_string(),
@@ -244,7 +245,7 @@ pub(crate) fn compose(
         base.push_str("\n\n");
         base.push_str(extra);
     }
-    let skills = crate::skills::skills_section(config_home, cwd);
+    let skills = crate::skills::skills_section(config_home, cwd, plugin_dirs);
     if skills.is_empty() {
         base
     } else {

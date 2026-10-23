@@ -1,7 +1,8 @@
 //! Discovered skills → the text the model is sent (#187).
 //!
 //! The skills loader (`jack-skills`, #67/#176) discovers skills across the compiled-in **bundled**
-//! layer and the managed/user/project on-disk layers. Until #187 **nothing in turn construction
+//! layer, the managed/user/project on-disk layers, and each session plugin root's `skills/`
+//! directory (#282, namespaced `<plugin>:<skill>`). Until #187 **nothing in turn construction
 //! read them** — only `--dump-skills` did — so the two skills Jack ships were compiled into the
 //! binary and invisible to the model (the third capability-present / surface-absent defect in two
 //! days, after #140 and #181).
@@ -30,12 +31,27 @@ pub(crate) fn layer_paths(config_home: &Path, cwd: &Path) -> (PathBuf, PathBuf, 
     )
 }
 
-/// Every skill visible to this session (#67/#176): the compiled-in bundled set plus the
-/// managed/user/project on-disk layers.
+/// Every skill visible to this session (#67/#176, #282): the compiled-in bundled set, the
+/// managed/user/project on-disk layers, then each `--plugin-dir` root's `skills/` directory.
+///
+/// A plugin skill is named `<plugin>:<skill>` (spec §2.7's namespaced display form) and carries
+/// [`jack_skills::SkillSource::Plugin`], so the prefix — not a precedence rule — keeps it distinct
+/// from a layer skill of the same bare name (§2.6 applied to non-agent kinds).
 #[must_use]
-pub(crate) fn discovered(config_home: &Path, cwd: &Path) -> jack_skills::SkillSet {
+pub(crate) fn discovered(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[PathBuf],
+) -> jack_skills::SkillSet {
     let (managed, user, project) = layer_paths(config_home, cwd);
-    jack_skills::discover_layers(&managed, &user, &project)
+    let mut set = jack_skills::discover_layers(&managed, &user, &project);
+    for root in plugin_dirs {
+        let Some(plugin) = crate::plugin_cmd::plugin_name(root) else {
+            continue;
+        };
+        set = set.merged(jack_skills::discover_plugin(root, &plugin));
+    }
+    set
 }
 
 /// The `## Skills` section to **append** to the base system prompt — empty when no skill is
@@ -43,8 +59,8 @@ pub(crate) fn discovered(config_home: &Path, cwd: &Path) -> jack_skills::SkillSe
 /// appended by [`crate::session_facts::compose`] (the one composer the live turn and
 /// `--dump-system-prompt` share).
 #[must_use]
-pub(crate) fn skills_section(config_home: &Path, cwd: &Path) -> String {
-    let set = discovered(config_home, cwd);
+pub(crate) fn skills_section(config_home: &Path, cwd: &Path, plugin_dirs: &[PathBuf]) -> String {
+    let set = discovered(config_home, cwd, plugin_dirs);
     if set.skills().is_empty() {
         return String::new();
     }

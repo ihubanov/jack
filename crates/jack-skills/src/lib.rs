@@ -53,6 +53,10 @@ pub enum SkillSource {
     User,
     /// `<cwd>/.jack/skills` (cwd only).
     Project,
+    /// A `--plugin-dir` root's `skills/` directory (#282, spec §2.7). Session-scoped: the plugin
+    /// root is a load-time input, never an install. Not part of the layer-precedence order — a
+    /// plugin skill is namespaced (`<plugin>:<name>`), so it cannot collide with a layer's name.
+    Plugin,
 }
 
 impl SkillSource {
@@ -64,6 +68,7 @@ impl SkillSource {
             SkillSource::Managed => "managed",
             SkillSource::User => "user",
             SkillSource::Project => "project",
+            SkillSource::Plugin => "plugin",
         }
     }
 }
@@ -280,6 +285,33 @@ pub fn discover_layers(managed: &Path, user: &Path, project: &Path) -> SkillSet 
         out.skills.extend(discover_root(root, source).skills);
     }
     out
+}
+
+/// Discover one `--plugin-dir` root's `skills/` directory (#282, spec §2.7): every immediate
+/// subdirectory holding a `SKILL.md`, exactly as a layer does.
+///
+/// Each skill is named in the **namespaced display form** `<plugin>:<skill>` the observed CLI
+/// renders (§2.7, E10) with source [`SkillSource::Plugin`]. Because the prefix is part of the name, a
+/// plugin skill cannot collide with a layer's bare name — the §2.6 namespace answer, applied to
+/// the one surface Jack carries. Whether the bare name alone *invokes* the skill is not observed
+/// (§4) and is not implemented here.
+#[must_use]
+pub fn discover_plugin(root: &Path, plugin: &str) -> SkillSet {
+    let mut set = discover_root(&root.join("skills"), SkillSource::Plugin);
+    for skill in &mut set.skills {
+        skill.name = format!("{plugin}:{}", skill.name);
+    }
+    set
+}
+
+impl SkillSet {
+    /// Append another load pass's skills, preserving discovery order. Used to add plugin roots
+    /// after the layer pass without exposing the vector.
+    #[must_use]
+    pub fn merged(mut self, other: SkillSet) -> SkillSet {
+        self.skills.extend(other.skills);
+        self
+    }
 }
 
 #[cfg(test)]

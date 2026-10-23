@@ -308,6 +308,7 @@ pub async fn run_interactive(
     provider_name: &str,
     disable_slash_commands: bool,
     resident_stats: Option<usize>,
+    plugin_dirs: &[PathBuf],
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -567,6 +568,7 @@ pub async fn run_interactive(
         &facts,
         &config_home,
         &cwd,
+        plugin_dirs,
     ));
     // The free-lead wiring (#181): one channel shared by the `Agent`-tool runner (where a child's
     // report lands) and the lead (drained at the top of each turn). The interactive loop reuses one
@@ -593,6 +595,7 @@ pub async fn run_interactive(
         Some(jack_core::hooks::open_session_seam(
             &config_home,
             &cwd,
+            plugin_dirs,
             &plan.id,
         )),
         Box::new(SessionRunner {
@@ -817,7 +820,7 @@ pub async fn run_interactive(
     let slash_skills: Vec<String> = if disable_slash_commands {
         Vec::new()
     } else {
-        crate::skills::discovered(&config_home, &cwd)
+        crate::skills::discovered(&config_home, &cwd, plugin_dirs)
             .skills()
             .iter()
             .map(|s| s.name.clone())

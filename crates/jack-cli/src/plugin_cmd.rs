@@ -4,8 +4,11 @@
 //! `marketplace` group of four more, and a top-level `--plugin-dir` flag. Every COMMAND name here
 //! EXISTS — it appears in `--help` and the surface gate counts it present — and REFUSES with a
 //! sentence naming that non-coverage, exit 1, empty stdout: nothing is installed, enabled, or
-//! discovered. The `--plugin-dir` flag is the one exception: the `agents` path consumes its roots
-//! as a session-only roster input (#158, [`plugin_agents`]); everywhere else it still refuses.
+//! discovered. The `--plugin-dir` flag is the one exception: its roots are session-scoped load
+//! inputs. The `agents` path consumes them for the roster (#158, [`plugin_agents`]), and a turn
+//! consumes the root's other payload kinds (#282, [`plugin_payloads`]); every `plugin`/`plugin
+//! marketplace` LEAF still refuses, and a supplied flag on any other top-level command still
+//! refuses by name before that command acts.
 //!
 //! The help text is deliberately Jack's own voice. The captured reference `--help` describes a third
 //! party's plugin registry; copying those sentences into a clap doc comment would ship the upstream
@@ -195,12 +198,14 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     refuse(refusal(cmd))
 }
 
-/// The refusal for the top-level `--plugin-dir` flag. Present in `--help`; refused when supplied
-/// **outside an `agents` invocation** — `agents` consumes the roots itself (#158).
+/// The refusal for the top-level `--plugin-dir` flag on a command that cannot consume it. Present
+/// in `--help`; a top-level **command** with the flag refuses, while `agents` (#158) and a session
+/// turn (#282) consume the roots — the observed CLI's own launches pass the flag to a `-p` turn,
+/// so a subcommand silently discarding it is the case this guard prevents (#280).
 pub fn plugin_dir_refused() -> ExitCode {
     refuse(format!(
-        "jack: `--plugin-dir` is not supported: Jack does not load plugins from directories — \
-         {WHAT_JACK_DOES}"
+        "jack: `--plugin-dir` is not supported on this command: only `agents` and a session load \
+         plugin roots — {WHAT_JACK_DOES}"
     ))
 }
 
@@ -222,20 +227,70 @@ const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
 /// own, so it contributes nothing — no error, exit 0, baseline roster. Unreadable or malformed
 /// manifests are treated the same way; manifest validation is declared non-coverage (§4).
 pub fn plugin_agents(roots: &[std::path::PathBuf]) -> Vec<(String, String)> {
-    let mut rows = Vec::new();
+    plugin_payloads(roots).agents
+}
+
+/// Everything one or more session plugin roots carry (#282, spec §2.7–§2.8).
+///
+/// Each kind is discovered **independently** from its default directory under the root and a root
+/// without that directory contributes nothing — not an error (§3.3). Names are rendered in the
+/// namespaced display form `<plugin>:<name>` (§2.7); the prefix is what keeps a plugin payload
+/// from colliding with a built-in of the same bare name (§2.6 applied to non-agent kinds).
+#[derive(Debug, Default)]
+pub struct PluginPayloads {
+    /// `agents/*.md` — `(namespaced name, model)` rows for the roster (§2.1–§2.6).
+    pub agents: Vec<(String, String)>,
+    /// `skills/<name>/SKILL.md` — namespaced names, sorted (§2.7, E10).
+    pub skills: Vec<String>,
+    /// `commands/*.md` — namespaced names, sorted (§2.7, E11).
+    pub commands: Vec<String>,
+    /// `output-styles/*.md` — namespaced names, sorted (§2.7, E13).
+    pub output_styles: Vec<String>,
+    /// `hooks/hooks.json` — `(plugin, the file's "hooks" object)` for each root that carries one
+    /// (§2.8, E12). Parsed as JSON only; the schema semantics are `jack-hooks`'.
+    pub hooks: Vec<(String, serde_json::Value)>,
+}
+
+/// Discover every payload kind under each root, in argument order.
+///
+/// Selection and dispatch for the non-agent kinds are **not observed** (spec §4): this loader
+/// establishes what is LOADED, and each consumer decides what it can honestly do with it.
+pub fn plugin_payloads(roots: &[std::path::PathBuf]) -> PluginPayloads {
+    let mut out = PluginPayloads::default();
     for root in roots {
         let Some(plugin) = plugin_name(root) else {
             continue;
         };
         for (agent, model) in agent_files(root) {
-            rows.push((format!("{plugin}:{agent}"), model));
+            out.agents.push((format!("{plugin}:{agent}"), model));
+        }
+        for skill in skill_dirs(root) {
+            out.skills.push(format!("{plugin}:{skill}"));
+        }
+        for name in markdown_names(&root.join("commands")) {
+            out.commands.push(format!("{plugin}:{name}"));
+        }
+        for name in markdown_names(&root.join("output-styles")) {
+            out.output_styles.push(format!("{plugin}:{name}"));
+        }
+        if let Some(hooks) = plugin_hooks(root) {
+            out.hooks.push((plugin, hooks));
         }
     }
-    rows
+    out
+}
+
+/// The `hooks` object of `<root>/hooks/hooks.json` (the plugin's standard hook location, §2.8).
+/// A root without the file, or with an unreadable/malformed one, contributes nothing — the same
+/// fail-open posture the hook bus takes for a layer that will not parse.
+fn plugin_hooks(root: &std::path::Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(root.join("hooks").join("hooks.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("hooks").cloned()
 }
 
 /// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
-fn plugin_name(root: &std::path::Path) -> Option<String> {
+pub(crate) fn plugin_name(root: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(root.join(PLUGIN_MANIFEST_DIR).join("plugin.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
     let name = manifest.get("name")?.as_str()?.trim();
@@ -244,7 +299,57 @@ fn plugin_name(root: &std::path::Path) -> Option<String> {
 
 /// `agents/*.md` under one root, sorted by file name so the roster is stable.
 fn agent_files(root: &std::path::Path) -> Vec<(String, String)> {
-    let Ok(entries) = std::fs::read_dir(root.join("agents")) else {
+    md_files(&root.join("agents"))
+        .iter()
+        .filter_map(|path| agent_row(path))
+        .collect()
+}
+
+/// `skills/<dir>/SKILL.md` under one root, in file-name order: each skill's bare name (frontmatter
+/// `name`, else the directory name — the tolerant fallback `jack-skills` uses, §2.7).
+fn skill_dirs(root: &std::path::Path) -> Vec<String> {
+    let dir = root.join("skills");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.iter()
+        .filter_map(|dir| {
+            let skill_md = dir.join("SKILL.md");
+            skill_md.is_file().then(|| {
+                let fallback = dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                md_name(&skill_md, &fallback)
+            })
+        })
+        .collect()
+}
+
+/// The bare names of the `*.md` files directly under a kind's directory (§2.7: `commands/*.md`,
+/// `output-styles/*.md`), in file-name order.
+fn markdown_names(dir: &std::path::Path) -> Vec<String> {
+    md_files(dir)
+        .iter()
+        .map(|path| {
+            let fallback = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            md_name(path, &fallback)
+        })
+        .collect()
+}
+
+/// The `*.md` files directly under `dir`, sorted. A missing/unreadable directory yields nothing.
+fn md_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut files: Vec<std::path::PathBuf> = entries
@@ -256,7 +361,31 @@ fn agent_files(root: &std::path::Path) -> Vec<(String, String)> {
         })
         .collect();
     files.sort();
-    files.iter().filter_map(|path| agent_row(path)).collect()
+    files
+}
+
+/// A markdown file's frontmatter `name:`, else `fallback`. The same tolerant read the skill loader
+/// uses (§3): no fence means no frontmatter, never an error.
+fn md_name(path: &std::path::Path, fallback: &str) -> String {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return fallback.to_string();
+    };
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return fallback.to_string();
+    }
+    for line in lines {
+        if line.trim_end() == "---" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            let value = value.trim().trim_matches('"');
+            if key.trim() == "name" && !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    fallback.to_string()
 }
 
 /// `name` and `model` from an agent file's frontmatter. Falls back to the file stem and `inherit`

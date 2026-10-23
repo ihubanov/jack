@@ -95,6 +95,11 @@ pub struct Launch<'a> {
     /// `--resident-stats <budget_kib>` (#277 witness, hidden): sample the per-run resident release
     /// on both sides and lower its budget. `None` on every ordinary launch.
     pub resident_stats: Option<usize>,
+    /// `--plugin-dir` roots (#282): session-scoped load inputs. Their `skills/` feed the skills
+    /// section of the system prompt, their `hooks/hooks.json` are armed on this session's hook
+    /// seam, and their other payload kinds are surfaced by the `--dump-*` family. Empty on an
+    /// ordinary launch.
+    pub plugin_dirs: &'a [PathBuf],
 }
 
 /// Build the live provider for `name` (the resolved adapter), reading the base URL from the
@@ -208,6 +213,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         provider,
         fallback_model,
         resident_stats,
+        plugin_dirs,
         ..
     } = launch;
     let mut prep = match prepare(
@@ -226,6 +232,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
         provider,
         fallback_model,
         resident_stats,
+        plugin_dirs,
     )
     .await
     {
@@ -367,6 +374,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         provider,
         fallback_model,
         resident_stats,
+        plugin_dirs,
         ..
     } = launch;
     // Held framing is only reached with `--output-format stream-json` (validated in `main`).
@@ -387,6 +395,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         provider,
         fallback_model,
         resident_stats,
+        plugin_dirs,
     )
     .await
     {
@@ -638,6 +647,7 @@ async fn prepare(
     provider_name: &str,
     fallback_model: Option<&str>,
     resident_stats: Option<usize>,
+    plugin_dirs: &[PathBuf],
 ) -> Result<Prepared, ExitCode> {
     // One live wire for the whole session: the lead and every background child talk through this
     // `Arc` (a provider is not `Clone`; see `subagents::shared_provider`). #181. The adapter is the
@@ -766,6 +776,7 @@ async fn prepare(
         &facts,
         &config_home,
         &cwd,
+        plugin_dirs,
     ));
 
     // The free-lead wiring (#181): one notification channel shared by the `Agent`-tool runner (the
@@ -776,7 +787,7 @@ async fn prepare(
     // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
     // cwd, once for the whole session. The `Agent` runner gets a clone for the subagent pair; the
     // `-p` driver fires the turn-loop quartet over this one.
-    let hooks = jack_core::hooks::open_session_seam(&config_home, &cwd, &plan.id);
+    let hooks = jack_core::hooks::open_session_seam(&config_home, &cwd, plugin_dirs, &plan.id);
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),

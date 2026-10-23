@@ -355,8 +355,10 @@ fn parse_json_or_file(raw: &str) -> Result<Value, String> {
 /// Account skills per load layer. The `bundled` layer is Jack's OWN, compiled into the binary
 /// (crate `jack-skills`, #176); `managed`/`user`/`project` come from the observed paths
 /// (skills-subagents-teams.md §1.1), where a *skill* is a directory directly under a layer's
-/// `skills/`. Emits `{bundled, managed, user, project, counts:{…}}` with `--json`.
-pub fn dump_skills(json_out: bool) -> ExitCode {
+/// `skills/`. Each `--plugin-dir` root contributes a `plugin` group of `<plugin>:<skill>` names
+/// (#282, plugin-load-path.md §2.7). Emits `{bundled, managed, user, project, plugin, counts:{…}}`
+/// with `--json`.
+pub fn dump_skills(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
@@ -372,34 +374,39 @@ pub fn dump_skills(json_out: bool) -> ExitCode {
             .join(jack_config::PROJECT_SETTINGS_DIR)
             .join("skills"),
     );
+    let plugin = crate::plugin_cmd::plugin_payloads(plugin_dirs).skills;
 
     let value = json!({
         "bundled": bundled,
         "managed": managed,
         "user": user,
         "project": project,
+        "plugin": plugin,
         "counts": {
             "bundled": bundled.len(),
             "managed": managed.len(),
             "user": user.len(),
             "project": project.len(),
+            "plugin": plugin.len(),
         },
     });
     if json_out {
         println!("{value}");
     } else {
         println!(
-            "bundled={} managed={} user={} project={}",
+            "bundled={} managed={} user={} project={} plugin={}",
             bundled.len(),
             managed.len(),
             user.len(),
-            project.len()
+            project.len(),
+            plugin.len()
         );
         for (source, names) in [
             ("bundled", &bundled),
             ("managed", &managed),
             ("user", &user),
             ("project", &project),
+            ("plugin", &plugin),
         ] {
             for name in names {
                 println!("{source}\t{name}");
@@ -432,7 +439,12 @@ fn skill_names(dir: &Path) -> Vec<String> {
 /// `hooks/hooks-config-schema.json`) into `{"<EventName>": [{matcher, command}]}`. Hook arrays
 /// **combine** across layers; the observed layers are aggregated user → project → local. (`§2.1`
 /// marks the exact hook-array merge semantics as not established.)
-pub fn dump_hooks(json_out: bool) -> ExitCode {
+///
+/// Each `--plugin-dir` root's `hooks/hooks.json` is reported separately, keyed by plugin name
+/// (#282, plugin-load-path.md §2.8): `--json` gains a `plugins` member **only when a root
+/// declares hooks**, and the text form appends `plugin\t<plugin>\t<event>\t<matcher>\t<command>`
+/// rows. Without `--plugin-dir` the output is byte-identical to the layer-only form.
+pub fn dump_hooks(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
     };
@@ -456,26 +468,97 @@ pub fn dump_hooks(json_out: bool) -> ExitCode {
             }
         }
     }
+    let plugins: std::collections::BTreeMap<String, Value> =
+        crate::plugin_cmd::plugin_payloads(plugin_dirs)
+            .hooks
+            .into_iter()
+            .map(|(plugin, hooks)| {
+                let mut events: std::collections::BTreeMap<String, Vec<Value>> =
+                    std::collections::BTreeMap::new();
+                append_hooks(&mut events, Some(&hooks));
+                let object: serde_json::Map<String, Value> = events
+                    .into_iter()
+                    .map(|(event, hooks)| (event, Value::Array(hooks)))
+                    .collect();
+                (plugin, Value::Object(object))
+            })
+            .collect();
 
-    let object: serde_json::Map<String, Value> = by_event
-        .into_iter()
-        .map(|(event, hooks)| (event, Value::Array(hooks)))
-        .collect();
-    let value = Value::Object(object);
     if json_out {
-        println!("{value}");
-    } else if let Value::Object(events) = &value {
-        for (event, hooks) in events {
-            if let Value::Array(hooks) = hooks {
-                for hook in hooks {
-                    println!(
-                        "{}\t{}\t{}",
-                        event,
-                        hook.get("matcher").and_then(Value::as_str).unwrap_or(""),
-                        hook.get("command").and_then(Value::as_str).unwrap_or("")
-                    );
+        let mut object: serde_json::Map<String, Value> = by_event
+            .into_iter()
+            .map(|(event, hooks)| (event, Value::Array(hooks)))
+            .collect();
+        if !plugins.is_empty() {
+            object.insert(
+                "plugins".to_string(),
+                Value::Object(plugins.into_iter().collect()),
+            );
+        }
+        println!("{}", Value::Object(object));
+    } else {
+        for (event, hooks) in &by_event {
+            for hook in hooks {
+                println!(
+                    "{}\t{}\t{}",
+                    event,
+                    hook.get("matcher").and_then(Value::as_str).unwrap_or(""),
+                    hook.get("command").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+        }
+        for (plugin, events) in &plugins {
+            if let Value::Object(events) = events {
+                for (event, hooks) in events {
+                    if let Value::Array(hooks) = hooks {
+                        for hook in hooks {
+                            println!(
+                                "plugin\t{plugin}\t{}\t{}\t{}",
+                                event,
+                                hook.get("matcher").and_then(Value::as_str).unwrap_or(""),
+                                hook.get("command").and_then(Value::as_str).unwrap_or("")
+                            );
+                        }
+                    }
                 }
             }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `jack --dump-commands [--json]` (#282).
+///
+/// The `commands/*.md` payload of each `--plugin-dir` root (plugin-load-path.md §2.7, E11), as
+/// namespaced `<plugin>:<command>` names. **Accounting only**: which spelling invokes a plugin
+/// command, and how it collides with a built-in or another root, is not observed (§4) — this
+/// surface reports what LOADED, not what dispatches.
+pub fn dump_commands(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
+    let commands = crate::plugin_cmd::plugin_payloads(plugin_dirs).commands;
+    if json_out {
+        println!("{}", json!({ "commands": commands }));
+    } else {
+        println!("commands={}", commands.len());
+        for name in &commands {
+            println!("plugin\t{name}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// `jack --dump-output-styles [--json]` (#282).
+///
+/// The `output-styles/*.md` payload of each `--plugin-dir` root (plugin-load-path.md §2.7, E13),
+/// as namespaced `<plugin>:<style>` names. **Accounting only**: whether a loaded style can be
+/// SELECTED, and which surface it changes, is not observed (§4).
+pub fn dump_output_styles(json_out: bool, plugin_dirs: &[PathBuf]) -> ExitCode {
+    let styles = crate::plugin_cmd::plugin_payloads(plugin_dirs).output_styles;
+    if json_out {
+        println!("{}", json!({ "output_styles": styles }));
+    } else {
+        println!("output_styles={}", styles.len());
+        for name in &styles {
+            println!("plugin\t{name}");
         }
     }
     ExitCode::SUCCESS
@@ -594,6 +677,7 @@ pub async fn dump_system_prompt(
     add_dir: &[PathBuf],
     system_override: Option<&str>,
     system_append: Option<&str>,
+    plugin_dirs: &[PathBuf],
 ) -> ExitCode {
     let Some(ctx) = context() else {
         return ExitCode::from(2);
@@ -637,6 +721,7 @@ pub async fn dump_system_prompt(
         &facts,
         &ctx.config_home,
         &ctx.cwd,
+        plugin_dirs,
     );
     if json_out {
         println!("{}", json!({ "system_prompt": prompt }));
