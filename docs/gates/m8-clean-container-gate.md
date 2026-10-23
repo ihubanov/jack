@@ -203,12 +203,19 @@ DRIFT)` and `the STALE remedy does NOT recommend --write`), which is the first s
 `m8-evidence-drift`; that job is path-gated on `.evidence-shared`, so its ABSENCE from a pipeline
 says nothing about the branch under review.
 
-**Classify a red by the JOB NAME as well as the last trace line** — the two STALE verdicts are not
-the same measurement. `m8-gate-staleness`'s `STALE` (exit 1) compares `gate_runner_sha`, the
-runner/git axis; `m8-evidence-staleness`'s `STALE` compares the artifact trio. `INDETERMINATE` (exit 3) exists only
-in the first — `ops/m8_gate_staleness.sh` is OK/STALE/INDETERMINATE, `ops/m8-evidence-generate.py`
-is OK/DRIFT/STALE — so a last line reading `INDETERMINATE: no 'verdict_runner_sha:' line` is the
-operator residual on the gate-staleness job, never a branch or artifact verdict.
+**Classify a red by the JOB NAME plus a message-line grep, never by the trace tail** — the two STALE
+verdicts are not the same measurement. `m8-gate-staleness`'s `STALE` (exit 1) compares
+`gate_runner_sha`, the runner/git axis; `m8-evidence-staleness`'s `STALE` compares the artifact
+trio. `INDETERMINATE` (exit 3) exists only in the first — `ops/m8_gate_staleness.sh` is
+OK/STALE/INDETERMINATE, `ops/m8-evidence-generate.py` is OK/DRIFT/STALE — so an
+`INDETERMINATE: no 'verdict_runner_sha:' line` message is the operator residual on the
+gate-staleness job, never a branch or artifact verdict.
+
+The durable discriminant is **`grep -E '^(INDETERMINATE|STALE|OK):'` over the job trace, inside
+`step_script`; no match is UNMEASURED**, not a verdict. Do not use a tail offset and do not read the
+last line: on a red the trace ends with `ERROR: Job failed: exit code 1`, several physical lines
+after the verdict, and the cleanup lines between them are not a fixed count — measured on jobs
+75201 (p5852) and 75293 (p5854), where the verdict sits well above the tail.
 
 
 ---
