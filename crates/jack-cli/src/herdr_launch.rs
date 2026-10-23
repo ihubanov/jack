@@ -31,13 +31,59 @@ pub struct Advertisement {
     _server: Server,
 }
 
-/// Advertise this pane on launch, if we are inside one. Returns `None` — silently, by design — when
-/// the environment, the socket, or herdr itself does not cooperate.
+/// Why a launch did not advertise. Every variant is ALSO written to stderr (one line) when herdr is
+/// plausibly in play, so a post-mortem can tell "never launched" from "degraded after launch": in
+/// the artifact record an absent advertisement is otherwise indistinguishable from a quiet one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Failure {
+    /// `$HERDR_PANE_ID` is absent or empty.
+    NoPane,
+    /// `$HERDR_BIN_PATH` is absent or empty.
+    NoBin,
+    /// The producer socket could not be bound — including a path already in use.
+    Bind(String),
+    /// herdr ran but refused the registration, or could not be run.
+    Advertise(String),
+    /// herdr no longer knows the pane.
+    PaneGone,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoPane => write!(f, "no HERDR_PANE_ID"),
+            Self::NoBin => write!(f, "no HERDR_BIN_PATH"),
+            Self::Bind(msg) => write!(f, "bind: {msg}"),
+            Self::Advertise(msg) => write!(f, "advertise: {msg}"),
+            Self::PaneGone => write!(f, "pane-gone"),
+        }
+    }
+}
+
+/// Advertise this pane on launch, if we are inside one.
+///
+/// Outside herdr — neither variable set — this is a silent `None`: a plain launch must not grow a
+/// stderr line (the reference contract is byte-exact on it). When EITHER variable is present the
+/// failure is named on stderr, because that launch was supposed to advertise.
 #[must_use]
 pub fn attach(session: &str) -> Option<Advertisement> {
-    let pane = env_nonempty("HERDR_PANE_ID")?;
-    let bin = PathBuf::from(env_nonempty("HERDR_BIN_PATH")?);
-    launch(pane, bin, session, socket_path())
+    let pane = env_nonempty("HERDR_PANE_ID");
+    let bin = env_nonempty("HERDR_BIN_PATH");
+    if pane.is_none() && bin.is_none() {
+        return None;
+    }
+    let result = match (pane, bin) {
+        (None, _) => Err(Failure::NoPane),
+        (_, None) => Err(Failure::NoBin),
+        (Some(pane), Some(bin)) => launch(pane, PathBuf::from(bin), session, socket_path()),
+    };
+    match result {
+        Ok(ad) => Some(ad),
+        Err(failure) => {
+            eprintln!("jack: herdr: {failure}; not advertising this pane");
+            None
+        }
+    }
 }
 
 /// The ONE place the launch reads its environment: an absent or empty value is `None`.
@@ -55,10 +101,15 @@ fn socket_path() -> PathBuf {
     dir.join(format!("jack-herdr-{}.sock", std::process::id()))
 }
 
-/// Bind the producer, advertise once, and spawn the refresh loop. Any failure yields `None` (the
-/// bound socket is removed by `Server`'s `Drop`) so a launch is never refused for herdr's sake.
-fn launch(pane: String, bin: PathBuf, session: &str, sock: PathBuf) -> Option<Advertisement> {
-    let server = Server::bind(&sock, "jack", session).ok()?;
+/// Bind the producer, advertise once, and spawn the refresh loop. Every failure is named so the
+/// caller can log it; the bound socket is removed by `Server`'s `Drop` either way.
+fn launch(
+    pane: String,
+    bin: PathBuf,
+    session: &str,
+    sock: PathBuf,
+) -> Result<Advertisement, Failure> {
+    let server = Server::bind(&sock, "jack", session).map_err(|e| Failure::Bind(e.to_string()))?;
 
     let mut registration = PaneRegistration::new(pane, "jack");
     registration.session = Some(session.to_string());
@@ -74,7 +125,8 @@ fn launch(pane: String, bin: PathBuf, session: &str, sock: PathBuf) -> Option<Ad
     // stops here, before the session starts, and leaves no half-advertisement behind.
     match registrar.refresh_once() {
         Ok(Outcome::Reported) => {}
-        Ok(Outcome::PaneGone) | Err(_) => return None,
+        Ok(Outcome::PaneGone) => return Err(Failure::PaneGone),
+        Err(e) => return Err(Failure::Advertise(e.to_string())),
     }
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(DEFAULT_REFRESH_SECS));
@@ -84,7 +136,7 @@ fn launch(pane: String, bin: PathBuf, session: &str, sock: PathBuf) -> Option<Ad
             Ok(Outcome::PaneGone) | Err(_) => break,
         }
     });
-    Some(Advertisement { _server: server })
+    Ok(Advertisement { _server: server })
 }
 
 #[cfg(test)]
@@ -184,15 +236,47 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_in_a_gone_pane_advertises_nothing_and_leaves_no_socket() {
+    fn a_launch_in_a_gone_pane_reports_pane_gone_and_leaves_no_socket() {
         let dir = tmp_dir("gone");
         let bin = fake_herdr(&dir, false);
         let sock = dir.join("stream.sock");
-        assert!(launch("w1:p2H".into(), bin, "sess-1", sock.clone()).is_none());
+        assert_eq!(
+            launch("w1:p2H".into(), bin, "sess-1", sock.clone()),
+            Err(Failure::PaneGone)
+        );
         assert_eq!(calls(&dir), vec!["pane get w1:p2H".to_string()]);
         assert!(
             !sock.exists(),
             "the bound socket is removed when the launch refuses"
+        );
+    }
+
+    /// The negative arm for the socket: a path that is already a file must refuse, and must refuse
+    /// BEFORE herdr is executed — a bind failure that still ran `pane get` would leave the pane
+    /// believing it was checked.
+    #[test]
+    fn a_launch_on_a_socket_path_already_in_use_refuses_before_calling_herdr() {
+        let dir = tmp_dir("busy");
+        let bin = fake_herdr(&dir, true);
+        let sock = dir.join("stream.sock");
+        std::fs::write(&sock, b"not-a-socket").unwrap();
+        let err = match launch("w1:p2H".into(), bin, "sess-1", sock.clone()) {
+            Err(e) => e,
+            Ok(_) => panic!("a socket path already in use must refuse"),
+        };
+        assert!(
+            matches!(err, Failure::Bind(_)),
+            "the refusal names the bind: {err:?}"
+        );
+        assert!(
+            calls(&dir).is_empty(),
+            "herdr is not run when the producer cannot bind: {:?}",
+            calls(&dir)
+        );
+        assert_eq!(
+            std::fs::read(&sock).unwrap(),
+            b"not-a-socket",
+            "a refused bind leaves the pre-existing file untouched"
         );
     }
 }
