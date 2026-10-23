@@ -54,7 +54,7 @@
 # green — the second is the "silent installer" shape the syscall-set assertion exists to survive.
 # One planted arm per ASSERTED syscall, and each names whichever form the kernel was asked
 # (measured on x86_64: glibc `mknod` is emitted as `mknodat`, while `symlink`/`link` stay non-`at`;
-# `mknodat` also gets its own numeric-dirfd arm). EACH arm must RED naming its call: an arm that
+# `mknodat` also gets its own fd-annotated (`-y`) arm). EACH arm must RED naming its call: an arm that
 # stays green is a syscall this gate only CLAIMS to assert, so the set cannot rot into prose.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -467,7 +467,7 @@ TR
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2
     exit 1
   fi
-  echo "SELF-TEST PASS: a planted ./probe write REDS and is NAMED; EACH of the $(printf '%s\n' $arms_run | wc -l) planted syscall arms [$arms_run] (one per asserted call, incl. a numeric-dirfd mknodat arm) REDS and is NAMED; a confined write and a silent installer stay GREEN; empty/no-execve traces are UNMEASURED; the config-home boundary is a path component; read-only and device opens do not trip it."
+  echo "SELF-TEST PASS: a planted ./probe write REDS and is NAMED; EACH of the $(printf '%s\n' $arms_run | wc -l) planted syscall arms [$arms_run] (one per asserted call, incl. an fd-annotated (-y) mknodat arm) REDS and is NAMED; a confined write and a silent installer stay GREEN; empty/no-execve traces are UNMEASURED; the config-home boundary is a path component; read-only and device opens do not trip it."
   exit 0
 }
 
