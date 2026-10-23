@@ -188,26 +188,41 @@ joining it.
    files from the allowed working directories for this session: '/tmp/h11/cwd'."* This is a
    file-operation guard, not the permission system; no `PermissionDenied` payload was produced.
 
-**Why the task rows have no trigger.** The artifact's tool roster for a `-p` session has no
-`TaskCreate` / `TaskUpdate` (the scripted calls returned
-`<tool_use_error>Error: No such tool available: TaskCreate</tool_use_error>`); `TodoWrite` is
-present instead. A negative here is therefore *weak*: no payload was observed, but no task-surface
-event could be issued to look for one. `task-created` / `task-completed` are not measured by
-Batch 1.
+**What makes the `PermissionDenied` negative a measurement.** It rests on the discard model
+measured in §2.3: an unaccepted key name drops the whole `hooks` block. `SessionStart` fired from
+the same file that carried the `PermissionDenied` handler, so the block was accepted,
+`PermissionDenied` was an accepted key, and the arm was live while both denial arms ran. The
+absence of a payload is a non-firing on this artifact, not a configuration that never loaded.
+
+**Why the task rows have no trigger.** The `-p` tool roster, read from the `system`/`init` line
+(28 tools), contains `TodoWrite`, `Task`, `TaskOutput` and `TaskStop`, but no `TaskCreate` /
+`TaskUpdate`; a scripted call returned
+`<tool_use_error>Error: No such tool available: TaskCreate</tool_use_error>`. Recorded as: *no
+`TaskCreated`/`TaskCompleted` payload observed; no `TaskCreate`/`TaskUpdate` in the `-p` roster,
+trigger not issuable, surface untested in this mode.* The task tools are plausibly mode-gated and
+only `-p` was reachable in this batch — the interactive/team roster was not measured — so this is
+non-coverage of that mode, not a statement that the events do not fire.
 
 ### 2.3 Settings acceptance and matcher semantics (artifact-scoped)
 
 Measured on the same artifact as §2.2, with `SessionStart` as the canary.
 
 - **Accepted keys observed firing:** `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
-  `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionEnd`, `InstructionsLoaded`. The block also
-  contained `PermissionDenied`, `TaskCreated` and `TaskCompleted` without suppressing the canary,
-  so those keys are accepted by the schema even where no payload followed.
-- **A block with an unaccepted key is discarded whole.** A settings file containing
-  `SessionStart`, `Setup` and `instructions-loaded` produced **no** hook at all, while the same
-  file reduced to `SessionStart` alone fired. The artifact drops the entire `hooks` block rather
-  than ignoring the unknown key; the offending key was not isolated in Batch 1 (two candidates
-  in one negative pair).
+  `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionEnd`, `InstructionsLoaded`,
+  `WorktreeCreate`.
+- **Accepted keys, no payload.** Batch 1: `PermissionDenied`, `TaskCreated`, `TaskCompleted`.
+  Batch 2: `Setup`, `StopFailure`, `ConfigChange`, `CwdChanged`, `FileChanged`,
+  `WorktreeRemove`, `PostCompact`, `PermissionRequest`, `TeammateIdle`, `Elicitation`,
+  `ElicitationResult`. Each key sat in a block whose `SessionStart` canary fired, so the block
+  was accepted and the key is in the schema even where no payload followed.
+- **A block with an unaccepted key name is discarded whole — measured, and the offender
+  isolated (Batch 2).** A settings file whose `hooks` block held `SessionStart` plus a key the
+  schema does not know (`H11NotAnEvent`; the entry shape was identical to accepted files)
+  produced **no** `SessionStart` at all. The whole block is dropped, not the unknown entry
+  alone. Reducing the Batch-1 negative pair the same way, `SessionStart` + `Setup` **fired**, so
+  `Setup` is an accepted key and the Batch-1 offender was the kebab-case spelling
+  `instructions-loaded`. The model is per-key-name rather than "that file was malformed": a file
+  that parses and whose only defect is one unknown key loses its entire `hooks` block.
 - **Matcher semantics.** Three `PreToolUse` containers on one event — absent `matcher`,
   `"matcher": "*"`, and `"matcher": "Bash"` — all fired for a single `Bash` call; `PostToolUse`
   fired for both an absent matcher and `"*"`. On this artifact an absent matcher means match-all.
@@ -215,6 +230,56 @@ Measured on the same artifact as §2.2, with `SessionStart` as the canary.
   `subtype: "hook_started"` then `subtype: "hook_response"` (`hook_name` is
   `<Event>:<qualifier>`, e.g. `SessionStart:startup`, `PreToolUse:Bash`; the response carries
   `exit_code` and `outcome`).
+
+### 2.4 Batch 2 (H-11) — reachability partition, artifact-scoped
+
+Same artifact as §2.2, same launch recipe, scratch `HOME`/`CLAUDE_CONFIG_DIR`, fleet interlock
+held for every launch. Load average 5.02 at the first launch and 5.66 at the last. Six launches;
+cumulative census **17 of 17** (the ceiling rebased from the 11 counted through Batch 1, recorded
+here unrounded).
+
+**Launch census, including the void row.** (1) unknown-key model probe; (2) `Setup` acceptance
+probe; (3) twelve-key acceptance probe; (4) failing-`Stop` probe; (5) `--worktree` probe with a
+logger that emitted no stdout — **void as a worktree run**: it aborted at worktree creation, so
+it is not used as a row against `WorktreeRemove`; its one usable observation is that
+`WorktreeCreate` fired before the abort; (6) `--worktree` probe with a control hook that emits a
+path. Every run used the `SessionStart` canary from the same settings file.
+
+| Event | Observation on artifact `…+gb2309bcde.dirty.20261022` | Evidence |
+|---|---|---|
+| `WorktreeCreate` | **fired** — reachable in `-p` via `-w/--worktree`; the handler's stdout is the created worktree path | payload below; `hook_started`/`hook_response` `WorktreeCreate` in the stream |
+| `StopFailure` | negative **with the trigger issued**: a `Stop` hook that exited 1 (`outcome: error`) produced no `StopFailure` payload | the stream records `Stop` with `exit_code: 1`, `outcome: error`; no `StopFailure` hook record |
+| `Setup` | key accepted; no payload in a plain `-p` session; no `-p` trigger surface found (`--help` exposes no init-only flag) | canary fired with `Setup` in the block |
+| `WorktreeRemove` | no payload on session exit after a successful `WorktreeCreate`; the worktree was left in place | `git worktree list` after the run; no hook record |
+
+**Payload — `WorktreeCreate`** (from `-p "…" --worktree probe2`):
+
+```json
+{"session_id":"<uuid>","transcript_path":"<cfg>/projects/-tmp-h11-repo/<uuid>.jsonl",
+ "cwd":"/tmp/h11/repo","hook_event_name":"WorktreeCreate","name":"probe2"}
+```
+
+There is no `permission_mode` field on this payload; `name` is the requested worktree name.
+
+**`WorktreeCreate` is a control hook, not a notification.** A handler that only logged stdin
+printed nothing, and the run aborted before the session started:
+`Error creating worktree: WorktreeCreate hook failed: no successful output`. When the same
+handler created the worktree itself and printed its path on stdout, the session started with
+`cwd` set to that path (read from `system`/`init`). A `WorktreeCreate` handler is therefore
+expected to produce the worktree path as its successful output, and the payload alone does not
+let the run proceed.
+
+**Non-coverage, declared — each with the missing surface named.**
+
+- `PermissionRequest`, and `CwdChanged` insofar as it is the interactive `/cd` event:
+  interactive-only. No `-p` surface exists for them and no pty harness was built in this batch.
+- `TeammateIdle`: needs a team session; `-p` is not one.
+- `PostCompact`: needs compaction to fire in `-p`; it was not provoked.
+- `Elicitation` / `ElicitationResult`: the probe MCP server emits no `elicitation/create`, so
+  only schema acceptance was measured, never firing.
+- `ConfigChange`, `FileChanged`: reachable in principle in `-p` but not exercised — the launch
+  budget closed at six. These are unmeasured, not negative.
+- `TaskCreated` / `TaskCompleted`: see §2.2 — trigger not issuable in the `-p` roster.
 
 ---
 
@@ -231,6 +296,7 @@ Event-specific additions:
 | `PostToolUse` | `permission_mode`, `tool_name`, `tool_input`, `tool_response`, `tool_use_id` |
 | `Stop` | `permission_mode`, `stop_hook_active` (bool), `last_assistant_message` |
 | `SessionEnd` | `reason` (e.g. `"other"`) |
+| `WorktreeCreate` | `name` (requested worktree name); no `permission_mode` (§2.4) |
 | `SubagentStart` | `agent_id`, `agent_type` (§3.1) |
 
 **Observations (examples):**
