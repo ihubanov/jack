@@ -71,49 +71,49 @@ records what the help text states about each flag.
 | `--add-dir` | `<directories...>` | Additional directories to allow tool access to | implemented | `main.rs:410` |
 | `--agent` | `<agent>` | Agent for the current session. Overrides the `agent` setting | implemented | `main.rs:295` — accepted, no-op (#169): an unknown agent name is NOT an error |
 | `--agents` | `<json>` | JSON object defining custom agents | implemented | `main.rs:302` — accepted, no-op (#169): a non-JSON value is silently ignored |
-| `--allow-no-guardrails` | — | Enable bypassing all permission checks as an option, without it being enabled by default | implemented | `main.rs:585` (Jack's own flag, #143) |
+| `--allow-no-guardrails` | — | Enable bypassing all permission checks as an option, without it being enabled by default | implemented | `main.rs:592` (Jack's own flag, #143) |
 | `--allowedTools`, `--allowed-tools` | `<tools...>` | Comma/space-separated list of tool names to allow | implemented | `main.rs:310` (kebab long + visible camelCase alias, #164) |
 | `--append-system-prompt` | `<prompt>` | Append a system prompt to the default system prompt | implemented | `main.rs:288` (#155 S1) |
-| `--bare` | — | Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain reads, and CLAUDE.md auto-discovery. Sets `CLAUDE_CODE_SIMPLE=1` | implemented | `main.rs:652` — accepted, no-op (#155 bucket A) |
-| `--betas` | `<betas...>` | Beta headers to include in API requests (API key users only) | implemented | `main.rs:644` — accepted, no-op (#155 bucket A) |
-| `--chrome` / `--no-chrome` | — | Enable / disable Claude in Chrome integration | implemented | `main.rs:623` / `main.rs:626` — accepted, no-op (#155 bucket A) |
-| `-c`, `--continue` | — | Continue the most recent conversation in the current directory | implemented | `main.rs:589` |
-| `--no-guardrails` | — | Bypass all permission checks | implemented | `main.rs:580` (Jack's own flag, #143) |
+| `--bare` | — | Minimal mode: skip hooks, LSP, plugin sync, attribution, auto-memory, background prefetches, keychain reads, and CLAUDE.md auto-discovery. Sets `CLAUDE_CODE_SIMPLE=1` | implemented | `main.rs:659` — accepted, no-op (#155 bucket A) |
+| `--betas` | `<betas...>` | Beta headers to include in API requests (API key users only) | implemented | `main.rs:651` — accepted, no-op (#155 bucket A) |
+| `--chrome` / `--no-chrome` | — | Enable / disable Claude in Chrome integration | implemented | `main.rs:630` / `main.rs:633` — accepted, no-op (#155 bucket A) |
+| `-c`, `--continue` | — | Continue the most recent conversation in the current directory | implemented | `main.rs:596` |
+| `--no-guardrails` | — | Bypass all permission checks | implemented | `main.rs:587` (Jack's own flag, #143) |
 | `-d`, `--debug` | `[filter]` | Enable debug mode with optional category filtering | implemented | `main.rs:259` (#165) |
 | `--debug-file` | `<path>` | Write debug logs to a file (implicitly enables debug mode) | implemented | `main.rs:265` (#165) |
 | `--disable-slash-commands` | — | Disable all skills | implemented | `main.rs:274` (#171) — empties the skill registry (`slash-dispatch.md` §1.4); built-ins disabled too as a Jack design choice (§3.5) |
 | `--disallowedTools`, `--disallowed-tools` | `<tools...>` | Comma/space-separated list of tool names to deny | implemented | `main.rs:323` (kebab long + visible camelCase alias, #164) |
 | `--effort` | `<level>` | Effort level (low, medium, high, max) | implemented | `main.rs:363` (#167) |
 | `--fallback-model` | `<model>` | Auto fallback model when default is overloaded (only with `--print`) | implemented | `main.rs:371` parser field, carried to the turn (#167) — an OVERLOADED primary call (`529`/`503`) is retried once against this model; the name is NOT validated (observed) |
-| `--file` | `<specs...>` | File resources to download at startup (`file_id:relative_path`) | implemented | `main.rs:648` — accepted, no-op (#155 bucket A) |
-| `--fork-session` | — | When resuming, create a new session ID (with `--resume`/`--continue`) | implemented | `main.rs:601` |
-| `--from-pr` | `[value]` | Resume a session linked to a PR by number/URL, or open picker | implemented | `main.rs:636` — accepted, no-op (#155 bucket A) |
+| `--file` | `<specs...>` | File resources to download at startup (`file_id:relative_path`) | implemented | `main.rs:655` — accepted, no-op (#155 bucket A) |
+| `--fork-session` | — | When resuming, create a new session ID (with `--resume`/`--continue`) | implemented | `main.rs:608` |
+| `--from-pr` | `[value]` | Resume a session linked to a PR by number/URL, or open picker | implemented | `main.rs:643` — accepted, no-op (#155 bucket A) |
 | `-h`, `--help` | — | Display help for command | implemented | `clap` built-in (`Cli` derive, `main.rs:226`) |
-| `--ide` | — | Auto-connect to IDE if exactly one valid IDE is available | implemented | `main.rs:629` — accepted, no-op (#155 bucket A) |
+| `--ide` | — | Auto-connect to IDE if exactly one valid IDE is available | implemented | `main.rs:636` — accepted, no-op (#155 bucket A) |
 | `--include-hook-events` | — | Include hook lifecycle events in the output stream (only with `--output-format=stream-json`) | implemented | `main.rs:337` (#166) |
 | `--include-partial-messages` | — | Include partial message chunks (only with `--print` + `--output-format=stream-json`) | implemented | `main.rs:347` (#166) |
 | `--input-format` | `<format>` | `text` (default) or `stream-json` (only with `--print`) | implemented | `main.rs:242` |
 | `--json-schema` | `<schema>` | JSON Schema for structured output validation | implemented | `main.rs:357` (#166) |
-| `--max-budget-usd` | `<amount>` | Max dollar spend on API calls (only with `--print`) | implemented | `main.rs:640` — accepted, no-op (#155 bucket A) |
-| `--mcp-config` | `<configs...>` | Load MCP servers from JSON files or strings | implemented | `main.rs:532` |
-| `--mcp-debug` | — | **[DEPRECATED. Use `--debug` instead]** | implemented | `main.rs:656` — accepted, no-op (#155 bucket A) |
-| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:567` (#168) |
+| `--max-budget-usd` | `<amount>` | Max dollar spend on API calls (only with `--print`) | implemented | `main.rs:647` — accepted, no-op (#155 bucket A) |
+| `--mcp-config` | `<configs...>` | Load MCP servers from JSON files or strings | implemented | `main.rs:539` |
+| `--mcp-debug` | — | **[DEPRECATED. Use `--debug` instead]** | implemented | `main.rs:663` — accepted, no-op (#155 bucket A) |
+| `--messaging-socket-path` | `<path>` | Unix domain socket path for the UDS messaging server | implemented | `main.rs:574` (#168) |
 | `--model` | `<model>` | Model alias (`sonnet`, `opus`) or full name | implemented | `main.rs:278` |
 | `-n`, `--name` | `<name>` | Display name for this session | implemented | `main.rs:403` (#142; no `-n` alias, by ruling) |
-| `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:605` |
-| `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:238`; choice check `main.rs:970` |
-| `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:573`; choice check `main.rs:994` |
-| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | implemented | each occurrence is ONE plugin root (`main.rs:547` `plugin_dir` field, repeatable); the `agents` arm consumes the roots (`main.rs:941` → `dump.rs:761` `agent_roster` → `plugin_cmd.rs::plugin_agents`) and the roster gains a `Plugin agents:` group (#158, slice E2–E4: no recursion, names never shadow). Outside an `agents` invocation the flag still REFUSES BY NAME (`main.rs:955`, `plugin_cmd.rs::plugin_dir_refused`); the `plugin` *subcommand* leaves are unchanged and stay `surface-only-pending` |
+| `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:612` |
+| `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:238`; choice check `main.rs:986` |
+| `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:580`; choice check `main.rs:1010` |
+| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | implemented | each occurrence is ONE plugin root (`main.rs:546` `#[arg]` for `plugin_dir`, repeatable); the `agents` arm consumes the roots (`main.rs:904` → `dump.rs:761` `agent_roster` → `plugin_cmd.rs::plugin_agents`) and the roster gains a `Plugin agents:` group (#158, slice E2–E4: no recursion, names never shadow). Outside an `agents` invocation the flag still REFUSES BY NAME (`main.rs:913`, `plugin_cmd.rs::plugin_dir_refused`); the `plugin` *subcommand* leaves are unchanged and stay `surface-only-pending` |
 | `-p`, `--print` | — | Print response and exit. Workspace trust dialog skipped in this mode | implemented | `main.rs:234` |
 | `--replay-user-messages` | — | Re-emit user messages from stdin (with `--input-format=stream-json` + `--output-format=stream-json`) | implemented | `main.rs:247` |
-| `-r`, `--resume` | `[value]` | Resume by session ID, or open picker | implemented | `main.rs:593` |
-| `--session-id` | `<uuid>` | Use a specific session ID (must be a valid UUID) | implemented | `main.rs:597` |
-| `--setting-sources` | `<sources>` | Comma-separated setting sources to load (user, project, local) | implemented | `main.rs:549`; validation `main.rs:1063` (#168) |
-| `--settings` | `<file-or-json>` | Path to a settings JSON file or a JSON string | implemented | `main.rs:528` |
-| `--strict-mcp-config` | — | Only use MCP servers from `--mcp-config`, ignoring all others | implemented | `main.rs:560` (#168) |
+| `-r`, `--resume` | `[value]` | Resume by session ID, or open picker | implemented | `main.rs:600` |
+| `--session-id` | `<uuid>` | Use a specific session ID (must be a valid UUID) | implemented | `main.rs:604` |
+| `--setting-sources` | `<sources>` | Comma-separated setting sources to load (user, project, local) | implemented | `main.rs:556`; validation `main.rs:1079` (#168) |
+| `--settings` | `<file-or-json>` | Path to a settings JSON file or a JSON string | implemented | `main.rs:535` |
+| `--strict-mcp-config` | — | Only use MCP servers from `--mcp-config`, ignoring all others | implemented | `main.rs:567` (#168) |
 | `--system-prompt` | `<prompt>` | System prompt to use for the session | implemented | `main.rs:283` (#155 S1) |
-| `--tmux` | — | Create a tmux session for the worktree (requires `--worktree`) | implemented | `main.rs:632` — accepted, no-op (#155 bucket A) |
-| `--tools` | `<tools...>` | List of available built-in tools (`""` = none, `default` = all, or names) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:35` (#155). **Observed contract:** accepted with **no validation** (`--tools nosuchtool -p hi` → exit 0, a turn runs) — sweep §#164; the *selection* effect (empty/`default`/subset on the wire) is unprobed and declared non-coverage in `docs/spec/tools/tool-set.md` §5 |
+| `--tmux` | — | Create a tmux session for the worktree (requires `--worktree`) | implemented | `main.rs:639` — accepted, no-op (#155 bucket A) |
+| `--tools` | `<tools...>` | List of available built-in tools (`""` = none, `default` = all, or names) | gap | no parser field; declared `core-planned` — `surface-gaps.txt:37` (#155). **Observed contract:** accepted with **no validation** (`--tools nosuchtool -p hi` → exit 0, a turn runs) — sweep §#164; the *selection* effect (empty/`default`/subset on the wire) is unprobed and declared non-coverage in `docs/spec/tools/tool-set.md` §5 |
 | `--verbose` | — | Override verbose mode setting from config | implemented | `main.rs:252` |
 | `-v`, `--version` | — | Output the version number | implemented | `main.rs:414` (`-v`, `-V`, `--version`, §3.1) |
 | `-w`, `--worktree` | `[name]` | Create a new git worktree for this session (optional name) | implemented | `main.rs:378` parser field (#167) — accepted; under `--print` NO worktree is created (observed). Worktree creation (location + branch) is unobserved and has no Jack convention to reuse → **declared non-coverage**, not a silent no-op |
@@ -236,14 +236,14 @@ the exit-1 rejection, and emits `output_config.effort`; its resolved value is ob
 
 | Command | Purpose | Disposition | Grounding |
 |---|---|---|---|
-| `agents [options]` | List configured agents | implemented | `TopSubcommand::Agents` — `main.rs:708`, dispatched at `main.rs:908`; roster `dump.rs:761` `agent_roster()` (#169) — User/Plugin/Built-in groups |
-| `auth` | Manage authentication (`login`, `logout`, `status`, `help`) | dropped-with-ruling | operator ruling 2026-10-14 (`docs/surface-plan.md` §RULING); refused by name — variant `main.rs:681`, reason `main.rs:810` |
-| `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:672`, reason `main.rs:804` |
-| `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:668`, reason `main.rs:798` |
-| `mcp` | Configure and manage MCP servers (`add`, …) | implemented | `TopSubcommand::Mcp` — `main.rs:699`, dispatched at `main.rs:938` to `mcp_cmd.rs` (`list`/`add` act; `remove`/`add-json`/`serve` accepted-and-ignored). The variant is `#[cfg(feature = "live-transport")]` and `default = []` (`crates/jack-cli/Cargo.toml`), so the default rustc-1.87 build has no `mcp`; the release artifact this gate reads is built with it. One `mcp` leaf stays declared: `subcommand\|mcp/add-from-claude-desktop` and its level-3 twin in `conformance/surface-gaps.txt` — architect-ruled permanent DECLARED-MISSING (#170) |
-| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `TopSubcommand::Plugin` (`main.rs:729`, visible, `visible_alias = "plugins"`), dispatched at `main.rs:943`; refusal `plugin_cmd.rs:194` `run` → `refusal` (`:122`); implementation tracked in milestone 10 Plugins (#158–#161) |
-| `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:674`, reason `main.rs:807` |
-| `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:670`, reason `main.rs:801` |
+| `agents [options]` | List configured agents | implemented | `TopSubcommand::Agents` — `main.rs:715`, dispatched at `main.rs:878`; roster `dump.rs:761` `agent_roster()` (#169) — User/Plugin/Built-in groups |
+| `auth` | Manage authentication (`login`, `logout`, `status`, `help`) | dropped-with-ruling | operator ruling 2026-10-14 (`docs/surface-plan.md` §RULING); refused by name — variant `main.rs:688`, reason `main.rs:817` |
+| `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:679`, reason `main.rs:811` |
+| `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:675`, reason `main.rs:805` |
+| `mcp` | Configure and manage MCP servers (`add`, …) | implemented | `TopSubcommand::Mcp` — `main.rs:706`, dispatched at `main.rs:958` to `mcp_cmd.rs` (`list`/`add` act; `remove`/`add-json`/`serve` accepted-and-ignored). The variant is `#[cfg(feature = "live-transport")]` and `default = []` (`crates/jack-cli/Cargo.toml`), so the default rustc-1.87 build has no `mcp`; the release artifact this gate reads is built with it. One `mcp` leaf stays declared: `subcommand\|mcp/add-from-claude-desktop` and its level-3 twin in `conformance/surface-gaps.txt` — architect-ruled permanent DECLARED-MISSING (#170) |
+| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `TopSubcommand::Plugin` (`main.rs:736`, visible, `visible_alias = "plugins"`), dispatched at `main.rs:963`; refusal `plugin_cmd.rs:194` `run` → `refusal` (`:122`); implementation tracked in milestone 10 Plugins (#158–#161) |
+| `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:681`, reason `main.rs:814` |
+| `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:677`, reason `main.rs:808` |
 
 **Disposition (commands).** `main.rs:NNN` cites the `TopSubcommand` variant that carries the
 command; a refusal cites both that variant and the `refused_reason()` arm that makes the shipped
