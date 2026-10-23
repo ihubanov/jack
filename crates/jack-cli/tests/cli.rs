@@ -307,6 +307,65 @@ fn plugin_dir_is_repeatable_one_root_per_flag_e3() {
 }
 
 #[test]
+fn plugin_dir_is_refused_on_every_non_agents_arm_280() {
+    // #280: the guard sat BELOW the `sage` and `plugin` arms, so both `return`ed first and the
+    // flag was silently discarded (measured: `plugin` printed its OWN sentence; `sage wipe`
+    // reached the destructive confirmation). Each case is a path that did NOT reach the guard
+    // before the fix. The assertion is on the EXACT plugin-dir sentence — a case that still
+    // reaches its own arm fails here instead of passing on an exit code alone.
+    let root = scratch("plugroot-refused");
+    plugin_root(&root, "dirplugin", &[("dir-agent", "inherit")]);
+    let r = root.to_str().unwrap();
+    for args in [
+        vec!["--plugin-dir", r, "plugin", "list"], // the `plugin` arm (#172)
+        vec!["--plugin-dir", r, "plugins"],        // its advertised alias
+        vec!["--plugin-dir", r, "sage", "wipe"],   // the `sage` arm (#218): no `--yes`, so even
+        // the unfixed binary mutates nothing — and its text differs from ours
+        vec!["--plugin-dir", r, "install"], // bucket D (#155)
+    ] {
+        let (code, stdout, err) = run(&args);
+        assert_eq!(code, Some(1), "`{}` must refuse", args.join(" "));
+        assert_eq!(stdout, "", "`{}` must print nothing to stdout", args.join(" "));
+        assert!(
+            err.contains("`--plugin-dir` is not supported") && err.contains("Jack runs the tools"),
+            "`{}` must be refused BY the plugin-dir guard, not by the arm it reached: {err:?}",
+            args.join(" ")
+        );
+        assert!(
+            !err.contains("empties the brain") && !err.contains("has no plugin system"),
+            "`{}` reached its own arm instead of the guard: {err:?}",
+            args.join(" ")
+        );
+    }
+    // The control: `agents` still CONSUMES the roots. E2 above asserts the 6 → 7 roster change;
+    // this restates it here so a future re-ordering that fixes the refusal but breaks `agents`
+    // reds in the same test.
+    let (code, stdout, err) = run(&["--plugin-dir", r, "agents"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    assert!(stdout.contains("dirplugin:dir-agent"), "{stdout}");
+}
+
+/// #170: `mcp` early-returns like `agents`, and the whole arm is `live-transport`-gated — so in a
+/// default build the subcommand does not exist and this case is not reachable. Gated to match.
+#[cfg(feature = "live-transport")]
+#[test]
+fn plugin_dir_is_refused_on_the_mcp_arm_280() {
+    // `mcp list` ACTS (spawns stdio servers and prints a health line); before #280 it ran with the
+    // flag discarded. `--strict-mcp-config` keeps a stray user config out of the assertion.
+    let root = scratch("plugroot-refused-mcp");
+    plugin_root(&root, "dirplugin", &[("dir-agent", "inherit")]);
+    let r = root.to_str().unwrap();
+    let (code, stdout, err) = run(&["--plugin-dir", r, "--strict-mcp-config", "mcp", "list"]);
+    assert_eq!(code, Some(1), "mcp must refuse the flag: {err:?}");
+    assert_eq!(stdout, "", "the mcp arm ran with the flag discarded: {stdout:?}");
+    assert!(
+        err.contains("`--plugin-dir` is not supported"),
+        "must be the plugin-dir refusal, not the mcp result: {err:?}"
+    );
+}
+
+#[test]
 fn a_parent_of_plugin_roots_loads_nothing_e4() {
     // #158, spec §2.2/E4: the argument is NOT scanned for plugin roots — a directory CONTAINING
     // roots loads nothing: baseline roster, exit 0, no error. This is the no-recursion control.

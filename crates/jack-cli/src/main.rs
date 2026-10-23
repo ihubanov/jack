@@ -940,6 +940,15 @@ async fn run(cli: Cli) -> ExitCode {
         }
         return dump::agent_roster(&cli.plugin_dir);
     }
+    // #172/#158/#280: outside `agents`, `--plugin-dir` REFUSES — and this guard must sit ABOVE
+    // every acting arm. `sage`, `mcp` and `plugin` all `return` before the next statement, so when
+    // the guard lived below them the flag was silently discarded on all three (measured:
+    // `--plugin-dir R sage wipe`, `--plugin-dir R mcp list`, `--plugin-dir R plugin`). `agents`
+    // above is the ONE arm that consumes the roots; this check must stay after it and before the
+    // rest. `--version`/`--help` short-circuit in clap and never reach here.
+    if !cli.plugin_dir.is_empty() {
+        return plugin_cmd::plugin_dir_refused();
+    }
     // #170: Jack's OWN `mcp` command ACTS — dispatch it BEFORE the refusal block, like `agents`.
     #[cfg(feature = "live-transport")]
     if let Some(TopSubcommand::Mcp { cmd }) = &cli.command {
@@ -949,11 +958,6 @@ async fn run(cli: Cli) -> ExitCode {
     // each leaf prints its OWN sentence (naming the operation) rather than one generic reason.
     if let Some(TopSubcommand::Plugin { cmd }) = &cli.command {
         return plugin_cmd::run(cmd.as_ref());
-    }
-    // #172/#158: outside `agents`, `--plugin-dir` still REFUSES — the `agents` arm above consumes
-    // the roots; here the flag would otherwise be silently ignored before the turn runs.
-    if !cli.plugin_dir.is_empty() {
-        return plugin_cmd::plugin_dir_refused();
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.

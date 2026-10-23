@@ -536,6 +536,44 @@ states the two resolutions, which are the **operator's** call.
 | 2026-10-20 | **DECLARED DIVERGENCE (#258):** spec §4.7 says the mid-turn peek surfaces a while-busy prompt "truncated to 2,000 chars, once per turn". Shipped `jack-core` **truncates nothing** and dedupes **once per run**: `peek_queued_prompts` folds `prompt.text` whole, and `surfaced.insert(prompt.peek_key())` accumulates in a set that lives for the whole run (`crates/jack-core/src/agent.rs:1377-1387`), so a prompt surfaced in turn 1 is never re-surfaced in turn 3. The once-per-run shape is the deliberate #252 fix (the reference's per-turn `uuid`-only dedupe silently dropped no-uuid briefs), asserted by `a_queued_no_uuid_prompt_surfaces_once_and_is_not_lost` (`crates/jack-core/src/agent.rs:2633`), which requires **exactly once** across the run. The 2,000-char truncation has **no implementation and no test** (no `truncat` in the peek path). | Spec: `docs/AGENTIC_HARNESS_SPEC.md:142` (operator-verbatim, RULED at `docs/operator-decisions.md:1000`). Code: `crates/jack-core/src/agent.rs:1377-1387`; test `:2633`. Found verifying #252 against `origin/main` `a51f8b67`; re-confirmed on `037b36d7`. | `docs/AGENTIC_HARNESS_SPEC.md` §4.7 | `crates/jack-core/src/agent.rs` |
 | 2026-10-21 | **RULED — Resolution A adopted.** The operator chose the doc side: *"no cut but full sounds better to me… why cutting it?"* (recorded in `docs/operator-decisions.md` via !547). §4.7 (line 142) is amended to the shipped shape — folds the queued prompt **whole, no truncation**, deduped **once per run**. Code is unchanged; the #252 exactly-once acceptance (`crates/jack-core/src/agent.rs:2633`) stands intact. Resolution B (implement §4.7 as previously written: truncate at 2,000 chars, re-surface per turn) was **not** taken — it would re-break that acceptance. | Operator's ruling, quoted above; recorded in `docs/operator-decisions.md` via !547. Spec side of this MR (`docs/AGENTIC_HARNESS_SPEC.md:142`); shipped code unchanged at `crates/jack-core/src/agent.rs:1377-1387`. | `docs/AGENTIC_HARNESS_SPEC.md` §4.7 | — |
 
+# Provenance — core — #280: `--plugin-dir` is refused on every non-`agents` arm
+
+Correction of a runtime claim the #172 fragment made in prose, found by measurement on the shipped
+artifact of !631 (`05460013`). The measured side below is Jack's own binary; no reference source
+was read.
+
+**What was claimed.** `docs/provenance/core/172-plugin-subcommand.md` closes with "Everywhere else
+it still refuses". `plugin_cmd.rs::plugin_dir_refused` also carried the comment that the guard was
+"Checked before the turn so it can never be silently ignored".
+
+**What was measured.** Both statements were true only of the turn path and the #155 bucket-D
+commands. The guard sat at `main.rs:955`, below three arms that each `return` first:
+
+| Arm | Pre-#280 behaviour (measured, artifact `05460013`) |
+|---|---|
+| `agents` | Consumed the roots (intended, #158) — 6 → 7 active agents. |
+| `plugin` / `plugins` | Printed the ARM's own sentence ("Jack has no plugin system"), not the plugin-dir sentence — the flag was discarded. |
+| `mcp list` | Ran normally, health line emitted; the flag was discarded with no diagnostic. |
+| `sage wipe` / `sage stop` | Reached the destructive confirmation / the node control; the flag was discarded. |
+| plain prompt, `install`, `update`, `doctor`, `setup-token` | Refused with the plugin-dir sentence and exit 1 (correct). |
+| `--version`, `--help` | Short-circuit in clap before the guard; no flag is read. Not an arm. |
+
+The cause is dispatch order, not a missing check: `sage` (`main.rs:878`), `agents` (`:915`), `mcp`
+(`:945`) and `plugin` (`:950`) all precede the guard. The comment's "Checked before the turn" named
+a narrower guarantee than the sentence around it implied.
+
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-23 | **The guard is hoisted above every acting arm (#280).** `!cli.plugin_dir.is_empty()` now sits immediately after the `agents` arm and before `sage`-consumers/`mcp`/`plugin`, so a supplied `--plugin-dir` refuses with one sentence and exit 1 on every non-`agents` path. `agents` remains the ONE consumer. Graded per path in `crates/jack-cli/tests/cli.rs`: `plugin_dir_is_refused_on_every_non_agents_arm_280` (`plugin`, `plugins`, `sage wipe`, `install` — asserting the exact sentence and that the arm's own text is ABSENT, so an exit-code-only pass cannot hide a regression) and `plugin_dir_is_refused_on_the_mcp_arm_280` (`live-transport` only, since the arm is `#[cfg]`-gated). | Measured on the !631 artifact (`05460013`): exit codes and stderr captured per path, with a no-flag control per subcommand; cause read at `main.rs` dispatch order | `docs/spec/core/cli-surface.md` §3, §4 | `plugins/plugin-dir-load-path.txt` (E2–E4, `agents` side unchanged) |
+| 2026-10-23 | **Doc correction (same lane).** The `plugin_agents` doc comment said a plugin root holds "the manifest `plugin.json` and `agents/` beside it", which puts the manifest at the root. The measured layout is `<root>/.claude-plugin/plugin.json` with `agents/` beside it **in the root**; the sentence now names the manifest directory as a CHILD (`PLUGIN_MANIFEST_DIR`). The prose does not spell the on-disk vendor directory name — the publish voice allowlist excuses exactly one occurrence, the const at `plugin_cmd.rs:210`, and a second spelling in prose would RED `publish-surface`/`vendor-voice-gate`. | Read against the implementation and spec §2.1; `ops/publish-voice-allow.txt:65` keys the const line only | §2.1 | — |
+
+## Declared non-coverage
+
+`--version` and `--help` are not covered: clap renders them before the dispatch block, so a
+`--plugin-dir` supplied beside them is never read. Asserting the plugin-dir sentence there would be
+asserting behaviour that does not exist. The `mcp` case is only reachable in a `live-transport`
+build; in the default build the subcommand is absent and the plain-argument path refuses as above.
+
 | 2026-10-05 | jack-cli interactive launch (#81): the no-`-p` path constructs jack-tui's ratatui `TuiUi::crossterm()` (behind the off-by-default `tui` feature, which implies `live-transport`) and drives the agent loop through it — a terminal key reader feeds the composer (`Enter` submits, the one observed composer binding), each submitted prompt runs one agent turn, and the turn's text/tool lifecycle is pushed to the renderer as `UiEvent`s; `--permission-mode <mode>` is accepted per cli-surface §3 | Launch wiring is Jack's own design (plan §5: `jack-cli` owns the entrypoint); the interactive behaviors it targets come only from `docs/spec/tui/interactive.md` (§1 starts a session, §4 composer, §6 `Enter` submits). Streaming animation, permission dialogs, the model picker and the non-`Enter` keybindings are #75–#77 and are **not** reproduced here; no reference source read | `docs/spec/core/cli-surface.md` §1/§3, `docs/spec/tui/interactive.md` §4/§6 | — (no fixture owed; the #78 side-by-side gate is the acceptance) |
 
 | 2026-10-05 | Egress guard is **client-level** (#95): the reference refuses a **denylist** (`anthropic.com`/`statsig`/`sentry`) at the HTTP client, **below any tool** — pointing the PROVIDER base URL at `anthropic.com` is refused the same way WebFetch is. Long form: `[local-only] Blocked outbound call to <url> (purpose: <tag>). This fork refuses to connect to Anthropic/Claude hosts. Set CLAUDE_LOCAL_ALLOW_ANTHROPIC=1 to override.` (tags `axios:GET`, `inference:anthropic-sdk-client`); startup preconnect short form `[local-only] Blocked egress <url> (apiPreconnect:HEAD)`. An ALLOWED host (`example.com`) is **not** blocked (connected, 405) — refuse-named + fetch-otherwise | ran the reference with its provider base URL pointed at a denylisted vs allowed host and read the refusals; no reference source read | `docs/spec/sandbox/egress-guard.md` §1–§3 | `egress/guard.json`, `egress/provider-denylisted.log`, `egress/provider-allowed.log` |
