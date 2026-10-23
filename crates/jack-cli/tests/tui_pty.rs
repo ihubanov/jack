@@ -855,6 +855,13 @@ impl Session {
         Self::start_full(base_url, home, extra, true, &[], true)
     }
 
+    /// #297: as [`Session::start`], but with extra child env. The retry gate uses it to cap each
+    /// transient wait (`JACK_RETRY_WAIT_CAP_MS`) so the shipped 121.5 s ladder's terminal sentence
+    /// stays reachable inside the gate's 60 s deadline. The attempt COUNT is not shortened.
+    fn start_with_env(base_url: &str, home: &std::path::Path, child_env: &[(&str, &str)]) -> Self {
+        Self::start_full(base_url, home, &[], true, child_env, true)
+    }
+
     /// #247: like [`Session::start_with`], but WITHOUT `--no-guardrails` — so the permission engine
     /// actually runs — and with `child_env` set in the forked `jack` (the gate's `JACK_PERM_ASK`).
     fn start_perm(base_url: &str, home: &std::path::Path, child_env: &[(&str, &str)]) -> Self {
@@ -3416,13 +3423,15 @@ fn gate56_a_kill_between_rounds_leaves_the_pair_on_disk_and_resume_sees_it() {
 ///
 /// The dogfood report showed a bare `failed` and NO `[error]` line, which means the provider path
 /// never fired (the turn stopped through the stop-gate instead). This gate proves that when the
-/// provider path IS reached, it renders — and that a 503 is retried three times, then named.
+/// provider path IS reached, it renders — and that a 503 is retried all ten times (#297), then
+/// named. Each wait is capped to 1 ms (`JACK_RETRY_WAIT_CAP_MS`) so the exhaustion lands inside
+/// the gate's wait deadline; the attempt count is the shipped one.
 #[test]
 fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
     let _serial = pty_lock();
     let home = private_home("290b");
     let base = serve_http_status("503 Service Unavailable", "overloaded_error");
-    let sess = Session::start(&base, &home);
+    let sess = Session::start_with_env(&base, &home, &[("JACK_RETRY_WAIT_CAP_MS", "1")]);
     await_or_block!(
         sess.wait_until(|s| s.composer_row_index().is_some()),
         "the composer never appeared:\n{}",
@@ -3432,7 +3441,7 @@ fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    const SENTENCE: &str = "model call failed: HTTP 503 after 3 attempts";
+    const SENTENCE: &str = "model call failed: HTTP 503 after 10 attempts";
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains(SENTENCE)),
         "the provider-error row never rendered the retry sentence (#290):\n{}",
@@ -3458,7 +3467,7 @@ fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
         "the transcript never recorded the retried provider failure (#290)"
     );
     witness(&format!(
-        "A/B: gateway 503 -> retried 3x -> rendered and recorded: {SENTENCE}"
+        "A/B: gateway 503 -> retried 10x -> rendered and recorded: {SENTENCE}"
     ));
     sess.quit();
 }
