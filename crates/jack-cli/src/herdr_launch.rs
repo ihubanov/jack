@@ -299,14 +299,20 @@ mod tests {
     fn only_the_pane_var_set_is_announced_and_neither_var_is_silent() {
         let dir = tmp_dir("stderr");
         let sock = dir.join("stream.sock");
-        assert_eq!(
-            attach_with(Some("w1:p2H".into()), None, "sess-1", sock.clone()),
-            Err(Failure::NoBin),
+        // `matches!`, not `assert_eq!`: the Ok type carries `Advertisement`, which is not `PartialEq`
+        // (it owns a live `Server`), so comparing the whole `Result` would not compile.
+        assert!(
+            matches!(
+                attach_with(Some("w1:p2H".into()), None, "sess-1", sock.clone()),
+                Err(Failure::NoBin)
+            ),
             "a pane with no herdr binary is announced, and names the binary"
         );
-        assert_eq!(
-            attach_with(None, Some("/bin/true".into()), "sess-1", sock.clone()),
-            Err(Failure::NoPane),
+        assert!(
+            matches!(
+                attach_with(None, Some("/bin/true".into()), "sess-1", sock.clone()),
+                Err(Failure::NoPane)
+            ),
             "a binary with no pane names the pane"
         );
         assert!(
