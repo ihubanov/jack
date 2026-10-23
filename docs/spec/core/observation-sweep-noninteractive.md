@@ -230,7 +230,7 @@ The numeric fold stays in `conformance/surface-gaps.txt` (declared) + `ops/surfa
 | `--messaging-socket-path <p>` | accepted; **path not validated** | absent | missing (core-planned #168) |
 | `mcp` | full subcommand tree (§2.3, §#170) | absent | missing (core-planned #170) |
 | `plugin`/`plugins` | full subcommand tree (§2.3, §#172) | absent | missing (core-planned #172) |
-| `--plugin-dir <path>` | repeatable; session-only plugin dir | absent | missing (core-planned #172) |
+| `--plugin-dir <path>` | repeatable; session-only plugin dir | **present and consumed** — a session, the argument-valid `agents` arm, and five dump surfaces take the roots; every acting subcommand refuses by name | implemented (#158, #282) |
 | `--disable-slash-commands` | empties the **skill** registry (`/skill` → `Unknown skill`) | absent | missing (core-planned #171) |
 | slash `/name` (non-interactive) | skill lookup; unknown → `Unknown skill: <name>`, exit 0; no built-in `/help` | absent | missing (core-planned #171) |
 | `auth`, `doctor`, `install`, `setup-token`, `update`/`upgrade` | subcommands exist (§2.2) | absent | missing (non-goal) |

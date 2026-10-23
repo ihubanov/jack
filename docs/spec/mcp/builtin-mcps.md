@@ -26,11 +26,17 @@ user wiring it up** — it appears in the session's init message (`mcp_servers` 
 > roster and its exposure/refusal behavior are pinned in `docs/spec/mcp/builtin-mcp-roster.md`
 > (fixture `mcp/157-builtin-mcp-roster.json`).
 
-**Blocked: the mechanism does not exist.** Jack has no plugin subsystem — 0 of 8 subcommands, no
-`--plugin-dir`, and `marketplace` does not appear in the binary (`#155`). The init message currently
-hardcodes **six empty capability lists** (`crates/jack-tui/src/stream_json.rs`: `tools`,
-`mcp_servers`, `slash_commands`, `agents`, `skills`, `plugins` are all `Vec::new()`), so a client
-cannot tell *"nothing configured"* from *"not implemented"*.
+**Blocked: the registry mechanism does not exist.** Jack installs and discovers nothing at runtime:
+the `plugin` subtree and its `marketplace` group **exist as names** and every leaf refuses by name
+(`crates/jack-cli/src/plugin_cmd.rs` — presence + refusal, never discovery), so there is no registry
+to list, enable or disable (`#155`). The `--plugin-dir` flag, however, **does** exist as a
+session-scoped *load* input — read at `092d8671`, the roots reach a session
+(`crates/jack-cli/src/main.rs:1347`), the argument-valid `agents` arm (`:916`), and five dump
+surfaces (`:1157`, `:1160`, `:1163`, `:1166`, `:1182`), while any acting subcommand passed the flag
+refuses (`:930-931`). Naming is no longer absent; discovery still is. The init message also still
+leaves its **six capability lists** `None` (`crates/jack-tui/src/stream_json.rs`, `SessionInit::new`:
+`tools`, `mcp_servers`, `slash_commands`, `agents`, `skills`, `plugins` are all `Option<Vec<_>>`),
+so a client cannot tell *"nothing configured"* from *"not implemented"*.
 
 **#155 (jack-architect) owns the scope ruling** for how built-ins are discovered, installed and
 loaded. This page specifies **what** the three built-ins are and their constraints; **how** they
