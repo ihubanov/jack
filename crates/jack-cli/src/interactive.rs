@@ -2441,7 +2441,12 @@ mod tests {
     fn a_provider_failure_carries_its_reason_as_the_turn_detail() {
         const SENTENCE: &str = "provider: model call failed: HTTP 504 after 3 attempts";
         let event = provider_failure_finished(7, SENTENCE.to_string());
-        let UiEvent::TurnFinished { turn, stop_reason, detail } = event else {
+        let UiEvent::TurnFinished {
+            turn,
+            stop_reason,
+            detail,
+        } = event
+        else {
             panic!("a provider failure must end the turn");
         };
         assert_eq!(turn, 7);
