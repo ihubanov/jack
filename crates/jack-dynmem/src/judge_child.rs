@@ -447,6 +447,47 @@ mod tests {
     /// a budget race.
     const ANSWER_CEILING_MS: u64 = 120_000;
 
+    /// How the spawn log reads, so a failure can say whether the child ever started at all. A log
+    /// that was never written is a different defect from one that was written and still failed to
+    /// parse a reply.
+    fn spawn_log_report(spawn_log: &Path) -> String {
+        match std::fs::read_to_string(spawn_log) {
+            Ok(text) => format!("{} spawn line(s)", text.lines().count()),
+            Err(_) => "not written (child never spawned)".to_string(),
+        }
+    }
+
+    /// #279: `LibraryTransport::judge` returns `None` on many FAST paths — a missing provision, a
+    /// spawn error, a write/read error, malformed JSON, an id mismatch, or a JSON-RPC `error` — not
+    /// only at the deadline. The message must separate them: only a genuine deadline expiry names
+    /// the CEILING (the #275 contract); a fast `None` must never claim one, or a 6 s spawn/parse
+    /// failure reads as a 120 s hang.
+    fn failure_explanation(elapsed: Duration, ceiling_ms: u64, spawn_log: &Path) -> String {
+        let spawns = spawn_log_report(spawn_log);
+        let elapsed_ms = elapsed.as_millis();
+        if elapsed >= Duration::from_millis(ceiling_ms) {
+            format!(
+                "the fake child did not answer within the {ceiling_ms} ms CEILING \
+                 (elapsed {elapsed_ms} ms, spawn log: {spawns})"
+            )
+        } else {
+            format!(
+                "the fake child failed on the spawn/parse path after {elapsed_ms} ms \
+                 (spawn log: {spawns}); a fast None is not a deadline expiry"
+            )
+        }
+    }
+
+    /// Assert a verdict arrived, panicking with [`failure_explanation`] when it did not.
+    fn require_verdict(
+        verdict: Option<BTreeMap<String, f64>>,
+        elapsed: Duration,
+        ceiling_ms: u64,
+        spawn_log: &Path,
+    ) -> BTreeMap<String, f64> {
+        verdict.unwrap_or_else(|| panic!("{}", failure_explanation(elapsed, ceiling_ms, spawn_log)))
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let pid = std::process::id();
         let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
@@ -580,10 +621,9 @@ done"#
         let transport = LibraryTransport::new(cfg(), provision(&dir, &child, Some(manifest)));
 
         let context = json!({"turn": "build the table"});
+        let started = std::time::Instant::now();
         let verdict = transport.judge(&context, &checks(), Some(Effort::High), ANSWER_CEILING_MS);
-        let verdict = verdict.unwrap_or_else(|| {
-            panic!("the fake child did not answer within the {ANSWER_CEILING_MS} ms CEILING")
-        });
+        let verdict = require_verdict(verdict, started.elapsed(), ANSWER_CEILING_MS, &spawn_log);
         assert_eq!(verdict["pin"], 0.9);
         assert_eq!(verdict["switch"], 0.1);
         // A second call reuses the warm child: one spawn, not two.
@@ -650,12 +690,78 @@ done"#,
     #[test]
     fn a_timeout_is_fail_open_and_drops_the_child() {
         let dir = temp_dir("timeout");
-        let child = child_script(&dir, "while IFS= read -r line; do sleep 2; done");
+        let spawn_log = dir.join("spawns");
+        let body = format!(
+            "/bin/echo spawn >> '{}'\nwhile IFS= read -r line; do sleep 2; done",
+            spawn_log.display()
+        );
+        let child = child_script(&dir, &body);
         let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
         let started = std::time::Instant::now();
         let verdict = transport.judge(&json!({}), &checks(), None, 100);
+        let elapsed = started.elapsed();
         assert!(verdict.is_none());
-        assert!(started.elapsed() < Duration::from_millis(1_500));
+        assert!(elapsed < Duration::from_millis(1_500));
+        // #279: a genuine deadline expiry still names the CEILING through the same helper.
+        let message = failure_explanation(elapsed, 100, &spawn_log);
+        assert!(
+            message.contains("CEILING"),
+            "a real timeout must name the ceiling: {message}"
+        );
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #279 control: a `None` that arrives in milliseconds is a spawn/parse failure, not the
+    /// deadline. The SAME helper that words a genuine hang must word this one WITHOUT naming the
+    /// ceiling, and must report the spawn log as written — otherwise a fast failure reads as a
+    /// 120 s hang (the mislabel this lane was opened for).
+    #[test]
+    fn a_fast_none_is_not_mislabeled_as_a_ceiling_expiry() {
+        let dir = temp_dir("fast-none");
+        let spawn_log = dir.join("spawns");
+        let body = r#"/bin/echo spawn >> '__SPAWNS__'
+while IFS= read -r line; do
+  /bin/echo 'not-json'
+done"#
+            .replace("__SPAWNS__", &spawn_log.display().to_string());
+        let child = child_script(&dir, &body);
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+
+        let started = std::time::Instant::now();
+        let verdict = transport.judge(&json!({}), &checks(), None, ANSWER_CEILING_MS);
+        let elapsed = started.elapsed();
+        assert!(
+            verdict.is_none(),
+            "a `not-json` reply is fail-open, never a verdict"
+        );
+        assert!(
+            elapsed < Duration::from_millis(ANSWER_CEILING_MS),
+            "a malformed reply fails fast; elapsed {elapsed:?} must be under the ceiling"
+        );
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "elapsed {elapsed:?} is nowhere near the {ANSWER_CEILING_MS} ms ceiling"
+        );
+
+        let message = failure_explanation(elapsed, ANSWER_CEILING_MS, &spawn_log);
+        assert!(
+            !message.to_ascii_lowercase().contains("ceiling"),
+            "a fast None must not be reported as a ceiling expiry: {message}"
+        );
+        assert!(
+            !message.contains(&ANSWER_CEILING_MS.to_string()),
+            "a fast None must not name the ceiling value: {message}"
+        );
+        assert!(
+            message.contains("1 spawn line(s)"),
+            "the spawn log was written, so the message must say the child spawned: {message}"
+        );
+        assert!(
+            message.contains(&format!("{} ms", elapsed.as_millis())),
+            "the message must name the elapsed time: {message}"
+        );
+
         drop(transport);
         let _ = std::fs::remove_dir_all(&dir);
     }
