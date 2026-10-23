@@ -748,11 +748,12 @@ enum TopSubcommand {
         )]
         setting_sources: Option<String>,
     },
-    /// Manage plugins (#172, surface parity S10). PRESENCE + REFUSAL, not discovery: Jack loads no
-    /// plugins, so every leaf exists only to say so and exit 1. VISIBLE in `--help` — the `plugin`
-    /// command and its subtree are a core surface item, not a #155 hidden refusal. The child is
-    /// `Option` so bare `jack plugin` reaches `run` and refuses instead of failing in clap. The
-    /// `plugins` alias is what the captured surface advertises (`plugin|plugins`).
+    // (#172, surface parity S10). PRESENCE + REFUSAL, not discovery: Jack loads no plugins, so
+    // every leaf exists only to say so and exit 1. VISIBLE in `--help` — the `plugin` command and
+    // its subtree are a core surface item, not a #155 hidden refusal. The child is `Option` so bare
+    // `jack plugin` reaches `run` and refuses instead of failing in clap. The `plugins` alias is
+    // what the captured surface advertises (`plugin|plugins`).
+    /// Manage plugins
     #[command(visible_alias = "plugins")]
     Plugin {
         #[command(subcommand)]
