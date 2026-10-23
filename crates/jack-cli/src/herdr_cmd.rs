@@ -62,7 +62,7 @@ pub struct RegisterArgs {
     #[arg(long, value_name = "session-id", requires = "sock")]
     stream_session: Option<String>,
 
-    /// Token TTL in milliseconds (spec ceiling 86 400 000).
+    /// Token expiry in milliseconds (86400000 at most).
     #[arg(long, value_name = "ms", default_value_t = DEFAULT_TTL_MS)]
     ttl_ms: u64,
 
