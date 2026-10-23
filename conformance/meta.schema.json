@@ -99,7 +99,7 @@
     },
     "workspace": {
       "type": "object",
-      "description": "For kind=tool: an optional disposable tree for a MUTATING case (`Write`/`Edit` success). The runner materializes `files` in a temp dir, substitutes `$WORKSPACE` in `invoke.input` with it, runs the binary with that dir as cwd, and deletes it afterwards — so the case never writes into the checkout and replays identically every run. Compare with the `workspace` normaliser (`<WORKSPACE>` replaces the scratch root on both sides). `files` maps a relative path to its content (string, or JSON to be serialized); directories are created as needed.",
+      "description": "For kind=tool: an optional disposable tree — a MUTATING case (`Write`/`Edit` success) or a listing case that needs a controlled cwd (`Glob`). The runner materializes `files` in a temp dir, substitutes `$WORKSPACE` in `invoke.input` with it, runs the binary with that dir as cwd, and deletes it afterwards — so the case never writes into the checkout and replays identically every run. Compare with the `workspace` normaliser (`<WORKSPACE>` replaces the scratch root on both sides). `files` maps a relative path to its content (string, or JSON to be serialized); directories are created as needed.",
       "required": ["files"],
       "additionalProperties": false,
       "properties": {
