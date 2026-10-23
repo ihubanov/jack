@@ -47,7 +47,7 @@ use jack_provider::{ContentBlock, Message, ProviderError, Role};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::{
     Backend, Checkpoint, ComposerKey, InputEvent, Key, MenuKey, MouseHint, PermissionDecision,
-    RewindChoice, ScrollCmd, StopReason, TuiUi, Ui, UiEvent,
+    RewindChoice, ScrollCmd, StopReason, TuiUi, TurnId, Ui, UiEvent,
 };
 use serde_json::Value;
 
@@ -1286,12 +1286,10 @@ pub async fn run_interactive(
                             message: detail.clone(),
                         })
                         .await;
-                        ui.emit(UiEvent::TurnFinished {
-                            turn,
-                            stop_reason: StopReason::Error,
-                            detail: None,
-                        })
-                        .await;
+                        // #295 U3: the SAME sentence the `[error]` row draws travels as the
+                        // turn's `detail`, so the status row names the cause instead of falling
+                        // back to the bare `failed` label.
+                        ui.emit(provider_failure_finished(turn, detail)).await;
                     }
                 }
                 // #232 (cont.): flag files changed outside the edit tools — one Jack never
@@ -1368,6 +1366,20 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         TurnOutcome::EndTurn => StopReason::EndTurn,
         TurnOutcome::Aborted => StopReason::Interrupted,
         TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) => StopReason::Error,
+    }
+}
+
+/// The [`UiEvent::TurnFinished`] a provider failure emits (#295 U3).
+///
+/// The detail is the same plain-English sentence the `[error]` row draws (the terminal
+/// bounded-retry cause, e.g. `provider: model call failed: HTTP 504 after 3 attempts`), so the
+/// status row says WHY the turn failed rather than falling back to the generic `failed` label.
+/// A `None` here was exactly that defect.
+fn provider_failure_finished(turn: TurnId, detail: String) -> UiEvent {
+    UiEvent::TurnFinished {
+        turn,
+        stop_reason: StopReason::Error,
+        detail: Some(detail),
     }
 }
 
@@ -2419,5 +2431,33 @@ mod tests {
             seen[0], seen[1],
             "two asks must be independently identifiable"
         );
+    }
+
+    /// #295 U3: a provider failure must END the turn carrying its reason. Before the fix the
+    /// provider arm emitted `detail: None`, so the renderer fell back to the bare `failed` label
+    /// even though the `[error]` row already named the cause. This asserts the arm's payload; the
+    /// executed pty gate (`gate58_...` in `tests/tui_pty.rs`) proves the rendered status row.
+    #[test]
+    fn a_provider_failure_carries_its_reason_as_the_turn_detail() {
+        const SENTENCE: &str = "provider: model call failed: HTTP 504 after 3 attempts";
+        let event = provider_failure_finished(7, SENTENCE.to_string());
+        let UiEvent::TurnFinished { turn, stop_reason, detail } = event else {
+            panic!("a provider failure must end the turn");
+        };
+        assert_eq!(turn, 7);
+        assert_eq!(stop_reason, StopReason::Error);
+        assert_eq!(
+            detail.as_deref(),
+            Some(SENTENCE),
+            "a `None` detail is the #295 U3 defect: the status row falls back to `failed`"
+        );
+        // #145: the detail is plain English, never a wire spelling.
+        let detail = detail.expect("detail is Some");
+        for wire in ["end_turn", "streamed_tool_call_lost", "narrated_tool_call"] {
+            assert!(
+                !detail.contains(wire),
+                "wire spelling `{wire}` leaked into the status row: {detail}"
+            );
+        }
     }
 }
