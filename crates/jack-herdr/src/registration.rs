@@ -406,8 +406,6 @@ impl Registrar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -448,10 +446,30 @@ mod tests {
             log.display(),
             marker.display()
         );
-        let mut f = std::fs::File::create(&bin).unwrap();
-        f.write_all(script.as_bytes()).unwrap();
-        drop(f);
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Install through a short-lived child, the same shape as
+        // `crates/jack-cli/tests/sage_wipe_empties.rs::write_executable`. Writing the executable
+        // in place leaves a window where this process holds a write fd for the inode; `cargo
+        // test` forks on parallel threads, a child inherits that fd, and its `execve` of this
+        // path then fails with ETXTBSY ("Text file busy", os error 26).
+        //
+        // A staging inode plus `rename` is NOT enough: the rename makes the staging inode the
+        // executable, and the still-open write fd follows it across the rename (measured in job
+        // 73289). The child exits before this function returns, so no write fd for the installed
+        // inode survives for a sibling fork to copy.
+        let staging = bin.with_extension("tmp-herdr");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+            .arg("sh")
+            .arg(&staging)
+            .arg(&script)
+            .arg(&bin)
+            .status()
+            .expect("install fake herdr");
+        assert!(
+            status.success(),
+            "the fake herdr installer failed: {status}"
+        );
         bin
     }
 
