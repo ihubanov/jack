@@ -540,7 +540,12 @@ states the two resolutions, which are the **operator's** call.
 | 2026-10-20 | **DECLARED DIVERGENCE (#258):** spec §4.7 says the mid-turn peek surfaces a while-busy prompt "truncated to 2,000 chars, once per turn". Shipped `jack-core` **truncates nothing** and dedupes **once per run**: `peek_queued_prompts` folds `prompt.text` whole, and `surfaced.insert(prompt.peek_key())` accumulates in a set that lives for the whole run (`crates/jack-core/src/agent.rs:1377-1387`), so a prompt surfaced in turn 1 is never re-surfaced in turn 3. The once-per-run shape is the deliberate #252 fix (the reference's per-turn `uuid`-only dedupe silently dropped no-uuid briefs), asserted by `a_queued_no_uuid_prompt_surfaces_once_and_is_not_lost` (`crates/jack-core/src/agent.rs:2633`), which requires **exactly once** across the run. The 2,000-char truncation has **no implementation and no test** (no `truncat` in the peek path). | Spec: `docs/AGENTIC_HARNESS_SPEC.md:142` (operator-verbatim, RULED at `docs/operator-decisions.md:1000`). Code: `crates/jack-core/src/agent.rs:1377-1387`; test `:2633`. Found verifying #252 against `origin/main` `a51f8b67`; re-confirmed on `037b36d7`. | `docs/AGENTIC_HARNESS_SPEC.md` §4.7 | `crates/jack-core/src/agent.rs` |
 | 2026-10-21 | **RULED — Resolution A adopted.** The operator chose the doc side: *"no cut but full sounds better to me… why cutting it?"* (recorded in `docs/operator-decisions.md` via !547). §4.7 (line 142) is amended to the shipped shape — folds the queued prompt **whole, no truncation**, deduped **once per run**. Code is unchanged; the #252 exactly-once acceptance (`crates/jack-core/src/agent.rs:2633`) stands intact. Resolution B (implement §4.7 as previously written: truncate at 2,000 chars, re-surface per turn) was **not** taken — it would re-break that acceptance. | Operator's ruling, quoted above; recorded in `docs/operator-decisions.md` via !547. Spec side of this MR (`docs/AGENTIC_HARNESS_SPEC.md:142`); shipped code unchanged at `crates/jack-core/src/agent.rs:1377-1387`. | `docs/AGENTIC_HARNESS_SPEC.md` §4.7 | — |
 
-# Provenance — core — #280 / #282: `--plugin-dir` — the refusing arms and the session exception
+# Provenance — core — #280: `--plugin-dir` is refused on every non-`agents` arm
+
+**Superseded by #282** at `092d8671`: the scope this heading states is the dated record below, not the
+current contract. The guard is now `if !cli.plugin_dir.is_empty() && cli.command.is_some()`, so a
+session with no subcommand consumes the roots and the refusing set is *acting subcommands*, not
+*non-`agents` arms*. The current contract is the #282 row at the foot of the table.
 
 Correction of a runtime claim the #172 fragment made in prose, found by measurement on the shipped
 artifact of !631 (`05460013`). The measured side below is Jack's own binary; no reference source
@@ -565,11 +570,6 @@ commands. The guard sat at `main.rs:955`, below three arms that each `return` fi
 The cause is dispatch order, not a missing check: `sage` (`main.rs:878`), `agents` (`:915`), `mcp`
 (`:945`) and `plugin` (`:950`) all precede the guard. The comment's "Checked before the turn" named
 a narrower guarantee than the sentence around it implied.
-
-The `#280` scope above — *every non-`agents` arm refuses* — was **superseded by #282** at `092d8671`:
-a session with no subcommand now consumes the roots, so the refusing set is *acting subcommands*,
-not *non-`agents` arms*. The `#280` rows stay as dated records; the current contract is the #282 row
-at the foot of the table below.
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|

@@ -26,11 +26,15 @@ scope decision recorded here so no reader mistakes it for an observation of the 
 ## Why `--plugin-dir` refuses instead of being accepted-and-ignored
 
 The ten bucket-A flags (#155) parse and do nothing, which is honest for a local-gateway build whose
-behaviour is genuinely unaffected. `--plugin-dir` is different: honouring it would change which
-plugins the session loads, and there is no plugin loader to affect. Accepting it silently would tell
-the caller their directory was used when it was not, so the flag refuses by name. Its presence in
-`--help` is what the surface gate measures; its behaviour is the refusal.
+behaviour is genuinely unaffected. `--plugin-dir` is different: honouring it changes which plugin
+payloads the session loads, so accepting it silently on a path that does not load them would tell
+the caller their directory was used when it was not. The flag therefore refuses by name wherever it
+is not consumed.
 
-The refusal is now **scoped, not total** (#158): with an `agents` subcommand the flag is honoured as
-a session-only roster input, so the paragraph above no longer describes that invocation. Everywhere
-else it still refuses — accepting it silently there would still be the lie described above.
+The refusal is **scoped, not total** (#158, #282). Three classes consume the roots: an `agents`
+invocation (a session-only roster input), a **session with no subcommand** (a `-p` turn or the TUI,
+where the root's skills/commands/output-styles/hooks are session-scoped inputs, #282), and the five
+dump surfaces. Every **acting subcommand leaf** still refuses — the guard is
+`if !cli.plugin_dir.is_empty() && cli.command.is_some()` (`main.rs:930` @ `092d8671`), so the
+session class is exactly what passes through, and `agents` returns above it. Accepting it silently
+on a refusing path would still be the lie described above.
