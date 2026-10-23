@@ -156,6 +156,41 @@ fn recall_json_reports_broken_and_empty_distinctly() {
     assert!(v["sentinel"].is_null());
 }
 
+/// #226: the JSON surface must carry the mode the envelope REPORTS, so an installed binary can
+/// prove which mode recall actually ran in (semantic vs keyword-only) instead of leaving it
+/// internal to `jack-sage`.
+#[test]
+fn recall_json_reports_the_mode_the_envelope_carries() {
+    let degraded = r#"{"memories":[],"total_count":0,"confidence_floor":0.7,
+        "hidden_by_confidence_floor":0,"recall_mode":"keyword_only","semantic_degraded":true}"#;
+    let (code, stdout, _) = jack(&["--sage-recall", "probe", "--json", "--sage-response", degraded]);
+    assert_eq!(code, Some(0));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["recall_mode"], "keyword_only");
+    assert_eq!(v["semantic_degraded"], true);
+
+    let env = envelope("", 0);
+    let (code, stdout, _) = jack(&["--sage-recall", "probe", "--json", "--sage-response", &env]);
+    assert_eq!(code, Some(0));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["recall_mode"], "semantic_only");
+    assert_eq!(v["semantic_degraded"], false);
+}
+
+/// The negative half of the same rule (#217 defect class): an envelope that carries NO mode must
+/// report none. A defaulted `semantic_only` here would assert a mode nothing measured.
+#[test]
+fn recall_json_omits_the_mode_when_the_envelope_does_not_carry_one() {
+    let bare = r#"{"memories":[],"total_count":0,"confidence_floor":0.7,
+        "hidden_by_confidence_floor":0}"#;
+    let (code, stdout, _) = jack(&["--sage-recall", "probe", "--json", "--sage-response", bare]);
+    assert_eq!(code, Some(0));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["status"], "empty");
+    assert!(v.get("recall_mode").is_none(), "no mode, no claim: {v}");
+    assert!(v.get("semantic_degraded").is_none(), "no mode, no claim: {v}");
+}
+
 #[test]
 fn sage_response_must_be_valid_json() {
     let (code, _, stderr) = jack(&["--sage-recall", "probe", "--sage-response", "not json"]);
