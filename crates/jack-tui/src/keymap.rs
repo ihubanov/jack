@@ -728,10 +728,7 @@ mod tests {
         keymap
             .apply_composer_override("interrupt", Some("ctrl+j"))
             .expect("interrupt override");
-        assert_eq!(
-            keymap.interrupt_hint().as_deref(),
-            Some("^J to interrupt")
-        );
+        assert_eq!(keymap.interrupt_hint().as_deref(), Some("^J to interrupt"));
         keymap
             .apply_composer_override("interrupt", None)
             .expect("unbind interrupt");
