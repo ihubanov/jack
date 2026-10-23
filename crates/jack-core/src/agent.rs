@@ -1851,11 +1851,27 @@ fn gateway_page_status(text: &str) -> Option<&'static str> {
         ("504 gateway time-out", "504"),
         ("504 gateway timeout", "504"),
     ] {
-        if lower.contains(phrase) {
+        if contains_status_phrase(&lower, phrase) {
             return Some(status);
         }
     }
     None
+}
+
+/// Whether `phrase` occurs on BOTH word boundaries — the `\b` the accepted guard specifies — so a
+/// longer run such as `1502 bad gateway` or `504 gateway timeouts` is not a match.
+fn contains_status_phrase(haystack: &str, phrase: &str) -> bool {
+    haystack.match_indices(phrase).any(|(start, _)| {
+        let before = start == 0 || !is_word_byte(haystack.as_bytes()[start - 1]);
+        let end = start + phrase.len();
+        let after = end == haystack.len() || !is_word_byte(haystack.as_bytes()[end]);
+        before && after
+    })
+}
+
+/// The `\b` character class, ASCII half: alphanumeric or underscore.
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// A small deterministic-per-call jitter (0–99 ms), so many sessions retrying a gateway outage do
@@ -2942,6 +2958,8 @@ mod tests {
             "the model returned a 500",
             "trying 504 again",
             "HTTP 502 without the page phrase",
+            "1502 bad gateway",
+            "504 gateway timeouts",
         ] {
             assert_eq!(
                 gateway_page_status(loose),
