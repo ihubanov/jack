@@ -21,7 +21,7 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 
-/// The `plugin` subcommands (#172). Every leaf parses and then REFUSES; none acts.
+// The `plugin` subcommands (#172). Every leaf parses and then REFUSES; none acts.
 #[derive(Debug, Subcommand)]
 pub enum PluginCommand {
     /// Not supported: Jack has no plugin registry, so there is nothing to disable.
@@ -73,7 +73,7 @@ pub enum PluginCommand {
     },
 }
 
-/// The `plugin marketplace` children (#172). They parse and refuse, exactly like their parent.
+// The `plugin marketplace` children (#172). They parse and refuse, exactly like their parent.
 #[derive(Debug, Subcommand)]
 pub enum MarketplaceCommand {
     /// Not supported: Jack has no marketplace, so there is no source to add.

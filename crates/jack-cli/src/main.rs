@@ -684,11 +684,11 @@ struct Cli {
     mcp_debug: bool,
 }
 
-/// The top-level subcommand slot. Mostly commands Jack refuses by name (#155 bucket D) —
-/// argument-less, each prints a named reason (what Jack does INSTEAD) and exits non-zero; they are
-/// real subcommands so they appear in `--help` and the surface gate counts them present. Two
-/// exceptions ACT rather than refuse: Jack's OWN hidden `sage` command (#218) and the visible
-/// `agents` roster (#169).
+// The top-level subcommand slot. Mostly commands Jack refuses by name (#155 bucket D) —
+// argument-less, each prints a named reason (what Jack does INSTEAD) and exits non-zero; they are
+// real subcommands so they appear in `--help` and the surface gate counts them present. Two
+// exceptions ACT rather than refuse: Jack's OWN hidden `sage` command (#218) and the visible
+// `agents` roster (#169). Kept as `//`, not `///`: it is a note to us, not text for the user.
 #[derive(Debug, Subcommand)]
 enum TopSubcommand {
     /// Not supported: Jack ships a signed tarball; install it with `install.sh`, not an auto-updater.
@@ -769,7 +769,7 @@ enum TopSubcommand {
     },
 }
 
-/// Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
+// Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
 #[derive(Debug, Subcommand)]
 enum SageCommand {
     /// Stop Jack's SAGE node for this config home: signal the pid its sentinel records and remove
@@ -788,9 +788,9 @@ enum SageCommand {
     },
 }
 
-/// The `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
-/// ruling: Jack fronts no LLMs of its own, so there is no account — users bring their OWN
-/// openai-compatible endpoint. They exist only to refuse BY NAME, never silently absent.
+// The `auth` subcommands (#155 bucket D). All non-goals under the operator's 2026-10-14
+// ruling: Jack fronts no LLMs of its own, so there is no account — users bring their OWN
+// openai-compatible endpoint. They exist only to refuse BY NAME, never silently absent.
 #[derive(Debug, Subcommand)]
 enum AuthRefused {
     /// Not supported: no account exists; set `JACK_BASE_URL` / `JACK_API_KEY` for your own endpoint.
