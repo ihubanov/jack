@@ -2271,7 +2271,17 @@ mod tests {
             text.contains('\u{276f}'),
             "the composer prompt `❯` must be drawn: {text:?}"
         );
-        assert!(text.contains("jack"), "the pane border is drawn: {text:?}");
+        // #295/U5: the transcript is frameless and carries no title, so the old `contains("jack")`
+        // probe for the border row is gone with the border. What a fresh frame must still draw is
+        // the composer's own rule (#200), and it must NOT re-grow the `jack────…` titled rule.
+        assert!(
+            text.contains('\u{2500}'),
+            "the composer rule must be drawn: {text:?}"
+        );
+        assert!(
+            !text.contains("jack\u{2500}"),
+            "the removed transcript title must not return: {text:?}"
+        );
         // #145: no feature is advertised before it exists. `? for shortcuts` and `/effort` were
         // drawn with no dispatch behind them; a fresh frame must not name either.
         assert!(
