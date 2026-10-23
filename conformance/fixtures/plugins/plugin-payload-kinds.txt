@@ -1,0 +1,103 @@
+# Source: execution of the pinned reference entrypoint
+#   CLAUDE_CONFIG_DIR=<scratch> CLAUDE_LOCAL_NO_AUTO_UPDATE=1 \
+#     node dist/cli.mjs --plugin-dir <root> --debug -p "Reply with the single word: hello"
+# Fleet probe interlock (one launch at a time); scratch config home per launch; no reference source read.
+# Spec page: docs/spec/plugins/plugin-load-path.md §2.7–§2.8
+# Captured 2026-10-23. The bundle reports "1.0.0-local (Claude Code)" with no build stamp, so the
+# running commit is NOT confirmable from the binary; reference.lock's pin (g77c04285) is named in the
+# spec page as the nominal vintage, with that caveat.
+#
+# One payload kind per launch. Each launch is `-p "Reply with the single word: hello"` so the startup
+# accounting in <config-home>/debug/latest runs to completion; the model reply itself ("hello") is
+# NOT part of this fixture. Paths under /tmp/probe-plugin282-kinds are normalized to <root>.
+#
+#   roots/skillplug/  {"name":"skillplug"}  skills/probe-skill/SKILL.md  (name: probe-skill)
+#   roots/cmdplug/    {"name":"cmdplug"}    commands/probe-cmd.md        (name: probe-cmd)
+#   roots/hookplug/   {"name":"hookplug"}   hooks/hooks.json             (SessionStart + UserPromptSubmit)
+#   roots/styleplug/  {"name":"styleplug"}  output-styles/probe-style.md (name: probe-style)
+#   roots/agentplug/  (agents/ — already covered by plugin-dir-load-path.txt E2–E8)
+
+== E9: BASELINE — no --plugin-dir, empty scratch config ==
+Found 0 plugins (0 enabled, 0 disabled)
+getPluginSkills: Processing 0 enabled plugins
+Total plugin skills loaded: 0
+Total plugin commands loaded: 0
+Total plugin agents loaded: 0
+getSkills returning: 0 skill dir commands, 0 plugin skills, 14 bundled skills, 1 builtin plugin skills
+Registered 0 hooks from 0 plugins
+Total plugin output styles loaded: 0
+[exit 0; stdout "hello"]
+
+== E10: `skills/` payload — --plugin-dir <root with skills/probe-skill/SKILL.md> ==
+Loaded inline plugin from path: skillplug
+Loaded 1 session-only plugins from --plugin-dir
+Found 1 plugins (1 enabled, 0 disabled)
+getPluginSkills: Processing 1 enabled plugins
+Checking plugin skillplug: skillsPath=exists, skillsPaths=0 paths
+Attempting to load skills from plugin skillplug default skillsPath: <root>/roots/skillplug/skills
+Total plugin commands loaded: 0
+Total plugin agents loaded: 0
+Registered 0 hooks from 1 plugins
+Loaded 1 skills from plugin skillplug default directory
+Total plugin skills loaded: 1
+getSkills returning: 0 skill dir commands, 1 plugin skills, 14 bundled skills, 1 builtin plugin skills
+Total plugin output styles loaded: 0
+Skill prompt: showing "skillplug:probe-skill" (userFacingName="probe-skill")
+[exit 0]
+
+== E11: `commands/` payload — --plugin-dir <root with commands/probe-cmd.md> ==
+Loaded inline plugin from path: cmdplug
+Loaded 1 session-only plugins from --plugin-dir
+Found 1 plugins (1 enabled, 0 disabled)
+getPluginSkills: Processing 1 enabled plugins
+Checking plugin cmdplug: skillsPath=none, skillsPaths=0 paths
+Total plugin skills loaded: 0
+Total plugin agents loaded: 0
+getSkills returning: 0 skill dir commands, 0 plugin skills, 14 bundled skills, 1 builtin plugin skills
+Loaded 1 commands from plugin cmdplug default directory
+Total plugin commands loaded: 1
+Registered 0 hooks from 1 plugins
+Total plugin output styles loaded: 0
+Skill prompt: showing "cmdplug:probe-cmd" (userFacingName="probe-cmd")
+[exit 0 — `skillsPath=none` states only that this root has no skills/ dir, not that the plugin failed]
+
+== E12: `hooks/` payload — --plugin-dir <root with hooks/hooks.json> ==
+Loaded hooks from standard location for plugin hookplug: <root>/roots/hookplug/hooks/hooks.json
+Loaded inline plugin from path: hookplug
+Loaded 1 session-only plugins from --plugin-dir
+Found 1 plugins (1 enabled, 0 disabled)
+getPluginSkills: Processing 1 enabled plugins
+Checking plugin hookplug: skillsPath=none, skillsPaths=0 paths
+Total plugin skills loaded: 0
+Total plugin commands loaded: 0
+Total plugin agents loaded: 0
+getSkills returning: 0 skill dir commands, 0 plugin skills, 14 bundled skills, 1 builtin plugin skills
+Loading hooks from plugin: hookplug
+Registered 2 hooks from 1 plugins
+Hook output does not start with {, treating as plain text
+Total plugin output styles loaded: 0
+Hook output does not start with {, treating as plain text
+[exit 0 — "Registered 2 hooks" = the TWO event entries the hooks.json declares, not 1 per event name]
+# fire evidence: the two hook commands append to a file outside the config home.
+#   hook-fired.txt:
+#     SESSIONSTART-FIRED
+#     USERPROMPT-FIRED
+# Both events fired in this `-p` launch. Plain-text hook stdout is accepted and parsed as text
+# ("Hook output does not start with {, treating as plain text"), twice — once per firing.
+
+== E13: `output-styles/` payload — --plugin-dir <root with output-styles/probe-style.md> ==
+Loaded inline plugin from path: styleplug
+Loaded 1 session-only plugins from --plugin-dir
+Found 1 plugins (1 enabled, 0 disabled)
+getPluginSkills: Processing 1 enabled plugins
+Checking plugin styleplug: skillsPath=none, skillsPaths=0 paths
+Total plugin skills loaded: 0
+Total plugin commands loaded: 0
+Total plugin agents loaded: 0
+getSkills returning: 0 skill dir commands, 0 plugin skills, 14 bundled skills, 1 builtin plugin skills
+Registered 0 hooks from 1 plugins
+Loaded 1 output styles from plugin styleplug default directory
+Total plugin output styles loaded: 1
+[exit 0 — counted as "output styles"; no `Skill prompt:` line of its own]
+# NOT probed: selecting the style (config `outputStyle` / `/output-style`) and the rendered surface it
+# changes; collision of a plugin style/command/hook name against a built-in or against another root.
