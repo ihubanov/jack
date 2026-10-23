@@ -216,6 +216,11 @@ pub struct LibraryTransport {
     /// would be a wire change with no measurement behind it.
     session_model: Option<String>,
     child: Mutex<Option<ChildHandle>>,
+    /// #279 follow-up: why the **last** [`Self::spawn`] attempt returned `None`. A successful
+    /// spawn clears it, so a cause never describes an earlier attempt than the failure being
+    /// reported. A `OnceLock` would pin the first cause forever — the same misattribution this
+    /// diagnostic exists to end.
+    spawn_failure: Mutex<Option<String>>,
 }
 
 impl LibraryTransport {
@@ -228,6 +233,7 @@ impl LibraryTransport {
             provision,
             session_model: None,
             child: Mutex::new(None),
+            spawn_failure: Mutex::new(None),
         }
     }
 
@@ -254,6 +260,22 @@ impl LibraryTransport {
         resolve_child_ref(&manifest)
     }
 
+    /// Record the outcome of a spawn **attempt**: `Some(cause)` on a failure path, `None` once the
+    /// child is up. A fast `None` must be able to name its cause (`spawn: EAGAIN`,
+    /// `config-write: ENOSPC`) instead of an elapsed-time inference — #279 separated a fast `None`
+    /// from a ceiling expiry, not the fast-`None` causes from each other.
+    fn record_spawn_attempt(&self, cause: Option<String>) {
+        if let Ok(mut slot) = self.spawn_failure.lock() {
+            *slot = cause;
+        }
+    }
+
+    /// Why the last [`Self::spawn`] attempt returned `None`, read by the fail-open diagnostic.
+    #[must_use]
+    pub fn spawn_failure(&self) -> Option<String> {
+        self.spawn_failure.lock().ok().and_then(|slot| slot.clone())
+    }
+
     /// Spawn the child against the managed config file. Every failure is `None`; the caller stays
     /// fail-open.
     fn spawn(&self) -> Option<ChildHandle> {
@@ -262,19 +284,34 @@ impl LibraryTransport {
         let child_ref = self.locked_ref();
         // #272: the override wins; the session's own model is the fallback the record names.
         let model = self.cfg.model.as_deref().or(self.session_model.as_deref());
-        write_managed_config(config_path, model, child_ref.as_deref()).ok()?;
-        let mut child = Command::new(child_path)
+        if let Err(err) = write_managed_config(config_path, model, child_ref.as_deref()) {
+            self.record_spawn_attempt(Some(format!("config-write: {err}")));
+            return None;
+        }
+        let mut child = match Command::new(child_path)
             .arg("--config")
             .arg(config_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .ok()?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+        {
+            Ok(child) => child,
+            Err(err) => {
+                self.record_spawn_attempt(Some(format!("spawn: {err}")));
+                return None;
+            }
+        };
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            _ => {
+                self.record_spawn_attempt(Some(
+                    "child-pipes: stdin/stdout take failed".to_string(),
+                ));
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         };
         let (tx, lines) = mpsc::channel();
         let reader = std::thread::Builder::new()
@@ -288,11 +325,13 @@ impl LibraryTransport {
                     }
                 }
             });
-        if reader.is_err() {
+        if let Err(err) = reader {
+            self.record_spawn_attempt(Some(format!("reader-thread: {err}")));
             let _ = child.kill();
             let _ = child.wait();
             return None;
         }
+        self.record_spawn_attempt(None);
         Some(ChildHandle {
             child,
             stdin,
@@ -462,18 +501,28 @@ mod tests {
     /// only at the deadline. The message must separate them: only a genuine deadline expiry names
     /// the CEILING (the #275 contract); a fast `None` must never claim one, or a 6 s spawn/parse
     /// failure reads as a 120 s hang.
-    fn failure_explanation(elapsed: Duration, ceiling_ms: u64, spawn_log: &Path) -> String {
+    fn failure_explanation(
+        elapsed: Duration,
+        ceiling_ms: u64,
+        spawn_log: &Path,
+        cause: Option<&str>,
+    ) -> String {
         let spawns = spawn_log_report(spawn_log);
+        // #279 follow-up: a `None` from the spawn path names the `io::Error` that produced it
+        // instead of leaving the cause to be inferred from the elapsed time.
+        let cause = cause
+            .map(|cause| format!("; last spawn failure: {cause}"))
+            .unwrap_or_default();
         let elapsed_ms = elapsed.as_millis();
         if elapsed >= Duration::from_millis(ceiling_ms) {
             format!(
                 "the fake child did not answer within the {ceiling_ms} ms CEILING \
-                 (elapsed {elapsed_ms} ms, spawn log: {spawns})"
+                 (elapsed {elapsed_ms} ms, spawn log: {spawns}{cause})"
             )
         } else {
             format!(
                 "the fake child failed on the spawn/parse path after {elapsed_ms} ms \
-                 (spawn log: {spawns}); a fast None is not a deadline expiry"
+                 (spawn log: {spawns}{cause}); a fast None is not a deadline expiry"
             )
         }
     }
@@ -484,8 +533,14 @@ mod tests {
         elapsed: Duration,
         ceiling_ms: u64,
         spawn_log: &Path,
+        cause: Option<&str>,
     ) -> BTreeMap<String, f64> {
-        verdict.unwrap_or_else(|| panic!("{}", failure_explanation(elapsed, ceiling_ms, spawn_log)))
+        verdict.unwrap_or_else(|| {
+            panic!(
+                "{}",
+                failure_explanation(elapsed, ceiling_ms, spawn_log, cause)
+            )
+        })
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -623,7 +678,14 @@ done"#
         let context = json!({"turn": "build the table"});
         let started = std::time::Instant::now();
         let verdict = transport.judge(&context, &checks(), Some(Effort::High), ANSWER_CEILING_MS);
-        let verdict = require_verdict(verdict, started.elapsed(), ANSWER_CEILING_MS, &spawn_log);
+        let cause = transport.spawn_failure();
+        let verdict = require_verdict(
+            verdict,
+            started.elapsed(),
+            ANSWER_CEILING_MS,
+            &spawn_log,
+            cause.as_deref(),
+        );
         assert_eq!(verdict["pin"], 0.9);
         assert_eq!(verdict["switch"], 0.1);
         // A second call reuses the warm child: one spawn, not two.
@@ -703,7 +765,8 @@ done"#,
         assert!(verdict.is_none());
         assert!(elapsed < Duration::from_millis(1_500));
         // #279: a genuine deadline expiry still names the CEILING through the same helper.
-        let message = failure_explanation(elapsed, 100, &spawn_log);
+        let cause = transport.spawn_failure();
+        let message = failure_explanation(elapsed, 100, &spawn_log, cause.as_deref());
         assert!(
             message.contains("CEILING"),
             "a real timeout must name the ceiling: {message}"
@@ -744,7 +807,8 @@ done"#
             "elapsed {elapsed:?} is nowhere near the {ANSWER_CEILING_MS} ms ceiling"
         );
 
-        let message = failure_explanation(elapsed, ANSWER_CEILING_MS, &spawn_log);
+        let cause = transport.spawn_failure();
+        let message = failure_explanation(elapsed, ANSWER_CEILING_MS, &spawn_log, cause.as_deref());
         assert!(
             !message.to_ascii_lowercase().contains("ceiling"),
             "a fast None must not be reported as a ceiling expiry: {message}"
@@ -760,6 +824,52 @@ done"#
         assert!(
             message.contains(&format!("{} ms", elapsed.as_millis())),
             "the message must name the elapsed time: {message}"
+        );
+
+        drop(transport);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #279 follow-up control: a fast `None` produced by the **spawn** path must name the
+    /// `io::Error` that caused it, not just its elapsed time. A child that exists but is not
+    /// executable fails `execve` with `EACCES` for any uid, so the captured cause — and the
+    /// message built from it — can be asserted to carry `spawn:`. This is the separation the
+    /// first live occurrence (p5995 `test` 79303) could not make.
+    #[test]
+    fn a_fast_none_names_the_spawn_cause() {
+        let dir = temp_dir("spawn-cause");
+        let spawn_log = dir.join("spawns");
+        let child = child_script(&dir, "exit 0");
+        let mut perms = std::fs::metadata(&child).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&child, perms).unwrap();
+        let transport = LibraryTransport::new(cfg(), provision(&dir, &child, None));
+
+        let started = std::time::Instant::now();
+        let verdict = transport.judge(&json!({}), &checks(), None, ANSWER_CEILING_MS);
+        let elapsed = started.elapsed();
+        assert!(verdict.is_none(), "a failed exec is fail-open");
+        assert!(
+            elapsed < Duration::from_millis(ANSWER_CEILING_MS),
+            "a failed exec fails fast; elapsed {elapsed:?} must be under the ceiling"
+        );
+
+        let cause = transport
+            .spawn_failure()
+            .expect("the spawn error must be captured, not discarded");
+        assert!(
+            cause.starts_with("spawn:"),
+            "the captured cause names the spawn step: {cause}"
+        );
+        let message =
+            failure_explanation(elapsed, ANSWER_CEILING_MS, &spawn_log, Some(cause.as_str()));
+        assert!(
+            message.contains(&cause),
+            "the failure message must print the captured cause: {message}"
+        );
+        assert!(
+            !message.to_ascii_lowercase().contains("ceiling"),
+            "a fast None must not be reported as a ceiling expiry: {message}"
         );
 
         drop(transport);
