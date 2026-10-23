@@ -690,6 +690,11 @@ pub struct Agent {
     /// #225 part 2: the per-fold **sufficiency** judge. Armed only when a debug sink exists — an
     /// instrument that is logged nowhere is not worth a model call.
     dynmem_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// #297: the between-attempt sleeper for a transient model-call failure. A function pointer,
+    /// not a trait object: the production default is the runtime-agnostic thread sleep, and a
+    /// unit test swaps in a no-op so the 2-minute ladder is asserted as a schedule instead of
+    /// being waited out in CI.
+    retry_sleep: fn(u64),
 }
 
 impl Agent {
@@ -711,6 +716,7 @@ impl Agent {
             report_back_gate: None,
             dynmem_debug: None,
             dynmem_judge: None,
+            retry_sleep: retry_sleep_default,
         }
     }
 
@@ -1175,20 +1181,24 @@ impl Agent {
         drive(self.provider.stream(request)?, observer).await
     }
 
-    /// One model call with **bounded same-model retry** on transient gateway failures (#290).
+    /// One model call with **bounded same-model retry** on transient gateway failures (#290,
+    /// widened by #297).
     ///
-    /// 502/503/504 responses and connection-level resets are transient: the same request usually
-    /// succeeds on a retry. At most [`TRANSIENT_ATTEMPTS`] attempts are made, separated by
-    /// [`TRANSIENT_BACKOFF_MS`] plus jitter. A still-failing transient error becomes
-    /// [`ProviderError::RetriesExhausted`], whose sentence names the status (or `transport reset`),
-    /// the attempt count, and that retries happened — `model call failed: HTTP 504 after 3 attempts`.
+    /// 502/503/504 responses, status-less gateway error pages on the parse path, and
+    /// connection-level resets are transient: the same request usually succeeds on a retry. At
+    /// most [`TRANSIENT_ATTEMPTS`] attempts are made, separated by an exponential,
+    /// `30 s`-capped wait ([`transient_backoff_ms`]) plus jitter — a floor of 121.5 s in total.
+    /// A still-failing transient error becomes [`ProviderError::RetriesExhausted`], whose sentence
+    /// names the status (or `transport reset`), the attempt count, and that retries happened —
+    /// `model call failed: HTTP 504 after 10 attempts`.
     ///
-    /// Deterministic failures (protocol errors, egress refusals, client-construction errors) are
-    /// never retried: a retry would only delay the same answer.
+    /// Deterministic failures (other protocol errors, egress refusals, client-construction
+    /// errors) are never retried: a retry would only delay the same answer.
     ///
     /// The sleep is a plain thread sleep deliberately: jack-core is runtime-agnostic (the crate
-    /// carries no `tokio` dependency), and the only cost is a sub-second block on the turn's own
-    /// thread, on an error path.
+    /// carries no `tokio` dependency). It runs on the turn's own thread, on an error path, and
+    /// only between attempts — the waits are what let a multi-minute outage pass (the #297
+    /// defect was a 0.75 s ceiling on that same thread, not the sleep itself).
     async fn stream_turn_with_retry(
         &self,
         messages: &[Message],
@@ -1215,10 +1225,8 @@ impl Agent {
                     if let Some(obs) = observer {
                         obs.model_retry(&detail, attempt + 1, TRANSIENT_ATTEMPTS);
                     }
-                    // The ladder is 250/500 ms (+ jitter); `attempt` is the count of failures so far.
-                    let base =
-                        TRANSIENT_BACKOFF_MS[(attempt - 1) as usize % TRANSIENT_BACKOFF_MS.len()];
-                    std::thread::sleep(std::time::Duration::from_millis(base + jitter_ms()));
+                    // `attempt` is the count of failures so far, so the first wait is the base.
+                    (self.retry_sleep)(transient_backoff_ms(attempt) + jitter_ms());
                 }
             }
         }
@@ -1777,15 +1785,78 @@ fn teams_ended_note(ended: &[EndedTeammate]) -> String {
     note
 }
 
-/// Total attempts (the first call included) for a transient model-call failure (#290). The
-/// terminal sentence names this count — `after 3 attempts` — so the number and the message can
+/// Total attempts (the first call included) for a transient model-call failure (#297). The
+/// terminal sentence names this count — `after 10 attempts` — so the number and the message can
 /// never drift.
-const TRANSIENT_ATTEMPTS: u32 = 3;
+///
+/// The count is not the whole budget: the WAITS it buys are. Ten attempts buy nine waits, and the
+/// ladder below totals 121.5 s at its floor, so a multi-minute gateway outage is ridden out
+/// instead of failing the turn after under a second (#290's 3-attempt, 0.75 s window).
+const TRANSIENT_ATTEMPTS: u32 = 10;
 
-/// The backoff ladder between transient attempts (#290): 250 ms, then 500 ms. The final step of
-/// the prescribed 250/500/1000 ladder is unused because the third failure is terminal, not retried
-/// — using it would make the run four attempts while the message says three.
-const TRANSIENT_BACKOFF_MS: [u64; 2] = [250, 500];
+/// The first wait between transient attempts (#297). Each subsequent wait doubles, capped at
+/// [`TRANSIENT_BACKOFF_CAP_MS`]: 0.5, 1, 2, 4, 8, 16, 30, 30, 30 s = **121.5 s of cover**, which
+/// is the "at least ~2 minutes in total" the issue requires. Jitter is added on top, so the floor
+/// only ever grows.
+const TRANSIENT_BACKOFF_BASE_MS: u64 = 500;
+
+/// The per-wait ceiling (#297): no single sleep may block longer than 30 s.
+const TRANSIENT_BACKOFF_CAP_MS: u64 = 30_000;
+
+/// The wait after `failures` consecutive transient failures (1-based), before jitter:
+/// `min(500 ms * 2^(failures - 1), 30 s)`.
+fn transient_backoff_ms(failures: u32) -> u64 {
+    let doublings = failures.saturating_sub(1).min(20);
+    (TRANSIENT_BACKOFF_BASE_MS << doublings).min(TRANSIENT_BACKOFF_CAP_MS)
+}
+
+/// #297: a cap on each transient-retry wait, for the end-to-end pty gate that drives the terminal
+/// retry sentence against a mock gateway. That gate runs under a 60 s deadline and cannot spend
+/// the shipped 121.5 s ladder; with this set, the sentence is reached in milliseconds. Unset — the
+/// shipped default — the full ladder runs. The attempt count is NOT adjustable here: a gate must
+/// still see all ten attempts, only faster.
+const RETRY_WAIT_CAP_ENV: &str = "JACK_RETRY_WAIT_CAP_MS";
+
+/// The cap named by [`RETRY_WAIT_CAP_ENV`], or `None` when unset/unparseable.
+fn retry_wait_cap() -> Option<u64> {
+    std::env::var(RETRY_WAIT_CAP_ENV).ok()?.trim().parse().ok()
+}
+
+/// #297: the shipped between-attempt sleeper. Consults [`retry_wait_cap`] so a gate can shorten
+/// the waits without a second retry implementation.
+fn retry_sleep_default(ms: u64) {
+    let ms = retry_wait_cap().map_or(ms, |cap| ms.min(cap));
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+/// #297: the marker a decoder puts on the parse-path error it raises for a status-less gateway
+/// error page (an HTML 502/503/504 body, no parseable HTTP status). Both the provider decoder and
+/// this classifier use the shared [`jack_provider::STATUS_LESS_GATEWAY_PAGE`] constant, so the
+/// producer and the consumer cannot drift.
+fn is_gateway_page_error(msg: &str) -> bool {
+    msg.contains(jack_provider::STATUS_LESS_GATEWAY_PAGE) && gateway_page_status(msg).is_some()
+}
+
+/// The canonical gateway error-page status lines (#297), case-insensitive. WHOLE status phrases
+/// only — never a bare `500`/`504` number — so a status merely *mentioned* in model or assistant
+/// text cannot be mistaken for a page. The accepted guard is exactly
+/// `502 Bad Gateway | 503 Service (Temporarily )?Unavailable | 504 Gateway Time-?out`,
+/// case-insensitive.
+fn gateway_page_status(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    for (phrase, status) in [
+        ("502 bad gateway", "502"),
+        ("503 service unavailable", "503"),
+        ("503 service temporarily unavailable", "503"),
+        ("504 gateway time-out", "504"),
+        ("504 gateway timeout", "504"),
+    ] {
+        if lower.contains(phrase) {
+            return Some(status);
+        }
+    }
+    None
+}
 
 /// A small deterministic-per-call jitter (0–99 ms), so many sessions retrying a gateway outage do
 /// not re-converge on the same instant. Seeded from the wall clock because the core carries no RNG.
@@ -1795,7 +1866,7 @@ fn jitter_ms() -> u64 {
         .map_or(0, |d| u64::from(d.subsec_nanos()) % 100)
 }
 
-/// Whether a provider error is **transient** and worth a same-model retry (#290).
+/// Whether a provider error is **transient** and worth a same-model retry (#290, #297).
 ///
 /// The live transport reports a non-2xx response as
 /// [`ProviderError::Transport("HTTP <status>: <body>")`] and a dropped connection / cut body as
@@ -1803,6 +1874,11 @@ fn jitter_ms() -> u64 {
 /// carrying a connection-cut signature (reset, broken pipe, truncated body) is too. A transport
 /// message that never reached a connection — DNS, refused port, TLS, client construction — is
 /// deterministic: retrying it cannot help, and rewriting it would lose the endpoint it names.
+///
+/// #297: a gateway can commit `200` and THEN swap to an HTML error page, leaving no parseable
+/// status; the decoder surfaces it as a [`ProviderError::Protocol`] carrying the page (see
+/// [`jack_provider::STATUS_LESS_GATEWAY_PAGE`]). Only the canonical 502/503/504 status LINES make
+/// such an error transient — never a bare number, and never text from the turn itself.
 fn is_transient_error(err: &ProviderError) -> bool {
     match err {
         ProviderError::Transport(msg) => {
@@ -1811,6 +1887,12 @@ fn is_transient_error(err: &ProviderError) -> bool {
                 return rest.starts_with("502")
                     || rest.starts_with("503")
                     || rest.starts_with("504");
+            }
+            // #297: a status-less gateway page. Only the canonical status lines match — the
+            // same rule the parse arm below applies — so a body with no recognizable page text
+            // (and any status merely mentioned in content) stays deterministic.
+            if gateway_page_status(msg).is_some() {
+                return true;
             }
             // Only a CONNECTION-LEVEL cut is transient. A transport message that never reached
             // a connection (DNS failure, refused port, TLS rejection, client construction) is
@@ -1833,23 +1915,33 @@ fn is_transient_error(err: &ProviderError) -> bool {
             let lower = msg.to_ascii_lowercase();
             cut.iter().any(|signature| lower.contains(signature))
         }
+        // #297: the streaming/parse path — a 200 already sent, then the gateway's HTML error
+        // page. The decoder names the page explicitly and preserves the body, and only the
+        // canonical status lines count. Nothing that arrives as turn CONTENT can reach here:
+        // `is_transient_error` is called on a `ProviderError`, never on streamed text.
+        ProviderError::Protocol(msg) => is_gateway_page_error(msg),
         _ => false,
     }
 }
 
-/// The short, user-facing label for a transient failure: `HTTP 504`, or `transport reset`.
+/// The short, user-facing label for a transient failure: `HTTP 504`, `HTTP 502`, or
+/// `transport reset`. A status-less gateway page is labelled by the status line it carries.
 fn transient_label(err: &ProviderError) -> String {
-    match err {
-        ProviderError::Transport(msg) => {
-            let msg = msg.trim_start();
-            match msg.strip_prefix("HTTP ") {
-                Some(rest) => {
-                    let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                    format!("HTTP {code}")
-                }
-                None => "transport reset".to_string(),
-            }
+    let msg = match err {
+        ProviderError::Transport(msg) | ProviderError::Protocol(msg) => msg.trim_start(),
+        other => return other.to_string(),
+    };
+    if let Some(rest) = msg.strip_prefix("HTTP ") {
+        let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !code.is_empty() {
+            return format!("HTTP {code}");
         }
+    }
+    if let Some(status) = gateway_page_status(msg) {
+        return format!("HTTP {status}");
+    }
+    match err {
+        ProviderError::Transport(_) => "transport reset".to_string(),
         other => other.to_string(),
     }
 }
@@ -2143,7 +2235,7 @@ mod tests {
     }
 
     fn agent(provider: SharedStub) -> Agent {
-        Agent::new(
+        retrying_agent(
             Box::new(provider),
             AgentConfig {
                 model: "stub-model".into(),
@@ -2154,6 +2246,24 @@ mod tests {
             vec![read_file_tool()],
             Box::new(StubToolRunner::returning("line 1")),
         )
+    }
+
+    /// #297: an agent whose transient backoff does NOT sleep. The ladder is asserted as a
+    /// schedule ([`transient_backoff_ms`]), never by waiting the real two minutes in CI.
+    fn retrying_agent(provider: Box<dyn Provider>, config: AgentConfig) -> Agent {
+        let mut agent = Agent::new(provider, config);
+        agent.retry_sleep = |_| {};
+        agent
+    }
+
+    /// #297: the error the SHIPPED Messages decoder raises for a status-less HTML error page —
+    /// the exact shape a `200`-then-HTML gateway swap produces.
+    fn gateway_page_error() -> ProviderError {
+        let page = "<!DOCTYPE html>\n<html><head><title>504 Gateway Time-out</title></head>\n\
+                    <body><h1>504 Gateway Time-out</h1><hr>nginx</body></html>";
+        jack_provider::SseDecoder::new(std::io::Cursor::new(page.as_bytes()))
+            .find_map(|frame| frame.err())
+            .expect("the decoder surfaces the status-less page")
     }
 
     /// #273: the loop must hand the *assembled provider id* to the runner. This id is the
@@ -2643,23 +2753,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_504_is_retried_three_times_and_named() {
-        // #290 witness: the SAME model is called three times on a gateway 504, and the terminal
-        // error names the status, the attempt count, and that retries happened. This is the exact
-        // sentence the user sees; the line below records it in the CI trace.
+    async fn transient_504_is_retried_ten_times_and_named() {
+        // #297 witness: the SAME model is called all ten times on a gateway 504 (the #290 window
+        // was three attempts / 0.75 s), and the terminal error names the status, the attempt
+        // count, and that retries happened. This is the exact sentence the user sees.
+        let fail = || {
+            Err(ProviderError::Transport(
+                "HTTP 504 Gateway Timeout: upstream timed out".into(),
+            ))
+        };
         let stub = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
-                .with_frames(vec![Err(ProviderError::Transport(
-                    "HTTP 504 Gateway Timeout: upstream timed out".into(),
-                ))])
-                .with_frames(vec![Err(ProviderError::Transport(
-                    "HTTP 504 Gateway Timeout: upstream timed out".into(),
-                ))])
-                .with_frames(vec![Err(ProviderError::Transport(
-                    "HTTP 504 Gateway Timeout: upstream timed out".into(),
-                ))]),
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()])
+                .with_frames(vec![fail()]),
         );
-        let agent = Agent::new(
+        let agent = retrying_agent(
             Box::new(stub.clone()),
             AgentConfig {
                 model: "primary".into(),
@@ -2672,21 +2788,50 @@ mod tests {
 
         assert_eq!(
             err.to_string(),
-            "model call failed: HTTP 504 after 3 attempts"
+            "model call failed: HTTP 504 after 10 attempts"
         );
         let requests = stub.requests();
-        assert_eq!(requests.len(), 3, "three same-model attempts");
+        assert_eq!(requests.len(), 10, "ten same-model attempts");
         assert!(
             requests.iter().all(|request| request.model == "primary"),
             "the retry must stay on the SAME model (the fallback is for 529/overload, not 504)"
         );
         witness(&format!(
-            "WITNESS #290 B: err=\"{err}\" attempts={} models={:?}",
+            "WITNESS #297 A: err=\"{err}\" attempts={} models={:?}",
             requests.len(),
             requests
                 .iter()
                 .map(|request| request.model.as_str())
                 .collect::<Vec<_>>()
+        ));
+    }
+
+    #[test]
+    fn the_retry_window_covers_at_least_two_minutes() {
+        // #297: the acceptance is a WINDOW, not an attempt count. Nine waits at the ladder's
+        // floor must total at least 120 s, and no single wait may exceed the 30 s cap. Asserted
+        // arithmetically so the suite does not spend two minutes proving it.
+        assert!(
+            TRANSIENT_ATTEMPTS >= 10,
+            "the issue's floor is ten attempts"
+        );
+        let waits: Vec<u64> = (1..TRANSIENT_ATTEMPTS).map(transient_backoff_ms).collect();
+        let total: u64 = waits.iter().sum();
+        assert!(
+            total >= 120_000,
+            "the ladder must cover at least two minutes, got {total} ms: {waits:?}"
+        );
+        assert!(
+            waits.iter().all(|wait| *wait <= TRANSIENT_BACKOFF_CAP_MS),
+            "no single wait may exceed the cap: {waits:?}"
+        );
+        assert!(
+            waits.windows(2).all(|pair| pair[0] <= pair[1]),
+            "the ladder must be non-decreasing: {waits:?}"
+        );
+        witness(&format!(
+            "WITNESS #297 A: attempts={TRANSIENT_ATTEMPTS} total_wait_ms={total} \
+             min_required_ms=120000 waits={waits:?}"
         ));
     }
 
@@ -2708,7 +2853,7 @@ mod tests {
                     },
                 ]),
         );
-        let agent = Agent::new(Box::new(stub.clone()), AgentConfig::default());
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
         let observer = RecordingObserver::new();
 
         let result = agent
@@ -2730,6 +2875,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_status_less_gateway_page_on_the_parse_path_is_retried() {
+        // #297 arm 2: an HTML 504 page with NO parseable HTTP status (the gateway already
+        // committed a 200) must be classified transient. This drives the SHIPPED Messages
+        // decoder, so the error under test is the real parse-path shape, not a hand-built one.
+        let page_error = gateway_page_error();
+        assert!(
+            matches!(page_error, ProviderError::Protocol(_)),
+            "the parse path surfaces the page as a protocol error: {page_error:?}"
+        );
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())])
+                .with_frames(vec![Err(gateway_page_error())]),
+        );
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+        let observer = RecordingObserver::new();
+
+        let err = agent.run_with(vec![], Some(&observer)).await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "model call failed: HTTP 504 after 10 attempts"
+        );
+        assert_eq!(stub.requests().len(), 10);
+        assert!(
+            observer.events().iter().any(|event| event == "retry:504"),
+            "the retry notice must name the page's status: {:?}",
+            observer.events()
+        );
+        witness(&format!(
+            "WITNESS #297 B: status-less page -> err=\"{err}\" requests={}",
+            stub.requests().len()
+        ));
+    }
+
+    #[test]
+    fn gateway_page_lines_match_only_canonical_phrases() {
+        // #297: canonical status LINES only. A bare number, or a number in ordinary prose, is
+        // never enough — an over-broad match is the regression this issue exists to prevent.
+        assert_eq!(
+            gateway_page_status("<!DOCTYPE html><title>504 Gateway Time-out</title>"),
+            Some("504")
+        );
+        assert_eq!(
+            gateway_page_status("504 Gateway Timeout"),
+            Some("504"),
+            "the unhyphenated form is the same canonical line"
+        );
+        assert_eq!(gateway_page_status("502 Bad Gateway"), Some("502"));
+        assert_eq!(
+            gateway_page_status("503 Service Temporarily Unavailable"),
+            Some("503")
+        );
+        assert_eq!(gateway_page_status("503 Service Unavailable"), Some("503"));
+        for loose in [
+            "HTTP 500 Internal Server Error",
+            "the model returned a 500",
+            "trying 504 again",
+            "HTTP 502 without the page phrase",
+        ] {
+            assert_eq!(
+                gateway_page_status(loose),
+                None,
+                "a loose mention must not match: {loose}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_text_mentioning_a_500_or_a_gateway_page_is_never_retried() {
+        // CONTROL (#297) — the acceptance, not the green. The classifier sees `ProviderError`s,
+        // never turn content: a normal answer that TALKS ABOUT the outage must not trigger a
+        // retry. Widening the matcher to scan body/content text reds exactly this fixture.
+        let text = "The gateway answered HTTP 500, then 504 Gateway Time-out, for ten minutes.";
+        let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta { text: text.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
+
+        let result = agent.run(vec![]).await.expect("the answer is a success");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "assistant text must never be classified: {text:?}"
+        );
+        witness(&format!(
+            "WITNESS #297 control: assistant text names 500 + a 504 page; requests={} outcome={:?}",
+            stub.requests().len(),
+            result.outcome
+        ));
+    }
+
+    #[tokio::test]
     async fn transport_reset_is_retried_before_giving_up() {
         // A cut connection (no HTTP status) is transient too; after the bound the terminal sentence
         // names it `transport reset`. No fallback model is configured, so this is the final text.
@@ -2742,17 +2993,24 @@ mod tests {
             StubProvider::new(Quirks::VANILLA)
                 .with_frames(cut())
                 .with_frames(cut())
+                .with_frames(cut())
+                .with_frames(cut())
+                .with_frames(cut())
+                .with_frames(cut())
+                .with_frames(cut())
+                .with_frames(cut())
+                .with_frames(cut())
                 .with_frames(cut()),
         );
-        let agent = Agent::new(Box::new(stub.clone()), AgentConfig::default());
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
 
         let err = agent.run(vec![]).await.unwrap_err();
 
         assert_eq!(
             err.to_string(),
-            "model call failed: transport reset after 3 attempts"
+            "model call failed: transport reset after 10 attempts"
         );
-        assert_eq!(stub.requests().len(), 3);
+        assert_eq!(stub.requests().len(), 10);
         witness(&format!(
             "WITNESS #290 B: err=\"{err}\" attempts={}",
             stub.requests().len()
@@ -2771,7 +3029,7 @@ mod tests {
                 "error sending request for url ({endpoint}): connection refused"
             )),
         )]));
-        let agent = Agent::new(Box::new(stub.clone()), AgentConfig::default());
+        let agent = retrying_agent(Box::new(stub.clone()), AgentConfig::default());
 
         let err = agent.run(vec![]).await.unwrap_err();
 
@@ -2781,7 +3039,7 @@ mod tests {
             "the deterministic transport error must still name its endpoint: {text}"
         );
         assert!(
-            !text.contains("after 3 attempts"),
+            !text.contains("after 10 attempts"),
             "a never-connected failure must not be retried: {text}"
         );
         assert_eq!(
