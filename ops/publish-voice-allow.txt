@@ -52,12 +52,19 @@ crates/jack-provider/src/lib.rs:54	`ADAPTER_NAMES` lists `ADAPTER_ANTHROPIC` —
 crates/jack-provider/src/lib.rs:71	Match arm on `ADAPTER_ANTHROPIC` building the `AnthropicWire` adapter
 crates/jack-provider/src/lib.rs:93	Match arm on `ADAPTER_ANTHROPIC` — the Messages-API adapter dispatch
 # ---------------------------------------------------------------------------------------------
-# jack-sage — the reference's OBSERVED SAGE-client values (#130-class observed identifiers).
-crates/jack-sage/src/wire.rs:66	`OBSERVED_PROVIDER = "beast-sage"` — the reference's captured SAGE-client provider value (#130-class observed identifier)
-crates/jack-sage/src/wire.rs:69	`OBSERVED_AGENT_DOMAIN = "beast-sage.v2.agents"` — the reference's captured SAGE-client domain (#130-class observed identifier)
-crates/jack-sage/src/wire.rs:587	The `~/.sage-beast` key directory — the reference's observed SAGE-client key path (#130-class observed identifier)
-crates/jack-sage/src/wire.rs:588	The `beast-agent.key` filename — observed in conformance/fixtures/beast/sage-signing-observed.json; ops/sage-url-ownership-gate.sh plants the key at this path, so renaming breaks the gate
-crates/jack-sage/src/wire.rs:593	The `~/.sage-beast/beast-agent.key` error message string — the reference's observed SAGE-client key path (#130-class observed identifier)
+# jack-sage — values OBSERVED on the peer's capture and required for interop (#242). These are
+# EXTERNAL-SYSTEM identifiers, not our product naming: renaming a provider/domain value changes
+# what Jack ACCEPTS from the peer, and renaming the key path breaks an existing deployment. The
+# operator's rename ruling (jack-beast -> jack-sage) is about names WE own, so it does not reach
+# these. The denylist stays ON; only these exact path:line sites are excused, never the word.
+#
+# The key-path error message no longer repeats the literal: it formats the RESOLVED default from
+# `default_agent_key_path`, so there is exactly one written occurrence of the path (the two join
+# lines below) and no allowlist entry is needed for the message.
+crates/jack-sage/src/wire.rs:66	Value OBSERVED on the peer's capture; required for interop (the `provider` field Jack must send/accept)
+crates/jack-sage/src/wire.rs:69	Value OBSERVED on the peer's capture; required for interop (the captured agent's own `domain_tag`)
+crates/jack-sage/src/wire.rs:585	Default key DIRECTORY, observed on the peer's installation — the live on-disk locator; renaming it silently breaks an existing setup
+crates/jack-sage/src/wire.rs:586	Default key FILENAME, observed on the peer's installation; `ops/sage-url-ownership-gate.sh` plants the key at this path, so renaming also breaks that gate
 # ---------------------------------------------------------------------------------------------
 # jack-cli — the #158 plugin-root contract: the ON-DISK manifest directory name every plugin root
 # carries (docs/spec/plugins/plugin-load-path.md §2). Not prose and not a vendor claim: it is the
