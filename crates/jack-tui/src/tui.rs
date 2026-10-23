@@ -1108,7 +1108,12 @@ impl<B: Backend> TuiUi<B> {
                 Tone::Error => Style::default().fg(Color::Red),
                 Tone::Accent => Style::default().fg(Color::Cyan),
             };
-            self.push_styled(vec![Span::styled(row.text, style)]);
+            // #295/U6: the dispatcher hands one logical row; the renderer folds it. Each physical
+            // row is a real transcript line, so the pane's ratatui-measured heights stay
+            // authoritative, and the pure dispatcher (plus the one-line headless sink) is unchanged.
+            for physical in tool_render::visual_rows(&row.text) {
+                self.push_styled(vec![Span::styled(physical, style)]);
+            }
         }
     }
 
@@ -2846,6 +2851,48 @@ mod tests {
         );
         assert!(text.contains(&format!("{TOOL_RESULT}hi")), "frame=\n{text}");
         assert!(text.contains("[note] a note"), "frame=\n{text}");
+    }
+
+    /// #295/U6: a long single-line result (compact JSON) is folded with a hanging indent and
+    /// truncated — the drawn frame never shows a flush-left continuation stripe under the call.
+    #[tokio::test]
+    async fn a_long_json_result_is_folded_under_its_call() {
+        let ui = TuiUi::new(TestBackend::new(120, 20));
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "j1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "cat out.json"}),
+        })
+        .await;
+        let blob = format!("{{\"rows\":\"{}\"}}", "y".repeat(400));
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "j1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: blob.clone(),
+                data: None,
+            },
+        })
+        .await;
+        let lines: Vec<String> = frame(&ui).lines().map(str::to_string).collect();
+        let first = lines
+            .iter()
+            .position(|l| l.starts_with(&format!("{TOOL_RESULT}{{\"rows\"")))
+            .unwrap_or_else(|| panic!("the result row is missing: {lines:#?}"));
+        assert!(
+            lines
+                .get(first + 1)
+                .is_some_and(|l| l.starts_with(tool_render::TOOL_RESULT_CONT)),
+            "the fold must hang under the call, not sit at column 0: {lines:#?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("\u{2026} +")),
+            "the long row must be truncated: {lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with(&blob)),
+            "the whole blob must not be drawn: {lines:#?}"
+        );
     }
 
     #[tokio::test]

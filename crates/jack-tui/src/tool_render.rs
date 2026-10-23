@@ -34,6 +34,17 @@ pub const TOOL_RESULT_CONT: &str = "     ";
 /// every kind shares; a kind may add one summary row of its own on top.
 const CAP: usize = 12;
 
+/// The column budget one tool row keeps before it is folded (#295/U6). A result row is the densest
+/// transcript material — a one-line JSON blob used to wrap into a flush-left stripe under its call,
+/// reading as more answer. This is a *content* budget like [`CAP`], not a width measure: every
+/// folded row is a real transcript line, so the pane's ratatui-measured heights stay authoritative
+/// at any terminal width (a hand-rolled width wrap would have to mirror ratatui's word-wrap).
+const ROW_WRAP: usize = 96;
+
+/// How many columns of one logical row survive before the rest is named (#295/U6). A single-line
+/// JSON result is truncated, not allowed to swallow the pane.
+const ROW_SHOW: usize = ROW_WRAP * 2;
+
 /// The tool families the transcript renders distinctly (T-23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolKind {
@@ -153,6 +164,48 @@ impl ToolRow {
         let text = text.into();
         Self::new(format!("{TOOL_RESULT_CONT}{text}"), tone)
     }
+}
+
+/// Shape one dispatcher row into the physical rows the transcript draws (#295/U6).
+///
+/// The first row keeps the dispatcher's own prefix (`⎿` detail or continuation indent), and every
+/// fold is indented by [`TOOL_RESULT_CONT`] so a wrapped result reads as *under the call*, never
+/// flush at column 0 where it reads as another answer line. A row longer than the show budget is
+/// truncated with a `… +N chars` tail rather than wrapping into a stripe.
+#[must_use]
+pub fn visual_rows(text: &str) -> Vec<String> {
+    let total = text.chars().count();
+    let shown = total.min(ROW_SHOW);
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut len = 0usize;
+    for ch in text.chars().take(shown) {
+        if len == ROW_WRAP {
+            rows.push(current.trim_end().to_string());
+            current = String::new();
+            len = 0;
+        }
+        // Never open a folded row on the space the fold landed on; the first row keeps its own
+        // prefix, which begins with spaces on purpose.
+        if len == 0 && !rows.is_empty() && ch == ' ' {
+            continue;
+        }
+        current.push(ch);
+        len += 1;
+    }
+    if !current.is_empty() || rows.is_empty() {
+        rows.push(current.trim_end().to_string());
+    }
+    for row in rows.iter_mut().skip(1) {
+        row.insert_str(0, TOOL_RESULT_CONT);
+    }
+    let dropped = total - shown;
+    if dropped > 0 {
+        if let Some(last) = rows.last_mut() {
+            last.push_str(&format!(" \u{2026} +{dropped} chars"));
+        }
+    }
+    rows
 }
 
 /// The `● Name(args)` header for a tool call.
@@ -867,6 +920,59 @@ mod tests {
         assert!(joined.contains("RES1"));
         assert!(!joined.contains("RES40"));
         assert!(joined.contains("\u{2026} +28 lines"), "{joined}");
+    }
+
+    /// #295/U6: a long single-line result (the JSON case) is folded under the call, not flush at
+    /// column 0, and a very long one is truncated rather than swallowing the pane.
+    #[test]
+    fn a_long_single_line_row_folds_indented_and_truncates() {
+        let json = format!("{{\"k\":\"{}\"}}", "x".repeat(500));
+        let row = format!("{TOOL_RESULT}{json}");
+        let rows = visual_rows(&row);
+        assert!(rows.len() > 1, "a 500-column row must fold: {rows:?}");
+        assert!(
+            rows[0].starts_with(TOOL_RESULT),
+            "the first row keeps the dispatcher prefix: {rows:?}"
+        );
+        for cont in &rows[1..] {
+            assert!(
+                cont.starts_with(TOOL_RESULT_CONT),
+                "a fold hangs under the call, never at column 0: {cont:?}"
+            );
+        }
+        let total = row.chars().count();
+        assert_eq!(
+            rows.len(),
+            ROW_SHOW / ROW_WRAP,
+            "only ROW_SHOW columns are drawn: {rows:?}"
+        );
+        assert!(
+            rows.last()
+                .unwrap()
+                .ends_with(&format!("\u{2026} +{} chars", total - ROW_SHOW)),
+            "the dropped remainder is named: {rows:?}"
+        );
+    }
+
+    /// A short row is drawn exactly as the dispatcher shaped it — the fold never reshapes a
+    /// summary, a diff row, or a checklist item.
+    #[test]
+    fn a_short_row_is_drawn_as_dispatched() {
+        let rows = result_rows(
+            Some("Grep"),
+            &ok(
+                "Found 2 files\na.rs\nb.rs",
+                json!({"mode": "files_with_matches", "numFiles": 2,
+                       "filenames": ["a.rs", "b.rs"]}),
+            ),
+        );
+        for row in &rows {
+            assert_eq!(
+                visual_rows(&row.text),
+                vec![row.text.clone()],
+                "a short row must not be reshaped: {row:?}"
+            );
+        }
     }
 
     /// A header carries the kind's salient argument, and a multi-line one is folded to one row.
