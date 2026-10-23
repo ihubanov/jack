@@ -188,6 +188,42 @@ is an A5 re-run against the artifact the evidence should name, recording `nonce`
 builds a different sha — i.e. every code merge — and is non-blocking only by `allow_failure: true`
 off-tag; it is BLOCKING on `CI_COMMIT_TAG`.
 
+**Both STALE verdicts have been exercised inside a pipeline, not only in a hand run.** The
+`m8-gate-staleness` job runs `bash ops/m8_gate_staleness.sh --self-test` unconditionally before the
+live check (`when: on_success`, `allow_failure: true`), and `m8-evidence-drift` runs
+`python3 ops/m8-evidence-generate.py --self-test` as its first script line. Measured instance:
+pipeline **5973** @ `caabe67d`, job **78815** (`m8-gate-staleness`, af=true, finished 04:57:03Z)
+prints `ok: verdict under the current runner is OK (exit 0)`, `ok: verdict under an OLDER runner is
+STALE (exit 1)`, `ok: missing gate_runner_sha -> INDETERMINATE`, `ok: missing verdict_runner_sha ->
+INDETERMINATE`, then `SELF-TEST PASS`, and only then runs live and exits 3 with `INDETERMINATE: no
+'verdict_runner_sha:' line in docs/gates/m8-clean-container-gate.evidence.` — that job's red was the
+operator residual, not an untested branch. The artifact-trio half has a LIVE witness too, on a
+pipeline that actually built: `m8-evidence-staleness` job **78935** on main push pipeline **5979** @
+`f10a889c` (af=true, finished 05:57:31Z) runs `python3 ops/m8-evidence-generate.py --check --only
+artifact` as its first script line and compares **three artifact keys** —
+`STALE — 3 key(s) compared (git: 0, artifact: 3); artifact present`,
+`committed: artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz` vs
+`derived: artifact: jack-v0.2.0-gf10a889c2-linux-x64.tar.gz` — then exits 1. That is the
+artifact-STALE cell exercised end-to-end in production, with no `--write`, not a self-test. The
+generator's `--self-test` (36 assertions at this read, including `git axes agree, trio differs ->
+STALE (not DRIFT)` and `the STALE remedy does NOT recommend --write`) remains the harness check, and
+is the first script line of `m8-evidence-drift`; that job is path-gated on `.evidence-shared`, so its
+ABSENCE from a pipeline says nothing about the branch under review.
+
+**Classify a red by the JOB NAME plus a message-line grep, never by the trace tail** — the two STALE
+verdicts are not the same measurement. `m8-gate-staleness`'s `STALE` (exit 1) compares
+`gate_runner_sha`, the runner/git axis; `m8-evidence-staleness`'s `STALE` compares the artifact
+trio. `INDETERMINATE` (exit 3) exists only in the first — `ops/m8_gate_staleness.sh` is
+OK/STALE/INDETERMINATE, `ops/m8-evidence-generate.py` is OK/DRIFT/STALE — so an
+`INDETERMINATE: no 'verdict_runner_sha:' line` message is the operator residual on the
+gate-staleness job, never a branch or artifact verdict.
+
+The durable discriminant is **`grep -E '^(INDETERMINATE|STALE|OK):'` over the job trace, inside
+`step_script`; no match is UNMEASURED**, not a verdict. Do not use a tail offset and do not read the
+last line: on a red the trace ends with `ERROR: Job failed: exit code 1`, several physical lines
+after the verdict, and the cleanup lines between them are not a fixed count — measured on jobs
+75201 (p5852) and 75293 (p5854), where the verdict sits well above the tail.
+
 
 ---
 
