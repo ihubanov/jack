@@ -1,0 +1,89 @@
+# `fixtures/tui/capture-160x40` — the #295 before/after capture chain
+
+Checked-in captures of Jack's rendered TUI at **160 columns × 40 rows**, taken through the same
+real PTY, the same scripted keystrokes and the same harness as the 120×40 parity oracle one
+directory up (`../parity/`). Each capture is produced by `tui_parity_gate.py --record`:
+
+```
+CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py \
+  --record <outdir> --jack <absolute path to jack> \
+  --script conformance/tools/tui_parity_script.txt --cols 160 --rows 40 \
+  --label "<binary provenance: version + CI job/pipeline/sha>"
+```
+
+A capture directory holds one normalised grid per script step (`paint.txt`,
+`type-hello-world.txt`, `submit.txt`, `ctrl-c.txt`) and a `manifest.json` naming the window,
+the script, the oracle string, whether Ctrl-C exited, and the `capture_label` provenance.
+
+**The 120×40 parity oracle is NOT this.** `../parity/` is the green reference-vs-Jack gate;
+re-recording it to make a comparison pass invalidates its own controls. Nothing here reads or
+writes it. The window is a parameter of the shared harness, not a change to the oracle.
+
+## The chain
+
+A #295 slice's **after** is the capture of its branch build; its **before** is the previous
+merged capture at the same 160×40 window. Directories are numbered so the chain order is
+lexicographic and the "previous" entry is unambiguous:
+
+| directory | what it is |
+|---|---|
+| `000-main-gfbbb9593ac/` | chain root: the shipped main binary from CI build job **82249** (pipeline **6111**, main **fbbb9593**), captured 2026-10-23. Later main commits at that point were docs-only, so this is the last code-changing main build. |
+| `<NNN>-<slice>-<sha>/` | each subsequent slice commits its capture here; `--diff <previous dir> <this dir>` is the slice's before/after summary. |
+
+One build per pipeline: the capture job builds once and records; it does not build a separate
+"before" binary. The before grids are already in the tree.
+
+## Reproducibility precondition (hard)
+
+Two captures of the same binary into different directories must be **byte-identical** (all four
+step files and the manifest). Verified for the chain root: `root-a` and `root-b`, different
+dirs, same binary, same label — `cmp` identical on every file. If this stops holding, fix the
+seeding/preconditions; do not commit a capture until two runs agree.
+
+## Before/after diff
+
+```
+/tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py --diff <BEFORE_DIR> <AFTER_DIR>
+```
+
+It prints, per step, whether it matches and — when it does not — the differing row indices with
+their before/after content:
+
+```
+[295] capture diff: <before> -> <after> (window 160x40)
+  step 'paint': MATCH (5 row(s))
+  step 'type hello world': DIFF in 1 row(s), indices [2]
+    row 2 before: '❯ hello world'
+    row 2 after:  '❯ hello worLd'
+  ...
+CAPTURE DIFF: DIFFERENT — 1 of 4 step(s) differ: ['type hello world']
+```
+
+Exit codes, and the verdict line to quote:
+
+| exit | verdict line | meaning |
+|---|---|---|
+| 0 | `CAPTURE DIFF: IDENTICAL — all 4 step(s) match at 160x40.` | the reproducibility check passes; a slice changed nothing visible |
+| 1 | `CAPTURE DIFF: DIFFERENT — N of 4 step(s) differ: [...]` | rows moved; for a look-and-feel slice this is the deliverable, for the determinism check it is a failure |
+| 2 | none (stderr) | incomparable: no manifest, missing step, or a window/script mismatch — never a pass |
+
+The verdict words name the fact, not a judgement: IDENTICAL is what the reproducibility
+precondition requires; DIFFERENT is what a #295 slice is expected to produce.
+
+## Preconditions (inherited unchanged from the 120×40 gate)
+
+- A fresh seeded `HOME` per side (`seeded_home()`), so first-run frames are a constant.
+- A fresh scratch `JACK_CONFIG_DIR` with `trusted-workspaces.json` pre-answering the workspace
+  trust question.
+- A fresh clean git repo as the driven cwd, so the session greeting cannot quote the caller's
+  tree.
+- The binary path is **absolute** (the runner `cd`s into `conformance/`).
+- The deterministic mock gateway serves a fixed reply, so the post-`submit` transcript is stable.
+
+## Non-coverage
+
+This is one script at one window on one binary. It does **not** cover window resize, scrollback,
+wide/CJK character cells, any key sequence not in `tui_parity_script.txt`, first-run
+onboarding/trust flows, or live-model reply wording (the mock fixes the reply; a live model
+would make the capture nondeterministic). A capture proves what Jack renders for this script at
+160×40 — nothing wider.

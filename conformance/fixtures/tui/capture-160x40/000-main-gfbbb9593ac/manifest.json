@@ -1,0 +1,16 @@
+{
+  "window": [
+    160,
+    40
+  ],
+  "script": [
+    "paint",
+    "type hello world",
+    "submit",
+    "ctrl-c"
+  ],
+  "oracle": "/tmp/j295/bin/jack",
+  "oracle_exited_on_ctrl_c": false,
+  "format": "normalised pyte grid (tui_parity_gate.normalise), one line per row",
+  "capture_label": "jack 0.2.0-gfbbb9593ac, CI build job 82249 (pipeline 6111, main fbbb9593)"
+}
