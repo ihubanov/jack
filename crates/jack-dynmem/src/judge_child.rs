@@ -485,9 +485,7 @@ mod tests {
         ceiling_ms: u64,
         spawn_log: &Path,
     ) -> BTreeMap<String, f64> {
-        verdict.unwrap_or_else(|| {
-            panic!("{}", failure_explanation(elapsed, ceiling_ms, spawn_log))
-        })
+        verdict.unwrap_or_else(|| panic!("{}", failure_explanation(elapsed, ceiling_ms, spawn_log)))
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
