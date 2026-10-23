@@ -473,8 +473,7 @@ mod tests {
         } else {
             format!(
                 "the fake child failed on the spawn/parse path after {elapsed_ms} ms \
-                 (spawn log: {spawns}); this is not a deadline expiry, the {ceiling_ms} ms \
-                 limit was not reached"
+                 (spawn log: {spawns}); a fast None is not a deadline expiry"
             )
         }
     }
@@ -751,6 +750,10 @@ done"#
         assert!(
             !message.to_ascii_lowercase().contains("ceiling"),
             "a fast None must not be reported as a ceiling expiry: {message}"
+        );
+        assert!(
+            !message.contains(&ANSWER_CEILING_MS.to_string()),
+            "a fast None must not name the ceiling value: {message}"
         );
         assert!(
             message.contains("1 spawn line(s)"),
