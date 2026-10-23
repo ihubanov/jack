@@ -29,6 +29,13 @@ dist|Cargo.toml|package.json)` path, "read the (reference) source", "reference s
 the reference source", "not the `claude-local` reference tree") are explicitly **not** flagged —
 they are the attestation, not a citation.
 
+The **clean-room guard's own refusal**, quoted verbatim in a spec page (`Clean-room guard: this
+command reads the reference source tree, which is blocked…` / `Clean-room guard: reading …`), is
+also **not** flagged: the guard naming itself is the attestation that the read was BLOCKED. The
+negation is anchored on the refusal's own `: this command reads` / `: reading` shape, never the
+bare phrase "clean-room guard" — a sentence that merely *mentions* the guard still FLAGs when it
+also cites the source tree, and self-test arms 4–5 pin both directions on one sentence.
+
 ## Why `--self-test` matters
 
 A green run is worthless if the scan matches nothing. `--self-test` copies the corpus to a scratch
@@ -40,7 +47,11 @@ code alone is satisfied by a traceback (a) or by never opening the planted file 
    names it (`FLAG …/999-selftest.md`, the planted basis text) — rc alone proves nothing;
 3. a clean-room **negation** row → **exit 0** *and* the OK line's count is case (1)'s count **+ 1**,
    i.e. the planted row is inside the scan. The count is asserted relatively, so adding provenance
-   rows upstream never rots the control.
+   rows upstream never rots the control;
+4. a planted **spec page** citing the reference source tree → **exit NON-ZERO** *and* the page is
+   named — the control that proves the spec scan reads the page;
+5. that **same sentence** behind a `Clean-room guard:` marker → **exit 0**. (4) runs first, so (5)'s
+   green cannot be a page the scan never opened.
 
 CI runs `--self-test` before the live scan, so the gate can never pass vacuously.
 
