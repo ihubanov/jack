@@ -46,6 +46,11 @@ So: do not read 52 jobs as "this push touched `.release-inputs`" (it may have to
 and do not read a push pipeline's job set as "the increment" (there is no increment when the base is
 zeroed). Read the base first.
 
+**Method for the count, so it can rot visibly:** pipeline list `?per_page=60` on 2026-10-23, every row
+with `source=push` and a non-`main` ref; job count = length of `/pipelines/<id>/jobs?per_page=100`; base
+= `before_sha` from the single-pipeline GET (the list endpoint reports it as `null`). Window-bounded:
+re-measure before citing the ratio.
+
 *Limit of this row:* the 12/12 correlation and the two pipeline objects above are measured; the link
 "zeroed base ⇒ all-true" is the documented all-zero-`before_sha` behaviour and is consistent with the
 census, but it has not been isolated here with a controlled force-push on a fixed diff.
