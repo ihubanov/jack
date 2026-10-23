@@ -817,13 +817,27 @@ pub(crate) async fn board_roundtrip() -> (Vec<Value>, bool) {
 
 /// The JSON shape `--sage-recall --json` prints: the classified outcome, never collapsing
 /// **broken** into **empty**.
+///
+/// #226: `recall_mode`/`semantic_degraded` are the client-side report of the mode recall actually
+/// ran in (derived from whether an embedder is configured — see `jack-sage`'s
+/// `WireQueryResponse::into_envelope`). They are emitted only when the envelope CARRIES a mode: an
+/// envelope with no `recall_mode` (a canned `--sage-response`, an older node) must report nothing
+/// rather than a defaulted `semantic_only`, which would assert a mode nothing measured (#217).
 pub(crate) fn recall_json(result: &Result<RecallOutcome, SageError>) -> Value {
     match result {
-        Ok(outcome) => json!({
-            "status": status_word(outcome.status()),
-            "sentinel": outcome.sentinel(),
-            "content": outcome.render(),
-        }),
+        Ok(outcome) => {
+            let envelope = outcome.envelope();
+            let mut out = json!({
+                "status": status_word(outcome.status()),
+                "sentinel": outcome.sentinel(),
+                "content": outcome.render(),
+            });
+            if !envelope.recall_mode.is_empty() {
+                out["recall_mode"] = json!(envelope.recall_mode);
+                out["semantic_degraded"] = json!(envelope.semantic_degraded);
+            }
+            out
+        }
         Err(err) => json!({
             "status": "broken",
             "broken": err.is_transport(),
