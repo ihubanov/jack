@@ -30,6 +30,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// A `sage-gui serve` stand-in: answers the board read with the tasks seeded for the caller's
@@ -106,6 +107,32 @@ while True:
 /// Bounded window for one `jack` run. A hang must fail the test, not the job.
 const RUN_DEADLINE: Duration = Duration::from_secs(60);
 
+/// Serializes every `fork`→`execve` window in this file, so the negative control's write handle
+/// cannot be copied into a sibling test's child.
+///
+/// The kernel drops a file's `i_writecount` (and with it `ETXTBSY`) when the LAST reference to the
+/// open `struct file` is released — `__fput` on `f_count == 0` in `fs/file_table.c` — not when a
+/// `File` value drops. `cargo test` runs this file's tests on parallel threads, and `fork()`
+/// copies every fd. A sibling fork landing inside the negative control's open-writer window puts
+/// the write fd in a child that still holds it while preempted between `fork` and `execve`, so the
+/// inode stays open-for-write and the *next* exec still reports `ETXTBSY` even though this process
+/// closed the handle. Jobs 76722 and 76724 measured exactly that: the planted failure passed, and
+/// the tail after `drop(writer)` reported `ExecutableFileBusy` again. Every fork below takes this
+/// lock, and the negative control holds it across its whole open→exec-fails→close→exec-succeeds
+/// window; the tail therefore stays strictly causal — "the very next exec spawns" — with no poll
+/// and no deadline.
+static FORK_EXEC: Mutex<()> = Mutex::new(());
+
+/// Hold the fork/exec lock for the lifetime of the guard.
+///
+/// A panic elsewhere in the file poisons the mutex, but tests in this binary fail together anyway;
+/// recovering the guard keeps one red from cascading into unrelated poison panics.
+fn fork_exec() -> MutexGuard<'static, ()> {
+    FORK_EXEC
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The task addressed to the shared identity, rendered by the board read.
 const TASK: &str = "task addressed to the shared identity";
 
@@ -136,13 +163,21 @@ fn scratch(tag: &str) -> PathBuf {
 /// `write_executable` returns; the installing process then never holds a write fd for the inode
 /// at `path`, and there is nothing for a concurrent fork to copy.
 ///
-/// Two controls back it: `reinstalling_the_executable_changes_the_destination_inode`
-/// (deterministic) and `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail`.
+/// `fsync` is deliberately NOT part of the install: it buys crash durability, which a scratch
+/// fixture does not need, and it is the fd *close* that closes the ETXTBSY window. Adding GNU
+/// `sync FILE` would add a portability requirement for no property this test depends on.
+///
+/// Three controls back it: `reinstalling_the_executable_changes_the_destination_inode`
+/// (deterministic), `reinstalling_the_executable_never_makes_a_concurrent_spawn_fail`, and the
+/// negative control `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`, which
+/// proves the failure this helper prevents is reachable in the environment running the suite.
 fn write_executable(path: &Path, body: &str) -> PathBuf {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create stand-in dir");
     }
     let staging = path.with_extension("tmp-stand-in");
+    // The installer forks here; keep it out of the negative control's open-writer window.
+    let _exec = fork_exec();
     // Paths and body travel as positional args, never interpolated into the script.
     let status = Command::new("sh")
         .arg("-c")
@@ -193,12 +228,16 @@ fn jack_cmd(dir: &Path, seed: &Path, record: &Path, args: &[&str]) -> Command {
 
 /// Run one `jack` invocation to completion, bounded by [`RUN_DEADLINE`].
 fn run_jack(dir: &Path, seed: &Path, record: &Path, args: &[&str]) -> Output {
-    let mut child = jack_cmd(dir, seed, record, args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn jack");
+    // Only the fork is serialized; the child may run for `RUN_DEADLINE` after the guard drops.
+    let mut child = {
+        let _exec = fork_exec();
+        jack_cmd(dir, seed, record, args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn jack")
+    };
     let deadline = Instant::now() + RUN_DEADLINE;
     loop {
         if child.try_wait().expect("poll jack").is_some() {
@@ -408,18 +447,24 @@ fn wipe_refuses_and_leaves_the_brain_intact_when_the_node_keeps_answering() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let stand_in = Killed(stand_in_cmd.spawn().expect("spawn stand-in node"));
+    let stand_in = {
+        let _exec = fork_exec();
+        Killed(stand_in_cmd.spawn().expect("spawn stand-in node"))
+    };
     wait_until_listening(&addr);
 
     // The sentinel names a LIVE process whose `starttime` does NOT match. `process_matches` is
     // false, so the stop correctly declines to signal it (#218 item 4: never SIGTERM a recycled
     // pid) — and the recorded address still answers. That is exactly when a wipe must refuse.
-    let decoy = Killed(
-        Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("spawn decoy"),
-    );
+    let decoy = {
+        let _exec = fork_exec();
+        Killed(
+            Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn decoy"),
+        )
+    };
     let sentinel = format!(
         "{{\"pid\":{},\"starttime\":1,\"addr\":\"{}\",\"attachers\":[]}}",
         decoy.0.id(),
@@ -506,27 +551,33 @@ fn reinstalling_the_executable_never_makes_a_concurrent_spawn_fail() {
     // The installer: a child shell reinstalling `path` the way the helper does until the stop file
     // appears. Paths and body travel as positional args, never interpolated into the script.
     let stop = dir.join("stop");
-    let mut installer = Command::new("sh")
-        .arg("-c")
-        .arg(concat!(
-            "while [ ! -e \"$3\" ]; do ",
-            "printf '%s' \"$2\" > \"$1.tmp-stand-in\"; ",
-            "chmod 0755 \"$1.tmp-stand-in\"; ",
-            "mv -f \"$1.tmp-stand-in\" \"$1\"; ",
-            "done"
-        ))
-        .arg("sh")
-        .arg(&path)
-        .arg(body)
-        .arg(&stop)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start reinstall shell");
+    let mut installer = {
+        let _exec = fork_exec();
+        Command::new("sh")
+            .arg("-c")
+            .arg(concat!(
+                "while [ ! -e \"$3\" ]; do ",
+                "printf '%s' \"$2\" > \"$1.tmp-stand-in\"; ",
+                "chmod 0755 \"$1.tmp-stand-in\"; ",
+                "mv -f \"$1.tmp-stand-in\" \"$1\"; ",
+                "done"
+            ))
+            .arg("sh")
+            .arg(&path)
+            .arg(body)
+            .arg(&stop)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start reinstall shell")
+    };
 
     let mut busy = 0;
     let mut other: Option<std::io::Error> = None;
     for _ in 0..ATTEMPTS {
+        // Fork under the lock: a child that inherits the negative control's write fd would keep
+        // `i_writecount` raised after that test closed its `File`.
+        let _exec = fork_exec();
         match Command::new(&path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -593,6 +644,7 @@ fn installing_the_executable_in_process_never_poisons_a_concurrent_spawn() {
             }
         });
         for _ in 0..ATTEMPTS {
+            let _exec = fork_exec();
             match Command::new(&path)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -620,6 +672,81 @@ fn installing_the_executable_in_process_never_poisons_a_concurrent_spawn() {
     assert_eq!(
         busy, 0,
         "ETXTBSY on {busy}/{ATTEMPTS} execs: an in-process write fd reached the executable"
+    );
+}
+
+/// Negative control for the class, executed in place: exec'ing a file that has a write handle open
+/// MUST fail, and the failure MUST name ETXTBSY.
+///
+/// A green count in the two controls above is also consistent with an environment that cannot hit
+/// the window at all — job 73289 measured a cross-process control *passing at the instant the real
+/// path failed*. So plant the failure instead of waiting for it: open the executable's own inode
+/// for writing, keep that handle open across the spawn, and require the spawn to fail. The
+/// assertion is on the message, not just a non-zero rc: a planted control that only checks "it did
+/// not work" passes vacuously when it fails for the wrong reason (permissions, a missing file, a
+/// truncation). Dropping the handle must restore the exec, which pins the handle — not the file's
+/// contents or mode — as the cause.
+///
+/// The tail is the flaky part, and the cause is a kernel detail rather than a deadline: Linux drops
+/// the inode's `i_writecount` when the last reference to the open `struct file` goes (`__fput` on
+/// `f_count == 0`, `fs/file_table.c`), not when the `File` drops here. A sibling test thread's
+/// `fork()` inside this window copies the write fd, and the child holds it between `fork` and
+/// `execve`, so the NEXT exec still sees the inode open-for-write. Jobs 76722/76724 measured
+/// exactly that (planted phase passed; the tail still said `ExecutableFileBusy`). Every fork in
+/// this file takes [`FORK_EXEC`], and this test holds it from before the handle is opened until
+/// after the tail spawn: no stray child can copy the fd, so `drop(writer)` really is immediately
+/// followed by a clean exec — no polling, no deadline.
+#[test]
+fn an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy() {
+    /// `ETXTBSY` from `execve` — the write fd reaching the exec.
+    const ETXTBSY: i32 = 26;
+
+    let dir = scratch("in-place-negative");
+    let path = dir.join("probe-bin");
+    write_executable(&path, "#!/bin/sh\nexit 0\n");
+
+    // Held until the end of the test: see the `i_writecount`/`__fput` note above.
+    let _exec = fork_exec();
+
+    // In place: this handle is for the executable's own inode, not a staging path.
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open the executable for writing");
+
+    let err = Command::new(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect_err("exec while a write handle is open must fail with ETXTBSY");
+
+    assert_eq!(
+        err.raw_os_error(),
+        Some(ETXTBSY),
+        "the spawn failed for a reason other than ETXTBSY: {err:?}"
+    );
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::ExecutableFileBusy,
+        "code 26 must NAME ExecutableFileBusy, not just be non-zero: {err:?}"
+    );
+    // The exact shape the issue measured: `Os { code: 26, kind: ExecutableFileBusy, ... }`.
+    let debug = format!("{err:?}");
+    assert!(
+        debug.contains("ExecutableFileBusy") && debug.contains("Text file busy"),
+        "the error must name ExecutableFileBusy and \"Text file busy\": {debug}"
+    );
+
+    // Cause, not correlation: closing the writer restores the exec.
+    drop(writer);
+    let status = Command::new(&path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("with the write handle closed the executable must spawn");
+    assert!(
+        status.success(),
+        "the executable ran but did not exit 0: {status}"
     );
 }
 
