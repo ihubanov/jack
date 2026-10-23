@@ -1,0 +1,31 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-glob-match",
+  "spec": "docs/spec/tools/read-glob.md §2.1",
+  "workspace": {
+    "files": {
+      "alpha.txt": "alpha\n",
+      "beta.log": "beta\n"
+    }
+  },
+  "invoke": {
+    "tool": "Glob",
+    "input": {
+      "pattern": "*.txt"
+    }
+  },
+  "expect": {
+    "status": "ok",
+    "content": {
+      "compare": "exact",
+      "value": "alpha.txt"
+    },
+    "data": {
+      "compare": "json_subset",
+      "value": "{\"filenames\":[\"alpha.txt\"],\"numFiles\":1,\"truncated\":false}"
+    }
+  }
+}

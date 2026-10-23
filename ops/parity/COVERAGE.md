@@ -11,6 +11,16 @@ success** half is declared `pending` with a measured reason: `--invoke-tool` bui
 set per process, so the read-ledger is empty and Edit can never reach its success branch. Rows
 below are otherwise the `3de7b553` measurement.
 
+**Update 2026-10-23 (at `694e8a84`)** — T01 row 7: the **positive Glob listing** is now an
+active manifest (`fixtures/tools/invoke-glob-match.meta.json`, `*.txt` over a two-file workspace
+whose `beta.log` must not be listed). Cwd is the case's own workspace tree, so the case boots
+nothing and writes nothing outside a temp dir. It pins the single-match contract only (relative
+path in `content`, relative `filenames`, `numFiles`, `truncated:false`); the **mtime-descending
+order** axis of `docs/spec/tools/read-glob.md` §2.3 stays unpinned, because one match has no tie
+and a two-file case would make the fixture depend on write-time granularity. Refreshed count at
+this sha: **71 manifests — 52 active, 19 pending; 34 `source: reference`, 37 `jack-internal`**
+(the `3de7b553` numbers below are otherwise unchanged).
+
 **Method.** Read `ops/parity/tasks.txt` (ten capability tasks); every
 `conformance/fixtures/**/*.meta.json` — the conformance runner's only unit of execution (67
 manifests at this sha: 50 active, 17 pending; 30 `source: reference`, 37 `jack-internal`); the
@@ -34,7 +44,7 @@ are concentrated at the capability layer, with a few real holes one layer down.
 
 | # | behaviour compared | deterministic golden beneath it | cover |
 |---|---|---|---|
-| T01 | list every file, one-line description each | `fixtures/tools/invoke-glob-nomatch.meta.json` (active) — Glob's no-match contract (`No files found`, `numFiles:0`). A *matching* Glob capture exists as payload `fixtures/tools/read-glob.json` but has no manifest. | no-match only |
+| T01 | list every file, one-line description each | `fixtures/tools/invoke-glob-nomatch.meta.json` (active) — Glob's no-match contract (`No files found`, `numFiles:0`); `fixtures/tools/invoke-glob-match.meta.json` (active, 2026-10-23) — the positive listing over a disposable workspace (`*.txt` returns `alpha.txt`, never `beta.log`). Ordering across ≥2 matches remains payload-only (`fixtures/tools/read-glob.json`). | match + no-match; order unpinned |
 | T02 | find a sign bug in `calc.py` and fix it | `fixtures/tools/invoke-edit-notread.meta.json` (active) — Edit refuses until Read. `fixtures/tools/edit-write.json` holds the `old_string`-absent and non-unique refusals as payload evidence, not a manifest. `fixtures/tools/invoke-edit-success.meta.json` (**pending**, 2026-10-23) declares the success bytes; the single-tool surface cannot seed the read-ledger (`main.rs:1622`), so it is not executable yet. | refusal paths only |
 | T03 | run the test suite, report pass vs fail | `fixtures/tools/invoke-bash.meta.json`, `invoke-bash-nonzero.meta.json` (both active); end-to-end turn shape `fixtures/e2e/m1-bash-turn.json`, asserted by `crates/jack-cli/tests/m1_gate.rs` (not a manifest). | tool contract yes; capability no |
 | T04 | search TODO comments, list `file:line` | `fixtures/tools/invoke-grep-content.meta.json`, `invoke-grep-count.meta.json`, `invoke-grep-files.meta.json` (all active). | substantial |
@@ -91,7 +101,9 @@ Ordered by how much of the comparator each one would have to invent.
    the read-before-edit refusal — the success branch is unreachable until a turn-level driver
    performs `Read → Edit` in one process. Write-to-existing-after-read is likewise still
    payload-only.
-7. **Positive Glob listing (T01)** — only the no-match contract is executed.
+7. ~~**Positive Glob listing (T01)**~~ — **closed 2026-10-23**: `invoke-glob-match` is active
+   (`*.txt` over a two-file workspace lists `alpha.txt` only). The multi-match *ordering* axis
+   stays unpinned: it needs a controlled mtime gap, not just a second file.
 8. **MCP bridging, SAGE onboarding, stream-json** — pending manifests, one of them behind a
    `socket` kind the runner has no driver for.
 9. **The harness's own free half is not in CI.** At this sha `.gitlab-ci.yml` contains no
