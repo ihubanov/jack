@@ -22,7 +22,7 @@ use jack_herdr::registration::{
     Outcome, PaneRegistration, Registrar, StreamAdvert, DEFAULT_REFRESH_SECS, DEFAULT_TTL_MS,
 };
 use jack_herdr::server::Server;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// A live pane advertisement. Dropping it stops nothing already spawned, but removes the socket.
@@ -176,7 +176,7 @@ mod tests {
 
     /// A fake herdr: `pane get` succeeds while `alive` exists; every invocation's full argv is
     /// appended to `calls.log` (one line per call), so the test can count tokens per call.
-    fn fake_herdr(dir: &PathBuf, alive: bool) -> PathBuf {
+    fn fake_herdr(dir: &Path, alive: bool) -> PathBuf {
         let bin = dir.join("herdr");
         let log = dir.join("calls.log");
         let marker = dir.join("alive");
@@ -199,7 +199,7 @@ mod tests {
         bin
     }
 
-    fn calls(dir: &PathBuf) -> Vec<String> {
+    fn calls(dir: &Path) -> Vec<String> {
         std::fs::read_to_string(dir.join("calls.log"))
             .unwrap_or_default()
             .lines()
