@@ -235,8 +235,19 @@ Measured on the same artifact as §2.2, with `SessionStart` as the canary.
 
 Same artifact as §2.2, same launch recipe, scratch `HOME`/`CLAUDE_CONFIG_DIR`, fleet interlock
 held for every launch. Load average 5.02 at the first launch and 5.66 at the last. Six launches;
-cumulative census **17 of 17** (the ceiling rebased from the 11 counted through Batch 1, recorded
-here unrounded).
+cumulative census **17 of 17 dispositioned — 3 fired** (the ceiling rebased from the 11 counted
+through Batch 1, recorded here unrounded). The partition sums to 17:
+
+- **fired — 3:** `InstructionsLoaded`, `PostToolUseFailure`, `WorktreeCreate`
+- **negative, trigger issued — 2:** `PermissionDenied` (both arms), `StopFailure` (`Stop` exit 1)
+- **no trigger surface found — 2:** `Setup`, `WorktreeRemove`
+- **trigger not issuable in `-p` — 2:** `TaskCreated`, `TaskCompleted`
+- **non-coverage, surface named — 6:** `PermissionRequest`, `CwdChanged`, `TeammateIdle`,
+  `PostCompact`, `Elicitation`, `ElicitationResult`
+- **unmeasured at ceiling — 2:** `ConfigChange`, `FileChanged`
+
+3+2+2+2+6+2 = 17. *Dispositioned* is not *measured*: six rows are declared non-coverage and two
+were never exercised.
 
 **Launch census, including the void row.** (1) unknown-key model probe; (2) `Setup` acceptance
 probe; (3) twelve-key acceptance probe; (4) failing-`Stop` probe; (5) `--worktree` probe with a
@@ -250,7 +261,7 @@ path. Every run used the `SessionStart` canary from the same settings file.
 | `WorktreeCreate` | **fired** — reachable in `-p` via `-w/--worktree`; the handler's stdout is the created worktree path | payload below; `hook_started`/`hook_response` `WorktreeCreate` in the stream |
 | `StopFailure` | negative **with the trigger issued**: a `Stop` hook that exited 1 (`outcome: error`) produced no `StopFailure` payload | the stream records `Stop` with `exit_code: 1`, `outcome: error`; no `StopFailure` hook record |
 | `Setup` | key accepted; no payload in a plain `-p` session; no `-p` trigger surface found (`--help` exposes no init-only flag) | canary fired with `Setup` in the block |
-| `WorktreeRemove` | no payload on session exit after a successful `WorktreeCreate`; the worktree was left in place | `git worktree list` after the run; no hook record |
+| `WorktreeRemove` | no payload on session exit after a successful `WorktreeCreate`, and the worktree was left in place; `--help` exposes no removal path in `-p`, so firing on an **actual removal is untested** — a no-trigger-surface row like `Setup`, not a measured negative | `git worktree list` after the run; no hook record |
 
 **Payload — `WorktreeCreate`** (from `-p "…" --worktree probe2`):
 
@@ -441,6 +452,10 @@ For a `Bash` call (`echo hook66-test`):
 
 So the **deny schema is `{"decision":"block","reason":"<text>"}`**, and the `reason` becomes the
 tool_result content the model sees.
+
+`PreToolUse` is not the only control hook in this set: **`WorktreeCreate` is also a control hook**
+(§2.4) — its stdout must be the created worktree path, and empty stdout aborts the launch
+(`WorktreeCreate hook failed: no successful output`).
 
 **PreToolUse stdin payload (observed, confirms §3):**
 ```json
