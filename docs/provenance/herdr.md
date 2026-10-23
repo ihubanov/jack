@@ -44,6 +44,16 @@ variant (`NoPane`, `NoBin`, `Bind`, `Advertise`, `PaneGone`) written to stderr a
 launch — neither variable set means herdr is not in play, and the reference contract on stderr is
 byte-exact.
 
+**The announcement itself is now tested, not just asserted.** The decision was split from the
+environment read (`attach_with(pane, bin, session, sock)`), so the arms are driven without
+`std::env::set_var` (process-global, racy under the parallel harness). The line is produced by
+`announce(&Failure)` and written at ONE `eprint!` site, so "one line" is one call: the test asserts
+the exact byte string including the trailing newline, that it has no embedded newline, for `NoBin`,
+`NoPane`, `PaneGone` and `Bind`; and that pane-without-bin is `Err(NoBin)`, bin-without-pane is
+`Err(NoPane)`, and neither variable is silent. Scope: this witnesses the bytes handed to stderr, not
+an fd capture — in-process stderr cannot be captured without a subprocess, and the single print site
+is what makes the byte string the whole announcement.
+
 **Measured here:** unit tests with a fake herdr — one `pane get` → one `report-metadata` per
 refresh; the single report argv carries 8 `--token` pairs incl. both schemes; the advertised
 `stream_sock` is the socket this session bound; a gone pane yields `PaneGone`, advertises nothing

@@ -63,27 +63,45 @@ impl std::fmt::Display for Failure {
 /// Advertise this pane on launch, if we are inside one.
 ///
 /// Outside herdr — neither variable set — this is a silent `None`: a plain launch must not grow a
-/// stderr line (the reference contract is byte-exact on it). When EITHER variable is present the
-/// failure is named on stderr, because that launch was supposed to advertise.
+/// stderr line, whose byte-exact shape is part of the shipped contract. When EITHER variable is
+/// present the failure is named on stderr, because that launch was supposed to advertise.
 #[must_use]
 pub fn attach(session: &str) -> Option<Advertisement> {
     let pane = env_nonempty("HERDR_PANE_ID");
     let bin = env_nonempty("HERDR_BIN_PATH");
-    if pane.is_none() && bin.is_none() {
-        return None;
-    }
-    let result = match (pane, bin) {
-        (None, _) => Err(Failure::NoPane),
-        (_, None) => Err(Failure::NoBin),
-        (Some(pane), Some(bin)) => launch(pane, PathBuf::from(bin), session, socket_path()),
-    };
-    match result {
-        Ok(ad) => Some(ad),
+    match attach_with(pane, bin, session, socket_path()) {
+        Ok(ad) => ad,
         Err(failure) => {
-            eprintln!("jack: herdr: {failure}; not advertising this pane");
+            // The ONLY write to stderr on this path, so "one line" is one call.
+            eprint!("{}", announce(&failure));
             None
         }
     }
+}
+
+/// The decision, with the environment already read: `Ok(None)` is a plain launch (silent),
+/// `Err` is a launch that meant to advertise and did not (announced).
+///
+/// Split out from [`attach`] so the arms can be driven without mutating the process environment —
+/// `std::env::set_var` is process-global and racy under the parallel test harness.
+fn attach_with(
+    pane: Option<String>,
+    bin: Option<String>,
+    session: &str,
+    sock: PathBuf,
+) -> Result<Option<Advertisement>, Failure> {
+    match (pane, bin) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(Failure::NoPane),
+        (Some(_), None) => Err(Failure::NoBin),
+        (Some(pane), Some(bin)) => launch(pane, PathBuf::from(bin), session, sock).map(Some),
+    }
+}
+
+/// The exact bytes a failed launch writes to stderr — ONE line, always, so a plain launch's
+/// byte-exact stderr is untouched and a degraded one is still greppable.
+fn announce(failure: &Failure) -> String {
+    format!("jack: herdr: {failure}; not advertising this pane\n")
 }
 
 /// The ONE place the launch reads its environment: an absent or empty value is `None`.
@@ -248,6 +266,58 @@ mod tests {
         assert!(
             !sock.exists(),
             "the bound socket is removed when the launch refuses"
+        );
+    }
+
+    /// A failed launch says WHY, in exactly one line — the line is the whole announcement, not a
+    /// substring of it, and it carries no embedded newline that would make it count as two.
+    #[test]
+    fn a_failed_launch_announces_exactly_one_line_naming_the_reason() {
+        assert_eq!(
+            announce(&Failure::NoBin),
+            "jack: herdr: no HERDR_BIN_PATH; not advertising this pane\n"
+        );
+        assert_eq!(
+            announce(&Failure::NoPane),
+            "jack: herdr: no HERDR_PANE_ID; not advertising this pane\n"
+        );
+        for failure in [Failure::NoBin, Failure::PaneGone, Failure::Bind("x".into())] {
+            let line = announce(&failure);
+            assert_eq!(
+                line.lines().count(),
+                1,
+                "one announcement is one line: {line:?}"
+            );
+            assert!(line.ends_with('\n'), "the line is newline-terminated");
+        }
+    }
+
+    /// The two env arms that decide whether ANY line is written: pane without bin is a failure to
+    /// announce (herdr was plausibly in play), neither variable is silence (a plain launch must
+    /// not grow a stderr line). Also pins the precedence when only the bin is set.
+    #[test]
+    fn only_the_pane_var_set_is_announced_and_neither_var_is_silent() {
+        let dir = tmp_dir("stderr");
+        let sock = dir.join("stream.sock");
+        assert_eq!(
+            attach_with(Some("w1:p2H".into()), None, "sess-1", sock.clone()),
+            Err(Failure::NoBin),
+            "a pane with no herdr binary is announced, and names the binary"
+        );
+        assert_eq!(
+            attach_with(None, Some("/bin/true".into()), "sess-1", sock.clone()),
+            Err(Failure::NoPane),
+            "a binary with no pane names the pane"
+        );
+        assert!(
+            attach_with(None, None, "sess-1", sock.clone())
+                .unwrap()
+                .is_none(),
+            "neither variable set: nothing is announced"
+        );
+        assert!(
+            !sock.exists(),
+            "a refused launch binds no socket and leaves nothing behind"
         );
     }
 
