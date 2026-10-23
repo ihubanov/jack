@@ -185,7 +185,8 @@ fn the_four_refused_commands_refuse_by_name() {
 fn the_plugin_surface_refuses_by_name() {
     // #172, surface parity S10. Every `plugin` name EXISTS (so the surface gate counts it present)
     // and REFUSES, naming the operation and what Jack does instead — never accept-and-ignore, never
-    // discovery. `plugins` is the advertised alias. `--plugin-dir` refuses too.
+    // discovery. `plugins` is the advertised alias. `--plugin-dir` refuses too — when given WITHOUT
+    // an `agents` subcommand; the `agents` path consumes it (#158, below).
     for args in [
         vec!["plugin"],
         vec!["plugins"],
@@ -217,6 +218,115 @@ fn the_plugin_surface_refuses_by_name() {
             args.join(" ")
         );
     }
+}
+
+/// #158: write one plugin root — manifest + one `agents/<name>.md` (the spec's E2/E3/E4 shape).
+fn plugin_root(dir: &std::path::Path, plugin: &str, agents: &[(&str, &str)]) {
+    let manifest = dir.join(".claude-plugin");
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::write(
+        manifest.join("plugin.json"),
+        format!("{{\"name\":\"{plugin}\",\"version\":\"0.0.1\"}}"),
+    )
+    .unwrap();
+    let agents_dir = dir.join("agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    for (name, model) in agents {
+        std::fs::write(
+            agents_dir.join(format!("{name}.md")),
+            format!("---\nname: {name}\nmodel: {model}\n---\n"),
+        )
+        .unwrap();
+    }
+}
+
+/// The `<N>` of the roster's leading `<N> active agents` line.
+fn active_count(stdout: &str) -> usize {
+    stdout
+        .lines()
+        .next()
+        .and_then(|line| line.strip_suffix(" active agents"))
+        .expect("roster header")
+        .parse()
+        .expect("count")
+}
+
+#[test]
+fn plugin_dir_agents_lists_the_session_plugin_e2() {
+    // #158, spec §2.1/E2: ONE `--plugin-dir` argument is ONE plugin root; its agent renders as
+    // `<plugin>:<agent>` in a `Plugin agents:` group above the built-ins, and the header count
+    // includes it. Today's starting state was accepted-and-ignored (the `agents` arm returned
+    // before the refusal), so this asserts the roster CHANGE, not merely a non-refusal.
+    let baseline = run(&["agents"]);
+    assert_eq!(baseline.0, Some(0));
+    let base = active_count(&baseline.1);
+
+    let root = scratch("plugroot");
+    plugin_root(&root, "dirplugin", &[("dir-agent", "inherit")]);
+    let dir = root.to_str().unwrap();
+
+    let (code, stdout, err) = run(&["--plugin-dir", dir, "agents"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    assert_eq!(active_count(&stdout), base + 1, "{stdout}");
+    assert!(
+        stdout.contains("\nPlugin agents:\n  dirplugin:dir-agent · inherit\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.find("Plugin agents:").unwrap() < stdout.find("Built-in agents:").unwrap(),
+        "the plugin group prints ABOVE the built-in group: {stdout}"
+    );
+}
+
+#[test]
+fn plugin_dir_is_repeatable_one_root_per_flag_e3() {
+    // #158, spec §2.3/E3: repeatable; each occurrence is one plugin root and both load, in
+    // argument order.
+    let baseline = run(&["agents"]);
+    let base = active_count(&baseline.1);
+
+    let one = scratch("p1");
+    plugin_root(&one, "plugin-one", &[("agent-one", "inherit")]);
+    let two = scratch("p2");
+    plugin_root(&two, "plugin-two", &[("agent-two", "inherit")]);
+
+    let (code, stdout, err) = run(&[
+        "--plugin-dir",
+        one.to_str().unwrap(),
+        "--plugin-dir",
+        two.to_str().unwrap(),
+        "agents",
+    ]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    assert_eq!(active_count(&stdout), base + 2, "{stdout}");
+    let first = stdout.find("plugin-one:agent-one").expect(&stdout);
+    let second = stdout.find("plugin-two:agent-two").expect(&stdout);
+    assert!(first < second, "argument order is roster order: {stdout}");
+}
+
+#[test]
+fn a_parent_of_plugin_roots_loads_nothing_e4() {
+    // #158, spec §2.2/E4: the argument is NOT scanned for plugin roots — a directory CONTAINING
+    // roots loads nothing: baseline roster, exit 0, no error. This is the no-recursion control.
+    let parent = scratch("parent");
+    plugin_root(
+        &parent.join("plugin-one"),
+        "plugin-one",
+        &[("agent-one", "inherit")],
+    );
+    plugin_root(
+        &parent.join("plugin-two"),
+        "plugin-two",
+        &[("agent-two", "inherit")],
+    );
+
+    let (code, stdout, err) = run(&["--plugin-dir", parent.to_str().unwrap(), "agents"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    assert!(!stdout.contains("Plugin agents:"), "{stdout}");
+    assert_eq!(stdout, run(&["agents"]).1, "exactly the baseline roster");
 }
 
 #[test]

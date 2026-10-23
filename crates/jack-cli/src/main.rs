@@ -540,9 +540,9 @@ struct Cli {
     mcp_config: Option<String>,
 
     /// Load plugins from a directory for this session only (#172, surface parity S10).
-    /// Repeatable — one path per occurrence (observed: the flag repeats). Jack loads no plugins, so
-    /// supplying this REFUSES with a named reason (`run`); it is visible here so the surface gate
-    /// counts it present, exactly like the bucket-D refusals.
+    /// Repeatable — one path per occurrence (observed: the flag repeats). Each occurrence is ONE
+    /// plugin root for the `agents` roster (#158); outside an `agents` invocation supplying this
+    /// REFUSES with a named reason (`run`), and it stays visible so the surface gate counts it.
     #[arg(long = "plugin-dir", value_name = "path")]
     plugin_dir: Vec<PathBuf>,
 
@@ -938,7 +938,7 @@ async fn run(cli: Cli) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
-        return dump::agent_roster();
+        return dump::agent_roster(&cli.plugin_dir);
     }
     // #170: Jack's OWN `mcp` command ACTS — dispatch it BEFORE the refusal block, like `agents`.
     #[cfg(feature = "live-transport")]
@@ -950,8 +950,8 @@ async fn run(cli: Cli) -> ExitCode {
     if let Some(TopSubcommand::Plugin { cmd }) = &cli.command {
         return plugin_cmd::run(cmd.as_ref());
     }
-    // #172: `--plugin-dir` is present in the surface and REFUSES when supplied — Jack does not load
-    // plugins from directories. Checked before the turn so it can never be silently ignored.
+    // #172/#158: outside `agents`, `--plugin-dir` still REFUSES — the `agents` arm above consumes
+    // the roots; here the flag would otherwise be silently ignored before the turn runs.
     if !cli.plugin_dir.is_empty() {
         return plugin_cmd::plugin_dir_refused();
     }

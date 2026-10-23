@@ -103,7 +103,7 @@ records what the help text states about each flag.
 | `--no-session-persistence` | — | Disable session persistence (only with `--print`) | implemented | `main.rs:605` |
 | `--output-format` | `<format>` | `text` (default), `json`, or `stream-json` (only with `--print`); choices enforced | implemented | `main.rs:238`; choice check `main.rs:970` |
 | `--permission-mode` | `<mode>` | choices: `acceptEdits`, `bypassPermissions`, `default`, `dontAsk`, `plan` | implemented | `main.rs:573`; choice check `main.rs:994` |
-| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `main.rs:539` (`plugin_dir` field), `plugin_cmd.rs::plugin_dir_refused`; implementation tracked in milestone 10 Plugins (#158–#161) |
+| `--plugin-dir` | `<path>` | Load plugins from a directory for this session only (repeatable); default `[]` | implemented | each occurrence is ONE plugin root (`main.rs:547` `plugin_dir` field, repeatable); the `agents` arm consumes the roots (`main.rs:941` → `dump.rs:761` `agent_roster` → `plugin_cmd.rs::plugin_agents`) and the roster gains a `Plugin agents:` group (#158, slice E2–E4: no recursion, names never shadow). Outside an `agents` invocation the flag still REFUSES BY NAME (`main.rs:955`, `plugin_cmd.rs::plugin_dir_refused`); the `plugin` *subcommand* leaves are unchanged and stay `surface-only-pending` |
 | `-p`, `--print` | — | Print response and exit. Workspace trust dialog skipped in this mode | implemented | `main.rs:234` |
 | `--replay-user-messages` | — | Re-emit user messages from stdin (with `--input-format=stream-json` + `--output-format=stream-json`) | implemented | `main.rs:247` |
 | `-r`, `--resume` | `[value]` | Resume by session ID, or open picker | implemented | `main.rs:593` |
@@ -131,12 +131,13 @@ records what the help text states about each flag.
 - **`gap`** — the observed CLI has the flag, no parser field exists anywhere under `crates/`, and it is
   declared item-by-item in `conformance/surface-gaps.txt` as `core-planned` (tracked under #155).
   A flag that were neither in the parser nor declared would still be a `gap`; none is.
-- **`surface-only-pending`** — the flag is present in the parser and its `--help` renders, but no
-  runtime behaviour behind it is established; the row's Grounding cell says **how** it responds.
-  `--plugin-dir` **refuses by name**; a surface that parses a request and then ignores it is
-  **accepted-and-ignored** — the same token, because it makes one claim about the *declaration*,
-  not about the response. It asserts **no** ruling, unlike `dropped-with-ruling`; the tracking
-  milestone and issues are cited per row (here milestone 10 Plugins, #158–#161).
+- **`surface-only-pending`** — a surface is present in the parser and its `--help` renders, but no
+  runtime behaviour behind it is established; the row's Grounding cell says **how** it responds —
+  **refuses by name**, or **accepted-and-ignored** — the same token, because it makes one claim
+  about the *declaration*, not about the response. It asserts **no** ruling, unlike
+  `dropped-with-ruling`; the tracking milestone and issues are cited per row (milestone 10 Plugins,
+  #158–#161). No flag row carries it at this revision: `--plugin-dir` moved to `implemented` when
+  the `agents` load path landed (#158); §4's `plugin`/`plugins` row still does.
 - This page records no `dropped-with-ruling` **flag** row: the two reference flags Jack dropped by
   ruling (`--dangerously-skip-permissions` / `--allow-dangerously-skip-permissions`) were *replaced*
   in the surface by `--no-guardrails` / `--allow-no-guardrails` (§3 note above), so the ruling is

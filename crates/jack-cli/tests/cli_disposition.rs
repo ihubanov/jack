@@ -29,8 +29,9 @@ const FIXTURE: &str = include_str!("../../../conformance/fixtures/core/cli-help.
 const SPEC: &str = include_str!("../../../docs/spec/core/cli-surface.md");
 
 /// The accepted disposition values (H-05S, extended 2026-10-22 by #172). All four are in use on
-/// the page: `implemented` and `gap` on the ordinary rows, `dropped-with-ruling` on the `auth` and
-/// #155 bucket-D rows, `surface-only-pending` on `--plugin-dir` and `plugin`/`plugins`.
+/// the page: `implemented` and `gap` on the ordinary rows (plus `--plugin-dir`, which #158 moved
+/// there when the `agents` load path landed), `dropped-with-ruling` on the `auth` and #155
+/// bucket-D rows, `surface-only-pending` on `plugin`/`plugins`.
 ///
 /// `surface-only-pending` is the token for a surface present in the parser whose `--help` renders
 /// but whose runtime behaviour is not established; the row's Grounding cell says **how** it
