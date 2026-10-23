@@ -1115,12 +1115,14 @@ tui-parity:
 # Release-surface inputs — the packaging job, the SAGE node it bundles, and the crates. Shared by
 # `sage-node`, `build` and `sage-bundle` so their `needs` DAG never has a SKIPPED dependency. It
 # also carries the paths of the gates that CONSUME the shipped artifact — `kanban-e2e/`,
-# `ops/sage-url-ownership-gate.sh` and `ops/plugin-confinement-gate.sh` — so editing one of those
+# `ops/sage-url-ownership-gate.sh`, `ops/plugin-confinement-gate.sh` and
+# `ops/plugin-payload-kinds-gate.sh` — so editing one of those
 # gates runs the job that executes it
 # (one anchor, never a copied `changes:` list; ci-needs-coherence enforces the subset).
 #
 # DRAFT MRs SKIP this whole anchor — `sage-node`, `build`, `sage-bundle`, `install-smoke`, the five
-# `.artifact-gate` consumers, `kanban-e2e`, `sage-url-ownership` and `plugin-confinement` — UNLESS the MR carries the
+# `.artifact-gate` consumers, `kanban-e2e`, `sage-url-ownership`, `plugin-confinement` and
+# `plugin-payload-kinds` — UNLESS the MR carries the
 # `run-build` label. A draft is not a merge candidate: the musl `build` is the heaviest job (~9 min)
 # and the artifact it ships does not need to exist yet, so the whole build stage is capacity the
 # fleet can spend elsewhere. Draft is detected with `CI_MERGE_REQUEST_DRAFT` (GitLab >= 17.10; this
@@ -1143,7 +1145,9 @@ tui-parity:
 #     and kanban-e2e above, and ci-freshness, which #257 adds);
 #   * the data those gates MEASURE: conformance/surface-gaps.txt and the whole
 #     conformance/fixtures/{core,provider}/ trees (surface-coverage reads the captured help blocks,
-#     openai-adapter reads the provider SSE fixtures). vendor-voice is NOT among the readers that
+#     openai-adapter reads the provider SSE fixtures; plugin-payload-kinds parses the E9–E13
+#     expectations out of conformance/fixtures/plugins/plugin-payload-kinds.txt, so editing that
+#     fixture must re-run the gate that consumes it). vendor-voice is NOT among the readers that
 #     justify these paths, and the earlier wording saying it "scans fixtures/ as its subject" was
 #     wrong: its tree pass (`scan_direction_b_static`) only proves the load-bearing strings are
 #     PRESENT, and it never flags a vendor word in a tree.
@@ -1157,7 +1161,7 @@ tui-parity:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/plugin-payload-kinds-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*", "conformance/fixtures/plugins/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -1675,6 +1679,46 @@ plugin-confinement:
     - export JACK_BIN=/tmp/jack-plugin-conf/bin/jack
     - bash ops/plugin-confinement-gate.sh --self-test
     - bash ops/plugin-confinement-gate.sh
+
+# --- #282 PLUGIN-PAYLOAD-KINDS gate. Ask 2 of #282: one Jack slice per payload kind must be
+# FAILING-THEN-PASSING on the fixture the reference observations produced. The fixture
+# (`conformance/fixtures/plugins/plugin-payload-kinds.txt`, E9–E13) is the expectation source —
+# this gate PARSES `Total plugin … loaded: N`, `Skill prompt: showing "<ns>"` and the hook
+# registration/header lines from it instead of carrying a hand-copied table, so a fixture edit
+# moves the gate with it (and it is in `.release-inputs` for exactly that reason). Jack's stdout
+# is never asserted against the reference prose; the subject is the four accounting surfaces that
+# take `--plugin-dir` (`--dump-skills`, `--dump-commands`, `--dump-output-styles`, `--dump-hooks`),
+# and every per-kind section also asserts the OTHER three counters stay at zero — the "loads
+# everything" bug the independence assertion exists for. No `-p`, no model, no judge: dumps only.
+#
+# `--self-test` runs FIRST and is negative-controlled (plan §6.4.1: a gate only seen to pass is a
+# claim): a root carrying all four payload kinds must RED the independence assertions, an inverted
+# expectation must RED, a no-`--plugin-dir` run must be byte-identical to the layer-only form, and
+# a manifest-less root must contribute nothing.
+#
+# `rules: *release-inputs` is `build`'s OWN scope shared by reference (the #204 lesson — never a
+# copied `changes:` list); the anchor carries this gate's script AND its fixture tree, so editing
+# either runs this job (ci-needs-coherence enforces the subset). NOT interruptible
+# (artifact-chain evidence, #156/#154): a cancelled gate is indistinguishable from an absent one.
+plugin-payload-kinds:
+  image: rust:1-bookworm
+  stage: build
+  needs: [build]
+  rules: *release-inputs
+  interruptible: false
+  cache: { key: "plugin-payload-kinds", paths: [] }
+  script:
+    # The gate's expectation parser is python3; this image ships it — assert, do not install.
+    - python3 --version
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz 2>/dev/null | head -1)
+    - 'echo "plugin-payload-kinds artifact ${ART:-<none>}"'
+    - 'test -f "$ART" || { echo "UNMEASURED: no dist/jack-*-linux-x64.tar.gz — build produced no artifact"; exit 1; }'
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    # No toolchain on PATH (env -i): the subject is the shipped installer and the installed binary.
+    - env -i PATH=/usr/bin:/bin HOME=/tmp "$D/install.sh" --prefix /tmp/jack-plugin-payload-kinds
+    - export JACK_BIN=/tmp/jack-plugin-payload-kinds/bin/jack
+    - bash ops/plugin-payload-kinds-gate.sh --self-test
+    - bash ops/plugin-payload-kinds-gate.sh
 
 # #198 — the M8 clean-container evidence is GENERATED, not hand-maintained. Five of its seven values
 # are derivable from the pipeline that BUILT the artifact (gate_sha, artifact, artifact_sha256,
