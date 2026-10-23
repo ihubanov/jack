@@ -453,6 +453,22 @@ pub trait Transport: Send + Sync {
     ///
     /// [`ProviderError::Transport`] on any connection/HTTP failure.
     fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError>;
+
+    /// Like [`Self::send`], tagging the debug log with the model call's attempt number (#292).
+    ///
+    /// The default forwards to [`Self::send`] unchanged, so an offline or custom transport needs no
+    /// change; the live transport overrides it to log `status=<code> attempt=<n>`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send`].
+    fn send_with_attempt(
+        &self,
+        request: &WireRequest,
+        _attempt: u32,
+    ) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+        self.send(request)
+    }
 }
 
 /// A [`Transport`] that replays a fixed response body — no network, no socket.
@@ -523,6 +539,18 @@ impl Provider for AnthropicWire {
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        self.start(request, None)
+    }
+
+    fn stream_attempt(&self, request: Request, attempt: u32) -> Result<EventStream, ProviderError> {
+        self.start(request, Some(attempt))
+    }
+}
+
+impl AnthropicWire {
+    /// Encode and send one turn; when `attempt` is set, the transport tags the debug status line
+    /// with it (#292).
+    fn start(&self, request: Request, attempt: Option<u32>) -> Result<EventStream, ProviderError> {
         // The client-level egress guard on the model/inference path (#102): refuse the denylist
         // with the observed sentence, tagged for the inference call site, before encoding or
         // sending anything. An allowed host falls through to the transport (fetch-otherwise).
@@ -531,7 +559,10 @@ impl Provider for AnthropicWire {
         // requested knob (#206's judge path is OpenAI-only), refuse by name.
         refuse_unmappable(&request)?;
         let wire = encode_request(&self.base_url, &request);
-        let body = self.transport.send(&wire)?;
+        let body = match attempt {
+            Some(attempt) => self.transport.send_with_attempt(&wire, attempt)?,
+            None => self.transport.send(&wire)?,
+        };
         Ok(Box::pin(SseStream::new(body)))
     }
 }

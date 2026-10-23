@@ -54,12 +54,38 @@ pub fn sink(debug: Option<&str>, debug_file: Option<&Path>, config_home: &Path) 
 /// default sink under the config home.
 pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(
-        file,
-        "{} [DEBUG] {}",
-        jack_core::session::now_rfc3339_millis(),
-        message
+    // One `write_all` per line: the provider's request thread and the agent loop log concurrently,
+    // and an `O_APPEND` write of a complete line cannot interleave with another. (`write!` would
+    // issue several writes — timestamp, marker, message — and two threads could weave them.)
+    file.write_all(
+        format!(
+            "{} [DEBUG] {}\n",
+            jack_core::session::now_rfc3339_millis(),
+            message
+        )
+        .as_bytes(),
     )
+}
+
+/// The `--debug` file sink (#292): installed process-wide at startup ([`jack_provider::debug`]),
+/// so the provider transport and the agent loop write their lines to the same file the startup
+/// line names.
+///
+/// A write failure is dropped: debug output must never fail a turn.
+pub struct FileSink(PathBuf);
+
+impl FileSink {
+    /// A sink appending to `path`.
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl jack_provider::debug::DebugSink for FileSink {
+    fn log(&self, message: &str) {
+        let _ = line(&self.0, message);
+    }
 }
 
 #[cfg(test)]
