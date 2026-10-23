@@ -709,10 +709,11 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: Option<AuthRefused>,
     },
-    /// Jack's OWN hidden command (#218): control Jack's SAGE node — the daemon Jack starts on first
-    /// attach and stops when the LAST attacher detaches. This is the one variant that ACTS rather
-    /// than refuses — the enum carries both kinds. `sage stop` is the explicit escape hatch. Hidden
-    /// because it is an internal control surface, not part of Jack's user-facing CLI.
+    // Jack's OWN hidden command (#218): control Jack's SAGE node — the daemon Jack starts on first
+    // attach and stops when the LAST attacher detaches. This is the one variant that ACTS rather
+    // than refuses — the enum carries both kinds. `sage stop` is the explicit escape hatch. Hidden
+    // because it is an internal control surface, not part of Jack's user-facing CLI.
+    /// Control Jack's SAGE node
     #[command(hide = true)]
     Sage {
         #[command(subcommand)]
@@ -772,15 +773,17 @@ enum TopSubcommand {
 // Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
 #[derive(Debug, Subcommand)]
 enum SageCommand {
-    /// Stop Jack's SAGE node for this config home: signal the pid its sentinel records and remove
-    /// the sentinel. The EXPLICIT escape hatch (#218 item 2), and the thing docs can point at — safe
-    /// after a SIGKILLed Jack, whose stale claim ages out rather than pinning the node forever.
-    /// Argument-less: Jack runs ONE node per config home, so there is no session to select.
+    // Stop Jack's SAGE node for this config home: signal the pid its sentinel records and remove
+    // the sentinel. The EXPLICIT escape hatch (#218 item 2), and the thing docs can point at — safe
+    // after a SIGKILLed Jack, whose stale claim ages out rather than pinning the node forever.
+    // Argument-less: Jack runs ONE node per config home, so there is no session to select.
+    /// Stop Jack's SAGE node for this config home
     Stop,
-    /// Empty the brain under Jack's data root and stop its node: a board read after the wipe
-    /// returns nothing where it previously returned rows. Destructive and irreversible, so it
-    /// requires `--yes`; without it the command refuses and changes nothing. Keeps `bin/` (the
-    /// bundled node) and `agent.key` (the user's one signing key, #238).
+    // Empty the brain under Jack's data root and stop its node: a board read after the wipe
+    // returns nothing where it previously returned rows. Destructive and irreversible, so it
+    // requires `--yes`; without it the command refuses and changes nothing. Keeps `bin/` (the
+    // bundled node) and `agent.key` (the user's one signing key, #238).
+    /// Empty the SAGE brain and stop the node (destructive; needs `--yes`)
     Wipe {
         /// Confirm the destructive wipe. Without it nothing is stopped and nothing is removed.
         #[arg(long)]
