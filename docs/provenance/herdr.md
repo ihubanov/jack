@@ -36,10 +36,19 @@ session plan resolves):
 **Never fatal.** Absent env, an unbindable socket, or a refused envelope leaves the session
 running exactly as it would outside herdr. The socket is removed when the handle drops.
 
+**A refused advertisement is named, not silent.** `launch` used to collapse bind refusal, herdr
+refusal and pane-gone into `None`, which made a launch that was *supposed* to advertise
+indistinguishable in the artifact record from one that quietly succeeded. Each is now a `Failure`
+variant (`NoPane`, `NoBin`, `Bind`, `Advertise`, `PaneGone`) written to stderr as one line,
+`jack: herdr: <why>; not advertising this pane`. The silent path is preserved exactly for a plain
+launch — neither variable set means herdr is not in play, and the reference contract on stderr is
+byte-exact.
+
 **Measured here:** unit tests with a fake herdr — one `pane get` → one `report-metadata` per
 refresh; the single report argv carries 8 `--token` pairs incl. both schemes; the advertised
-`stream_sock` is the socket this session bound; a gone pane advertises nothing and removes the
-socket; dropping the handle removes it.
+`stream_sock` is the socket this session bound; a gone pane yields `PaneGone`, advertises nothing
+and removes the socket; a socket path already in use yields `Bind`, refuses **before** herdr is
+executed, and leaves the pre-existing file untouched; dropping the handle removes the socket.
 
 **NOT measured (this cut):** the round-trip witness against **real herdr 0.8.2** — one `pane get`
 showing scheme-B keys AND `stream_proto`/`stream_sock`/`stream_fmt` in the SAME token object, on a
