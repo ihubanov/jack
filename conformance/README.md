@@ -133,6 +133,31 @@ A built-in tool is gated by invoking it through the binary's single-tool surface
 * This is Jack's **own test surface** (not reference behavior); the expectations come from
   `docs/spec/tools/*.md` + `fixtures/tools/*.json`.
 
+**A mutating case declares a `workspace`** (`invoke-write-new.meta.json` is the example). Without
+it a success-path `Write`/`Edit` would write into whatever tree the runner was invoked from: the
+case would pass once and then fail on the next run, and it would dirty a developer's checkout.
+The tree is materialized in a `mkdtemp`, `$WORKSPACE` in `invoke.input` resolves to it, the binary
+runs with that directory as cwd, and the runner deletes it afterwards.
+
+```json
+"workspace": { "files": { "seed.txt": "seed\n" } },
+"invoke": { "tool": "Write", "input": { "file_path": "$WORKSPACE/notes.md", "content": "hello" } },
+"expect": { "content": { "compare": "exact",
+                          "value": "File created successfully at: <WORKSPACE>/notes.md",
+                          "normalise": ["workspace"] } }
+```
+
+* `workspace.files` maps a **relative** path to its content (a string, or a JSON value that is
+  serialized). Directories are created as needed; the tree starts empty otherwise.
+* `$WORKSPACE` is substituted only in `invoke.input`, and only for a case that declares a
+  `workspace` — the runner rejects the token otherwise, so a typo cannot silently compare against
+  a literal `$WORKSPACE`. A relative `file_path` also resolves **inside** the workspace.
+* The `workspace` normaliser maps the scratch root to `<WORKSPACE>` on **both** sides of a
+  comparison (including `json_subset`), so an expectation can name the path without pinning a
+  machine-specific temp directory. Like every normaliser, a fixture must list it explicitly.
+* A tool that needs **no** file system state should not declare one; keeping the tree minimal is
+  what makes the case's cwd-dependence visible.
+
 ## Active vs pending — the honesty rule
 
 Reference-side captures cannot replay against Jack until Jack reproduces the behaviour, so

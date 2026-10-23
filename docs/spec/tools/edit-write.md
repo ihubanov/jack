@@ -119,3 +119,25 @@ Same gate as §1 (`<tool_use_error>File has not been read yet…</tool_use_error
 - **`structuredPatch`** exact `lines` for multi-hunk edits.
 - **`originalFile`** on large files (truncation).
 - **Edit/Write** concurrency (two writers), and idempotence.
+
+---
+
+## 6. What the conformance suite executes
+
+| Spec row | Fixture | Status |
+|---|---|---|
+| §1 read-before-write gate | `tools/invoke-write-unread.meta.json` | **active** |
+| §1 read-before-edit gate | `tools/invoke-edit-notread.meta.json` | **active** |
+| §2.2 `old_string` absent | (payload only — `tools/edit-write.json`) | not activated |
+| §2.3 non-unique | (payload only) | not activated |
+| §2.1 Edit success | `tools/invoke-edit-success.meta.json` | **pending** — see below |
+| §3.1 Write new file | `tools/invoke-write-new.meta.json` | **active** (workspace-isolated) |
+| §3.2 Write existing+read | (payload only) | not activated |
+
+**The Edit-success path is unreachable through the single-tool surface, measured not assumed.**
+`jack --invoke-tool` builds a fresh tool set per process (`crates/jack-cli/src/main.rs:1622`), so
+the shared read-ledger is empty and `Edit` always takes the §1 refusal — invoking it on a file
+that exists and was never read returns `<tool_use_error>File has not been read yet…</tool_use_error>`,
+never the §2.1 success string. Activating that row needs a turn-level driver that performs
+`Read → Edit` in one process (or a seam that seeds the ledger); the reference bytes are already
+captured in `tools/edit-write.json` (`edit.success`).

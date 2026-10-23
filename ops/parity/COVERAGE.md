@@ -4,6 +4,13 @@
 `active` / `pending` word is copied from the manifest's own `status`, never inferred.
 **Scope:** map only. No harness code, no gate work, no `tasks.txt` edits.
 
+**Update 2026-10-23 (at `447ab728`)** — T02/T10 row 6: the **Write-new success** half is now an
+active manifest (`fixtures/tools/invoke-write-new.meta.json`) and the runner gained the
+`workspace` seam that made it honest (a mutating case runs in a disposable tree). The **Edit
+success** half is declared `pending` with a measured reason: `--invoke-tool` builds a fresh tool
+set per process, so the read-ledger is empty and Edit can never reach its success branch. Rows
+below are otherwise the `3de7b553` measurement.
+
 **Method.** Read `ops/parity/tasks.txt` (ten capability tasks); every
 `conformance/fixtures/**/*.meta.json` — the conformance runner's only unit of execution (67
 manifests at this sha: 50 active, 17 pending; 30 `source: reference`, 37 `jack-internal`); the
@@ -28,7 +35,7 @@ are concentrated at the capability layer, with a few real holes one layer down.
 | # | behaviour compared | deterministic golden beneath it | cover |
 |---|---|---|---|
 | T01 | list every file, one-line description each | `fixtures/tools/invoke-glob-nomatch.meta.json` (active) — Glob's no-match contract (`No files found`, `numFiles:0`). A *matching* Glob capture exists as payload `fixtures/tools/read-glob.json` but has no manifest. | no-match only |
-| T02 | find a sign bug in `calc.py` and fix it | `fixtures/tools/invoke-edit-notread.meta.json` (active) — Edit refuses until Read. `fixtures/tools/edit-write.json` holds the `old_string`-absent and non-unique refusals as payload evidence, not a manifest. No success-path Edit manifest. | refusal paths only |
+| T02 | find a sign bug in `calc.py` and fix it | `fixtures/tools/invoke-edit-notread.meta.json` (active) — Edit refuses until Read. `fixtures/tools/edit-write.json` holds the `old_string`-absent and non-unique refusals as payload evidence, not a manifest. `fixtures/tools/invoke-edit-success.meta.json` (**pending**, 2026-10-23) declares the success bytes; the single-tool surface cannot seed the read-ledger (`main.rs:1622`), so it is not executable yet. | refusal paths only |
 | T03 | run the test suite, report pass vs fail | `fixtures/tools/invoke-bash.meta.json`, `invoke-bash-nonzero.meta.json` (both active); end-to-end turn shape `fixtures/e2e/m1-bash-turn.json`, asserted by `crates/jack-cli/tests/m1_gate.rs` (not a manifest). | tool contract yes; capability no |
 | T04 | search TODO comments, list `file:line` | `fixtures/tools/invoke-grep-content.meta.json`, `invoke-grep-count.meta.json`, `invoke-grep-files.meta.json` (all active). | substantial |
 | T05 | name the skills and agents available | `fixtures/skills/dump-skills.meta.json` (active), `bundled-skills-registered.meta.json` (active), `bundled-{board,peers,team}.meta.json` (active — each bundled body reaches the system prompt). Pending: `fixtures/agents/tools-agents.meta.json`, `fixtures/agents/177-bundled-command-behaviour.meta.json`. | Jack side yes; reference side pending |
@@ -36,7 +43,7 @@ are concentrated at the capability layer, with a few real holes one layer down.
 | T07 | remember a fact, then recall it | `fixtures/tools/invoke-remember-fact.meta.json` (active) — the turn-scoped, verification-gated staging result; payload `fixtures/beast/remember-fact.json`. Recall wire captures `fixtures/beast/sage-recall-wire.json`, `sage-recall-envelope.json` are payload evidence with no manifest. | write pinned; read-back absent |
 | T08 | add a task to the board, then show the board | strongest seam of the ten: gate `conformance/gates/kanban-e2e/` (a real board read through Jack's own SAGE node; CI job `kanban-e2e`), `conformance/gates/kanban-node/`, `conformance/gates/task-board/` (SAGE-wins direction; CI job `task-board-gate`), plus prompt golden `fixtures/skills/bundled-board.meta.json`. Four SAGE-setup manifests `fixtures/sage/sage-setup-*.meta.json` are pending. | gate-level yes; no model-driven case |
 | T09 | report the model and endpoint in use | `fixtures/config/invoke-layer-precedence.meta.json` (manifest name `config-layer-precedence`, active) — `--dump-config model` exact `LOCAL\n`; config-home/env captures under `fixtures/config/` are evidence; `fixtures/provider/request-wire.json` and `fixtures/provider/openai/*` are replayed by `crates/jack-core/tests/provider_wire_turn.rs` and the `openai-adapter-gate` job. | config yes; self-report absent |
-| T10 | create `NOTES.md` with an exact line | `fixtures/tools/invoke-write-unread.meta.json` (active) — Write refuses an unread existing file; `edit-write.json` records that a Write to a NEW file needs no prior read. No manifest pins the bytes a successful Write leaves. | gating only |
+| T10 | create `NOTES.md` with an exact line | `fixtures/tools/invoke-write-unread.meta.json` (active) — Write refuses an unread existing file; `fixtures/tools/invoke-write-new.meta.json` (active, 2026-10-23) pins the bytes a new-file Write leaves — content `File created successfully at: <path>` + `toolUseResult` `{type:"create",originalFile:null,structuredPatch:[]}` — by running in a disposable `workspace` tree. Write-to-existing-after-read is still payload-only (`edit-write.json`). | gating + new-file success |
 
 ## B. Behaviours worth comparing that the ten tasks do not touch
 
@@ -77,7 +84,13 @@ Ordered by how much of the comparator each one would have to invent.
    `fixtures/tui/199-tool-result-truncation.meta.json`, but nothing executes that declaration: no
    runner driver produces the next-request `tool_result` observable, and `ops/parity` has no CI
    job at this sha. Consumer gap: #192 open item 1.
-6. **Successful Edit/Write bytes (T02, T10)** — only refusal/gating paths have manifests.
+6. ~~**Successful Edit/Write bytes (T02, T10)**~~ — **half closed 2026-10-23**: the Write-new
+   success path is now active (`invoke-write-new`, workspace-isolated). Edit-success remains
+   declared **pending**, not absent: `jack --invoke-tool` (`crates/jack-cli/src/main.rs:1622`)
+   builds a fresh tool set per process, so the shared read-ledger is empty and Edit always takes
+   the read-before-edit refusal — the success branch is unreachable until a turn-level driver
+   performs `Read → Edit` in one process. Write-to-existing-after-read is likewise still
+   payload-only.
 7. **Positive Glob listing (T01)** — only the no-match contract is executed.
 8. **MCP bridging, SAGE onboarding, stream-json** — pending manifests, one of them behind a
    `socket` kind the runner has no driver for.
