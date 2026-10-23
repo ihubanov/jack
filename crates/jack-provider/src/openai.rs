@@ -750,7 +750,8 @@ mod tests {
         // #297: the same status-less page can arrive on the OpenAI wire. The decoder reads a
         // non-`data:` first line as a single JSON body; parsing an HTML page fails, and the error
         // now carries the shared marker plus a bounded preview so `jack-core` can classify it.
-        let page = "<!DOCTYPE html>\n<html><head><title>502 Bad Gateway</title></head></html>";
+        // A body FRAGMENT, not a copied vendor page — `looks_like_html` only needs a tag opener.
+        let page = "<title>502 Bad Gateway</title>";
         let err = OpenAiDecoder::new(Cursor::new(page.as_bytes()))
             .find_map(|frame| frame.err())
             .expect("the page is surfaced, not read as an empty turn");

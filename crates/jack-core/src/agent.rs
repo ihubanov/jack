@@ -2279,9 +2279,13 @@ mod tests {
 
     /// #297: the error the SHIPPED Messages decoder raises for a status-less HTML error page —
     /// the exact shape a `200`-then-HTML gateway swap produces.
+    ///
+    /// A body FRAGMENT, not a copied vendor page: the decoder's only HTML signal is a line that
+    /// opens a tag (`crate::looks_like_html`), and the classifier reads the canonical status
+    /// phrase. Reproducing the vendor's markup byte-for-byte would add nothing this test asserts
+    /// and would embed third-party material in the published tree.
     fn gateway_page_error() -> ProviderError {
-        let page = "<!DOCTYPE html>\n<html><head><title>504 Gateway Time-out</title></head>\n\
-                    <body><h1>504 Gateway Time-out</h1><hr>nginx</body></html>";
+        let page = "<title>504 Gateway Time-out</title>\n<h1>504 Gateway Time-out</h1>";
         jack_provider::SseDecoder::new(std::io::Cursor::new(page.as_bytes()))
             .find_map(|frame| frame.err())
             .expect("the decoder surfaces the status-less page")
@@ -2945,7 +2949,7 @@ mod tests {
         // #297: canonical status LINES only. A bare number, or a number in ordinary prose, is
         // never enough — an over-broad match is the regression this issue exists to prevent.
         assert_eq!(
-            gateway_page_status("<!DOCTYPE html><title>504 Gateway Time-out</title>"),
+            gateway_page_status("<title>504 Gateway Time-out</title>"),
             Some("504")
         );
         assert_eq!(
