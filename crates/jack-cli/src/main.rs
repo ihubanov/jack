@@ -79,6 +79,10 @@ mod plugin_cmd;
 // merged scheme-A/scheme-B tokens. UNCONDITIONAL — jack-herdr is dep-light (serde only), so the
 // default rustc-1.87 build stays green.
 mod herdr_cmd;
+// #178: the LAUNCH half — a session inside a herdr pane binds its producer and advertises itself
+// instead of waiting for a wrapper to run `herdr register`. UNCONDITIONAL for the same reason as
+// `herdr_cmd`: jack-herdr is dep-light, so the default rustc-1.87 build stays green.
+mod herdr_launch;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
@@ -1338,6 +1342,13 @@ async fn run(cli: Cli) -> ExitCode {
     };
     #[cfg(feature = "live-transport")]
     let _ = trust;
+
+    // #178, site 1 of 6 — the LAUNCH path. Inside a herdr pane, a session binds its own producer
+    // socket and advertises both token schemes with one `pane report-metadata`, refreshing before
+    // the TTL; each refresh re-checks the pane first. A no-op (returns `None`) outside a herdr
+    // pane, and never a reason to refuse a launch. The handle lives until `run` returns, which is
+    // what removes the socket.
+    let _herdr = herdr_launch::attach(&plan.id);
 
     // A held session (#96): `--input-format stream-json` reads newline-delimited user turns from
     // stdin and stays alive across them, emitting stream-json events on stdout. No positional
