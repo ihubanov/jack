@@ -120,6 +120,12 @@ records what the help text states about each flag.
 
 **Observation for the whole table:** `--help` stdout. Fixture `cli-help.txt`.
 
+**Jack-tree anchor (both §3 and §4).** Every `main.rs:NNN`, `dump.rs:NNN` and `plugin_cmd.rs:NNN`
+cite on this page is a line number in `main` at **`7480d43b`** (paths under `crates/jack-cli/src/`).
+Re-verify by reading the cited line's *content*, never by trusting the number: one insertion above
+a cite shifts every cite below it, and a uniform offset across a whole column means one stale
+epoch, not many separate errors.
+
 **Disposition column (H-05S).** Every cell is **grounded**, never assigned by judgement:
 
 - `main.rs:NNN` cites the `#[arg(...)]` attribute that defines the flag in Jack's parser
@@ -236,14 +242,14 @@ the exit-1 rejection, and emits `output_config.effort`; its resolved value is ob
 
 | Command | Purpose | Disposition | Grounding |
 |---|---|---|---|
-| `agents [options]` | List configured agents | implemented | `TopSubcommand::Agents` — `main.rs:715`, dispatched at `main.rs:878`; roster `dump.rs:761` `agent_roster()` (#169) — User/Plugin/Built-in groups |
-| `auth` | Manage authentication (`login`, `logout`, `status`, `help`) | dropped-with-ruling | operator ruling 2026-10-14 (`docs/surface-plan.md` §RULING); refused by name — variant `main.rs:688`, reason `main.rs:817` |
-| `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:679`, reason `main.rs:811` |
-| `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:675`, reason `main.rs:805` |
-| `mcp` | Configure and manage MCP servers (`add`, …) | implemented | `TopSubcommand::Mcp` — `main.rs:706`, dispatched at `main.rs:958` to `mcp_cmd.rs` (`list`/`add` act; `remove`/`add-json`/`serve` accepted-and-ignored). The variant is `#[cfg(feature = "live-transport")]` and `default = []` (`crates/jack-cli/Cargo.toml`), so the default rustc-1.87 build has no `mcp`; the release artifact this gate reads is built with it. One `mcp` leaf stays declared: `subcommand\|mcp/add-from-claude-desktop` and its level-3 twin in `conformance/surface-gaps.txt` — architect-ruled permanent DECLARED-MISSING (#170) |
-| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `TopSubcommand::Plugin` (`main.rs:736`, visible, `visible_alias = "plugins"`), dispatched at `main.rs:963`; refusal `plugin_cmd.rs:194` `run` → `refusal` (`:122`); implementation tracked in milestone 10 Plugins (#158–#161) |
-| `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:681`, reason `main.rs:814` |
-| `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:677`, reason `main.rs:808` |
+| `agents [options]` | List configured agents | implemented | `TopSubcommand::Agents` — `main.rs:727`, dispatched at `main.rs:890`; roster `dump.rs:846` `agent_roster()` (#169) — User/Plugin/Built-in groups |
+| `auth` | Manage authentication (`login`, `logout`, `status`, `help`) | dropped-with-ruling | operator ruling 2026-10-14 (`docs/surface-plan.md` §RULING); refused by name — variant `main.rs:700`, reason `main.rs:829` |
+| `doctor` | Check the health of the auto-updater | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:691`, reason `main.rs:823` |
+| `install [options] [target]` | Install native build (`stable`, `latest`, or specific version) | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:687`, reason `main.rs:817` |
+| `mcp` | Configure and manage MCP servers (`add`, …) | implemented | `TopSubcommand::Mcp` — `main.rs:718`, dispatched at `main.rs:975` to `mcp_cmd.rs` (`list`/`add` act; `remove`/`add-json`/`serve` accepted-and-ignored). The variant is `#[cfg(feature = "live-transport")]` and `default = []` (`crates/jack-cli/Cargo.toml`), so the default rustc-1.87 build has no `mcp`; the release artifact this gate reads is built with it. One `mcp` leaf stays declared: `subcommand\|mcp/add-from-claude-desktop` and its level-3 twin in `conformance/surface-gaps.txt` — architect-ruled permanent DECLARED-MISSING (#170) |
+| `plugin` \| `plugins` | Manage plugins (`install`/`i`, `enable`, `disable`, …) | surface-only-pending | present, REFUSES BY NAME (#172, routed scope: presence not discovery) — `TopSubcommand::Plugin` (`main.rs:748`, visible, `visible_alias = "plugins"`), dispatched at `main.rs:980`; refusal `plugin_cmd.rs:197` `run` → `refusal` (`:125`); implementation tracked in milestone 10 Plugins (#158–#161) |
+| `setup-token` | Set up a long-lived authentication token | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:693`, reason `main.rs:826` |
+| `update` \| `upgrade` | Check for updates and install if available | dropped-with-ruling | #155 bucket D (`docs/surface-scope.md`); refused by name — variant `main.rs:689`, reason `main.rs:820` |
 
 **Disposition (commands).** `main.rs:NNN` cites the `TopSubcommand` variant that carries the
 command; a refusal cites both that variant and the `refused_reason()` arm that makes the shipped
