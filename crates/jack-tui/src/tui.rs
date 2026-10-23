@@ -1206,7 +1206,11 @@ impl<B: Backend> TuiUi<B> {
             // the input region (the captured frame `conformance/fixtures/tui/pty/main-ui.txt`), and
             // reserving the side columns for `│` costs two cells of text on every row. Bordered
             // boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
-            let body_block = Block::default().borders(Borders::TOP).title("jack");
+            // The rule carries NO title (#295/U5): `.title("jack")` drew `jack` over the first cells
+            // of the border row, so the head of the rule read `jack────…`. The identity row above
+            // (chunks[0], `status.rs`) already says what this is; labelling the rule just punched a
+            // hole in it.
+            let body_block = Block::default().borders(Borders::TOP);
             let inner = body_block.inner(chunks[1]);
             // Auto-scroll to the newest content (#186), measured through the **cached** per-line
             // wrapped heights (T-20/T-22) rather than by re-wrapping the whole history every frame.
