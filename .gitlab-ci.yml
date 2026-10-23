@@ -1468,9 +1468,13 @@ bundle-session-smoke:
 # PASS requires one observed DROP (`pre > post`) AND every post-drop sample under the limit; no
 # drop is INCONCLUSIVE, never a pass.
 #
-# PROBE FIRST (#278): `allow_failure: true` until a green carries a REAL drop; only then is it
-# flipped to blocking. That flip's precondition is this job's own green, so it is NOT interruptible
-# — a cancelled probe is not evidence, the same rule the artifact chain follows above.
+# BLOCKING since #278's flip: it ran as a probe (`allow_failure: true`) until a green carried a
+# REAL drop. Witness at `47484593` — two independent runs, same artifact, byte-identical numbers:
+# `BOUND: max_delta=6475452 max_post=7930040 limit=8388608 prompts=12 budget_kib=8192 PASS`, with
+# turn 8 the actual release (pre=9123296 post=7925442) and every later post sample flat near
+# 7.93 MB while pre kept climbing past 14 MB. The self-test's planted-growth arm still FAILs.
+# The flip's precondition is this job's own green, so it is NOT interruptible — a cancelled run is
+# not evidence, the same rule the artifact chain follows above.
 #
 # `--budget-kib 8192` is the harness's release override. The card's `--resident-stats 65536` is the
 # BINARY's hidden flag, which the harness sets from this value — it is not a harness argument.
@@ -1484,7 +1488,7 @@ bundle-session-smoke:
 dynmem-resident-budget:
   extends: .artifact-gate
   interruptible: false
-  allow_failure: true
+  allow_failure: false
   script:
     - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
     - 'echo "dynmem-resident-budget artifact $ART"'
@@ -1492,7 +1496,7 @@ dynmem-resident-budget:
     - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
     - test -x "$D/jack" || { echo "the artifact has no executable ./jack"; exit 1; }
     - bash ops/dynmem-resident-budget.sh --self-test
-    - 'echo "dynmem-resident-budget: PROBE (allow_failure=true) — flip to blocking only on BOUND: ... PASS with a real drop"'
+    - 'echo "dynmem-resident-budget: BLOCKING — PASS requires one observed DROP and every post-drop sample under the limit"'
     - bash ops/dynmem-resident-budget.sh --binary "$D/jack" --turns 12 --budget-kib 8192
 
 workspace-trust-gate:
