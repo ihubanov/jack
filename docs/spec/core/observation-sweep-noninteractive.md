@@ -190,6 +190,19 @@ The numeric fold stays in `conformance/surface-gaps.txt` (declared) + `ops/surfa
 | `jack behaviour` | what the Jack artifact does (or `artifact needed`) |
 | `status` | `implemented` \| `missing (core-planned #N)` \| `missing (non-goal)` \| `mismatch` \| `unverified` |
 
+> **Epoch of the `jack behaviour` column — a claim about main, corrected per-row.**
+> Each cell says what Jack does at the revision it is read against; the column is not pinned to
+> one binary. The numeric fold in the artifact note below — **22 of 52 reference flags**, **0 of
+> 8 reference commands**, **0 of 19 subcommands** — measures the shipped artifact
+> `jack-v0.2.0-gde33324` (build 26504, pipeline 3859, sha `de33324`) and is kept as **labelled
+> provenance**, never restated as a current measurement; an official number moves only on a
+> fresh `ops/surface-coverage-gate.sh` run against a then-current artifact.
+> On main at `092d8671` the `agents` and `mcp` rows below are epoch cells, not today's: `agents`
+> ACTS (`crates/jack-cli/src/main.rs:916`, `return dump::agent_roster(&cli.plugin_dir);`) and
+> `mcp` ACTS under `live-transport` (variant `main.rs:717-721`, dispatched `:975`); a
+> `--plugin-dir` root reaches only a session or the argument-valid `agents` arm, because the
+> guard at `main.rs:930` now carries `&& cli.command.is_some()`.
+
 **Gap table (non-interactive — the #164–#172 items):**
 
 | entry | reference behaviour | Jack behaviour | status |
