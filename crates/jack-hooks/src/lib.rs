@@ -237,6 +237,74 @@ pub fn user_prompt_submit_payload(
     payload
 }
 
+/// The **`PreToolUse`** payload (§3) — built when a tool call is dispatched, **before** it runs.
+///
+/// Observed from the same `-p` one-tool capture (fixture `hooks/hook-payloads.json`): the common
+/// four fields plus `permission_mode`, `tool_name`, `tool_input` and `tool_use_id`.
+/// `permission_mode` is included **only** when the effective mode is known (`None` omits the
+/// field), matching the `UserPromptSubmit` precedent. There is **no** `tool_response` here — the
+/// tool has not run yet.
+#[must_use]
+pub fn pre_tool_use_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    permission_mode: Option<&str>,
+    tool_name: &str,
+    tool_input: &Value,
+    tool_use_id: &str,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "hook_event_name": PRE_TOOL_USE,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_use_id": tool_use_id,
+    });
+    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
+        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+    }
+    payload
+}
+
+/// The **`PostToolUse`** payload (§3) — built when a tool call has finished, **after** it ran.
+///
+/// Observed from the same capture: the `PreToolUse` fields plus `tool_response`.
+///
+/// In the observation `tool_response` was Bash's structured outcome object
+/// (`{stdout, stderr, interrupted, isImage, noOutputExpected}`). Jack's dispatch seam observes the
+/// tool result **content** it hands back to the model, so that is the value carried here; the
+/// per-tool structured outcome shape is not reproduced (declared non-coverage, umbrella #256).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn post_tool_use_payload(
+    session_id: &str,
+    transcript_path: &str,
+    cwd: &str,
+    permission_mode: Option<&str>,
+    tool_name: &str,
+    tool_input: &Value,
+    tool_response: &Value,
+    tool_use_id: &str,
+) -> Value {
+    let mut payload = serde_json::json!({
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "cwd": cwd,
+        "hook_event_name": POST_TOOL_USE,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_response": tool_response,
+        "tool_use_id": tool_use_id,
+    });
+    if let (Some(mode), Some(map)) = (permission_mode, payload.as_object_mut()) {
+        map.insert("permission_mode".to_owned(), Value::String(mode.to_owned()));
+    }
+    payload
+}
+
 /// The **`Stop`** payload (§3) — built when the session's turn ends.
 ///
 /// Observed from the same capture: the common four fields plus `permission_mode`,
