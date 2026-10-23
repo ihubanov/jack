@@ -32,8 +32,11 @@
 #
 #   write-flag set (open/openat/openat2): O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND
 #   mutating calls: openat/open/creat/mkdir/mkdirat/rename/renameat/renameat2/unlink/unlinkat,
-#                   plus symlinkat/linkat/truncate (a renamed or linked file is the same write under
-#                   another name — declared as a superset of the named set, not a silent widening).
+#                   plus rmdir/symlink/link/symlinkat/linkat/mknod/mknodat/truncate (a removed,
+#                   linked or device-created path is the same write under another name — declared
+#                   as a superset of the named set, not a silent widening). The superset is closed:
+#                   an arm that matches NO call is itself UNMEASURED, so a rename of the syscall
+#                   surface cannot leave this gate green.
 #   followed:       `strace -f` (children/forked children inherit the assertion).
 #   not a filesystem write: /dev/null, /dev/tty, /dev/stdout, /dev/stderr, /dev/zero,
 #                   /proc/self/fd/**, /dev/fd/**, /dev/pts/** (character devices and fd links).
@@ -48,6 +51,9 @@
 # leaf that writes `./probe` MUST red (and the failure must NAME `probe` and the syscall), while a
 # leaf that writes only under $JACK_CONFIG_DIR and a leaf that writes NOTHING and exits 0 both stay
 # green — the second is the "silent installer" shape the syscall-set assertion exists to survive.
+# EACH syscall in the set above gets its OWN planted arm (10 arms, each a leaf that escapes only
+# that way) and must RED naming that call: an arm that stays green is a syscall this gate only
+# CLAIMS to assert, so the set cannot rot into prose.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -70,7 +76,7 @@ LEAVES=(
   "plugin marketplace update probe-market"
 )
 
-TRACE_SET="execve,openat,open,openat2,creat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat,symlinkat,linkat,truncate"
+TRACE_SET="execve,openat,open,openat2,creat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat,rmdir,symlink,symlinkat,link,linkat,mknod,mknodat,truncate"
 
 # classify_trace <trace> <config-dir> <cwd>
 #   exit 0 = PASS          (first line "PASS")
@@ -108,7 +114,8 @@ if not leaf:
 
 CALL_RE = re.compile(r"^(?:\d+\s+)?(?:\[pid\s+\d+\]\s+)?([a-z_0-9]+)\((.*)\)\s+=\s+(?:-?\d+|-)")
 CALLS = {"open", "openat", "openat2", "creat", "mkdir", "mkdirat", "rename", "renameat",
-         "renameat2", "unlink", "unlinkat", "symlinkat", "linkat", "truncate"}
+         "renameat2", "unlink", "unlinkat", "rmdir", "symlink", "symlinkat", "link", "linkat",
+         "mknod", "mknodat", "truncate"}
 
 def split_args(s):
     out, cur, inq, depth = [], [], False, 0
@@ -181,11 +188,14 @@ for line in lines:
             check(q[0] if q else None, cwd, call)
         else:
             check(q[0] if q else None, dirfd_base(args[0]) if args else cwd, call)
-    elif call in ("creat", "mkdir", "unlink", "truncate"):
+    elif call in ("creat", "mkdir", "unlink", "rmdir", "mknod", "truncate"):
         check(q[0] if q else None, cwd, call)
-    elif call == "mkdirat":
+    elif call in ("mkdirat", "mknodat"):
         check(q[0] if q else None, dirfd_base(args[0]) if args else None, call)
-    elif call == "rename":
+    # A two-path call is judged on the path it CREATES (or destroys): symlink(target, linkpath) and
+    # link(oldpath, newpath) land on the second arg — judging the first would call a link into the
+    # config home a clean leaf while it plants a file elsewhere.
+    elif call in ("rename", "symlink", "link"):
         check(q[1] if len(q) > 1 else None, cwd, call)
     elif call in ("renameat", "renameat2"):
         check(q[1] if len(q) > 1 else None, dirfd_base(args[2]) if len(args) > 2 else None, call)
@@ -234,7 +244,12 @@ run_gate() {
   fi
   local cfg="$scratch/config" i=0 leaf trace out rc
   local leaf_total=0 outside_total=0 nl ow
-  for leaf in "${LEAVES[@]}"; do
+  # `${2}` pins the leaf set: unset = the full 12-leaf sweep; otherwise that ONE leaf spec. The
+  # self-test's per-syscall arms pass a plugin-shaped leaf (`plugin list`) because the classifier
+  # identifies a plugin leaf BY its argv — a bare invocation would be UNMEASURED, not a red.
+  local -a leaves=("${LEAVES[@]}")
+  [ -z "${2:-}" ] || leaves=("$2")
+  for leaf in "${leaves[@]}"; do
     i=$((i + 1))
     read -r -a argv <<< "$leaf"
     trace="$scratch/trace.$i"
@@ -264,16 +279,16 @@ run_gate() {
   # THE INLINE EVIDENCE LINE (ruling 5). A tripwire never seen to fire still has to carry its
   # numbers: leaves traced, leaf execve lines observed, write-flag syscalls outside the config home.
   if [ "$fails" -ne 0 ]; then
-    echo "plugin-confinement: SUMMARY leaves=${#LEAVES[@]} leaf_execve=$leaf_total outside_writes=$outside_total verdict=FAIL" >&2
+    echo "plugin-confinement: SUMMARY leaves=${#leaves[@]} leaf_execve=$leaf_total outside_writes=$outside_total verdict=FAIL" >&2
     echo "plugin-confinement: FAIL — $fails leaf(leaves) mutated the filesystem outside JACK_CONFIG_DIR" >&2
     return 1
   fi
   if [ "$unmeasured" -ne 0 ]; then
-    echo "plugin-confinement: SUMMARY leaves=${#LEAVES[@]} leaf_execve=$leaf_total outside_writes=n/a verdict=UNMEASURED measurements=$unmeasured" >&2
+    echo "plugin-confinement: SUMMARY leaves=${#leaves[@]} leaf_execve=$leaf_total outside_writes=n/a verdict=UNMEASURED measurements=$unmeasured" >&2
     echo "plugin-confinement: UNMEASURED — $unmeasured leaf(leaves) produced a trace that cannot answer the question (empty != clean)" >&2
     return 2
   fi
-  echo "plugin-confinement: SUMMARY leaves=${#LEAVES[@]} leaf_execve=$leaf_total outside_writes=$outside_total verdict=PASS"
+  echo "plugin-confinement: SUMMARY leaves=${#leaves[@]} leaf_execve=$leaf_total outside_writes=$outside_total verdict=PASS"
   echo "plugin-confinement: PASS — ${#LEAVES[@]} leaves traced; no write-flag syscall outside the config home"
   return 0
 }
@@ -338,6 +353,40 @@ PY
   else
     bad "the FAIL row did not carry outside_writes>0: $out"
   fi
+
+  # THE SUPERSET IS CLOSED. Every syscall this gate claims to assert gets its OWN planted arm: a
+  # leaf that escapes only that way MUST red and the failure MUST name that call. An arm that
+  # produces no violation means the claim above is prose — the gate would be green for a leaf that
+  # escapes exactly that way. Counting arms is not the control; each arm reding is.
+  while IFS='|' read -r arm rx body; do
+    [ -n "$arm" ] || continue
+    cat > "$tmp/arm.$arm" <<PY
+#!/usr/bin/env python3
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+$body
+sys.exit(0)
+PY
+    chmod +x "$tmp/arm.$arm"
+    if out="$(run_gate "$tmp/arm.$arm" "plugin list" 2>&1)"; then
+      bad "syscall arm $arm: a leaf escaping via $arm PASSED — that arm cannot reach its informative branch"
+    elif printf '%s' "$out" | grep -qE "OUTSIDE ($rx) "; then
+      ok "syscall arm $arm: a leaf escaping via $arm REDS and the failure names the call"
+    else
+      bad "syscall arm $arm: red but did not name the call: $out"
+    fi
+  done <<'ARMS'
+open|open(at2?)?|libc.open(b"probe", os.O_WRONLY | os.O_CREAT, 0o600)
+creat|creat|libc.creat(b"probe", 0o600)
+mkdir|mkdir(at)?|libc.mkdir(b"probe", 0o700)
+rename|rename(at2?)?|libc.creat(b"a", 0o600); libc.rename(b"a", b"probe")
+unlink|unlink(at)?|libc.creat(b"probe", 0o600); libc.unlink(b"probe")
+rmdir|rmdir|libc.mkdir(b"probe", 0o700); libc.rmdir(b"probe")
+symlink|symlink(at)?|libc.symlink(b"x", b"probe")
+link|link(at)?|libc.creat(b"a", 0o600); libc.link(b"a", b"probe")
+mknod|mknod(at)?|libc.mknod(b"probe", 0o100600, 0)
+truncate|truncate|libc.creat(b"probe", 0o600); libc.truncate(b"probe", 0)
+ARMS
 
   if out="$(run_gate "$tmp/confined" 2>&1)"; then
     ok "a leaf writing only under \$JACK_CONFIG_DIR stays GREEN"
@@ -413,7 +462,7 @@ TR
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2
     exit 1
   fi
-  echo "SELF-TEST PASS: a planted ./probe write REDS and is NAMED; a confined write and a silent installer stay GREEN; empty/no-execve traces are UNMEASURED; the config-home boundary is a path component; read-only and device opens do not trip it."
+  echo "SELF-TEST PASS: a planted ./probe write REDS and is NAMED; EACH of the $(printf '%s\n' open creat mkdir rename unlink rmdir symlink link mknod truncate | wc -l) asserted syscalls REDS and is NAMED on its own planted arm; a confined write and a silent installer stay GREEN; empty/no-execve traces are UNMEASURED; the config-home boundary is a path component; read-only and device opens do not trip it."
   exit 0
 }
 
