@@ -1310,9 +1310,9 @@ fn herdr_register_dry_run_merges_both_schemes_into_one_call_178() {
 }
 
 #[test]
-fn herdr_register_refuses_a_socket_that_is_not_listening_178() {
-    // The token is the contract (pane-protocol.md:241-242): advertising a dead socket would send
-    // herdr-web into a failed connect instead of its terminal fallback.
+fn herdr_register_refuses_a_path_that_is_not_a_socket_178() {
+    // The token is the contract (pane-protocol.md:241-242): advertising a path that is not an
+    // existing socket would send herdr-web into a failed connect instead of its terminal fallback.
     let dir = scratch("herdr-dead-sock");
     let not_a_socket = dir.join("plain");
     std::fs::write(&not_a_socket, b"").unwrap();

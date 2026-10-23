@@ -24,10 +24,12 @@
 //! - **Scheme A** (stream discovery, `herdr-agent-stream/1`): `stream_proto`, `stream_sock`,
 //!   `stream_fmt`, optional `stream_session` (`pane-protocol.md:46-51`).
 //!
-//! Scheme A is emitted **only when a live stream socket is actually supplied** — advertising a
-//! `stream_sock` nothing listens on would send herdr-web into a failed connect instead of its clean
-//! terminal fallback (`pane-protocol.md:241-242` makes the token the contract). Scheme B alone is
-//! what the observed CLI advertises, so a producer with no stream degrades to exactly that.
+//! Scheme A is emitted **only when the caller supplies a path that is an existing socket** —
+//! advertising a `stream_sock` herdr-web's `lstat` check rejects would send it into a failed
+//! connect instead of its clean terminal fallback (`pane-protocol.md:241-242` makes the token the
+//! contract). Existence only: a stale socket with no listener passes, because liveness is not
+//! probed. Scheme B alone is what the observed CLI advertises, so a producer with no stream
+//! degrades to exactly that.
 //!
 //! ## Required-ness (do not overstate)
 //!
@@ -80,10 +82,11 @@ pub const STREAM_FMT_KEY: &str = "stream_fmt";
 /// Scheme A: the agent's session id, optional (`pane-protocol.md:51`).
 pub const STREAM_SESSION_KEY: &str = "stream_session";
 
-/// A live `herdr-agent-stream/1` socket to advertise as scheme A.
+/// A `herdr-agent-stream/1` socket path to advertise as scheme A.
 ///
-/// Supplied only when a producer is actually serving: [`PaneRegistration::argv`] refuses a path
-/// that is not an existing socket, so a dead advertisement cannot reach the wire.
+/// [`PaneRegistration::argv`] refuses a path that is not an existing socket, so only a socket
+/// inode reaches the wire. Existence is all that is checked — a stale socket with no listener
+/// passes, since probing liveness would open a connection the stream side never asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamAdvert {
     /// Absolute path to the listening `AF_UNIX` socket (`stream_sock`).
@@ -242,7 +245,8 @@ pub enum Error {
     },
     /// `stream_sock` was not an absolute path.
     SocketNotAbsolute(PathBuf),
-    /// `stream_sock` was not an existing socket — refusing to advertise a dead stream.
+    /// `stream_sock` was not an existing socket — refusing to advertise a path herdr-web cannot
+    /// use. Existence only: a stale socket with no listener passes (liveness is not probed).
     SocketNotListening(PathBuf),
     /// The herdr binary could not be run, or it failed.
     Herdr(String),
@@ -266,7 +270,7 @@ impl std::fmt::Display for Error {
             }
             Self::SocketNotListening(path) => write!(
                 f,
-                "refusing to advertise `stream_sock`: {} is not a listening socket",
+                "refusing to advertise `stream_sock`: {} is not an existing socket (liveness is not probed)",
                 path.display()
             ),
             Self::Herdr(msg) => write!(f, "herdr: {msg}"),
@@ -575,8 +579,8 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_socket_is_refused_before_any_call() {
-        let dir = tmp_dir("dead-sock");
+    fn a_non_socket_path_is_refused_before_any_call() {
+        let dir = tmp_dir("non-sock");
         let bin = fake_herdr(&dir, true);
         let not_a_socket = dir.join("plain-file");
         std::fs::write(&not_a_socket, b"").unwrap();
