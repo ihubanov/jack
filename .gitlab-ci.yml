@@ -1114,12 +1114,13 @@ tui-parity:
 # on each MR; the tags-only publish to the generic package registry is #100's job.
 # Release-surface inputs — the packaging job, the SAGE node it bundles, and the crates. Shared by
 # `sage-node`, `build` and `sage-bundle` so their `needs` DAG never has a SKIPPED dependency. It
-# also carries the paths of the gates that CONSUME the shipped artifact — `kanban-e2e/` and
-# `ops/sage-url-ownership-gate.sh` — so editing one of those gates runs the job that executes it
+# also carries the paths of the gates that CONSUME the shipped artifact — `kanban-e2e/`,
+# `ops/sage-url-ownership-gate.sh` and `ops/plugin-confinement-gate.sh` — so editing one of those
+# gates runs the job that executes it
 # (one anchor, never a copied `changes:` list; ci-needs-coherence enforces the subset).
 #
 # DRAFT MRs SKIP this whole anchor — `sage-node`, `build`, `sage-bundle`, `install-smoke`, the five
-# `.artifact-gate` consumers, `kanban-e2e` and `sage-url-ownership` — UNLESS the MR carries the
+# `.artifact-gate` consumers, `kanban-e2e`, `sage-url-ownership` and `plugin-confinement` — UNLESS the MR carries the
 # `run-build` label. A draft is not a merge candidate: the musl `build` is the heaviest job (~9 min)
 # and the artifact it ships does not need to exist yet, so the whole build stage is capacity the
 # fleet can spend elsewhere. Draft is detected with `CI_MERGE_REQUEST_DRAFT` (GitLab >= 17.10; this
@@ -1156,7 +1157,7 @@ tui-parity:
   - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_DRAFT == "true" && $CI_MERGE_REQUEST_LABELS !~ /(^|,)run-build(,|$)/'
     when: never
   - if: '$CI_COMMIT_TAG'
-  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
+  - changes: ["install.sh", "bootstrap.sh", "ops/release.sh", "ops/sage-vendor.sh", "ops/sage-pin-check.sh", "ops/sage-bundle-gate.sh", "ops/install-smoke-bootstrap.sh", "ops/sage-url-ownership-gate.sh", "ops/plugin-confinement-gate.sh", "ops/ci-freshness.sh", "ops/workspace-trust-gate.sh", "ops/skills-advertised-gate.sh", "ops/openai-adapter-gate.sh", "ops/surface-coverage-gate.sh", "ops/vendor-voice-gate.sh", "ops/bundle-pin-check.sh", "ops/bundle-health-check.sh", "ops/bundle-smoke.sh", "ops/bundle-session-smoke.sh", "ops/dynmem-resident-budget.sh", "ops/dynmem_resident_budget.py", "ops/build-hunch-zipapp.sh", "ops/hunch-child-contract-test.py", "ops/hunch-zipapp-main.py", "sage-version.lock", "bundle.lock", "licensing/**/*", "NOTICE", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml", "conformance/gates/kanban-e2e/**/*", "conformance/surface-gaps.txt", "conformance/fixtures/core/**/*", "conformance/fixtures/provider/**/*"]
 
 # --- the pinned SAGE node (#147): sage-gui, built from SOURCE at the sha in sage-version.lock -----
 # `build` bundles this into the release artifact. sage-gui is pure Go (upstream goreleaser sets
@@ -1625,6 +1626,42 @@ sage-url-ownership:
     # RED), then the three cases against the shipped artifact.
     - bash ops/sage-url-ownership-gate.sh --self-test
     - bash ops/sage-url-ownership-gate.sh
+
+# --- #161 PLUGIN-CONFINEMENT gate. The filesystem half of "Jack installs nothing it does not own":
+# traces the SHIPPED binary on all twelve advertised `plugin`/`marketplace` leaves under strace and
+# asserts on the SYSCALL SET that no write-flag mutation lands outside $JACK_CONFIG_DIR. It is green
+# today because every leaf refuses before writing (crates/jack-cli/src/plugin_cmd.rs), and it reds
+# the moment an install path (#160) writes outside the config home. Not a text assertion on the
+# refusal line on purpose: a silent installer that exits 0 while writing elsewhere must still RED.
+#
+# `--self-test` runs FIRST and is negative-controlled — the planted `./probe` escape must go RED
+# and NAME the path and the syscall, while a confined write and a writes-nothing leaf stay green
+# (plan §6.4.1: a gate only seen to pass is a claim). The live run consumes the tarball `build`
+# produced, never `target/`, so the subject is the binary people install.
+#
+# `rules: *release-inputs` is `build`'s OWN scope shared by reference (the #204 lesson — never a
+# copied `changes:` list), so `needs: [build]` is always creatable, and the anchor carries this
+# gate's path so editing it runs this job (ci-needs-coherence enforces the subset). NOT
+# interruptible (artifact-chain evidence, #156/#154): a cancelled gate is indistinguishable from
+# an absent one.
+plugin-confinement:
+  image: rust:1-bookworm
+  stage: build
+  needs: [build]
+  rules: *release-inputs
+  interruptible: false
+  cache: { key: "plugin-confinement", paths: [] }
+  script:
+    # `strace` IS the assertion. Fed by the default before_script's authenticated egress proxy
+    # (this job does NOT set `before_script: []`), the same way `build` installs musl-tools.
+    - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq strace
+    # The trace classifier is python3, which this image ships — assert it, do not install it.
+    - python3 --version
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
+    - 'echo "plugin-confinement artifact $ART"'
+    - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    - bash ops/plugin-confinement-gate.sh --self-test
+    - bash ops/plugin-confinement-gate.sh --binary "$D/jack"
 
 # #198 — the M8 clean-container evidence is GENERATED, not hand-maintained. Five of its seven values
 # are derivable from the pipeline that BUILT the artifact (gate_sha, artifact, artifact_sha256,
