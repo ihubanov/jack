@@ -260,25 +260,26 @@ struct Cli {
     #[arg(long, action = ArgAction::SetTrue)]
     verbose: bool,
 
-    /// Enable debug mode with an optional category filter (#165): `-d, --debug [filter]`
-    /// (e.g. `--debug api,hooks`). Debug diagnostics are written to a file under the config home
-    /// (`<home>/debug/jack-<pid>.txt`), never to stderr — the observed file-sink shape.
-    /// Category filtering is DEFERRED (#165): the filter is accepted and recorded, not applied.
+    // Enable debug mode with an optional category filter (#165): `-d, --debug [filter]` (e.g.
+    // `--debug api,hooks`). Debug diagnostics are written to a file under the config home
+    // (`<home>/debug/jack-<pid>.txt`), never to stderr — the observed file-sink shape. Category
+    // filtering is DEFERRED (#165): the filter is accepted and recorded, not applied.
+    /// Enable debug mode, optionally filtered by category.
     #[arg(short = 'd', long, value_name = "filter", num_args = 0..=1, default_missing_value = "")]
     debug: Option<String>,
 
-    /// Write debug logs to a specific file path (#165). Implies debug mode. The log is APPENDED
-    /// (`create` + `append`); a path whose directory does not exist is a startup failure (exit 1),
-    /// the observed uncaught-ENOENT outcome.
+    // Write debug logs to a specific file path (#165). Implies debug mode. The log is APPENDED
+    // (`create` + `append`); a path whose directory does not exist is a startup failure (exit 1),
+    // the observed uncaught-ENOENT outcome.
+    /// Write debug logs to this file (implies --debug).
     #[arg(long = "debug-file", value_name = "path")]
     debug_file: Option<PathBuf>,
 
-    /// Disable all skills (#171).
-    ///
-    /// The observed effect is that the **skill registry is emptied**: a name that would otherwise
-    /// resolve becomes `Unknown skill: <name>` (spec `slash-dispatch.md` §1.4). Jack also disables
-    /// its own built-ins — a design choice inferred from the flag's plain reading, declared
-    /// non-coverage against the observed CLI (§3.5).
+    // Disable all skills (#171). The observed effect is that the **skill registry is emptied**: a
+    // name that would otherwise resolve becomes `Unknown skill: <name>` (spec `slash-dispatch.md`
+    // §1.4). Jack also disables its own built-ins — a design choice inferred from the flag's plain
+    // reading, declared non-coverage against the observed CLI (§3.5).
+    /// Disable all skills.
     #[arg(long = "disable-slash-commands", action = ArgAction::SetTrue)]
     disable_slash_commands: bool,
 
@@ -286,35 +287,38 @@ struct Cli {
     #[arg(long, value_name = "model")]
     model: Option<String>,
 
-    /// Replace the system prompt for this session (#155 S1). Jack otherwise sends its default
-    /// identity prompt (`JACK_SYSTEM_PROMPT`, #129); this flag overrides it entirely.
+    // Replace the system prompt for this session (#155 S1). Jack otherwise sends its default
+    // identity prompt (`JACK_SYSTEM_PROMPT`, #129); this flag overrides it entirely.
+    /// Replace the default system prompt for this session.
     #[arg(long = "system-prompt", value_name = "prompt")]
     system_prompt: Option<String>,
 
-    /// Append to the default system prompt for this session (#155 S1). Ignored when
-    /// `--system-prompt` is also given (that replaces rather than appends).
+    // Append to the default system prompt for this session (#155 S1). Ignored when
+    // `--system-prompt` is also given (that replaces rather than appends).
+    /// Append text to the default system prompt for this session.
     #[arg(long = "append-system-prompt", value_name = "prompt")]
     append_system_prompt: Option<String>,
 
-    /// Agent for the current session. Overrides the `agent` setting (#169).
-    /// **Accepted and ignored:** an unknown agent name is NOT an error — the observed contract is
-    /// that the name is accepted and a turn still runs (the name is never resolved to a
-    /// definition).
+    // Agent for the current session. Overrides the `agent` setting (#169). **Accepted and
+    // ignored:** an unknown agent name is NOT an error — the observed contract is that the name is
+    // accepted and a turn still runs (the name is never resolved to a definition).
+    /// Agent for the current session. Accepted and ignored.
     #[arg(long = "agent", value_name = "agent")]
     agent: Option<String>,
 
-    /// JSON object defining custom agents, e.g.
-    /// `'{"reviewer": {"description": "…", "prompt": "…"}}'` (#169). **Accepted and ignored:** a
-    /// non-JSON value is SILENTLY ignored (the observed contract — a bad value is not refused and a
-    /// turn still runs); the object is not registered.
+    // JSON object defining custom agents, e.g. `'{"reviewer": {"description": "…", "prompt":
+    // "…"}}'` (#169). **Accepted and ignored:** a non-JSON value is SILENTLY ignored (the observed
+    // contract — a bad value is not refused and a turn still runs); the object is not registered.
+    /// JSON object defining custom agents. Accepted and ignored.
     #[arg(long = "agents", value_name = "json")]
     agents: Option<String>,
 
-    /// Pre-approve tools for this session (#164, surface parity S2). A **pre-approval list**,
-    /// NOT a whitelist: a tool that is not named is **not** removed. The kebab and camelCase
-    /// spellings are one option; the value is a comma- or space-separated list and the flag is
-    /// repeatable. The `visible_alias` keeps BOTH spellings on the `--help` surface (the
-    /// surface-coverage gate reads `--help`, so a hidden alias would read as still-missing).
+    // Pre-approve tools for this session (#164, surface parity S2). A **pre-approval list**, NOT a
+    // whitelist: a tool that is not named is **not** removed. The kebab and camelCase spellings are
+    // one option; the value is a comma- or space-separated list and the flag is repeatable. The
+    // `visible_alias` keeps BOTH spellings on the `--help` surface (the surface-coverage gate reads
+    // `--help`, so a hidden alias would read as still-missing).
+    /// Pre-approve tools for this session (a pre-approval list, not a whitelist).
     #[arg(
         long = "allowed-tools",
         visible_alias = "allowedTools",
@@ -323,11 +327,12 @@ struct Cli {
     )]
     allowed_tools: Vec<String>,
 
-    /// Remove tools from this session (#164, surface parity S2). A named tool is dropped from the
-    /// advertised set and its dispatch fails as "No such tool available" — a bare name only (a
-    /// scoped `Bash(git:*)` entry does not remove the tool; an unknown name is ignored). Kebab and
-    /// camelCase spellings are one option; comma- or space-separated; repeatable. A tool that is
-    /// both allowed and disallowed is **disallowed** (the deny wins).
+    // Remove tools from this session (#164, surface parity S2). A named tool is dropped from the
+    // advertised set and its dispatch fails as "No such tool available" — a bare name only (a
+    // scoped `Bash(git:*)` entry does not remove the tool; an unknown name is ignored). Kebab and
+    // camelCase spellings are one option; comma- or space-separated; repeatable. A tool that is
+    // both allowed and disallowed is **disallowed** (the deny wins).
+    /// Remove tools from this session.
     #[arg(
         long = "disallowed-tools",
         visible_alias = "disallowedTools",
@@ -336,96 +341,108 @@ struct Cli {
     )]
     disallowed_tools: Vec<String>,
 
-    /// Include hook lifecycle events in the output stream (#166, surface parity S4). **Observed:
-    /// there is NO prerequisite for this flag** — it is accepted on a plain `-p`
-    /// run, unlike its sibling `--include-partial-messages` (the asymmetry §#166 records). When
-    /// `--output-format=stream-json` is active, hook events surface as `type:"system"` frames
-    /// (`subtype` `hook_started` before a hook runs, `hook_response` after it exits;
-    /// `docs/spec/hooks/hook-events.md` §4). No guard is added here.
+    // Include hook lifecycle events in the output stream (#166, surface parity S4). **Observed:
+    // there is NO prerequisite for this flag** — it is accepted on a plain `-p` run, unlike its
+    // sibling `--include-partial-messages` (the asymmetry §#166 records). When
+    // `--output-format=stream-json` is active, hook events surface as `type:"system"` frames
+    // (`subtype` `hook_started` before a hook runs, `hook_response` after it exits;
+    // `docs/spec/hooks/hook-events.md` §4). No guard is added here.
+    /// Include hook lifecycle events in the output stream.
     #[arg(long = "include-hook-events", action = ArgAction::SetTrue)]
     include_hook_events: bool,
 
-    /// Include partial message chunks (#166, surface parity S4). **Observed: requires BOTH
-    /// `--print` and `--output-format=stream-json`** — otherwise the CLI exits 1 with the
-    /// 83-byte line `Error: --include-partial-messages requires --print and --output-format=stream-json.`
-    /// (no trailing newline; the asymmetry against the unguarded `--include-hook-events`). The
-    /// frame additions are `stream_event` objects (shape now captured — `docs/provenance/core/166-s4-flags.md`)
-    /// but are **not emitted**: Jack's `-p` turn is buffered, so emitting them needs the
-    /// streaming-provider path (non-coverage).
+    // Include partial message chunks (#166, surface parity S4). **Observed: requires BOTH `--print`
+    // and `--output-format=stream-json`** — otherwise the CLI exits 1 with the 83-byte line `Error:
+    // --include-partial-messages requires --print and --output-format=stream-json.` (no trailing
+    // newline; the asymmetry against the unguarded `--include-hook-events`). The frame additions
+    // are `stream_event` objects (shape now captured — `docs/provenance/core/166-s4-flags.md`) but
+    // are **not emitted**: Jack's `-p` turn is buffered, so emitting them needs the
+    // streaming-provider path (non-coverage).
+    /// Include partial message chunks in the output stream.
     #[arg(long = "include-partial-messages", action = ArgAction::SetTrue)]
     include_partial_messages: bool,
 
-    /// JSON Schema for structured output validation (#166, surface parity S4). **Observed: an
-    /// invalid value is NOT refused — the CLI logs `Unhandled promise rejection
-    /// (continuing): SyntaxError: … is not valid JSON` and then either continues (exit 0, stdin
-    /// at EOF) or blocks on stdin (an apparent hang).** Jack refuses an invalid value with a
-    /// named error and exits 1: an unvalidated "success" must not read as one. A valid schema
-    /// validates the run's final text (the `type`/`required` subset; full keyword support is
-    /// non-coverage).
+    // JSON Schema for structured output validation (#166, surface parity S4). **Observed: an
+    // invalid value is NOT refused — the CLI logs `Unhandled promise rejection (continuing):
+    // SyntaxError: … is not valid JSON` and then either continues (exit 0, stdin at EOF) or blocks
+    // on stdin (an apparent hang).** Jack refuses an invalid value with a named error and exits 1:
+    // an unvalidated "success" must not read as one. A valid schema validates the run's final text
+    // (the `type`/`required` subset; full keyword support is non-coverage).
+    /// JSON Schema for validating structured output.
     #[arg(long = "json-schema", value_name = "schema")]
     json_schema: Option<String>,
 
-    /// Effort level for the current session (#167): `low`, `medium`, `high`, or `max`; default
-    /// `high`. An invalid value is a parser error (exit 1, the `It must be one of:`
-    /// wording). The resolved level is sent to the provider as `output_config.effort`.
+    // Effort level for the current session (#167): `low`, `medium`, `high`, or `max`; default
+    // `high`. An invalid value is a parser error (exit 1, the `It must be one of:` wording). The
+    // resolved level is sent to the provider as `output_config.effort`.
+    /// Effort level for this session: low, medium, high, or max.
     #[arg(long = "effort", value_name = "level")]
     effort: Option<String>,
 
-    /// Auto-fallback model (#167 S5): retry against this model when the default model is
-    /// **overloaded**. Jack implements the documented behaviour (a `529`/`503` primary call is
-    /// retried once against the fallback). The model name is **NOT validated** — the observed
-    /// contract keeps `--fallback-model nosuchmodel -p hi` a running turn
-    /// (`docs/spec/core/observation-sweep-noninteractive.md` §#167).
+    // Auto-fallback model (#167 S5): retry against this model when the default model is
+    // **overloaded**. Jack implements the documented behaviour (a `529`/`503` primary call is
+    // retried once against the fallback). The model name is **NOT validated** — the observed
+    // contract keeps `--fallback-model nosuchmodel -p hi` a running turn
+    // (`docs/spec/core/observation-sweep-noninteractive.md` §#167).
+    /// Model to retry against when the default model is overloaded.
     #[arg(long = "fallback-model", value_name = "model")]
     fallback_model: Option<String>,
 
-    /// Create a new git worktree for this session (#167 S5), optionally named. **Observed: under
-    /// `--print` NO worktree is created** (`docs/spec/core/observation-sweep-noninteractive.md`
-    /// §#167), so the flag is accepted here and creation is a declared non-coverage — the worktree's
-    /// location and branch are unobserved and Jack has no existing convention to reuse.
+    // Create a new git worktree for this session (#167 S5), optionally named. **Observed: under
+    // `--print` NO worktree is created** (`docs/spec/core/observation-sweep-noninteractive.md`
+    // §#167), so the flag is accepted here and creation is a declared non-coverage — the worktree's
+    // location and branch are unobserved and Jack has no existing convention to reuse.
+    /// Create a git worktree for this session. Accepted and ignored.
     #[arg(short = 'w', long = "worktree", value_name = "name", num_args = 0..=1, default_missing_value = "")]
     worktree: Option<String>,
 
-    /// Provider wire adapter (#206 MR2): `openai-compat`, or Jack's default Messages-API wire.
-    /// Selection is **explicit** — never sniffed from the base URL. `--provider` wins over
-    /// `JACK_PROVIDER`; an unknown name is refused, listing the accepted values.
+    // Provider wire adapter (#206 MR2): `openai-compat`, or Jack's default Messages-API wire.
+    // Selection is **explicit** — never sniffed from the base URL. `--provider` wins over
+    // `JACK_PROVIDER`; an unknown name is refused, listing the accepted values.
+    /// Provider wire adapter: openai-compat, or the default Messages API.
     #[arg(long = "provider", value_name = "name")]
     provider: Option<String>,
 
-    /// Jack's own test surface (#206 MR2): print the SELECTED provider adapter's name, its
-    /// endpoint path, its auth header, and the request body it would send — without opening a
-    /// socket. This is the surface the openai-adapter gate asks the SHIPPED binary. Hidden.
+    // Jack's own test surface (#206 MR2): print the SELECTED provider adapter's name, its endpoint
+    // path, its auth header, and the request body it would send — without opening a socket. This is
+    // the surface the openai-adapter gate asks the SHIPPED binary. Hidden.
+    /// Print the selected provider adapter, its endpoint, auth header, and request body.
     #[arg(long = "dump-provider", hide = true)]
     dump_provider: bool,
 
-    /// Jack's own test surface (#206 MR2): decode a captured response body through the SELECTED
-    /// adapter and print the assembled neutral turn as JSON. A leading HTTP status/header block is
-    /// stripped. No socket is opened. Hidden.
+    // Jack's own test surface (#206 MR2): decode a captured response body through the SELECTED
+    // adapter and print the assembled neutral turn as JSON. A leading HTTP status/header block is
+    // stripped. No socket is opened. Hidden.
+    /// Decode a captured response body through the selected adapter.
     #[arg(long = "replay-provider", value_name = "file", hide = true)]
     replay_provider: Option<PathBuf>,
 
-    /// Set a display name for this session (#142). It is the identity a workspace manager and
-    /// the peer/task board address the session by: the discovery entry's `name`, and the sender
-    /// name on a peer `SendMessage`. A short `-n` alias is intentionally NOT added
-    /// (operator ruling 2026-10-12, `docs/operator-decisions.md`).
+    // Set a display name for this session (#142). It is the identity a workspace manager and the
+    // peer/task board address the session by: the discovery entry's `name`, and the sender name on
+    // a peer `SendMessage`. A short `-n` alias is intentionally NOT added (operator ruling
+    // 2026-10-12, `docs/operator-decisions.md`).
+    /// Display name for this session.
     #[arg(long = "name", value_name = "name")]
     name: Option<String>,
 
-    /// Additional directories to allow **tool read access** to (#142), beyond the workspace root.
-    /// Repeatable or space-separated (`--add-dir A B`). This is a SCOPE gate, separate from
-    /// permissions (spec cli-surface §3): it widens what a read may reach and neither widens a
-    /// permission bypass nor is widened by one. No short alias (operator ruling 2026-10-12).
+    // Additional directories to allow **tool read access** to (#142), beyond the workspace root.
+    // Repeatable or space-separated (`--add-dir A B`). This is a SCOPE gate, separate from
+    // permissions (spec cli-surface §3): it widens what a read may reach and neither widens a
+    // permission bypass nor is widened by one. No short alias (operator ruling 2026-10-12).
+    /// Additional directories tools may read. Repeatable.
     #[arg(long = "add-dir", value_name = "directories", num_args = 1..)]
     add_dir: Vec<PathBuf>,
 
-    /// Output the version number. Accepts `-v`, `-V`, and `--version` (§3.1).
+    // Output the version number. Accepts `-v`, `-V`, and `--version` (§3.1).
+    /// Output the version number.
     #[arg(short = 'V', long, visible_short_alias = 'v', action = ArgAction::SetTrue)]
     version: bool,
 
-    /// Jack's own test surface (#46): invoke a single built-in tool and print its outcome as
-    /// JSON. Hidden — not part of Jack's user-facing CLI. The SAGE `remember_fact`
-    /// tool (#103) is registered here too, so the record staging result is reproducible without
-    /// a live model gateway.
+    // Jack's own test surface (#46): invoke a single built-in tool and print its outcome as JSON.
+    // Hidden — not part of Jack's user-facing CLI. The SAGE `remember_fact` tool (#103) is
+    // registered here too, so the record staging result is reproducible without a live model
+    // gateway.
+    /// Invoke one built-in tool and print its JSON outcome.
     #[arg(long = "invoke-tool", value_name = "name", hide = true)]
     invoke_tool: Option<String>,
 
@@ -433,146 +450,167 @@ struct Cli {
     #[arg(long = "input", value_name = "json", hide = true)]
     input: Option<String>,
 
-    /// Jack's own test surface (#277): sample the resident tool-result payload on both sides of the
-    /// per-run release, one `RESIDENT-STATS` line per run (per user prompt in the REPL), and use
-    /// `<budget_kib>` as the release budget instead of the shipped 64 MiB. Hidden, opt-in, and
-    /// interactive-path only; absent, every run is byte-identical to today.
+    // Jack's own test surface (#277): sample the resident tool-result payload on both sides of the
+    // per-run release, one `RESIDENT-STATS` line per run (per user prompt in the REPL), and use
+    // `<budget_kib>` as the release budget instead of the shipped 64 MiB. Hidden, opt-in, and
+    // interactive-path only; absent, every run is byte-identical to today.
+    /// Sample the resident tool-result payload.
     #[arg(long = "resident-stats", value_name = "budget_kib", hide = true)]
     resident_stats: Option<usize>,
 
-    /// Jack's own test surface (#103): drive a SAGE **recall** through the SAGE client and print
-    /// the classified outcome. Empty and broken are distinct (empty prints the "no memories
-    /// matched" line and exits 0 with no sentinel; broken prints an error and exits 1). Hidden —
-    /// not part of Jack's user-facing CLI (recall is not a model-facing tool).
+    // Jack's own test surface (#103): drive a SAGE **recall** through the SAGE client and print the
+    // classified outcome. Empty and broken are distinct (empty prints the "no memories matched"
+    // line and exits 0 with no sentinel; broken prints an error and exits 1). Hidden — not part of
+    // Jack's user-facing CLI (recall is not a model-facing tool).
+    /// Drive a SAGE recall through the client.
     #[arg(long = "sage-recall", value_name = "query", hide = true)]
     sage_recall: Option<String>,
 
-    /// Jack's own test surface (#103): a canned `sage_recall` node response (JSON) for
-    /// `--sage-recall`, so the empty-vs-broken discriminator is observable without a live SAGE
-    /// node. The node RPC is unobserved; without this, recall is **broken** (not empty). Hidden.
+    // Jack's own test surface (#103): a canned `sage_recall` node response (JSON) for
+    // `--sage-recall`, so the empty-vs-broken discriminator is observable without a live SAGE node.
+    // The node RPC is unobserved; without this, recall is **broken** (not empty). Hidden.
+    /// Canned SAGE recall node response.
     #[arg(long = "sage-response", value_name = "json", hide = true)]
     sage_response: Option<String>,
 
-    /// Jack's own test surface (#56): resolve a settings key and print it as a bare string.
-    /// Hidden — not part of Jack's user-facing CLI.
+    // Jack's own test surface (#56): resolve a settings key and print it as a bare string. Hidden —
+    // not part of Jack's user-facing CLI.
+    /// Resolve a settings key and print it.
     #[arg(long = "dump-config", value_name = "key", hide = true)]
     dump_config: Option<String>,
 
-    /// Jack's own test surface (#56): print the discovered MCP servers. Hidden.
+    // Jack's own test surface (#56): print the discovered MCP servers. Hidden.
+    /// Print the discovered MCP servers.
     #[arg(long = "dump-mcp", hide = true)]
     dump_mcp: bool,
 
-    /// Jack's own test surface (#70): account loaded skills per source. Hidden.
+    // Jack's own test surface (#70): account loaded skills per source. Hidden.
+    /// Account loaded skills per source.
     #[arg(long = "dump-skills", hide = true)]
     dump_skills: bool,
 
-    /// Jack's own test surface (#70): print the configured hooks per event. Hidden.
+    // Jack's own test surface (#70): print the configured hooks per event. Hidden.
+    /// Print the configured hooks per event.
     #[arg(long = "dump-hooks", hide = true)]
     dump_hooks: bool,
 
-    /// Jack's own test surface (#282): list the `commands/*.md` payload of each `--plugin-dir`
-    /// root. Accounting only — dispatch is not observed. Hidden.
+    // Jack's own test surface (#282): list the `commands/*.md` payload of each `--plugin-dir` root.
+    // Accounting only — dispatch is not observed. Hidden.
+    /// List the commands each plugin directory contributes.
     #[arg(long = "dump-commands", hide = true)]
     dump_commands: bool,
 
-    /// Jack's own test surface (#282): list the `output-styles/*.md` payload of each
-    /// `--plugin-dir` root. Accounting only — selection is not observed. Hidden.
+    // Jack's own test surface (#282): list the `output-styles/*.md` payload of each `--plugin-dir`
+    // root. Accounting only — selection is not observed. Hidden.
+    /// List the output styles each plugin directory contributes.
     #[arg(long = "dump-output-styles", hide = true)]
     dump_output_styles: bool,
 
-    /// Jack's own test surface (#70): resolve the cwd's transcript/session path. Hidden.
+    // Jack's own test surface (#70): resolve the cwd's transcript/session path. Hidden.
+    /// Print the cwd's session and transcript path.
     #[arg(long = "dump-session", hide = true)]
     dump_session: bool,
 
-    /// Jack's own test surface (#140): print the **advertised model tool array** — the exact
-    /// `{name, description, input_schema}` definitions the live turn sends to the model (the
-    /// built-ins plus the SAGE tools). `--json` emits the full array; otherwise one name per
-    /// line. This is the wire-side view of "what the model can call", used to prove the SAGE
-    /// kanban tools are advertised. Hidden — not part of Jack's user-facing CLI.
+    // Jack's own test surface (#140): print the **advertised model tool array** — the exact `{name,
+    // description, input_schema}` definitions the live turn sends to the model (the built-ins plus
+    // the SAGE tools). `--json` emits the full array; otherwise one name per line. This is the
+    // wire-side view of "what the model can call", used to prove the SAGE kanban tools are
+    // advertised. Hidden — not part of Jack's user-facing CLI.
+    /// Print the tool array advertised to the model.
     #[arg(long = "dump-tools", hide = true)]
     dump_tools: bool,
 
-    /// Record the **current directory** as trusted (#188) and exit. This is the one-line command
-    /// the first-run refusal names. Jack's own design; the trust record lives in Jack's config home.
+    // Record the **current directory** as trusted (#188) and exit. This is the one-line command the
+    // first-run refusal names. Jack's own design; the trust record lives in Jack's config home.
+    /// Trust the current directory and exit.
     #[arg(long = "trust-workspace")]
     trust_workspace: bool,
 
-    /// Jack's own test surface (#188): print the **resolved workspace trust** for the current
-    /// directory — `trusted` or `untrusted`. This is the surface `ops/workspace-trust-gate.sh`
-    /// asks the binary (never the library). Hidden — not part of Jack's user-facing CLI.
+    // Jack's own test surface (#188): print the **resolved workspace trust** for the current
+    // directory — `trusted` or `untrusted`. This is the surface `ops/workspace-trust-gate.sh` asks
+    // the binary (never the library). Hidden — not part of Jack's user-facing CLI.
+    /// Print the resolved workspace trust.
     #[arg(long = "dump-trust", hide = true)]
     dump_trust: bool,
 
-    /// Jack's own test surface (#187): print the **system prompt a turn sends to the model** —
-    /// Jack's default identity plus the discovered-skills section. This is the wire-side view of
-    /// "what the model is TOLD it can do", used to prove the skills Jack ships reach the model.
-    /// Hidden — not part of Jack's user-facing CLI.
+    // Jack's own test surface (#187): print the **system prompt a turn sends to the model** —
+    // Jack's default identity plus the discovered-skills section. This is the wire-side view of
+    // "what the model is TOLD it can do", used to prove the skills Jack ships reach the model.
+    // Hidden — not part of Jack's user-facing CLI.
+    /// Print the system prompt a turn sends.
     #[arg(long = "dump-system-prompt", hide = true)]
     dump_system_prompt: bool,
 
-    /// Jack's own test surface (P-21..P-29): print the **sub-agent definitions** — each type's
-    /// when-to-use text and its OWN system prompt (or the fallback). This is the surface that
-    /// proves a sub-agent is sent its own prompt, not the lead's. Hidden — not part of
-    /// Jack's user-facing CLI.
+    // Jack's own test surface (P-21..P-29): print the **sub-agent definitions** — each type's
+    // when-to-use text and its OWN system prompt (or the fallback). This is the surface that proves
+    // a sub-agent is sent its own prompt, not the lead's. Hidden — not part of Jack's user-facing
+    // CLI.
+    /// Print the sub-agent definitions.
     #[arg(long = "dump-agents", hide = true)]
     dump_agents: bool,
 
-    /// Jack's own test surface (#167): print the **resolved session effort level** (default
-    /// `high`) — the exact value the provider sends as `output_config.effort`. This is the
-    /// state surface the TUI reads back for its effort token. Hidden — not part of
-    /// Jack's user-facing CLI.
+    // Jack's own test surface (#167): print the **resolved session effort level** (default `high`)
+    // — the exact value the provider sends as `output_config.effort`. This is the state surface the
+    // TUI reads back for its effort token. Hidden — not part of Jack's user-facing CLI.
+    /// Print the resolved session effort level.
     #[arg(long = "dump-effort", hide = true)]
     dump_effort: bool,
 
-    /// Jack's own test surface (#175): render the **SAGE-backed task board** — ask SAGE
-    /// (`sage_backlog`) for the tasks and account them per status. SAGE is authoritative
-    /// (operator ruling 143cabe); there is no local store. A SAGE call that cannot be made is
-    /// **broken** (exit 2), never a silent empty board. Hidden — not part of
-    /// Jack's user-facing CLI.
+    // Jack's own test surface (#175): render the **SAGE-backed task board** — ask SAGE
+    // (`sage_backlog`) for the tasks and account them per status. SAGE is authoritative (operator
+    // ruling 143cabe); there is no local store. A SAGE call that cannot be made is **broken** (exit
+    // 2), never a silent empty board. Hidden — not part of Jack's user-facing CLI.
+    /// Print the SAGE-backed task board.
     #[arg(long = "dump-tasks", hide = true)]
     dump_tasks: bool,
 
-    /// Jack's own test surface (#175): a **self-contained** proof that **SAGE wins on
-    /// disagreement** — stage a local journal write that disagrees with a synthetic SAGE board and
-    /// verify the resolved view keeps SAGE's status. Exits non-zero if the local file won. Hidden.
+    // Jack's own test surface (#175): a **self-contained** proof that **SAGE wins on disagreement**
+    // — stage a local journal write that disagrees with a synthetic SAGE board and verify the
+    // resolved view keeps SAGE's status. Exits non-zero if the local file won. Hidden.
+    /// Prove that SAGE wins on disagreement.
     #[arg(long = "tasks-sage-wins", hide = true)]
     tasks_sage_wins: bool,
 
-    /// Jack's own test surface (#140): run a **SAGE kanban round trip** through the registered
-    /// model tools — create a task (`sage_task`), read it back (`sage_backlog`), then move it
-    /// `planned → in_progress → done` — printing the raw outcome of each step. Exits non-zero if
-    /// any transition did not take. Hidden — not part of Jack's user-facing CLI.
+    // Jack's own test surface (#140): run a **SAGE kanban round trip** through the registered model
+    // tools — create a task (`sage_task`), read it back (`sage_backlog`), then move it `planned →
+    // in_progress → done` — printing the raw outcome of each step. Exits non-zero if any transition
+    // did not take. Hidden — not part of Jack's user-facing CLI.
+    /// Run a SAGE kanban round trip.
     #[arg(long = "sage-board", hide = true)]
     sage_board: bool,
 
-    /// Emit machine-readable JSON for a `--dump-*` surface. Hidden.
+    /// Emit machine-readable JSON for a `--dump-*` surface.
     #[arg(long = "json", hide = true)]
     json: bool,
 
-    /// Settings file path or inline JSON — highest precedence for `--dump-config` (§2.1).
+    // Settings file path or inline JSON — highest precedence for `--dump-config` (§2.1).
+    /// Settings file path or inline JSON.
     #[arg(long = "settings", value_name = "file-or-json")]
     settings: Option<String>,
 
-    /// MCP servers: a JSON object or file with an `mcpServers` map (docs/spec/core/cli-surface.md §3).
+    // MCP servers: a JSON object or file with an `mcpServers` map (docs/spec/core/cli-surface.md
+    // §3).
+    /// MCP servers: a JSON object or a file with an mcpServers map.
     #[arg(long = "mcp-config", value_name = "configs")]
     mcp_config: Option<String>,
 
-    /// Load plugins from a directory for this session only (#172, surface parity S10).
-    /// Repeatable — one path per occurrence (observed: the flag repeats). Each occurrence is ONE
-    /// plugin root: `agents` renders its roster (#158), and a session turn loads the root's
-    /// skills/commands/output-styles/hooks (#282). On a top-level COMMAND that cannot consume it
-    /// the flag REFUSES with a named reason (`run`), and it stays visible so the surface gate
-    /// counts it.
+    // Load plugins from a directory for this session only (#172, surface parity S10). Repeatable —
+    // one path per occurrence (observed: the flag repeats). Each occurrence is ONE plugin root:
+    // `agents` renders its roster (#158), and a session turn loads the root's
+    // skills/commands/output-styles/hooks (#282). On a top-level COMMAND that cannot consume it the
+    // flag REFUSES with a named reason (`run`), and it stays visible so the surface gate counts it.
+    /// Load plugins from a directory for this session. Repeatable.
     #[arg(long = "plugin-dir", value_name = "path")]
     plugin_dir: Vec<PathBuf>,
 
-    /// Comma-separated list of setting sources to load (#168, surface parity S6): `user`, `project`,
-    /// `local`. This value is **validated** — an unknown source is refused with a named
-    /// error and exit 1 — while the sibling `--messaging-socket-path` is **not** validated. The next
-    /// token is taken as the value even when it looks like a flag (`--setting-sources -p` validates
-    /// `-p` as a source), so `allow_hyphen_values` reproduces the greedy-value contract. The
-    /// selection gates which settings layers the config surfaces read; the whole list is accepted
-    /// when empty (the observed `--setting-sources "" -p hi` runs).
+    // Comma-separated list of setting sources to load (#168, surface parity S6): `user`, `project`,
+    // `local`. This value is **validated** — an unknown source is refused with a named error and
+    // exit 1 — while the sibling `--messaging-socket-path` is **not** validated. The next token is
+    // taken as the value even when it looks like a flag (`--setting-sources -p` validates `-p` as a
+    // source), so `allow_hyphen_values` reproduces the greedy-value contract. The selection gates
+    // which settings layers the config surfaces read; the whole list is accepted when empty (the
+    // observed `--setting-sources "" -p hi` runs).
+    /// Comma-separated settings sources to load: user, project, local.
     #[arg(
         long = "setting-sources",
         value_name = "sources",
@@ -580,35 +618,38 @@ struct Cli {
     )]
     setting_sources: Option<String>,
 
-    /// Only use MCP servers from `--mcp-config`, ignoring all other MCP configurations (#168,
-    /// surface parity S6). A **boolean** (the flag takes no value);
-    /// when set, MCP discovery consults `--mcp-config` alone and ignores the settings layers and
-    /// `.mcp.json`.
+    // Only use MCP servers from `--mcp-config`, ignoring all other MCP configurations (#168,
+    // surface parity S6). A **boolean** (the flag takes no value); when set, MCP discovery consults
+    // `--mcp-config` alone and ignores the settings layers and `.mcp.json`.
+    /// Use only the MCP servers in --mcp-config.
     #[arg(long = "strict-mcp-config", action = ArgAction::SetTrue)]
     strict_mcp_config: bool,
 
-    /// Unix domain socket path for the UDS messaging server (#168, surface parity S6). Defaults to
-    /// Jack's per-uid `<tmp>/jack-<uid>/<pid>.sock`; the held session binds the peer inbox here.
-    /// The path is **NOT validated** (the observed behavior — a path whose directory does
-    /// not exist is accepted, not refused).
+    // Unix domain socket path for the UDS messaging server (#168, surface parity S6). Defaults to
+    // Jack's per-uid `<tmp>/jack-<uid>/<pid>.sock`; the held session binds the peer inbox here. The
+    // path is **NOT validated** (the observed behavior — a path whose directory does not exist is
+    // accepted, not refused).
+    /// Unix socket path for the session messaging server.
     #[arg(long = "messaging-socket-path", value_name = "path")]
     messaging_socket_path: Option<PathBuf>,
 
-    /// Permission mode for the session (§3): `acceptEdits`, `bypassPermissions`, `default`,
-    /// `dontAsk`, or `plan`. Drives the permission engine; the interactive path (#81) records it
-    /// for the status line and asks the renderer for decisions (#75).
+    // Permission mode for the session (§3): `acceptEdits`, `bypassPermissions`, `default`,
+    // `dontAsk`, or `plan`. Drives the permission engine; the interactive path (#81) records it for
+    // the status line and asks the renderer for decisions (#75).
+    /// Permission mode: acceptEdits, bypassPermissions, default, dontAsk, or plan.
     #[arg(long = "permission-mode", value_name = "mode")]
     permission_mode: Option<String>,
 
-    /// Bypass all permission checks (docs/spec/core/cli-surface.md §3). Jack's OWN flag — a
-    /// deliberate divergence in name (REMOVED, not aliased: see
-    /// docs/operator-decisions.md, 2026-10-12). When set, the engine is allow-all even if
-    /// `JACK_PERM_DENY` is set.
+    // Bypass all permission checks (docs/spec/core/cli-surface.md §3). Jack's OWN flag — a
+    // deliberate divergence in name (REMOVED, not aliased: see docs/operator-decisions.md,
+    // 2026-10-12). When set, the engine is allow-all even if `JACK_PERM_DENY` is set.
+    /// Bypass all permission checks.
     #[arg(long = "no-guardrails", action = ArgAction::SetTrue)]
     no_guardrails: bool,
 
-    /// Enable bypassing all permission checks as an available option, without it being enabled
-    /// by default (§3). Accepted; it does not itself bypass checks.
+    // Enable bypassing all permission checks as an available option, without it being enabled by
+    // default (§3). Accepted; it does not itself bypass checks.
+    /// Offer bypassing permission checks as an available option.
     #[arg(long = "allow-no-guardrails", action = ArgAction::SetTrue)]
     allow_no_guardrails: bool,
 
@@ -616,7 +657,8 @@ struct Cli {
     #[arg(short = 'c', long = "continue", action = ArgAction::SetTrue)]
     continue_: bool,
 
-    /// Resume a session by ID (a UUID; spec session-store §5).
+    // Resume a session by ID (a UUID; spec session-store §5).
+    /// Resume a session by ID.
     #[arg(short = 'r', long = "resume", value_name = "session-id")]
     resume: Option<String>,
 
@@ -632,54 +674,66 @@ struct Cli {
     #[arg(long = "no-session-persistence", action = ArgAction::SetTrue)]
     no_session_persistence: bool,
 
-    /// The prompt to run. A leading non-option token is a prompt, not a subcommand (§2).
+    // The prompt to run. A leading non-option token is a prompt, not a subcommand (§2).
+    /// The prompt to run. A leading non-option token is a prompt, not a subcommand.
     prompt: Option<String>,
 
-    /// Subcommands Jack REFUSES by name (#155 bucket D): `install`, `update`, `doctor`,
-    /// `setup-token` manage a native auto-updater and subscription login. Jack ships a
-    /// signed tarball and installs the new one, so these exist only to say so — they are here, and
-    /// counted present by the surface gate, but they refuse with a named reason and never act.
-    /// Jack's OWN hidden `sage` command (#218) shares this slot; see [`TopSubcommand`].
+    // Subcommands Jack REFUSES by name (#155 bucket D): `install`, `update`, `doctor`,
+    // `setup-token` manage a native auto-updater and subscription login. Jack ships a signed
+    // tarball and installs the new one, so these exist only to say so — they are here, and counted
+    // present by the surface gate, but they refuse with a named reason and never act. Jack's OWN
+    // hidden `sage` command (#218) shares this slot; see [`TopSubcommand`].
+    /// Available subcommands.
     #[command(subcommand)]
     command: Option<TopSubcommand>,
 
     // --- #155 bucket A: ACCEPT-AND-IGNORE flags. Each parses and does NOTHING; ignoring is the
     // correct behaviour for a local-gateway build, and the reason is on each line. They are read
     // once in `acknowledge_noop_flags` (their entire behaviour) so no dead-code lint hides them. ---
-    /// Accepted and ignored: this build ships no browser bridge (#155 A).
+    // Accepted and ignored: this build ships no browser bridge (#155 A).
+    /// Accepted and ignored: no browser bridge.
     #[arg(long = "chrome", action = ArgAction::SetTrue)]
     chrome: bool,
-    /// Accepted and ignored: the negation of `--chrome`, which Jack never implements (#155 A).
+    // Accepted and ignored: the negation of `--chrome`, which Jack never implements (#155 A).
+    /// Accepted and ignored: the negation of --chrome.
     #[arg(long = "no-chrome", action = ArgAction::SetTrue)]
     no_chrome: bool,
-    /// Accepted and ignored: Jack ships no vendor IDE extension to auto-connect to (#155 A).
+    // Accepted and ignored: Jack ships no vendor IDE extension to auto-connect to (#155 A).
+    /// Accepted and ignored: no vendor IDE extension.
     #[arg(long = "ide", action = ArgAction::SetTrue)]
     ide: bool,
-    /// Accepted and ignored: Jack drives no terminal-emulator panes (#155 A).
+    // Accepted and ignored: Jack drives no terminal-emulator panes (#155 A).
+    /// Accepted and ignored: no terminal-emulator panes.
     #[arg(long = "tmux", action = ArgAction::SetTrue)]
     tmux: bool,
-    /// Accepted and ignored: PR-linked sessions are a hosted-service feature Jack does not have
-    /// (#155 A).
+    // Accepted and ignored: PR-linked sessions are a hosted-service feature Jack does not have
+    // (#155 A).
+    /// Accepted and ignored: no PR-linked sessions.
     #[arg(long = "from-pr", value_name = "pr", num_args = 0..=1)]
     from_pr: Option<String>,
-    /// Accepted and ignored: Jack's endpoints are local, so there is no hosted cost to meter
-    /// (#155 A).
+    // Accepted and ignored: Jack's endpoints are local, so there is no hosted cost to meter (#155
+    // A).
+    /// Accepted and ignored: no hosted cost to meter.
     #[arg(long = "max-budget-usd", value_name = "amount")]
     max_budget_usd: Option<String>,
-    /// Accepted and ignored: API beta headers are a vendor wire feature the local gateway decides,
-    /// not the client (#155 A).
+    // Accepted and ignored: API beta headers are a vendor wire feature the local gateway decides,
+    // not the client (#155 A).
+    /// Accepted and ignored: beta headers are decided by the gateway.
     #[arg(long = "betas", value_name = "betas", num_args = 1..)]
     betas: Vec<String>,
-    /// Accepted and ignored: Jack has no vendor file store to download resources from at startup
-    /// (#155 A).
+    // Accepted and ignored: Jack has no vendor file store to download resources from at startup
+    // (#155 A).
+    /// Accepted and ignored: no file store to download from.
     #[arg(long = "file", value_name = "specs", num_args = 1..)]
     file: Vec<String>,
-    /// Accepted and ignored: Jack already runs none of the vendor subsystems `--bare` skips
-    /// (#155 A).
+    // Accepted and ignored: Jack already runs none of the vendor subsystems `--bare` skips (#155
+    // A).
+    /// Accepted and ignored: already the default here.
     #[arg(long = "bare", action = ArgAction::SetTrue)]
     bare: bool,
-    /// Accepted and ignored: a deprecated alias (use `--debug`); Jack accepts it and
-    /// does nothing (#155 A).
+    // Accepted and ignored: a deprecated alias (use `--debug`); Jack accepts it and does nothing
+    // (#155 A).
+    /// Accepted and ignored: deprecated alias for --debug.
     #[arg(long = "mcp-debug", action = ArgAction::SetTrue)]
     mcp_debug: bool,
 }
@@ -735,13 +789,15 @@ enum TopSubcommand {
     // the dispatch in `run`.
     /// List configured agents
     Agents {
-        /// `agents` takes NO positional argument. A stray token is refused with the observed
-        /// `too many arguments` message (see `run`), so this hidden slot exists to CAPTURE the
-        /// token rather than let clap emit its own wording.
+        // `agents` takes NO positional argument. A stray token is refused with the observed `too
+        // many arguments` message (see `run`), so this hidden slot exists to CAPTURE the token
+        // rather than let clap emit its own wording.
+        /// Extra argument. Records, not errors.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         extra: Vec<String>,
-        /// Comma-separated list of setting sources to load (user, project, local). Validated — an
-        /// unknown source is refused — because the top-level `--setting-sources` is not global.
+        // Comma-separated list of setting sources to load (user, project, local). Validated — an
+        // unknown source is refused — because the top-level `--setting-sources` is not global.
+        /// Comma-separated settings sources: user, project, local.
         #[arg(
             long = "setting-sources",
             value_name = "sources",
