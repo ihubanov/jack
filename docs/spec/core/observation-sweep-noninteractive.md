@@ -199,9 +199,13 @@ The numeric fold stays in `conformance/surface-gaps.txt` (declared) + `ops/surfa
 > fresh `ops/surface-coverage-gate.sh` run against a then-current artifact.
 > On main at `092d8671` the `agents` and `mcp` rows below are epoch cells, not today's: `agents`
 > ACTS (`crates/jack-cli/src/main.rs:916`, `return dump::agent_roster(&cli.plugin_dir);`) and
-> `mcp` ACTS under `live-transport` (variant `main.rs:717-721`, dispatched `:975`); a
-> `--plugin-dir` root reaches only a session or the argument-valid `agents` arm, because the
-> guard at `main.rs:930` now carries `&& cli.command.is_some()`.
+> `mcp` ACTS under `live-transport` (variant `main.rs:717-721`, dispatched `:975`, with the
+> refusal path asserting it at the `unreachable!` arm `:805-809`). A `--plugin-dir` root reaches
+> a session (launch `:1347`/`:1483`, skills discovery `:1397`/`:1429`), the argument-valid
+> `agents` arm (`:916`), and the five dump surfaces that take it (`--dump-skills` `:1157`,
+> `--dump-hooks` `:1160`, `--dump-commands` `:1163`, `--dump-output-styles` `:1166`,
+> `--dump-system-prompt` `:1182`; `--dump-mcp` `:1154` does not). Every acting subcommand leaf
+> still refuses by name (`:930-931`), because the guard now carries `&& cli.command.is_some()`.
 
 **Gap table (non-interactive — the #164–#172 items):**
 
