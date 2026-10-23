@@ -209,6 +209,15 @@ do_self_test() {
   if out="$(run "$tmp/tree")"; then ok "allowlisted exact path:line (colon in content) -> GREEN (excused)"
   else bad "allowlist: a listed path:line with colon-bearing content was still RED: $out"; fi
 
+  # 4b. NON-VACUITY of the #242 allowlist: the SAME denylist token class used by the jack-sage
+  #     entries ("beast") in ordinary PROSE, at a file/line that is NOT allowlisted, is still RED.
+  #     This is the control that proves the exemption excuses an exact path:line, not the word.
+  printf 'The beast fleet shares one memory node.\n' > "$tmp/tree/notes.md"
+  if out="$(run "$tmp/tree")"; then bad "beast-prose: expected RED (unlisted), got GREEN — the allowlist is excusing the WORD"
+  elif printf '%s' "$out" | grep -q 'notes.md:1'; then ok "prose 'beast' at an UNLISTED path:line -> RED (exemption is narrow, not the word)"
+  else bad "beast-prose: RED for the WRONG reason: $out"; fi
+  rm -f "$tmp/tree/notes.md"
+
   # 5. the SAME token at a DIFFERENT line -> RED (per-line, not per-token)
   printf 'let v = "anthropic-version";\n// extra\n' > "$tmp/tree/crates/jack-provider/src/wire.rs"
   if out="$(run "$tmp/tree")"; then bad "line-drift: expected RED (token moved off line 7), got GREEN"
