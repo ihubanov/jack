@@ -197,11 +197,18 @@ prints `ok: verdict under the current runner is OK (exit 0)`, `ok: verdict under
 STALE (exit 1)`, `ok: missing gate_runner_sha -> INDETERMINATE`, `ok: missing verdict_runner_sha ->
 INDETERMINATE`, then `SELF-TEST PASS`, and only then runs live and exits 3 with `INDETERMINATE: no
 'verdict_runner_sha:' line in docs/gates/m8-clean-container-gate.evidence.` — that job's red was the
-operator residual, not an untested branch. The artifact-trio half is covered by the generator's own
-`--self-test` (36 assertions at this read, including `git axes agree, trio differs -> STALE (not
-DRIFT)` and `the STALE remedy does NOT recommend --write`), which is the first script line of
-`m8-evidence-drift`; that job is path-gated on `.evidence-shared`, so its ABSENCE from a pipeline
-says nothing about the branch under review.
+operator residual, not an untested branch. The artifact-trio half has a LIVE witness too, on a
+pipeline that actually built: `m8-evidence-staleness` job **78935** on main push pipeline **5979** @
+`f10a889c` (af=true, finished 05:57:31Z) runs `python3 ops/m8-evidence-generate.py --check --only
+artifact` as its first script line and compares **three artifact keys** —
+`STALE — 3 key(s) compared (git: 0, artifact: 3); artifact present`,
+`committed: artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz` vs
+`derived: artifact: jack-v0.2.0-gf10a889c2-linux-x64.tar.gz` — then exits 1. That is the
+artifact-STALE cell exercised end-to-end in production, with no `--write`, not a self-test. The
+generator's `--self-test` (36 assertions at this read, including `git axes agree, trio differs ->
+STALE (not DRIFT)` and `the STALE remedy does NOT recommend --write`) remains the harness check, and
+is the first script line of `m8-evidence-drift`; that job is path-gated on `.evidence-shared`, so its
+ABSENCE from a pipeline says nothing about the branch under review.
 
 **Classify a red by the JOB NAME plus a message-line grep, never by the trace tail** — the two STALE
 verdicts are not the same measurement. `m8-gate-staleness`'s `STALE` (exit 1) compares
