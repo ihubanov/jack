@@ -816,9 +816,10 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: Option<crate::plugin_cmd::PluginCommand>,
     },
-    /// Jack's OWN hidden command (#178): advertise this pane in herdr's pane metadata — the
-    /// registration envelope, one `pane report-metadata` call per refresh carrying the merged
-    /// scheme-A/scheme-B token set. Hidden like `sage`: an internal control surface.
+    // Jack's OWN hidden command (#178): the registration envelope, one `pane report-metadata`
+    // call per refresh carrying the merged scheme-A/scheme-B token set. Hidden like `sage`: an
+    // internal control surface.
+    /// Advertise this pane in herdr's pane metadata.
     #[command(hide = true)]
     Herdr {
         #[command(subcommand)]
@@ -863,7 +864,7 @@ enum AuthRefused {
     Status,
 }
 
-/// The reason each refused command prints, naming what Jack does INSTEAD (#155 D).
+// The reason each refused command prints, naming what Jack does INSTEAD (#155 D).
 fn refused_reason(cmd: &TopSubcommand) -> &'static str {
     match cmd {
         TopSubcommand::Sage { .. } => {
