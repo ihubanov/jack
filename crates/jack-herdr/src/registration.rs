@@ -24,12 +24,13 @@
 //! - **Scheme A** (stream discovery, `herdr-agent-stream/1`): `stream_proto`, `stream_sock`,
 //!   `stream_fmt`, optional `stream_session` (`pane-protocol.md:46-51`).
 //!
-//! Scheme A is emitted **only when the caller supplies a path that is an existing socket** —
-//! advertising a `stream_sock` herdr-web's `lstat` check rejects would send it into a failed
+//! Scheme A is emitted **only when the caller supplies a path that is an existing, non-symlink
+//! socket** — herdr-web `lstat`s the advertised path and requires *a socket, not a symlink*
+//! (`pane-protocol.md:238-239`), so advertising anything else would send it into a failed
 //! connect instead of its clean terminal fallback (`pane-protocol.md:241-242` makes the token the
-//! contract). Existence only: a stale socket with no listener passes, because liveness is not
-//! probed. Scheme B alone is what the observed CLI advertises, so a producer with no stream
-//! degrades to exactly that.
+//! contract). Ownership by the client's uid is not checked here. Existence only: a stale socket
+//! with no listener passes, because liveness is not probed. Scheme B alone is what the observed
+//! CLI advertises, so a producer with no stream degrades to exactly that.
 //!
 //! ## Required-ness (do not overstate)
 //!
@@ -159,14 +160,18 @@ impl PaneRegistration {
         tokens
     }
 
-    /// Refuse a `stream_sock` that is not an existing socket.
+    /// Refuse a `stream_sock` that is not an existing, non-symlink socket.
     ///
     /// The token is the contract (`pane-protocol.md:241-242`); advertising a path herdr-web's
     /// `lstat` check rejects would produce a failed connect, not the clean terminal fallback.
+    /// This mirrors two of the client's three `lstat` conditions (`pane-protocol.md:238-239`):
+    /// *is a socket* and *not a symlink*, checked with `symlink_metadata` so a symlink to a real
+    /// socket is refused here rather than advertised and rejected downstream. Ownership by the
+    /// client's uid is **not** checked.
     ///
     /// # Errors
     ///
-    /// [`Error::SocketNotListening`] when the path is missing or is not a socket.
+    /// [`Error::SocketNotListening`] when the path is missing, is a symlink, or is not a socket.
     pub fn verify_stream_socket(&self) -> Result<(), Error> {
         let Some(stream) = &self.stream else {
             return Ok(());
@@ -174,7 +179,7 @@ impl PaneRegistration {
         if !stream.sock.is_absolute() {
             return Err(Error::SocketNotAbsolute(stream.sock.clone()));
         }
-        match std::fs::metadata(&stream.sock) {
+        match std::fs::symlink_metadata(&stream.sock) {
             Ok(meta) if meta.file_type().is_socket() => Ok(()),
             _ => Err(Error::SocketNotListening(stream.sock.clone())),
         }
@@ -589,6 +594,34 @@ mod tests {
         assert_eq!(
             registrar.refresh_once(),
             Err(Error::SocketNotListening(not_a_socket))
+        );
+        assert!(
+            calls(&dir).iter().all(|c| c != "pane report-metadata"),
+            "refused before advertising: {:?}",
+            calls(&dir)
+        );
+    }
+
+    #[test]
+    fn a_symlink_to_a_socket_is_refused_but_the_target_is_accepted() {
+        let dir = tmp_dir("symlink");
+        let bin = fake_herdr(&dir, true);
+        let target = listen(&dir);
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Positive control in the same test: the real socket passes the guard, so the refusal
+        // below cannot be vacuous (a guard that refuses everything would fail this line).
+        assert_eq!(
+            stream_registration(target.clone()).verify_stream_socket(),
+            Ok(())
+        );
+
+        let reg = stream_registration(link.clone());
+        let registrar = Registrar::new(&bin, reg);
+        assert_eq!(
+            registrar.refresh_once(),
+            Err(Error::SocketNotListening(link))
         );
         assert!(
             calls(&dir).iter().all(|c| c != "pane report-metadata"),
