@@ -117,8 +117,8 @@ Two limits still stand:
 
 | id | row | status | evidence / gap |
 |---|---|---|---|
-| T-32 | Spinner with a verb chosen **once per turn**, plus elapsed / tokens / tokens-per-second | `PRESENT` | spinner and some counters exist; verb stability and tok/s unverified |
-| T-33 | A terse idle status line when no turn is running | `PRESENT` | `status.rs` is 32 lines and stopped drawing the slash hint because dispatch is absent |
+| T-32 | Spinner with a verb chosen **once per turn**, plus elapsed / tokens / tokens-per-second | `PRESENT` | spinner and some counters exist. The acceptance grid is witnessed in-tree: `tui::tests::status_row_is_idle_then_working_then_the_stop_label` (`crates/jack-tui/src/tui.rs:2623` @ `fbbb9593`, comment `:2618` "grid 1/idle") drives the working row through `Row::working` (`:1351`) and asserts the `40 tok` cell; the rate cell is `format!(" · {tps:.1} tok/s")` (`crates/jack-tui/src/status.rs:344`) asserted by the joined-row test (`:535`). Unverified: verb **stability** across a turn (one verb per turn, not merely a verb), and no live-turn pty assertion |
+| T-33 | A terse idle status line when no turn is running | `PRESENT` | `status.rs` is 32 lines and stopped drawing the slash hint because dispatch is absent. The idle and two-theme acceptance grids are witnessed in-tree: the idle arm of `tui::tests::status_row_is_idle_then_working_then_the_stop_label` (`crates/jack-tui/src/tui.rs:2623` @ `fbbb9593`) draws `Row::idle` (`:1353`, keymap hints, no verb); `tui::tests::the_same_row_renders_under_two_themes` (`:2674`, comment `:2671` "grid 3") renders one row under two themes with per-span `theme.resolve` and asserts the renders differ exactly on the overridden tokens (`:2702-:2709`). No live-turn pty assertion |
 | T-34 | A structured **statusline payload** handed to a user-supplied formatter | `PRESENT` | spec §7.2. Cross-check the field list against the `statusline-setup` sub-agent row `P-28`, which documents the same schema — the two must agree (field list reconciled in `docs/spec/tui/statusline.md`, shared with `P-28`) |
 
 ## 8. Permission prompts (spec §8)
