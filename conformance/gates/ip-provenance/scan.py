@@ -36,9 +36,16 @@ FLAG = re.compile(
     re.I,
 )
 # Clean-room attestations that must NOT flag (negations are the opposite of a citation).
+# The last alternative is the clean-room GUARD'S OWN REFUSAL, quoted verbatim in a spec page
+# ("Clean-room guard: this command reads the reference source tree, which is blocked…"): the
+# guard naming itself is the attestation that the read was BLOCKED, not a citation of it. It is
+# anchored on the refusal's own shape (`: this command reads` / `: reading`), never the bare
+# phrase "clean-room guard", so a sentence that merely MENTIONS the guard still FLAGs when it
+# also cites the source tree. Self-test arms (4)/(5) pin both directions on one sentence.
 NEG = re.compile(
     r"no reference source|never (from|by|read)|not the `?claude-local`? reference tree|"
-    r"without reading|not from the reference",
+    r"without reading|not from the reference|"
+    r"clean-room guard:\s+(this command reads|reading)\b",
     re.I,
 )
 
@@ -126,12 +133,15 @@ def self_test():
     over a scratch copy that is (1) clean -> exit 0 with a parseable row count, (2) planted
     with a reference-source row -> exit NON-ZERO *and* print `FLAG <...999-selftest.md>` plus
     that row's basis, (3) planted with a clean-room negation -> exit 0 *and* the OK line's
-    `scanned N provenance rows` is (1)'s count + 1.
+    `scanned N provenance rows` is (1)'s count + 1, and (4)/(5) a SPEC page in both
+    directions on ONE sentence: with the guard marker removed it FLAGs (4 = control), and
+    quoted as the clean-room guard's own refusal it exits 0 (5).
 
     rc alone is not enough in either direction: a traceback satisfies (2) without ever
     flagging a row, and a scan that never opens the planted file satisfies (3) without ever
     reading it. The (3) count is asserted RELATIVE to (1)'s so the control does not rot when
-    rows are added upstream."""
+    rows are added upstream. (4) runs BEFORE (5) for the same reason: it proves the planted
+    spec page is read, so (5)'s exit 0 cannot be a page the scan never opened."""
     here = os.path.abspath(__file__)                                    # .../conformance/gates/ip-provenance/scan.py
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(here))))
     tmp = tempfile.mkdtemp(prefix="ip-gate-")
@@ -192,9 +202,41 @@ def self_test():
                   f"expected {base_rows + 1} (clean {base_rows} + the planted row) — the "
                   "count does not include the planted file, so exit 0 proves it was never read.")
             return 1
+        # (4) the SPEC-page exemption is NARROW, proven in one run on one page: the guard's
+        # refusal banner (must NOT flag) sits directly above a genuine source citation (must
+        # flag, and be the ONLY flag). This is both directions at once — a bare exit 0 could be
+        # a page never read, and a bare exit 1 could be an exemption that stopped nothing.
+        spec_page = os.path.join(tmp, "docs", "spec", "999-selftest.md")
+        os.makedirs(os.path.dirname(spec_page), exist_ok=True)
+        banner = ("Clean-room guard: this command reads the reference source tree, which is "
+                  "blocked. RUN the reference CLI and capture behavior instead.")
+        cite = "This page cites claude-local/src/foo.ts as its basis."
+        with open(spec_page, "w", encoding="utf-8") as fh:
+            fh.write(banner + "\n" + cite + "\n")
+        rc4, out4 = run(tmp)
+        missing = [tok for tok in ("FLAG ", "999-selftest.md", cite, "FAIL: 1 row(s)")
+                   if tok not in out4]
+        if rc4 == 0 or missing or "Clean-room guard" in out4:
+            print(f"SELF-TEST FAIL: a spec page mixing the guard banner and a real citation "
+                  f"exited {rc4}; expected NON-ZERO naming the citation and ONLY it (missing: "
+                  f"{'; '.join(missing) or 'none'}; banner wrongly flagged: "
+                  f"{'Clean-room guard' in out4}).")
+            return 1
+        # (5) the banner ALONE -> exit 0. (4) ran first and proved this page is read, so a green
+        # here cannot be a page the scan never opened.
+        with open(spec_page, "w", encoding="utf-8") as fh:
+            fh.write(banner + "\n")
+        rc5, out5 = run(tmp)
+        if rc5 != 0 or "OK: 0 rows" not in out5:
+            print("SELF-TEST FAIL: a spec page quoting the clean-room guard's own refusal "
+                  f"exited {rc5}; the read it attests was BLOCKED and must not FLAG:")
+            print(out5)
+            return 1
         print(f"SELF-TEST PASS: clean corpus exit 0 (scanned {base_rows} rows); planted "
               "reference-source row exit NON-ZERO and FLAGs `999-selftest.md` with its basis; "
-              f"clean-room negation exit 0 (scanned {planted_rows} rows = {base_rows} + 1).")
+              f"clean-room negation exit 0 (scanned {planted_rows} rows = {base_rows} + 1); "
+              "a spec page with the guard banner above a real citation flags that citation "
+              "ONLY, and the banner alone exits 0.")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -257,6 +299,12 @@ def generate(root):
         "source\", \"reference source tree\", `src/ink/`). Clean-room **negations** (\"no reference",
         "source read\", \"never from the reference source\", \"not the `claude-local` reference tree\")",
         "are explicitly not flagged — they are the attestation, not a citation.",
+        "",
+        "So is the clean-room **guard's own refusal**, quoted verbatim (`Clean-room guard: this",
+        "command reads …` / `Clean-room guard: reading …`): the guard naming itself is the",
+        "attestation that the read was BLOCKED. That negation is anchored on the refusal's own",
+        "shape, so a sentence that merely mentions the guard still FLAGs when it also cites the",
+        "source tree. `--self-test` pins both directions on one sentence.",
         "",
         "## Also checked",
         "",

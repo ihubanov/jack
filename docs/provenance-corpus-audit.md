@@ -28,6 +28,12 @@ source", "reference source tree", `src/ink/`). Clean-room **negations** ("no ref
 source read", "never from the reference source", "not the `claude-local` reference tree")
 are explicitly not flagged — they are the attestation, not a citation.
 
+So is the clean-room **guard's own refusal**, quoted verbatim (`Clean-room guard: this
+command reads …` / `Clean-room guard: reading …`): the guard naming itself is the
+attestation that the read was BLOCKED. That negation is anchored on the refusal's own
+shape, so a sentence that merely mentions the guard still FLAGs when it also cites the
+source tree. `--self-test` pins both directions on one sentence.
+
 ## Also checked
 
 - **recon-inventory containment**: no source-derived recon inventory is cited in `docs/spec`
