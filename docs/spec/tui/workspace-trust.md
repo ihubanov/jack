@@ -80,14 +80,17 @@ mechanism — the observed CLI asks **pre-session** questions through one framed
 
 This is Jack's intent under #202; it is **not** evidence about the observed CLI:
 
-- Jack should render the trust question with the **same dialog component** as the permission
-  prompt (`crates/jack-tui/src/permission_dialog.rs`), not the bare `read_line` teletype prompt it
-  uses today. The **strings** should come from this fixture, the way the permission-dialog strings
-  came from observation in #75.
-- **Why it is a `read_line` today:** Jack resolves trust at `main.rs:447`, while
-  `interactive::run_interactive` is at `:504` — **the TUI does not exist yet** when the question is
-  asked. The observed CLI evidently has no such problem. **Reordering that is jack-tui + jack-tools work
-  under #202, not this page's.**
+- The trust question is rendered by the TUI's **dialog component**
+  (`crates/jack-tui/src/permission_dialog.rs`; its `workspace_trust_dialog_matches_the_fixture_shape`
+  test is at `:661`) rather than the bare `read_line` teletype prompt it used to use. The
+  **strings** come from this fixture, the way the permission-dialog strings came from observation
+  in #75.
+- **Ordering, as shipped:** trust *resolution* still runs first — `main.rs:1287`
+  (`let trust = match workspace_trust(&cli)`) — while `interactive::run_interactive` is at
+  `main.rs:1356`. So the TUI does not exist yet when resolution runs; an interactive TTY run
+  therefore returns `Untrusted` without prompting (`main.rs:1531–1532`) and `run_interactive` asks
+  through the dialog once the screen is up. The former bare `read_line` in `workspace_trust` was
+  retired by that move (`main.rs:1525–1529`). The observed CLI evidently has no such problem.
 - **#188 behaviour is unchanged:** non-interactive still **FAILS** rather than hanging; the refusal
   stays **loud and named**; first run defaults to **not trusted**; there is **no bypass**. This page
   observes the observed CLI's *dialog*; it does not alter #188's resolution rules.
