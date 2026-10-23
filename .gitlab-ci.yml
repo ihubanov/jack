@@ -1625,11 +1625,32 @@ sage-url-ownership:
     GIT_DEPTH: "0"
   needs: [{job: build, optional: true}]
   before_script: []
-  # The `changes:` list is NOT narrowed — the job must still fire so a hand-edit is always seen. (The
-  # `optional: true` above is #198 flaw 2: an evidence-only commit gets a `changes:` match here but no
-  # `build` to need, so `--check` derives only the git fields and leaves the artifact lines committed.)
+  # WHAT GATES THESE JOBS: `rules:changes` — not a promise. The list is exactly the paths the check
+  # DERIVES from: the evidence, its generator and runner, the release-input surface `SUBJECT_FILES`
+  # names (`install.sh`, `bootstrap.sh`, `ops/release.sh`, `Cargo.toml`, `licensing/**/*`), the
+  # lockfile, `crates/**/*`, and this config file. A path the check reads that is MISSING here means
+  # an edit to it runs no check: `licensing/**/*` was absent until 2026-10-22, so an edit to a
+  # release-input surface the `gate_sha` axis is derived from fired nothing. `m8-gate-staleness`
+  # above is the job with NO filter; these two are deliberately narrower, firing only when what
+  # they derive from can change. The contract document (`docs/gates/m8-clean-container-gate.md`) is
+  # NOT here on purpose: the check does not read it, so firing on a doc-only edit would prove
+  # nothing about the doc. (`optional: true` above is #198 flaw 2: an evidence-only commit matches
+  # here but has no `build` to need, so `--check` derives only the git fields and leaves the
+  # artifact lines exactly as committed.)
   rules:
-    - changes: ["docs/gates/m8-clean-container-gate.evidence", "ops/m8-evidence-generate.py", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", "install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
+    - changes:
+        - "docs/gates/m8-clean-container-gate.evidence"
+        - "ops/m8-evidence-generate.py"
+        - "ops/m8_clean_container_gate.py"
+        - "ops/m8-clean-container-gate.sh"
+        - "install.sh"
+        - "bootstrap.sh"
+        - "ops/release.sh"
+        - "Cargo.toml"
+        - "Cargo.lock"
+        - "licensing/**/*"
+        - "crates/**/*"
+        - ".gitlab-ci.yml"
 
 # (1) FALSIFICATION — a GIT-AXIS field disagrees with what THIS tree derives: a false git claim,
 # cleared for free by `--write`. BLOCKING on EVERY pipeline, main and MRs included.
@@ -1652,7 +1673,21 @@ m8-evidence-staleness:
   rules:
     - if: '$CI_COMMIT_TAG'
       allow_failure: false
-    - changes: ["docs/gates/m8-clean-container-gate.evidence", "ops/m8-evidence-generate.py", "ops/m8_clean_container_gate.py", "ops/m8-clean-container-gate.sh", "install.sh", "bootstrap.sh", "ops/release.sh", "Cargo.toml", "Cargo.lock", "crates/**/*", ".gitlab-ci.yml"]
+    # MUST mirror `.evidence-shared`'s list above: this job replaces the inherited `rules:` wholesale,
+    # so a path added there and not here silently stops firing THIS half of the check.
+    - changes:
+        - "docs/gates/m8-clean-container-gate.evidence"
+        - "ops/m8-evidence-generate.py"
+        - "ops/m8_clean_container_gate.py"
+        - "ops/m8-clean-container-gate.sh"
+        - "install.sh"
+        - "bootstrap.sh"
+        - "ops/release.sh"
+        - "Cargo.toml"
+        - "Cargo.lock"
+        - "licensing/**/*"
+        - "crates/**/*"
+        - ".gitlab-ci.yml"
   script:
     - python3 ops/m8-evidence-generate.py --check --only artifact
 
