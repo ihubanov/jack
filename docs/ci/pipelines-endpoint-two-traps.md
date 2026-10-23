@@ -64,3 +64,10 @@ at 01:00:11.289Z. A base is certified by the **main push pipeline created at the
 by the MR pipeline or by the pre-merge branch push — and certified by the **job name**, not by the set
 size: `5922` carries only 15 jobs, because a one-file docs merge matches no shipping rule. "The main
 pipeline is green" says nothing about a job that main's path filter did not create.
+
+`5922`'s own `77185 gate-verdict` shows both halves at once. The pipeline created **neither**
+`m8-evidence-*` job, and the verdicts it prints come from another pipeline entirely — **stated sha
+`018dca94`** (`5922`, the `main` push) vs **read sha `d8c6f3a0`** (pipeline `5918`, whose `77087`
+`surface-coverage-gate` and `77088` `vendor-voice-gate` jobs actually ran), with the coverage line
+naming both: `coverage: 1 changed path(s) between d8c6f3a0..018dca94; none touch a release input — the
+verdict still covers the tip`. Name both objects whenever a verdict and a tree are separated this way.
