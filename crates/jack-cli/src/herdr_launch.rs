@@ -258,9 +258,14 @@ mod tests {
         let dir = tmp_dir("gone");
         let bin = fake_herdr(&dir, false);
         let sock = dir.join("stream.sock");
-        assert_eq!(
-            launch("w1:p2H".into(), bin, "sess-1", sock.clone()),
-            Err(Failure::PaneGone)
+        // `matches!`, not `assert_eq!`: the `Ok` arm carries an `Advertisement` (a live `Server`),
+        // so comparing the whole `Result` does not compile.
+        assert!(
+            matches!(
+                launch("w1:p2H".into(), bin, "sess-1", sock.clone()),
+                Err(Failure::PaneGone)
+            ),
+            "a launch in a gone pane names the pane"
         );
         assert_eq!(calls(&dir), vec!["pane get w1:p2H".to_string()]);
         assert!(
