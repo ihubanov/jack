@@ -988,6 +988,16 @@ impl Session {
         self.grid.lock().unwrap().text()
     }
 
+    /// The bottom STATUS row (the frame's last line), trailing blanks trimmed.
+    fn status_row(&self) -> String {
+        self.grid_text()
+            .lines()
+            .last()
+            .unwrap_or("")
+            .trim_end()
+            .to_string()
+    }
+
     fn composer_row(&self) -> String {
         self.grid.lock().unwrap().composer_row()
     }
@@ -3451,6 +3461,71 @@ fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
         "A/B: gateway 503 -> retried 3x -> rendered and recorded: {SENTENCE}"
     ));
     sess.quit();
+}
+
+/// GATE 58 (#295 U3) — a provider failure names its reason in the STATUS ROW, not `failed`.
+///
+/// #290 made the cause reach the `[error]` row and the transcript, but the provider arm still
+/// emitted `TurnFinished { detail: None }`, so the bottom status row fell back to the generic
+/// `failed` label. The mock gateway refuses every call with HTTP 504 (transient, retried three
+/// times); the status row must carry the same plain-English sentence the `[error]` row draws.
+#[test]
+fn gate58_a_gateway_504_names_its_reason_in_the_status_row() {
+    let _serial = pty_lock();
+    let home = private_home("295u3");
+    let base = serve_http_status("504 Gateway Timeout", "upstream timed out");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    const SENTENCE: &str = "provider: model call failed: HTTP 504 after 3 attempts";
+    // Wait for the turn to SETTLE on a stop label. Both possible labels are named, so the wait
+    // itself stays observable on the un-fixed binary (which draws `failed`); the assertion below
+    // then turns that fallback into a genuine RED rather than a BLOCKED timeout (#244).
+    await_or_block!(
+        sess.wait_until(|s| {
+            let row = s.status_row();
+            let row = row.trim();
+            row == SENTENCE || row == "failed"
+        }),
+        "the turn never settled on a status label (#295 U3):\n{}",
+        sess.grid_text()
+    );
+    let status = sess.status_row();
+    // The pre-fix defect: the row was the bare `failed` label while the `[error]` row already
+    // carried the cause. Exact equality with the cause rejects that fallback, so a regression
+    // cannot pass on the `[error]` row alone.
+    assert_eq!(
+        status.trim(),
+        SENTENCE,
+        "the status row must carry the provider cause, not a generic label (#295 U3): {status:?}"
+    );
+    assert!(
+        sess.grid_text().contains("[error] provider:"),
+        "the `[error]` row regressed (#290):\n{}",
+        sess.grid_text()
+    );
+    witness_u3(&format!("status_row={status:?}"));
+    sess.quit();
+}
+
+/// #295 U3: the same direct-fd-2 discipline as [`witness`] (libtest hides a PASSING test's
+/// captured output), with this slice's tag so the CI trace carries the rendered status-row text.
+fn witness_u3(line: &str) {
+    let line = format!("\nWITNESS #295-U3: {line}\n");
+    unsafe {
+        libc::write(
+            libc::STDERR_FILENO,
+            line.as_ptr() as *const c_void,
+            line.len(),
+        );
+    }
 }
 
 /// The index of the first occurrence of `needle` in `hay`.
