@@ -6,6 +6,11 @@
 //! request. The turn exhausts the same-model retry ladder (three attempts) and fails, so one run
 //! produces all three line kinds in the debug file. A real socket — no external egress.
 //!
+//! The child's `JACK_JUDGE_URL` is pinned to an in-test stub and the test asserts zero judge
+//! connections: the shipped judge default is the operator's LIVE `127.0.0.1:8791` service, so an
+//! unpinned spawned-binary test could POST there and still look green. The pin makes that
+//! impossible, and the counter makes any judge use fail loudly.
+//!
 //! The `live-transport` feature is required for a real provider; the whole file compiles out of
 //! the default build (where `-p` has no transport at all).
 
@@ -14,6 +19,8 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Serve a `504 Gateway Timeout` to every request until the test process exits. Every retry
 /// reconnects, so the file has one status line per attempt.
@@ -38,6 +45,35 @@ fn serve_504() -> String {
     format!("http://{addr}")
 }
 
+/// A judge endpoint the spawned child must NOT use (#292 hazard).
+///
+/// The shipped binary's judge default is `http://127.0.0.1:8791` — the operator's LIVE judge
+/// service (`crates/jack-dynmem/src/judge.rs:36`) — and a spawned-binary test inherits no pin, so
+/// an unpinned run could POST to that live service and still look green. The child is pinned to
+/// THIS stub instead, and the returned counter proves whether the turn path ever consulted a judge:
+/// it must stay at zero. A connection here fails the test loudly rather than passing because the
+/// path "happened not to call".
+fn serve_unused_judge() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge stub");
+    let addr = listener.local_addr().expect("judge stub addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let _ = seen.fetch_add(1, Ordering::SeqCst);
+            let mut request = [0u8; 8192];
+            let _ = sock.read(&mut request);
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+            let _ = sock.flush();
+        }
+    });
+    (format!("http://{addr}"), hits)
+}
+
 fn scratch(name: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -51,6 +87,12 @@ fn scratch(name: &str) -> std::path::PathBuf {
 #[test]
 fn debug_file_records_status_retries_terminal_and_no_secret() {
     let base_url = serve_504();
+    // Pin the child's judge away from the operator's LIVE 127.0.0.1:8791 service (#292 hazard).
+    let (judge_url, judge_hits) = serve_unused_judge();
+    assert!(
+        !judge_url.contains(":8791"),
+        "the judge pin must not be the live service: {judge_url}"
+    );
     let home = scratch("home");
     let debug_path = home.join("debug.txt");
 
@@ -62,6 +104,7 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
         .arg("--trust-workspace")
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
+        .env("JACK_JUDGE_URL", &judge_url)
         .current_dir(&home)
         .status()
         .expect("run jack --trust-workspace");
@@ -81,6 +124,8 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
         .env("JACK_API_KEY", &key)
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
+        .env("JACK_JUDGE_URL", &judge_url)
+        .env("JACK_JUDGE_MODE", "http")
         .current_dir(&home)
         .output()
         .expect("run jack -p");
@@ -89,6 +134,16 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
     assert!(
         !out.status.success(),
         "a failed turn must exit non-zero; stderr: {stderr}"
+    );
+
+    // The child must never consult a judge. Its JACK_JUDGE_URL is pinned to the stub above, so a
+    // connection here is the loud failure; and because the default (the operator's live
+    // 127.0.0.1:8791 service) is overridden, the child cannot reach it at all.
+    let judge_connections = judge_hits.load(Ordering::SeqCst);
+    assert_eq!(
+        judge_connections, 0,
+        "the turn path connected to the pinned judge stub; the test must keep the child away \
+         from 127.0.0.1:8791"
     );
 
     let body = std::fs::read_to_string(&debug_path).expect("debug file was written");
@@ -150,7 +205,8 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
     writeln!(
         std::io::stderr(),
         "WITNESS #292: request-status=504 attempts=1..3 retries=2/3,3/3 \
-         terminal=\"{terminal}\" secrets-absent=PASS (last status line: {status_line})"
+         terminal=\"{terminal}\" secrets-absent=PASS judge-pinned={judge_url} \
+         judge-connections={judge_connections} (last status line: {status_line})"
     )
     .ok();
 
