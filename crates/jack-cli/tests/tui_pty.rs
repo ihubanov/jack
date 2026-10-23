@@ -362,6 +362,119 @@ fn tool_use_turn_body(tool_id: &str, tool_name: &str, input: &str) -> String {
     )
 }
 
+/// #290: the SSE bytes of a turn that announces `stop_reason: tool_use` but carries **no tool
+/// call** — the vLLM `no_stream_toolcalls` shape. Streamed, it makes the core recover once on the
+/// non-streaming path; when that retry is equally call-less, the loop stops with
+/// `StopCondition::StreamedToolCallLost` (the "stopped after a successful tool call" report shape).
+fn stop_gate_turn_body(text: &str) -> String {
+    format!(
+        "event: message_start\n\
+         data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":1,\"output_tokens\":0}}}}}}\n\n\
+         event: content_block_start\n\
+         data: {{\"type\":\"content_block_start\",\"content_block\":{{\"type\":\"text\",\"text\":\"\"}},\"index\":0}}\n\n\
+         event: content_block_delta\n\
+         data: {{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{text_json}}},\"index\":0}}\n\n\
+         event: content_block_stop\n\
+         data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\n\
+         data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}\n\n\
+         event: message_stop\n\
+         data: {{\"type\":\"message_stop\"}}\n\n",
+        text_json = serde_json::to_string(text).expect("text is JSON-encodable")
+    )
+}
+
+/// #290 (C): answer the FIRST request with `first` (a tool-call turn), then accept every further
+/// request and NEVER answer it — so the process sits between tool rounds, exactly the window the
+/// dogfood SIGKILL fell into. Returns the connection counter (how many model calls were made).
+fn serve_tool_then_hang(first: String) -> (String, Arc<Mutex<u32>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let count = Arc::new(Mutex::new(0u32));
+    let hits = Arc::clone(&count);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            // Drain the request first (#244) so closing/holding never RSTs the client.
+            let _ = read_full_request(&mut sock);
+            let n = {
+                let mut n = hits.lock().unwrap();
+                let seen = *n;
+                *n += 1;
+                seen
+            };
+            if n == 0 {
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    first.len(),
+                    first
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+            } else {
+                // The second model call is IN FLIGHT: hold the socket open and never answer.
+                std::thread::sleep(Duration::from_secs(120));
+            }
+        }
+    });
+    (format!("http://{addr}"), count)
+}
+
+/// #290 (B, end-to-end): every model call is refused with this HTTP status (a gateway outage).
+fn serve_http_status(status: &str, body: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    let status = status.to_string();
+    let body = body.to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let _ = read_full_request(&mut sock);
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Every transcript file under a scratch config home (`projects/<slug>/<id>.jsonl`).
+fn transcripts(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&home.join("projects"), &mut out);
+    out
+}
+
+/// Write a witness line to fd 2 DIRECTLY (same reason as [`report_blocked`]: libtest hides a
+/// PASSING test's captured output, so only a direct write reaches the CI trace).
+fn witness(line: &str) {
+    let line = format!("\nWITNESS #290: {line}\n");
+    unsafe {
+        libc::write(
+            libc::STDERR_FILENO,
+            line.as_ptr() as *const c_void,
+            line.len(),
+        );
+    }
+}
+
 /// As [`serve_bodies`], but also returns the raw bytes of every request it RECEIVES, so a gate can
 /// assert on what the **request** carried (T-15: the expanded blob, not the placeholder). Reads
 /// headers + `Content-Length` bytes so the whole prompt is captured even when it spans reads.
@@ -915,21 +1028,32 @@ impl Session {
 
     /// Whether the child has exited, waiting up to `secs`. Reaps the child on success.
     fn wait_exit(&self, secs: u64) -> bool {
+        self.wait_exit_code(secs).is_some()
+    }
+
+    /// The child's exit code (or `None` if it did not exit within `secs`), reaping it on success.
+    /// A signal death is reported as `Some(-1)` — it is an exit, just not a normal one, which is
+    /// what a "silent exit" gate needs to distinguish from "never exited".
+    fn wait_exit_code(&self, secs: u64) -> Option<i32> {
         let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
             let mut status = 0;
             let r = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
             if r == self.pid {
-                return true;
+                return Some(if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    -1
+                });
             }
             if Instant::now() >= deadline {
-                return false;
+                return None;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
-    fn wait_for<F: Fn(&Self) -> bool>(&self, secs: u64, pred: F) -> bool {
+    fn wait_for<F: FnMut(&Self) -> bool>(&self, secs: u64, mut pred: F) -> bool {
         let deadline = Instant::now() + Duration::from_secs(secs);
         while Instant::now() < deadline {
             if pred(self) {
@@ -951,7 +1075,7 @@ impl Session {
     /// ASSERTION is what differs between gates, and it is unchanged. On EXPIRY the CALLER decides
     /// (#244): an observational wait goes through [`await_or_block!`] (reports BLOCKED, non-failing);
     /// a property that is actually wrong stays a plain `assert!` (FAIL).
-    fn wait_until<F: Fn(&Self) -> bool>(&self, pred: F) -> bool {
+    fn wait_until<F: FnMut(&Self) -> bool>(&self, pred: F) -> bool {
         const PTY_DEADLINE_SECS: u64 = 60;
         self.wait_for(PTY_DEADLINE_SECS, pred)
     }
@@ -987,6 +1111,15 @@ impl Drop for Session {
 
 fn temp_home() -> std::path::PathBuf {
     let home = std::env::temp_dir().join(format!("jack-tui-pty-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("scratch home");
+    home
+}
+
+/// A config home no other gate touches — for gates that READ the transcript directory and must
+/// not pick up another session's file.
+fn private_home(tag: &str) -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!("jack-tui-pty-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     home
 }
@@ -3048,16 +3181,18 @@ fn gate53_ctrl_c_on_an_open_dialog_answers_no() {
     // A SINGLE Ctrl-C answers `no` — the Esc intent, not the app's exit.
     sess.send(&[0x03]);
 
+    let code = sess.wait_exit_code(6);
     assert!(
-        sess.wait_exit(6),
+        code.is_some(),
         "a single Ctrl-C on the open dialog did not resolve: jack neither refused nor exited; \
          grid=\n{}",
         sess.grid_text()
     );
     let raw = sess.raw_bytes();
     // The refusal (the `no` answer, fail closed) names the directory it refused.
+    let refusal_at = find_bytes(&raw, b"is not recorded as trusted");
     assert!(
-        find_bytes(&raw, b"is not recorded as trusted").is_some(),
+        refusal_at.is_some(),
         "Ctrl-C on the dialog must REFUSE (answer no), not continue; raw=\n{}",
         String::from_utf8_lossy(&raw)
     );
@@ -3067,6 +3202,244 @@ fn gate53_ctrl_c_on_an_open_dialog_answers_no() {
         "Ctrl-C on the open dialog took the app-exit path instead of answering no:\n{}",
         String::from_utf8_lossy(&raw)
     );
+
+    // #290 (D) — ORDERING is the bug. The refusal must reach the terminal AFTER the alternate
+    // screen is left: printed while the screen is held, it is discarded by the restore and the
+    // user sees a silent exit 1. Asserting only that the string EXISTS is the false green this
+    // gate replaces (it passed on the un-fixed binary), so assert the SEQUENCE.
+    let leave_at = find_bytes(&raw, b"\x1b[?1049l");
+    assert!(
+        leave_at.is_some(),
+        "the alternate screen was never left; raw=\n{}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert!(
+        leave_at.unwrap() < refusal_at.unwrap(),
+        "the refusal was printed INSIDE the alternate screen and will be discarded on restore \
+         (#290): leave-at={leave_at:?} refusal-at={refusal_at:?}"
+    );
+    assert_eq!(
+        code,
+        Some(1),
+        "the refusal must exit non-zero (got {code:?})"
+    );
+    witness(&format!(
+        "D: exit={:?}; alt-screen-left@{leave_at:?} < refusal@{refusal_at:?} \
+         (refusal is after the restore)",
+        code
+    ));
+}
+
+/// GATE 55 (#290 A) — a turn that stops after a successful tool call NAMES its cause.
+///
+/// The mock announces `stop_reason: tool_use` with no tool call on both the streamed attempt and
+/// the non-streaming recovery, so the loop stops with `StreamedToolCallLost` — the exact "stopped
+/// after a successful tool call" shape in the dogfood report. Before the fix the status row read
+/// the bare `failed`; now the one-line cause is drawn AND written to the session `.jsonl`.
+#[test]
+fn gate55_a_stop_gate_failure_names_its_cause_in_the_ui_and_transcript() {
+    let _serial = pty_lock();
+    // A PRIVATE home: `transcripts()` scans it, and `temp_home()` is shared by every pty gate.
+    let home = private_home("290a");
+    let base = serve_bodies(
+        Some(stop_gate_turn_body("I was about to run the command.")),
+        None,
+    );
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"do it");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("tool call did not arrive")),
+        "the stop-gate cause never reached the status row (#290):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("  failed"),
+        "the status row still draws the bare `failed` label (#290):\n{grid}"
+    );
+
+    // The same sentence is on disk, on the terminal `last-prompt` record.
+    let mut found: Option<(std::path::PathBuf, String)> = None;
+    await_or_block!(
+        sess.wait_until(|_| {
+            found = transcripts(&home).into_iter().find_map(|path| {
+                let raw = std::fs::read_to_string(&path).ok()?;
+                raw.lines()
+                    .find(|line| {
+                        line.contains("\"type\":\"last-prompt\"")
+                            && line.contains("tool call did not arrive")
+                    })
+                    .map(|line| (path.clone(), line.to_string()))
+            });
+            found.is_some()
+        }),
+        "the session transcript never recorded the stop reason (#290)"
+    );
+    let (path, line) = found.expect("a last-prompt record with the cause");
+    witness(&format!(
+        "A: status row + transcript carry the cause; transcript={} line={line}",
+        path.display()
+    ));
+    sess.quit();
+}
+
+/// GATE 56 (#290 C) — a SIGKILL between tool rounds leaves the completed round on disk, and
+/// `--resume` reconstructs it.
+///
+/// The mock answers the first model call with a `Bash` tool call and then holds the second call
+/// open, so the process is exactly between rounds (the dogfood 17:13-vs-17:24 window). The old
+/// interactive path wrote only at turn end, so the pair was lost; the journal seam commits it
+/// before the next model call. The resumed `-p` request is captured and must carry the pair.
+#[test]
+fn gate56_a_kill_between_rounds_leaves_the_pair_on_disk_and_resume_sees_it() {
+    let _serial = pty_lock();
+    let home = private_home("290c");
+    let tool_id = "call_290_pair";
+    let marker = "PAIR_RESULT_290";
+    let call = tool_use_turn_body(
+        tool_id,
+        "Bash",
+        &format!("{{\"command\":\"echo {marker}\"}}"),
+    );
+    let (base, calls) = serve_tool_then_hang(call);
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"run it");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // The second model call is IN FLIGHT (the hang) — wait for it, so the journal write provably
+    // preceded the next call.
+    await_or_block!(
+        sess.wait_until(|_| *calls.lock().unwrap() >= 2),
+        "the second model call never started; the turn did not reach the between-rounds window"
+    );
+
+    let transcript = transcripts(&home)
+        .into_iter()
+        .next()
+        .expect("the interactive session opened a transcript");
+    let raw = std::fs::read_to_string(&transcript).expect("read transcript");
+    assert!(
+        raw.contains(tool_id),
+        "the tool_use id is missing from the transcript BEFORE the kill (#290 C):\n{raw}"
+    );
+    assert!(
+        raw.contains(marker),
+        "the tool_result is missing from the transcript BEFORE the kill (#290 C):\n{raw}"
+    );
+
+    // Kill the process mid-turn, exactly as the dogfood incident did.
+    unsafe {
+        libc::kill(sess.pid, libc::SIGKILL);
+    }
+    assert!(sess.wait_exit(6), "the killed process did not terminate");
+    drop(sess);
+
+    // The pair survives the kill (re-read from disk).
+    let raw = std::fs::read_to_string(&transcript).expect("re-read transcript");
+    assert!(
+        raw.contains(tool_id) && raw.contains(marker),
+        "the completed tool round did NOT survive the SIGKILL (#290 C):\n{raw}"
+    );
+    let id = transcript
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .expect("session id from the transcript name")
+        .to_string();
+
+    // `--resume` reconstructs the pair into the next request.
+    let (resume_base, captured) = serve_capturing("RESUMED_AFTER_KILL");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args(["--print", "--resume", &id, "continue"])
+        .env("JACK_BASE_URL", &resume_base)
+        .env("JACK_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
+        .env("JACK_API_KEY", "placeholder")
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .output()
+        .expect("run jack --resume");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "--resume failed: {:?}\nstderr: {stderr}",
+        out.status
+    );
+    let request = captured.lock().unwrap().clone();
+    let request = String::from_utf8_lossy(&request);
+    assert!(
+        request.contains(tool_id) && request.contains(marker),
+        "the resumed request did not carry the surviving tool round (#290 C):\n{request}"
+    );
+    witness(&format!(
+        "C: SIGKILL mid-turn; transcript={} kept tool_use({tool_id})+tool_result({marker}); \
+         --resume request carried both",
+        transcript.display()
+    ));
+}
+
+/// GATE 57 (#290 A second finding + B, end-to-end) — a gateway outage reaches the `[error]` row
+/// and the transcript with the bounded-retry sentence.
+///
+/// The dogfood report showed a bare `failed` and NO `[error]` line, which means the provider path
+/// never fired (the turn stopped through the stop-gate instead). This gate proves that when the
+/// provider path IS reached, it renders — and that a 503 is retried three times, then named.
+#[test]
+fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
+    let _serial = pty_lock();
+    let home = private_home("290b");
+    let base = serve_http_status("503 Service Unavailable", "overloaded_error");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    const SENTENCE: &str = "model call failed: HTTP 503 after 3 attempts";
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(SENTENCE)),
+        "the provider-error row never rendered the retry sentence (#290):\n{}",
+        sess.grid_text()
+    );
+    let grid = sess.grid_text();
+    assert!(
+        grid.contains("[error] provider:") || grid.contains("provider: model call failed"),
+        "the `[error]` path did not render (#290 second finding):\n{grid}"
+    );
+
+    let mut found: Option<String> = None;
+    await_or_block!(
+        sess.wait_until(|_| {
+            found = transcripts(&home).into_iter().find_map(|path| {
+                let raw = std::fs::read_to_string(&path).ok()?;
+                raw.lines()
+                    .find(|line| line.contains(SENTENCE))
+                    .map(str::to_string)
+            });
+            found.is_some()
+        }),
+        "the transcript never recorded the retried provider failure (#290)"
+    );
+    witness(&format!(
+        "A/B: gateway 503 -> retried 3x -> rendered and recorded: {SENTENCE}"
+    ));
+    sess.quit();
 }
 
 /// The index of the first occurrence of `needle` in `hay`.

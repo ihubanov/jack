@@ -447,6 +447,7 @@ mod tests {
         ui.emit(UiEvent::TurnFinished {
             turn: 1,
             stop_reason: StopReason::EndTurn,
+            detail: None,
         })
         .await;
 

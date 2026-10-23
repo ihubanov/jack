@@ -171,6 +171,21 @@ pub trait TurnObserver: Send + Sync {
     fn tool_call(&self, call_id: &str, name: &str, input: &Value);
     /// A tool call finished executing.
     fn tool_result(&self, call_id: &str, content: &Value, is_error: bool);
+    /// A **completed tool round** — the assistant's `tool_use` message and the user's
+    /// `tool_result` message are now in `messages`, and the loop is about to ask the model again.
+    ///
+    /// #290: this is the durability seam. A caller that persists the transcript (the interactive
+    /// session) records the new messages HERE, synchronously, so a mid-turn process death cannot
+    /// lose a tool call whose result the user already saw. `messages` is the whole live transcript;
+    /// a journaling observer keeps its own high-water mark (the loop only appends).
+    ///
+    /// Defaulted to a no-op so existing observers (and `-p`, which does not journal per round)
+    /// compile and behave unchanged.
+    fn tool_round_complete(&self, _messages: &[Message]) {}
+    /// A transient model-call failure is about to be retried (#290): `detail` names the status
+    /// (or `transport reset`), `attempt` is the attempt about to start, `max` the total allowed.
+    /// Defaulted to a no-op.
+    fn model_retry(&self, _detail: &str, _attempt: u32, _max: u32) {}
 }
 
 /// A handle to a subagent spawned in the **background** — returned to the lead the instant the
@@ -1011,15 +1026,19 @@ impl Agent {
             // #167: `--fallback-model` — a model call that fails with an OVERLOAD error is retried
             // ONCE against the configured fallback model (the documented behaviour, realised here).
             // A non-overload error, or no fallback configured, propagates exactly as before.
+            //
+            // #290: the primary call is first retried in place on TRANSIENT failures (502/503/504
+            // and connection resets); only after those are exhausted does an overload-class failure
+            // reach the fallback. A 529 is not transient, so it still falls back immediately.
             let mut turn = match self
-                .stream_turn(&messages, streamed, observer, &self.config.model)
+                .stream_turn_with_retry(&messages, streamed, observer, &self.config.model)
                 .await
             {
                 Ok(turn) => turn,
                 Err(err) if is_overload_error(&err) => {
                     match self.config.fallback_model.as_deref() {
                         Some(fallback) => {
-                            self.stream_turn(&messages, streamed, observer, fallback)
+                            self.stream_turn_with_retry(&messages, streamed, observer, fallback)
                                 .await?
                         }
                         None => return Err(err),
@@ -1039,7 +1058,7 @@ impl Agent {
             {
                 lost_streamed_call = true;
                 turn = self
-                    .stream_turn(&messages, false, observer, &self.config.model)
+                    .stream_turn_with_retry(&messages, false, observer, &self.config.model)
                     .await?;
                 turns += 1;
             }
@@ -1086,6 +1105,13 @@ impl Agent {
                     content: results,
                     is_meta: false,
                 });
+                // #290 durability seam: the completed round is on disk BEFORE the next model call.
+                // The callback is synchronous by contract (see [`TurnObserver`]), so a SIGKILL
+                // during the next model call cannot lose a `tool_use`/`tool_result` pair the user
+                // already saw.
+                if let Some(obs) = observer {
+                    obs.tool_round_complete(&messages);
+                }
                 // #220: the tool-result turn is a text-less user turn; re-resolve so the cue stays
                 // the last TEXT-bearing user turn, not this tool traffic.
                 self.record_cue(&messages);
@@ -1147,6 +1173,55 @@ impl Agent {
             top_logprobs: None,
         };
         drive(self.provider.stream(request)?, observer).await
+    }
+
+    /// One model call with **bounded same-model retry** on transient gateway failures (#290).
+    ///
+    /// 502/503/504 responses and connection-level resets are transient: the same request usually
+    /// succeeds on a retry. At most [`TRANSIENT_ATTEMPTS`] attempts are made, separated by
+    /// [`TRANSIENT_BACKOFF_MS`] plus jitter. A still-failing transient error becomes
+    /// [`ProviderError::RetriesExhausted`], whose sentence names the status (or `transport reset`),
+    /// the attempt count, and that retries happened — `model call failed: HTTP 504 after 3 attempts`.
+    ///
+    /// Deterministic failures (protocol errors, egress refusals, client-construction errors) are
+    /// never retried: a retry would only delay the same answer.
+    ///
+    /// The sleep is a plain thread sleep deliberately: jack-core is runtime-agnostic (the crate
+    /// carries no `tokio` dependency), and the only cost is a sub-second block on the turn's own
+    /// thread, on an error path.
+    async fn stream_turn_with_retry(
+        &self,
+        messages: &[Message],
+        streamed: bool,
+        observer: Option<&dyn TurnObserver>,
+        model: &str,
+    ) -> Result<jack_provider::AssistantTurn, ProviderError> {
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            match self.stream_turn(messages, streamed, observer, model).await {
+                Ok(turn) => return Ok(turn),
+                Err(err) => {
+                    if !is_transient_error(&err) {
+                        return Err(err);
+                    }
+                    if attempt >= TRANSIENT_ATTEMPTS {
+                        return Err(ProviderError::RetriesExhausted(format!(
+                            "model call failed: {} after {attempt} attempts",
+                            transient_label(&err),
+                        )));
+                    }
+                    let detail = transient_label(&err);
+                    if let Some(obs) = observer {
+                        obs.model_retry(&detail, attempt + 1, TRANSIENT_ATTEMPTS);
+                    }
+                    // The ladder is 250/500 ms (+ jitter); `attempt` is the count of failures so far.
+                    let base =
+                        TRANSIENT_BACKOFF_MS[(attempt - 1) as usize % TRANSIENT_BACKOFF_MS.len()];
+                    std::thread::sleep(std::time::Duration::from_millis(base + jitter_ms()));
+                }
+            }
+        }
     }
 
     /// The thread this agent's fold is keyed to (#220), or `None` when no session id is configured
@@ -1702,6 +1777,66 @@ fn teams_ended_note(ended: &[EndedTeammate]) -> String {
     note
 }
 
+/// Total attempts (the first call included) for a transient model-call failure (#290). The
+/// terminal sentence names this count — `after 3 attempts` — so the number and the message can
+/// never drift.
+const TRANSIENT_ATTEMPTS: u32 = 3;
+
+/// The backoff ladder between transient attempts (#290): 250 ms, then 500 ms. The final step of
+/// the prescribed 250/500/1000 ladder is unused because the third failure is terminal, not retried
+/// — using it would make the run four attempts while the message says three.
+const TRANSIENT_BACKOFF_MS: [u64; 2] = [250, 500];
+
+/// A small deterministic-per-call jitter (0–99 ms), so many sessions retrying a gateway outage do
+/// not re-converge on the same instant. Seeded from the wall clock because the core carries no RNG.
+fn jitter_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()) % 100)
+}
+
+/// Whether a provider error is **transient** and worth a same-model retry (#290).
+///
+/// The live transport reports a non-2xx response as
+/// [`ProviderError::Transport("HTTP <status>: <body>")`] and a dropped connection / cut body as
+/// the underlying transport message. 502/503/504 are gateway-transient; a `Transport` that is not
+/// an HTTP status is connection-level (reset, broken pipe, truncated body) and is also transient.
+/// Client-construction and runtime-build failures are deterministic: never retried.
+fn is_transient_error(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Transport(msg) => {
+            let msg = msg.trim_start();
+            if let Some(rest) = msg.strip_prefix("HTTP ") {
+                return rest.starts_with("502")
+                    || rest.starts_with("503")
+                    || rest.starts_with("504");
+            }
+            let deterministic = msg.starts_with("reqwest client")
+                || msg.starts_with("runtime")
+                || msg.starts_with("turn runtime");
+            !deterministic
+        }
+        _ => false,
+    }
+}
+
+/// The short, user-facing label for a transient failure: `HTTP 504`, or `transport reset`.
+fn transient_label(err: &ProviderError) -> String {
+    match err {
+        ProviderError::Transport(msg) => {
+            let msg = msg.trim_start();
+            match msg.strip_prefix("HTTP ") {
+                Some(rest) => {
+                    let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                    format!("HTTP {code}")
+                }
+                None => "transport reset".to_string(),
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Whether a provider error is an **overload** signature that warrants the `--fallback-model`
 /// retry (#167).
 ///
@@ -1718,6 +1853,9 @@ fn is_overload_error(err: &ProviderError) -> bool {
                 .iter()
                 .any(|prefix| msg.starts_with(prefix))
         }
+        // #290: a 503 is first retried in place; once those attempts are exhausted the terminal
+        // error still carries the status, so the #167 fallback must still be reachable.
+        ProviderError::RetriesExhausted(msg) => msg.contains("HTTP 503"),
         _ => false,
     }
 }
@@ -1901,6 +2039,22 @@ mod tests {
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
 
         fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+
+        fn model_retry(&self, detail: &str, _attempt: u32, _max: u32) {
+            let tag = if detail.starts_with("HTTP ") {
+                detail.trim_start_matches("HTTP ").to_string()
+            } else {
+                detail.to_string()
+            };
+            self.0.lock().unwrap().push(format!("retry:{tag}"));
+        }
+    }
+
+    /// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides
+    /// them for a PASSING test, so a witness printed with `println!` would never reach the CI trace.
+    fn witness(line: &str) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
 
     #[tokio::test]
@@ -2393,15 +2547,18 @@ mod tests {
 
     #[tokio::test]
     async fn mid_stream_error_propagates() {
+        // A DETERMINISTIC mid-stream failure must propagate on the first attempt. (#290: a
+        // connection-level Transport error is transient and is retried instead — see
+        // `transport_reset_is_retried_before_giving_up`.)
         let provider = StubProvider::new(Quirks::VANILLA).with_frames(vec![
             Ok(Event::TextDelta { text: "x".into() }),
-            Err(ProviderError::Transport("down".into())),
+            Err(ProviderError::Protocol("bad frame".into())),
         ]);
         let agent = Agent::new(Box::new(provider), AgentConfig::default());
 
         let err = agent.run(vec![]).await.unwrap_err();
 
-        assert!(matches!(err, ProviderError::Transport(_)));
+        assert!(matches!(err, ProviderError::Protocol(_)));
     }
 
     #[tokio::test]
@@ -2442,11 +2599,12 @@ mod tests {
 
     #[tokio::test]
     async fn fallback_model_is_not_used_without_an_overload() {
-        // A NON-overload error must propagate unchanged even when a fallback is configured — the
-        // fallback is scoped to overloads, not to every failure.
+        // A NON-overload, non-transient error must propagate unchanged even when a fallback is
+        // configured — the fallback is scoped to overloads, not to every failure. (A transient
+        // Transport error is a different axis since #290: it is retried in place, not fallen back.)
         let stub = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
-                .with_frames(vec![Err(ProviderError::Transport("down".into()))]),
+                .with_frames(vec![Err(ProviderError::Protocol("bad frame".into()))]),
         );
         let agent = Agent::new(
             Box::new(stub.clone()),
@@ -2459,12 +2617,129 @@ mod tests {
 
         let err = agent.run(vec![]).await.unwrap_err();
 
-        assert!(matches!(err, ProviderError::Transport(_)));
+        assert!(matches!(err, ProviderError::Protocol(_)));
         assert_eq!(
             stub.requests().len(),
             1,
             "no retry for a non-overload error"
         );
+    }
+
+    #[tokio::test]
+    async fn transient_504_is_retried_three_times_and_named() {
+        // #290 witness: the SAME model is called three times on a gateway 504, and the terminal
+        // error names the status, the attempt count, and that retries happened. This is the exact
+        // sentence the user sees; the line below records it in the CI trace.
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![Err(ProviderError::Transport(
+                    "HTTP 504 Gateway Timeout: upstream timed out".into(),
+                ))])
+                .with_frames(vec![Err(ProviderError::Transport(
+                    "HTTP 504 Gateway Timeout: upstream timed out".into(),
+                ))])
+                .with_frames(vec![Err(ProviderError::Transport(
+                    "HTTP 504 Gateway Timeout: upstream timed out".into(),
+                ))]),
+        );
+        let agent = Agent::new(
+            Box::new(stub.clone()),
+            AgentConfig {
+                model: "primary".into(),
+                fallback_model: Some("backup".into()),
+                ..Default::default()
+            },
+        );
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "model call failed: HTTP 504 after 3 attempts"
+        );
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 3, "three same-model attempts");
+        assert!(
+            requests.iter().all(|request| request.model == "primary"),
+            "the retry must stay on the SAME model (the fallback is for 529/overload, not 504)"
+        );
+        witness(&format!(
+            "WITNESS #290 B: err=\"{err}\" attempts={} models={:?}",
+            requests.len(),
+            requests
+                .iter()
+                .map(|request| request.model.as_str())
+                .collect::<Vec<_>>()
+        ));
+    }
+
+    #[tokio::test]
+    async fn transient_502_recovers_on_a_retry() {
+        // A 502 then a good turn: the retry succeeds, the run completes normally, and the terminal
+        // outcome is NOT an error. The observer is told a retry is underway.
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(vec![Err(ProviderError::Transport(
+                    "HTTP 502 Bad Gateway: upstream".into(),
+                ))])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "recovered".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(Box::new(stub.clone()), AgentConfig::default());
+        let observer = RecordingObserver::new();
+
+        let result = agent
+            .run_with(vec![], Some(&observer))
+            .await
+            .expect("the second attempt succeeds");
+
+        assert_eq!(result.outcome, TurnOutcome::EndTurn);
+        assert_eq!(stub.requests().len(), 2, "one retry");
+        assert!(
+            observer.events().iter().any(|event| event == "retry:502"),
+            "the observer must be told a retry is underway: {:?}",
+            observer.events()
+        );
+        witness(&format!(
+            "WITNESS #290 B: 502 recovered after 2 attempts; outcome={:?}",
+            result.outcome
+        ));
+    }
+
+    #[tokio::test]
+    async fn transport_reset_is_retried_before_giving_up() {
+        // A cut connection (no HTTP status) is transient too; after the bound the terminal sentence
+        // names it `transport reset`. No fallback model is configured, so this is the final text.
+        let cut = || {
+            vec![Err(ProviderError::Transport(
+                "connection reset by peer".into(),
+            ))]
+        };
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(cut())
+                .with_frames(cut())
+                .with_frames(cut()),
+        );
+        let agent = Agent::new(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "model call failed: transport reset after 3 attempts"
+        );
+        assert_eq!(stub.requests().len(), 3);
+        witness(&format!(
+            "WITNESS #290 B: err=\"{err}\" attempts={}",
+            stub.requests().len()
+        ));
     }
 
     #[tokio::test]

@@ -219,4 +219,13 @@ pub enum ProviderError {
     /// observed refusal sentence, so it is surfaced verbatim rather than wrapped.
     #[error("{0}")]
     Egress(String),
+
+    /// A transient gateway failure that Jack retried with bounded backoff and gave up on (#290).
+    /// Carries Jack's own terminal sentence naming the status (or `transport reset`), the number of
+    /// attempts, and that retries happened — e.g.
+    /// `model call failed: HTTP 504 after 3 attempts`. Distinct from [`ProviderError::Transport`]
+    /// so the UI does not prefix it with a second transport-error frame: the sentence is the whole
+    /// story the user needs.
+    #[error("{0}")]
+    RetriesExhausted(String),
 }

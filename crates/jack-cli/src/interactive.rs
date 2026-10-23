@@ -36,7 +36,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use jack_core::session::{Session, SessionPlan, SessionStore};
@@ -336,7 +337,7 @@ pub async fn run_interactive(
 
     // 2. Only now take the screen. Entering the alternate screen is the terminal init; the guard
     //    restores the terminal when it drops, so every later exit path is clean.
-    let _screen = match Screen::enter() {
+    let screen = match Screen::enter() {
         Ok(screen) => screen,
         Err(err) => {
             eprintln!("error: could not start the interactive TUI: {err}");
@@ -402,19 +403,32 @@ pub async fn run_interactive(
         if accepted {
             match crate::trust::TrustStore::open(&crate::config_home()).record(&cwd) {
                 Ok(path) => {
-                    eprintln!(
-                        "jack: trusted {} (recorded in {})",
-                        cwd.display(),
-                        path.display()
-                    );
+                    // Still INSIDE the alternate screen and the session continues: an `eprintln!`
+                    // here would be discarded on restore, so the confirmation is a transcript
+                    // notice the user actually sees (#290).
+                    ui.emit(UiEvent::Notice {
+                        level: jack_tui::NoticeLevel::Info,
+                        message: format!(
+                            "jack: trusted {} (recorded in {})",
+                            cwd.display(),
+                            path.display()
+                        ),
+                    })
+                    .await;
                     WorkspaceTrust::Trusted
                 }
                 Err(err) => {
+                    // #290: leave the alternate screen BEFORE writing to stderr. Printing while the
+                    // screen is held writes into the alternate buffer, which the restore then
+                    // discards — the "silent exit 1" the dogfood report measured.
+                    drop(screen);
                     eprintln!("jack: could not record trust for {}: {err}", cwd.display());
                     return ExitCode::from(1);
                 }
             }
         } else {
+            // #290: the refusal must survive the restore — leave the screen first, then say why.
+            drop(screen);
             eprintln!("{}", crate::trust::refusal(&cwd));
             return ExitCode::from(1);
         }
@@ -629,14 +643,17 @@ pub async fn run_interactive(
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
     let store = SessionStore::from_env(cwd.clone())
         .unwrap_or_else(|_| SessionStore::new(cwd.clone(), cwd.clone()));
-    let mut session: Option<Session> = if plan.persist {
+    // #290: the transcript handle is shared with the turn's observer, which journals each completed
+    // tool round from the TURN thread (synchronously, before the next model call). A `Mutex` keeps
+    // the single append handle's chain state coherent across the driver and that seam.
+    let session: Option<Arc<Mutex<Session>>> = if plan.persist {
         let opened = match &plan.resume_from {
             Some(parent) if plan.fork => store.fork(parent, &plan.id),
             Some(parent) => store.resume(parent),
             None => store.create(&plan.id),
         };
         match opened {
-            Ok(session) => Some(session),
+            Ok(session) => Some(Arc::new(Mutex::new(session))),
             Err(err) => {
                 eprintln!("error: session: {err}");
                 return ExitCode::from(1);
@@ -646,7 +663,7 @@ pub async fn run_interactive(
         None
     };
     let mut history = match session.as_ref() {
-        Some(session) => match session.history() {
+        Some(session) => match session.lock().unwrap().history() {
             Ok(history) => history,
             Err(err) => {
                 eprintln!("error: session: {err}");
@@ -991,8 +1008,8 @@ pub async fn run_interactive(
                     content: vec![ContentBlock::Text { text: text.clone() }],
                     is_meta: false,
                 });
-                if let Some(session) = session.as_mut() {
-                    if let Err(err) = session.record_prompt(&text) {
+                if let Some(session) = session.as_ref() {
+                    if let Err(err) = session.lock().unwrap().record_prompt(&text) {
                         eprintln!("error: session: {err}");
                     }
                 }
@@ -1012,8 +1029,9 @@ pub async fn run_interactive(
                 // In raw mode the terminal generates no SIGINT (ISIG is off), so Ctrl-C/Esc arrive as
                 // key events; the loop selects them against the turn's completion and CANCELS the
                 // in-flight turn, returning to the composer without waiting for the request. The
-                // abandoned thread is left to unwind (bounded by the #206 deadline) and its discarded
-                // result never touches the transcript.
+                // abandoned thread is left to unwind (bounded by the #206 deadline). #290: completed
+                // tool rounds are JOURNALED as they happen, so they are real work and stay on disk;
+                // the cancellation marker is appended after them and the flag stops later rounds.
                 let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<
                     Result<jack_core::RunResult, ProviderError>,
                 >();
@@ -1024,9 +1042,20 @@ pub async fn run_interactive(
                 // so an abandoned turn's late deltas are discarded rather than leaking into the
                 // next turn.
                 let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+                // #290: the durable-tool-round seam. `written` is the high-water mark of messages
+                // this turn has committed (it starts at the post-prompt history length); the
+                // observer advances it from the turn thread, and the driver resumes from it at the
+                // turn's end. `abandoned` makes a cancel win the race against a late round.
+                let written = Arc::new(AtomicUsize::new(history.len()));
+                let abandoned = Arc::new(AtomicBool::new(false));
                 let observer = LiveObserver {
                     turn,
                     tx: ui_tx.clone(),
+                    journal: session.as_ref().map(|session| TurnJournal {
+                        session: Arc::clone(session),
+                        written: Arc::clone(&written),
+                        abandoned: Arc::clone(&abandoned),
+                    }),
                 };
                 let turn_agent = Arc::clone(&agent);
                 let turn_history = history.clone();
@@ -1174,10 +1203,21 @@ pub async fn run_interactive(
                         ui.emit(UiEvent::TurnFinished {
                             turn,
                             stop_reason: StopReason::Interrupted,
+                            detail: None,
                         })
                         .await;
-                        history.push(cancelled.clone());
-                        if let Some(session) = session.as_mut() {
+                        // #290: stop a late journaled round first, then serialize with any write
+                        // already in flight. Completed tool rounds are real work and are now on
+                        // disk, so the cancel marker is appended AFTER them and the live history is
+                        // re-read from disk — the in-memory view and a `--continue` replay stay
+                        // identical.
+                        abandoned.store(true, Ordering::SeqCst);
+                        if let Some(session) = session.as_ref() {
+                            let mut session = session.lock().unwrap();
+                            match session.history() {
+                                Ok(disk) => history = disk,
+                                Err(err) => eprintln!("error: session: {err}"),
+                            }
                             if let Err(err) = session.record_message(&cancelled) {
                                 eprintln!("error: session: {err}");
                             }
@@ -1185,15 +1225,28 @@ pub async fn run_interactive(
                                 eprintln!("error: session: {err}");
                             }
                         }
+                        history.push(cancelled.clone());
                     }
                     Some(Ok(result)) => {
-                        if let Some(session) = session.as_mut() {
-                            for message in &result.messages[start + 1..] {
+                        // #290: the specific cause of a non-normal end, in plain English. It is
+                        // drawn in the status row AND written to the transcript; the generic
+                        // `failed` label is only the fallback when no cause is known.
+                        let detail = result.outcome.failure_detail(result.turns);
+                        if let Some(session) = session.as_ref() {
+                            let mut session = session.lock().unwrap();
+                            // The observer already journaled every completed tool round; resume at
+                            // its high-water mark so nothing is written twice.
+                            let from = written
+                                .load(Ordering::SeqCst)
+                                .clamp(start + 1, result.messages.len());
+                            for message in &result.messages[from..] {
                                 if let Err(err) = session.record_message(message) {
                                     eprintln!("error: session: {err}");
                                 }
                             }
-                            if let Err(err) = session.record_last_prompt(&text) {
+                            if let Err(err) =
+                                session.record_last_prompt_with_detail(&text, detail.as_deref())
+                            {
                                 eprintln!("error: session: {err}");
                             }
                         }
@@ -1206,19 +1259,37 @@ pub async fn run_interactive(
                         ui.emit(UiEvent::TurnFinished {
                             turn,
                             stop_reason: stop_reason(&result.outcome),
+                            detail,
                         })
                         .await;
                         history = result.messages;
                     }
                     Some(Err(err)) => {
-                        eprintln!("error: provider: {err}");
+                        // The provider path already renders `[error] provider: …` in the TUI
+                        // (crates/jack-tui/src/tui.rs). #290 second finding: the dogfood report
+                        // showed a bare `failed` and NO `[error]` line, which means this arm never
+                        // fired — the turn ended through the stop-gate path, not here. The reason
+                        // is now also written to the transcript so a failed turn never ends
+                        // on-disk with no explanation.
+                        let detail = format!("provider: {err}");
+                        if let Some(session) = session.as_ref() {
+                            if let Err(record_err) = session
+                                .lock()
+                                .unwrap()
+                                .record_last_prompt_with_detail(&text, Some(&detail))
+                            {
+                                eprintln!("error: session: {record_err}");
+                            }
+                        }
+                        eprintln!("error: {detail}");
                         ui.emit(UiEvent::Error {
-                            message: format!("provider: {err}"),
+                            message: detail.clone(),
                         })
                         .await;
                         ui.emit(UiEvent::TurnFinished {
                             turn,
                             stop_reason: StopReason::Error,
+                            detail: None,
                         })
                         .await;
                     }
@@ -1290,6 +1361,8 @@ pub async fn run_interactive(
 ///
 /// Only `EndTurn` and `Aborted` have an unambiguous counterpart; the gate conditions and the
 /// turn cap surface as `Error` rather than being mislabeled (the exact status tokens are #76's).
+/// #290: `Error` used to be the WHOLE story (a bare "failed"); the specific cause now travels
+/// alongside it in `UiEvent::TurnFinished.detail`, from [`TurnOutcome::failure_detail`].
 fn stop_reason(outcome: &TurnOutcome) -> StopReason {
     match outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
@@ -1325,6 +1398,22 @@ fn tool_outcome(content: &Value, is_error: bool) -> jack_tui::ToolOutcome {
 struct LiveObserver {
     turn: u64,
     tx: tokio::sync::mpsc::UnboundedSender<UiEvent>,
+    /// #290: the durable-tool-round seam, when the session is persisted. `None` for a
+    /// non-persisting run (and for every observer that does not journal).
+    journal: Option<TurnJournal>,
+}
+
+/// #290: writes each completed tool round to the session transcript from the TURN thread, inside
+/// the loop's synchronous `tool_round_complete` callback — i.e. before the next model call. Without
+/// it, a mid-turn death lost every tool call/result produced after the last turn-end write (the
+/// dogfood 17:13-vs-17:24 gap).
+struct TurnJournal {
+    /// Shared with the driver, which resumes from [`Self::written`] at turn end.
+    session: Arc<Mutex<Session>>,
+    /// Index of the next message this turn has not yet written.
+    written: Arc<AtomicUsize>,
+    /// Set by the driver when the user aborts; a late round must not append after the marker.
+    abandoned: Arc<AtomicBool>,
 }
 
 impl LiveObserver {
@@ -1375,6 +1464,37 @@ impl jack_core::TurnObserver for LiveObserver {
         self.send(UiEvent::ToolCallFinished {
             call_id: call_id.to_string(),
             outcome: tool_outcome(content, is_error),
+        });
+    }
+
+    fn tool_round_complete(&self, messages: &[Message]) {
+        let Some(journal) = self.journal.as_ref() else {
+            return;
+        };
+        let start = journal.written.load(Ordering::SeqCst);
+        if start >= messages.len() {
+            return;
+        }
+        let mut session = journal.session.lock().unwrap();
+        // Re-check UNDER the lock: a cancel that took the lock first has already appended its
+        // marker, and a round must never follow it.
+        if journal.abandoned.load(Ordering::SeqCst) {
+            return;
+        }
+        for message in &messages[start..] {
+            if let Err(err) = session.record_message(message) {
+                eprintln!("error: session: {err}");
+            }
+        }
+        journal.written.store(messages.len(), Ordering::SeqCst);
+    }
+
+    fn model_retry(&self, detail: &str, attempt: u32, max: u32) {
+        // #290: explain the retry in the transcript pane. A mid-stream reset may already have
+        // rendered part of the failed attempt; the notice tells the user why text may repeat.
+        self.send(UiEvent::Notice {
+            level: jack_tui::NoticeLevel::Warn,
+            message: format!("model call failed ({detail}); retrying — attempt {attempt} of {max}"),
         });
     }
 }

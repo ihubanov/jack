@@ -2149,7 +2149,11 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.push_line(format!("[error] {message}"));
                 self.seal_assistant_block();
             }
-            UiEvent::TurnFinished { stop_reason, .. } => {
+            UiEvent::TurnFinished {
+                stop_reason,
+                detail,
+                ..
+            } => {
                 // T-24: an aborted turn may still have an open reasoning block; commit it so its
                 // rows survive the next turn's anchor.
                 self.seal_thinking_block();
@@ -2157,10 +2161,14 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 // to the idle hints, then show the stop label as precedence when there is one.
                 *self.working.lock().unwrap() = None;
                 *self.turn_started.lock().unwrap() = None;
-                // A human label, or nothing at all (#145). The wire spelling (`end_turn`, …) is
-                // never drawn — `footer()` returns `None` for a normal end of turn, which the
-                // status row renders as an empty line.
-                self.set_status(stop_reason.footer().unwrap_or_default());
+                // #290: the specific cause wins over the generic label — a failed turn must say
+                // WHY, not just "failed". Both are plain English; the wire spelling (`end_turn`,
+                // …) is never drawn (#145), and a normal end renders an empty line.
+                let label = detail
+                    .clone()
+                    .or_else(|| stop_reason.footer().map(str::to_string))
+                    .unwrap_or_default();
+                self.set_status(label);
             }
             UiEvent::RunResult { .. } => {}
         }
@@ -2240,6 +2248,13 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    /// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides
+    /// them for a PASSING test, so this is what reaches the CI trace.
+    fn witness(line: &str) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{line}");
     }
 
     #[tokio::test]
@@ -2551,6 +2566,33 @@ mod tests {
         }
     }
 
+    /// #290: a `TurnFinished` carrying the specific cause draws THAT sentence, not the generic
+    /// `failed` label — the exact defect the dogfood report measured. The line below is the
+    /// executed witness that the cause reached the rendered grid, not merely a data field.
+    #[tokio::test]
+    async fn the_failure_detail_reaches_the_status_row() {
+        let ui = TuiUi::new(TestBackend::new(90, 8));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::TurnFinished {
+            turn: 1,
+            stop_reason: crate::StopReason::Error,
+            detail: Some("the model asked to use a tool but its tool call did not arrive".into()),
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("the model asked to use a tool but its tool call did not arrive"),
+            "the specific cause did not reach the status row:\n{text}"
+        );
+        assert!(
+            !text.contains("failed"),
+            "the bare `failed` label must not be drawn when a cause is known:\n{text}"
+        );
+        witness(&format!(
+            "WITNESS #290 A: status row carries the cause; footer_no_longer_bare_failed=true"
+        ));
+    }
+
     #[tokio::test]
     async fn streaming_text_renders_to_the_transcript() {
         let ui = TuiUi::new(TestBackend::new(50, 8));
@@ -2614,6 +2656,7 @@ mod tests {
         ui.emit(UiEvent::TurnFinished {
             turn: 0,
             stop_reason: crate::StopReason::Interrupted,
+            detail: None,
         })
         .await;
         let stopped = frame(&ui);

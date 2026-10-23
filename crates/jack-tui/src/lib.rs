@@ -276,6 +276,12 @@ pub enum UiEvent {
         turn: TurnId,
         /// Why.
         stop_reason: StopReason,
+        /// The one-line, plain-English cause when the turn did not end normally (#290), e.g.
+        /// `the model asked to use a tool but its tool call did not arrive`. A renderer draws this
+        /// instead of [`StopReason::footer`]'s generic label. It is **never** a wire spelling
+        /// (#145), and it is absent on a normal end.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     /// The run's terminal result — emitted **once**, at the end of a non-interactive (`-p`)
     /// run, alongside the per-turn [`UiEvent::TurnFinished`]. Carries the summary the
