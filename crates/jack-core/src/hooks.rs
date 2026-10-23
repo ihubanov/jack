@@ -95,24 +95,22 @@ impl HookEmitter for CommandHookEmitter {
 /// A layer that will not parse contributes nothing rather than aborting the session — the same
 /// fail-open posture the bus itself takes.
 ///
+/// Each `--plugin-dir` root's `hooks/hooks.json` (the plugin's standard hook location) is merged
+/// after the layers, in argument order (#282, spec §2.8: session plugin hooks REGISTER AND FIRE).
+/// Their config is parsed by the same struct, so a plugin hook is an ordinary command hook on the
+/// bus; the reference's merge against a layer's hooks is not established (§4), so combination —
+/// Jack's existing cross-layer rule — is used and declared.
+///
 /// `transcript_path` is the **parent** session's transcript (`<config-home>/projects/<slug>/
 /// <session-id>.jsonl`), as observed in both subagent payload fixtures.
 #[must_use]
-pub fn open_session_seam(config_home: &Path, cwd: &Path, session_id: &str) -> SubagentHookSeam {
-    let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
-    let mut config = HooksConfig::default();
-    for path in [&layers.user, &layers.project, &layers.local] {
-        if let Ok(Some(root)) = jack_config::read_layer(path) {
-            let Some(hooks) = root.get("hooks") else {
-                continue;
-            };
-            if let Ok(layer) = serde_json::from_value::<HooksConfig>(hooks.clone()) {
-                for (event, matchers) in layer.0 {
-                    config.0.entry(event).or_default().extend(matchers);
-                }
-            }
-        }
-    }
+pub fn open_session_seam(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[std::path::PathBuf],
+    session_id: &str,
+) -> SubagentHookSeam {
+    let config = session_hooks(config_home, cwd, plugin_dirs);
     let store = crate::session::SessionStore::new(config_home.to_path_buf(), cwd.to_path_buf());
     let transcript = store.transcript_path(session_id);
     let emitter = CommandHookEmitter::new(Arc::new(config), cwd.to_path_buf());
@@ -122,6 +120,44 @@ pub fn open_session_seam(config_home: &Path, cwd: &Path, session_id: &str) -> Su
         transcript.to_string_lossy(),
         cwd.to_string_lossy(),
     )
+}
+
+/// The session's hooks config: the user → project → local layers, then each plugin root's
+/// `hooks/hooks.json`, in argument order (#282). A layer or plugin file that will not parse
+/// contributes nothing — fail-open, as the bus itself is.
+fn session_hooks(
+    config_home: &Path,
+    cwd: &Path,
+    plugin_dirs: &[std::path::PathBuf],
+) -> HooksConfig {
+    let layers = jack_config::SettingsLayers::resolve(cwd, config_home);
+    let mut config = HooksConfig::default();
+    for path in [&layers.user, &layers.project, &layers.local] {
+        if let Ok(Some(root)) = jack_config::read_layer(path) {
+            if let Some(hooks) = root.get("hooks") {
+                merge_hooks(&mut config, hooks);
+            }
+        }
+    }
+    for root in plugin_dirs {
+        let parsed = std::fs::read_to_string(root.join("hooks").join("hooks.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if let Some(hooks) = parsed.as_ref().and_then(|value| value.get("hooks")) {
+            merge_hooks(&mut config, hooks);
+        }
+    }
+    config
+}
+
+/// Combine one hooks block into the session's config: same-event matcher containers extend, in
+/// source order (the observed cross-layer aggregation).
+fn merge_hooks(config: &mut HooksConfig, hooks: &Value) {
+    if let Ok(layer) = serde_json::from_value::<HooksConfig>(hooks.clone()) {
+        for (event, matchers) in layer.0 {
+            config.0.entry(event).or_default().extend(matchers);
+        }
+    }
 }
 
 /// The fixed session facts a lifecycle-hook payload carries, plus the sink to fire at.
@@ -708,6 +744,43 @@ mod tests {
             !control.hook_log.exists(),
             "an unconfigured event must not run a hook: {:?}",
             std::fs::read_to_string(&control.hook_log)
+        );
+    }
+
+    /// #282 / spec §2.8: a plugin root's `hooks/hooks.json` registers on the session's bus, and a
+    /// launch without the root does not gain the hook — the payload is attributable to the root.
+    #[test]
+    fn plugin_hooks_register_on_the_session_bus() {
+        let home = temp_dir("282-home");
+        let cwd = temp_dir("282-cwd");
+        let plugin = temp_dir("282-plugin");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        std::fs::write(
+            plugin.join("hooks").join("hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo PLUGIN-FIRED"}]}]}}"#,
+        )
+        .unwrap();
+
+        let with = session_hooks(&home, &cwd, &[plugin]);
+        let commands: Vec<&str> = with
+            .for_event(SESSION_START)
+            .iter()
+            .flat_map(|matcher| matcher.hooks.iter())
+            .filter_map(|hook| hook.command.as_deref())
+            .collect();
+        assert!(
+            commands.contains(&"echo PLUGIN-FIRED"),
+            "the plugin hook must register: {commands:?}"
+        );
+
+        let without = session_hooks(&home, &cwd, &[]);
+        assert!(
+            !without
+                .for_event(SESSION_START)
+                .iter()
+                .flat_map(|matcher| matcher.hooks.iter())
+                .any(|hook| hook.command.as_deref() == Some("echo PLUGIN-FIRED")),
+            "without the root the plugin hook must not appear"
         );
     }
 }

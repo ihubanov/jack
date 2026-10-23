@@ -185,8 +185,9 @@ fn the_four_refused_commands_refuse_by_name() {
 fn the_plugin_surface_refuses_by_name() {
     // #172, surface parity S10. Every `plugin` name EXISTS (so the surface gate counts it present)
     // and REFUSES, naming the operation and what Jack does instead — never accept-and-ignore, never
-    // discovery. `plugins` is the advertised alias. `--plugin-dir` refuses too — when given WITHOUT
-    // an `agents` subcommand; the `agents` path consumes it (#158, below).
+    // discovery. `plugins` is the advertised alias. `--plugin-dir` refuses too — on a top-level
+    // COMMAND with no consuming arm; `agents` consumes it (#158) and a session turn consumes the
+    // roots' other payload kinds (#282, `plugin_payload_kinds_*` below).
     for args in [
         vec!["plugin"],
         vec!["plugins"],
@@ -202,7 +203,7 @@ fn the_plugin_surface_refuses_by_name() {
         vec!["plugin", "marketplace", "list"],
         vec!["plugin", "marketplace", "remove", "m"],
         vec!["plugin", "marketplace", "update"],
-        vec!["--plugin-dir", "/tmp/nowhere"],
+        vec!["--plugin-dir", "/tmp/nowhere", "plugin", "list"],
     ] {
         let (code, stdout, err) = run(&args);
         assert_ne!(code, Some(0), "`{}` must refuse, not act", args.join(" "));
@@ -394,6 +395,178 @@ fn a_parent_of_plugin_roots_loads_nothing_e4() {
     assert_eq!(err, "");
     assert!(!stdout.contains("Plugin agents:"), "{stdout}");
     assert_eq!(stdout, run(&["agents"]).1, "exactly the baseline roster");
+}
+
+/// Write a plugin root's manifest plus one payload file per kind given (#282). Each entry is a
+/// `(kind, path-under-root, contents)` triple, so a test varies exactly one payload.
+fn plugin_payload_root(dir: &std::path::Path, plugin: &str, payloads: &[(&str, &str, &str)]) {
+    plugin_root(dir, plugin, &[]);
+    for (kind, relative, contents) in payloads {
+        let path = dir.join(kind).join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
+    }
+}
+
+#[test]
+fn plugin_payload_skills_load_from_the_root_e10() {
+    // #282, spec §2.7/E10: `<root>/skills/<name>/SKILL.md` loads and renders the namespaced
+    // display name `<plugin>:<skill>`. The baseline control is the SAME dump without the flag —
+    // the kind must be attributable to the payload, not the flag's presence.
+    let root = scratch("payload-skills");
+    plugin_payload_root(
+        &root,
+        "skipplug",
+        &[(
+            "skills",
+            "probe-skill/SKILL.md",
+            "---\nname: probe-skill\ndescription: d\n---\nbody\n",
+        )],
+    );
+    let r = root.to_str().unwrap();
+
+    let (code, baseline, err) = run(&["--dump-skills", "--json"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert!(baseline.contains("\"plugin\":[]"), "baseline: {baseline}");
+
+    let (code, stdout, err) = run(&["--plugin-dir", r, "--dump-skills", "--json"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    assert!(
+        stdout.contains("\"plugin\":[\"skipplug:probe-skill\"]"),
+        "the skill must be attributed to the plugin with its namespaced name: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"plugin\":1"),
+        "the plugin count must increment: {stdout}"
+    );
+}
+
+#[test]
+fn plugin_payload_skills_reach_the_system_prompt() {
+    // #282 + #187: a loaded plugin skill is not dead accounting — the skills section the model is
+    // sent names it. This is the runtime consumer the reference's skill registry feeds.
+    let root = scratch("payload-skills-prompt");
+    plugin_payload_root(
+        &root,
+        "skipplug",
+        &[(
+            "skills",
+            "probe-skill/SKILL.md",
+            "---\nname: probe-skill\ndescription: d\n---\nbody\n",
+        )],
+    );
+    let (code, stdout, err) = run(&[
+        "--plugin-dir",
+        root.to_str().unwrap(),
+        "--dump-system-prompt",
+    ]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert!(
+        stdout.contains("skipplug:probe-skill"),
+        "the prompt must carry the namespaced skill: {stdout}"
+    );
+}
+
+#[test]
+fn plugin_payload_commands_load_from_the_root_e11() {
+    // #282, spec §2.7/E11: `<root>/commands/*.md` loads on its OWN counter — the skills counter
+    // for the same root stays 0, which is the independence property E11 establishes.
+    let root = scratch("payload-commands");
+    plugin_payload_root(
+        &root,
+        "cmdplug",
+        &[(
+            "commands",
+            "probe-cmd.md",
+            "---\nname: probe-cmd\n---\nbody\n",
+        )],
+    );
+    let r = root.to_str().unwrap();
+
+    let (code, stdout, err) = run(&["--plugin-dir", r, "--dump-commands", "--json"]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    assert!(
+        stdout.contains("\"cmdplug:probe-cmd\""),
+        "the command must load under its namespaced name: {stdout}"
+    );
+
+    let (_, skills, _) = run(&["--plugin-dir", r, "--dump-skills", "--json"]);
+    assert!(
+        skills.contains("\"plugin\":[]"),
+        "a commands-only root must not report a plugin skill: {skills}"
+    );
+}
+
+#[test]
+fn plugin_payload_output_styles_load_from_the_root_e13() {
+    // #282, spec §2.7/E13: `<root>/output-styles/*.md` loads and is accounted on its own surface.
+    // Selection and its rendered effect are NOT observed (§4) and are deliberately not asserted.
+    let root = scratch("payload-styles");
+    plugin_payload_root(
+        &root,
+        "styleplug",
+        &[(
+            "output-styles",
+            "probe-style.md",
+            "---\nname: probe-style\n---\nbe terse\n",
+        )],
+    );
+    let (code, stdout, err) = run(&[
+        "--plugin-dir",
+        root.to_str().unwrap(),
+        "--dump-output-styles",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    assert!(
+        stdout.contains("\"styleplug:probe-style\""),
+        "the style must load under its namespaced name: {stdout}"
+    );
+}
+
+#[test]
+fn plugin_payload_hooks_register_from_the_root_e12() {
+    // #282, spec §2.8/E12: `<root>/hooks/hooks.json` is the plugin's standard hook location and
+    // its events register. The dump reports them keyed by plugin; firing is the same hook bus
+    // every other command hook runs on (jack-core arms the seam with these entries).
+    let root = scratch("payload-hooks");
+    plugin_payload_root(
+        &root,
+        "hookplug",
+        &[(
+            "hooks",
+            "hooks.json",
+            "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo SESSIONSTART-FIRED\"}]}],\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo USERPROMPT-FIRED\"}]}]}}",
+        )],
+    );
+    let (code, stdout, err) = run(&[
+        "--plugin-dir",
+        root.to_str().unwrap(),
+        "--dump-hooks",
+        "--json",
+    ]);
+    assert_eq!(code, Some(0), "{err:?}");
+    assert_eq!(err, "");
+    assert!(
+        stdout.contains("\"plugins\":{\"hookplug\":"),
+        "plugin hooks must be attributed to their plugin: {stdout}"
+    );
+    assert!(
+        stdout.contains("SESSIONSTART-FIRED") && stdout.contains("USERPROMPT-FIRED"),
+        "both declared events must register: {stdout}"
+    );
+
+    // Control: without the flag, the plugin member is absent — the layer shape is unchanged.
+    let (_, baseline, _) = run(&["--dump-hooks", "--json"]);
+    assert!(
+        !baseline.contains("\"plugins\""),
+        "a launch without --plugin-dir must not grow the layer shape: {baseline}"
+    );
 }
 
 #[test]

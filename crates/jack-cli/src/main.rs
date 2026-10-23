@@ -462,6 +462,16 @@ struct Cli {
     #[arg(long = "dump-hooks", hide = true)]
     dump_hooks: bool,
 
+    /// Jack's own test surface (#282): list the `commands/*.md` payload of each `--plugin-dir`
+    /// root. Accounting only — dispatch is not observed. Hidden.
+    #[arg(long = "dump-commands", hide = true)]
+    dump_commands: bool,
+
+    /// Jack's own test surface (#282): list the `output-styles/*.md` payload of each
+    /// `--plugin-dir` root. Accounting only — selection is not observed. Hidden.
+    #[arg(long = "dump-output-styles", hide = true)]
+    dump_output_styles: bool,
+
     /// Jack's own test surface (#70): resolve the cwd's transcript/session path. Hidden.
     #[arg(long = "dump-session", hide = true)]
     dump_session: bool,
@@ -541,8 +551,10 @@ struct Cli {
 
     /// Load plugins from a directory for this session only (#172, surface parity S10).
     /// Repeatable — one path per occurrence (observed: the flag repeats). Each occurrence is ONE
-    /// plugin root for the `agents` roster (#158); outside an `agents` invocation supplying this
-    /// REFUSES with a named reason (`run`), and it stays visible so the surface gate counts it.
+    /// plugin root: `agents` renders its roster (#158), and a session turn loads the root's
+    /// skills/commands/output-styles/hooks (#282). On a top-level COMMAND that cannot consume it
+    /// the flag REFUSES with a named reason (`run`), and it stays visible so the surface gate
+    /// counts it.
     #[arg(long = "plugin-dir", value_name = "path")]
     plugin_dir: Vec<PathBuf>,
 
@@ -903,14 +915,19 @@ async fn run(cli: Cli) -> ExitCode {
         }
         return dump::agent_roster(&cli.plugin_dir);
     }
-    // #172/#158/#280: outside `agents`, `--plugin-dir` REFUSES — and this guard must sit ABOVE
-    // EVERY acting arm. `sage`, `mcp` and `plugin` each `return`, so a guard below any of them
-    // silently discards the flag (measured: `--plugin-dir R sage wipe`, `--plugin-dir R mcp list`,
-    // `--plugin-dir R plugin`). The first #280 pass put this above `mcp`/`plugin` but left the
-    // `sage` arm above it, so `sage wipe` still reached its confirmation — the #280 test reds on
-    // exactly that case. Required order: version → `agents` → this guard → `sage` → `mcp` →
+    // #172/#158/#280: a top-level COMMAND with `--plugin-dir` REFUSES — and this guard must sit
+    // ABOVE EVERY acting arm. `sage`, `mcp` and `plugin` each `return`, so a guard below any of
+    // them silently discards the flag (measured: `--plugin-dir R sage wipe`, `--plugin-dir R mcp
+    // list`, `--plugin-dir R plugin`). The first #280 pass put this above `mcp`/`plugin` but left
+    // the `sage` arm above it, so `sage wipe` still reached its confirmation — the #280 test reds
+    // on exactly that case. Required order: version → `agents` → this guard → `sage` → `mcp` →
     // `plugin` → bucket-D. `--version`/`--help` short-circuit in clap and never reach here.
-    if !cli.plugin_dir.is_empty() {
+    //
+    // #282: a SESSION (no subcommand — a `-p` turn or the TUI) CONSUMES the roots instead: the
+    // reference's own observation launches are `--plugin-dir <root> --debug -p "…"`, and the
+    // root's skills/hooks/output payloads are session-scoped inputs. So the refusal is scoped to
+    // `cli.command.is_some()`; `agents` above already returned, so every subcommand still refuses.
+    if !cli.plugin_dir.is_empty() && cli.command.is_some() {
         return plugin_cmd::plugin_dir_refused();
     }
     // #218: Jack's OWN `sage` command ACTS — dispatch it BEFORE the refusal block. It is the one
@@ -1137,10 +1154,16 @@ async fn run(cli: Cli) -> ExitCode {
         return dump::dump_mcp(cli.json, cli.mcp_config.as_deref(), cli.strict_mcp_config);
     }
     if cli.dump_skills {
-        return dump::dump_skills(cli.json);
+        return dump::dump_skills(cli.json, &cli.plugin_dir);
     }
     if cli.dump_hooks {
-        return dump::dump_hooks(cli.json);
+        return dump::dump_hooks(cli.json, &cli.plugin_dir);
+    }
+    if cli.dump_commands {
+        return dump::dump_commands(cli.json, &cli.plugin_dir);
+    }
+    if cli.dump_output_styles {
+        return dump::dump_output_styles(cli.json, &cli.plugin_dir);
     }
     if cli.dump_session {
         return dump::dump_session(cli.json);
@@ -1156,6 +1179,7 @@ async fn run(cli: Cli) -> ExitCode {
             &cli.add_dir,
             system_override(&cli).as_deref(),
             system_append(&cli).as_deref(),
+            &cli.plugin_dir,
         )
         .await;
     }
@@ -1320,6 +1344,7 @@ async fn run(cli: Cli) -> ExitCode {
                     provider: &provider_name,
                     fallback_model: cli.fallback_model.as_deref(),
                     resident_stats: cli.resident_stats,
+                    plugin_dirs: &cli.plugin_dir,
                 },
             )
             .await;
@@ -1369,6 +1394,7 @@ async fn run(cli: Cli) -> ExitCode {
                 &provider_name,
                 cli.disable_slash_commands,
                 cli.resident_stats,
+                &cli.plugin_dir,
             )
             .await;
         }
@@ -1400,7 +1426,7 @@ async fn run(cli: Cli) -> ExitCode {
         let skills: Vec<String> = if cli.disable_slash_commands {
             Vec::new()
         } else {
-            skills::discovered(&config_home(), &cwd)
+            skills::discovered(&config_home(), &cwd, &cli.plugin_dir)
                 .skills()
                 .iter()
                 .map(|s| s.name.clone())
@@ -1454,6 +1480,7 @@ async fn run(cli: Cli) -> ExitCode {
                 provider: &provider_name,
                 fallback_model: cli.fallback_model.as_deref(),
                 resident_stats: cli.resident_stats,
+                plugin_dirs: &cli.plugin_dir,
             },
         )
         .await
