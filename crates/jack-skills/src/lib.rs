@@ -290,8 +290,8 @@ pub fn discover_layers(managed: &Path, user: &Path, project: &Path) -> SkillSet 
 /// Discover one `--plugin-dir` root's `skills/` directory (#282, spec §2.7): every immediate
 /// subdirectory holding a `SKILL.md`, exactly as a layer does.
 ///
-/// Each skill is named in the **namespaced display form** `<plugin>:<skill>` the reference renders
-/// (§2.7, E10) with source [`SkillSource::Plugin`]. Because the prefix is part of the name, a
+/// Each skill is named in the **namespaced display form** `<plugin>:<skill>` the observed CLI
+/// renders (§2.7, E10) with source [`SkillSource::Plugin`]. Because the prefix is part of the name, a
 /// plugin skill cannot collide with a layer's bare name — the §2.6 namespace answer, applied to
 /// the one surface Jack carries. Whether the bare name alone *invokes* the skill is not observed
 /// (§4) and is not implemented here.

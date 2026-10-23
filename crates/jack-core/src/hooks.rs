@@ -98,7 +98,7 @@ impl HookEmitter for CommandHookEmitter {
 /// Each `--plugin-dir` root's `hooks/hooks.json` (the plugin's standard hook location) is merged
 /// after the layers, in argument order (#282, spec §2.8: session plugin hooks REGISTER AND FIRE).
 /// Their config is parsed by the same struct, so a plugin hook is an ordinary command hook on the
-/// bus; the reference's merge against a layer's hooks is not established (§4), so combination —
+/// bus; how the observed CLI merges a plugin's hooks against a layer's is not established (§4), so
 /// Jack's existing cross-layer rule — is used and declared.
 ///
 /// `transcript_path` is the **parent** session's transcript (`<config-home>/projects/<slug>/

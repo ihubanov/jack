@@ -200,8 +200,8 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
 
 /// The refusal for the top-level `--plugin-dir` flag on a command that cannot consume it. Present
 /// in `--help`; a top-level **command** with the flag refuses, while `agents` (#158) and a session
-/// turn (#282) consume the roots — the reference's own observation launches pass the flag to a
-/// `-p` turn, so a subcommand silently discarding it is the case this guard prevents (#280).
+/// turn (#282) consume the roots — the observed CLI's own launches pass the flag to a `-p` turn,
+/// so a subcommand silently discarding it is the case this guard prevents (#280).
 pub fn plugin_dir_refused() -> ExitCode {
     refuse(format!(
         "jack: `--plugin-dir` is not supported on this command: only `agents` and a session load \

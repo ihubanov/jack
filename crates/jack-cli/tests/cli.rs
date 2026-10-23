@@ -447,7 +447,7 @@ fn plugin_payload_skills_load_from_the_root_e10() {
 #[test]
 fn plugin_payload_skills_reach_the_system_prompt() {
     // #282 + #187: a loaded plugin skill is not dead accounting — the skills section the model is
-    // sent names it. This is the runtime consumer the reference's skill registry feeds.
+    // sent names it. This is the runtime consumer the observed CLI's skill registry feeds.
     let root = scratch("payload-skills-prompt");
     plugin_payload_root(
         &root,
