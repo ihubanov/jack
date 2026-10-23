@@ -2827,11 +2827,12 @@ mod tests {
         // #297: the acceptance is a WINDOW, not an attempt count. Nine waits at the ladder's
         // floor must total at least 120 s, and no single wait may exceed the 30 s cap. Asserted
         // arithmetically so the suite does not spend two minutes proving it.
-        assert!(
-            TRANSIENT_ATTEMPTS >= 10,
-            "the issue's floor is ten attempts"
-        );
         let waits: Vec<u64> = (1..TRANSIENT_ATTEMPTS).map(transient_backoff_ms).collect();
+        assert!(
+            waits.len() >= 9,
+            "the issue's floor is ten attempts, got {} waits: {waits:?}",
+            waits.len()
+        );
         let total: u64 = waits.iter().sum();
         assert!(
             total >= 120_000,
