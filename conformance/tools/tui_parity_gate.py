@@ -1145,6 +1145,11 @@ def main(argv):
         "ANTHROPIC_BASE_URL": endpoint, "JACK_BASE_URL": endpoint,
         "ANTHROPIC_MODEL": model, "JACK_MODEL": model,
         "ANTHROPIC_AUTH_TOKEN": os.environ.get("ANTHROPIC_AUTH_TOKEN", "placeholder"),
+        # A capture runs a real turn, so the judge path is reachable; this is NOT a judge test.
+        # Unset JACK_JUDGE_URL falls back to `DEFAULT_JUDGE_URL` = 127.0.0.1:8791, the operator's
+        # LIVE judge service, which is out of bounds. A CLOSED port (not mock.url, whose Messages
+        # SSE body a judge POST cannot parse) refuses at once and fails open to None.
+        "JACK_JUDGE_URL": "http://127.0.0.1:9",
     }
 
     # Each side gets its OWN fresh seeded HOME. The reference's startup FRAME is a function of
