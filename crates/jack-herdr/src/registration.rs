@@ -134,6 +134,10 @@ impl PaneRegistration {
     ///
     /// Pure: it does not touch the filesystem, so a caller can render the envelope (`--dry-run`)
     /// and then execute it. [`Self::argv`] is the pair that also verifies the socket.
+    ///
+    /// The socket path is rendered lossily, so it is text here even for a non-UTF-8 [`PathBuf`];
+    /// [`Self::verify_stream_socket`] refuses such a path, so a maimed rendering never reaches
+    /// the wire through [`Self::argv`].
     pub fn tokens(&self) -> BTreeMap<String, String> {
         let mut tokens = BTreeMap::new();
         // Scheme B (the observed CLI's own set; no Required column in the doc).
@@ -169,15 +173,24 @@ impl PaneRegistration {
     /// socket is refused here rather than advertised and rejected downstream. Ownership by the
     /// client's uid is **not** checked.
     ///
+    /// The UTF-8 check is producer-side, not one of `lstat`'s conditions: the token is a string,
+    /// so a non-UTF-8 path could only be advertised maimed by [`Self::tokens`]' lossy rendering.
+    /// It runs **before** the `symlink_metadata` call, in the order absolute → UTF-8 → `lstat`.
+    ///
     /// # Errors
     ///
-    /// [`Error::SocketNotListening`] when the path is missing, is a symlink, or is not a socket.
+    /// [`Error::SocketNotAbsolute`] for a relative path, [`Error::SocketNotUtf8`] for a path that
+    /// is not valid UTF-8, and [`Error::SocketNotListening`] when the path is missing, is a
+    /// symlink, or is not a socket.
     pub fn verify_stream_socket(&self) -> Result<(), Error> {
         let Some(stream) = &self.stream else {
             return Ok(());
         };
         if !stream.sock.is_absolute() {
             return Err(Error::SocketNotAbsolute(stream.sock.clone()));
+        }
+        if stream.sock.to_str().is_none() {
+            return Err(Error::SocketNotUtf8(stream.sock.clone()));
         }
         match std::fs::symlink_metadata(&stream.sock) {
             Ok(meta) if meta.file_type().is_socket() => Ok(()),
@@ -250,6 +263,8 @@ pub enum Error {
     },
     /// `stream_sock` was not an absolute path.
     SocketNotAbsolute(PathBuf),
+    /// `stream_sock` was not valid UTF-8, so the `stream_sock` token could not carry it intact.
+    SocketNotUtf8(PathBuf),
     /// `stream_sock` was not an existing socket — refusing to advertise a path herdr-web cannot
     /// use. Existence only: a stale socket with no listener passes (liveness is not probed).
     SocketNotListening(PathBuf),
@@ -273,6 +288,11 @@ impl std::fmt::Display for Error {
                     path.display()
                 )
             }
+            Self::SocketNotUtf8(path) => write!(
+                f,
+                "`stream_sock` must be valid UTF-8 to be advertised as a token: {}",
+                path.display()
+            ),
             Self::SocketNotListening(path) => write!(
                 f,
                 "refusing to advertise `stream_sock`: {} is not an existing socket (liveness is not probed)",
@@ -323,14 +343,22 @@ impl Registrar {
     /// A pane that cannot be confirmed (any non-zero exit) counts as gone: the spec's rule is to
     /// **re-check the pane still exists on each refresh** (`pane-protocol.md:54-55`), and an agent
     /// that cannot confirm it must not keep advertising into a detached pane.
-    #[must_use]
-    pub fn pane_exists(&self) -> bool {
-        Command::new(&self.bin)
+    ///
+    /// A binary that cannot be **run at all** is not a gone pane: folding a spawn failure into
+    /// "gone" would stop the refresh silently on a broken install. It is named as
+    /// [`Error::Herdr`] instead, which exits non-zero.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Herdr`] when `herdr` cannot be spawned.
+    pub fn pane_exists(&self) -> Result<bool, Error> {
+        let out = Command::new(&self.bin)
             .arg("pane")
             .arg("get")
             .arg(&self.registration.pane_id)
             .output()
-            .is_ok_and(|out| out.status.success())
+            .map_err(|e| Error::Herdr(format!("cannot run {}: {e}", self.bin.display())))?;
+        Ok(out.status.success())
     }
 
     /// Send exactly one `pane report-metadata` call with the merged token set.
@@ -364,9 +392,10 @@ impl Registrar {
     ///
     /// # Errors
     ///
-    /// [`PaneRegistration::argv`] validation errors, or [`Error::Herdr`] when the call fails.
+    /// [`PaneRegistration::argv`] validation errors, or [`Error::Herdr`] when `herdr` cannot be
+    /// run or the report call fails.
     pub fn refresh_once(&self) -> Result<Outcome, Error> {
-        if !self.pane_exists() {
+        if !self.pane_exists()? {
             return Ok(Outcome::PaneGone);
         }
         self.report_once()?;
@@ -628,6 +657,34 @@ mod tests {
             "refused before advertising: {:?}",
             calls(&dir)
         );
+    }
+
+    #[test]
+    fn a_non_utf8_socket_path_is_refused_by_its_own_variant() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tmp_dir("non-utf8");
+        // Deliberately never created: the stat arm would refuse it too, so only the *variant*
+        // proves the UTF-8 check ran before `symlink_metadata`.
+        let path = dir.join(std::ffi::OsStr::from_bytes(b"str\xffeam.sock"));
+        assert_eq!(
+            stream_registration(path.clone()).verify_stream_socket(),
+            Err(Error::SocketNotUtf8(path))
+        );
+    }
+
+    #[test]
+    fn an_unrunnable_herdr_is_an_error_not_a_gone_pane() {
+        let dir = tmp_dir("no-bin");
+        let missing = dir.join("no-such-herdr");
+        let registrar = Registrar::new(&missing, PaneRegistration::new("w1:p2H", "jack"));
+        match registrar.refresh_once() {
+            Err(Error::Herdr(msg)) => assert!(
+                msg.contains("cannot run") && msg.contains("no-such-herdr"),
+                "names the binary and the failure: {msg}"
+            ),
+            other => panic!("a spawn failure is not a gone pane: {other:?}"),
+        }
     }
 
     #[test]
