@@ -325,11 +325,15 @@ impl PermMode {
     }
 
     /// The composer indicator's label for this mode.
+    ///
+    /// Spelled out, never the bare wire token (#295 U4): a footer reading just `default` told the
+    /// user nothing. The words say what the engine does — `default` consults the ruleset,
+    /// `bypass` allows everything.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "default",
-            Self::BypassPermissions => "bypass",
+            Self::Default => "default permissions",
+            Self::BypassPermissions => "bypass permissions",
         }
     }
 }
@@ -495,6 +499,19 @@ impl Keymap {
         }
         parts.join(" \u{b7} ")
     }
+
+    /// The busy status-row hint: the key bound to [`ComposerKey::Interrupt`], e.g.
+    /// `esc to interrupt` (#295 U4).
+    ///
+    /// Derived from the **live** table like [`Self::composer_hints`] (T-50), so a rebound
+    /// interrupt key is advertised under its new name; `None` when no key is bound.
+    #[must_use]
+    pub fn interrupt_hint(&self) -> Option<String> {
+        self.composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::Interrupt)
+            .map(|(key, _)| format!("{} to interrupt", key.label()))
+    }
 }
 
 /// Map a key to its **default** permission-dialog intent (spec §6), or `None` if the key is not a
@@ -557,8 +574,8 @@ mod tests {
     fn perm_mode_cycles_between_the_two_wired_modes() {
         assert_eq!(PermMode::Default.cycle(), PermMode::BypassPermissions);
         assert_eq!(PermMode::BypassPermissions.cycle(), PermMode::Default);
-        assert_eq!(PermMode::Default.label(), "default");
-        assert_eq!(PermMode::BypassPermissions.label(), "bypass");
+        assert_eq!(PermMode::Default.label(), "default permissions");
+        assert_eq!(PermMode::BypassPermissions.label(), "bypass permissions");
         assert!(!PermMode::Default.bypass());
         assert!(PermMode::BypassPermissions.bypass());
         assert_eq!(PermMode::from_bypass(true), PermMode::BypassPermissions);
@@ -697,6 +714,28 @@ mod tests {
             !hints.contains("^D exit"),
             "hints still advertise the old key: {hints}"
         );
+    }
+
+    /// #295 U4: the busy footer names the key that actually interrupts the running turn, from the
+    /// live table — `esc to interrupt` by default, and a rebound key under its new name.
+    #[test]
+    fn interrupt_hint_names_the_live_interrupt_key() {
+        assert_eq!(
+            Keymap::defaults().interrupt_hint().as_deref(),
+            Some("esc to interrupt")
+        );
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_composer_override("interrupt", Some("ctrl+j"))
+            .expect("interrupt override");
+        assert_eq!(
+            keymap.interrupt_hint().as_deref(),
+            Some("^J to interrupt")
+        );
+        keymap
+            .apply_composer_override("interrupt", None)
+            .expect("unbind interrupt");
+        assert_eq!(keymap.interrupt_hint(), None);
     }
 
     /// T-49: dialog actions are overridable through the same table.

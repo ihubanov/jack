@@ -283,6 +283,11 @@ pub enum Row {
         verb: &'static str,
         /// Live metrics.
         metrics: TurnMetrics,
+        /// The interrupt key, **derived from the keymap** by the caller (#295 U4), e.g.
+        /// `esc to interrupt`. `None` when no interrupt key is bound. This row draws no
+        /// background-work count: the runtime has no in-flight source for one (see the MR for
+        /// #295 U4), and a number the process cannot observe would be fabricated.
+        interrupt: Option<String>,
     },
 }
 
@@ -309,12 +314,14 @@ impl Row {
         }
     }
 
-    /// The working row: the verb is fixed by `turn`, the numbers come from `metrics`.
+    /// The working row: the verb is fixed by `turn`, the numbers come from `metrics`, and the
+    /// interrupt hint comes from the caller's live keymap (#295 U4).
     #[must_use]
-    pub fn working(turn: u64, metrics: TurnMetrics) -> Self {
+    pub fn working(turn: u64, metrics: TurnMetrics, interrupt: Option<&str>) -> Self {
         Row::Working {
             verb: spinner_verb(turn),
             metrics,
+            interrupt: interrupt.map(str::to_string),
         }
     }
 
@@ -323,7 +330,11 @@ impl Row {
     pub fn segments(&self) -> Vec<Segment> {
         match self {
             Row::Idle { hints } => hints.clone(),
-            Row::Working { verb, metrics } => {
+            Row::Working {
+                verb,
+                metrics,
+                interrupt,
+            } => {
                 let mut segs = vec![
                     Segment {
                         text: format!("{verb}…"),
@@ -345,6 +356,12 @@ impl Row {
                             token: Token::StatusText,
                         });
                     }
+                }
+                if let Some(hint) = interrupt {
+                    segs.push(Segment {
+                        text: format!(" · {hint}"),
+                        token: Token::Hint,
+                    });
                 }
                 segs
             }
@@ -526,6 +543,7 @@ mod tests {
                 output_tokens: 40,
                 time_to_first_token_ms: Some(300),
             },
+            None,
         )
         .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
@@ -533,6 +551,27 @@ mod tests {
         assert!(joined.contains("2.1s"), "elapsed: {joined}");
         assert!(joined.contains("40 tok"), "tokens: {joined}");
         assert!(joined.contains("tok/s"), "rate: {joined}");
+    }
+
+    /// #295 U4: the working row carries the interrupt hint the caller derived from the keymap.
+    #[test]
+    fn working_row_carries_the_interrupt_hint() {
+        let segs = Row::working(
+            1,
+            TurnMetrics {
+                elapsed_ms: 1000,
+                output_tokens: 0,
+                time_to_first_token_ms: None,
+            },
+            Some("esc to interrupt"),
+        )
+        .segments();
+        let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            joined.contains("esc to interrupt"),
+            "interrupt hint missing: {joined}"
+        );
+        assert_eq!(segs.last().unwrap().token, Token::Hint);
     }
 
     #[test]
