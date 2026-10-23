@@ -1799,9 +1799,10 @@ fn jitter_ms() -> u64 {
 ///
 /// The live transport reports a non-2xx response as
 /// [`ProviderError::Transport("HTTP <status>: <body>")`] and a dropped connection / cut body as
-/// the underlying transport message. 502/503/504 are gateway-transient; a `Transport` that is not
-/// an HTTP status is connection-level (reset, broken pipe, truncated body) and is also transient.
-/// Client-construction and runtime-build failures are deterministic: never retried.
+/// the underlying transport message. 502/503/504 are gateway-transient; a `Transport` message
+/// carrying a connection-cut signature (reset, broken pipe, truncated body) is too. A transport
+/// message that never reached a connection — DNS, refused port, TLS, client construction — is
+/// deterministic: retrying it cannot help, and rewriting it would lose the endpoint it names.
 fn is_transient_error(err: &ProviderError) -> bool {
     match err {
         ProviderError::Transport(msg) => {
@@ -1811,10 +1812,26 @@ fn is_transient_error(err: &ProviderError) -> bool {
                     || rest.starts_with("503")
                     || rest.starts_with("504");
             }
-            let deterministic = msg.starts_with("reqwest client")
-                || msg.starts_with("runtime")
-                || msg.starts_with("turn runtime");
-            !deterministic
+            // Only a CONNECTION-LEVEL cut is transient. A transport message that never reached
+            // a connection (DNS failure, refused port, TLS rejection, client construction) is
+            // deterministic: retrying it delays the same answer, and — critically — replacing
+            // the original text would bury the endpoint the caller must report. `first-set-gate`
+            // relies on a dead-port probe naming `:PORT/v1/messages`; that red is the control
+            // for this arm.
+            let cut = [
+                "connection reset",
+                "reset by peer",
+                "broken pipe",
+                "connection closed",
+                "closed before message",
+                "error decoding response body",
+                "unexpected eof",
+                "stream closed",
+                "incomplete message",
+                "connection aborted",
+            ];
+            let lower = msg.to_ascii_lowercase();
+            cut.iter().any(|signature| lower.contains(signature))
         }
         _ => false,
     }
@@ -2738,6 +2755,42 @@ mod tests {
         assert_eq!(stub.requests().len(), 3);
         witness(&format!(
             "WITNESS #290 B: err=\"{err}\" attempts={}",
+            stub.requests().len()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_dead_port_is_not_retried_and_keeps_its_endpoint() {
+        // CONTROL (#290): a transport error that never reached a connection (a refused/dns
+        // failure) must NOT be retried, and must keep the endpoint in its text. `first-set-gate`
+        // asserts the dead-port error names `:PORT/v1/messages`; retrying it into the generic
+        // `transport reset` sentence is exactly the red this arm prevents.
+        let endpoint = "http://127.0.0.1:53991/v1/messages";
+        let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_frames(vec![Err(
+            ProviderError::Transport(format!(
+                "error sending request for url ({endpoint}): connection refused"
+            )),
+        )]));
+        let agent = Agent::new(Box::new(stub.clone()), AgentConfig::default());
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        let text = err.to_string();
+        assert!(
+            text.contains(":53991/v1/messages"),
+            "the deterministic transport error must still name its endpoint: {text}"
+        );
+        assert!(
+            !text.contains("after 3 attempts"),
+            "a never-connected failure must not be retried: {text}"
+        );
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "a refused connection is deterministic, not a transient reset"
+        );
+        witness(&format!(
+            "WITNESS #290 B control: dead port not retried; requests={} err=\"{err}\"",
             stub.requests().len()
         ));
     }
