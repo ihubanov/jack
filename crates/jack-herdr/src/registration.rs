@@ -700,7 +700,7 @@ mod tests {
     /// control the suite could pass vacuously on a kernel or filesystem that never reports
     /// `ETXTBSY`, and the installer fix would be unmeasured.
     ///
-    /// The reference control's post-`drop` tail ("the very next exec succeeds") is deliberately
+    /// That sibling control's post-`drop` tail ("the very next exec succeeds") is deliberately
     /// NOT copied. It is only deterministic behind that file's `FORK_EXEC` lock, which serializes
     /// every fork against the open-writer window; this module has no such seam (the production
     /// forks live inside [`Registrar::pane_exists`] / [`Registrar::report_once`]). Without the
