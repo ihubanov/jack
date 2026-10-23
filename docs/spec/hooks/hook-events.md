@@ -97,6 +97,201 @@ event from the turn loop is declared by core under **#256**, not here. A Jack ch
 firing a listed event (or stops) does not change any row in this table, and nothing in this table
 claims that Jack fires an event merely because the reference did.
 
+### 2.2 Batch 1 (H-11) — five events, artifact-scoped
+
+**Artifact:** `1.0.0-local+gb2309bcde.dirty.20261022`, read from the `system`/`init` line of each
+run. **Unattributable to a commit:** the tree that produced this artifact was dirty, so no row in
+this subsection can be pinned to a source revision. Each **positive** row carries a
+re-measure-against-clean-build item; these rows are evidence, not closure.
+
+**Launch conditions.** Scratch `HOME` and `CLAUDE_CONFIG_DIR`; a scripted local Messages gateway;
+the fleet `probe-run` interlock; load average at start 3.2 (first attempt, voided), then 2.80
+(Batch 1) and 2.97 (Batch 1b). Invocation:
+`-p "<prompt>" --settings <file> --permission-mode default --output-format stream-json --verbose
+--include-hook-events`. Every command hook appended its raw stdin to a per-event file; the
+stream's `system`/`hook_started` and `hook_response` records were read as the second witness.
+
+**Voided attempt, and why it is recorded.** The first attempt is not used as evidence: its gateway
+replayed one assistant `message.id` on every turn, so the history never grew and the turn loop
+repeated a single tool call; and its settings file carried event keys the artifact discards
+(§2.3). Its load average is quoted only because the batch header asks for it.
+
+**Clean-room refusal, verbatim.** The dirty set could not be measured. These commands were
+refused:
+
+```
+git -C /media/data/fun-noSync/tools/claude-local status --porcelain
+git -C /media/data/fun-noSync/tools/claude-local diff | sha256sum
+```
+
+with the guard's own reply:
+
+```
+Clean-room guard: this command reads the reference source tree, which is blocked. RUN the
+reference CLI (e.g. probe-reference.sh --version) and capture behavior instead. See plan §2.6.
+```
+
+A direct read of the same tree returned:
+
+```
+Clean-room guard: reading /media/data/fun-noSync/tools/claude-local is blocked
+(Anthropic-derived source). RUN the reference and capture behavior as a fixture instead —
+see the write-spec skill.
+```
+
+No workaround was attempted; the observation therefore runs against the dirty artifact above.
+
+**Acceptance canary.** `SessionStart` was configured in the same settings file as every row below
+and fired in every run used as evidence. A hooks block the artifact does not accept produces no
+`SessionStart` at all (§2.3), so the canary separates "the event did not fire" from "the
+configuration was discarded".
+
+| Event | Observation on artifact `…+gb2309bcde.dirty.20261022` | Evidence |
+|---|---|---|
+| `InstructionsLoaded` | **fired** — positive, first observation | stdin payload below; `hook_started`/`hook_response` `InstructionsLoaded` in the stream |
+| `PostToolUseFailure` | **fired** when a tool executed and returned a non-zero exit; **no** payload for a tool call refused before execution | stdin payload below; `hook_name: "PostToolUseFailure:Bash"` |
+| `PermissionDenied` | no `PermissionDenied` payload observed on artifact `…+gb2309bcde.dirty.20261022` | two denial arms, both named below |
+| `TaskCreated` | no `TaskCreated` payload observed on artifact `…+gb2309bcde.dirty.20261022` | trigger unavailable — see below |
+| `TaskCompleted` | no `TaskCompleted` payload observed on artifact `…+gb2309bcde.dirty.20261022` | trigger unavailable — see below |
+
+**Payload — `InstructionsLoaded`** (fired at session start because `<cwd>/CLAUDE.md` was loaded;
+`<uuid>` and `<cwd>` stand in for the run's values):
+
+```json
+{"session_id":"<uuid>","transcript_path":"<cfg>/projects/<slug>/<uuid>.jsonl","cwd":"<cwd>",
+ "hook_event_name":"InstructionsLoaded","file_path":"<cwd>/CLAUDE.md","memory_type":"Project",
+ "load_reason":"session_start"}
+```
+
+**Payload — `PostToolUseFailure`** (the scripted turn ran `ls /tmp/h11/cwd/definitely-missing`,
+which exited 2):
+
+```json
+{"session_id":"<uuid>","transcript_path":"<cfg>/projects/<slug>/<uuid>.jsonl","cwd":"<cwd>",
+ "permission_mode":"default","hook_event_name":"PostToolUseFailure","tool_name":"Bash",
+ "tool_input":{"command":"ls /tmp/h11/cwd/definitely-missing","description":"h11 failing tool probe"},
+ "tool_use_id":"toolu_h11_ls","error":"Exit code 2","is_interrupt":false}
+```
+
+In the same run `PreToolUse` and `PostToolUse` were configured as controls: `PreToolUse` fired for
+the failing call, `PostToolUse` did not — the failure arm replaces the success arm rather than
+joining it.
+
+**The two denial arms, named** (they bound what the `PermissionDenied` row means):
+
+1. **Permission-system auto-deny.** Under `-p` with `--permission-mode default`, a `Read` of
+   `/tmp/h11/missing.txt` (outside `cwd`) returned *"Claude requested permissions to read from
+   /tmp/h11/missing.txt, but you haven't granted it yet."* No `PermissionDenied` payload was
+   produced.
+2. **Working-directory file-operation guard.** `rm -rf /tmp/h11/cwd/h11-nonexistent` returned
+   *"rm in '/tmp/h11/cwd/h11-nonexistent' was blocked. For security, Claude Code may only remove
+   files from the allowed working directories for this session: '/tmp/h11/cwd'."* This is a
+   file-operation guard, not the permission system; no `PermissionDenied` payload was produced.
+
+**What makes the `PermissionDenied` negative a measurement.** It rests on the discard model
+measured in §2.3: an unaccepted key name drops the whole `hooks` block. `SessionStart` fired from
+the same file that carried the `PermissionDenied` handler, so the block was accepted,
+`PermissionDenied` was an accepted key, and the arm was live while both denial arms ran. The
+absence of a payload is a non-firing on this artifact, not a configuration that never loaded.
+
+**Why the task rows have no trigger.** The `-p` tool roster, read from the `system`/`init` line
+(28 tools), contains `TodoWrite`, `Task`, `TaskOutput` and `TaskStop`, but no `TaskCreate` /
+`TaskUpdate`; a scripted call returned
+`<tool_use_error>Error: No such tool available: TaskCreate</tool_use_error>`. Recorded as: *no
+`TaskCreated`/`TaskCompleted` payload observed; no `TaskCreate`/`TaskUpdate` in the `-p` roster,
+trigger not issuable, surface untested in this mode.* The task tools are plausibly mode-gated and
+only `-p` was reachable in this batch — the interactive/team roster was not measured — so this is
+non-coverage of that mode, not a statement that the events do not fire.
+
+### 2.3 Settings acceptance and matcher semantics (artifact-scoped)
+
+Measured on the same artifact as §2.2, with `SessionStart` as the canary.
+
+- **Accepted keys observed firing:** `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+  `PostToolUse`, `PostToolUseFailure`, `Stop`, `SessionEnd`, `InstructionsLoaded`,
+  `WorktreeCreate`.
+- **Accepted keys, no payload.** Batch 1: `PermissionDenied`, `TaskCreated`, `TaskCompleted`.
+  Batch 2: `Setup`, `StopFailure`, `ConfigChange`, `CwdChanged`, `FileChanged`,
+  `WorktreeRemove`, `PostCompact`, `PermissionRequest`, `TeammateIdle`, `Elicitation`,
+  `ElicitationResult`. Each key sat in a block whose `SessionStart` canary fired, so the block
+  was accepted and the key is in the schema even where no payload followed.
+- **A block with an unaccepted key name is discarded whole — measured, and the offender
+  isolated (Batch 2).** A settings file whose `hooks` block held `SessionStart` plus a key the
+  schema does not know (`H11NotAnEvent`; the entry shape was identical to accepted files)
+  produced **no** `SessionStart` at all. The whole block is dropped, not the unknown entry
+  alone. Reducing the Batch-1 negative pair the same way, `SessionStart` + `Setup` **fired**, so
+  `Setup` is an accepted key and the Batch-1 offender was the kebab-case spelling
+  `instructions-loaded`. The model is per-key-name rather than "that file was malformed": a file
+  that parses and whose only defect is one unknown key loses its entire `hooks` block.
+- **Matcher semantics.** Three `PreToolUse` containers on one event — absent `matcher`,
+  `"matcher": "*"`, and `"matcher": "Bash"` — all fired for a single `Bash` call; `PostToolUse`
+  fired for both an absent matcher and `"*"`. On this artifact an absent matcher means match-all.
+- **Stream shape.** With `--include-hook-events`, each firing emits a `system` record with
+  `subtype: "hook_started"` then `subtype: "hook_response"` (`hook_name` is
+  `<Event>:<qualifier>`, e.g. `SessionStart:startup`, `PreToolUse:Bash`; the response carries
+  `exit_code` and `outcome`).
+
+### 2.4 Batch 2 (H-11) — reachability partition, artifact-scoped
+
+Same artifact as §2.2, same launch recipe, scratch `HOME`/`CLAUDE_CONFIG_DIR`, fleet interlock
+held for every launch. Load average 5.02 at the first launch and 5.66 at the last. Six launches;
+cumulative census **17 of 17 dispositioned — 3 fired** (the ceiling rebased from the 11 counted
+through Batch 1, recorded here unrounded). The partition sums to 17:
+
+- **fired — 3:** `InstructionsLoaded`, `PostToolUseFailure`, `WorktreeCreate`
+- **negative, trigger issued — 2:** `PermissionDenied` (both arms), `StopFailure` (`Stop` exit 1)
+- **no trigger surface found — 2:** `Setup`, `WorktreeRemove`
+- **trigger not issuable in `-p` — 2:** `TaskCreated`, `TaskCompleted`
+- **non-coverage, surface named — 6:** `PermissionRequest`, `CwdChanged`, `TeammateIdle`,
+  `PostCompact`, `Elicitation`, `ElicitationResult`
+- **unmeasured at ceiling — 2:** `ConfigChange`, `FileChanged`
+
+3+2+2+2+6+2 = 17. *Dispositioned* is not *measured*: six rows are declared non-coverage and two
+were never exercised.
+
+**Launch census, including the void row.** (1) unknown-key model probe; (2) `Setup` acceptance
+probe; (3) twelve-key acceptance probe; (4) failing-`Stop` probe; (5) `--worktree` probe with a
+logger that emitted no stdout — **void as a worktree run**: it aborted at worktree creation, so
+it is not used as a row against `WorktreeRemove`; its one usable observation is that
+`WorktreeCreate` fired before the abort; (6) `--worktree` probe with a control hook that emits a
+path. Every run used the `SessionStart` canary from the same settings file.
+
+| Event | Observation on artifact `…+gb2309bcde.dirty.20261022` | Evidence |
+|---|---|---|
+| `WorktreeCreate` | **fired** — reachable in `-p` via `-w/--worktree`; the handler's stdout is the created worktree path | payload below; `hook_started`/`hook_response` `WorktreeCreate` in the stream |
+| `StopFailure` | negative **with the trigger issued**: a `Stop` hook that exited 1 (`outcome: error`) produced no `StopFailure` payload | the stream records `Stop` with `exit_code: 1`, `outcome: error`; no `StopFailure` hook record |
+| `Setup` | key accepted; no payload in a plain `-p` session; no `-p` trigger surface found (`--help` exposes no init-only flag) | canary fired with `Setup` in the block |
+| `WorktreeRemove` | no payload on session exit after a successful `WorktreeCreate`, and the worktree was left in place; `--help` exposes no removal path in `-p`, so firing on an **actual removal is untested** — a no-trigger-surface row like `Setup`, not a measured negative | `git worktree list` after the run; no hook record |
+
+**Payload — `WorktreeCreate`** (from `-p "…" --worktree probe2`):
+
+```json
+{"session_id":"<uuid>","transcript_path":"<cfg>/projects/-tmp-h11-repo/<uuid>.jsonl",
+ "cwd":"/tmp/h11/repo","hook_event_name":"WorktreeCreate","name":"probe2"}
+```
+
+There is no `permission_mode` field on this payload; `name` is the requested worktree name.
+
+**`WorktreeCreate` is a control hook, not a notification.** A handler that only logged stdin
+printed nothing, and the run aborted before the session started:
+`Error creating worktree: WorktreeCreate hook failed: no successful output`. When the same
+handler created the worktree itself and printed its path on stdout, the session started with
+`cwd` set to that path (read from `system`/`init`). A `WorktreeCreate` handler is therefore
+expected to produce the worktree path as its successful output, and the payload alone does not
+let the run proceed.
+
+**Non-coverage, declared — each with the missing surface named.**
+
+- `PermissionRequest`, and `CwdChanged` insofar as it is the interactive `/cd` event:
+  interactive-only. No `-p` surface exists for them and no pty harness was built in this batch.
+- `TeammateIdle`: needs a team session; `-p` is not one.
+- `PostCompact`: needs compaction to fire in `-p`; it was not provoked.
+- `Elicitation` / `ElicitationResult`: the probe MCP server emits no `elicitation/create`, so
+  only schema acceptance was measured, never firing.
+- `ConfigChange`, `FileChanged`: reachable in principle in `-p` but not exercised — the launch
+  budget closed at six. These are unmeasured, not negative.
+- `TaskCreated` / `TaskCompleted`: see §2.2 — trigger not issuable in the `-p` roster.
+
 ---
 
 ## 3. Payload shapes (stdin JSON)
@@ -112,6 +307,7 @@ Event-specific additions:
 | `PostToolUse` | `permission_mode`, `tool_name`, `tool_input`, `tool_response`, `tool_use_id` |
 | `Stop` | `permission_mode`, `stop_hook_active` (bool), `last_assistant_message` |
 | `SessionEnd` | `reason` (e.g. `"other"`) |
+| `WorktreeCreate` | `name` (requested worktree name); no `permission_mode` (§2.4) |
 | `SubagentStart` | `agent_id`, `agent_type` (§3.1) |
 
 **Observations (examples):**
@@ -256,6 +452,10 @@ For a `Bash` call (`echo hook66-test`):
 
 So the **deny schema is `{"decision":"block","reason":"<text>"}`**, and the `reason` becomes the
 tool_result content the model sees.
+
+`PreToolUse` is not the only control hook in this set: **`WorktreeCreate` is also a control hook**
+(§2.4) — its stdout must be the created worktree path, and empty stdout aborts the launch
+(`WorktreeCreate hook failed: no successful output`).
 
 **PreToolUse stdin payload (observed, confirms §3):**
 ```json
