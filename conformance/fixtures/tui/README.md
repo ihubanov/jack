@@ -9,6 +9,7 @@ Golden captures for the TUI/renderer surface — issue **#20**
 | `stream-json-session-hooks.jsonl` | `stream-json-session-hooks.meta.json` | Same command, no `--bare`, SessionStart hooks active → 9 lines (adds 3 `hook_started` + 3 `hook_response` before `init`) |
 | `stream-json-requires-verbose.txt` | `stream-json-requires-verbose.meta.json` | The byte-exact stderr when `--verbose` is omitted |
 | `workspace-trust-record.json` | — | The **workspace-trust on-disk record** (register row **H-08S**, #202): `<config-home>/.claude.json` → `projects["<abs cwd>"].hasTrustDialogAccepted`, its distribution (31 trusted / 29 untrusted of 60), the `-p` non-persistence negative, and the inconclusive `-p` hook/deny capability probes. See `docs/spec/tui/workspace-trust.md` §4–§5 |
+| `capture-160x40/` | each capture's `manifest.json` | The **#295 160×40 before/after capture chain**: normalised PTY grids of Jack's TUI per script step, taken by `tui_parity_gate.py --record --cols 160 --rows 40`. Separate from `parity/` (the 120×40 oracle, untouched). See `capture-160x40/README.md` |
 
 ## How they were captured
 

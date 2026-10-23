@@ -11,7 +11,17 @@ same mechanics at Jack and diffs the two rendered grids.
     tui_parity_gate.py --ref CMD --jack CMD [--script FILE] [--outdir DIR]
     tui_parity_gate.py --baseline DIR --jack CMD [--script FILE] [--outdir DIR]
     tui_parity_gate.py --record DIR --jack CMD [--script FILE]     # oracle -> baseline
+    tui_parity_gate.py --diff BEFORE_DIR AFTER_DIR                 # two captures, step by step
     tui_parity_gate.py --self-test
+
+`--cols N --rows N` set the PTY window (default 120x40, the parity oracle's window). The #295
+**capture** is `--record DIR --jack BIN --cols 160 --rows 40`: it runs the same script, the same
+PTY mechanics and the same seeded HOME/scratch `JACK_CONFIG_DIR` as the 120x40 oracle, writes
+the script's normalised grids plus a `manifest.json` into DIR, and compares nothing. `--diff`
+then reports, step by step, WHICH rows differ between two captures (a #295 slice's "before" is
+the previous merged capture at the same window). Capture and diff never touch the 120x40
+oracle or `conformance/fixtures/tui/parity/`: re-recording that baseline would invalidate its
+own PASS control.
 
 Two oracle forms: a LIVE reference (`--ref`, flaky at startup, retried) or RECORDED reference grids
 (`--baseline`, the stable form used in CI: `conformance/fixtures/tui/parity`). Take the baseline
@@ -69,7 +79,7 @@ import subprocess
 import sys
 import tempfile
 
-COLS, ROWS = 120, 40
+DEFAULT_COLS, DEFAULT_ROWS = 120, 40   # the parity oracle's window; `--cols/--rows` override it
 DEFAULT_SETTLE = 0.6      # seconds of QUIET (no new bytes) that counts as settled
 DEFAULT_READY = 25.0      # seconds to wait for the composer before snapshotting "paint"
 DEFAULT_EXIT = 8.0        # seconds to wait for the process to exit after Ctrl-C
@@ -302,7 +312,7 @@ def child_env(parent: dict, overrides: dict) -> dict:
     return merged
 
 
-def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd):
+def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows):
     import pty, time, select, signal, fcntl, struct, termios
     import pyte
 
@@ -313,9 +323,9 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd):
         os.environ.update(child_env(parent_env, env))
         os.chdir(cwd)  # the gate's own tree must never be the fixture (see fixture_cwd)
         os.execvp(cmd[0], cmd)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
-    screen = pyte.Screen(COLS, ROWS)
+    screen = pyte.Screen(cols, rows)
     stream = pyte.Stream(screen)
     raw = bytearray()
 
@@ -418,14 +428,14 @@ def _drive_once(cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd):
     return snaps, exited, bytes(raw), painted
 
 
-def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd):
+def drive(cmd, steps, env, settle, ready, exit_wait, attempts, turn_wait, cwd, cols, rows):
     """Drive `cmd`; retry when the process dies BEFORE it ever paints (a startup crash, not a
     rendering divergence). The reference oracle crashes ~1 run in 4 at startup; a retry makes the
     oracle deterministic without masking a side that renders the WRONG thing."""
     last = None
     for attempt in range(attempts):
         snaps, exited, raw, painted = _drive_once(
-            cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd)
+            cmd, steps, env, settle, ready, exit_wait, turn_wait, cwd, cols, rows)
         last = (snaps, exited, raw, painted)
         if painted or attempt == attempts - 1:
             return last
@@ -532,21 +542,114 @@ def load_baseline(dir_path, steps):
     return snaps
 
 
-def record_baseline(dir_path, steps, snaps, oracle, exited):
-    """Write the oracle's grids, NORMALISED, plus a manifest naming window/script/oracle."""
+def record_baseline(dir_path, steps, snaps, oracle, exited,
+                    cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None):
+    """Write the oracle's grids, NORMALISED, plus a manifest naming window/script/oracle.
+
+    The same writer serves the 120x40 parity baseline and the #295 capture: a capture is just a
+    recording at a caller-chosen window with no comparison — one harness, not two.
+    `capture_label` is checked-in provenance (the build/job a committed capture came from); it is
+    omitted when not given, so the parity baseline's manifest stays byte-unchanged.
+    """
     os.makedirs(dir_path, exist_ok=True)
     for label, grid in snaps:
         with open(_step_file(dir_path, label), "w") as f:
             f.write("\n".join(normalise(grid)) + "\n")
+    manifest = {
+        "window": [cols, rows],
+        "script": step_labels(steps),
+        "oracle": oracle,
+        "oracle_exited_on_ctrl_c": exited,
+        "format": "normalised pyte grid (tui_parity_gate.normalise), one line per row",
+    }
+    if capture_label:
+        manifest["capture_label"] = capture_label
     with open(os.path.join(dir_path, "manifest.json"), "w") as f:
-        json.dump({
-            "window": [COLS, ROWS],
-            "script": step_labels(steps),
-            "oracle": oracle,
-            "oracle_exited_on_ctrl_c": exited,
-            "format": "normalised pyte grid (tui_parity_gate.normalise), one line per row",
-        }, f, indent=2)
+        json.dump(manifest, f, indent=2)
         f.write("\n")
+
+
+# --- capture comparison (#295) ----------------------------------------------------------------
+def load_capture(dir_path):
+    """Read one recorded capture: its manifest plus each step's normalised rows.
+
+    A capture is the `--record` output. Its manifest names the script and the window, so the
+    comparison never needs a --script flag and cannot silently compare two different windows.
+    """
+    manifest_path = os.path.join(dir_path, "manifest.json")
+    if not os.path.exists(manifest_path):
+        sys.exit(f"tui_parity_gate: {dir_path!r} has no manifest.json — not a capture directory")
+    with open(manifest_path) as f:
+        manifest = json.load(f)
+    labels = manifest.get("script")
+    if not labels:
+        sys.exit(f"tui_parity_gate: {manifest_path!r} names no script — refusing a vacuous diff")
+    snaps = []
+    for label in labels:
+        fn = _step_file(dir_path, label)
+        if not os.path.exists(fn):
+            sys.exit(f"tui_parity_gate: capture has no {fn!r} — refusing a vacuous diff")
+        with open(fn) as f:
+            text = f.read()
+        # An empty file is an EMPTY GRID (normalise() drops blank rows), not one blank row.
+        rows = text.rstrip("\n").split("\n") if text.strip("\n") else []
+        snaps.append((label, rows))
+    return manifest, snaps
+
+
+def compare_captures(before_dir, after_dir):
+    """Per-step before/after rows. Returns (window, [(label, before_rows, differing_rows)]).
+
+    `differing_rows` is a list of (row_index, before, after) with `<missing>` for a row absent on
+    one side, so a capture that LOST or GAINED rows reports every shifted row rather than only
+    the first mismatch. A window or script mismatch is exit 2: comparing across windows or
+    scripts is meaningless, never a PASS.
+    """
+    bm, before = load_capture(before_dir)
+    am, after = load_capture(after_dir)
+    if bm.get("window") != am.get("window"):
+        sys.exit(f"tui_parity_gate: window mismatch {bm.get('window')} vs {am.get('window')} — "
+                 f"a before/after pair must be captured at the SAME window")
+    if [l for l, _ in before] != [l for l, _ in after]:
+        sys.exit(f"tui_parity_gate: script mismatch {[l for l, _ in before]} vs "
+                 f"{[l for l, _ in after]} — a before/after pair must run the SAME script")
+    results = []
+    for (label, br), (_, ar) in zip(before, after):
+        diff = []
+        for i in range(max(len(br), len(ar))):
+            b = br[i] if i < len(br) else "<missing>"
+            a = ar[i] if i < len(ar) else "<missing>"
+            if b != a:
+                diff.append((i, b, a))
+        results.append((label, br, diff))
+    return bm.get("window"), results
+
+
+def run_capture_diff(before_dir, after_dir):
+    """Print the per-step summary: which steps differ, and which rows of each."""
+    window, results = compare_captures(before_dir, after_dir)
+    w = f"{window[0]}x{window[1]}" if isinstance(window, list) and len(window) == 2 else window
+    print(f"[295] capture diff: {before_dir} -> {after_dir} (window {w})")
+    differs = []
+    for label, br, diff in results:
+        if not diff:
+            print(f"  step {label!r}: MATCH ({len(br)} row(s))")
+            continue
+        differs.append(label)
+        rows = [i for i, _, _ in diff]
+        print(f"  step {label!r}: DIFF in {len(diff)} row(s), indices {rows}")
+        for i, b, a in diff:
+            print(f"    row {i} before: {b!r}")
+            print(f"    row {i} after:  {a!r}")
+    # Verdict words name the FACT, not a judgement: in the reproducibility check IDENTICAL is what
+    # passes; for a #295 look-and-feel slice DIFFERENT is the deliverable, and the rows below say
+    # exactly what moved. Exit 2 alone (incomparable captures) is always a hard error.
+    if differs:
+        print(f"CAPTURE DIFF: DIFFERENT — {len(differs)} of {len(results)} step(s) differ: "
+              f"{differs}")
+        return 1
+    print(f"CAPTURE DIFF: IDENTICAL — all {len(results)} step(s) match at {w}.")
+    return 0
 
 
 # --- diff -------------------------------------------------------------------------------------
@@ -886,6 +989,42 @@ def self_test():
         except SystemExit:
             ok("a missing baseline step is exit 2, not a skip")
 
+    # The #295 capture: the window is a PARAMETER (the 120x40 oracle path must stay untouched),
+    # the record writer puts it in the manifest, and --diff names the STEP and ROW that moved.
+    with tempfile.TemporaryDirectory() as td:
+        before_dir = os.path.join(td, "before")
+        after_dir = os.path.join(td, "after")
+        st = [("paint", ""), ("type hello world", "")]
+        before = [("paint", "❯\n? for shortcuts"), ("type hello world", "❯ hello world")]
+        record_baseline(before_dir, st, before, "jack", True, cols=160, rows=40)
+        with open(os.path.join(before_dir, "manifest.json")) as f:
+            m = json.load(f)
+        if m["window"] == [160, 40]:
+            ok("a capture records the 160x40 window in its manifest")
+        else:
+            bad(f"capture manifest window should be [160, 40]: {m['window']}")
+        record_baseline(after_dir, st, before, "jack", True, cols=160, rows=40)
+        window, results = compare_captures(before_dir, after_dir)
+        if window == [160, 40] and all(not d for _, _, d in results):
+            ok("two identical captures diff clean at 160x40")
+        else:
+            bad(f"identical captures must not differ: {results}")
+        planted = [("paint", "❯\n? for shortcuts"),
+                   ("type hello world", "❯ hello worLd")]
+        record_baseline(after_dir, st, planted, "jack", True, cols=160, rows=40)
+        _, results = compare_captures(before_dir, after_dir)
+        hit = [(label, d) for label, _, d in results if d]
+        if len(hit) == 1 and hit[0][0] == "type hello world" and hit[0][1][0][0] == 0:
+            ok("a planted one-character change names the step and row that moved")
+        else:
+            bad(f"the capture diff must name 'type hello world' row 0: {hit}")
+        record_baseline(after_dir, st, before, "jack", True, cols=120, rows=40)
+        try:
+            compare_captures(before_dir, after_dir)
+            bad("a window mismatch must not compare")
+        except SystemExit:
+            ok("a window mismatch is exit 2, never a PASS")
+
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s) failed.", file=sys.stderr)
         return 1
@@ -908,7 +1047,8 @@ def main(argv):
         usage()
         return 0
 
-    ref = jack = script = outdir = baseline = record = None
+    ref = jack = script = outdir = baseline = record = diff = label = None
+    cols, rows = DEFAULT_COLS, DEFAULT_ROWS
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
     turn_wait, use_mock = DEFAULT_TURN, True
     i = 0
@@ -927,6 +1067,19 @@ def main(argv):
             baseline = v
         elif k == "--record":
             record = v
+        elif k == "--diff":
+            # Two positional values, unlike the pair-wise flags above; the extra one is consumed
+            # here so the loop's `i += 2` stays uniform.
+            if v is None or i + 2 >= len(argv):
+                sys.exit("tui_parity_gate: --diff needs BEFORE_DIR and AFTER_DIR")
+            diff = (v, argv[i + 2])
+            i += 1
+        elif k == "--label":
+            label = v
+        elif k == "--cols":
+            cols = int(v)
+        elif k == "--rows":
+            rows = int(v)
         elif k == "--settle":
             settle = float(v)
         elif k == "--ready":
@@ -942,9 +1095,20 @@ def main(argv):
         else:
             sys.exit(f"tui_parity_gate: unknown option {k!r}")
         i += 2
+    if diff:
+        # Pure text comparison: no PTY, no pyte, no --script (both manifests name it already).
+        if any(x is not None for x in (ref, jack, baseline, record, outdir, label)):
+            sys.exit("tui_parity_gate: --diff compares two recorded captures; it takes neither "
+                     "--jack/--ref nor --baseline/--record/--outdir")
+        return run_capture_diff(*diff)
+    if label and not record:
+        sys.exit("tui_parity_gate: --label is provenance for a --record capture; without "
+                 "--record it would label nothing")
     if not (jack and script and (ref or baseline or record)):
         usage()
         return 2
+    if cols <= 0 or rows <= 0:
+        sys.exit(f"tui_parity_gate: --cols/--rows must be positive, got {cols}x{rows}")
     if ref and (baseline or record):
         sys.exit("tui_parity_gate: --ref is the live oracle; it cannot be combined with "
                  "--baseline/--record (the recorded oracle IS the reference)")
@@ -981,6 +1145,11 @@ def main(argv):
         "ANTHROPIC_BASE_URL": endpoint, "JACK_BASE_URL": endpoint,
         "ANTHROPIC_MODEL": model, "JACK_MODEL": model,
         "ANTHROPIC_AUTH_TOKEN": os.environ.get("ANTHROPIC_AUTH_TOKEN", "placeholder"),
+        # A capture runs a real turn, so the judge path is reachable; this is NOT a judge test.
+        # Unset JACK_JUDGE_URL falls back to `DEFAULT_JUDGE_URL` = 127.0.0.1:8791, the operator's
+        # LIVE judge service, which is out of bounds. A CLOSED port (not mock.url, whose Messages
+        # SSE body a judge POST cannot parse) refuses at once and fails open to None.
+        "JACK_JUDGE_URL": "http://127.0.0.1:9",
     }
 
     # Each side gets its OWN fresh seeded HOME. The reference's startup FRAME is a function of
@@ -1000,7 +1169,8 @@ def main(argv):
             ref_snaps = ref_exited = ref_raw = None   # the UUT IS the oracle being recorded
         else:
             ref_snaps, ref_exited, ref_raw, ref_painted = drive(
-                ref.split(), steps, ref_env, settle, ready, exit_wait, attempts, turn_wait, cwd)
+                ref.split(), steps, ref_env, settle, ready, exit_wait, attempts, turn_wait, cwd,
+                cols, rows)
             # The reference is the ORACLE: if it never rendered (after retries) the run is not
             # scoreable — a blank oracle must never be read as a parity PASS (the empty-vs-broken
             # trap). The same rule holds for a recorded baseline (load_baseline exits 2).
@@ -1009,7 +1179,8 @@ def main(argv):
                       "(no composer after retries); the run is not scoreable.", file=sys.stderr)
                 return 2
         jack_snaps, jack_exited, jack_raw, jack_painted = drive(
-            jack.split(), steps, jack_env, settle, ready, exit_wait, attempts, turn_wait, cwd)
+            jack.split(), steps, jack_env, settle, ready, exit_wait, attempts, turn_wait, cwd,
+            cols, rows)
         if record and not jack_painted:
             print("tui_parity_gate: INVALID — refusing to record a baseline from a unit that "
                   "never rendered; the run is not scoreable.", file=sys.stderr)
@@ -1019,8 +1190,10 @@ def main(argv):
             mock.close()
 
     if record:
-        record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited)
-        print(f"[tui_parity_gate] recorded {len(jack_snaps)} step(s) from {jack} -> {record}")
+        record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited,
+                        cols, rows, label)
+        print(f"[tui_parity_gate] CAPTURE: recorded {len(jack_snaps)} step(s) from {jack} "
+              f"at {cols}x{rows} -> {record}")
         return 0
 
     if outdir:
