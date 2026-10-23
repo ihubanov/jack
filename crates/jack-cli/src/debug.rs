@@ -52,6 +52,11 @@ pub fn sink(debug: Option<&str>, debug_file: Option<&Path>, config_home: &Path) 
 /// created here — a user-supplied `--debug-file` path is opened as given (its absence is the
 /// observed startup failure); the caller creates the parent for Jack's own
 /// default sink under the config home.
+///
+/// **Flushed per record (#292):** each call opens, writes the complete line with one `write_all`,
+/// and closes. There is no buffered writer, so the record is on disk before this returns —
+/// `--debug` exists because nothing was visible, and a buffer would reproduce that bug for every
+/// line still held.
 pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     // One `write_all` per line: the provider's request thread and the agent loop log concurrently,
@@ -71,7 +76,10 @@ pub fn line(path: &Path, message: &str) -> std::io::Result<()> {
 /// so the provider transport and the agent loop write their lines to the same file the startup
 /// line names.
 ///
-/// A write failure is dropped: debug output must never fail a turn.
+/// **First-wins and never fatal:** installation never panics or swaps a sink (the registry is
+/// first-wins), a write failure is dropped, and each record is line-flushed by [`line`] before
+/// `log` returns — a debug log must never red a turn, and an in-memory buffer must never hide the
+/// lines it exists to show.
 pub struct FileSink(PathBuf);
 
 impl FileSink {
@@ -157,6 +165,34 @@ mod tests {
             line(&path, "nope").is_err(),
             "a missing parent directory must surface as an error (the observed startup failure)"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ---- #292: the sink's disk contract -----------------------------------------------------
+
+    #[test]
+    fn file_sink_is_on_disk_before_log_returns() {
+        // FLUSH PER RECORD (#292): read the bytes back immediately after `log` returns, with no
+        // explicit flush/close and no in-memory view. If a buffered writer ever replaces the
+        // open-write-close path, this goes RED instead of silently hiding the line.
+        let dir = scratch("flush");
+        let path = dir.join("x.log");
+        FileSink::new(path.clone()).log("first record");
+        let on_disk = std::fs::read_to_string(&path).expect("the record is already on disk");
+        assert!(
+            on_disk.contains("[DEBUG] first record"),
+            "a record must be flushed before `log` returns: {on_disk:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_sink_swallows_a_write_failure() {
+        // NEVER FATAL (#292): an unwritable destination must not panic or fail the caller — the
+        // sink's own `log` returns `()`, and the error is dropped.
+        let dir = scratch("fatal");
+        let path = dir.join("no-such-subdir").join("x.log");
+        FileSink::new(path).log("dropped, not fatal");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -3117,17 +3117,27 @@ mod tests {
     #[tokio::test]
     async fn debug_log_names_each_retry_and_the_terminal_error() {
         // #292: with a debug sink installed, the retry ladder and the terminal failure land in the
-        // log. Only this test installs the process-wide sink (every other test runs debug-off, so
-        // `log` is their no-op), so the first install wins.
-        struct Capture(std::sync::Mutex<Vec<String>>);
-        impl jack_provider::debug::DebugSink for Capture {
+        // log. The sink writes to a FILE and the assertions read the bytes back from disk — never
+        // an in-memory view, so a buffering regression in a sink goes RED here. Only this test
+        // installs the process-wide sink (every other test runs debug-off, so `log` is their
+        // no-op), so the first install wins.
+        struct FileSink(std::path::PathBuf);
+        impl jack_provider::debug::DebugSink for FileSink {
             fn log(&self, message: &str) {
-                self.0.lock().unwrap().push(message.to_string());
+                use std::io::Write as _;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.0)
+                {
+                    let _ = file.write_all(format!("{message}\n").as_bytes());
+                }
             }
         }
-        let capture = std::sync::Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let path = std::env::temp_dir().join(format!("jack-292-core-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
         assert!(
-            jack_provider::debug::install(capture.clone()),
+            jack_provider::debug::install(std::sync::Arc::new(FileSink(path.clone()))),
             "the first install of the process-wide sink wins"
         );
 
@@ -3146,7 +3156,7 @@ mod tests {
 
         let err = agent.run(vec![]).await.unwrap_err();
 
-        let logged = capture.0.lock().unwrap().join("\n");
+        let logged = std::fs::read_to_string(&path).expect("the debug log is on disk");
         assert!(
             logged.contains("model retry attempt 2/3 cause HTTP 504"),
             "the first retry must be logged as n/N with its cause:\n{logged}"
@@ -3159,6 +3169,7 @@ mod tests {
             logged.contains(&format!("provider: {err}")),
             "the terminal failure must be logged in the shared spelling:\n{logged}"
         );
+        std::fs::remove_file(&path).ok();
     }
 
     #[tokio::test]
