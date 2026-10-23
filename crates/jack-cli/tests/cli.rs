@@ -325,7 +325,12 @@ fn plugin_dir_is_refused_on_every_non_agents_arm_280() {
     ] {
         let (code, stdout, err) = run(&args);
         assert_eq!(code, Some(1), "`{}` must refuse", args.join(" "));
-        assert_eq!(stdout, "", "`{}` must print nothing to stdout", args.join(" "));
+        assert_eq!(
+            stdout,
+            "",
+            "`{}` must print nothing to stdout",
+            args.join(" ")
+        );
         assert!(
             err.contains("`--plugin-dir` is not supported") && err.contains("Jack runs the tools"),
             "`{}` must be refused BY the plugin-dir guard, not by the arm it reached: {err:?}",
@@ -358,7 +363,10 @@ fn plugin_dir_is_refused_on_the_mcp_arm_280() {
     let r = root.to_str().unwrap();
     let (code, stdout, err) = run(&["--plugin-dir", r, "--strict-mcp-config", "mcp", "list"]);
     assert_eq!(code, Some(1), "mcp must refuse the flag: {err:?}");
-    assert_eq!(stdout, "", "the mcp arm ran with the flag discarded: {stdout:?}");
+    assert_eq!(
+        stdout, "",
+        "the mcp arm ran with the flag discarded: {stdout:?}"
+    );
     assert!(
         err.contains("`--plugin-dir` is not supported"),
         "must be the plugin-dir refusal, not the mcp result: {err:?}"
