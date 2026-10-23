@@ -11,6 +11,8 @@ directions byte-for-byte — no reference source was read.
 | `sse-frame-catalog.json` | The SSE event catalog: event names, frame shapes, content-block variants, sequence shapes |
 | `sse-text-turn.sse` | Raw SSE body of a plain text turn |
 | `sse-tool-turn.sse` | Raw SSE body of a tool-using turn (thinking + tool_use blocks) |
+| `synthetic-nginx-504.html` | **Synthetic regression fixture, not a capture** (#297): the HTML status-less error page a proxy writes after committing `200`. Pins the parse-path classification. |
+| `synthetic-sse-text-mentions-5xx.sse` | **Synthetic regression fixture, not a capture** (#297): a valid text turn whose answer *mentions* `HTTP 500` and `504 Gateway Time-out`. Pins the negative control — nothing in turn content may be retried. |
 
 ## Instrument
 

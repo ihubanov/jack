@@ -197,6 +197,10 @@ enum Block {
     Tool { id: String },
 }
 
+/// #297: the most bytes of a status-less (non-SSE) body kept for the error preview. Long enough
+/// to carry a proxy page's `<title>`, bounded so a large garbage body cannot bloat an error.
+const RAW_PREFIX_LIMIT: usize = 1024;
+
 /// Parse a Messages **SSE** stream into wire-neutral [`Event`] frames.
 ///
 /// Implements `Iterator`; each item is one [`Event`] or a [`ProviderError`] on malformed
@@ -207,6 +211,14 @@ pub struct SseDecoder<R> {
     blocks: HashMap<u32, Block>,
     pending: VecDeque<Result<Event, ProviderError>>,
     done: bool,
+    /// #297: lines that carried no `event:`/`data:` field, bounded. A gateway that has already
+    /// committed a `200` and then swaps to an HTML error page leaves no parseable status behind;
+    /// this text is the only evidence of what happened, so it is preserved for the retry
+    /// classifier instead of being silently dropped into an empty turn.
+    raw_prefix: String,
+    /// #297: whether any preserved line opened an HTML tag. Only a page body sets this; a valid
+    /// SSE stream's `id:`/`retry:` lines never do, so they cannot be mistaken for one.
+    raw_looks_html: bool,
 }
 
 impl<R: BufRead> SseDecoder<R> {
@@ -217,7 +229,40 @@ impl<R: BufRead> SseDecoder<R> {
             blocks: HashMap::new(),
             pending: VecDeque::new(),
             done: false,
+            raw_prefix: String::new(),
+            raw_looks_html: false,
         }
+    }
+
+    /// #297: preserve one non-SSE line for the status-less-page check, bounded. Tag-opening lines
+    /// (an HTML page's `<title>` and friends) set [`Self::raw_looks_html`].
+    fn preserve_raw_line(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        if line.trim_start().starts_with('<') {
+            self.raw_looks_html = true;
+        }
+        if self.raw_prefix.len() < RAW_PREFIX_LIMIT {
+            if !self.raw_prefix.is_empty() {
+                self.raw_prefix.push('\n');
+            }
+            self.raw_prefix.push_str(line);
+        }
+    }
+
+    /// #297: raise the status-less gateway page once the body has ended. Called only at EOF and
+    /// only when a preserved line opened an HTML tag, so a body that simply ends (or carries only
+    /// `id:`/`retry:` fields) is unaffected.
+    fn report_status_less_page(&mut self) {
+        if !self.raw_looks_html {
+            return;
+        }
+        self.pending.push_back(Err(ProviderError::Protocol(format!(
+            "{} {}",
+            crate::STATUS_LESS_GATEWAY_PAGE,
+            crate::body_preview(&self.raw_prefix),
+        ))));
     }
 
     /// Read lines until one complete frame is consumed, dispatching it into `pending`.
@@ -232,6 +277,7 @@ impl<R: BufRead> SseDecoder<R> {
                     if !data.is_empty() {
                         self.dispatch(&event_name, &data);
                     }
+                    self.report_status_less_page();
                     return;
                 }
                 Ok(_) => {}
@@ -257,8 +303,12 @@ impl<R: BufRead> SseDecoder<R> {
                     data.push('\n');
                 }
                 data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            } else if !line.starts_with(':') {
+                // #297: a non-field, non-comment line. A proxy's error page is made of these;
+                // keep them (bounded) so the page can be recognised at EOF.
+                self.preserve_raw_line(line);
             }
-            // Comments (`:`) and other fields (`id:`, `retry:`) are ignored.
+            // Comments (`:`) stay ignored; other fields (`id:`, `retry:`) are preserved raw.
         }
     }
 
@@ -551,6 +601,70 @@ mod tests {
         assert_eq!(
             turn.usage.map(|u| (u.input_tokens, u.output_tokens)),
             Some((24290, 3))
+        );
+    }
+
+    // #297: SYNTHETIC fixtures (documented as such in the directory README) — a status-less
+    // gateway page, and a normal turn that merely *mentions* the same phrases. Together they pin
+    // both the parse-path classification and its negative control.
+    const GATEWAY_PAGE: &str =
+        include_str!("../../../conformance/fixtures/provider/synthetic-nginx-504.html");
+    const MENTIONS_5XX_TURN: &str =
+        include_str!("../../../conformance/fixtures/provider/synthetic-sse-text-mentions-5xx.sse");
+
+    #[test]
+    fn a_status_less_html_page_is_surfaced_for_the_retry_classifier() {
+        // A body with no `event:`/`data:` at all used to decode to an EMPTY turn, silently. It is
+        // now one named protocol error carrying the page, so `jack-core` can classify (and retry)
+        // it. This is the producer half of #297 arm 2.
+        let frames: Vec<_> = SseDecoder::new(Cursor::new(GATEWAY_PAGE.as_bytes())).collect();
+        assert_eq!(
+            frames.len(),
+            1,
+            "the page becomes exactly one frame: {frames:?}"
+        );
+        let err = frames
+            .into_iter()
+            .next()
+            .expect("one frame")
+            .expect_err("an HTML page is not a turn");
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::Protocol(_)), "got {err:?}");
+        assert!(
+            msg.contains(crate::STATUS_LESS_GATEWAY_PAGE),
+            "the error must carry the shared marker: {msg}"
+        );
+        assert!(
+            msg.contains("504 Gateway Time-out"),
+            "the canonical status line must survive into the error: {msg}"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_mentions_a_gateway_page_is_ordinary_content() {
+        // NEGATIVE CONTROL (#297): the same phrases inside a VALID turn are content, never a
+        // classification input. A matcher widened to scan the body would turn this answer into a
+        // retry — the over-broad match this issue exists to prevent.
+        let events: Vec<Event> = SseDecoder::new(Cursor::new(MENTIONS_5XX_TURN.as_bytes()))
+            .map(|frame| frame.expect("a valid turn decodes cleanly"))
+            .collect();
+        let text: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            text.contains("HTTP 500") && text.contains("504 Gateway Time-out"),
+            "the fixture must actually mention both: {text:?}"
+        );
+        let turn = assemble(MENTIONS_5XX_TURN);
+        assert_eq!(turn.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(
+            turn.blocks,
+            vec![ContentBlock::Text { text: text.clone() }],
+            "the whole answer is ordinary content"
         );
     }
 
