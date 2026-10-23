@@ -52,7 +52,7 @@
 # leaf that writes `./probe` MUST red (and the failure must NAME `probe` and the syscall), while a
 # leaf that writes only under $JACK_CONFIG_DIR and a leaf that writes NOTHING and exits 0 both stay
 # green — the second is the "silent installer" shape the syscall-set assertion exists to survive.
-# Eleven planted arms, one per syscall FAMILY, and each names whichever form the kernel was asked
+# One planted arm per ASSERTED syscall, and each names whichever form the kernel was asked
 # (measured on x86_64: glibc `mknod` is emitted as `mknodat`, while `symlink`/`link` stay non-`at`;
 # `mknodat` also gets its own numeric-dirfd arm). EACH arm must RED naming its call: an arm that
 # stays green is a syscall this gate only CLAIMS to assert, so the set cannot rot into prose.
@@ -360,8 +360,10 @@ PY
   # arm: a leaf that escapes only that way MUST red and the failure MUST name that call. An arm that
   # produces no violation means the claim above is prose — the gate would be green for a leaf that
   # escapes exactly that way. Counting arms is not the control; each arm reding is.
+  arms_run=""
   while IFS='|' read -r arm rx body; do
     [ -n "$arm" ] || continue
+    arms_run="${arms_run:+$arms_run }$arm"
     cat > "$tmp/arm.$arm" <<PY
 #!/usr/bin/env python3
 import ctypes, os, sys
@@ -465,7 +467,7 @@ TR
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2
     exit 1
   fi
-  echo "SELF-TEST PASS: a planted ./probe write REDS and is NAMED; EACH of the $(printf '%s\n' open creat mkdir rename unlink rmdir symlink link mknod mknodat truncate | wc -l) planted syscall arms (one per family, incl. a numeric-dirfd mknodat arm) REDS and is NAMED; a confined write and a silent installer stay GREEN; empty/no-execve traces are UNMEASURED; the config-home boundary is a path component; read-only and device opens do not trip it."
+  echo "SELF-TEST PASS: a planted ./probe write REDS and is NAMED; EACH of the $(printf '%s\n' $arms_run | wc -l) planted syscall arms [$arms_run] (one per asserted call, incl. a numeric-dirfd mknodat arm) REDS and is NAMED; a confined write and a silent installer stay GREEN; empty/no-execve traces are UNMEASURED; the config-home boundary is a path component; read-only and device opens do not trip it."
   exit 0
 }
 
