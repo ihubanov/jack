@@ -464,10 +464,14 @@ mod tests {
         dir
     }
 
-    /// A `cat >> <log>` command body: the payload arrives on stdin and each child appends exactly
-    /// one JSON line, so the file is the observation record.
+    /// A `>> <log>` command body: the payload arrives on stdin and each child appends exactly one
+    /// JSON line, so the file is the observation record.
+    ///
+    /// One `printf` of `"$(cat)"` (not `cat` followed by a separate newline write) so the line is
+    /// never observable half-written: the tool runner keys on the payload's own event name, and a
+    /// newline lagging behind it could let the next event's line concatenate onto it.
     fn append_payload_command(log: &Path) -> String {
-        format!("{{ cat; printf '\\n'; }} >> '{}'", log.display())
+        format!("printf '%s\\n' \"$(cat)\" >> '{}'", log.display())
     }
 
     fn bash_tool() -> ToolDefinition {
