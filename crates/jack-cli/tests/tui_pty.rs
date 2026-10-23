@@ -3188,6 +3188,17 @@ fn gate53_ctrl_c_on_an_open_dialog_answers_no() {
          grid=\n{}",
         sess.grid_text()
     );
+    // Wait for the pty reader to drain BOTH markers: `waitpid` can return before the reader has
+    // consumed the child's last write, and reading `raw` too early would be a false negative.
+    assert!(
+        sess.wait_until(|s| {
+            let raw = s.raw_bytes();
+            find_bytes(&raw, b"\x1b[?1049l").is_some()
+                && find_bytes(&raw, b"is not recorded as trusted").is_some()
+        }),
+        "the screen-leave / refusal bytes never appeared; raw=\n{}",
+        String::from_utf8_lossy(&sess.raw_bytes())
+    );
     let raw = sess.raw_bytes();
     // The refusal (the `no` answer, fail closed) names the directory it refused.
     let refusal_at = find_bytes(&raw, b"is not recorded as trusted");
