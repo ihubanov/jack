@@ -753,19 +753,18 @@ pub fn dump_agents(json_out: bool) -> ExitCode {
 ///
 /// Jack's Built-in group is [`jack_core::SUBAGENT_TYPES`] (its OWN set — which includes
 /// `verification` / `session-takeover`), NOT a literal name list copied from any other surface; the
-/// model label is the [`jack_core::ModelChoice`] mapping every sub-agent shares. The User and
-/// Plugin groups come from config (a `<config-home>/agents/` roster and installed plugins) and are
-/// **empty on a clean config** — reading those layers is not implemented here, a declared
-/// non-coverage until the runtime fixture `conformance/fixtures/core/cli-subcommands-runtime.json`
-/// is activated.
-pub fn agent_roster() -> ExitCode {
+/// model label is the [`jack_core::ModelChoice`] mapping every sub-agent shares. The Plugin group
+/// is what the `--plugin-dir` roots contribute (`plugin_cmd::plugin_agents`, #158) and is empty
+/// without the flag. The User group is config-sourced (`<config-home>/agents/`) and **empty** —
+/// reading that layer is not implemented here, a declared non-coverage until the runtime fixture
+/// `conformance/fixtures/core/cli-subcommands-runtime.json` is activated.
+pub fn agent_roster(plugin_dirs: &[std::path::PathBuf]) -> ExitCode {
     let model_label = |choice: jack_core::ModelChoice| match choice {
         jack_core::ModelChoice::Inherit => "inherit".to_string(),
         jack_core::ModelChoice::Named(name) => name.to_string(),
     };
-    // User / Plugin groups are config-sourced and empty on a clean config (see the doc note).
     let user: Vec<(String, String)> = Vec::new();
-    let plugin: Vec<(String, String)> = Vec::new();
+    let plugin: Vec<(String, String)> = crate::plugin_cmd::plugin_agents(plugin_dirs);
     let builtin: Vec<(String, String)> = jack_core::SUBAGENT_TYPES
         .iter()
         .map(|name| {

@@ -1,11 +1,11 @@
 //! The `plugin` surface (#172, surface parity S10): **presence + refusal**, never discovery.
 //!
 //! The observed CLI advertises a top-level `plugin`/`plugins` command with eight leaves, a
-//! `marketplace` group of four more, and a top-level `--plugin-dir` flag. Jack loads no plugins: it
-//! runs the tools and commands it ships. So every name here EXISTS — it appears in `--help` and the
-//! surface gate counts it present — and every name REFUSES with a sentence naming that
-//! non-coverage, exit 1, empty stdout. Nothing is accepted and silently ignored, and nothing here
-//! discovers, installs, or enables a plugin.
+//! `marketplace` group of four more, and a top-level `--plugin-dir` flag. Every COMMAND name here
+//! EXISTS — it appears in `--help` and the surface gate counts it present — and REFUSES with a
+//! sentence naming that non-coverage, exit 1, empty stdout: nothing is installed, enabled, or
+//! discovered. The `--plugin-dir` flag is the one exception: the `agents` path consumes its roots
+//! as a session-only roster input (#158, [`plugin_agents`]); everywhere else it still refuses.
 //!
 //! The help text is deliberately Jack's own voice. The captured reference `--help` describes a third
 //! party's plugin registry; copying those sentences into a clap doc comment would ship the upstream
@@ -195,12 +195,98 @@ pub fn run(cmd: Option<&PluginCommand>) -> ExitCode {
     refuse(refusal(cmd))
 }
 
-/// The refusal for the top-level `--plugin-dir` flag. Present in `--help`; refused when supplied.
+/// The refusal for the top-level `--plugin-dir` flag. Present in `--help`; refused when supplied
+/// **outside an `agents` invocation** — `agents` consumes the roots itself (#158).
 pub fn plugin_dir_refused() -> ExitCode {
     refuse(format!(
         "jack: `--plugin-dir` is not supported: Jack does not load plugins from directories — \
          {WHAT_JACK_DOES}"
     ))
+}
+
+/// The manifest directory name every plugin root carries (spec §2) — the on-disk format name the
+/// load path opens. Defined once: the value is a captured identifier, not prose, and the publish
+/// voice allowlist excuses exactly this line.
+const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
+
+/// The `--plugin-dir` load path (#158): one roster row per agent, across every named root.
+///
+/// The observed contract (`docs/spec/plugins/plugin-load-path.md` §2; fixture E2–E4): each flag
+/// occurrence names **one plugin root** — a directory holding the manifest `plugin.json` and
+/// `agents/` beside it. The plugin name is the manifest `name`; an agent renders as
+/// `<plugin>:<agent>`. Roots are read in **argument order**, and a name collision is namespace
+/// disjointness: nothing shadows, replaces, or de-duplicates (§2.6).
+///
+/// No recursion (§2.2/E4): a directory that only *contains* plugin roots has no manifest of its
+/// own, so it contributes nothing — no error, exit 0, baseline roster. Unreadable or malformed
+/// manifests are treated the same way; manifest validation is declared non-coverage (§4).
+pub fn plugin_agents(roots: &[std::path::PathBuf]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for root in roots {
+        let Some(plugin) = plugin_name(root) else {
+            continue;
+        };
+        for (agent, model) in agent_files(root) {
+            rows.push((format!("{plugin}:{agent}"), model));
+        }
+    }
+    rows
+}
+
+/// The manifest `name`, or `None` when the root carries no readable manifest (the E4 shape).
+fn plugin_name(root: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(PLUGIN_MANIFEST_DIR).join("plugin.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let name = manifest.get("name")?.as_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `agents/*.md` under one root, sorted by file name so the roster is stable.
+fn agent_files(root: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(root.join("agents")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == std::ffi::OsStr::new("md"))
+        })
+        .collect();
+    files.sort();
+    files.iter().filter_map(|path| agent_row(path)).collect()
+}
+
+/// `name` and `model` from an agent file's frontmatter. Falls back to the file stem and `inherit`
+/// when a key is omitted — an unprobed edge, since every observed file carried both.
+fn agent_row(path: &std::path::Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (mut name, mut model) = (None, None);
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    if lines.next().map(str::trim_end) == Some("---") {
+        for line in lines {
+            if line.trim_end() == "---" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':') {
+                let value = value.trim().trim_matches('"');
+                match key.trim() {
+                    "name" => name = Some(value.to_string()),
+                    "model" => model = Some(value.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let name = name.filter(|name| !name.is_empty()).or_else(|| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+    })?;
+    let model = model
+        .filter(|model| !model.is_empty())
+        .unwrap_or_else(|| "inherit".to_string());
+    Some((name, model))
 }
 
 #[cfg(test)]

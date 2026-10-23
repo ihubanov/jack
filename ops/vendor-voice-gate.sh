@@ -74,6 +74,7 @@ ALLOW_STR+=$'claude-takeover\tobserved reference agent-type name, matched as inp
 # code bytes (`claude-tH3`) — the whole token `claude-takeover` never appears in the binary. This is
 # the form that matches; both are listed so the source name is visible and the emitted form clears.
 ALLOW_STR+=$'claude-t\tcompiler-split fragment of `claude-takeover` (the literal is two 8-byte immediates); matched as input, never emitted\n'
+ALLOW_STR+=$'claude-plugin\tinterop manifest directory name — a name in the user\'s plugin root that the loader opens; matched as input, never emitted (#158 class 5)\n'
 
 # REQUIRED (direction B, static) — must be PRESENT in the tree. `token<TAB>reason`.
 REQUIRED_STR=$'anthropic-version\tMessages API wire-format header (#153 class 4)\n'
