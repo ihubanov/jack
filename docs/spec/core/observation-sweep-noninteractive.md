@@ -190,6 +190,23 @@ The numeric fold stays in `conformance/surface-gaps.txt` (declared) + `ops/surfa
 | `jack behaviour` | what the Jack artifact does (or `artifact needed`) |
 | `status` | `implemented` \| `missing (core-planned #N)` \| `missing (non-goal)` \| `mismatch` \| `unverified` |
 
+> **Epoch of the `jack behaviour` column — a claim about main, corrected per-row.**
+> Each cell says what Jack does at the revision it is read against; the column is not pinned to
+> one binary. The numeric fold in the artifact note below — **22 of 52 reference flags**, **0 of
+> 8 reference commands**, **0 of 19 subcommands** — measures the shipped artifact
+> `jack-v0.2.0-gde33324` (build 26504, pipeline 3859, sha `de33324`) and is kept as **labelled
+> provenance**, never restated as a current measurement; an official number moves only on a
+> fresh `ops/surface-coverage-gate.sh` run against a then-current artifact.
+> On main at `092d8671` the `agents` and `mcp` rows below are epoch cells, not today's: `agents`
+> ACTS (`crates/jack-cli/src/main.rs:916`, `return dump::agent_roster(&cli.plugin_dir);`) and
+> `mcp` ACTS under `live-transport` (variant `main.rs:717-721`, dispatched `:975`, with the
+> refusal path asserting it at the `unreachable!` arm `:805-809`). A `--plugin-dir` root reaches
+> a session (launch `:1347`/`:1483`, skills discovery `:1397`/`:1429`), the argument-valid
+> `agents` arm (`:916`), and the five dump surfaces that take it (`--dump-skills` `:1157`,
+> `--dump-hooks` `:1160`, `--dump-commands` `:1163`, `--dump-output-styles` `:1166`,
+> `--dump-system-prompt` `:1182`; `--dump-mcp` `:1154` does not). Every acting subcommand leaf
+> still refuses by name (`:930-931`), because the guard now carries `&& cli.command.is_some()`.
+
 **Gap table (non-interactive — the #164–#172 items):**
 
 | entry | reference behaviour | Jack behaviour | status |
