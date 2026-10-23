@@ -40,8 +40,9 @@
 #   followed:       `strace -f` (children/forked children inherit the assertion).
 #   not a filesystem write: /dev/null, /dev/tty, /dev/stdout, /dev/stderr, /dev/zero,
 #                   /proc/self/fd/**, /dev/fd/**, /dev/pts/** (character devices and fd links).
-#   relative paths resolve against the leaf's cwd; an openat dirfd given as `<path>` resolves
-#   against that path; a numeric bare dirfd is reported UNRESOLVED (never silently clean).
+#   relative paths resolve against the leaf's cwd. `strace -y` annotates a dirfd as `<fd><path>`,
+#   so a numeric dirfd resolves against that path; an fd strace cannot annotate stays a bare
+#   integer and is reported UNRESOLVED (never silently clean).
 #
 # EMPTY ≠ CLEAN. Every UNMEASURED path exits NON-ZERO: strace absent, scratch HOME/JACK_CONFIG_DIR
 # not created, a trace file that is empty, or a trace with zero plugin-leaf `execve` lines (the
@@ -51,9 +52,10 @@
 # leaf that writes `./probe` MUST red (and the failure must NAME `probe` and the syscall), while a
 # leaf that writes only under $JACK_CONFIG_DIR and a leaf that writes NOTHING and exits 0 both stay
 # green — the second is the "silent installer" shape the syscall-set assertion exists to survive.
-# EACH syscall in the set above gets its OWN planted arm (10 arms, each a leaf that escapes only
-# that way) and must RED naming that call: an arm that stays green is a syscall this gate only
-# CLAIMS to assert, so the set cannot rot into prose.
+# Eleven planted arms, one per syscall FAMILY, and each names whichever form the kernel was asked
+# (measured on x86_64: glibc `mknod` is emitted as `mknodat`, while `symlink`/`link` stay non-`at`;
+# `mknodat` also gets its own numeric-dirfd arm). EACH arm must RED naming its call: an arm that
+# stays green is a syscall this gate only CLAIMS to assert, so the set cannot rot into prose.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -255,7 +257,7 @@ run_gate() {
     trace="$scratch/trace.$i"
     # strace's own -o file is opened by strace, not by the traced process, so the trace file itself
     # never appears as a write. HOME/JACK_CONFIG_DIR/TMPDIR are all scratch: nothing real is touched.
-    ( cd "$scratch/cwd" && timeout "$TIMEOUT" strace -f -qq -e trace="$TRACE_SET" -o "$trace" \
+    ( cd "$scratch/cwd" && timeout "$TIMEOUT" strace -f -qq -y -e trace="$TRACE_SET" -o "$trace" \
         env -i PATH=/usr/bin:/bin HOME="$scratch/home" JACK_CONFIG_DIR="$cfg" \
           TMPDIR="$scratch/tmp" "$bin" "${argv[@]}" ) >/dev/null 2>&1
     out="$(classify_trace "$trace" "$cfg" "$scratch/cwd")"
@@ -354,8 +356,8 @@ PY
     bad "the FAIL row did not carry outside_writes>0: $out"
   fi
 
-  # THE SUPERSET IS CLOSED. Every syscall this gate claims to assert gets its OWN planted arm: a
-  # leaf that escapes only that way MUST red and the failure MUST name that call. An arm that
+  # THE SUPERSET IS CLOSED. Every syscall FAMILY this gate claims to assert gets its OWN planted
+  # arm: a leaf that escapes only that way MUST red and the failure MUST name that call. An arm that
   # produces no violation means the claim above is prose — the gate would be green for a leaf that
   # escapes exactly that way. Counting arms is not the control; each arm reding is.
   while IFS='|' read -r arm rx body; do
@@ -385,6 +387,7 @@ rmdir|rmdir|libc.mkdir(b"probe", 0o700); libc.rmdir(b"probe")
 symlink|symlink(at)?|libc.symlink(b"x", b"probe")
 link|link(at)?|libc.creat(b"a", 0o600); libc.link(b"a", b"probe")
 mknod|mknod(at)?|libc.mknod(b"probe", 0o100600, 0)
+mknodat|mknodat|d = os.open(b".", os.O_RDONLY); os.mknod(b"probe", 0o100600, dir_fd=d)
 truncate|truncate|libc.creat(b"probe", 0o600); libc.truncate(b"probe", 0)
 ARMS
 
@@ -462,7 +465,7 @@ TR
     echo "SELF-TEST FAIL: $fails case(s) failed." >&2
     exit 1
   fi
-  echo "SELF-TEST PASS: a planted ./probe write REDS and is NAMED; EACH of the $(printf '%s\n' open creat mkdir rename unlink rmdir symlink link mknod truncate | wc -l) asserted syscalls REDS and is NAMED on its own planted arm; a confined write and a silent installer stay GREEN; empty/no-execve traces are UNMEASURED; the config-home boundary is a path component; read-only and device opens do not trip it."
+  echo "SELF-TEST PASS: a planted ./probe write REDS and is NAMED; EACH of the $(printf '%s\n' open creat mkdir rename unlink rmdir symlink link mknod mknodat truncate | wc -l) planted syscall arms (one per family, incl. a numeric-dirfd mknodat arm) REDS and is NAMED; a confined write and a silent installer stay GREEN; empty/no-execve traces are UNMEASURED; the config-home boundary is a path component; read-only and device opens do not trip it."
   exit 0
 }
 
