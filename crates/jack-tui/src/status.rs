@@ -227,7 +227,9 @@ pub fn run_statusline_command(
 pub struct TurnMetrics {
     /// Milliseconds since the turn started.
     pub elapsed_ms: u64,
-    /// Output tokens so far.
+    /// Prompt (input) tokens for the turn's current model call, as the provider reported them.
+    pub input_tokens: u64,
+    /// Completion (output) tokens for the turn's current model call.
     pub output_tokens: u64,
     /// Milliseconds from submit to the first streamed token, once known.
     pub time_to_first_token_ms: Option<u64>,
@@ -345,12 +347,28 @@ impl Row {
                         token: Token::StatusText,
                     },
                 ];
-                if metrics.output_tokens > 0 {
+                // Token in/out (#295-U2): both counts when the provider has reported them, either
+                // one alone when only that side is known yet — never an invented `0`.
+                if metrics.input_tokens > 0 || metrics.output_tokens > 0 {
+                    let mut counts = String::new();
+                    if metrics.input_tokens > 0 {
+                        counts.push_str(&format!(" · in {}", fmt_tokens(metrics.input_tokens)));
+                    }
+                    if metrics.output_tokens > 0 {
+                        counts.push_str(&format!(" · out {}", fmt_tokens(metrics.output_tokens)));
+                    }
                     segs.push(Segment {
-                        text: format!(" · {} tok", metrics.output_tokens),
+                        text: counts,
                         token: Token::StatusText,
                     });
-                    if let Some(tps) = metrics.tokens_per_sec() {
+                    // The rate divides OUTPUT tokens by elapsed, so it is only meaningful once the
+                    // provider has reported completion tokens for this call.
+                    let rate = if metrics.output_tokens > 0 {
+                        metrics.tokens_per_sec()
+                    } else {
+                        None
+                    };
+                    if let Some(tps) = rate {
                         segs.push(Segment {
                             text: format!(" · {tps:.1} tok/s"),
                             token: Token::StatusText,
@@ -366,6 +384,19 @@ impl Row {
                 segs
             }
         }
+    }
+}
+
+/// `950` / `1.2k` / `26.9k` — a compact token count, so a five-digit prompt size does not push the
+/// live status row off a narrow terminal. Below 1000 the exact integer is drawn (no rounding).
+#[must_use]
+pub fn fmt_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -510,6 +541,7 @@ mod tests {
         assert_eq!(TurnMetrics::default().tokens_per_sec(), None);
         let m = TurnMetrics {
             elapsed_ms: 1000,
+            input_tokens: 0,
             output_tokens: 50,
             time_to_first_token_ms: Some(200),
         };
@@ -533,13 +565,15 @@ mod tests {
         assert_eq!(segs[0].token, Token::Hint);
     }
 
-    /// T-32: the working row carries the verb and the numbers the acceptance grid must show.
+    /// T-32 / #295-U2: the working row carries the verb and the numbers the acceptance grid must
+    /// show — elapsed plus **both** token directions (in = prompt, out = completion).
     #[test]
     fn working_row_shows_verb_elapsed_tokens_and_rate() {
         let segs = Row::working(
             1,
             TurnMetrics {
                 elapsed_ms: 2100,
+                input_tokens: 12_100,
                 output_tokens: 40,
                 time_to_first_token_ms: Some(300),
             },
@@ -549,7 +583,8 @@ mod tests {
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert!(joined.contains("…"), "verb line: {joined}");
         assert!(joined.contains("2.1s"), "elapsed: {joined}");
-        assert!(joined.contains("40 tok"), "tokens: {joined}");
+        assert!(joined.contains("in 12.1k"), "input tokens: {joined}");
+        assert!(joined.contains("out 40"), "output tokens: {joined}");
         assert!(joined.contains("tok/s"), "rate: {joined}");
     }
 
@@ -574,10 +609,34 @@ mod tests {
         assert_eq!(segs.last().unwrap().token, Token::Hint);
     }
 
+    /// #295-U2: before the provider reports, no token claim is drawn at all (never a false `0`).
+    #[test]
+    fn working_row_draws_no_token_count_before_usage() {
+        let joined: String = Row::working(1, TurnMetrics::default(), None)
+            .segments()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(!joined.contains("in "), "no invented input count: {joined}");
+        assert!(
+            !joined.contains("out "),
+            "no invented output count: {joined}"
+        );
+    }
+
     #[test]
     fn elapsed_formatting() {
         assert_eq!(fmt_elapsed(1200), "1.2s");
         assert_eq!(fmt_elapsed(123_000), "2m03s");
+    }
+
+    #[test]
+    fn token_counts_are_compact() {
+        assert_eq!(fmt_tokens(0), "0");
+        assert_eq!(fmt_tokens(950), "950");
+        assert_eq!(fmt_tokens(1_000), "1.0k");
+        assert_eq!(fmt_tokens(26_850), "26.9k");
+        assert_eq!(fmt_tokens(1_250_000), "1.2M");
     }
 
     #[test]

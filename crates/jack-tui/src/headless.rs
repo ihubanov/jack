@@ -204,6 +204,7 @@ impl HeadlessUi {
             // carries it).
             UiEvent::ThinkingDelta { .. }
             | UiEvent::ThinkingDone { .. }
+            | UiEvent::UsageUpdated { .. }
             | UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::TurnFinished { .. }
@@ -258,7 +259,9 @@ impl HeadlessUi {
             // T-24: thinking is a renderer-side reasoning block; the plain-text sink renders only
             // the answer, so a `-p` transcript stays byte-identical whether or not the model
             // reasoned first.
-            UiEvent::ThinkingDelta { .. } | UiEvent::ThinkingDone { .. } => {}
+            UiEvent::ThinkingDelta { .. }
+            | UiEvent::ThinkingDone { .. }
+            | UiEvent::UsageUpdated { .. } => {}
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::ToolCallStarted { .. }

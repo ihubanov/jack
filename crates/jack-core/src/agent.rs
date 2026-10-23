@@ -186,6 +186,13 @@ pub trait TurnObserver: Send + Sync {
     /// (or `transport reset`), `attempt` is the attempt about to start, `max` the total allowed.
     /// Defaulted to a no-op.
     fn model_retry(&self, _detail: &str, _attempt: u32, _max: u32) {}
+    /// Provider-reported token accounting for the **current model call** (T-09, #295-U2): prompt
+    /// (`input`) and completion (`output`) tokens as the provider counted them. A turn with tool
+    /// rounds makes several model calls, so this fires more than once; the numbers describe the
+    /// call that just reported, not a running total.
+    ///
+    /// Defaulted to a no-op so observers that do not draw a status row compile unchanged.
+    fn usage(&self, _input_tokens: u32, _output_tokens: u32) {}
 }
 
 /// A handle to a subagent spawned in the **background** — returned to the lead the instant the
@@ -2066,6 +2073,15 @@ async fn drive(
                         obs.text_delta(text);
                         saw_text = true;
                     }
+                    // T-09/#295-U2: token accounting is forwarded the instant the provider reports
+                    // it, so the live status row can show in/out counts for this model call.
+                    if let Event::Usage {
+                        input_tokens,
+                        output_tokens,
+                    } = &event
+                    {
+                        obs.usage(*input_tokens, *output_tokens);
+                    }
                 }
                 assembler.push(&event);
             }
@@ -2209,6 +2225,13 @@ mod tests {
             };
             self.0.lock().unwrap().push(format!("retry:{tag}"));
         }
+
+        fn usage(&self, input_tokens: u32, output_tokens: u32) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("usage:{input_tokens}:{output_tokens}"));
+        }
     }
 
     /// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides
@@ -2270,6 +2293,38 @@ mod tests {
                 text: "answer".into()
             }]
         );
+    }
+
+    /// #295-U2: the provider's usage frame reaches the observer as the loop reaches it — the seam
+    /// the live status row reads its token in/out from. Before this, `Event::Usage` updated only
+    /// the assembled turn's metadata at the end and no renderer ever saw a count while a turn ran.
+    #[tokio::test]
+    async fn usage_reaches_the_observer_while_the_turn_runs() {
+        let provider = StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::TextDelta {
+                text: "answer".into(),
+            },
+            Event::Usage {
+                input_tokens: 26850,
+                output_tokens: 3,
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]);
+        let agent = Agent::new(Box::new(provider), AgentConfig::default());
+        let observer = RecordingObserver::new();
+        agent
+            .run_with(vec![], Some(&observer))
+            .await
+            .expect("stub turn runs");
+
+        assert_eq!(
+            observer.events(),
+            vec!["text:answer", "usage:26850:3", "text_done"],
+            "the usage frame must reach the observer, in arrival order"
+        );
+        witness("WITNESS #295-U2 usage_callback=in:26850,out:3");
     }
 
     #[tokio::test]

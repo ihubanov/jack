@@ -244,6 +244,10 @@ branch delete (`01:16:07.956Z`), so no job here started inside a delete→recrea
 binary; no window resize, scrollback, wide/CJK cells, keys outside `tui_parity_script.txt`, first-run
 onboarding/trust flows, or live-model reply wording.
 
+| Date | Behavior | Established by (observation only) | Spec page | Fixture |
+|---|---|---|---|---|
+| 2026-10-23 | **The bottom status row is one live line carrying elapsed time and token in/out (#295 U2).** While a turn is in flight the row draws `<verb>… <elapsed> · in <prompt tokens> · out <completion tokens> · <rate> tok/s`. The counts are the provider's own accounting for the turn's current model call, forwarded through `TurnObserver::usage` → `UiEvent::UsageUpdated` the instant the stream reports them, and stored on `TurnMetrics`; a count that has not been reported is omitted, never drawn as `0`. The elapsed column keeps ticking on the renderer's clock between usage frames. The wording and layout are Jack's own — no reference status-line layout was copied (operator-decisions §look-and-feel constraints) | Side-by-side operator run of jack-trial on main `fbbb9593` vs claude-local panes in herdr, same terminal width and model, recorded on issue #295 (2026-10-23): Jack showed only `Thinking… 10.2s` at the very bottom while a live verb + elapsed + token counts were expected. Executed gates: `crates/jack-core/src/agent.rs::usage_reaches_the_observer_while_the_turn_runs` (the `Event::Usage` frame reaches the observer in arrival order) and `crates/jack-tui/src/tui.rs::a_usage_frame_feeds_the_live_status_row` (the rendered status row carries elapsed + `in`/`out`, and a stale turn's frame cannot revive the row), both emitting a `WITNESS #295-U2` line to the CI trace. The 160-col before/after pty capture is PENDING an architect-published capture job | `docs/TUI_ARCHITECTURE_SPEC.md` §7.1 (working spinner: verb, elapsed, tokens, rate) | `crates/jack-tui/src/status.rs`; `crates/jack-tui/src/tui.rs`; `crates/jack-provider/src/event.rs` |
+
 # Provenance — tui — #295 U4: the footer names the mode and the interrupt key
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |

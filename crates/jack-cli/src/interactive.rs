@@ -1509,6 +1509,16 @@ impl jack_core::TurnObserver for LiveObserver {
             message: format!("model call failed ({detail}); retrying — attempt {attempt} of {max}"),
         });
     }
+
+    fn usage(&self, input_tokens: u32, output_tokens: u32) {
+        // #295-U2: the provider's accounting for this model call, pushed the moment it arrives so
+        // the live status row can draw token in/out beside the elapsed time.
+        self.send(UiEvent::UsageUpdated {
+            turn: self.turn,
+            input_tokens: u64::from(input_tokens),
+            output_tokens: u64::from(output_tokens),
+        });
+    }
 }
 
 /// Replay the turn's newly-produced messages to the renderer as [`UiEvent`]s.

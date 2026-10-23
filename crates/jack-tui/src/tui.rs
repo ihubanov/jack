@@ -1332,8 +1332,9 @@ impl<B: Backend> TuiUi<B> {
             f.set_cursor_position((cursor_x, cursor_y));
             // Status row (#12, T-09/T-32/T-33). Three states, in precedence order:
             //   1. a set `status` — the app's stop label after a turn, or an error — wins;
-            //   2. a turn is in flight → the live spinner row (`<verb>… <elapsed>`, plus tokens and
-            //      rate once the runner pushes them), the verb fixed for the life of the turn;
+            //   2. a turn is in flight → the live spinner row (`<verb>… <elapsed>`, plus token
+            //      in/out and rate once the runner pushes them — #295-U2), the verb fixed for the
+            //      life of the turn;
             //   3. otherwise idle → the KEY HINTS from the keymap table (`composer_hints`), or a
             //      blank row when the keymap exposes none — never a hint that advertises a dead key
             //      (#145/T-50). `? for shortcuts` and `/effort` were drawn here but neither worked,
@@ -2124,6 +2125,24 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.push_line(String::new());
                 self.seal_assistant_block();
             }
+            // #295-U2: the provider's accounting for the turn's current model call feeds the live
+            // status row. Only the counts are stored — `draw` recomputes the elapsed column from
+            // `turn_started` on every redraw, so the row keeps ticking between usage frames. A
+            // frame for a turn that is no longer in flight is dropped rather than resurrecting a
+            // stale row.
+            UiEvent::UsageUpdated {
+                turn,
+                input_tokens,
+                output_tokens,
+            } => {
+                let mut working = self.working.lock().unwrap();
+                if let Some((live_turn, metrics)) = working.as_mut() {
+                    if *live_turn == turn {
+                        metrics.input_tokens = input_tokens;
+                        metrics.output_tokens = output_tokens;
+                    }
+                }
+            }
             UiEvent::ToolCallRequested {
                 call_id,
                 name,
@@ -2663,13 +2682,14 @@ mod tests {
             0,
             TurnMetrics {
                 elapsed_ms: 0,
+                input_tokens: 0,
                 output_tokens: 40,
                 time_to_first_token_ms: None,
             },
         )));
         let working = frame(&ui);
         assert!(
-            working.contains("40 tok"),
+            working.contains("out 40"),
             "token count missing:\n{working}"
         );
         // The stop label out-ranks the row.
@@ -2724,6 +2744,57 @@ mod tests {
         );
     }
 
+    /// #295-U2 — the render half: a provider usage frame reaches the ONE live status row and is
+    /// drawn with elapsed time plus token **in/out**. The test drives the same `UiEvent` the
+    /// runner's observer pushes, so the seam under test is the renderer's `emit`, not the row
+    /// constructor (which `working_row_shows_verb_elapsed_tokens_and_rate` pins separately).
+    #[tokio::test]
+    async fn a_usage_frame_feeds_the_live_status_row() {
+        let ui = TuiUi::new(TestBackend::new(80, 8));
+        ui.emit(UiEvent::TurnStarted { turn: 0 }).await;
+        ui.emit(UiEvent::UsageUpdated {
+            turn: 0,
+            input_tokens: 26_850,
+            output_tokens: 3,
+        })
+        .await;
+        let text = frame(&ui);
+        let row = text
+            .lines()
+            .find(|line| line.contains("Working\u{2026}"))
+            .unwrap_or_else(|| panic!("live status row missing:\n{text}"));
+        // `fmt_elapsed` always ends in `s`, so this asserts elapsed AND input tokens on one row.
+        assert!(
+            row.contains("s \u{b7} in 26.9k"),
+            "elapsed + input tokens on the status row: {row:?}"
+        );
+        assert!(
+            row.contains("out 3"),
+            "output tokens on the status row: {row:?}"
+        );
+        // A usage frame for a turn that is no longer in flight must not revive the row.
+        ui.emit(UiEvent::TurnFinished {
+            turn: 0,
+            stop_reason: crate::StopReason::EndTurn,
+            detail: None,
+        })
+        .await;
+        ui.emit(UiEvent::UsageUpdated {
+            turn: 7,
+            input_tokens: 1,
+            output_tokens: 1,
+        })
+        .await;
+        let after = frame(&ui);
+        assert!(
+            !after.contains("Working\u{2026}"),
+            "a stale usage frame must not resurrect the row:\n{after}"
+        );
+        // Witness for the CI trace: libtest hides the print macros for a PASSING test, so this
+        // writes the rendered row to fd 2 directly (see `witness` above).
+        witness(&format!("WITNESS #295-U2 status_row={row:?}"));
+    }
+
     /// #12 grid 3 — the same `Row` rendered under two themes: every span takes the colour its
     /// segment's token resolves to, and the two renders differ **exactly** on the overridden tokens.
     #[test]
@@ -2732,6 +2803,7 @@ mod tests {
             1,
             TurnMetrics {
                 elapsed_ms: 2100,
+                input_tokens: 0,
                 output_tokens: 5,
                 time_to_first_token_ms: None,
             },
