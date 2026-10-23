@@ -212,8 +212,9 @@ const PLUGIN_MANIFEST_DIR: &str = ".claude-plugin";
 /// The `--plugin-dir` load path (#158): one roster row per agent, across every named root.
 ///
 /// The observed contract (`docs/spec/plugins/plugin-load-path.md` §2; fixture E2–E4): each flag
-/// occurrence names **one plugin root** — a directory holding the manifest `plugin.json` and
-/// `agents/` beside it. The plugin name is the manifest `name`; an agent renders as
+/// occurrence names **one plugin root**: a directory that holds the manifest directory (the
+/// child `PLUGIN_MANIFEST_DIR`, carrying `plugin.json`) and, beside it, the payload `agents/`.
+/// The plugin name is the manifest `name`; an agent renders as
 /// `<plugin>:<agent>`. Roots are read in **argument order**, and a name collision is namespace
 /// disjointness: nothing shadows, replaces, or de-duplicates (§2.6).
 ///

@@ -873,8 +873,50 @@ async fn run(cli: Cli) -> ExitCode {
         println!("jack {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
+    // #169: Jack's OWN `agents` command ACTS — and it is the ONE arm that CONSUMES `--plugin-dir`,
+    // so it dispatches first; every other acting arm sits BELOW the plugin-dir guard (#280).
+    if let Some(TopSubcommand::Agents {
+        extra,
+        setting_sources,
+    }) = &cli.command
+    {
+        // `agents` takes NO positional: a stray token is refused with the OBSERVED
+        // commander wording (not clap's), because that message is the byte contract.
+        if !extra.is_empty() {
+            eprintln!(
+                "error: too many arguments for 'agents'. Expected 0 arguments but got {}.",
+                extra.len()
+            );
+            return ExitCode::from(1);
+        }
+        // `agents` carries its OWN `--setting-sources` (the top-level opt is not global), so the
+        // #168 validation — an unknown source is refused, exit 1 — must run HERE too. Observed:
+        // `agents --setting-sources bogus` exits 1 with the same sentence as the top-level flag.
+        if let Some(sources) = setting_sources {
+            if let Some(bad) = invalid_setting_source(sources) {
+                eprintln!(
+                    "Error processing --setting-sources: Invalid setting source: {bad}. \
+                     Valid options are: user, project, local"
+                );
+                return ExitCode::from(1);
+            }
+        }
+        return dump::agent_roster(&cli.plugin_dir);
+    }
+    // #172/#158/#280: outside `agents`, `--plugin-dir` REFUSES — and this guard must sit ABOVE
+    // EVERY acting arm. `sage`, `mcp` and `plugin` each `return`, so a guard below any of them
+    // silently discards the flag (measured: `--plugin-dir R sage wipe`, `--plugin-dir R mcp list`,
+    // `--plugin-dir R plugin`). The first #280 pass put this above `mcp`/`plugin` but left the
+    // `sage` arm above it, so `sage wipe` still reached its confirmation — the #280 test reds on
+    // exactly that case. Required order: version → `agents` → this guard → `sage` → `mcp` →
+    // `plugin` → bucket-D. `--version`/`--help` short-circuit in clap and never reach here.
+    if !cli.plugin_dir.is_empty() {
+        return plugin_cmd::plugin_dir_refused();
+    }
     // #218: Jack's OWN `sage` command ACTS — dispatch it BEFORE the refusal block. It is the one
     // TopSubcommand that is not a #155 bucket-D refusal, so it must never reach `refused_reason`.
+    // It sits BELOW the plugin-dir guard: `sage wipe` is destructive, so a supplied `--plugin-dir`
+    // must refuse (#280) rather than be discarded.
     if let Some(TopSubcommand::Sage { cmd }) = &cli.command {
         return match cmd {
             SageCommand::Stop => match sage_node::stop() {
@@ -911,35 +953,6 @@ async fn run(cli: Cli) -> ExitCode {
             }
         };
     }
-    // #169: Jack's OWN `agents` command ACTS — dispatch it BEFORE the refusal block, like `sage`.
-    if let Some(TopSubcommand::Agents {
-        extra,
-        setting_sources,
-    }) = &cli.command
-    {
-        // `agents` takes NO positional: a stray token is refused with the OBSERVED
-        // commander wording (not clap's), because that message is the byte contract.
-        if !extra.is_empty() {
-            eprintln!(
-                "error: too many arguments for 'agents'. Expected 0 arguments but got {}.",
-                extra.len()
-            );
-            return ExitCode::from(1);
-        }
-        // `agents` carries its OWN `--setting-sources` (the top-level opt is not global), so the
-        // #168 validation — an unknown source is refused, exit 1 — must run HERE too. Observed:
-        // `agents --setting-sources bogus` exits 1 with the same sentence as the top-level flag.
-        if let Some(sources) = setting_sources {
-            if let Some(bad) = invalid_setting_source(sources) {
-                eprintln!(
-                    "Error processing --setting-sources: Invalid setting source: {bad}. \
-                     Valid options are: user, project, local"
-                );
-                return ExitCode::from(1);
-            }
-        }
-        return dump::agent_roster(&cli.plugin_dir);
-    }
     // #170: Jack's OWN `mcp` command ACTS — dispatch it BEFORE the refusal block, like `agents`.
     #[cfg(feature = "live-transport")]
     if let Some(TopSubcommand::Mcp { cmd }) = &cli.command {
@@ -949,11 +962,6 @@ async fn run(cli: Cli) -> ExitCode {
     // each leaf prints its OWN sentence (naming the operation) rather than one generic reason.
     if let Some(TopSubcommand::Plugin { cmd }) = &cli.command {
         return plugin_cmd::run(cmd.as_ref());
-    }
-    // #172/#158: outside `agents`, `--plugin-dir` still REFUSES — the `agents` arm above consumes
-    // the roots; here the flag would otherwise be silently ignored before the turn runs.
-    if !cli.plugin_dir.is_empty() {
-        return plugin_cmd::plugin_dir_refused();
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.
