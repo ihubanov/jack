@@ -718,10 +718,10 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: SageCommand,
     },
-    /// Inspect and manage MCP servers (#170, surface parity S8). Jack's OWN command: it ACTS
-    /// (`mcp list` reports server health) rather than refuses. VISIBLE in `--help` — `mcp` is
-    /// advertised as a top-level command with its own subtree, a core surface item, not a #155
-    /// refusal; see the dispatch in `run`.
+    // (#170, surface parity S8). Jack's OWN command: it ACTS (`mcp list` reports server health)
+    // rather than refuses. VISIBLE in `--help` — `mcp` is advertised as a top-level command with its
+    // own subtree, a core surface item, not a #155 refusal; see the dispatch in `run`.
+    /// Inspect and manage MCP servers
     #[cfg(feature = "live-transport")]
     Mcp {
         #[command(subcommand)]
