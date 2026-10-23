@@ -26,3 +26,23 @@ body and the target as positional arguments (never interpolated), and the child 
 function returns. The installing process therefore never holds a write fd for the installed inode,
 so there is nothing for a sibling fork to copy. The now-unused `Write` and `PermissionsExt`
 imports are dropped with it.
+
+**Why the fix is measured, not merely asserted.** A green suite would also be green on a kernel or
+filesystem that never reports `ETXTBSY`, so the fix alone can pass vacuously. The new control
+`a_write_handle_on_the_herdr_binary_fails_the_spawn_with_executable_file_busy` holds a write
+handle on the installed fake herdr's own inode — the exact state an in-place install leaves — and
+spawns it. It asserts `raw_os_error() == Some(26)` and `ErrorKind::ExecutableFileBusy` on the raw
+spawn, then `Error::Herdr` carrying `Text file busy (os error 26)` from
+`Registrar::pane_exists`, which proves a spawn failure is *named* rather than folded into
+`Ok(false)` ("pane gone"). This is the planted shape of
+`an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy` in
+`crates/jack-cli/tests/sage_wipe_empties.rs` (`:699 @ 2b1a41f0`).
+
+That reference control's post-`drop` tail ("the very next exec succeeds") is deliberately not
+copied: it is deterministic only behind that file's `FORK_EXEC` mutex, which serializes every
+fork against the open-writer window. This module has no such seam — the production forks are
+inside `pane_exists` and `report_once` — so a tail here would race sibling test forks and could
+flake the way jobs `76722`/`76724` measured. Only the planted direction, which is deterministic
+while the handle is open, is ported; the two 200-attempt concurrent-spawn controls in the
+reference are not ported for the same reason (they are probabilistic and would need that lock to
+close their vacuity hazards).
