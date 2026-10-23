@@ -275,7 +275,12 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     // #232: open the user turn before the tools run (so each edit snapshots against it) and close
     // it after, scanning for changes made outside the edit tools.
     let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
-    match prep.agent.run(messages).await {
+    // #256 slice 3: fire `PreToolUse` / `PostToolUse` from the loop's dispatch seam. The observer
+    // is armed for this turn only; without it the two event names never leave the binary even
+    // when a settings file configures them.
+    let hook_observer =
+        jack_core::hooks::HookTurnObserver::new(prep.hooks.clone(), hook_permission_mode.clone());
+    match prep.agent.run_with(messages, Some(&hook_observer)).await {
         Ok(result) => {
             // #232: persist the turn BEFORE the file-history scan. The external scan runs a
             // synchronous `git` subprocess; keeping it off the session-write path means a slow or
