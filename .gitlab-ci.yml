@@ -1086,6 +1086,7 @@ tui-parity:
         - "conformance/tools/tui_parity_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
+        - "conformance/fixtures/tui/capture-160x40/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
@@ -1105,6 +1106,66 @@ tui-parity:
       --baseline conformance/fixtures/tui/parity
       --jack "$CI_PROJECT_DIR/target/debug/jack"
       --script conformance/tools/tui_parity_script.txt
+    # --- #295 look-and-feel capture at 160x40 (same binary, same PTY driver, one build) ---------
+    # Every #295 slice needs a before/after of what the user actually SEES. This is the `--record`
+    # half of the same harness (no comparison), so a slice MR gets both verdicts in one job: the
+    # 120x40 parity regression above, and the 160x40 capture chain here. Folded into this job
+    # rather than a second job because a second job would rebuild the whole TUI binary on the same
+    # runner fleet for the same artifact; a separate JOB would also be a separate verdict, and the
+    # exit contract below already keeps the two from being confused.
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_script.txt
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA}"
+    # Determinism precondition: the SAME binary captured into a different directory must be
+    # byte-identical, or a before/after row diff is measuring capture noise. `tee` keeps the
+    # per-step lines in the trace; `pipefail` makes the harness's own exit code fail the line.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_script.txt --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture-b" | tee /tmp/capture-repro.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro.txt'
+    # The capture is only meaningful if it recorded what it claims: the window it was asked for,
+    # every step of the script, and a label naming THIS pipeline. A wrong window would otherwise
+    # compare silently — `--diff` refuses mismatched windows, but only if the window was recorded.
+    - >-
+      /tmp/ptyenv/bin/python -c 'import json,sys;
+      m=json.load(open("artifacts/tui-capture-160x40/capture/manifest.json"));
+      assert m["window"]==[160,40], m["window"];
+      assert len(m["script"])==4, m["script"];
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label");
+      print("CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["capture_label"])'
+      "$CI_PIPELINE_ID"
+    # The slice before/after. Exit 0 (identical) and 1 (the slice changed the render) are BOTH
+    # valid outcomes and must not red the job: for a look-and-feel slice, DIFFERENT is the
+    # deliverable, and the row lines say exactly what moved. Exit 2 (incomparable — missing
+    # manifest/step or a window mismatch) is a harness defect and is the only red.
+    - >-
+      bash -c 'set +e;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$(ls -d conformance/fixtures/tui/capture-160x40/[0-9]*/ | sort | tail -1)"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture";
+      rc=$?;
+      echo "SLICE CAPTURE DIFF rc=$rc (0 identical, 1 slice changed the render, 2 incomparable)";
+      if [ "$rc" -eq 2 ]; then exit 2; fi;
+      exit 0'
+  artifacts:
+    # Always: a red job's capture grids are the most useful thing it produces.
+    when: always
+    expire_in: 1 week
+    paths:
+      - artifacts/tui-capture-160x40/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all
