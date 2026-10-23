@@ -378,9 +378,10 @@ mod tests {
     //! The configured arm is anchored as hard as the slice-2 quartet test: the stub tool runner
     //! blocks until the `PreToolUse` line is on disk, then writes its own marker, and only then
     //! returns — so `PreToolUse` demonstrably preceded the tool, and the `PostToolUse` line can
-    //! only appear after it. The control arm runs the same turn with the event names **absent**
-    //! from the hooks config: the tool still runs, and the log file is never created. Asserting
-    //! only that the hook is "callable" would pass in both arms; these do not.
+    //! only appear after it. The control arm runs the **same helper, same turn content, same
+    //! dispatch sequence and same log path** with only the hooks config changed (a different event
+    //! is named): the tool still runs and no child writes a line. Asserting only that the hook is
+    //! "callable" would pass in both arms; these do not.
 
     use super::*;
     use crate::agent::{Agent, AgentConfig, ToolOutput, ToolRunner};
@@ -408,7 +409,7 @@ mod tests {
         async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
             // Wait for the PreToolUse child to append its payload. The emitter runs on its own
             // thread, so the ordering is enforced here, not assumed from thread scheduling.
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
                 let saw_pre = std::fs::read_to_string(&self.hook_log)
                     .map(|text| text.contains("\"hook_event_name\":\"PreToolUse\""))
@@ -537,20 +538,34 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn a_real_turn_fires_pre_and_post_tool_use_at_the_child_seam() {
-        let fixture = fixture();
-        let cwd = temp_dir("configured");
+    /// The outputs of one real one-tool turn: its transcript and the two witness paths.
+    struct TurnRun {
+        result: crate::RunResult,
+        hook_log: PathBuf,
+        tool_marker: PathBuf,
+    }
+
+    /// Run one real one-tool turn. **Identical in both arms** — same provider script, same
+    /// messages, same tool runner (which blocks until a `PreToolUse` line appears), same observer
+    /// construction, same `<cwd>/hooks.log` path. **Only** the hooks config differs: the firing
+    /// arm names the two tool events, the control arm names another event. A control built from a
+    /// different turn shape would prove nothing.
+    async fn run_one_tool_turn(tag: &str, configure_tool_hooks: bool) -> TurnRun {
+        let cwd = temp_dir(tag);
         let hook_log = cwd.join("hooks.log");
         let tool_marker = cwd.join("tool-ran");
         let command = append_payload_command(&hook_log);
-        let config = hooks_config(&command, &[PRE_TOOL_USE, POST_TOOL_USE]);
-        let seam = seam_with(config, &cwd);
-        let observer = HookTurnObserver::new(seam, Some(PERMISSION_MODE.into()));
-
-        let provider = one_tool_scripts();
+        // THE only difference between the arms.
+        let config = if configure_tool_hooks {
+            hooks_config(&command, &[PRE_TOOL_USE, POST_TOOL_USE])
+        } else {
+            // The hook machinery is armed (a command hook is configured) but NOT for the tool
+            // events, so a write could only come from an event this observer must not fire.
+            hooks_config(&command, &["Stop"])
+        };
+        let observer = HookTurnObserver::new(seam_with(config, &cwd), Some(PERMISSION_MODE.into()));
         let agent = Agent::new(
-            Box::new(provider),
+            Box::new(one_tool_scripts()),
             AgentConfig {
                 model: "stub-model".into(),
                 ..Default::default()
@@ -563,19 +578,47 @@ mod tests {
                 tool_marker: tool_marker.clone(),
             }),
         );
-
         let result = agent
             .run_with(user_message(), Some(&observer))
             .await
             .expect("stub turn runs");
-        assert_eq!(result.outcome, crate::TurnOutcome::EndTurn);
+        TurnRun {
+            result,
+            hook_log,
+            tool_marker,
+        }
+    }
+
+    /// Whether the turn's transcript carries the tool's result — proof the same turn executed its
+    /// tool in both arms, independent of anything the hooks did.
+    fn tool_ran(result: &crate::RunResult) -> bool {
+        result.messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::ToolResult { content, .. }
+                        if content.as_str() == Some(TOOL_OUTPUT)
+                )
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_real_turn_fires_pre_and_post_tool_use_at_the_child_seam() {
+        let fixture = fixture();
+
+        // Firing arm.
+        let fired = run_one_tool_turn("turn", true).await;
+        assert_eq!(fired.result.outcome, crate::TurnOutcome::EndTurn);
+        let cwd = fired.hook_log.parent().expect("hook log has a parent");
+        let cwd_str = cwd.to_string_lossy();
 
         // The PostToolUse child is on a detached thread spawned after the tool returned; wait for
         // its line rather than assuming it has landed.
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut text = String::new();
         while Instant::now() < deadline {
-            text = std::fs::read_to_string(&hook_log).unwrap_or_default();
+            text = std::fs::read_to_string(&fired.hook_log).unwrap_or_default();
             if text.matches("\"hook_event_name\"").count() >= 2 {
                 break;
             }
@@ -585,7 +628,7 @@ mod tests {
         // Ordering, observed on disk: the runner refused to return until PreToolUse was written,
         // and PostToolUse could not be spawned until the runner returned.
         assert!(
-            tool_marker.exists(),
+            fired.tool_marker.exists(),
             "the ordering probe never recorded the tool run: {text:?}"
         );
 
@@ -618,7 +661,7 @@ mod tests {
                 "{event} must carry exactly the fixture's field set"
             );
             assert_eq!(record["session_id"], SESSION_ID);
-            assert_eq!(record["cwd"], cwd.to_string_lossy().as_ref());
+            assert_eq!(record["cwd"], cwd_str.as_ref());
             assert_eq!(
                 record["permission_mode"], PERMISSION_MODE,
                 "{event} carries the effective mode"
@@ -647,53 +690,24 @@ mod tests {
         );
         assert_eq!(post["tool_use_id"], TOOL_CALL_ID);
         assert_eq!(post["tool_response"], TOOL_OUTPUT);
-    }
 
-    #[tokio::test]
-    async fn an_unconfigured_tool_event_spawns_no_hook_child() {
-        // Control arm: the same real turn, with the hook machinery armed (a command hook is
-        // configured) but NOT for the two tool events. The tool still runs; no child writes the
-        // log. Without this, the configured arm could pass while `emit` fires for everything.
-        let cwd = temp_dir("control");
-        let hook_log = cwd.join("hooks.log");
-        let command = append_payload_command(&hook_log);
-        let config = hooks_config(&command, &["Stop"]);
-        let seam = seam_with(config, &cwd);
-        let observer = HookTurnObserver::new(seam, Some(PERMISSION_MODE.into()));
-
-        let agent = Agent::new(
-            Box::new(one_tool_scripts()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![bash_tool()],
-            Box::new(crate::testing::StubToolRunner::returning(TOOL_OUTPUT)),
-        );
-
-        let result = agent
-            .run_with(user_message(), Some(&observer))
-            .await
-            .expect("stub turn runs");
-
-        // The tool ran (its result is in the transcript) …
-        let ran = result.messages.iter().any(|message| {
-            message.content.iter().any(|block| {
-                matches!(
-                    block,
-                    ContentBlock::ToolResult { content, .. }
-                        if content.as_str() == Some(TOOL_OUTPUT)
-                )
-            })
-        });
-        assert!(ran, "the control turn must still execute the tool");
-        // … and no PreToolUse/PostToolUse child was spawned.
+        // Control arm: the SAME helper, the SAME turn content, the SAME dispatch sequence, the
+        // SAME path (`<cwd>/hooks.log`) — only the config differs. `temp_dir` recreates the
+        // directory, so its absence cannot be a leftover from the firing run.
+        let control = run_one_tool_turn("turn", false).await;
+        assert_eq!(control.result.outcome, crate::TurnOutcome::EndTurn);
         assert!(
-            !hook_log.exists(),
+            control.tool_marker.exists(),
+            "the control turn must reach the same post-dispatch point"
+        );
+        assert!(
+            tool_ran(&control.result),
+            "the control turn must still execute the tool"
+        );
+        assert!(
+            !control.hook_log.exists(),
             "an unconfigured event must not run a hook: {:?}",
-            std::fs::read_to_string(&hook_log)
+            std::fs::read_to_string(&control.hook_log)
         );
     }
 }
