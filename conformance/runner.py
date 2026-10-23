@@ -111,8 +111,25 @@ def validate_meta(meta: dict) -> list[str]:
                 ):
                     errs.append(f"`expect.{field}` compare={match['compare']} needs `value` or `file`")
                 for name in match.get("normalise", []) or []:
-                    if name not in NORMALISERS:
+                    if name not in NORMALISERS and name not in SPECIAL_NORMALISERS:
                         errs.append(f"`expect.{field}.normalise` has unknown normaliser {name!r}")
+            ws = meta.get("workspace")
+            if ws is not None and (
+                not isinstance(ws, dict)
+                or not isinstance(ws.get("files"), dict)
+                or not all(isinstance(k, str) for k in ws["files"])
+            ):
+                errs.append("`workspace` must be an object whose `files` is an object of rel-path → content")
+            if ws is None:
+                named = [
+                    name
+                    for field in ("content", "data")
+                    for name in (meta.get("expect", {}).get(field, {}).get("normalise") or [])
+                ]
+                if "workspace" in named:
+                    errs.append("the `workspace` normaliser requires a `workspace` block")
+                if "$WORKSPACE" in json.dumps(invoke.get("input", {})):
+                    errs.append("`$WORKSPACE` in `invoke.input` requires a `workspace` block")
         elif "runner" not in meta:
             errs.append("active case requires `runner`")
         if "expect" not in meta:
@@ -348,6 +365,10 @@ def _n_timestamp(s: str) -> str:
     return _ISO_RE.sub("<TS>", s)
 
 
+# `workspace` is a normaliser by name but not a plain function: it needs the per-case scratch
+# root the tool driver materialized, so `_apply_normalisers` handles it with an explicit context.
+SPECIAL_NORMALISERS = {"workspace"}
+
 NORMALISERS = {
     "cwd": _n_cwd,
     "json_canonical": _n_json_canonical,
@@ -358,9 +379,22 @@ NORMALISERS = {
 }
 
 
-def _apply_normalisers(match: dict, expected: str, actual: str) -> tuple[str, str, str | None]:
-    """Return (expected, actual, error). Applies the fixture's named normalisers to both sides."""
+def _apply_normalisers(
+    match: dict, expected: str, actual: str, ws_path: str | None = None
+) -> tuple[str, str, str | None]:
+    """Return (expected, actual, error). Applies the fixture's named normalisers to both sides.
+
+    ``workspace`` is special: it is meaningless outside a tool case that materialized a scratch
+    tree, so it needs the runner's per-case ``ws_path`` rather than a module-global. A fixture may
+    only use it when it also declares a ``workspace`` block (enforced in ``validate_meta``).
+    """
     for name in match.get("normalise", []) or []:
+        if name == "workspace":
+            if not ws_path:
+                return (expected, actual, "`workspace` normaliser used without a `workspace` tree")
+            expected = expected.replace("$WORKSPACE", "<WORKSPACE>")
+            actual = actual.replace(ws_path, "<WORKSPACE>")
+            continue
         fn = NORMALISERS.get(name)
         if fn is None:
             return (expected, actual, f"unknown normaliser {name!r} (known: {sorted(NORMALISERS)})")
@@ -380,13 +414,15 @@ def _json_subset(expected: object, actual: object) -> bool:
     return expected == actual
 
 
-def check_stream(match: dict, actual: str, meta_path: Path) -> tuple[bool, str]:
+def check_stream(
+    match: dict, actual: str, meta_path: Path, ws_path: str | None = None
+) -> tuple[bool, str]:
     """Return (ok, detail). detail explains the mismatch when not ok."""
     compare = match["compare"]
     if compare == "nonempty":
         return (len(actual) > 0, "expected non-empty output")
     expected = _expected(match, meta_path)
-    expected, actual, nerr = _apply_normalisers(match, expected, actual)
+    expected, actual, nerr = _apply_normalisers(match, expected, actual, ws_path)
     if nerr:
         return (False, nerr)
     if compare == "exact":
@@ -412,59 +448,100 @@ def check_stream(match: dict, actual: str, meta_path: Path) -> tuple[bool, str]:
     return (False, f"unknown compare {compare!r}")
 
 
+def _subst_workspace(value: object, ws_path: str | None) -> object:
+    """Replace `$WORKSPACE` in every string of a JSON value (recursively)."""
+    if isinstance(value, str):
+        return value.replace("$WORKSPACE", ws_path) if ws_path else value
+    if isinstance(value, list):
+        return [_subst_workspace(v, ws_path) for v in value]
+    if isinstance(value, dict):
+        return {k: _subst_workspace(v, ws_path) for k, v in value.items()}
+    return value
+
+
 def evaluate_tool(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
     """Replay one `kind:"tool"` case via `jack --invoke-tool <name> --input <json>`.
 
     The binary prints ONE JSON object `{tool,status,content,data}`; exit 0 for any completed call
     (ok/error/denied), exit 2 for a harness error. We compare `status` (exact), `content` (the
     model-facing string, via a `match`) and optionally `data` (the `toolUseResult` record).
-    """
-    inv = meta["invoke"]
-    inp = dict(inv.get("input", {}))
-    # `Read` requires an ABSOLUTE `file_path`; absolutize a relative one so the fixture is portable
-    # across machines/cwds. (The model always sends absolute paths — the reference normalizes `./x`.)
-    fp = inp.get("file_path")
-    if isinstance(fp, str) and not os.path.isabs(fp):
-        inp["file_path"] = os.path.abspath(fp)
-    argv = [bin_path, "--invoke-tool", str(inv["tool"]), "--input", json.dumps(inp)]
-    try:
-        proc = subprocess.run(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=dict(os.environ),
-        )
-    except FileNotFoundError:
-        return (False, [f"binary not found: {bin_path}"])
-    out = proc.stdout.decode("utf-8", "replace")
-    err = proc.stderr.decode("utf-8", "replace")
-    if proc.returncode == 2:
-        return (False, [f"harness error (exit 2): {err.strip()[:200]}"])
-    try:
-        got = json.loads(out)
-    except Exception as exc:  # noqa: BLE001
-        return (False, [f"stdout is not one JSON object: {exc}: {out[:200]!r}"])
-    if not isinstance(got, dict):
-        return (False, [f"stdout JSON is not an object: {out[:120]!r}"])
 
-    problems: list[str] = []
-    expect = meta["expect"]
-    if "status" in expect and got.get("status") != expect["status"]:
-        problems.append(f"status: expected {expect['status']!r}, got {got.get('status')!r}")
-    if "content" in expect:
-        actual = got.get("content")
-        ok, detail = check_stream(expect["content"], actual if isinstance(actual, str) else json.dumps(actual), meta_path)
-        if not ok:
-            problems.append(f"content: {detail}")
-    if "data" in expect:
-        want = expect["data"]
-        if want.get("compare") == "json_subset":
-            ok = _json_subset(json.loads(_expected(want, meta_path)), got.get("data"))
+    A `workspace` tree gives a MUTATING tool (`Write`/`Edit` success) a private, disposable cwd:
+    the fixture's files are materialized in a mkdtemp, `$WORKSPACE` in `invoke.input` resolves to
+    it, and the runner compares with the `workspace` normaliser (root → `<WORKSPACE>`). Without
+    it, a success-path Write would write into whatever tree the runner was invoked from, so the
+    case would pass once and then fail (or dirty a developer's checkout).
+    """
+    ws = meta.get("workspace")
+    ws_tmp = tempfile.mkdtemp(prefix="jack-tool-") if ws is not None else None
+    try:
+        if ws_tmp is not None:
+            for rel, content in (ws.get("files") or {}).items():
+                p = Path(ws_tmp) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                text = content if isinstance(content, str) else json.dumps(content)
+                p.write_text(text)
+
+        inv = meta["invoke"]
+        inp = _subst_workspace(dict(inv.get("input", {})), ws_tmp)
+        # `Read` requires an ABSOLUTE `file_path`; absolutize a relative one so the fixture is
+        # portable across machines/cwds. (The model always sends absolute paths — the reference
+        # normalizes `./x`.) A `$WORKSPACE` path is already absolute after substitution.
+        fp = inp.get("file_path")
+        if isinstance(fp, str) and not os.path.isabs(fp):
+            inp["file_path"] = os.path.join(ws_tmp, fp) if ws_tmp else os.path.abspath(fp)
+        argv = [bin_path, "--invoke-tool", str(inv["tool"]), "--input", json.dumps(inp)]
+        try:
+            proc = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=dict(os.environ), cwd=ws_tmp,
+            )
+        except FileNotFoundError:
+            return (False, [f"binary not found: {bin_path}"])
+        out = proc.stdout.decode("utf-8", "replace")
+        err = proc.stderr.decode("utf-8", "replace")
+        if proc.returncode == 2:
+            return (False, [f"harness error (exit 2): {err.strip()[:200]}"])
+        try:
+            got = json.loads(out)
+        except Exception as exc:  # noqa: BLE001
+            return (False, [f"stdout is not one JSON object: {exc}: {out[:200]!r}"])
+        if not isinstance(got, dict):
+            return (False, [f"stdout JSON is not an object: {out[:120]!r}"])
+
+        problems: list[str] = []
+        expect = meta["expect"]
+        if "status" in expect and got.get("status") != expect["status"]:
+            problems.append(f"status: expected {expect['status']!r}, got {got.get('status')!r}")
+        if "content" in expect:
+            actual = got.get("content")
+            ok, detail = check_stream(
+                expect["content"],
+                actual if isinstance(actual, str) else json.dumps(actual),
+                meta_path,
+                ws_tmp,
+            )
             if not ok:
-                problems.append(f"data: JSON subset not found in {json.dumps(got.get('data'))[:200]}")
-        else:
-            ok, detail = check_stream(want, json.dumps(got.get("data")), meta_path)
-            if not ok:
-                problems.append(f"data: {detail}")
-    return (not problems, problems)
+                problems.append(f"content: {detail}")
+        if "data" in expect:
+            want = expect["data"]
+            actual_s = json.dumps(got.get("data"))
+            if want.get("compare") == "json_subset":
+                expected_s, actual_s, nerr = _apply_normalisers(
+                    want, _expected(want, meta_path), actual_s, ws_tmp
+                )
+                if nerr:
+                    problems.append(f"data: {nerr}")
+                elif not _json_subset(json.loads(expected_s), json.loads(actual_s)):
+                    problems.append(f"data: JSON subset not found in {actual_s[:200]}")
+            else:
+                ok, detail = check_stream(want, actual_s, meta_path, ws_tmp)
+                if not ok:
+                    problems.append(f"data: {detail}")
+        return (not problems, problems)
+    finally:
+        if ws_tmp is not None:
+            shutil.rmtree(ws_tmp, ignore_errors=True)
 
 
 def evaluate_active(meta: dict, meta_path: Path, bin_path: str) -> tuple[bool, list[str]]:
@@ -785,8 +862,74 @@ def self_test(root: Path) -> int:
         if fails3 or passed3 != 1:
             print(f"self-test FAILED: setup `$CONFIG_HOME` was not interpolated: fails={fails3}")
             return 1
+    # --- tool `workspace` (§C.6): a mutating tool needs a private cwd. The stub binary answers
+    # `--invoke-tool Write` the way the real one does (it names the file it "created" in $PWD),
+    # and the fixture declares a workspace + the `workspace` normaliser. Three controls:
+    #   1. WITH the workspace block the case PASSES (tree materialized, $WORKSPACE substituted,
+    #      the process ran in the scratch root — proven because the stub echoes $PWD);
+    #   2. the tree is written in the scratch root and NOT in the runner's cwd (nothing leaks);
+    #   3. WITHOUT the `workspace` normaliser the SAME case FAILS — the pass came from the
+    #      normaliser, not from an accidentally stable path.
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = Path(tmp)
+        probe = tdir / "probe.sh"
+        probe.write_text(
+            "#!/bin/sh\n"
+            # argv: --invoke-tool Write --input <json>. It WRITES, like the real tool, and reports
+            # `ok` only if (a) the workspace's SEED file is visible in $PWD — proving the scratch
+            # tree was materialized and is the process cwd — and (b) the write landed there.
+            "if [ -f \"$PWD/seed.txt\" ] && printf 'x' > \"$PWD/notes.md\" 2>/dev/null; "
+            "then st=ok; else st=error; fi\n"
+            "printf '{\"tool\":\"Write\",\"status\":\"%s\",\"content\":\"File created successfully "
+            "at: %s/notes.md\",\"data\":{\"filePath\":\"%s/notes.md\",\"type\":\"create\"}}' "
+            "\"$st\" \"$PWD\" \"$PWD\"\n"
+        )
+        probe.chmod(0o755)
+        ws_meta = {
+            "name": "selftest-tool-workspace",
+            "kind": "tool",
+            "status": "active",
+            "source": "jack-internal",
+            "captured_against_commit": "n/a (self-test)",
+            "workspace": {"files": {"seed.txt": "seed\n"}},
+            "invoke": {"tool": "Write", "input": {"file_path": "$WORKSPACE/notes.md", "content": "x"}},
+            "expect": {
+                "status": "ok",
+                "content": {
+                    "compare": "exact",
+                    "value": "File created successfully at: <WORKSPACE>/notes.md",
+                    "normalise": ["workspace"],
+                },
+            },
+        }
+        if validate_meta(ws_meta):
+            print(f"self-test FAILED: tool `workspace` rejected by validation: {validate_meta(ws_meta)}")
+            return 1
+        sentinel = Path(os.getcwd()) / "notes.md"
+        leaked_before = sentinel.exists()
+        ok_ws, why_ws = evaluate_tool(ws_meta, tdir / "ws.meta.json", str(probe))
+        if not ok_ws:
+            print(f"self-test FAILED: tool `workspace` case did not pass: {why_ws}")
+            return 1
+        if not leaked_before and sentinel.exists():
+            print("self-test FAILED: tool `workspace` case wrote into the runner's cwd")
+            return 1
+        # control: same case, no `workspace` normaliser -> the raw mkdtemp path cannot match.
+        no_norm = json.loads(json.dumps(ws_meta))
+        del no_norm["expect"]["content"]["normalise"]
+        ok_nn, why_nn = evaluate_tool(no_norm, tdir / "nn.meta.json", str(probe))
+        if ok_nn:
+            print("self-test FAILED: tool case passed without the `workspace` normaliser")
+            return 1
+        # control: `$WORKSPACE` with no tree must be rejected at validation, not silently passed.
+        stripped = json.loads(json.dumps(ws_meta))
+        del stripped["workspace"]
+        if not validate_meta(stripped):
+            print("self-test FAILED: `$WORKSPACE` without a `workspace` block was accepted")
+            return 1
+
     print("self-test OK: matches pass, mismatches are caught, exact+normalisers behave, "
-          "cli-cases honours setup + `$CONFIG_HOME`")
+          "cli-cases honours setup + `$CONFIG_HOME`, tool cases honour `workspace`")
     return 0
 
 

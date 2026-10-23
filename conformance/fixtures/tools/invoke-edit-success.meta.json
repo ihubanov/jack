@@ -1,0 +1,32 @@
+{
+  "kind": "tool",
+  "status": "pending",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-edit-success",
+  "spec": "docs/spec/tools/edit-write.md §2.1",
+  "reason": "The single-tool surface cannot reach Edit's success path: `jack --invoke-tool` (crates/jack-cli/src/main.rs:1622) builds a fresh `jack_tools::default_set()` per process, so the shared ReadLedger is empty and Edit always takes the §1 refusal. MEASURED: `jack --invoke-tool Edit` on an existing, unread file returns `File has not been read yet`, never `The file <abs> has been updated successfully.` Activating this needs a turn-level driver that performs Read→Edit in ONE process (or a seam that seeds the ledger); the reference capture already exists in fixtures/tools/edit-write.json (`edit.success`).",
+  "workspace": {
+    "files": {
+      "g.txt": "present\n"
+    }
+  },
+  "invoke": {
+    "tool": "Edit",
+    "input": {
+      "file_path": "$WORKSPACE/g.txt",
+      "old_string": "present",
+      "new_string": "now-present"
+    }
+  },
+  "expect": {
+    "status": "ok",
+    "content": {
+      "compare": "exact",
+      "value": "The file <WORKSPACE>/g.txt has been updated successfully.",
+      "normalise": [
+        "workspace"
+      ]
+    }
+  }
+}

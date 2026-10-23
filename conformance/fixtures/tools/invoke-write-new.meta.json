@@ -1,0 +1,37 @@
+{
+  "kind": "tool",
+  "status": "active",
+  "source": "reference",
+  "captured_against_commit": "77c04285d2e48c3cc1f7aa08d6bd65918097e9d8",
+  "name": "invoke-write-new",
+  "spec": "docs/spec/tools/edit-write.md §3.1",
+  "workspace": {
+    "files": {
+      "seed.txt": "seed\n"
+    }
+  },
+  "invoke": {
+    "tool": "Write",
+    "input": {
+      "file_path": "$WORKSPACE/notes.md",
+      "content": "hello"
+    }
+  },
+  "expect": {
+    "status": "ok",
+    "content": {
+      "compare": "exact",
+      "value": "File created successfully at: <WORKSPACE>/notes.md",
+      "normalise": [
+        "workspace"
+      ]
+    },
+    "data": {
+      "compare": "json_subset",
+      "value": "{\"type\":\"create\",\"filePath\":\"<WORKSPACE>/notes.md\",\"content\":\"hello\",\"structuredPatch\":[],\"originalFile\":null}",
+      "normalise": [
+        "workspace"
+      ]
+    }
+  }
+}
