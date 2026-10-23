@@ -104,7 +104,8 @@ provisional verdict must stop a ship — and **reporting** (`allow_failure: true
 reduces. Its rule is **unfiltered** (no `changes:`), so it fires on every pipeline.
 
 The two `--check` jobs are **not** unfiltered. `m8-evidence-drift` inherits `.evidence-shared`'s
-12-path `changes:` list (as of `35f87e12`) — the evidence file, `ops/m8-evidence-generate.py`, the
+12-path `changes:` list (as of `35f87e12`, unchanged through `d8c6f3a0`) — the evidence file,
+`ops/m8-evidence-generate.py`, the
 two gate scripts (`ops/m8_clean_container_gate.py`, `ops/m8-clean-container-gate.sh`), `install.sh`,
 `bootstrap.sh`, `ops/release.sh`, `Cargo.toml`, `Cargo.lock`, `licensing/**/*`, `crates/**/*`, and
 `.gitlab-ci.yml`. `licensing/**/*` is not an m8 file: it is a release-input surface that
@@ -122,6 +123,43 @@ as changed, and both jobs run regardless of what the push touched. Measured at `
 pipeline `5889` created neither job, while the push pipeline `5888` — same sha, `before_sha`
 all-zero — created both, `m8-evidence-drift` (76303) and `m8-evidence-staleness` (76304). "This file
 runs no evidence check" is therefore a claim about a narrowing pipeline, not about every pipeline.
+
+**The narrowing is a function of the INCREMENT, measured on three incremental pushes** — one
+branch, three commits, each with a real `before_sha`, all pipelines created 2026-10-23 UTC:
+
+| increment | push @ sha | diff | `m8-evidence-drift` | `m8-evidence-staleness` | `licence-coherence` |
+|---|---|---|---|---|---|
+| licensing only | `5912` @ `2fd93d29` | one new file under `licensing/` | **created, `76965`, af=false — RED** | **created, `76966`, af=true — success** | `76943` success |
+| docs only | `5916` @ `fdffa564` | one new file under `docs/` | **absent** | **absent** | **absent** |
+| evidence only | `5917` @ `649ca6ac` | `docs/gates/m8-clean-container-gate.evidence` only (±1 line) | **created, `77053`, af=false — success** | **created, `77054`, af=true — success** | **absent** |
+
+Three things the table pins, each of which a future change can falsify:
+
+1. **A licensing-only increment is compared, and drift names the field.** `76965` reds with
+   `DRIFT — 2 key(s) compared (git: 2, artifact: 0); artifact present; artifact axis out of scope
+   (--only git)`, `committed: gate_sha: 0f3ae9bc…` vs `derived: gate_sha: 2fd93d29…`. The derived
+   value is `git log -1 --no-merges -- <SUBJECT_FILES> <RUNNER_FILES>` — the newest commit touching
+   an **axis path** (here the licensing commit, which on this arm happens to also be `HEAD`; the
+   comparison is against the derivation, **never** against `HEAD`). So the git axis does see a
+   `licensing/**/*` change: it moves the derived `gate_sha`.
+2. **The staleness green on that same push is N/A, not a pass.** `76966` succeeds with
+   `N/A — 0 key(s) compared (git: 0, artifact: 0); artifact present: non-shipping pipeline — a
+   branch/MR tarball is a throwaway built from its own commit and is never compared`. A green
+   `m8-evidence-staleness` off the default branch must **never** be read as "the licensing subtree
+   was seen": it compared zero keys.
+3. **The evidence file is a CREATION path, not a DERIVATION path.** The evidence-only increment
+   creates both jobs — it matches the list — but moves neither axis sha, so drift greens: the
+   `--write`, commit, red-for-ever loop of #198 flaw 1 does not occur. The generator's own self-test
+   asserts the line `iteration: gate_sha is stable across an evidence-only commit (no
+   self-reference)`.
+
+The docs-only arm does **not** mean "no job fires on a docs-only push": `ip-publication` (`77037`)
+and `publish-surface` (`77038`) were **created** on `5916`. The claim is scoped to the two m8
+evidence job names, absent because `docs/**/*` is deliberately not a member of the list. Censuses at
+read time: `5912` 24 jobs (`22 success / 2 failed`, the second being the unfiltered
+`m8-gate-staleness` `76947`, af=true — the operator-side residual, not a branch row), `5916` 9 jobs
+(`77034`–`77042`), `5917` 11 jobs. Creation-time job sets only; no status is claimed from an absent
+job.
 
 
 ---
