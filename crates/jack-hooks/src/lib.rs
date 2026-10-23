@@ -277,6 +277,7 @@ pub fn pre_tool_use_payload(
 /// (`{stdout, stderr, interrupted, isImage, noOutputExpected}`). Jack's dispatch seam observes the
 /// tool result **content** it hands back to the model, so that is the value carried here; the
 /// per-tool structured outcome shape is not reproduced (declared non-coverage, umbrella #256).
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn post_tool_use_payload(
     session_id: &str,
