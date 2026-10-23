@@ -904,6 +904,7 @@ dependencies = [
  "crossterm",
  "jack-config",
  "jack-core",
+ "jack-herdr",
  "jack-mcp",
  "jack-peer",
  "jack-perm",
@@ -941,10 +942,25 @@ dependencies = [
  "async-trait",
  "futures-util",
  "jack-config",
+ "jack-context",
+ "jack-dynmem",
+ "jack-hooks",
  "jack-provider",
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "jack-dynmem"
+version = "0.2.0"
+dependencies = [
+ "jack-config",
+ "jack-provider",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

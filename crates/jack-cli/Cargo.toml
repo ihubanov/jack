@@ -51,6 +51,10 @@ jack-tui.workspace = true
 # tool and the recall surface (#103). Dep-light (serde/thiserror/jack-hooks), so it needs no
 # feature gate and stays on the fleet's rustc-1.87 default build.
 jack-sage = { path = "../jack-sage" }
+# The pane registration envelope (#178): `jack herdr register` advertises this pane's merged
+# scheme-A/scheme-B tokens. Dep-light (serde only), so unconditional like jack-peer/jack-tasks:
+# the default rustc-1.87 build needs no extra feature flag.
+jack-herdr = { path = "../jack-herdr" }
 # The MCP client seam, used only by the live `-p` turn (behind `live-transport`).
 jack-mcp = { workspace = true, optional = true }
 # Terminal key input for the interactive runner, behind `tui`.

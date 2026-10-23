@@ -75,6 +75,10 @@ mod mcp_cmd;
 // `--help` (and the surface gate, which reads that help) must see it — unlike `mcp`, nothing here
 // spawns a process.
 mod plugin_cmd;
+// The pane registration envelope (#178, site 1 of 6): `herdr register` advertises this pane's
+// merged scheme-A/scheme-B tokens. UNCONDITIONAL — jack-herdr is dep-light (serde only), so the
+// default rustc-1.87 build stays green.
+mod herdr_cmd;
 // The free-lead wiring (#181): the real background dispatcher + child factory that make
 // `run_in_background` reachable from the shipped binary. Compiled with the turn it serves.
 #[cfg(feature = "live-transport")]
@@ -749,6 +753,14 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: Option<crate::plugin_cmd::PluginCommand>,
     },
+    /// Jack's OWN hidden command (#178): advertise this pane in herdr's pane metadata — the
+    /// registration envelope, one `pane report-metadata` call per refresh carrying the merged
+    /// scheme-A/scheme-B token set. Hidden like `sage`: an internal control surface.
+    #[command(hide = true)]
+    Herdr {
+        #[command(subcommand)]
+        cmd: crate::herdr_cmd::HerdrCommand,
+    },
 }
 
 /// Jack's `sage` subcommands (#218). Hidden: an internal control surface, not user-facing CLI.
@@ -813,6 +825,11 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
             // operation, which a single generic arm here could not. `run()` dispatches it before
             // this is ever called, so reaching here means the dispatch order regressed.
             unreachable!("`plugin` refuses in plugin_cmd; refused_reason is never called with TopSubcommand::Plugin")
+        }
+        TopSubcommand::Herdr { .. } => {
+            // #178: `herdr` is Jack's OWN command and it ACTS — `run()` handles it before this is
+            // ever called. Reaching here means the dispatch order regressed.
+            unreachable!("`herdr` acts; refused_reason is never called with TopSubcommand::Herdr")
         }
         TopSubcommand::Install => {
             "jack: `install` is not supported: Jack ships a signed tarball — install it with `install.sh`"
@@ -921,7 +938,8 @@ async fn run(cli: Cli) -> ExitCode {
     // list`, `--plugin-dir R plugin`). The first #280 pass put this above `mcp`/`plugin` but left
     // the `sage` arm above it, so `sage wipe` still reached its confirmation — the #280 test reds
     // on exactly that case. Required order: version → `agents` → this guard → `sage` → `mcp` →
-    // `plugin` → bucket-D. `--version`/`--help` short-circuit in clap and never reach here.
+    // `plugin` → `herdr` → bucket-D. `--version`/`--help` short-circuit in clap and never reach
+    // here.
     //
     // #282: a SESSION (no subcommand — a `-p` turn or the TUI) CONSUMES the roots instead: the
     // reference's own observation launches are `--plugin-dir <root> --debug -p "…"`, and the
@@ -979,6 +997,12 @@ async fn run(cli: Cli) -> ExitCode {
     // each leaf prints its OWN sentence (naming the operation) rather than one generic reason.
     if let Some(TopSubcommand::Plugin { cmd }) = &cli.command {
         return plugin_cmd::run(cmd.as_ref());
+    }
+    // #178: Jack's OWN `herdr` command ACTS — the pane registration envelope, site 1 of 6. It sits
+    // BELOW the plugin-dir guard like every acting arm (#280), and it must be dispatched before the
+    // bucket-D block, which would otherwise print a refusal for a command that works.
+    if let Some(TopSubcommand::Herdr { cmd }) = &cli.command {
+        return herdr_cmd::run(cmd);
     }
     // #155 bucket D: the four reference subcommands Jack refuses BY NAME. They exist (and are
     // counted present by the surface gate) only to refuse — never to act.

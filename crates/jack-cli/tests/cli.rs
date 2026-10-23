@@ -322,6 +322,9 @@ fn plugin_dir_is_refused_on_every_non_agents_arm_280() {
         vec!["--plugin-dir", r, "plugins"],        // its advertised alias
         vec!["--plugin-dir", r, "sage", "wipe"],   // the `sage` arm (#218): no `--yes`, so even
         // the unfixed binary mutates nothing — and its text differs from ours
+        // The `herdr` arm (#178) ACTS and would return before the guard if it sat above it.
+        // `--dry-run` would print the envelope and exit 0, so reaching it fails loudly here.
+        vec!["--plugin-dir", r, "herdr", "register", "--dry-run"],
         vec!["--plugin-dir", r, "install"], // bucket D (#155)
     ] {
         let (code, stdout, err) = run(&args);
@@ -1217,4 +1220,131 @@ fn mcp_list_reports_a_connected_stdio_server() {
 
     std::fs::remove_dir_all(&home).ok();
     std::fs::remove_dir_all(&cwd).ok();
+}
+
+// --- #178: the pane registration envelope (site 1 of 6) ----------------------------------------
+
+#[test]
+fn herdr_register_dry_run_is_one_call_with_the_observed_scheme_b_tokens_178() {
+    // Scheme B alone (no --sock): exactly the set the observed CLI advertises
+    // (docs/spec/herdr/pane-registration.md:32-37) — four tokens, no scheme A.
+    let (code, stdout, stderr) = run(&[
+        "herdr",
+        "register",
+        "--dry-run",
+        "--pane",
+        "w1:p2H",
+        "--session",
+        "pane-1",
+        "--build",
+        "0.2.0",
+    ]);
+    assert_eq!(code, Some(0), "{stderr:?}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout.matches("\"report-metadata\"").count(),
+        1,
+        "exactly one report-metadata call: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("--token").count(),
+        4,
+        "four scheme-B tokens: {stdout}"
+    );
+    assert!(stdout.contains("attr_fmt=json1"), "{stdout}");
+    assert!(stdout.contains("pane_tui=1"), "{stdout}");
+    assert!(stdout.contains("pane_session=pane-1"), "{stdout}");
+    assert!(stdout.contains("stream_build=0.2.0"), "{stdout}");
+    assert!(
+        !stdout.contains("stream_proto") && !stdout.contains("stream_sock"),
+        "no scheme A without a served stream: {stdout}"
+    );
+    assert!(stdout.contains("\"calls\":1"), "{stdout}");
+}
+
+#[test]
+fn herdr_register_dry_run_merges_both_schemes_into_one_call_178() {
+    // With a live socket, the SAME call carries scheme A too — the merged token map
+    // (pane-registration.md:22, one report_metadata operation).
+    let dir = scratch("herdr-sock");
+    let sock = dir.join("stream.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+    let sock_arg = sock.to_str().unwrap();
+    let (code, stdout, stderr) = run(&[
+        "herdr",
+        "register",
+        "--dry-run",
+        "--pane",
+        "w1:p2H",
+        "--session",
+        "pane-1",
+        "--sock",
+        sock_arg,
+        "--stream-session",
+        "stream-1",
+    ]);
+    assert_eq!(code, Some(0), "{stderr:?}");
+    assert_eq!(stderr, "");
+    assert_eq!(
+        stdout.matches("\"report-metadata\"").count(),
+        1,
+        "one call for both schemes: {stdout}"
+    );
+    assert_eq!(
+        stdout.matches("--token").count(),
+        8,
+        "four scheme-B + four scheme-A tokens in the same call: {stdout}"
+    );
+    assert!(stdout.contains("stream_proto=1"), "{stdout}");
+    assert!(stdout.contains("stream_fmt=stream-json"), "{stdout}");
+    assert!(stdout.contains("stream_session=stream-1"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("stream_sock={sock_arg}")),
+        "{stdout}"
+    );
+    // `attr_fmt`'s partner is `pane_session`, never `stream_session`.
+    assert!(stdout.contains("attr_fmt=json1"), "{stdout}");
+    assert!(stdout.contains("pane_session=pane-1"), "{stdout}");
+    drop(listener);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn herdr_register_refuses_a_path_that_is_not_a_socket_178() {
+    // The token is the contract (pane-protocol.md:241-242): advertising a path that is not an
+    // existing socket would send herdr-web into a failed connect instead of its terminal fallback.
+    let dir = scratch("herdr-dead-sock");
+    let not_a_socket = dir.join("plain");
+    std::fs::write(&not_a_socket, b"").unwrap();
+    let (code, stdout, stderr) = run(&[
+        "herdr",
+        "register",
+        "--dry-run",
+        "--pane",
+        "w1:p2H",
+        "--sock",
+        not_a_socket.to_str().unwrap(),
+    ]);
+    assert_eq!(code, Some(1), "{stdout:?}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("refusing to advertise `stream_sock`"),
+        "{stderr:?}"
+    );
+}
+
+#[test]
+fn herdr_register_refuses_without_a_pane_178() {
+    let out = jack()
+        .args(["herdr", "register", "--dry-run"])
+        .env_remove("HERDR_PANE_ID")
+        .output()
+        .expect("run jack");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("needs a pane id: set HERDR_PANE_ID or pass --pane"),
+        "{stderr:?}"
+    );
 }
