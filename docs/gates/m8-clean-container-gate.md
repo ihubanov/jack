@@ -161,6 +161,33 @@ read time: `5912` 24 jobs (`22 success / 2 failed`, the second being the unfilte
 (`77034`–`77042`), `5917` 11 jobs. Creation-time job sets only; no status is claimed from an absent
 job.
 
+### The two-epoch STALE measurement — committed side FROZEN, derived side tracks HEAD (#198)
+
+`m8-evidence-staleness` (`--check --only artifact`, `allow_failure: true` off-tag) was read on two
+successive main pushes. It reports the same disagreement in both, with a **different derived side
+each time**:
+
+| pipeline | push @ sha | job | verdict line | committed | derived |
+|---|---|---|---|---|---|
+| `5908` | `35f87e12` | **76869** (af=true) | `STALE — 3 key(s) compared (git: 0, artifact: 3); artifact present` | `artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz` | `artifact: jack-v0.2.0-g35f87e129-linux-x64.tar.gz` |
+| `5936` | `55f778a9` | **77608** (af=true) | `STALE — 3 key(s) compared (git: 0, artifact: 3); artifact present` | `artifact: jack-v0.2.0-g19953d8-linux-x64.tar.gz` | `artifact: jack-v0.2.0-g55f778a92e-linux-x64.tar.gz` |
+
+Two epochs, one committed artifact. Between the pipelines the committed `artifact:` did not move —
+it is the `g19953d8` tarball (`artifact_source_sha: 19953d86…` in the evidence) — while the derived
+`artifact:` names the tarball **each pipeline built**, so it moved with `HEAD`. That is what STALE
+means here: the evidence is still TRUE about the artifact it was measured against, and out of date
+only as a description of the newer builds. It is **not** a bad artifact, a bad build, or a git-axis
+claim — the sibling `m8-evidence-drift` job (`--check --only git`) was `success` in **both**
+pipelines (**76868**, af=false; **77607**, af=false).
+
+**The remedy is not `--write`, and nobody should run it on this file.** `--write` rewrites the
+artifact trio while PRESERVING `nonce` and `container_image` — the two A5 measurements — producing a
+file that asserts a PASS for an artifact the clean-container gate never saw. The only honest clear
+is an A5 re-run against the artifact the evidence should name, recording `nonce` +
+`container_image` from that same run. Until then the row reds on every shipping pipeline that
+builds a different sha — i.e. every code merge — and is non-blocking only by `allow_failure: true`
+off-tag; it is BLOCKING on `CI_COMMIT_TAG`.
+
 
 ---
 
