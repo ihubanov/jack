@@ -38,6 +38,7 @@ _check() {
   verdict="$(sed -n 's/^verdict_runner_sha:[[:space:]]*//p' "$EVIDENCE" 2>/dev/null | head -1)"
   if [ -z "$runner" ]; then
     echo "INDETERMINATE: no 'gate_runner_sha:' line in $EVIDENCE (a generated field)."
+    echo "  It is GENERATED from this tree: run 'python3 ops/m8-evidence-generate.py --write', then re-commit $EVIDENCE."
     return 3
   fi
   if [ -z "$verdict" ]; then

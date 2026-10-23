@@ -98,10 +98,30 @@ default branch or a tag): a branch/MR pipeline rebuilds the tarball from its *ow
 red every code MR. Both are the #196 lesson applied to this job: a check whose verdict does not
 depend on the branch must not block the branch.
 
-**Where it blocks (#196).** BLOCKING on a **tag/release** pipeline — a provisional verdict must stop a
-ship. **Reporting** (`allow_failure: true`) everywhere else, **including MR pipelines**: the check is
-branch-independent, so blocking an MR on it is the wall this reduces. The job's rules are deliberately
-**not** narrowed to a `changes:` list — the job must always fire, so it can never quietly stop running.
+**Where it blocks (#196).** `m8-gate-staleness` is BLOCKING on a **tag/release** pipeline — a
+provisional verdict must stop a ship — and **reporting** (`allow_failure: true`) everywhere else,
+**including MR pipelines**: the check is branch-independent, so blocking an MR on it is the wall this
+reduces. Its rule is **unfiltered** (no `changes:`), so it fires on every pipeline.
+
+The two `--check` jobs are **not** unfiltered. `m8-evidence-drift` inherits `.evidence-shared`'s
+12-path `changes:` list (as of `35f87e12`) — the evidence file, `ops/m8-evidence-generate.py`, the
+two gate scripts (`ops/m8_clean_container_gate.py`, `ops/m8-clean-container-gate.sh`), `install.sh`,
+`bootstrap.sh`, `ops/release.sh`, `Cargo.toml`, `Cargo.lock`, `licensing/**/*`, `crates/**/*`, and
+`.gitlab-ci.yml`. `licensing/**/*` is not an m8 file: it is a release-input surface that
+`SUBJECT_FILES` in `ops/m8-evidence-generate.py` names, so the `gate_sha` axis is derived from it.
+It was the entry whose absence was the defect — until it was added on 2026-10-22 an edit under
+`licensing/` fired no check — so do not prune it as unrelated to the m8 check.
+`m8-evidence-staleness` does **not** inherit it: it re-declares the list wholesale, because its
+`rules:` must also carry the tag case — so a path added to one copy and not the other silently stops
+firing that half of the check. **This document is in neither copy**, so on a pipeline whose filter
+narrows, a commit that edits only this file runs **no** evidence check.
+
+The filter narrows on **MR pipelines** and on **incremental pushes to an existing ref** (diff vs
+`before_sha`). On a **push that creates a new ref** there is no diff base, every listed path counts
+as changed, and both jobs run regardless of what the push touched. Measured at `cd6ee38e`: the MR
+pipeline `5889` created neither job, while the push pipeline `5888` — same sha, `before_sha`
+all-zero — created both, `m8-evidence-drift` (76303) and `m8-evidence-staleness` (76304). "This file
+runs no evidence check" is therefore a claim about a narrowing pipeline, not about every pipeline.
 
 
 ---
