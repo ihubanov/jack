@@ -10,6 +10,12 @@
 //!   model call to recover it.
 
 /// Why the agent loop stopped after a turn.
+///
+/// A non-`EndTurn` outcome is a **failure the user must be able to name**. `#290`: the interactive
+/// runner collapsed every failure into the renderer's payload-free "failed" footer, so a turn that
+/// stopped after a successful tool call read exactly like a provider crash. [`Self::failure_detail`]
+/// is the one-line, plain-English cause carried to the UI (and the transcript); it never returns a
+/// wire spelling (`end_turn`, `streamed_tool_call_lost`, …) — the #145 rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnOutcome {
     /// The assistant finished its answer without requesting a tool.
@@ -21,6 +27,41 @@ pub enum TurnOutcome {
     StopCondition(StopCondition),
     /// The turn was aborted (user interrupt or cancellation).
     Aborted,
+}
+
+impl TurnOutcome {
+    /// The one-line, plain-English reason this turn did not end normally, for the UI and the
+    /// session transcript. `None` for a normal end and for a user abort (both render their own
+    /// labels).
+    ///
+    /// `turns` is the run's turn count, so the turn-cap message can name the limit it hit.
+    #[must_use]
+    pub fn failure_detail(&self, turns: u32) -> Option<String> {
+        match self {
+            TurnOutcome::EndTurn | TurnOutcome::Aborted => None,
+            TurnOutcome::MaxTurns => {
+                Some(format!("stopped after {turns} turns (turn limit reached)"))
+            }
+            TurnOutcome::StopCondition(condition) => Some(condition.plain_english().to_string()),
+        }
+    }
+}
+
+impl StopCondition {
+    /// The plain-English one-liner for this gate. Deliberately disjoint from the wire token in
+    /// [`Self`]'s `Debug` (and from every spelling in the renderer's vocabulary): the user reads a
+    /// sentence, not an enum variant.
+    #[must_use]
+    pub fn plain_english(&self) -> &'static str {
+        match self {
+            StopCondition::StreamedToolCallLost => {
+                "the model asked to use a tool but its tool call did not arrive"
+            }
+            StopCondition::NarratedToolCall => {
+                "the model described a tool call but did not make one"
+            }
+        }
+    }
 }
 
 /// A named stop-gate condition the loop halts on (plan §3).
@@ -35,4 +76,52 @@ pub enum StopCondition {
     /// (narrate-and-stop). Detected directly so the loop can stop instead of issuing a
     /// second model call to recover.
     NarratedToolCall,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #290: every failed outcome names itself in plain English; a normal end and a user abort do
+    /// not (they have their own labels). The detail must never be a wire spelling (#145).
+    #[test]
+    fn a_failed_outcome_names_its_cause_in_plain_english() {
+        let lost = TurnOutcome::StopCondition(StopCondition::StreamedToolCallLost)
+            .failure_detail(1)
+            .expect("a stop-gate names its cause");
+        assert!(
+            lost.contains("tool call did not arrive"),
+            "the lost-call shape must say what happened: {lost}"
+        );
+
+        let narrated = TurnOutcome::StopCondition(StopCondition::NarratedToolCall)
+            .failure_detail(1)
+            .expect("a stop-gate names its cause");
+        assert!(narrated.contains("did not make one"), "{narrated}");
+
+        let capped = TurnOutcome::MaxTurns
+            .failure_detail(8)
+            .expect("the turn cap names itself");
+        assert!(capped.contains("8 turns"), "{capped}");
+
+        assert_eq!(TurnOutcome::EndTurn.failure_detail(1), None);
+        assert_eq!(TurnOutcome::Aborted.failure_detail(1), None);
+
+        // The #145 rule: no enum/debug/wire spelling may leak into displayed text.
+        for detail in [lost, narrated, capped] {
+            for wire in [
+                "streamed_tool_call_lost",
+                "narrated_tool_call",
+                "StreamedToolCallLost",
+                "NarratedToolCall",
+                "MaxTurns",
+                "end_turn",
+            ] {
+                assert!(
+                    !detail.contains(wire),
+                    "the failure detail must be plain English, found `{wire}` in: {detail}"
+                );
+            }
+        }
+    }
 }

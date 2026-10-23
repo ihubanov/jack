@@ -634,11 +634,36 @@ impl Session {
     ///
     /// [`io::Error`] if the record cannot be durably written.
     pub fn record_last_prompt(&mut self, text: &str) -> io::Result<()> {
-        self.write_line(&json!({
+        self.record_last_prompt_with_detail(text, None)
+    }
+
+    /// As [`Self::record_last_prompt`], plus the **plain-English reason the turn did not end
+    /// normally** (`#290`), written as an additive `stopReason` field.
+    ///
+    /// This is Jack's own diagnostic: the observed record carries `type`/`lastPrompt`/`sessionId`
+    /// only (`docs/spec/session/session-store.md` §3). The extra field appears **only** on a failed
+    /// turn, so a normal turn's bytes are unchanged, and it is never replayed as a model message
+    /// (`history()` reads `user`/`assistant` records only) — so resume semantics are untouched.
+    /// Without it, a mid-turn failure left the transcript ending on a dangling `tool_use`, with no
+    /// on-disk record of why the turn stopped.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the record cannot be durably written.
+    pub fn record_last_prompt_with_detail(
+        &mut self,
+        text: &str,
+        detail: Option<&str>,
+    ) -> io::Result<()> {
+        let mut record = json!({
             "type": "last-prompt",
             "lastPrompt": text,
             "sessionId": self.id,
-        }))
+        });
+        if let Some(detail) = detail {
+            record["stopReason"] = json!(detail);
+        }
+        self.write_line(&record)
     }
 
     /// Build the shared `user`/`assistant` envelope; `uuid`/tool-result extras are set by callers.
@@ -1036,6 +1061,49 @@ mod tests {
             }
             other => panic!("expected tool result, got {other:?}"),
         }
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// #290: a failed turn records its one-line, plain-English reason on the terminal
+    /// `last-prompt` record; a normal turn's record is byte-identical to before, and the additive
+    /// field never re-enters the replayed message history.
+    #[test]
+    fn a_failed_turn_records_its_plain_english_reason_on_disk() {
+        let home = scratch("stop-reason");
+        let cwd = home.join("cwd");
+        let store = SessionStore::new(home.clone(), cwd);
+        let id = new_session_id();
+        let mut session = store.create(&id).unwrap();
+
+        session.record_prompt("find the config").unwrap();
+        session
+            .record_last_prompt_with_detail(
+                "find the config",
+                Some("the model asked to use a tool but its tool call did not arrive"),
+            )
+            .unwrap();
+
+        let raw = std::fs::read_to_string(session.path()).unwrap();
+        let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(last["type"], "last-prompt");
+        assert_eq!(
+            last["stopReason"], "the model asked to use a tool but its tool call did not arrive",
+            "the reason must be the plain-English sentence, not a wire spelling"
+        );
+        // Resume is unaffected: the diagnostic record is not a model message.
+        assert_eq!(store.load_messages(&id).unwrap().len(), 1);
+
+        // A NORMAL end writes no field — its bytes stay identical to the observed shape.
+        let normal_id = new_session_id();
+        let mut normal = store.create(&normal_id).unwrap();
+        normal.record_prompt("hi").unwrap();
+        normal.record_last_prompt("hi").unwrap();
+        let raw = std::fs::read_to_string(normal.path()).unwrap();
+        let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert!(
+            last.get("stopReason").is_none(),
+            "a normal turn must not grow the observed record: {last}"
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 
