@@ -727,11 +727,12 @@ enum TopSubcommand {
         #[command(subcommand)]
         cmd: crate::mcp_cmd::McpCommand,
     },
-    /// List configured agents (#169, surface parity S7). Jack's OWN command: it ACTS (renders the
-    /// User / Plugin / Built-in roster) rather than refuses. VISIBLE in `--help` — `agents` is
-    /// advertised as a top-level command, so it is a core surface item, not a #155 refusal. It
-    /// carries its OWN `--setting-sources`, validated *after* the subcommand (the top-level opt is
-    /// not global); see the dispatch in `run`.
+    // (#169, surface parity S7). Jack's OWN command: it ACTS (renders the User / Plugin / Built-in
+    // roster) rather than refuses. VISIBLE in `--help` — `agents` is advertised as a top-level
+    // command, so it is a core surface item, not a #155 refusal. It carries its OWN
+    // `--setting-sources`, validated *after* the subcommand (the top-level opt is not global); see
+    // the dispatch in `run`.
+    /// List configured agents
     Agents {
         /// `agents` takes NO positional argument. A stray token is refused with the observed
         /// `too many arguments` message (see `run`), so this hidden slot exists to CAPTURE the
