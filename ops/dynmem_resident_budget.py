@@ -346,7 +346,10 @@ def drive(binary: str, turns: int, budget_kib: int) -> int:
             "JACK_BASE_URL": f"http://127.0.0.1:{port}",
             "JACK_API_KEY": "witness-not-a-key",
             "JACK_MODEL": "stub-model",
-            "JACK_PROVIDER": "anthropic",
+            # Must be one of jack_provider::ADAPTER_NAMES — `anthropic` was refused by the CLI
+            # ("unknown --provider"), which made `--trust-workspace` exit 1 and the probe
+            # HARNESS-ERROR before a single turn ran (#278, job 78493 at f8ef2738).
+            "JACK_PROVIDER": "anthropic-wire",
             "JACK_CONFIG_DIR": config_home,
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
