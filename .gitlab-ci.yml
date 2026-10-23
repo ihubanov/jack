@@ -1628,22 +1628,29 @@ sage-url-ownership:
     - bash ops/sage-url-ownership-gate.sh
 
 # --- #161 PLUGIN-CONFINEMENT gate. The filesystem half of "Jack installs nothing it does not own":
-# traces the SHIPPED binary on all twelve advertised `plugin`/`marketplace` leaves under strace and
-# asserts on the SYSCALL SET that no write-flag mutation lands outside $JACK_CONFIG_DIR. It is green
+# consumes the SHIPPED artifact (`build`) — untar, run its `install.sh` into a scratch prefix, then
+# trace the INSTALLED binary on all twelve advertised `plugin`/`marketplace` leaves under strace and
+# assert on the SYSCALL SET that no write-flag mutation lands outside $JACK_CONFIG_DIR. It is green
 # today because every leaf refuses before writing (crates/jack-cli/src/plugin_cmd.rs), and it reds
 # the moment an install path (#160) writes outside the config home. Not a text assertion on the
 # refusal line on purpose: a silent installer that exits 0 while writing elsewhere must still RED.
 #
 # `--self-test` runs FIRST and is negative-controlled — the planted `./probe` escape must go RED
 # and NAME the path and the syscall, while a confined write and a writes-nothing leaf stay green
-# (plan §6.4.1: a gate only seen to pass is a claim). The live run consumes the tarball `build`
-# produced, never `target/`, so the subject is the binary people install.
+# (plan §6.4.1: a gate only seen to pass is a claim). The live run installs the artifact the way a
+# user would (`env -i`, no toolchain on PATH), so the subject is the binary people actually get.
+# The gate prints `SUMMARY leaves=… leaf_execve=… outside_writes=… verdict=…`; an empty trace is
+# NOT clean — the script exits UNMEASURED (non-zero), and so do both asserts below.
 #
 # `rules: *release-inputs` is `build`'s OWN scope shared by reference (the #204 lesson — never a
 # copied `changes:` list), so `needs: [build]` is always creatable, and the anchor carries this
 # gate's path so editing it runs this job (ci-needs-coherence enforces the subset). NOT
 # interruptible (artifact-chain evidence, #156/#154): a cancelled gate is indistinguishable from
 # an absent one.
+#
+# NOT `extends: .artifact-gate`: that anchor sets `before_script: []`, which drops the egress
+# proxy, and apt then fails DNS while exiting 0 — this job installs `strace`, so it inherits the
+# default before_script and asserts the dependency after installing it.
 plugin-confinement:
   image: rust:1-bookworm
   stage: build
@@ -1655,13 +1662,19 @@ plugin-confinement:
     # `strace` IS the assertion. Fed by the default before_script's authenticated egress proxy
     # (this job does NOT set `before_script: []`), the same way `build` installs musl-tools.
     - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq strace
+    # apt exits 0 on a failed index fetch; this assert is what turns that into a red.
+    - 'command -v strace || { echo "UNMEASURED: strace not on PATH (apt exited 0 without it)"; exit 1; }'
     # The trace classifier is python3, which this image ships — assert it, do not install it.
     - python3 --version
-    - ART=$(ls dist/jack-*-linux-x64.tar.gz | head -1)
-    - 'echo "plugin-confinement artifact $ART"'
+    - ART=$(ls dist/jack-*-linux-x64.tar.gz 2>/dev/null | head -1)
+    - 'echo "plugin-confinement artifact ${ART:-<none>}"'
+    - 'test -f "$ART" || { echo "UNMEASURED: no dist/jack-*-linux-x64.tar.gz — build produced no artifact"; exit 1; }'
     - D=$(mktemp -d) && tar -xzf "$ART" -C "$D"
+    # No toolchain on PATH (env -i): the subject is the shipped installer and the installed binary.
+    - env -i PATH=/usr/bin:/bin HOME=/tmp "$D/install.sh" --prefix /tmp/jack-plugin-conf
+    - export JACK_BIN=/tmp/jack-plugin-conf/bin/jack
     - bash ops/plugin-confinement-gate.sh --self-test
-    - bash ops/plugin-confinement-gate.sh --binary "$D/jack"
+    - bash ops/plugin-confinement-gate.sh
 
 # #198 — the M8 clean-container evidence is GENERATED, not hand-maintained. Five of its seven values
 # are derivable from the pipeline that BUILT the artifact (gate_sha, artifact, artifact_sha256,
