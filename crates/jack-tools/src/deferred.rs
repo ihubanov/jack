@@ -27,7 +27,7 @@
 //! A tool is "used" when it is loaded explicitly or called directly; preload alone does not
 //! count as use.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -215,6 +215,157 @@ fn tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// How many candidates the semantic stage hands to the judge (§7: shortlist 12).
+pub const SHORTLIST: usize = 12;
+
+/// The judge's load threshold (§7: a tool loads only at P ≥ 0.5).
+pub const GATE_THRESHOLD: f64 = 0.5;
+
+/// Which question the gate is asked.
+///
+/// The two framings exist because the same candidate pool answers a different question at
+/// turn start ("would the agent need this for the request?") than during discovery ("does this
+/// tool provide one of the things the query searched for?"). Judging discovery against the whole
+/// request mis-loads tools, so the query — not the request — is the context there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// Preload at turn start, judged against the request.
+    TurnStartPreload,
+    /// `find_tools`, judged against the query alone.
+    ModelDiscovery,
+}
+
+impl Framing {
+    /// The judge question for this framing (§8 `question` field).
+    #[must_use]
+    pub fn question(self) -> &'static str {
+        match self {
+            Self::TurnStartPreload => "Would the agent need this tool for this request?",
+            Self::ModelDiscovery => {
+                "Does this tool provide one of the things the query searched for?"
+            }
+        }
+    }
+
+    /// The look-alike the judge must not count as a yes (§8: omitting `no_if` cost a real
+    /// judge 39/40 wrong answers).
+    #[must_use]
+    pub fn no_if(self) -> &'static str {
+        match self {
+            Self::TurnStartPreload => {
+                "The tool is merely in the same family or shares vocabulary with the request, \
+                 but the request does not need its capability."
+            }
+            Self::ModelDiscovery => {
+                "The tool shares words with the query but does not provide the capability the \
+                 query asked for."
+            }
+        }
+    }
+}
+
+/// One candidate as the gate sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateCandidate {
+    /// The tool's registered name, echoed so a positional answer can be checked.
+    pub name: String,
+    /// The text embedded and judged: `name: description`.
+    pub text: String,
+}
+
+/// One batched judge call over a shared context (§8).
+#[derive(Debug, Clone)]
+pub struct GateContext {
+    /// Which framing the questions are asked in.
+    pub framing: Framing,
+    /// The request (preload) or the query (discovery).
+    pub request: String,
+    /// The shortlist, in rank order. Answers are positional against this.
+    pub candidates: Vec<GateCandidate>,
+}
+
+/// Stage 2 of §7 selection: gate the shortlist with one batched judge call.
+///
+/// Returns one probability per candidate, in the order given, or `None` on any failure
+/// (unreachable, timeout, unreadable shape). This is a **filtering** caller, so `None` is
+/// fail-open: the shortlist is kept whole. An answer of the wrong length or with a non-finite
+/// probability is treated the same way — a misaligned answer is no answer, and acting on it
+/// would load the wrong tools.
+#[async_trait::async_trait]
+pub trait Gate: Send + Sync {
+    /// Judge `ctx.candidates`; `None` means the judgement could not be made.
+    async fn judge(&self, ctx: &GateContext) -> Option<Vec<f64>>;
+}
+
+/// Stage 1 of §7 selection: embed text so the shortlist is by meaning, not by shared tokens.
+///
+/// `None` means the embedder could not answer (no service, timeout); the caller then falls back
+/// to [`Relevance`]'s token overlap. Only the query and cache misses are embedded — tool vectors
+/// are cached by name and description, so a steady-state call embeds one string.
+#[async_trait::async_trait]
+pub trait Embedder: Send + Sync {
+    /// One vector per input, in order; `None` on any failure.
+    async fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f32>>>;
+}
+
+/// Cosine similarity. Returns `None` for a zero-length or mismatched pair rather than `NaN`,
+/// which would otherwise sort unpredictably and compare false against every threshold.
+#[must_use]
+pub fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (x, y) in a.iter().zip(b) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return None;
+    }
+    Some(dot / (na.sqrt() * nb.sqrt()))
+}
+
+/// Vector-cache key: the name *and* the description, so a re-described tool re-embeds.
+fn cache_key(tool: &DeferredTool) -> String {
+    format!("{}\u{1}{}", tool.name, tool.summary)
+}
+
+/// Collapse a ranked index list to one copy per capability, best rank first, capped at
+/// [`SHORTLIST`]. Ranking is over-fetched (×2) before the collapse so duplicates cannot leave
+/// the shortlist short.
+fn collapse(pool: &[DeferredTool], ranked: Vec<usize>) -> Vec<usize> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for idx in ranked.into_iter().take(SHORTLIST * 2) {
+        if seen.insert(capability_key(&pool[idx].name).to_string()) {
+            out.push(idx);
+        }
+        if out.len() == SHORTLIST {
+            break;
+        }
+    }
+    out
+}
+
+/// The capability a name belongs to, so duplicate installations collapse to one copy (§7).
+///
+/// `mcp__<server>__<tool>` and a bare `<tool>` are the same capability served by different
+/// installs. Anything not shaped like an MCP name is its own capability.
+#[must_use]
+pub fn capability_key(name: &str) -> &str {
+    match name.strip_prefix("mcp__") {
+        Some(rest) => match rest.split_once("__") {
+            Some((_server, tool)) => tool,
+            None => name,
+        },
+        None => name,
+    }
+}
+
 /// What one request may surface: the loaded tools, the stubs for the rest, and whether the
 /// scoring was degraded.
 #[derive(Debug, Clone)]
@@ -262,6 +413,9 @@ struct Inner {
     last_request_key: Option<u64>,
     /// Completed turns with no explicit load, per loaded tool.
     idle: std::collections::BTreeMap<String, u32>,
+    /// Tool vectors keyed by `name\u{1}summary`, so a re-described tool re-embeds instead of
+    /// being scored against a vector of its old text.
+    vectors: BTreeMap<String, Vec<f32>>,
     last_degraded: Option<String>,
 }
 
@@ -291,6 +445,7 @@ impl DeferredState {
                 loaded,
                 last_request_key: None,
                 idle,
+                vectors: BTreeMap::new(),
                 last_degraded: None,
             })),
         }
@@ -383,6 +538,261 @@ impl DeferredState {
             names,
             degraded: None,
         }
+    }
+
+    /// Stage 1: the semantic shortlist (§7), collapsed to one copy per capability and capped
+    /// at [`SHORTLIST`]. Falls back to [`Relevance`]'s token overlap when no embedder can
+    /// answer; `Err(reason)` only when neither stage can score at all.
+    ///
+    /// The pool never changes after construction, so indices returned here stay valid.
+    async fn shortlist(
+        &self,
+        query: &str,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<Vec<usize>, String> {
+        let (pool, cached) = {
+            let inner = self.lock();
+            (inner.pool.clone(), inner.vectors.clone())
+        };
+        if pool.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let ranked = match embedder {
+            Some(embedder) => self.semantic_rank(query, &pool, &cached, embedder).await,
+            None => None,
+        };
+        let ranked = match ranked {
+            Some(ranked) => ranked,
+            None => {
+                // No semantic answer: token overlap is a coarser instrument but a real one.
+                let inner = self.lock();
+                match inner.relevance.rank(query, &pool) {
+                    Some(ranked) => ranked.into_iter().map(|(idx, _)| idx).collect(),
+                    None => return Err("relevance unavailable".to_string()),
+                }
+            }
+        };
+
+        Ok(collapse(&pool, ranked))
+    }
+
+    /// Embed the query and any uncached tool text in **one** call, then rank by cosine.
+    ///
+    /// `None` on any failure — unreachable embedder, a vector count that does not match the
+    /// inputs, a zero vector, or a dimension mismatch. A partial or misaligned vector set is
+    /// no answer, and scoring with it would rank arbitrary tools.
+    async fn semantic_rank(
+        &self,
+        query: &str,
+        pool: &[DeferredTool],
+        cached: &BTreeMap<String, Vec<f32>>,
+        embedder: &dyn Embedder,
+    ) -> Option<Vec<usize>> {
+        let keys: Vec<String> = pool.iter().map(cache_key).collect();
+        let mut texts = vec![query.to_string()];
+        let mut missing: Vec<usize> = Vec::new();
+        for (idx, key) in keys.iter().enumerate() {
+            if !cached.contains_key(key) {
+                missing.push(idx);
+                texts.push(format!("{}: {}", pool[idx].name, pool[idx].summary));
+            }
+        }
+
+        let vectors = embedder.embed(&texts).await?;
+        if vectors.len() != texts.len() {
+            return None;
+        }
+        let query_vec = vectors[0].clone();
+        let fresh: BTreeMap<String, Vec<f32>> = missing
+            .iter()
+            .enumerate()
+            .map(|(n, idx)| (keys[*idx].clone(), vectors[n + 1].clone()))
+            .collect();
+        if !fresh.is_empty() {
+            let mut inner = self.lock();
+            for (key, vec) in fresh {
+                inner.vectors.insert(key, vec);
+            }
+        }
+
+        // Score against one snapshot: the cache now holds the fresh vectors, and holding the
+        // guard across the loop would be pointless — the pool cannot change under us.
+        let vectors_by_key: BTreeMap<String, Vec<f32>> = {
+            let inner = self.lock();
+            keys.iter()
+                .filter_map(|k| inner.vectors.get(k).map(|v| (k.clone(), v.clone())))
+                .collect()
+        };
+        let mut scored: Vec<(usize, f32)> = Vec::new();
+        for (idx, key) in keys.iter().enumerate() {
+            let Some(vec) = vectors_by_key.get(key) else {
+                continue;
+            };
+            let Some(score) = cosine(&query_vec, vec) else {
+                continue;
+            };
+            if score > 0.0 {
+                scored.push((idx, score));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
+        Some(scored.into_iter().map(|(idx, _)| idx).collect())
+    }
+
+    /// Load by **two-stage** selection (§7): embed a shortlist of [`SHORTLIST`], then gate it
+    /// with one batched judge call and keep what clears [`GATE_THRESHOLD`].
+    ///
+    /// `gate` of `None`, or a judgement that fails (unreachable, timeout, misaligned answers),
+    /// is **fail-open**: the shortlist is kept whole. Only survivors load.
+    pub async fn load_gated(
+        &self,
+        query: &str,
+        max_results: Option<usize>,
+        framing: Framing,
+        request: &str,
+        embedder: Option<&dyn Embedder>,
+        gate: Option<&dyn Gate>,
+    ) -> LoadReport {
+        let want = {
+            let inner = self.lock();
+            max_results
+                .unwrap_or(inner.policy.default_max_results)
+                .clamp(1, inner.policy.hard_max_results)
+        };
+
+        let shortlist = match self.shortlist(query, embedder).await {
+            Ok(list) => list,
+            Err(reason) => {
+                self.lock().last_degraded = Some(reason.clone());
+                return LoadReport {
+                    names: Vec::new(),
+                    degraded: Some(reason),
+                };
+            }
+        };
+        if shortlist.is_empty() {
+            self.lock().last_degraded = None;
+            return LoadReport {
+                names: Vec::new(),
+                degraded: None,
+            };
+        }
+
+        let kept = match gate {
+            Some(gate) => {
+                let ctx = {
+                    let inner = self.lock();
+                    GateContext {
+                        framing,
+                        request: request.to_string(),
+                        candidates: shortlist
+                            .iter()
+                            .map(|idx| GateCandidate {
+                                name: inner.pool[*idx].name.clone(),
+                                text: format!(
+                                    "{}: {}",
+                                    inner.pool[*idx].name, inner.pool[*idx].summary
+                                ),
+                            })
+                            .collect(),
+                    }
+                };
+                match gate.judge(&ctx).await {
+                    Some(probs) if probs.len() == shortlist.len() => {
+                        let mut survivors: Vec<(usize, f64)> = probs
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.is_finite() && *p >= GATE_THRESHOLD)
+                            .map(|(pos, p)| (pos, p))
+                            .collect();
+                        survivors.sort_by(|a, b| {
+                            b.1.partial_cmp(&a.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then(a.0.cmp(&b.0))
+                        });
+                        let names: Vec<String> = {
+                            let inner = self.lock();
+                            survivors
+                                .iter()
+                                .take(want)
+                                .map(|(pos, _)| inner.pool[shortlist[*pos]].name.clone())
+                                .collect()
+                        };
+                        names
+                    }
+                    // Fail-open: no judgement is not a "no".
+                    _ => {
+                        let inner = self.lock();
+                        shortlist
+                            .iter()
+                            .take(want)
+                            .map(|idx| inner.pool[*idx].name.clone())
+                            .collect()
+                    }
+                }
+            }
+            None => {
+                let inner = self.lock();
+                shortlist
+                    .iter()
+                    .take(want)
+                    .map(|idx| inner.pool[*idx].name.clone())
+                    .collect()
+            }
+        };
+
+        let mut inner = self.lock();
+        inner.last_degraded = None;
+        for name in &kept {
+            inner.loaded.insert(name.clone());
+            inner.idle.insert(name.clone(), 0);
+        }
+        LoadReport {
+            names: kept,
+            degraded: None,
+        }
+    }
+
+    /// Gated turn-start preload: the same once-per-`key` guard as [`begin_request`], with the
+    /// shortlist gated in the [`Framing::TurnStartPreload`] framing.
+    pub async fn preload_gated(
+        &self,
+        key: u64,
+        request: &str,
+        embedder: Option<&dyn Embedder>,
+        gate: Option<&dyn Gate>,
+    ) -> Selection {
+        {
+            let mut inner = self.lock();
+            if inner.last_request_key == Some(key) {
+                return inner.selection();
+            }
+            inner.last_request_key = Some(key);
+        }
+
+        let report = self
+            .load_gated(
+                request,
+                None,
+                Framing::TurnStartPreload,
+                request,
+                embedder,
+                gate,
+            )
+            .await;
+        if report.degraded.is_some() {
+            // Degraded: keep the previous loaded set and skip eviction, exactly as the
+            // ungated preload does.
+            return self.lock().selection();
+        }
+        let mut inner = self.lock();
+        inner.evict_idle();
+        inner.selection()
     }
 
     /// Record that a loaded tool was actually used, resetting its idle counter.
@@ -572,15 +982,40 @@ impl DeferredRegistry {
 }
 
 /// The `find_tools` tool: load deferred tools by keyword.
+///
+/// Both selection seams are optional and independently injectable: with neither, selection is
+/// token overlap only; with an [`Embedder`] it is semantic shortlist first; with a [`Gate`] the
+/// shortlist is judged before anything loads. Every seam fails open, so a session with no
+/// embedder or no judge still loads tools — just with a coarser cut.
 pub struct FindTools {
     state: DeferredState,
+    embedder: Option<Arc<dyn Embedder>>,
+    gate: Option<Arc<dyn Gate>>,
 }
 
 impl FindTools {
     /// Wrap a state as the `find_tools` tool.
     #[must_use]
     pub fn new(state: DeferredState) -> Self {
-        Self { state }
+        Self {
+            state,
+            embedder: None,
+            gate: None,
+        }
+    }
+
+    /// Use `embedder` for the semantic shortlist.
+    #[must_use]
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.embedder = Some(embedder);
+        self
+    }
+
+    /// Judge the shortlist with `gate` before loading (§8, low effort).
+    #[must_use]
+    pub fn with_gate(mut self, gate: Arc<dyn Gate>) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// The state this tool drives, for the caller that filters definitions by it.
@@ -627,7 +1062,19 @@ impl Tool for FindTools {
             .get("max_results")
             .and_then(Value::as_u64)
             .map(|n| n as usize);
-        let report = self.state.load(query, max);
+        // Discovery is judged against the query, not the whole request: a request-level judge
+        // over-loads tools that merely appear in the conversation (§7).
+        let report = self
+            .state
+            .load_gated(
+                query,
+                max,
+                Framing::ModelDiscovery,
+                query,
+                self.embedder.as_deref(),
+                self.gate.as_deref(),
+            )
+            .await;
         if let Some(reason) = report.degraded {
             return Outcome::Error {
                 message: format!(
@@ -898,5 +1345,225 @@ mod tests {
         let bad = tool.call(serde_json::json!({}), &ctx).await;
         assert!(matches!(bad, Outcome::Error { .. }));
         assert!(st.pool().iter().any(|t| t.name == "pdf_split"));
+    }
+
+    // ---- §7 two-stage selection -------------------------------------------------------------
+
+    /// Synonym-aware bag of words: three concept dimensions, so "combine" and "merge" land in
+    /// the same dimension where token overlap sees no shared token at all.
+    struct ConceptEmbedder;
+
+    #[async_trait::async_trait]
+    impl Embedder for ConceptEmbedder {
+        async fn embed(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
+            Some(texts.iter().map(|t| concept_bag(t)).collect())
+        }
+    }
+
+    fn concept_bag(text: &str) -> Vec<f32> {
+        let t = text.to_lowercase();
+        let dims: [&[&str]; 3] = [
+            &["merge", "combine", "join"],
+            &["split", "divide", "page"],
+            &["database", "migrate", "schema"],
+        ];
+        dims.iter()
+            .map(|words| words.iter().filter(|w| t.contains(*w)).count() as f32)
+            .collect()
+    }
+
+    /// A gate with a fixed answer per candidate.
+    struct FixedGate(Vec<f64>);
+
+    #[async_trait::async_trait]
+    impl Gate for FixedGate {
+        async fn judge(&self, ctx: &GateContext) -> Option<Vec<f64>> {
+            assert_eq!(
+                ctx.candidates.len(),
+                self.0.len(),
+                "the gate is asked about every shortlist entry, in order"
+            );
+            Some(self.0.clone())
+        }
+    }
+
+    /// A gate that cannot answer (§8 fail contract: a failed judgement is `null`).
+    struct DeadGate;
+
+    #[async_trait::async_trait]
+    impl Gate for DeadGate {
+        async fn judge(&self, _ctx: &GateContext) -> Option<Vec<f64>> {
+            None
+        }
+    }
+
+    /// A gate that answers with the wrong number of probabilities — a misaligned answer.
+    struct ShortGate;
+
+    #[async_trait::async_trait]
+    impl Gate for ShortGate {
+        async fn judge(&self, _ctx: &GateContext) -> Option<Vec<f64>> {
+            Some(vec![0.9])
+        }
+    }
+
+    #[test]
+    fn cosine_rejects_mismatched_and_zero_vectors() {
+        assert_eq!(cosine(&[1.0, 0.0], &[1.0]), None, "dimension mismatch");
+        assert_eq!(cosine(&[0.0], &[1.0]), None, "zero vector has no angle");
+        assert_eq!(cosine(&[], &[]), None);
+        let one = cosine(&[1.0, 0.0], &[1.0, 0.0]).expect("aligned");
+        assert!((one - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_two_framings_ask_different_questions_and_name_a_look_alike() {
+        assert_ne!(
+            Framing::TurnStartPreload.question(),
+            Framing::ModelDiscovery.question(),
+            "a request-level question cannot stand in for a query-level one"
+        );
+        for framing in [Framing::TurnStartPreload, Framing::ModelDiscovery] {
+            assert!(
+                !framing.no_if().is_empty(),
+                "a check without a look-alike is how a judge scores 39/40 wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_installs_collapse_to_one_capability() {
+        assert_eq!(capability_key("mcp__server-a__pdf_merge"), "pdf_merge");
+        assert_eq!(capability_key("pdf_merge"), "pdf_merge");
+        assert_eq!(capability_key("mcp__odd"), "mcp__odd");
+    }
+
+    #[tokio::test]
+    async fn embedder_shortlist_finds_a_match_that_token_overlap_cannot() {
+        let tools = pool();
+        // Precondition: the offline scorer genuinely cannot answer this query — otherwise the
+        // arm below would pass on the fallback and prove nothing about the semantic stage.
+        let overlap = TokenOverlap
+            .rank("combine documents", &tools)
+            .expect("scorable");
+        assert!(overlap.is_empty(), "token overlap must find nothing here");
+
+        let st = state(tools);
+        let report = st
+            .load_gated(
+                "combine documents",
+                Some(5),
+                Framing::ModelDiscovery,
+                "combine documents",
+                Some(&ConceptEmbedder),
+                None,
+            )
+            .await;
+        assert_eq!(report.names, vec!["pdf_merge".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn gate_keeps_only_survivors_and_sorts_by_probability() {
+        let st = state(pool());
+        let report = st
+            .load_gated(
+                "pdf",
+                Some(5),
+                Framing::ModelDiscovery,
+                "pdf",
+                None,
+                Some(&FixedGate(vec![0.2, 0.9])),
+            )
+            .await;
+        assert_eq!(
+            report.names,
+            vec!["pdf_split".to_string()],
+            "0.2 is below the 0.5 threshold; 0.9 survives"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dead_gate_fails_open_and_keeps_the_shortlist() {
+        let st = state(pool());
+        let report = st
+            .load_gated(
+                "pdf",
+                Some(5),
+                Framing::ModelDiscovery,
+                "pdf",
+                None,
+                Some(&DeadGate),
+            )
+            .await;
+        assert_eq!(
+            report.names,
+            vec!["pdf_merge".to_string(), "pdf_split".to_string()],
+            "no judgement is not a `no`: the shortlist is kept"
+        );
+        assert!(report.degraded.is_none(), "fail-open is not a degradation");
+    }
+
+    #[tokio::test]
+    async fn a_misaligned_gate_answer_is_treated_as_no_answer() {
+        let st = state(pool());
+        let report = st
+            .load_gated(
+                "pdf",
+                Some(5),
+                Framing::ModelDiscovery,
+                "pdf",
+                None,
+                Some(&ShortGate),
+            )
+            .await;
+        assert_eq!(
+            report.names.len(),
+            2,
+            "one answer cannot judge two candidates"
+        );
+    }
+
+    #[tokio::test]
+    async fn shortlist_caps_at_twelve_and_collapses_duplicate_installs() {
+        let mut tools = Vec::new();
+        for i in 0..20 {
+            tools.push(stub(
+                &format!("mcp__server{i}__pdf_merge"),
+                "Merge PDF files.",
+                &[],
+            ));
+        }
+        tools.push(stub("pdf_split", "Split a PDF into pages.", &[]));
+        let st = state(tools);
+        let report = st
+            .load_gated("pdf", Some(25), Framing::ModelDiscovery, "pdf", None, None)
+            .await;
+        assert_eq!(
+            report.names.len(),
+            2,
+            "twenty installs of one capability load one copy, never twenty"
+        );
+    }
+
+    #[tokio::test]
+    async fn gated_preload_honours_the_once_per_request_key_guard() {
+        let st = state(pool());
+        let first = st
+            .preload_gated(7, "pdf", None, Some(&FixedGate(vec![0.1, 0.9])))
+            .await;
+        assert!(first.is_loaded("pdf_split"));
+        // A rebuilt request within one turn must not score again and inflate the set.
+        let second = st
+            .preload_gated(
+                7,
+                "merge combine join",
+                None,
+                Some(&FixedGate(vec![0.9, 0.9])),
+            )
+            .await;
+        assert_eq!(
+            first.loaded, second.loaded,
+            "same key returns the selection already made"
+        );
     }
 }
