@@ -30,6 +30,13 @@ lexicographic and the "previous" entry is unambiguous:
 | `000-main-gfbbb9593ac/` | chain root: the shipped main binary from CI build job **82249** (pipeline **6111**, main **fbbb9593**), captured 2026-10-23. Later main commits at that point were docs-only, so this is the last code-changing main build. |
 | `<NNN>-<slice>-<sha>/` | each subsequent slice commits its capture here; `--diff <previous dir> <this dir>` is the slice's before/after summary. |
 
+CI produces the capture; the tree records it. The `tui-parity` job writes its run to
+`artifacts/tui-capture-160x40/capture` (a second `capture-b` dir is recorded only for the
+determinism check) and keeps `artifacts/tui-capture-160x40/` as a job artifact for one week. CI
+writes no capture into this fixture directory: a slice's after enters the chain only when a
+numbered capture dir is committed here, and the job's slice before/after line selects the previous entry with
+`ls -d conformance/fixtures/tui/capture-160x40/[0-9]*/ | sort | tail -1`.
+
 One build per pipeline: the capture job builds once and records; it does not build a separate
 "before" binary. The before grids are already in the tree.
 
