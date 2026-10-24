@@ -622,10 +622,13 @@ build; in the default build the subcommand is absent and the plain-argument path
 # Provenance — core — #303 S4: mid-turn associative recall and same-turn pin delta
 
 Observation-backed provenance for the S4 read side of #303. Evidence rev is **`a1329cc4`**,
-the merge sha of MR !719 on `main` (merged 2026-10-24T18:29:43.247Z). **`a1329cc4` is the
-pre-merge epoch**: the branch that carries this fragment is rebased past it (head `3b057180`
-at the time of writing), so the line numbers below do **not** resolve on the branch tree and
-must never be read as branch-tree numbers. Every cite is written in the form
+the head commit of MR !719 (`fix(#303): evict a tool pair whole so the tail token cap is
+reachable`, parent `df27cf2f`), merged into `main` as the merge commit **`a92bed1b`**
+(2026-10-24T18:29:43.247Z). The two shas are different objects and are never interchangeable
+here. **`a1329cc4` is the pre-merge epoch**: the branch that carries this fragment is rebased
+onto the merge commit `a92bed1b` and then adds further commits (head `f8469c7b` at the time of
+writing), so the line numbers below do **not** resolve on the branch tree and must never be read
+as branch-tree numbers. Every cite is written in the form
 `crates/jack-core/src/agent.rs:LINE @ a1329cc4` and resolves only at that rev. `agent.rs` is
 byte-identical between the pre-merge head `df27cf2f` and `a1329cc4` (empty
 `git diff df27cf2f a1329cc4 -- crates/jack-core/src/agent.rs`), so each cite resolves
