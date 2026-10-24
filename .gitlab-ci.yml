@@ -1084,9 +1084,11 @@ tui-parity:
         - "crates/jack-provider/**/*"
         - "conformance/tools/tui_parity_gate.py"
         - "conformance/tools/tui_parity_script.txt"
+        - "conformance/tools/tui_parity_tool_result_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
         - "conformance/fixtures/tui/capture-160x40/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u6/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
@@ -1151,21 +1153,105 @@ tui-parity:
     # valid outcomes and must not red the job: for a look-and-feel slice, DIFFERENT is the
     # deliverable, and the row lines say exactly what moved. Exit 2 (incomparable — missing
     # manifest/step or a window mismatch) is a harness defect and is the only red.
+    #
+    # rc alone cannot carry that contract. The comparability guards call `sys.exit(str)`, which
+    # is status 1 — the SAME status as DIFFERENT — and they exit before `run_capture_diff` prints
+    # its verdict, so a refusal emits no `CAPTURE DIFF:` line at all. Reading rc alone would call
+    # that refusal "the slice moved" and green it. The printed verdict is the only discriminator,
+    # so require it explicitly (the reproducibility step above already grep-asserts its own).
     - >-
       bash -c 'set +e;
       /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
       --diff "$(ls -d conformance/fixtures/tui/capture-160x40/[0-9]*/ | sort | tail -1)"
-      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture";
+      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture" >/tmp/slice-diff.txt 2>&1;
       rc=$?;
+      cat /tmp/slice-diff.txt;
       echo "SLICE CAPTURE DIFF rc=$rc (0 identical, 1 slice changed the render, 2 incomparable)";
       if [ "$rc" -eq 2 ]; then exit 2; fi;
+      if ! grep -qE "CAPTURE DIFF: (IDENTICAL|DIFFERENT)" /tmp/slice-diff.txt; then
+        echo "SLICE CAPTURE DIFF: no CAPTURE DIFF verdict line — incomparable capture, harness defect";
+        exit 2;
+      fi;
       exit 0'
+    # --- #295/U6: the TOOL-RESULT capture. A second script, because neither capture above can
+    # witness U6: the 120x40 oracle and the 160x40 greeting chain both render a turn with no tool
+    # call. Same binary, same PTY driver, one build. `--mock-tool Read` is what makes the mock
+    # gateway answer the FIRST model call with a `Read` of a ~1000-char fixture — without it this
+    # script records a greeting, and the manifest would say so.
+    #
+    # U6 fixtures must live in `conformance/fixtures/tui/capture-160x40-u6/`, never in
+    # `capture-160x40/`: the slice diff above selects `[0-9]*/ | sort | tail -1` there, so a U6
+    # grid (manifest mock_tool=Read) would become "the latest fixture" and be diffed against this
+    # job's text-only capture — exit 2, a red with nothing wrong with the product.
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_tool_result_script.txt
+      --mock-tool Read --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6"
+    # Same determinism precondition as the chain above: a U6 grid is evidence only once the same
+    # binary reproduces it byte-for-byte. `--diff` refuses a mock-tool mismatch on its own, so
+    # this pair cannot silently compare against a text-only capture.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_tool_result_script.txt --mock-tool Read
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6 (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture-b" | tee /tmp/capture-repro-u6.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u6.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u6.txt'
+    # The capture witness, asserted on the RAW RECORDED GRID (`submit.raw.txt`), not on the
+    # normalised `submit.txt` and not on the diff. It MUST read the raw sidecar: `normalise()`
+    # rewrites every `● …` row to `● <REPLY>` (`_REPLY`, tui_parity_gate.py) and DROPS indented
+    # continuation rows, so the normalised file cannot carry the very shape this asserts —
+    # measured on p6237/86016, where the assert reds on a capture whose sidecar-free file is
+    # structurally incapable of passing. No assertion here reads a row COUNT: the raw file is not
+    # row-count-faithful to the rendered grid.
+    #
+    # THIS STEP ASSERTS PRESENCE AND STRUCTURE ONLY — the tool-call row, the `  ⎿  ` lead-in at
+    # its two-space indent, and the sidecar that makes them readable. It deliberately does NOT
+    # yet assert the U6 SHAPE (`… +N chars` fold, five-space-indented continuation), because that
+    # shape is produced by the renderer change in !675 and a shape assert here would be red on
+    # every tree that does not contain it — measured on THIS pipeline: p6255 job 86476 @ 08eb43bb
+    # failed `AssertionError: no ... +N chars row`, on a grid that reproduces byte-for-byte and
+    # whose raw submit block shows the pre-fold defect (`  ⎿` lead-in, then the 1000-char JSON
+    # drawn flush-left across nine wrapped rows). That red is the shape assert's witnessed fail
+    # path; the two shape asserts land in a follow-up CI change once !675's fold is in main.
+    - >-
+      /tmp/ptyenv/bin/python -c 'import json,sys,os;
+      d="artifacts/tui-capture-u6/capture";
+      m=json.load(open(d+"/manifest.json"));
+      assert m["window"]==[160,40], m["window"];
+      assert len(m["script"])==4, m["script"];
+      assert m.get("mock_tool")=="Read", m.get("mock_tool");
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label");
+      raw=d+"/submit.raw.txt";
+      assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the tool block cannot be judged at all";
+      rows=open(raw,encoding="utf-8").read().splitlines();
+      assert rows, "submit.raw.txt is empty";
+      call=[i for i,r in enumerate(rows) if "\u25cf" in r and "Read" in r];
+      assert call, "no tool-call row (\u25cf Read) in the RAW submit grid";
+      lead=[i for i,r in enumerate(rows) if i>call[0] and "\u23bf" in r];
+      assert lead, "no result lead-in (\u23bf) row beneath the tool call";
+      assert rows[lead[0]].startswith("  \u23bf"), "the \u23bf lead-in does not start at the two-space indent: " + repr(rows[lead[0]][:16]);
+      print("U6 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"]);
+      print("U6 RAW SUBMIT GRID (tool block), %d row(s):" % len(rows));
+      print("\n".join(rows[call[0]:lead[0]+6]))'
+      "$CI_PIPELINE_ID"
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
     expire_in: 1 week
     paths:
       - artifacts/tui-capture-160x40/
+      - artifacts/tui-capture-u6/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all
@@ -1849,6 +1935,12 @@ plugin-payload-kinds:
 # cleared for free by `--write`. BLOCKING on EVERY pipeline, main and MRs included.
 m8-evidence-drift:
   <<: *evidence-shared
+  # NOT interruptible (same rule and same reason as `surface-coverage-gate`, which states it for
+  # the sibling release-inputs gates): a canceled gate is indistinguishable from an absent one, and
+  # the closing evidence is this job reaching a TERMINAL status on a main release-inputs pipeline.
+  # Measured cost of omitting it: every main supersession reaped this job while it still read
+  # `created` — three rolls on the same cause (84246 p6171, 84559 p6182, 85406 p6213), never a run.
+  interruptible: false
   cache: { key: "m8-evidence-drift", paths: [] }
   script:
     - python3 ops/m8-evidence-generate.py --self-test
