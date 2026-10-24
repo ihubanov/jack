@@ -1123,8 +1123,21 @@ impl Drop for Session {
     }
 }
 
+/// A scratch config home for ONE gate — unique **per call**.
+///
+/// It used to key on the process id alone, so every pty gate in this binary resolved the same home,
+/// and `start_full` passes that home to each child as **both** `JACK_CONFIG_DIR` and `HOME`. A gate
+/// that wrote a settings layer therefore rebound the keys of whichever gate started after it
+/// (#291: gate46's `cycle-mode: ctrl+g` left `shift+tab` with no composer action).
 fn temp_home() -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("jack-tui-pty-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let home = std::env::temp_dir().join(format!(
+        "jack-tui-pty-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     home
 }
