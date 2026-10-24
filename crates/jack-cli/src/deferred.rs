@@ -20,8 +20,8 @@ use jack_core::{ToolSelection, ToolSelector};
 use jack_dynmem::{Effort, JudgeProvision, JudgeTransport, YesNoCheck};
 use jack_provider::ToolDefinition;
 use jack_tools::{
-    DeferredPolicy, DeferredState, DeferredTool, FindTools, Gate, GateContext,
-    TokenOverlap, ToolSet,
+    DeferredPolicy, DeferredState, DeferredTool, FindTools, Gate, GateContext, TokenOverlap,
+    ToolSet,
 };
 
 /// One batched, low-effort gate call for a whole shortlist (§8).
@@ -161,12 +161,8 @@ impl Gate for JudgeGate {
         std::thread::Builder::new()
             .name("jack-tool-gate".to_string())
             .spawn(move || {
-                let _ = tx.send(transport.judge(
-                    &context,
-                    &checks,
-                    Some(Effort::Low),
-                    GATE_TIMEOUT_MS,
-                ));
+                let _ =
+                    tx.send(transport.judge(&context, &checks, Some(Effort::Low), GATE_TIMEOUT_MS));
             })
             .ok()?;
         let verdicts = rx.await.ok()??;
