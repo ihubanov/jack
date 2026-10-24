@@ -1123,8 +1123,21 @@ impl Drop for Session {
     }
 }
 
+/// A scratch config home for ONE gate — unique **per call**.
+///
+/// It used to key on the process id alone, so every pty gate in this binary resolved the same home,
+/// and `start_full` passes that home to each child as **both** `JACK_CONFIG_DIR` and `HOME`. A gate
+/// that wrote a settings layer therefore rebound the keys of whichever gate started after it
+/// (#291: gate46's `cycle-mode: ctrl+g` left `shift+tab` with no composer action).
 fn temp_home() -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!("jack-tui-pty-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let home = std::env::temp_dir().join(format!(
+        "jack-tui-pty-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
     home
 }
@@ -1145,6 +1158,41 @@ fn pty_lock() -> std::sync::MutexGuard<'static, ()> {
     L.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// The scratch config home is per CALL, not per process (#291).
+///
+/// `temp_home()` used to key on the process id alone, so every pty gate in this binary resolved the
+/// same config home. The harness passes that home as `JACK_CONFIG_DIR` *and* `HOME` to each child,
+/// so a `settings.json` written by one gate was still there for the next one. gate46's keybinding
+/// layer (`cycle-mode: ctrl+g`) therefore rebound the keys of whichever of gate43/gate44 started
+/// after it: `shift+tab` had no composer action, and the gate waited the full 60 s deadline for a
+/// dialog the live table could never open.
+///
+/// The arm is deterministic and needs no pty: revert the fix and it reds on the first assert.
+#[test]
+fn temp_home_is_per_call_so_one_gates_settings_cannot_rebind_anothers_keys() {
+    let first = temp_home();
+    let second = temp_home();
+    assert_ne!(
+        first,
+        second,
+        "two gates in one process resolved the same config home (#291): {}",
+        first.display()
+    );
+    std::fs::write(
+        first.join("settings.json"),
+        r#"{"keybindings":{"composer":{"cycle-mode":"ctrl+g"}}}"#,
+    )
+    .expect("write the first gate's settings layer");
+    assert!(
+        !second.join("settings.json").exists(),
+        "a sibling gate sees another gate's settings layer (#291): {}",
+        second.join("settings.json").display()
+    );
+    for dir in [first, second] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// Boot the shipped TUI under a pty with a mock gateway that replies `reply`, and wait until the
