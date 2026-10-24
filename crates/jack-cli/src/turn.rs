@@ -739,7 +739,7 @@ async fn prepare(
     }
     let mut agent_config = AgentConfig {
         model: model.clone(),
-        max_turns: 8,
+        max_turns: None,
         resident_stats_kib: resident_stats,
         ..Default::default()
     };
