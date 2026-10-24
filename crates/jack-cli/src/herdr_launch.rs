@@ -19,7 +19,8 @@
 //! advertisement to expire by its TTL, which is the spec's own teardown.
 
 use jack_herdr::registration::{
-    Outcome, PaneRegistration, Registrar, StreamAdvert, DEFAULT_REFRESH_SECS, DEFAULT_TTL_MS,
+    Error as HerdrError, Outcome, PaneRegistration, Registrar, StreamAdvert, DEFAULT_REFRESH_SECS,
+    DEFAULT_TTL_MS,
 };
 use jack_herdr::server::Server;
 use std::path::PathBuf;
@@ -42,7 +43,11 @@ enum Failure {
     NoBin,
     /// The producer socket could not be bound — including a path already in use.
     Bind(String),
-    /// herdr ran but refused the registration, or could not be run.
+    /// herdr could not be **spawned** — a missing or non-executable file, or `ETXTBSY` from a
+    /// write handle on its inode. Its own class since #299: folding it into `Advertise` made a
+    /// spawn failure and a refusal indistinguishable in the trace.
+    Spawn(String),
+    /// herdr ran but refused the registration.
     Advertise(String),
     /// herdr no longer knows the pane.
     PaneGone,
@@ -54,6 +59,7 @@ impl std::fmt::Display for Failure {
             Self::NoPane => write!(f, "no HERDR_PANE_ID"),
             Self::NoBin => write!(f, "no HERDR_BIN_PATH"),
             Self::Bind(msg) => write!(f, "bind: {msg}"),
+            Self::Spawn(msg) => write!(f, "spawn: {msg}"),
             Self::Advertise(msg) => write!(f, "advertise: {msg}"),
             Self::PaneGone => write!(f, "pane-gone"),
         }
@@ -144,7 +150,24 @@ fn launch(
     match registrar.refresh_once() {
         Ok(Outcome::Reported) => {}
         Ok(Outcome::PaneGone) => return Err(Failure::PaneGone),
-        Err(e) => return Err(Failure::Advertise(e.to_string())),
+        Err(e) => {
+            // #299: classify on the typed cause, never on the message. `Spawn` means herdr never
+            // started (missing binary, `ETXTBSY`); every other variant means it ran and the
+            // registration was refused. The match is exhaustive with no `_` arm on purpose: a
+            // future spawn-class variant must decide its class here, rather than silently
+            // rendering as a refusal the way both classes did before this change.
+            return Err(match &e {
+                HerdrError::Spawn(_) => Failure::Spawn(e.to_string()),
+                HerdrError::EmptyPane
+                | HerdrError::EmptySource
+                | HerdrError::TtlZero
+                | HerdrError::TtlTooLarge { .. }
+                | HerdrError::SocketNotAbsolute(_)
+                | HerdrError::SocketNotUtf8(_)
+                | HerdrError::SocketNotListening(_)
+                | HerdrError::Herdr(_) => Failure::Advertise(e.to_string()),
+            });
+        }
     }
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(DEFAULT_REFRESH_SECS));
@@ -281,7 +304,8 @@ mod tests {
         // `matches!`, not `assert_eq!`: the `Ok` arm carries an `Advertisement` (a live `Server`),
         // so comparing the whole `Result` does not compile. The value is bound and mapped to `()`
         // first so the failure message can PRINT it — without that, a non-`PaneGone` cause (a
-        // spawn error arrives as `Advertise`) is swallowed and the red cannot self-classify.
+        // spawn error arrives as `Spawn`, a refusal as `Advertise`) is swallowed and the red cannot
+        // self-classify.
         let got = launch("w1:p2H".into(), bin, "sess-1", sock.clone()).map(|_advertised| ());
         assert!(
             matches!(got, Err(Failure::PaneGone)),
@@ -291,6 +315,25 @@ mod tests {
         assert!(
             !sock.exists(),
             "the bound socket is removed when the launch refuses"
+        );
+    }
+
+    /// #299: the next red must name its class. An unrunnable herdr is a SPAWN failure; it must not
+    /// arrive as `Advertise`, or the gone-pane assert above cannot tell a broken install from a
+    /// refusal. The socket bound before the first refresh must still be removed.
+    #[test]
+    fn an_unrunnable_herdr_is_a_spawn_failure_not_an_advertisement_refusal() {
+        let dir = tmp_dir("spawn");
+        let missing = dir.join("no-such-herdr");
+        let sock = dir.join("stream.sock");
+        let got = launch("w1:p2H".into(), missing, "sess-1", sock.clone()).map(|_advertised| ());
+        assert!(
+            matches!(got, Err(Failure::Spawn(_))),
+            "an unrunnable herdr is a spawn failure, not a refusal: {got:?}"
+        );
+        assert!(
+            !sock.exists(),
+            "the bound socket is removed when herdr cannot be spawned"
         );
     }
 
@@ -306,7 +349,13 @@ mod tests {
             announce(&Failure::NoPane),
             "jack: herdr: no HERDR_PANE_ID; not advertising this pane\n"
         );
-        for failure in [Failure::NoBin, Failure::PaneGone, Failure::Bind("x".into())] {
+        for failure in [
+            Failure::NoBin,
+            Failure::PaneGone,
+            Failure::Bind("x".into()),
+            Failure::Spawn("x".into()),
+            Failure::Advertise("x".into()),
+        ] {
             let line = announce(&failure);
             assert_eq!(
                 line.lines().count(),
