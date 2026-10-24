@@ -202,6 +202,7 @@ impl Gate for JudgeGate {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use jack_tools::{Outcome, Tool, ToolContext, FIND_TOOLS};
 
@@ -216,6 +217,21 @@ mod tests {
         async fn judge(&self, ctx: &GateContext) -> Option<Vec<f64>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Some(ctx.candidates.iter().map(|_| 1.0).collect())
+        }
+    }
+
+    /// Captures the `--debug` lines this test binary emits.
+    #[derive(Default)]
+    struct CaptureSink {
+        lines: Mutex<Vec<String>>,
+    }
+
+    impl jack_provider::debug::DebugSink for CaptureSink {
+        fn log(&self, message: &str) {
+            self.lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message.to_string());
         }
     }
 
@@ -293,6 +309,54 @@ mod tests {
         assert!(
             counter.calls.load(Ordering::SeqCst) >= 1,
             "the model-initiated path must judge its shortlist, not load on token overlap alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_debug_line_names_only_the_eager_core_plus_loaded_tools() {
+        let sink = Arc::new(CaptureSink::default());
+        // First-wins and process-wide: this test binary is the only owner of the sink, and the
+        // other tests' lines are irrelevant because the assertions grep by prefix.
+        assert!(
+            jack_provider::debug::install(sink.clone()),
+            "this test binary installs the sink before any turn"
+        );
+
+        // An unrelated request advertises the eager core alone.
+        let mut unrelated = tool_set();
+        let selector = arm_with(&mut unrelated, &defs(), None);
+        let sel = selector.begin_turn(1, "summarize the weather").await;
+        assert!(sel.is_loaded("Bash"));
+        assert!(!sel.is_loaded("pdf_merge"));
+
+        // A matching request advertises the tool the two-stage preload kept.
+        let mut matching = tool_set();
+        let selector = arm_with(&mut matching, &defs(), None);
+        let sel = selector.begin_turn(1, "merge pdf files").await;
+        assert!(sel.is_loaded("pdf_merge"));
+
+        let lines = sink
+            .lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // Other unit tests in this binary may log concurrently, so the witness is the presence
+        // of both line SHAPES, not a count.
+        let preload: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("tool-preload "))
+            .collect();
+        assert!(
+            preload.iter().any(|line| line.contains("loaded=[")
+                && line.contains("Bash")
+                && !line.contains("pdf_merge")),
+            "an unrelated request's line names the eager core and no deferred tool: {preload:#?}"
+        );
+        assert!(
+            preload
+                .iter()
+                .any(|line| line.contains("loaded=[") && line.contains("pdf_merge")),
+            "a matching request's line names the loaded tool: {preload:#?}"
         );
     }
 
