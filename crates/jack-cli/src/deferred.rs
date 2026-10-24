@@ -20,7 +20,7 @@ use jack_core::{ToolSelection, ToolSelector};
 use jack_dynmem::{Effort, JudgeProvision, JudgeTransport, YesNoCheck};
 use jack_provider::ToolDefinition;
 use jack_tools::{
-    DeferredPolicy, DeferredState, DeferredTool, FindTools, Framing, Gate, GateContext,
+    DeferredPolicy, DeferredState, DeferredTool, FindTools, Gate, GateContext,
     TokenOverlap, ToolSet,
 };
 
