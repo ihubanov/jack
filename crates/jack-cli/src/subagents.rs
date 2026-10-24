@@ -527,7 +527,9 @@ mod tests {
             }
             fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
                 self.0.store(0, Ordering::SeqCst);
-                Err(ProviderError::Transport("reached the untagged stream".into()))
+                Err(ProviderError::Transport(
+                    "reached the untagged stream".into(),
+                ))
             }
             fn stream_attempt(
                 &self,
