@@ -811,8 +811,12 @@ mod tests {
             "the deferred tool is a stub, not a definition: {turn1:?}"
         );
 
+        // A second user turn over the same session history, the way the CLI drives it: the
+        // loaded set persists, and the new request text shares no token with the pooled tool.
+        let mut history = first.messages;
+        history.push(user("go ahead"));
         let second = agent
-            .run(first.messages)
+            .run(history)
             .await
             .expect("turn 2 runs in the same session");
         let requests = provider.requests();
