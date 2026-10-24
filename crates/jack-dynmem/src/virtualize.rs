@@ -624,11 +624,14 @@ pub fn split_tail_safe<T: HistoryItem + Clone>(
 /// Enforce the tail's **hard token cap** (#220's `CAP = 8000`) by moving the oldest tail items
 /// into `older`. Returns how many items were trimmed.
 ///
-/// The trim is monotone and pair-safe: a leading item is dropped only when no remaining tail item
-/// answers a `tool_use` it carries (never orphan a `tool_result`), and the last item is never
-/// dropped (the final user turn stays — [`split_tail_safe`] already kept it, and a tail of `1` is
-/// the floor). `estimate` is the caller's token ruler, so `jack-dynmem` stays free of a tokenizer
-/// dependency.
+/// The trim is monotone and pair-safe: a leading item carrying a `tool_use` is evicted **together
+/// with the tail items that answer it**, as one unit (a pair never straddles the trim boundary, so
+/// no `tool_result` is left behind without its `tool_use`), and the last item is never dropped (the
+/// final user turn stays — [`split_tail_safe`] already kept it, and a tail of `1` is the floor).
+/// The pair is ONE eviction on purpose: an alternating tool loop's tail always *starts* on the
+/// `tool_use`, so a per-item refusal would leave the cap unenforced (`trimmed == 0`) on every
+/// tool-heavy request. `estimate` is the caller's token ruler, so `jack-dynmem` stays free of a
+/// tokenizer dependency.
 pub fn trim_tail_to_cap<T: HistoryItem>(
     tail: &mut Vec<T>,
     tail_token_cap: usize,
@@ -640,19 +643,40 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
     let mut total: usize = tail.iter().map(&estimate).sum();
     let mut trimmed = 0;
     while total > tail_token_cap && tail.len() > 1 {
-        let first = &tail[0];
-        let use_ids = first.tool_use_ids();
-        let pair_bound = !use_ids.is_empty()
-            && tail[1..]
+        let use_ids = tail[0].tool_use_ids();
+        // The eviction unit: the head alone when it carries no `tool_use`, else the head plus the
+        // contiguous run of following items that answer it.
+        let unit = if use_ids.is_empty() {
+            1
+        } else {
+            let mut end = 1;
+            while end < tail.len()
+                && tail[end]
+                    .tool_result_ids()
+                    .iter()
+                    .any(|id| use_ids.contains(id))
+            {
+                end += 1;
+            }
+            // An answer further down (non-contiguous) cannot be evicted as one unit without also
+            // dropping unrelated history, so keep the pair-safe refusal for that shape.
+            let answered_below = tail[end..]
                 .iter()
                 .any(|m| m.tool_result_ids().iter().any(|id| use_ids.contains(id)));
-        if pair_bound {
-            // Dropping this item would orphan a tool_result that stays in the tail.
+            if answered_below {
+                break;
+            }
+            end
+        };
+        // Never consume the whole tail: the final item (the user's turn) always survives.
+        if unit >= tail.len() {
             break;
         }
-        total = total.saturating_sub(estimate(first));
-        tail.remove(0);
-        trimmed += 1;
+        for _ in 0..unit {
+            total = total.saturating_sub(estimate(&tail[0]));
+            tail.remove(0);
+            trimmed += 1;
+        }
     }
     trimmed
 }
@@ -1211,6 +1235,39 @@ mod tests {
             tail_token_cap: 8,
         };
         assert!(!tail_overflows(&history, roomy, unit_estimate));
+        // The shape the real loop produces: an alternating tool history whose 16-message tail
+        // begins on a `tool_use` whose result is inside the tail. Pair-unit eviction must make the
+        // cap reachable here — with per-item refusal this arm would report no overflow forever.
+        let tool_history = [
+            TItem::UserText("u1"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::ToolUse("t2"),
+            TItem::ToolResult("t2"),
+            TItem::UserText("the ask"),
+        ];
+        let tool_limits = FoldLimits {
+            budget: 1,
+            tail_count: 4,
+            tail_token_cap: 2,
+        };
+        // `split_tail_safe` moves the cut to the `tool_use` answering the earliest result, so the
+        // tail is the 5 items from `t1`'s turn to the ask.
+        assert_eq!(
+            tail_token_count(&tool_history, tool_limits, unit_estimate),
+            5
+        );
+        assert!(
+            tail_overflows(&tool_history, tool_limits, unit_estimate),
+            "a tool-pair tail above the cap must report overflow"
+        );
+        let (_, mut tail) = split_tail_safe(&tool_history, tool_limits.tail_count);
+        assert_eq!(
+            trim_tail_to_cap(&mut tail, tool_limits.tail_token_cap, unit_estimate),
+            4,
+            "both pairs evict whole; no tool_result is orphaned"
+        );
+        assert_eq!(tail.as_slice(), &[TItem::UserText("the ask")]);
     }
 
     #[test]
@@ -1392,23 +1449,26 @@ mod tests {
 
     #[test]
     fn tail_token_cap_never_orphans_a_tool_result() {
-        // The leading tool_use is still answered inside the tail: it may not be dropped, even
-        // though dropping it would bring the tail under the cap.
+        // The leading tool_use is still answered inside the tail, so it and its answer are evicted
+        // TOGETHER — the pair leaves as one unit and no `tool_result` is ever left behind without
+        // the `tool_use` that produced it.
         let mut tail = vec![
             TItem::ToolUse("t1"),
             TItem::ToolResult("t1"),
             TItem::UserText("the ask"),
         ];
         let trimmed = trim_tail_to_cap(&mut tail, 1, unit_estimate);
-        assert_eq!(trimmed, 0, "the pair is inseparable");
+        assert_eq!(trimmed, 2, "the pair is evicted as one unit");
+        assert_eq!(tail.as_slice(), &[TItem::UserText("the ask")]);
+        // The floor wins over the cap: a pair that IS the whole tail is never consumed down to
+        // nothing, so the final item always survives even when it is the result.
+        let mut pair = vec![TItem::ToolUse("t2"), TItem::ToolResult("t2")];
         assert_eq!(
-            tail.as_slice(),
-            &[
-                TItem::ToolUse("t1"),
-                TItem::ToolResult("t1"),
-                TItem::UserText("the ask"),
-            ]
+            trim_tail_to_cap(&mut pair, 1, unit_estimate),
+            0,
+            "dropping the pair would leave no tail at all"
         );
+        assert_eq!(pair.len(), 2);
         // A cap of zero disables the trim entirely.
         let mut all = vec![TItem::UserText("x"), TItem::UserText("y")];
         assert_eq!(trim_tail_to_cap(&mut all, 0, unit_estimate), 0);
