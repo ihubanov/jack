@@ -681,14 +681,25 @@ mod tests {
     #[test]
     fn send_message_description_is_the_captured_text() {
         // The captured `description` is 1,990 chars / 2,002 bytes; the declared voice
-        // substitutions (`Claude`→`Jack`) bring it to 1,988 chars / 2,000 bytes. The pin is
-        // bytes so a re-wrap or a silent edit reds here, and the gate
-        // (`ops/tool-descriptions-gate.py`) is what proves it is the *capture*, not a paraphrase.
+        // substitutions (`Claude`→`Jack`) bring it to 1,988 chars / 2,000 bytes (six em
+        // dashes cost 3 bytes each, so bytes = chars + 12). Both units are asserted and
+        // both are named in the failure messages: the pin is on BYTES so a re-wrap or a
+        // silent edit reds here, and the gate (`ops/tool-descriptions-gate.py`) is what
+        // proves it is the *capture*, not a paraphrase.
         let def = send_message_tool_definition();
+        let bytes = def.description.len();
+        let chars = def.description.chars().count();
         assert_eq!(
-            def.description.len(),
-            2_000,
-            "shipped bytes of the captured SendMessage description"
+            bytes, 2_000,
+            "shipped BYTES of the captured SendMessage description: expected 2,000 B \
+             (the same text is 1,988 CHARS). Got {bytes} B / {chars} chars — if the char \
+             count is still 1,988, the encoding changed rather than the content"
+        );
+        assert_eq!(
+            chars, 1_988,
+            "shipped CHARACTERS of the captured SendMessage description: expected 1,988 \
+             chars (the same text is 2,000 BYTES because six em dashes cost 3 bytes each). \
+             Got {chars} chars / {bytes} B"
         );
         assert!(
             def.description
