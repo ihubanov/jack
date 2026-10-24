@@ -4819,40 +4819,40 @@ fn thread_lines(path: &std::path::Path) -> Vec<String> {
 // 2026-10-24).
 //
 // ONE shadow record per live session, so a mid-turn crash is recognisable on the next start.
-// Pinned shape and lifecycle (all measured, not assumed; cites re-read at `78d7f6c3` / core tip
-// `1ad9079b`):
+// Pinned shape and lifecycle from core's settled note at `566eef87` (main contains !704/1ad9079b):
 //
-//   <config-home>/dynmem/active-<sid>.json    {sid, point, phase, text, at}   (one JSON object)
-//   point ∈ {session_start, per_turn}   phase IS `ThreadState.turn` — NO `turn` field: the pair
-//                                       would assert one number twice and measure nothing
-//   `text` ≤ DONE_TEXT_CAP (1500 chars)   `at` = Unix seconds (u64)
-//   stem = the sid sanitised to [A-Za-z0-9._-]; if that changed it or it is > 64 chars, the stem
-//   becomes `<truncated-to-40>-<16 hex FNV-1a of the raw sid>` (stable across toolchains, so the
-//   name survives a rebuild + restart). The raw `sid` stays a field inside as the cross-check.
-//   replaced atomically via `<final name>.json.tmp` → rename (per-sid, so two writers never
-//   clobber one rename)
+//   <config-home>/dynmem/active-<key>.json    one JSON object
+//   key = the sid with each byte outside [A-Za-z0-9-] encoded `_XX` hex; the exact `sid` is also a
+//   field inside as the cross-check. A UUID sid is entirely inside the class, so key == sid.
+//   shape: {sid, turn, capture, standing: [pin], pins: [pin], resolved: [pin]}
+//   capture ∈ {session_start, per_turn}
+//   `turn` = `ThreadState.turn`. There is NO `phase` field: zero `phase`/`Phase`/`phase_reset`
+//   symbols exist in jack-dynmem + jack-core — one counter, so one name.
+//   pin = {id, text (verbatim, ≤1500 chars), topic, kind ∈ {objective, referent}, turn, touched}
+//   content = exactly the injected request state, nothing invented
+//   replaced atomically via tmp+rename. The tmp filename is NOT pinned here (core's note says only
+//   "atomic tmp+rename"); these rows assert only that no `active-*` dirent is stranded after a
+//   completed write.
 //   superseded = the OLD record is ABSENT — no marker field, no empty-object state
 //
-// Capture points: `session_start` writes phase 0 once (beside `DoneLog::new`, agent.rs:912); at
-// each VERIFIED TURN END the turn path removes this sid's file (NotFound ignored) and then
-// tmp+renames the new `per_turn` record carrying the new phase. A crash between remove and rename
-// loses both — accepted by design: no window exists where a finished turn's shadow is readable.
+// Capture points: `session_start` after the done-ledger restore and before the first model request;
+// `per_turn` in the existing fire-and-forget tier thread after `observe_turn`, off the reply path.
+// At each VERIFIED TURN END the turn path removes this sid's file (NotFound ignored) and then
+// writes the new `per_turn` record carrying the new turn. A crash between remove and write loses
+// both — accepted by design: no window exists where a finished turn's shadow is readable.
 //
 // Acceptance across a restart is EQUALITY, not ordering: accept iff `sid` is the current session
-// AND `phase == ThreadState.turn`; any mismatch in EITHER direction deletes the record and
-// recovers nothing. `turn` does not survive a restart — `thread.rs:326` sets it to 0 in the
-// constructor, `:525` is its only mutation, `restore_done` (:343-360) never touches it — so a
-// crash-left `phase: 1` is STALE, never "the future". Fail-open: the reader never fails a turn.
+// AND `turn == ThreadState.turn`; any mismatch in EITHER direction deletes the record and recovers
+// nothing. `turn` does not survive a restart — ThreadState has no serde (thread.rs:272-302), it is
+// initialised to 0 (:326), its only mutation is `saturating_add(1)` (:525), and `restore_done`
+// (:347-350) fills only `resolved`; restored pins carry `turn: 0` (done.rs:62-71) — so a crash-left
+// `turn: 1` is STALE, never "the future". Fail-open: the reader never fails a turn.
 //
-// `text` is the EMPTY STRING at BOTH capture points. The active record is an existence/phase
-// marker, not a content store: content is S2a's capped summary in the done ledger, and duplicating
-// it here would either re-derive the objective at the write or park the finished turn's summary
-// under the NEXT phase label. `DONE_TEXT_CAP` is the done-ledger's constant and is not used here.
-//
-// Accepted bounded leak (core, §4 — do not "fix"): records left by a crashed process under a DEAD
-// sid are never collected. Per-sid filenames plus "never delete another session's shadow" mean no
-// cross-session sweep can be safe, since any sweep is exactly the deletion race Flag 1 closed.
-// At most one small file per crash. A sweep must not be added later as a fix.
+// Accepted bounded leak: records left by a crashed process under a DEAD sid are never collected.
+// Per-sid filenames plus "never delete another session's shadow" mean no cross-session sweep can be
+// safe, since any sweep is exactly the deletion race Flag 1 closed. At most one small file per
+// crash. A sweep must not be added later as a fix. (Held pending core's confirmation that the
+// writer touches only its own key path — see accept_303_s2b_dead_sid_record_is_not_swept.)
 // ---------------------------------------------------------------------------
 
 /// The S2b shadow records on disk: every `<config-home>/dynmem/active-*.json` that parses.
@@ -4895,34 +4895,101 @@ fn shadow_u64(record: &serde_json::Value, key: &str) -> Option<u64> {
     record.get(key).and_then(serde_json::Value::as_u64)
 }
 
-/// The record's shape is pinned as exactly these five names — `turn` must NOT be among them.
-fn assert_shadow_shape(record: &serde_json::Value) {
-    let mut keys: Vec<&str> = record
+fn sorted_keys(value: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
         .as_object()
         .map(|object| object.keys().map(String::as_str).collect())
         .unwrap_or_default();
     keys.sort_unstable();
+    keys
+}
+
+/// The record's shape, settled by core at `566eef87`: exactly these six names. `phase` must NOT
+/// appear — there is one counter and its name is `turn`.
+fn assert_shadow_shape(record: &serde_json::Value) {
     assert_eq!(
-        keys,
-        ["at", "phase", "point", "sid", "text"],
-        "the shadow shape is pinned as {{sid, point, phase, text, at}} and nothing else (#303 S2b)"
+        sorted_keys(record),
+        ["capture", "pins", "resolved", "sid", "standing", "turn"],
+        "the shadow shape is pinned as {{sid, turn, capture, standing, pins, resolved}} and \
+         nothing else — `phase` is not a field, `turn` is the one counter (#303 S2b)"
     );
-    assert_eq!(
-        shadow_str(record, "text"),
-        Some(""),
-        "`text` is pinned as the EMPTY STRING at both capture points — the record is an \
-         existence/phase marker, not a content store (#303 S2b)"
+    assert!(
+        matches!(
+            shadow_str(record, "capture"),
+            Some("session_start" | "per_turn")
+        ),
+        "`capture` is one of session_start|per_turn, found {:?}",
+        record.get("capture")
     );
     assert!(
         shadow_str(record, "sid").is_some_and(|sid| !sid.is_empty()),
-        "the record carries no raw session id — the sanitised/hashed stem is path safety only, \
-         the sid field is the cross-check (#303 S2b)"
+        "the record carries no raw session id — the keyed stem is path safety only, the sid field \
+         is the cross-check (#303 S2b)"
     );
     assert!(
-        shadow_u64(record, "at").is_some(),
-        "`at` is pinned as Unix seconds (u64): {:?}",
-        record.get("at")
+        shadow_u64(record, "turn").is_some(),
+        "`turn` is pinned as a u64: {:?}",
+        record.get("turn")
     );
+    for array in ["standing", "pins", "resolved"] {
+        let entries = record
+            .get(array)
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("`{array}` is not an array: {:?}", record.get(array)));
+        for pin in entries {
+            assert_pin_shape(array, pin);
+        }
+    }
+}
+
+/// One pin: `{id, text, topic, kind, turn, touched}`. `touched`'s TYPE is deliberately not pinned
+/// — core's contract names the field but not its type, so only its presence is asserted here.
+fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
+    assert_eq!(
+        sorted_keys(pin),
+        ["id", "kind", "text", "topic", "touched", "turn"],
+        "a `{array}` pin is pinned as {{id, text, topic, kind, turn, touched}}: {pin:?}"
+    );
+    assert!(
+        shadow_str(pin, "id").is_some_and(|id| !id.is_empty()),
+        "a `{array}` pin carries no id: {pin:?}"
+    );
+    let text = shadow_str(pin, "text")
+        .unwrap_or_else(|| panic!("a `{array}` pin's text is not a string: {pin:?}"));
+    assert!(
+        text.chars().count() <= 1500,
+        "a `{array}` pin's text exceeds the pinned 1500-char cap ({} chars)",
+        text.chars().count()
+    );
+    assert!(
+        shadow_str(pin, "topic").is_some(),
+        "a `{array}` pin carries no topic string: {pin:?}"
+    );
+    assert!(
+        matches!(shadow_str(pin, "kind"), Some("objective" | "referent")),
+        "a `{array}` pin's kind is objective|referent, found {:?}",
+        pin.get("kind")
+    );
+    assert!(
+        shadow_u64(pin, "turn").is_some(),
+        "a `{array}` pin's turn is not a u64: {:?}",
+        pin.get("turn")
+    );
+}
+
+/// The on-disk key for a sid, per core's settled rule: every byte outside `[A-Za-z0-9-]` becomes
+/// `_XX` hex. A UUID sid is entirely inside the class, so the key is the sid itself; the helper
+/// exists so the rule is asserted at the seam rather than restated in prose.
+fn shadow_key(sid: &str) -> String {
+    let mut key = String::with_capacity(sid.len());
+    for byte in sid.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            key.push(byte as char);
+        } else {
+            key.push_str(&format!("_{byte:02X}"));
+        }
+    }
+    key
 }
 
 /// Poll until a live shadow satisfies `pred`, or the deadline passes.
@@ -5643,14 +5710,15 @@ fn accept_303_thread_tier_objective_switch_and_done() {
     );
 }
 
-/// #303 S2b row 1 — the cold-start shadow carries the pinned shape, at phase 0.
+/// #303 S2b row 1 — the cold-start shadow carries the pinned shape, at turn 0, at the keyed path.
 ///
-/// Shape `{sid, point, phase, text: "", at}`, `point == "session_start"`, and **no `turn` field** —
-/// `phase` IS `ThreadState.turn`, so shipping both would assert one number twice and measure
-/// nothing. Phase is 0 because `turn` is set to 0 at construction and is not restored:
-/// `crates/jack-dynmem/src/thread.rs:326` / `:343-360` @ `78d7f6c3`.
+/// Shape `{sid, turn, capture, standing, pins, resolved}`, `capture == "session_start"`, and **no
+/// `phase` field** — `turn` IS `ThreadState.turn` and is the only counter. Turn is 0 because
+/// `ThreadState` is constructed with `turn: 0` and it is not restored: `thread.rs:272-302` (no
+/// serde), `:326` (initial value), `:347-350` (`restore_done` fills only `resolved`), all at
+/// `566eef87`.
 #[test]
-#[ignore = "#303 S2b: no cold-start shadow is written under dynmem/active-<sid>.json"]
+#[ignore = "#303 S2b: no cold-start shadow is written under dynmem/active-<key>.json"]
 fn accept_303_s2b_session_start_shadow_shape() {
     let _serial = pty_lock();
     let (url, _log) = serve_gateway(GatewayScript {
@@ -5670,7 +5738,7 @@ fn accept_303_s2b_session_start_shadow_shape() {
     );
 
     let record = wait_shadow(&home, 10, |r| {
-        shadow_str(r, "point") == Some("session_start")
+        shadow_str(r, "capture") == Some("session_start")
     })
     .unwrap_or_else(|| {
         panic!(
@@ -5681,17 +5749,35 @@ fn accept_303_s2b_session_start_shadow_shape() {
     });
 
     assert_shadow_shape(&record);
-    assert!(
-        record.get("turn").is_none(),
-        "the shadow carries a `turn` field: `phase` IS ThreadState.turn, so the pair would assert \
-         one number twice and measure nothing (#303 S2b)"
-    );
     assert_eq!(
-        shadow_u64(&record, "phase"),
+        shadow_u64(&record, "turn"),
         Some(0),
-        "a cold start must record phase 0 — `turn` does not survive a restart \
-         (thread.rs:326 @ 78d7f6c3)"
+        "a cold start must record turn 0 — `turn` does not survive a restart \
+         (thread.rs:326 @ 566eef87)"
     );
+    // The path rule is asserted, not restated: the record must live at the key computed from its
+    // own sid by core's `_XX` encoding.
+    let sid = shadow_str(&record, "sid").expect("the shadow has no sid");
+    let keyed = home
+        .join("dynmem")
+        .join(format!("active-{}.json", shadow_key(sid)));
+    assert!(
+        keyed.is_file(),
+        "the shadow for sid {sid:?} is not at its keyed path {keyed:?}; dirents = {:?}",
+        shadow_dirents(&home)
+    );
+    // Fresh private home: nothing has been injected and the done ledger is empty, so all three pin
+    // arrays carry no content yet (core: "content = exactly the injected request state").
+    for array in ["standing", "pins", "resolved"] {
+        assert!(
+            record
+                .get(array)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|entries| entries.is_empty()),
+            "`{array}` is not empty on a cold start of a fresh config home: {:?}",
+            record.get(array)
+        );
+    }
     assert_eq!(
         live_shadows(&home).len(),
         1,
@@ -5706,8 +5792,8 @@ fn accept_303_s2b_session_start_shadow_shape() {
 }
 
 /// #303 S2b row 2 — the first VERIFIED TURN END replaces the start record with a `per_turn` record
-/// at the new phase. Superseded is an absence: after the turn there is exactly one record (no
-/// marker field, no phase-0 twin), and `phase == 1`.
+/// at the new turn. Superseded is an absence: after the turn there is exactly one record (no
+/// marker field, no turn-0 twin), and `turn == 1`.
 ///
 /// Pairing: the gateway must have received the turn, so the record describes a real turn end and
 /// not a value the test could have produced by itself.
@@ -5733,7 +5819,7 @@ fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
     );
 
     let start = wait_shadow(&home, 10, |r| {
-        shadow_str(r, "point") == Some("session_start")
+        shadow_str(r, "capture") == Some("session_start")
     })
     .expect("precondition: the session_start shadow never appeared");
     let sid = shadow_str(&start, "sid")
@@ -5742,11 +5828,11 @@ fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
 
     submit(&sess, TURN);
     let live = wait_shadow(&home, 30, |r| {
-        shadow_str(r, "point") == Some("per_turn") && shadow_u64(r, "phase") == Some(1)
+        shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(1)
     })
     .unwrap_or_else(|| {
         panic!(
-            "no per_turn shadow at phase 1 after the first verified turn; records on disk = {:?}; \
+            "no per_turn shadow at turn 1 after the first verified turn; records on disk = {:?}; \
              lead calls = {}",
             live_shadows(&home),
             log.lock().unwrap().lead_count()
@@ -5776,12 +5862,12 @@ fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
     );
 }
 
-/// #303 S2b row 3 — EACH verified turn end writes the new phase: turn two supersedes the phase-1
-/// record with a phase-2 `per_turn` record. `phase` is post-increment (`thread.rs:525` —
+/// #303 S2b row 3 — EACH verified turn end writes the new turn: turn two supersedes the turn-1
+/// record with a turn-2 `per_turn` record. `turn` is post-increment (`thread.rs:525` —
 /// `saturating_add(1)` is the first line of `observe_turn`).
 #[test]
-#[ignore = "#303 S2b: later turns do not advance the shadow phase"]
-fn accept_303_s2b_second_turn_advances_the_phase() {
+#[ignore = "#303 S2b: later turns do not advance the shadow turn"]
+fn accept_303_s2b_second_turn_advances_the_turn() {
     let _serial = pty_lock();
     const TURN: &str = "Objective A: make the parser reject empty input";
     const TURN2: &str = "Objective B: speed up the lexer";
@@ -5789,7 +5875,7 @@ fn accept_303_s2b_second_turn_advances_the_phase() {
         lead: vec![GatewayReply::now(text_turn_body("Noted."))],
         children: vec![],
     });
-    let home = private_home("303-s2b-phase2");
+    let home = private_home("303-s2b-turn2");
     let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
     let sess = boot_accept(
         &url,
@@ -5803,18 +5889,18 @@ fn accept_303_s2b_second_turn_advances_the_phase() {
 
     submit(&sess, TURN);
     assert!(
-        wait_shadow(&home, 30, |r| shadow_u64(r, "phase") == Some(1)).is_some(),
-        "precondition: no phase-1 record after turn one; records = {:?}",
+        wait_shadow(&home, 30, |r| shadow_u64(r, "turn") == Some(1)).is_some(),
+        "precondition: no turn-1 record after turn one; records = {:?}",
         live_shadows(&home)
     );
 
     submit(&sess, TURN2);
     let live = wait_shadow(&home, 30, |r| {
-        shadow_str(r, "point") == Some("per_turn") && shadow_u64(r, "phase") == Some(2)
+        shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(2)
     })
     .unwrap_or_else(|| {
         panic!(
-            "the second turn did not advance the shadow to phase 2; records = {:?}; lead calls = {}",
+            "the second turn did not advance the shadow to turn 2; records = {:?}; lead calls = {}",
             live_shadows(&home),
             log.lock().unwrap().lead_count()
         )
@@ -5824,7 +5910,7 @@ fn accept_303_s2b_second_turn_advances_the_phase() {
     assert_eq!(
         live_shadows(&home).len(),
         1,
-        "the phase-1 record accumulated beside the phase-2 one — each turn end REPLACES it: {:?}",
+        "the turn-1 record accumulated beside the turn-2 one — each turn end REPLACES it: {:?}",
         live_shadows(&home)
     );
     assert!(
@@ -5832,20 +5918,20 @@ fn accept_303_s2b_second_turn_advances_the_phase() {
             .unwrap()
             .lead_body_text(1)
             .contains("speed up the lexer"),
-        "the phase-2 record does not correspond to the second gateway request"
+        "the turn-2 record does not correspond to the second gateway request"
     );
 }
 
 /// #303 S2b row 4 — a crash-left record is STALE on the next start. Acceptance is EQUALITY on
-/// `(sid, phase)`: a record written at phase 1 fails against a process whose `turn` is 0, is
-/// deleted, and is replaced by the current session's phase-0 `session_start` record.
+/// `(sid, turn)`: a record written at turn 1 fails against a process whose `turn` is 0, is
+/// deleted, and is replaced by the current session's turn-0 `session_start` record.
 ///
 /// The restart uses `--continue`, which reuses the latest session id
 /// (`crates/jack-core/src/session.rs:340-350`) — so the crash-left file IS this session's path, the
 /// one case in which a stale record is read at all. A record under a DEAD sid is never read and
 /// never collected (accepted bounded leak — see `accept_303_s2b_dead_sid_record_is_not_swept`).
 #[test]
-#[ignore = "#303 S2b: a crash-left record at phase 1 is not deleted by the next start"]
+#[ignore = "#303 S2b: a crash-left record at turn 1 is not deleted by the next start"]
 fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
     let _serial = pty_lock();
     const TURN: &str = "Objective A: make the parser reject empty input";
@@ -5867,26 +5953,26 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
     ];
     let sess = boot_accept(&url, &home, &child_env, &[]);
     let start = wait_shadow(&home, 10, |r| {
-        shadow_str(r, "point") == Some("session_start")
+        shadow_str(r, "capture") == Some("session_start")
     })
     .expect("precondition: the session_start shadow never appeared");
     let sid = shadow_str(&start, "sid")
         .expect("the session_start shadow has no sid")
         .to_string();
 
-    // Turn one completes, so the transcript exists and the phase-1 record is the one a crash in
+    // Turn one completes, so the transcript exists and the turn-1 record is the one a crash in
     // turn two leaves on disk.
     submit(&sess, TURN);
     assert!(
         wait_shadow(&home, 30, |r| {
-            shadow_str(r, "point") == Some("per_turn") && shadow_u64(r, "phase") == Some(1)
+            shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(1)
         })
         .is_some(),
-        "precondition: no phase-1 record after turn one; records = {:?}",
+        "precondition: no turn-1 record after turn one; records = {:?}",
         live_shadows(&home)
     );
 
-    // Turn two is in flight when the process dies: no boundary, so phase 1 stays on disk.
+    // Turn two is in flight when the process dies: no boundary, so turn 1 stays on disk.
     submit(&sess, TURN2);
     let deadline = Instant::now() + Duration::from_secs(30);
     while log.lock().unwrap().lead_count() < 2 {
@@ -5906,14 +5992,14 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
         crashed
     );
     assert_eq!(
-        shadow_u64(&crashed[0], "phase"),
+        shadow_u64(&crashed[0], "turn"),
         Some(1),
-        "the crash-left record must sit at phase 1: {:?}",
+        "the crash-left record must sit at turn 1: {:?}",
         crashed[0]
     );
 
     // Cold start on the SAME config home with the SAME sid (`--continue`). `turn` is 0 again, so
-    // the phase-1 record fails the predicate and must be deleted, not recovered.
+    // the turn-1 record fails the predicate and must be deleted, not recovered.
     let sess2 = Session::start_full(&url, &home, &["--continue"], true, &child_env, true);
     assert!(
         sess2.wait_until(|s| s.composer_row_index().is_some()),
@@ -5921,12 +6007,12 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
     );
     let fresh = wait_shadow(&home, 10, |r| {
         shadow_str(r, "sid") == Some(sid.as_str())
-            && shadow_str(r, "point") == Some("session_start")
-            && shadow_u64(r, "phase") == Some(0)
+            && shadow_str(r, "capture") == Some("session_start")
+            && shadow_u64(r, "turn") == Some(0)
     })
     .unwrap_or_else(|| {
         panic!(
-            "no phase-0 session_start record for sid {sid:?} after the restart; records = {:?}",
+            "no turn-0 session_start record for sid {sid:?} after the restart; records = {:?}",
             live_shadows(&home)
         )
     });
@@ -5934,8 +6020,8 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
     assert_eq!(
         live_shadows(&home).len(),
         1,
-        "the crash-left phase-1 record outlived the restart — acceptance is EQUALITY on \
-         (sid, phase), not ordering; records = {:?}",
+        "the crash-left turn-1 record outlived the restart — acceptance is EQUALITY on \
+         (sid, turn), not ordering; records = {:?}",
         live_shadows(&home)
     );
 }
@@ -5958,13 +6044,15 @@ fn accept_303_s2b_dead_sid_record_is_not_swept() {
     let home = private_home("303-s2b-deadsid");
     let store = home.join("dynmem");
     std::fs::create_dir_all(&store).expect("create the dynmem store");
-    let dead_path = store.join(format!("active-{DEAD_SID}.json"));
+    // UUID sids are entirely inside [A-Za-z0-9-], so the key IS the sid; computed, not assumed.
+    let dead_path = store.join(format!("active-{}.json", shadow_key(DEAD_SID)));
     let dead = serde_json::json!({
         "sid": DEAD_SID,
-        "point": "per_turn",
-        "phase": 9u64,
-        "text": "",
-        "at": 0u64,
+        "turn": 9u64,
+        "capture": "per_turn",
+        "standing": [],
+        "pins": [],
+        "resolved": [],
     });
     std::fs::write(&dead_path, dead.to_string()).expect("plant a dead-sid record");
 
@@ -5979,9 +6067,9 @@ fn accept_303_s2b_dead_sid_record_is_not_swept() {
         &[],
     );
 
-    // The current session publishes its own phase-0 record…
+    // The current session publishes its own turn-0 record…
     wait_shadow(&home, 10, |r| {
-        shadow_str(r, "point") == Some("session_start")
+        shadow_str(r, "capture") == Some("session_start")
     })
     .expect("the current session wrote no session_start shadow");
     // …and the dead-sid file is left exactly as planted: no cross-session sweep.
