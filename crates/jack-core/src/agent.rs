@@ -22,7 +22,9 @@ use serde_json::Value;
 
 use jack_dynmem::HistoryItem;
 
+use crate::dispatch::{self, DispatchSettings, DispatchState, DispatchTurn};
 use crate::stop::{StopCondition, TurnOutcome};
+use crate::tasks::TaskRegistry;
 
 /// Jack's identity prompt, sent as the request `system` on every turn (#129, #146).
 ///
@@ -101,6 +103,10 @@ pub struct AgentConfig {
     /// the release budget instead of the shipped default. `None` (the default) is every existing
     /// path, byte-identical: no sampling, shipped budget.
     pub resident_stats_kib: Option<usize>,
+    /// §11.5 auto-dispatch (#303 S1): the turn-start directive switch and the enforcement gate.
+    /// Plain data only — the judge transport is armed on the agent
+    /// ([`Agent::with_auto_dispatch_judge`]) because it is not comparable.
+    pub dispatch: DispatchSettings,
 }
 
 impl Default for AgentConfig {
@@ -117,6 +123,7 @@ impl Default for AgentConfig {
             dynmem_scope: crate::dynmem::ScopeMode::Session,
             fallback_model: None,
             resident_stats_kib: None,
+            dispatch: DispatchSettings::default(),
         }
     }
 }
@@ -195,6 +202,17 @@ pub trait TurnObserver: Send + Sync {
     ///
     /// Defaulted to a no-op so observers that do not draw a status row compile unchanged.
     fn usage(&self, _input_tokens: u32, _output_tokens: u32) {}
+    /// §11.5 auto-dispatch (#303 S1): the turn-start decision, emitted before the first model
+    /// call. `mode` is `off`/`always`/`judged`, `armed` says whether the directive is in this
+    /// turn's system prompt, `score` is the judge's `p_yes` when one was asked, and `reason` is
+    /// the decision's trace spelling (`always`, `machine-turn`, `short`, …).
+    ///
+    /// Defaulted to a no-op so existing observers compile unchanged.
+    fn dispatch_decision(&self, _mode: &str, _armed: bool, _score: Option<f64>, _reason: &str) {}
+    /// A **plain-language, user-facing** notice from the harness (not model text). First used by
+    /// the auto-dispatch gate's fail-open path, which must say that it stood down. Defaulted to a
+    /// no-op.
+    fn notice(&self, _text: &str) {}
 }
 
 /// A handle to a subagent spawned in the **background** — returned to the lead the instant the
@@ -704,6 +722,15 @@ pub struct Agent {
     /// unit test swaps in a no-op so the 2-minute ladder is asserted as a schedule instead of
     /// being waited out in CI.
     retry_sleep: fn(u64),
+    /// §11.5 auto-dispatch (#303 S1): this turn's armed directive and gate counters. Interior
+    /// mutable because the turn path borrows the agent, and because a hand-off must stand the
+    /// directive down mid-turn.
+    dispatch_state: DispatchState,
+    /// The yes/no judge for `judged` mode and for a "do it here" phrase. `None` fails open: the
+    /// directive stays armed (spec :424).
+    dispatch_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    /// The children this agent has dispatched — the worker-cap input and the spawn evidence.
+    tasks: Arc<TaskRegistry>,
 }
 
 impl Agent {
@@ -726,7 +753,56 @@ impl Agent {
             dynmem_debug: None,
             dynmem_judge: None,
             retry_sleep: retry_sleep_default,
+            dispatch_state: DispatchState::default(),
+            dispatch_judge: None,
+            tasks: TaskRegistry::shared(),
         }
+    }
+
+    /// Arm the §11.5 auto-dispatch **judge** (#303 S1). Without one, `judged` mode and a
+    /// "do it here" phrase fail open and stay armed — never a silent disable.
+    #[must_use]
+    pub fn with_auto_dispatch_judge(
+        mut self,
+        judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    ) -> Self {
+        self.dispatch_judge = judge;
+        self
+    }
+
+    /// Arm §11.5 auto-dispatch from a **resolved** settings value (#303 S1). The caller owns the
+    /// run-shape fields the harness cannot infer (`headless`, `plan_mode`) and the environment
+    /// switch; this method only arms the judge when the mode can consult one.
+    ///
+    /// The judge is the live transport ([`jack_dynmem::live_judge_transport`]) — fail-open, so a
+    /// build without `live-transport`, or with no provisioned judge, answers `None` and the
+    /// directive stays armed rather than silently disabling the feature (spec :424).
+    #[must_use]
+    pub fn with_auto_dispatch(mut self, settings: DispatchSettings) -> Self {
+        if settings.mode != dispatch::DispatchMode::Off {
+            let transport = jack_dynmem::live_judge_transport_with_model(
+                jack_dynmem::judge_config(),
+                jack_dynmem::JudgeProvision::from_env(),
+                Some(self.config.model.as_str()),
+            );
+            self.dispatch_judge = Some(Arc::from(transport));
+        }
+        self.config.dispatch = settings;
+        self
+    }
+
+    /// Share the **task registry** with the `Agent`-tool runner (#303 S1), so a spawn registered
+    /// by the runner is visible here (the worker cap) and to a test (the acceptance).
+    #[must_use]
+    pub fn with_task_registry(mut self, tasks: Arc<TaskRegistry>) -> Self {
+        self.tasks = tasks;
+        self
+    }
+
+    /// The children dispatched by this agent's `Agent`-tool runner.
+    #[must_use]
+    pub fn tasks(&self) -> &Arc<TaskRegistry> {
+        &self.tasks
     }
 
     /// Arm the **dynmem fold** (#220, slice 2) with a recall source.
@@ -1015,6 +1091,9 @@ impl Agent {
         // #253: a resumed lead must learn its in-process teammates ended with the restart — folded
         // once, before the first turn, from the **restored** history alone (see `fold_teams_ended`).
         self.fold_teams_ended(&mut messages);
+        // §11.5 (#303 S1): decide once per user turn whether this request is handed off, and
+        // set-or-clear the directive so a previous turn's never leaks forward.
+        self.begin_dispatch(&messages, observer);
         let mut turns = 0u32;
         // #252: the peek keys already surfaced THIS run — uuid-else-text, so a prompt with no id
         // still surfaces, and the same prompt never double-surfaces across the run's tool rounds.
@@ -1115,7 +1194,9 @@ impl Agent {
                     if let Some(obs) = observer {
                         obs.tool_call(&id, &name, &input);
                     }
-                    let out = self.runner.run(&id, &name, &input).await;
+                    // §11.5 (#303 S1): while the directive is armed, the gate refuses tools that
+                    // do the work here (reads included). A hand-off stands it down.
+                    let out = self.run_tool_guarded(&id, &name, &input, observer).await;
                     // One transcript. `content` is what the model receives (a block array for an
                     // image, else the string); `tool_use_result` is the transcript-only payload (a
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
@@ -1175,6 +1256,105 @@ impl Agent {
         }
     }
 
+    /// §11.5 (#303 S1): classify this user turn and arm or clear the auto-dispatch directive.
+    ///
+    /// Called once per `run_with` (one user prompt), before the first model call. Every hard skip
+    /// (disabled, worker loop, headless, plan mode, machine-delivered) is decided before any judge
+    /// call; the decision and the judge score are logged on the trace line and reported to the
+    /// observer. Fail-open throughout: an unreachable judge leaves the directive armed.
+    fn begin_dispatch(&self, messages: &[Message], observer: Option<&dyn TurnObserver>) {
+        self.dispatch_state.reset();
+        let Some((text, machine_delivered)) = turn_request_text(messages) else {
+            return;
+        };
+        let settings = &self.config.dispatch;
+        let turn = DispatchTurn {
+            text: &text,
+            machine_delivered,
+            is_worker: self.config.agent_id.is_some(),
+            workers: self.tasks.running(),
+        };
+        let decision = dispatch::decide(settings, &turn, self.dispatch_judge.as_deref());
+        if decision.dispatch {
+            let directive = dispatch::directive(settings, &decision);
+            self.dispatch_state
+                .arm(decision.mode.as_str(), decision.score, directive);
+        }
+        jack_provider::debug::log(&format!(
+            "auto-dispatch mode={} armed={} gate={} judge={} reason={}",
+            decision.mode.as_str(),
+            decision.dispatch,
+            settings.gate,
+            decision
+                .score
+                .map_or_else(|| "-".to_string(), |score| format!("{score:.2}")),
+            decision.reason.as_str(),
+        ));
+        if let Some(obs) = observer {
+            obs.dispatch_decision(
+                decision.mode.as_str(),
+                decision.dispatch,
+                decision.score,
+                decision.reason.as_str(),
+            );
+        }
+    }
+
+    /// Run one tool call under the §11.5 enforcement gate.
+    ///
+    /// While the directive is armed and no hand-off has happened, the gate refuses a
+    /// doing-it-here tool (reads and searches included) and counts the refusal. After
+    /// [`dispatch::MAX_REFUSALS`] the gate **fails open**: the next call executes, the directive
+    /// is cleared, and the observer gets a plain-language notice. A successful hand-off stands the
+    /// directive down permanently for this turn.
+    async fn run_tool_guarded(
+        &self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        observer: Option<&dyn TurnObserver>,
+    ) -> ToolOutput {
+        if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name)
+            .is_some()
+        {
+            let count = self.dispatch_state.note_refusal();
+            if count >= dispatch::MAX_REFUSALS {
+                self.dispatch_state.fail_open();
+                let notice = dispatch::fail_open_notice();
+                jack_provider::debug::log(&format!("auto-dispatch: {notice}"));
+                if let Some(obs) = observer {
+                    obs.notice(&notice);
+                }
+            }
+            return ToolOutput {
+                content: dispatch::refusal_reason(count),
+                blocks: None,
+                transcript: None,
+                is_error: true,
+            };
+        }
+        let out = self.runner.run(id, name, input).await;
+        if dispatch::is_handoff_tool(name) && !out.is_error {
+            self.dispatch_state.stand_down();
+        }
+        out
+    }
+
+    /// The `system` block for the next model call: the configured prompt plus this turn's armed
+    /// directive, if any. Pure over `(&self, turn state)`, so a per-turn rebuild cannot diverge
+    /// from what was armed at turn start.
+    fn system_for_request(&self) -> Option<String> {
+        match (
+            self.config.system.as_deref(),
+            self.dispatch_state.directive(),
+        ) {
+            (None, None) => None,
+            (Some(base), None) => Some(base.to_string()),
+            (None, Some(directive)) => Some(directive),
+            (Some(base), Some(directive)) => Some(format!("{base}\n\n{directive}")),
+        }
+    }
+
     /// Stream one turn: build the request for the contexed messages and assemble the frames.
     ///
     /// `model` is the model id for THIS call — normally `self.config.model`, but the
@@ -1194,7 +1374,9 @@ impl Agent {
         self.record_transcript(messages);
         let request = Request {
             model: model.to_string(),
-            system: self.config.system.clone(),
+            // §11.5 (#303 S1): the armed auto-dispatch directive rides on the system prompt, so
+            // it is present on EVERY model call of the turn until a hand-off stands it down.
+            system: self.system_for_request(),
             // #220 request-assembly seam: the fold shapes the REQUEST only. `messages` (the live
             // transcript) is untouched, so the cue — and the session — survive the fold.
             messages: self.request_messages(messages),
@@ -2148,6 +2330,30 @@ fn recalled_items(attachment: &Message) -> usize {
 }
 
 /// Extract `(id, name, input)` for every tool call in the turn, in order.
+/// §11.5: the user-facing text this turn was driven by, and whether a machine delivered it.
+///
+/// The last **user** message is the request — on a fresh prompt it is the user's own turn; on a
+/// resumed run it is the restored prompt; a folded teammate report is appended as a user message
+/// with `is_meta`, and every machine frame keeps its envelope at the start. A turn with no text
+/// (a restored history ending on a tool result) yields `None`: nothing to classify.
+fn turn_request_text(messages: &[Message]) -> Option<(String, bool)> {
+    let last = messages.iter().rev().find(|m| m.role == Role::User)?;
+    let text = last
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        return None;
+    }
+    let machine_delivered = last.is_meta || dispatch::is_machine_delivered(&text);
+    Some((text, machine_delivered))
+}
+
 fn tool_calls(blocks: &[ContentBlock]) -> Vec<(String, String, Value)> {
     blocks
         .iter()
@@ -2183,6 +2389,14 @@ mod tests {
             description: "Read a file".into(),
             input_schema: serde_json::json!({ "type": "object" }),
         }
+    }
+
+    /// The model-facing text of a tool result. A result's content is a JSON string or an array of
+    /// content blocks (#94); the dispatch tests only assert on the plain-string form.
+    fn result_text(content: &Value) -> &str {
+        content
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a plain-text tool result, got {content}"))
     }
 
     /// Records the observer callbacks in arrival order, for the #T-24 stream tests.
@@ -2510,6 +2724,252 @@ mod tests {
             ContentBlock::Text { text } => assert_eq!(text, "It has one line."),
             other => panic!("expected text, got {other:?}"),
         }
+    }
+
+    /// #303 S1 acceptance: a scripted provider's FIRST action is a Read. The armed gate refuses
+    /// it with the harness's own reason (naming the way out), and the following delegation call
+    /// stands the directive down — the gate is a counter, not a wall.
+    #[tokio::test]
+    async fn the_gate_refuses_a_first_read_and_a_handoff_stands_it_down() {
+        fn call(id: &str, name: &str, args: &str) -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: id.into(),
+                    name: Some(name.into()),
+                    arguments_json: args.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(call("c1", "Read", r#"{"file_path":"a.rs"}"#))
+                .with_script(call(
+                    "c2",
+                    "Agent",
+                    r#"{"description":"fix","prompt":"fix it"}"#,
+                ))
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "handed off".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let settings = DispatchSettings {
+            gate: true,
+            ..DispatchSettings::default()
+        };
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: settings,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool(), crate::agents::agent_tool_definition()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        let result = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "fix the failing pty test and report how you verified it".into(),
+                }],
+                is_meta: false,
+            }])
+            .await
+            .expect("stub turn runs");
+
+        // The Read never ran: the harness's refusal is the result the model receives.
+        match &result.messages[2].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(is_error, "the first Read must be refused: {content}");
+                assert!(
+                    result_text(content).contains("auto-dispatch is armed"),
+                    "{content}"
+                );
+                assert!(
+                    result_text(content).contains("refused (1 of 3)"),
+                    "{content}"
+                );
+                assert!(
+                    result_text(content).contains("Delegate now with the Agent tool"),
+                    "the refusal names the way out: {content}"
+                );
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        // The hand-off executed, and it stood the directive down.
+        match &result.messages[4].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error, "the hand-off is never refused");
+                assert_eq!(content, "line 1");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+        assert!(agent.dispatch_state.handed_off());
+
+        let requests = provider.requests();
+        let system = |index: usize| {
+            requests[index]
+                .system
+                .as_deref()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(
+            system(0).contains("# Auto-dispatch armed"),
+            "the directive rides on the first request"
+        );
+        assert!(
+            system(1).contains("# Auto-dispatch armed"),
+            "a refusal does not disarm the turn"
+        );
+        assert!(
+            !system(2).contains("# Auto-dispatch armed"),
+            "the hand-off cleared the directive for the rest of the turn"
+        );
+        witness("WITNESS #303-S1 first_action=Read refused=true reason=auto-dispatch count=1/3");
+        witness("WITNESS #303-S1 handoff=Agent executed=true stood_down=true");
+    }
+
+    /// Records the harness's plain-language notices.
+    struct NoticeObserver(std::sync::Mutex<Vec<String>>);
+
+    impl TurnObserver for NoticeObserver {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn notice(&self, text: &str) {
+            self.0.lock().unwrap().push(text.to_string());
+        }
+    }
+
+    /// #303 S1: three refusals exhaust the counter; the fourth call executes and the user is told
+    /// in plain language that dispatch stood down. A gate that silently swallowed the turn would
+    /// be the wall the spec refuses.
+    #[tokio::test]
+    async fn the_gate_fails_open_after_three_refusals_and_says_so() {
+        fn read(id: &str) -> Vec<Event> {
+            vec![
+                Event::ToolCallDelta {
+                    id: id.into(),
+                    name: Some("Read".into()),
+                    arguments_json: r#"{"file_path":"a.rs"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]
+        }
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(read("c1"))
+                .with_script(read("c2"))
+                .with_script(read("c3"))
+                .with_script(read("c4"))
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "worked locally".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    gate: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning("line 1")),
+        );
+        let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
+        let result = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "fix the failing pty test and report how you verified it".into(),
+                    }],
+                    is_meta: false,
+                }],
+                Some(&observer),
+            )
+            .await
+            .expect("stub turn runs");
+
+        for (round, index) in [2usize, 4, 6].into_iter().enumerate() {
+            match &result.messages[index].content[0] {
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => {
+                    assert!(is_error, "round {round} is refused");
+                    assert!(
+                        result_text(content).contains(&format!("refused ({} of 3)", round + 1)),
+                        "{content}"
+                    );
+                }
+                other => panic!("expected tool result, got {other:?}"),
+            }
+        }
+        // The fourth call runs: the gate failed open rather than walling the turn.
+        match &result.messages[8].content[0] {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(
+                    !is_error,
+                    "the fourth call executes after the counter is spent"
+                );
+                assert_eq!(content, "line 1");
+            }
+            other => panic!("expected tool result, got {other:?}"),
+        }
+
+        let notices = observer.0.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1, "exactly one stand-down notice");
+        let notice = &notices[0];
+        assert!(notice.contains("refused 3 local tool calls"), "{notice}");
+        assert!(notice.contains("standing down"), "{notice}");
+
+        let requests = provider.requests();
+        let system = |index: usize| {
+            requests[index]
+                .system
+                .as_deref()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(
+            system(2).contains("# Auto-dispatch armed"),
+            "armed through refusal 3"
+        );
+        assert!(
+            !system(3).contains("# Auto-dispatch armed"),
+            "the fail-open cleared the directive"
+        );
+        witness("WITNESS #303-S1 fail_open=true refusals=3 fourth_call=executed notice=1");
     }
 
     #[tokio::test]

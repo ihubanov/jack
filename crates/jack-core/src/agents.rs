@@ -1082,6 +1082,8 @@ pub struct BackgroundJob {
     pub hooks: Option<SubagentHookSeam>,
     /// The child's `agent_type`, carried for the same reason: `SubagentStop` names it.
     pub agent_type: String,
+    /// #303 S1: the lead's spawn record, carried so the join closes the entry the dispatch opened.
+    pub tasks: Option<Arc<crate::tasks::TaskRegistry>>,
 }
 
 /// The real [`SubagentSpawner`]: build a child agent and run it to completion.
@@ -1097,6 +1099,9 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     /// The lifecycle-hook seam (#174 / umbrella #256). `None` fires nothing — the honest state
     /// for a runner built without session context (tests, embedders).
     hooks: Option<SubagentHookSeam>,
+    /// #303 S1: the lead's shared spawn record. `None` records nothing (a runner built without a
+    /// lead — tests, embedders); the worker cap reads the running count from here.
+    tasks: Option<Arc<crate::tasks::TaskRegistry>>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -1109,7 +1114,16 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             channel: None,
             report_fold: ReportFold::default(),
             hooks: None,
+            tasks: None,
         }
+    }
+
+    /// Share the lead's task registry (#303 S1): every spawn is recorded here, and the lead reads
+    /// its running count as the worker-cap input.
+    #[must_use]
+    pub fn with_task_registry(mut self, tasks: Arc<crate::tasks::TaskRegistry>) -> Self {
+        self.tasks = Some(tasks);
+        self
     }
 
     /// Arm the lifecycle-hook seam: fire `SubagentStart` before the child runs and `SubagentStop`
@@ -1156,6 +1170,8 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         if let Some(hooks) = &self.hooks {
             hooks.start(&agent_id, agent_type);
         }
+        // #303 S1: a directive string is not evidence a child exists — this registration is.
+        self.register_task(&agent_id, &spec, agent_type, false);
         let child = self.factory.build(&spec);
         // The child's own context: a single user message carrying the task prompt, no
         // parent history.
@@ -1180,25 +1196,54 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             );
         }
         match run {
-            Ok(result) => ToolOutput {
-                // Folded, not forwarded: the lead receives a bounded summary of the child's report,
-                // never its output at original length (#180 lead-voice ruling, `ReportFold`).
-                content: self.report_fold.fold(&final_report(&result.messages)),
-                blocks: None,
-                transcript: None,
-                is_error: false,
-            },
-            Err(err) => ToolOutput {
-                content: subagent_error(&err),
-                blocks: None,
-                transcript: None,
-                is_error: true,
-            },
+            Ok(result) => {
+                self.finish_task(&agent_id, crate::tasks::TaskStatus::Completed);
+                ToolOutput {
+                    // Folded, not forwarded: the lead receives a bounded summary of the child's
+                    // report, never its output at original length (#180 lead-voice ruling,
+                    // `ReportFold`).
+                    content: self.report_fold.fold(&final_report(&result.messages)),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                }
+            }
+            Err(err) => {
+                self.finish_task(&agent_id, crate::tasks::TaskStatus::Failed);
+                ToolOutput {
+                    content: subagent_error(&err),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                }
+            }
         }
     }
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
+    /// #303 S1: record a spawn in the lead's registry (a no-op when no registry is shared). The
+    /// **brief** is recorded verbatim — an empty brief is a defect the acceptance asserts on.
+    fn register_task(&self, id: &str, spec: &SubagentSpec, agent_type: &str, background: bool) {
+        if let Some(tasks) = &self.tasks {
+            tasks.register(crate::tasks::TaskEntry {
+                id: id.to_string(),
+                brief: spec.prompt.clone(),
+                description: Some(spec.description.clone()),
+                agent_type: Some(agent_type.to_string()),
+                background,
+                status: crate::tasks::TaskStatus::Running,
+            });
+        }
+    }
+
+    /// #303 S1: move a registered child to its terminal state.
+    fn finish_task(&self, id: &str, status: crate::tasks::TaskStatus) {
+        if let Some(tasks) = &self.tasks {
+            tasks.finish(id, status);
+        }
+    }
+
     /// Dispatch a `run_in_background` child and return its handle at once. The child is built here
     /// (so the factory applies the allowlist) but **run by the dispatcher**, not on this turn.
     fn spawn_background(&self, spec: SubagentSpec) -> ToolOutput {
@@ -1218,9 +1263,13 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
         let handle = SpawnHandle::new(uuid::Uuid::new_v4().to_string(), spec.description.clone());
         // The spawn identity `SubagentStart` and the eventual `SubagentStop` share
         // (observed, `hooks/subagent-start.json`).
+        let agent_type = agent_type_of(&spec);
         if let Some(hooks) = &self.hooks {
-            hooks.start(&handle.id, agent_type_of(&spec));
+            hooks.start(&handle.id, agent_type);
         }
+        // #303 S1: a background child is RUNNING until the dispatcher's completion reports it; the
+        // registry entry is carried on the job so the join can close it.
+        self.register_task(&handle.id, &spec, agent_type, true);
         let child = self.factory.build(&spec);
         dispatcher.dispatch(BackgroundJob {
             handle: handle.clone(),
@@ -1228,7 +1277,8 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             prompt: spec.prompt.clone(),
             channel: channel.clone(),
             hooks: self.hooks.clone(),
-            agent_type: agent_type_of(&spec).to_owned(),
+            agent_type: agent_type.to_owned(),
+            tasks: self.tasks.clone(),
         });
         ToolOutput {
             content: format!(
@@ -1676,6 +1726,45 @@ mod tests {
             }
             other => panic!("expected tool result, got {other:?}"),
         }
+    }
+
+    /// #303 S1: a spawn is recorded in the lead's registry with the brief it received, and the
+    /// entry is terminal by the time the sync spawn returns — the harness's own record that a
+    /// child existed, not the directive string.
+    #[tokio::test]
+    async fn a_spawn_is_recorded_in_the_lead_task_registry() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("done")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock().unwrap().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let tasks = crate::TaskRegistry::shared();
+        let runner =
+            AgentToolRunner::only(SubagentRunner::new(factory).with_task_registry(tasks.clone()));
+
+        runner
+            .run(
+                "call-1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "probe",
+                    "prompt": "do the thing and report how you verified it",
+                }),
+            )
+            .await;
+
+        let recorded = tasks.snapshot();
+        assert_eq!(recorded.len(), 1, "one spawn, one entry");
+        assert_eq!(
+            recorded[0].brief,
+            "do the thing and report how you verified it"
+        );
+        assert_eq!(recorded[0].description.as_deref(), Some("probe"));
+        assert_eq!(recorded[0].status, crate::TaskStatus::Completed);
+        assert_eq!(tasks.running(), 0);
     }
 
     /// A scripted turn that spawns a **background** subagent.

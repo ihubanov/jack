@@ -33,12 +33,17 @@ pub mod agents;
 // The dynmem fold's live wiring (#220 slice 2): the request-side recall source the CLI arms the
 // agent with. The fold policy itself lives in `jack-dynmem`.
 pub mod dynmem;
+// §11.5 auto-dispatch (#303 S1): the turn-start decision, the armed directive, and the optional
+// enforcement gate. Harness-side only — the model writes every brief.
+pub mod dispatch;
 // The lifecycle-hook firing seam (#174 / umbrella #256): the call path from the agents runtime
 // into `jack-hooks`, which had no caller outside its own tests.
 pub mod hooks;
 pub mod prompt;
 pub mod session;
 mod stop;
+// The child task registry (#303 S1): a spawned child is evidence a directive string is not.
+pub mod tasks;
 pub mod team;
 pub mod testing;
 
@@ -56,7 +61,12 @@ pub use agents::{
     STATUSLINE_SETUP_SUBAGENT_PROMPT, STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES,
     VERIFICATION_SUBAGENT_PROMPT, VERIFICATION_WHEN_TO_USE,
 };
+pub use dispatch::{
+    decide, directive, DispatchDecision, DispatchMode, DispatchReason, DispatchSettings,
+    DispatchState, DispatchTurn,
+};
 pub use stop::{StopCondition, TurnOutcome};
+pub use tasks::{TaskEntry, TaskRegistry, TaskStatus};
 pub use team::{
     send_message_tool_definition, Address, Clock, FixedClock, SendMessageRunner, SystemClock,
     TeamInbox, TeamMessage, TeammateBus, UdsTransport, DEFAULT_SENDER, DEFAULT_TEAM,

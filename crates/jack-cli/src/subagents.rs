@@ -113,6 +113,18 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             if let Some(hooks) = &job.hooks {
                 hooks.stop(&job.handle.id, &job.agent_type, None, &report);
             }
+            // #303 S1: close the registry entry the dispatch opened — a background child that
+            // never joins would hold the worker cap down forever.
+            if let Some(tasks) = &job.tasks {
+                tasks.finish(
+                    &job.handle.id,
+                    if is_error {
+                        jack_core::TaskStatus::Failed
+                    } else {
+                        jack_core::TaskStatus::Completed
+                    },
+                );
+            }
             job.channel.notify(CompletionNotification {
                 handle: job.handle,
                 report,
@@ -243,6 +255,9 @@ pub fn agent_tool_runner(
     // always arms it, because a seam that is never constructed is the same dead code this issue
     // exists to remove.
     hooks: Option<jack_core::hooks::SubagentHookSeam>,
+    // #303 S1: the lead's spawn record — the same `Arc` the lead agent holds, so a spawn is
+    // visible to the worker-cap rule.
+    tasks: Arc<jack_core::TaskRegistry>,
     inner: Box<dyn ToolRunner>,
 ) -> Box<dyn ToolRunner> {
     let factory = ChildFactory {
@@ -255,7 +270,9 @@ pub fn agent_tool_runner(
         facts,
     };
     let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
-    let mut spawner = SubagentRunner::new(factory).with_background(Arc::new(dispatcher), channel);
+    let mut spawner = SubagentRunner::new(factory)
+        .with_background(Arc::new(dispatcher), channel)
+        .with_task_registry(tasks);
     if let Some(hooks) = hooks {
         spawner = spawner.with_hooks(hooks);
     }
@@ -478,6 +495,7 @@ mod tests {
             channel: channel.clone(),
             hooks: Some(seam),
             agent_type: "general-purpose".into(),
+            tasks: None,
         });
 
         // The join is asynchronous. The dispatcher fires `SubagentStop` and *then* deposits the
