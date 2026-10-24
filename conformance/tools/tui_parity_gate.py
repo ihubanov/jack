@@ -630,6 +630,50 @@ def _raw_step_file(dir_path, label):
     return os.path.join(dir_path, _step_stem(label) + _RAW_SUFFIX)
 
 
+# --- the U6 tool-block layout rule (#295) ------------------------------------------------------
+# A long tool result must FOLD under its call: a `  ⎿` lead-in that carries the first payload row,
+# its continuation indented, and a `… +N chars` marker when the result is cut. The two shapes the
+# self-test feeds this rule are not invented — they are the measured pre-fold and post-fold grids:
+#   pre-fold  (p6283 job 87311 @ ed8dee46): `  ⎿` alone, payload flush at column 0, untruncated
+#   post-fold (p6281 job 87252 @ d287cd8f): `  ⎿  {…`, continuation indented, `… +825 chars`
+# It runs on the RAW sidecar: `normalise()` drops the lead-in and the continuation, so a
+# normalised file cannot witness this layout at all.
+_RAW_LEAD = "  ⎿"
+_TRUNC_RE = re.compile(r"… \+\d+ chars?\s*$")
+
+
+def check_tool_block(raw_rows, tool="Read", require_truncation=True):
+    """Judge the RAW grid layout of one tool-call block. Returns `(ok, reason)`.
+
+    The block runs from the call row to the first blank row. Inside it the fold is asserted
+    three ways, each of which the pre-fold renderer failed: the lead-in carries payload, every
+    continuation row is indented, and a long result ends in a truncation marker.
+    """
+    calls = [i for i, r in enumerate(raw_rows) if "●" in r and tool in r]
+    if not calls:
+        return False, f"no tool-call row (● {tool}) in the RAW grid"
+    leads = [i for i, r in enumerate(raw_rows) if i > calls[0] and "⎿" in r]
+    if not leads:
+        return False, "no result lead-in (⎿) row beneath the tool call"
+    i = leads[0]
+    row = raw_rows[i]
+    if not row.startswith(_RAW_LEAD):
+        return False, "the ⎿ lead-in does not start at the two-space indent: " + repr(row[:16])
+    if not row[len(_RAW_LEAD):].strip():
+        return False, "the ⎿ lead-in row carries no payload (the result must start on it)"
+    block = []
+    for r in raw_rows[i:]:
+        if not r.strip():
+            break
+        block.append(r)
+    for r in block[1:]:
+        if not r.startswith("  "):
+            return False, "a continuation row is not indented: " + repr(r[:24])
+    if require_truncation and not any(_TRUNC_RE.search(r) for r in block):
+        return False, "no truncation marker (… +N chars): a long result was not truncated"
+    return True, ""
+
+
 def refuse(message):
     """Stop with status 2 — the INCOMPARABLE / vacuous-comparison exit.
 
@@ -1219,6 +1263,53 @@ def self_test():
             ok("the raw sidecar keeps the call row the normalised grid erased")
         else:
             bad(f"the raw sidecar must keep the call row verbatim: {call_raw!r}")
+        # The U6 block SHAPE. Both grids are copied from real CI traces, so the accept arm and the
+        # REJECT arm are measured, not imagined; a rule nobody watches reject is the
+        # printed-shape-with-a-green-job failure again.
+        folded_rows = [
+            "● Read(/tmp/tui-parity-fixture/long-tool-result.json)",
+            '  ⎿  {"matches":["crates/jack-tui/src/tool_render.rs:1:0",',
+            '     0","crates/jack-tui/src/tool_render.rs:3:0" … +825 chars',
+            "",
+            " jack ▸ PARITYOK",
+        ]
+        flush_rows = [
+            "● Read(/tmp/tui-parity-fixture/long-tool-result.json)",
+            "  ⎿",
+            '{"matches":["crates/jack-tui/src/tool_render.rs:1:0",',
+            '0","crates/jack-tui/src/tool_render.rs:3:0"',
+            "",
+            " jack ▸ PARITYOK",
+        ]
+        good_ok, why_good = check_tool_block(folded_rows)
+        if good_ok:
+            ok("the tool-block rule ACCEPTS the measured post-fold grid")
+        else:
+            bad(f"the post-fold grid must pass the tool-block rule: {why_good}")
+        bad_ok, why_bad = check_tool_block(flush_rows)
+        if not bad_ok:
+            ok(f"the tool-block rule REJECTS the measured pre-fold grid ({why_bad})")
+        else:
+            bad("the pre-fold flush-left grid must be rejected — the rule is blind")
+        # Each defect ALONE must fire, so one collapsed check cannot hide another.
+        if not check_tool_block([folded_rows[0], "  ⎿", folded_rows[2], ""])[0]:
+            ok("a ⎿ lead-in carrying no payload is rejected on its own")
+        else:
+            bad("a glyph-only lead-in must be rejected on its own")
+        if not check_tool_block([folded_rows[0], folded_rows[1],
+                                 '0","x" … +825 chars', ""])[0]:
+            ok("a continuation row at column 0 is rejected on its own")
+        else:
+            bad("a flush-left continuation must be rejected on its own")
+        if not check_tool_block([folded_rows[0], folded_rows[1], '     "x"', ""])[0]:
+            ok("a long result with no … +N chars marker is rejected on its own")
+        else:
+            bad("a missing truncation marker must be rejected on its own")
+        nl = normalise("\n".join(folded_rows))
+        if not any("⎿" in r or "+825 chars" in r for r in nl):
+            ok("normalise drops the fold markers (the shape rule must read the raw grid)")
+        else:
+            bad(f"normalise must not carry the fold markers: {nl}")
         # A sidecar is capture evidence, never a baseline: --diff must ignore it on EITHER side, and
         # must not require it (an older capture, recorded before the sidecar existed, still diffs).
         os.remove(_raw_step_file(after_dir, "type hello world"))
