@@ -1965,9 +1965,18 @@ impl Agent {
             // mostly filtered by `prefix_ids`. A tool-batch cue normalises differently and still
             // triggers its own recall; below budget this branch is not reached, so the first
             // request there keeps its `None` key and the decisions tier still fires.
+            //
+            // **Only when absent.** The fold's cue (`resolve_cue`: the last user text) differs from
+            // a mid-turn cue (the tool batch's tail) by construction, so an unconditional write
+            // would clobber a key an earlier recall already established and the next request of
+            // that same batch would re-query the store — the duplicate the fold-side seed exists
+            // to prevent. A key that is already set also means the memo still corresponds to it,
+            // so leaving it alone keeps the memo and the key consistent.
             {
                 let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
-                st.last_cue = Some(normalise_cue(cue));
+                if st.last_cue.is_none() {
+                    st.last_cue = Some(normalise_cue(cue));
+                }
             }
             // #221: the active-thread tier injects the user's pinned objectives FIRST, ahead of
             // recall, so the attachment anchors the live ask. With no tier armed `merged` is exactly
@@ -6375,6 +6384,17 @@ mod tests {
         }
     }
 
+    /// The message's first block when it is text — `None` for a raw transcript row such as a
+    /// `ToolResult`. Below the fold budget the transcript is passed through unchanged, so an
+    /// injection scan over `request_messages` output must skip those rows rather than assert on
+    /// them; [`s4_attachment_text`] is for a message known to be an attachment.
+    fn s4_text(message: &Message) -> Option<String> {
+        match message.content.first()? {
+            ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        }
+    }
+
     /// #303 S4 acceptance item 1: a tool batch fires **exactly one** associative recall (≤4 items),
     /// and the memo is positioned after the tool results on the next request in the same turn.
     #[tokio::test]
@@ -6568,14 +6588,10 @@ mod tests {
             !first
                 .iter()
                 .skip(1)
-                .map(s4_attachment_text)
+                .filter_map(s4_text)
                 .any(|text| text.contains("<memory>") && text.contains("objective ALPHA")),
             "a pin whose user turn is verbatim in the transcript must not be re-injected: {:?}",
-            first
-                .iter()
-                .skip(1)
-                .map(s4_attachment_text)
-                .collect::<Vec<_>>()
+            first.iter().skip(1).filter_map(s4_text).collect::<Vec<_>>()
         );
 
         // A later request INSIDE THE SAME TURN: a tool result about a new file.
@@ -6604,13 +6620,26 @@ mod tests {
                 .any(|m| message_text(m).contains("objective ALPHA")),
             "the objective is still visible — verbatim in the transcript"
         );
+        // Scan text attachments only: index 1 of `second` is the raw `ToolResult` the transcript
+        // carries below the budget, not an attachment. The positional requirement is kept
+        // explicitly — the memo must sit AFTER that tool result, never before it (an attachment
+        // ahead of the tool results would invalidate the cached prefix).
+        let tool_result_at = second
+            .iter()
+            .position(|m| {
+                m.content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            })
+            .expect("the tool result is still in the request");
+        let memo_at = second
+            .iter()
+            .position(|m| s4_text(m).is_some_and(|text| text.contains("<mid-turn-recall>")))
+            .expect("a new tool-result subject re-runs recall as a delta");
         assert!(
-            second
-                .iter()
-                .skip(1)
-                .map(s4_attachment_text)
-                .any(|text| text.contains("<mid-turn-recall>")),
-            "a new tool-result subject re-runs recall as a delta"
+            memo_at > tool_result_at,
+            "the memo must ride AFTER the tool result (memo at {memo_at}, tool result at \
+             {tool_result_at})"
         );
 
         // The `--debug` witness: the delta is named in the debug file, not just in-process.
