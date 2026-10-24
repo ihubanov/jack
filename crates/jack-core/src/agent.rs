@@ -59,8 +59,10 @@ pub struct AgentConfig {
     /// Optional system prompt. Defaults to [`JACK_SYSTEM_PROMPT`] so every turn carries Jack's
     /// identity; set to `None` to send no system block, or `Some(..)` to override.
     pub system: Option<String>,
-    /// Hard cap on turns (model round-trips) before the loop stops.
-    pub max_turns: u32,
+    /// Optional cap on turns (model round-trips) before the loop stops. `None` (the default) means
+    /// **no cap**: the loop ends when the model answers without a tool call (or on interrupt / a
+    /// stop-gate). `Some(n)` is the opt-in `--max-turns n` safety cap for `-p` runs.
+    pub max_turns: Option<u32>,
     /// Output token cap passed to the provider.
     pub max_tokens: u32,
     /// Whether the caller wants the streaming path. The loop may still fall back to
@@ -106,7 +108,7 @@ impl Default for AgentConfig {
         Self {
             model: String::new(),
             system: Some(JACK_SYSTEM_PROMPT.to_string()),
-            max_turns: 16,
+            max_turns: None,
             max_tokens: 4096,
             stream: true,
             effort: None,
@@ -1023,7 +1025,7 @@ impl Agent {
         let mut pending_report: Option<String> = None;
 
         loop {
-            if turns >= self.config.max_turns {
+            if self.config.max_turns.is_some_and(|max| turns >= max) {
                 return Ok(RunResult {
                     messages,
                     outcome: TurnOutcome::MaxTurns,

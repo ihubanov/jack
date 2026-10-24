@@ -549,7 +549,7 @@ pub async fn run_interactive(
     ui.set_cwd(cwd.clone());
     let mut agent_config = AgentConfig {
         model,
-        max_turns: 8,
+        max_turns: None,
         ..Default::default()
     };
     // #167: the resolved `--effort` level (default `high`) rides to the provider as
