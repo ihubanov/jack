@@ -4977,7 +4977,7 @@ fn accept_306_report_is_relayed_with_no_user_input() {
     submit(&sess, "find the parser bug and report back to me");
 
     // Nothing else is typed after this point — that is the row's whole point.
-    let relayed = sess.wait_for(30, |s| s.grid_text().contains(RESULT_A));
+    let relayed = sess.wait_until(|s| s.grid_text().contains(RESULT_A));
     let leads = log.lock().unwrap().lead_count();
     assert!(
         relayed,
@@ -5027,7 +5027,7 @@ fn accept_306_report_arriving_while_user_types_is_not_lost() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "find the parser bug and report back to me");
     assert!(
-        sess.wait_for(30, |_| log.lock().unwrap().lead_count() >= 2),
+        sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2),
         "the dispatch turn never ended"
     );
 
@@ -5042,7 +5042,7 @@ fn accept_306_report_arriving_while_user_types_is_not_lost() {
     );
     sess.send(b"\r");
 
-    let seen = sess.wait_for(30, |s| {
+    let seen = sess.wait_until(|s| {
         s.grid_text().contains("Lexer check queued") && s.grid_text().contains(RESULT_A)
     });
     let (leads, second, third) = {
@@ -5116,7 +5116,7 @@ fn accept_306_two_reports_are_relayed_in_one_turn() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser and watch CI, then report back");
 
-    let both = sess.wait_for(30, |s| {
+    let both = sess.wait_until(|s| {
         s.grid_text().contains(RESULT_A) && s.grid_text().contains(RESULT_B)
     });
     assert!(both, "both finished reports were not relayed (#306 S1)");
@@ -5185,7 +5185,7 @@ fn accept_306_report_back_gate_blocks_bookkeeping_only_final_message() {
     );
     submit(&sess, "find the parser bug and report back to me");
 
-    let relayed = sess.wait_for(30, |s| s.grid_text().contains(RESULT_A));
+    let relayed = sess.wait_until(|s| s.grid_text().contains(RESULT_A));
     let (leads, last) = {
         let log = log.lock().unwrap();
         (log.lead_count(), log.lead_body_text(3))
@@ -5250,7 +5250,7 @@ fn accept_306_live_status_lines_show_running_children() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser and watch CI");
 
-    let shown = sess.wait_for(30, |s| {
+    let shown = sess.wait_until(|s| {
         let grid = s.grid_text();
         grid.contains(BRIEF_A) && grid.contains(BRIEF_B) && grid.contains("agent.rs")
     });
@@ -5318,7 +5318,7 @@ fn accept_306_milestone_is_posted_without_a_prompt() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser");
 
-    let posted = sess.wait_for(30, |s| s.grid_text().contains(milestone));
+    let posted = sess.wait_until(|s| s.grid_text().contains(milestone));
     let (leads, carried) = {
         let log = log.lock().unwrap();
         let leads = log.lead_count();
@@ -5381,12 +5381,12 @@ fn accept_306_status_question_is_answered_mid_run() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser and watch CI");
     assert!(
-        sess.wait_for(30, |_| log.lock().unwrap().lead_count() >= 3),
+        sess.wait_until(|_| log.lock().unwrap().lead_count() >= 3),
         "the dispatch turn never ended"
     );
 
     submit(&sess, "status?");
-    let answered = sess.wait_for(30, |s| s.grid_text().contains("Both teammates are running"));
+    let answered = sess.wait_until(|s| s.grid_text().contains("Both teammates are running"));
     let (status_body, served_a, served_b) = {
         let log = log.lock().unwrap();
         (
@@ -5458,7 +5458,7 @@ fn accept_306_stalled_child_is_flagged_not_cancelled() {
     );
     submit(&sess, "survey the parser and watch CI");
 
-    let flagged = sess.wait_for(30, |s| s.grid_text().contains("no activity for"));
+    let flagged = sess.wait_until(|s| s.grid_text().contains("no activity for"));
     let (served_a, served_b) = {
         let log = log.lock().unwrap();
         (log.child_served("child-a"), log.child_served("child-b"))
@@ -5588,7 +5588,7 @@ fn accept_303_thread_tier_objective_switch_and_done() {
         submit(&sess, text);
         let want = index + 1;
         assert!(
-            sess.wait_for(30, |_| thread_lines(&debug).len() >= want),
+            sess.wait_until(|_| thread_lines(&debug).len() >= want),
             "the tier did not judge turn {} ({text:?}); debug:\n{}",
             index + 1,
             std::fs::read_to_string(&debug).unwrap_or_default()
