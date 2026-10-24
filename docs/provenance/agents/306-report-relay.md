@@ -7,10 +7,9 @@ the user is typing, and a burst must fold into **one** autonomous turn (the repo
 pins the dispatcher that produces the report; this fragment pins who *starts the turn* that
 delivers it.
 
-**Jack's own design, not an observation.** No reference execution produced any row below; the
-vLLM/terminal behaviour these rows exercise is Jack's. The four acceptances drive the shipped
-binary under a real pty against a content-routed scripted gateway, and read the child seam
-(`GatewayLog` request bodies) before the rendered grid.
+**Jack's own design, not an observation.** No reference execution produced any row below. The four
+acceptances drive the shipped binary under a real pty against a content-routed scripted gateway,
+and read the child seam (`GatewayLog` request bodies) before the rendered grid.
 
 | Date | Behavior | Established by (observation only) | Spec page | Fixture |
 |---|---|---|---|---|
