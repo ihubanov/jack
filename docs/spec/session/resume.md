@@ -102,7 +102,7 @@ Stripping ANSI before matching resolves the second. Neither is reference behavio
 | messages | 11 | 13 |
 | `system` / `tools` | 30 432 B / 92 tool definitions | **byte-identical** to A6a |
 | team name `probe253d` | **9** in `messages`, **0** in `system`, **0** in `tools` | 9 / 0 / 0 |
-| ended-note tokens (`was ended`, `no longer exists`, `terminated`) | **0** | **0** |
+| ended-note tokens (`was ended`, `no longer exists`, `has ended`, `[teams-ended]`) | **0** | **0** |
 | continuation scaffolding | `Continue from where you left off.` as a second `text` block on the `tool_result` turn (message 4), answered `No response requested.` (message 5) | same block at the same index |
 
 The only body difference between the arms is the exchange A6a itself appended to the transcript
@@ -110,7 +110,9 @@ The only body difference between the arms is the exchange A6a itself appended to
 the team registry therefore changes **nothing** on the wire, and the resume does **not** re-create
 `teams/<name>/config.json`. Every `probe253d` occurrence is replayed transcript content — the original
 prompt, the `TeamCreate` input and its `tool_result`, the `Agent` input and its `Spawned
-successfully.` result — not an injected note.
+successfully.` result — not an injected note. The one `terminated` occurrence in each body is inside
+the **`TeamDelete` tool definition** (`"Reports which teammates were force-terminated."`): tool
+capability text carried by every session, not a note about this team.
 
 **Where this leaves the note.** The `teams-ended` note is now absent on all three channels measured:
 the resumed **transcript** (A1–A4), the **non-interactive** request body (A5), and the **interactive**
