@@ -1441,6 +1441,28 @@ mod tests {
     }
 
     #[test]
+    fn token_overlap_noise_floor_flips_at_two_carriers() {
+        // Pool of exactly two: a token carried by ONE tool is evidence for that tool; a token
+        // carried by BOTH is noise and ranks neither. This pins the `>= 2` boundary — relaxing
+        // it to `>= 1` silently breaks ranking in a real catalogue.
+        let pool = vec![
+            stub("pdf_merge", "Merge PDF files into one document.", &[]),
+            stub("pdf_split", "Split one document into pages.", &[]),
+        ];
+        let solo = TokenOverlap.rank("merge", &pool).unwrap();
+        assert_eq!(
+            solo.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            vec![0],
+            "a token carried by one of two tools still ranks that tool: {solo:?}"
+        );
+        let shared = TokenOverlap.rank("document", &pool).unwrap();
+        assert!(
+            shared.is_empty(),
+            "a token carried by both tools is noise and ranks neither: {shared:?}"
+        );
+    }
+
+    #[test]
     fn token_overlap_skips_a_token_shared_by_the_whole_pool() {
         let shared: Vec<DeferredTool> = (0..5)
             .map(|i| stub(&format!("mcp_tool_{i}"), "mcp server tool", &[]))

@@ -261,6 +261,11 @@ mod tests {
         }
     }
 
+    /// The catalogue under test. Exactly ONE pooled tool (`pdf_merge`) is deliberate: every
+    /// assertion names "the loaded tool", so the singleton keeps the witness unambiguous. It is
+    /// also the degenerate shape the scorer must handle — the token-noise floor only applies to
+    /// a token two or more tools carry (`token_overlap_noise_floor_flips_at_two_carriers` pins
+    /// the boundary in `jack-tools`), so the pool size here is not read as the production shape.
     fn defs() -> Vec<ToolDefinition> {
         let def = |name: &str, description: &str| ToolDefinition {
             name: name.to_string(),
