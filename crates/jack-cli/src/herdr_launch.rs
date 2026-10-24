@@ -151,13 +151,21 @@ fn launch(
         Ok(Outcome::Reported) => {}
         Ok(Outcome::PaneGone) => return Err(Failure::PaneGone),
         Err(e) => {
-            // #299: keep the typed cause. `HerdrError::Herdr` means herdr RAN and failed;
-            // `HerdrError::Spawn` means it never started (missing binary, `ETXTBSY`). Both rendered
-            // as `Advertise` before, so a post-mortem could not tell the classes apart.
-            let msg = e.to_string();
-            return Err(match e {
-                HerdrError::Spawn(_) => Failure::Spawn(msg),
-                _ => Failure::Advertise(msg),
+            // #299: classify on the typed cause, never on the message. `Spawn` means herdr never
+            // started (missing binary, `ETXTBSY`); every other variant means it ran and the
+            // registration was refused. The match is exhaustive with no `_` arm on purpose: a
+            // future spawn-class variant must decide its class here, rather than silently
+            // rendering as a refusal the way both classes did before this change.
+            return Err(match &e {
+                HerdrError::Spawn(_) => Failure::Spawn(e.to_string()),
+                HerdrError::EmptyPane
+                | HerdrError::EmptySource
+                | HerdrError::TtlZero
+                | HerdrError::TtlTooLarge { .. }
+                | HerdrError::SocketNotAbsolute(_)
+                | HerdrError::SocketNotUtf8(_)
+                | HerdrError::SocketNotListening(_)
+                | HerdrError::Herdr(_) => Failure::Advertise(e.to_string()),
             });
         }
     }
