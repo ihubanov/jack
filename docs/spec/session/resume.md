@@ -88,10 +88,33 @@ with a scratch `HOME` / `CLAUDE_CONFIG_DIR`, does capture the body. In that shap
 | messages | 9 — the replayed transcript (`TeamCreate` call, the `Agent` spawn, its `Spawned successfully.` tool_result) plus the continuation and the new prompt |
 | every `teammate` / team-name string | traced to the **original prompt text** and to the `TeamCreate`/`Agent` tool records; none is an injected note |
 
-**Declared limit (after A5).** The note is absent from the resumed **transcript** and from the
-**request body** of a non-interactive `--resume -p` turn. The **interactive** resume path — the shape
-the original observation describes — is **still not measured**: a pty drive reached the first-run
-theme picker and made no model call before its 60 s bound, so that arm is **blocked**, not negative,
-and this page claims nothing about the interactive path's wire content. Jack's own note therefore
-remains an **authored** behaviour (`docs/provenance/core/253-teams-ended.md`), not an imitation of an
-observed one.
+**Wire channel, interactive (A6, measured 2026-10-24).** The interactive path is a different code
+path from `-p`, and A5 left it blocked. A pty drive at 120×40 now measures it. Two **harness** faults
+had to be fixed first, and each read as a negative result: an `ANTHROPIC_API_KEY` in the child
+environment stops the TUI at a `Detected a custom API key in your environment` dialog and makes no
+model call; and the input prompt is painted with ANSI cursor-forward sequences **between characters**,
+so a byte-literal match on `? for shortcuts` never fires even though the prompt is on screen.
+Stripping ANSI before matching resolves the second. Neither is reference behaviour.
+
+| probe | **A6a** — team config on disk (the A3 kill shape) | **A6b** — same session, `teams/probe253d/config.json` moved aside (the A2 clean-exit shape) |
+|---|---|---|
+| request | `POST /v1/messages?beta=true`, 200 704 B | `POST /v1/messages?beta=true`, 200 897 B |
+| messages | 11 | 13 |
+| `system` / `tools` | 30 432 B / 92 tool definitions | **byte-identical** to A6a |
+| team name `probe253d` | **9** in `messages`, **0** in `system`, **0** in `tools` | 9 / 0 / 0 |
+| ended-note tokens (`was ended`, `no longer exists`, `terminated`) | **0** | **0** |
+| continuation scaffolding | `Continue from where you left off.` as a second `text` block on the `tool_result` turn (message 4), answered `No response requested.` (message 5) | same block at the same index |
+
+The only body difference between the arms is the exchange A6a itself appended to the transcript
+(messages 0–9 are identical, and the two extra messages are A6a's `R4` turn and its reply). Removing
+the team registry therefore changes **nothing** on the wire, and the resume does **not** re-create
+`teams/<name>/config.json`. Every `probe253d` occurrence is replayed transcript content — the original
+prompt, the `TeamCreate` input and its `tool_result`, the `Agent` input and its `Spawned
+successfully.` result — not an injected note.
+
+**Where this leaves the note.** The `teams-ended` note is now absent on all three channels measured:
+the resumed **transcript** (A1–A4), the **non-interactive** request body (A5), and the **interactive**
+request body (A6). Nothing derived from the on-disk team registry reaches any of them. Jack's own note
+therefore remains an **authored** behaviour (`docs/provenance/core/253-teams-ended.md`) — its specific
+wording is still unobserved — but it is no longer compensating for an unmeasured area: the reference
+resume is silent about ended teammates on every wire path this page probes.
