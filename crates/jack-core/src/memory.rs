@@ -79,6 +79,19 @@ pub trait MemorySink: Send + Sync {
     /// Store `record`. `Err` means the bridge could not be reached or refused the write — the
     /// caller treats it as "memory is off", never as a turn failure.
     fn write(&self, record: &MemoryRecord) -> Result<(), String>;
+
+    /// §13.8 end-of-turn commit decision (`:530`): commit everything the model **staged** during
+    /// the turn when `verified`, otherwise drop it. Returns how many staged records landed.
+    ///
+    /// The default is a no-op so a sink with no staging half (a test double — including the stub
+    /// the acceptance asserts against) needs no extra code.
+    ///
+    /// # Errors
+    ///
+    /// The bridge could not be reached — "memory is off", never a turn failure.
+    fn finish_turn(&self, _verified: bool) -> Result<usize, String> {
+        Ok(0)
+    }
 }
 
 /// An armed write path: the sink, the session's domain, and the one-shot warning latch.
@@ -126,12 +139,32 @@ impl MemoryCapture {
         match self.sink.write(record) {
             Ok(()) => true,
             Err(_) => {
-                if !self.warned.swap(true, Ordering::SeqCst) {
-                    if let Some(observer) = observer {
-                        observer.notice(MEMORY_UNAVAILABLE_NOTICE);
-                    }
-                }
+                self.warn_once(observer);
                 false
+            }
+        }
+    }
+
+    /// §13.8 end-of-turn commit decision (`:530`): commit the facts the model staged this turn
+    /// **iff the turn verified**, otherwise drop them. Returns how many staged records landed.
+    ///
+    /// Fail-soft exactly like [`Self::write`]: a bridge that died mid-session is a no-op plus the
+    /// session's one warning, never a turn failure.
+    pub fn finish_turn(&self, verified: bool, observer: Option<&dyn TurnObserver>) -> usize {
+        match self.sink.finish_turn(verified) {
+            Ok(committed) => committed,
+            Err(_) => {
+                self.warn_once(observer);
+                0
+            }
+        }
+    }
+
+    /// The session's single "memory could not be recorded" notice.
+    fn warn_once(&self, observer: Option<&dyn TurnObserver>) {
+        if !self.warned.swap(true, Ordering::SeqCst) {
+            if let Some(observer) = observer {
+                observer.notice(MEMORY_UNAVAILABLE_NOTICE);
             }
         }
     }

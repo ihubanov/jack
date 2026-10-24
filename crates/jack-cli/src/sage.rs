@@ -265,6 +265,31 @@ impl CliTransport {
 }
 
 impl SageTransport for CliTransport {
+    fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
+        // §13.8: only the live wire has a commit route. Offline staging has nothing to commit,
+        // and the capture seam is armed only over a live surface, so this is unreachable there.
+        match &self.mode {
+            TransportMode::Live(t) => t.commit_remember(request),
+            TransportMode::Staging(_) | TransportMode::Broken(_) => Err(SageError::Transport(
+                "this session has no live SAGE node; the record cannot be committed".into(),
+            )),
+        }
+    }
+
+    fn commit_staged(&self) -> Result<usize, SageError> {
+        match &self.mode {
+            TransportMode::Live(t) => t.commit_staged(),
+            TransportMode::Staging(_) | TransportMode::Broken(_) => Ok(0),
+        }
+    }
+
+    fn drop_staged(&self) -> usize {
+        match &self.mode {
+            TransportMode::Live(t) => t.drop_staged(),
+            TransportMode::Staging(_) | TransportMode::Broken(_) => 0,
+        }
+    }
+
     fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError> {
         // #185: the kanban tools are NOT special-cased. They route through the mode exactly like
         // `sage_recall`/`sage_remember`, so `Broken` and `Staging` fail them LOUDLY with the reason
@@ -487,6 +512,32 @@ impl SageSurface {
     /// and is never collapsed into an error.
     pub(crate) fn recall(&self, query: &str) -> Result<RecallOutcome, SageError> {
         self.sage.mid_turn_recall(query)
+    }
+
+    /// §13.8: commit one record **now** (verified turn end, harness path).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] when the node is unreachable or refuses the write.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
+        self.sage.client().commit_remember(request)
+    }
+
+    /// §13.8: commit every fact the model staged this turn, returning how many landed.
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure (the buffer is drained either way).
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn commit_staged(&self) -> Result<usize, SageError> {
+        self.sage.client().commit_staged()
+    }
+
+    /// §13.8: drop every fact staged this turn (an unverified turn commits nothing).
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn drop_staged(&self) -> usize {
+        self.sage.client().drop_staged()
     }
 
     /// `sage_backlog` (spec §5): the calling agent's open tasks, through `jack-sage`.
@@ -738,12 +789,22 @@ impl MemorySink for SageMemorySink {
         request.domain = Some(record.domain.clone());
         request.confidence = Some(record.confidence);
         request.tags = Some(record.tags.clone());
+        // §13.8: this path IS the verified turn end, so it commits directly — it must never go
+        // back through the staging arm (`remember`), which would stage a record no later turn
+        // would ever flush.
         self.surface
-            .sage
-            .client()
-            .remember(&request)
-            .map(|_| ())
+            .commit_remember(&request)
             .map_err(|err| err.to_string())
+    }
+
+    fn finish_turn(&self, verified: bool) -> Result<usize, String> {
+        if verified {
+            self.surface.commit_staged().map_err(|err| err.to_string())
+        } else {
+            // §13.8 (`:530`): an aborted / errored / blocked turn drops everything staged.
+            let _dropped = self.surface.drop_staged();
+            Ok(0)
+        }
     }
 }
 

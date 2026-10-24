@@ -50,12 +50,19 @@ fn tool_turn(id: &str, name: &str, input: Value) -> Vec<Event> {
 #[derive(Default)]
 struct RecordingSink {
     records: Mutex<Vec<MemoryRecord>>,
+    /// The verified bit the harness handed to `finish_turn`, once per turn — the §13.8 seam.
+    commits: Mutex<Vec<bool>>,
 }
 
 impl MemorySink for RecordingSink {
     fn write(&self, record: &MemoryRecord) -> Result<(), String> {
         self.records.lock().unwrap().push(record.clone());
         Ok(())
+    }
+
+    fn finish_turn(&self, verified: bool) -> Result<usize, String> {
+        self.commits.lock().unwrap().push(verified);
+        Ok(0)
     }
 }
 
@@ -124,6 +131,11 @@ async fn a_scripted_turn_writes_one_observation_with_domain_and_type() {
         "the record names the turn's request: {}",
         records[0].content
     );
+    assert_eq!(
+        *sink.commits.lock().unwrap(),
+        vec![true],
+        "a verified turn commits its staged facts exactly once"
+    );
     // The boot nudge is the one model-facing half: it rides the system prompt.
     let requests = handle.requests();
     let system = requests[0].system.as_deref().unwrap_or_default();
@@ -180,6 +192,47 @@ async fn a_multi_step_turn_adds_a_task_record() {
         "WITNESS #303-S2 multi_step turns={} kinds=observation,task",
         result.turns
     );
+}
+
+/// §13.8 (`:530`): **an unverified turn commits nothing.** A turn that hits the cap did not
+/// verify, so what the model staged is dropped and no observation is written for it.
+#[tokio::test]
+async fn an_unverified_turn_commits_nothing_and_drops_what_was_staged() {
+    let stub = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(tool_turn(
+        "t1",
+        "Read",
+        json!({ "file_path": "/tmp/a" }),
+    )));
+    let sink = Arc::new(RecordingSink::default());
+    let agent = Agent::new(
+        Box::new(stub),
+        AgentConfig {
+            session_id: Some("s2".to_string()),
+            max_turns: Some(1),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![ToolDefinition {
+            name: "Read".to_string(),
+            description: "read a file".to_string(),
+            input_schema: json!({ "type": "object" }),
+        }],
+        Box::new(StubToolRunner::returning("contents")),
+    )
+    .with_memory_capture(MemoryCapture::new(sink.clone(), "project.test"));
+
+    let result = agent.run(vec![user(REQUEST)]).await.expect("turn");
+    assert_eq!(result.outcome, TurnOutcome::MaxTurns);
+
+    let records = sink.records.lock().unwrap();
+    assert!(records.is_empty(), "a capped turn records nothing: {records:?}");
+    assert_eq!(
+        *sink.commits.lock().unwrap(),
+        vec![false],
+        "the harness drops staged facts on an unverified turn"
+    );
+    eprintln!("WITNESS #303-S2 unverified outcome=max-turns writes=0 verified=false");
 }
 
 #[tokio::test]
