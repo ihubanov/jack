@@ -1271,8 +1271,10 @@ mod tests {
 
     #[test]
     fn zero_idle_turns_keeps_loaded_tools_for_the_session() {
-        let mut policy = DeferredPolicy::default();
-        policy.idle_turns = 0;
+        let policy = DeferredPolicy {
+            idle_turns: 0,
+            ..Default::default()
+        };
         let st = DeferredState::new(policy, Arc::new(TokenOverlap), pool());
         st.mark_used("pdf_merge");
         // Many idle turns: with `0` the tool must survive every eviction sweep.
