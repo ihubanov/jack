@@ -761,14 +761,6 @@ async fn prepare(
     // #216: the advertised list is built by the SAME function `--dump-tools` reports, so the
     // sub-agent/peer launchers can never be present in one and missing from the other.
     let mut tools: Vec<ToolDefinition> = crate::surface::advertised_tool_definitions(&set);
-    // #255: the launch's permission mode is the behavioural control — resolved from
-    // `--permission-mode` (reconciled with `--no-guardrails`) and carried into the engine.
-    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(
-        resolve_mode(permission_mode, skip_permissions),
-        allowed_tools,
-    ));
-    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
-    let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
     // MCP servers from `--mcp-config` (the M3 gate, #55): connect, then advertise their tools.
     let (mcp_tools, mcp_defs, mcp_instructions) = match mcp_config {
@@ -778,8 +770,23 @@ async fn prepare(
             ExitCode::from(1)
         })?,
     };
+    tools.extend(mcp_defs.iter().cloned());
+    // §7 (#305): build the per-turn selector over the FINAL catalogue (built-ins + launchers +
+    // MCP), then re-advertise so `find_tools` — registered by the arming call — is on the list
+    // the turn sends. MCP tools are the main thing deferred, so they must join the pool here.
+    let selector = crate::deferred::arm(&mut set, &tools);
+    tools = crate::surface::advertised_tool_definitions(&set);
     tools.extend(mcp_defs);
     let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+
+    // #255: the launch's permission mode is the behavioural control — resolved from
+    // `--permission-mode` (reconciled with `--no-guardrails`) and carried into the engine.
+    let engine: Arc<dyn PermissionEngine> = Arc::new(engine_from_env(
+        resolve_mode(permission_mode, skip_permissions),
+        allowed_tools,
+    ));
+    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
+    let permitted = PermittedRunner::new(runtime, cwd.clone(), add_dir.to_vec());
 
     // The `uds:` transport is resolved after the inbox binds (run_held fills `peer_identity`),
     // so the runner is built with an empty OnceLock here.
@@ -902,6 +909,9 @@ async fn prepare(
         agent_config,
     )
     .with_tools(tools, runner)
+    // §7 (#305): choose the advertised subset at each turn start (shortlist → judge), carry the
+    // stub block on the system prompt, and age the loaded set at turn end for eviction.
+    .with_tool_selector(selector)
     // #306 S1: the driver keeps a clone so it can tell a pending report from none after `run`.
     .with_background_reports(channel.clone())
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so the

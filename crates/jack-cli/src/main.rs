@@ -31,6 +31,9 @@ use serde_json::{json, Value};
 
 mod dump;
 mod surface;
+// §7 (#305): the per-turn deferred tool set — the runtime bridge over `jack-tools`' catalogue
+// mechanics. Unconditional: `--dump-tools` must advertise the loader the turn will use.
+mod deferred;
 // Debug mode + the debug-log sink (#165): `--debug [filter]` / `--debug-file <path>`.
 mod debug;
 // The tool-selection surface (#164): `--allowed-tools`/`--allowedTools` and

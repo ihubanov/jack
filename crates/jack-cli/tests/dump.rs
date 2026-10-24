@@ -210,6 +210,12 @@ fn dump_tools_reports_the_launchers_the_turn_advertises() {
         names.contains(&"SendMessage"),
         "`SendMessage` (#104) missing from --dump-tools: {names:?}"
     );
+    // §7 (#305): the report must advertise the loader, or the surface it reports offers no way
+    // to reach the tools it defers (`find_tools`, registered by `deferred::arm`).
+    assert!(
+        names.contains(&"find_tools"),
+        "`find_tools` (#305) missing from --dump-tools: {names:?}"
+    );
 }
 
 #[test]
