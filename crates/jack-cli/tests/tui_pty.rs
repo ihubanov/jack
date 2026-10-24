@@ -4829,10 +4829,14 @@ fn thread_lines(path: &std::path::Path) -> Vec<String> {
 //   `turn` = `ThreadState.turn`. There is NO `phase` field: zero `phase`/`Phase`/`phase_reset`
 //   symbols exist in jack-dynmem + jack-core — one counter, so one name.
 //   pin = {id, text (verbatim, ≤1500 chars), topic, kind ∈ {objective, referent}, turn, touched}
-//   content = exactly the injected request state, nothing invented
-//   replaced atomically via tmp+rename. The tmp filename is NOT pinned here (core's note says only
-//   "atomic tmp+rename"); these rows assert only that no `active-*` dirent is stranded after a
-//   completed write.
+//   `turn` and `touched` are both u64 (core, 2026-10-24). Content = exactly the injected request
+//   state, nothing invented: on a fresh config home every one of the three pin arrays is [] —
+//   `ThreadState::new(true)` starts empty and `restore_done` over an empty done ledger restores
+//   nothing.
+//   replaced atomically: the writer writes `active-<key>.json.tmp` — the final path plus `.tmp` —
+//   then renames it over the final path. After a COMPLETED write no `active-*.tmp` remains; a
+//   crash MID-write can leave one, so the rows assert "no stranded tmp after completion", never
+//   "a tmp can never exist".
 //   superseded = the OLD record is ABSENT — no marker field, no empty-object state
 //
 // Capture points: `session_start` after the done-ledger restore and before the first model request;
@@ -4851,8 +4855,9 @@ fn thread_lines(path: &std::path::Path) -> Vec<String> {
 // Accepted bounded leak: records left by a crashed process under a DEAD sid are never collected.
 // Per-sid filenames plus "never delete another session's shadow" mean no cross-session sweep can be
 // safe, since any sweep is exactly the deletion race Flag 1 closed. At most one small file per
-// crash. A sweep must not be added later as a fix. (Held pending core's confirmation that the
-// writer touches only its own key path — see accept_303_s2b_dead_sid_record_is_not_swept.)
+// crash. A sweep must not be added later as a fix. Confirmed by core (2026-10-24): every operation
+// targets exactly `active-<this session's key>.json` and the writer never enumerates the directory,
+// so a dead-sid file is untouched — see accept_303_s2b_dead_sid_record_is_not_swept.
 // ---------------------------------------------------------------------------
 
 /// The S2b shadow records on disk: every `<config-home>/dynmem/active-*.json` that parses.
@@ -4874,8 +4879,8 @@ fn live_shadows(home: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Every `active-*` dirent — a live record OR a stranded `.tmp` left by a writer that died
-/// between remove and rename.
+/// Every `active-*` dirent — a live record OR a `active-<key>.json.tmp` stranded by a writer that
+/// died mid-write (the tmp name is `<final path>.tmp`; a completed write renames it away).
 fn shadow_dirents(home: &std::path::Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(home.join("dynmem")) else {
         return Vec::new();
@@ -4942,8 +4947,8 @@ fn assert_shadow_shape(record: &serde_json::Value) {
     }
 }
 
-/// One pin: `{id, text, topic, kind, turn, touched}`. `touched`'s TYPE is deliberately not pinned
-/// — core's contract names the field but not its type, so only its presence is asserted here.
+/// One pin: `{id, text, topic, kind, turn, touched}`. `turn` and `touched` are both u64 (core,
+/// 2026-10-24) — the type is asserted, not just the key's presence.
 fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
     assert_eq!(
         sorted_keys(pin),
@@ -4974,6 +4979,11 @@ fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
         shadow_u64(pin, "turn").is_some(),
         "a `{array}` pin's turn is not a u64: {:?}",
         pin.get("turn")
+    );
+    assert!(
+        shadow_u64(pin, "touched").is_some(),
+        "a `{array}` pin's touched is not a u64 (core pinned the type): {:?}",
+        pin.get("touched")
     );
 }
 
@@ -5758,16 +5768,16 @@ fn accept_303_s2b_session_start_shadow_shape() {
     // The path rule is asserted, not restated: the record must live at the key computed from its
     // own sid by core's `_XX` encoding.
     let sid = shadow_str(&record, "sid").expect("the shadow has no sid");
-    let keyed = home
-        .join("dynmem")
-        .join(format!("active-{}.json", shadow_key(sid)));
+    let final_name = format!("active-{}.json", shadow_key(sid));
+    let keyed = home.join("dynmem").join(&final_name);
     assert!(
         keyed.is_file(),
         "the shadow for sid {sid:?} is not at its keyed path {keyed:?}; dirents = {:?}",
         shadow_dirents(&home)
     );
     // Fresh private home: nothing has been injected and the done ledger is empty, so all three pin
-    // arrays carry no content yet (core: "content = exactly the injected request state").
+    // arrays are [] — confirmed by core, 2026-10-24 (`ThreadState::new(true)` starts empty and
+    // `restore_done` over an empty ledger restores nothing).
     for array in ["standing", "pins", "resolved"] {
         assert!(
             record
@@ -5783,11 +5793,22 @@ fn accept_303_s2b_session_start_shadow_shape() {
         1,
         "one live session must publish exactly one shadow record"
     );
+    // The tmp name is `<final path>.tmp` (core, 2026-10-24). A COMPLETED write leaves none: the
+    // single dirent must be the final name and the `.tmp` twin must be gone. A crash mid-write may
+    // legitimately leave one, so this asserts completion, never "a tmp can never exist".
     assert_eq!(
-        shadow_dirents(&home).len(),
-        1,
-        "a stranded `.tmp` sits beside the live record: {:?}",
+        shadow_dirents(&home),
+        [final_name.clone()],
+        "the store holds more than the one final record — a stranded `active-<key>.json.tmp` after \
+         a completed write, or a duplicate: {:?}",
         shadow_dirents(&home)
+    );
+    assert!(
+        !home
+            .join("dynmem")
+            .join(format!("{final_name}.tmp"))
+            .exists(),
+        "the write's `active-<key>.json.tmp` survived a completed rename"
     );
 }
 
