@@ -6172,6 +6172,7 @@ mod tests {
             s4_attachment_text(&third[0]).contains("RECALL-2"),
             "a re-fold replaces the cached prefix"
         );
+    }
 
     /// A selector with a frozen per-turn answer plus call recording, so the loop's SEAM
     /// (§7 #305) can be asserted without a judge.
