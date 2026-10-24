@@ -51,3 +51,32 @@ present; `--resume` is what carries it.
 - **Cross-`cwd` resume**, resume of a **tool-heavy** multi-turn session, and compaction/truncation
   effects on reconstruction — not established.
 - **`--continue`** vs `--resume <id>` reconstruction equivalence — not compared.
+
+---
+
+## 4. Resume after an unclean exit (a restart)
+
+A **clean** end and a **killed** session are different resume shapes, and the difference is visible on
+disk. Measured 2026-10-24 on `claude-local` `1.0.0-local+gb2309bcde.dirty.20261022`; scratch config,
+one session per arm, no source read.
+
+| Arm | Shape | Observed |
+|---|---|---|
+| **A1** | turn ends normally (`FINAL`, `end_turn`), then `--resume` | resume appends only the new prompt; no synthetic records |
+| **A2** | same, with a team created (`TeamCreate` + a spawned `w1`) | identical to A1 — **and the team directory is gone**: `~/.claude-local/teams/<name>/config.json` exists while the turn runs and is removed by the clean exit |
+| **A3** | team live (config lists `team-lead`, `w1`) → leader SIGKILLed mid-turn (`Agent` tool_use issued, no turn end) → `--resume` | resume appends **exactly two** synthetic records — `user: "Continue from where you left off."` then `assistant: "No response requested."` — and then the new prompt. **No record names the team, the teammate, or its ending.** |
+| **A4** | control for A3: no team at all, killed mid-turn the same way → `--resume` | resume appends the same continuation scaffolding (`assistant: "No response requested."`); nothing team-related, as expected |
+
+**What this establishes.** (1) A clean exit **reaps** the on-disk team registry, so a resume after a
+clean end has no team state to report on — only an unclean kill reproduces "the teammates ended with
+the restart". (2) In that restart shape the resumed *conversation* carries no `teams-ended` note; the
+only injected content is the generic continuation exchange, and the control arm shows the same
+continuation without any team.
+
+**Declared limit.** This method reads what the CLI **writes into the transcript**. A note carried
+*only* in the per-turn system prompt would not appear there. The request-body channel was attempted
+and produced **zero captured requests** across two arms (local Anthropic-Messages gateway listening on
+`127.0.0.1:8788`, `ANTHROPIC_BASE_URL` exported, listener pid verified before each turn), so this page
+does **not** claim the note is absent from the wire — only that it is not in the resumed transcript.
+Jack's own note is therefore an **authored** behaviour (`docs/provenance/core/253-teams-ended.md`),
+not an imitation of an observed one.
