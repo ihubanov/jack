@@ -5868,7 +5868,6 @@ fn accept_303_s2b_session_start_shadow_shape() {
 /// Pairing: the gateway must have received the turn, so the record describes a judged turn and
 /// not a value the test could have produced by itself.
 #[test]
-#[ignore = "#303 S2b: the turn path's per_turn write is refused by an epoch-parity defect (fix in flight: !712)"]
 fn accept_303_s2b_per_turn_shadow_is_visible_mid_turn() {
     let _serial = pty_lock();
     const TURN: &str = "Objective A: make the parser reject empty input";
@@ -5983,7 +5982,6 @@ fn accept_303_s2b_per_turn_shadow_is_visible_mid_turn() {
 /// Each turn is held open exactly as in row 2 (a tool round, then a held post-tool reply), so both
 /// records are observed while in flight and both boundaries are observed as absence.
 #[test]
-#[ignore = "#303 S2b: the turn path's per_turn write is refused by an epoch-parity defect (fix in flight: !712)"]
 fn accept_303_s2b_each_turn_advances_the_in_flight_turn() {
     let _serial = pty_lock();
     const TURN: &str = "Objective A: make the parser reject empty input";
@@ -6096,7 +6094,6 @@ fn accept_303_s2b_each_turn_advances_the_in_flight_turn() {
 /// one case in which a stale record is read at all. A record under a DEAD sid is never read and
 /// never collected (accepted bounded leak — see `accept_303_s2b_dead_sid_record_is_not_swept`).
 #[test]
-#[ignore = "#303 S2b: the turn path's per_turn write is refused by an epoch-parity defect (fix in flight: !712)"]
 fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
     let _serial = pty_lock();
     const TURN: &str = "Objective A: make the parser reject empty input";
