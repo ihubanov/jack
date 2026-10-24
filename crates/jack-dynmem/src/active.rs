@@ -1,0 +1,437 @@
+//! #303 S2b — the **active-turn shadow**: the harness-side memory writer's mid-turn record.
+//!
+//! The persisted state ([`ThreadState`](crate::ThreadState), the done ledger, the transcript) is the
+//! authority **at a turn boundary**. During a turn, the live tier state is only in process memory;
+//! this module shadows it to disk so a mid-turn reader has the phase's state, and — just as
+//! importantly — so a **stale** shadow is never readable after its phase ends.
+//!
+//! # The record
+//!
+//! One JSON object per session at `<dir>/active-<key>.json` (never JSONL): the exact session id,
+//! the phase counter (`turn`), the capture point, and the three collections the tier injects into a
+//! request — standing slots, live pins, done ledger. The content is **exactly** the state that
+//! request assembly uses; nothing is invented and no placeholder is written. The session id is
+//! encoded into the filename (`[A-Za-z0-9-]` kept, every other byte as `_XX` hex) so two sessions
+//! sharing one store directory can never collide.
+//!
+//! # Phase and supersession
+//!
+//! There is **one** phase counter: `turn` is [`ThreadState`](crate::ThreadState)'s own in-memory
+//! counter (it is not restored across a restart — it starts at 0). A shadow is accepted on read iff
+//! the `sid` matches **and** its `turn` equals the current in-memory turn; any mismatch deletes it.
+//! A shadow is **superseded** by an atomic replacement (`active-<key>.json.tmp` + rename) when the
+//! next phase writes, and **discarded** at the turn boundary — removal happens **before** the
+//! boundary records are written. Superseded therefore means **the file is absent**; there is no
+//! marker field.
+//!
+//! # Off the turn path, fail-open
+//!
+//! Every write and every discard is **best-effort**, exactly like the done file: a filesystem
+//! failure never reaches the turn path and never fails a turn. The per-turn capture runs inside the
+//! tier's existing fire-and-forget thread, and [`ShadowPhase`]'s open flag — **not the state lock**,
+//! so closing never blocks on a judge call — stops a late writer from resurrecting a phase that has
+//! already closed. The protocol is: check open → write → re-check open, and discard our own write
+//! if a close overtook it, so the file is absent exactly when the phase is closed.
+
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::done::DONE_TEXT_CAP;
+use crate::thread::{Pin, PinKind};
+
+/// The filename prefix of a session's active-turn shadow.
+pub const ACTIVE_PREFIX: &str = "active-";
+
+/// The filename suffix of a session's active-turn shadow.
+pub const ACTIVE_SUFFIX: &str = ".json";
+
+/// The capture point a shadow record was written at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapturePoint {
+    /// The phase's initial state: written after the done-ledger restore and **before** the first
+    /// model request.
+    SessionStart,
+    /// The state after a live turn was judged and pinned, still inside the turn.
+    PerTurn,
+}
+
+/// One pin as it appears in a shadow record — the fields the tier injects, with the verbatim text
+/// capped at [`DONE_TEXT_CAP`] chars (the same cap and the same verbatim rule as the done ledger).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowPin {
+    /// The pin's stable id (the turn id — dedupe and supersede key).
+    pub id: String,
+    /// The verbatim turn text, capped at [`DONE_TEXT_CAP`] chars.
+    pub text: String,
+    /// The judge's topic key.
+    pub topic: String,
+    /// Whether the pin is an objective or a referent.
+    pub kind: ShadowKind,
+    /// The turn the pin was inserted at.
+    pub turn: u64,
+    /// The last turn the pin's topic was cued at.
+    pub touched: u64,
+}
+
+impl ShadowPin {
+    fn from_pin(pin: &Pin) -> Self {
+        Self {
+            id: pin.id.clone(),
+            text: pin.text.chars().take(DONE_TEXT_CAP).collect(),
+            topic: pin.topic.clone(),
+            kind: match pin.kind {
+                PinKind::Objective => ShadowKind::Objective,
+                PinKind::Referent => ShadowKind::Referent,
+            },
+            turn: pin.turn,
+            touched: pin.touched,
+        }
+    }
+}
+
+/// The serialised form of [`PinKind`] (`"objective"` / `"referent"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowKind {
+    /// A goal to pursue.
+    Objective,
+    /// A term or entity the conversation binds.
+    Referent,
+}
+
+/// One phase's shadow — a single JSON object, replaced atomically.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowRecord {
+    /// The exact session id (the filename carries an encoded form of it).
+    pub sid: String,
+    /// The in-memory phase counter at write time.
+    pub turn: u64,
+    /// Which capture point wrote this record.
+    pub capture: CapturePoint,
+    /// The standing slots injected first of all.
+    pub standing: Vec<ShadowPin>,
+    /// The live pins injected ahead of recall.
+    pub pins: Vec<ShadowPin>,
+    /// The done ledger injected after the live pins.
+    pub resolved: Vec<ShadowPin>,
+}
+
+/// The per-session shadow file a state writes to and discards from. Owns the directory and the
+/// session id, like [`DoneLog`](crate::DoneLog).
+#[derive(Debug, Clone)]
+pub struct ShadowLog {
+    dir: PathBuf,
+    sid: String,
+}
+
+impl ShadowLog {
+    /// A shadow log rooted at `dir`, scoped to `sid`.
+    pub fn new(dir: impl Into<PathBuf>, sid: impl Into<String>) -> Self {
+        Self {
+            dir: dir.into(),
+            sid: sid.into(),
+        }
+    }
+
+    /// This log's session id.
+    #[must_use]
+    pub fn sid(&self) -> &str {
+        &self.sid
+    }
+
+    /// The shadow file's path for this session.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        self.dir.join(format!(
+            "{ACTIVE_PREFIX}{}{ACTIVE_SUFFIX}",
+            shadow_key(&self.sid)
+        ))
+    }
+
+    /// Write `record` atomically: the tmp file is replaced into place with one rename, so a reader
+    /// sees either the previous record or the new one — never a torn file.
+    pub fn write(&self, record: &ShadowRecord) -> io::Result<()> {
+        let path = self.path();
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let line = serde_json::to_string(record).map_err(io::Error::other)?;
+        fs::create_dir_all(&self.dir)?;
+        fs::write(&tmp, line)?;
+        fs::rename(&tmp, &path)
+    }
+
+    /// Remove this session's shadow. A missing file is success.
+    pub fn discard(&self) -> io::Result<()> {
+        match fs::remove_file(self.path()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read this session's shadow, if it exists and parses. Fail-open: anything unreadable is
+    /// `None`.
+    #[must_use]
+    pub fn read(&self) -> Option<ShadowRecord> {
+        let text = fs::read_to_string(self.path()).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// The S2b acceptance rule: a shadow is accepted iff its `sid` matches **and** its `turn` equals
+    /// `current_turn`; any mismatch is deleted. Returns whether a stale record was discarded.
+    pub fn discard_if_stale(&self, current_turn: u64) -> bool {
+        let Some(record) = self.read() else {
+            return false;
+        };
+        if record.sid == self.sid && record.turn == current_turn {
+            return false;
+        }
+        let _ = self.discard();
+        true
+    }
+}
+
+/// The shared gate for one session's shadow: the file and the **phase-open flag**.
+///
+/// The state's clones and the CLI's turn boundary share one `Arc<AtomicBool>`, so a turn boundary
+/// can close the phase without taking the state lock — the fire-and-forget tier thread may hold that
+/// lock across a judge call, and the reply must not wait for it.
+#[derive(Debug, Clone)]
+pub struct ShadowPhase {
+    log: ShadowLog,
+    open: Arc<AtomicBool>,
+}
+
+impl ShadowPhase {
+    /// A closed phase over `log`.
+    #[must_use]
+    pub fn new(log: ShadowLog) -> Self {
+        Self {
+            log,
+            open: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The underlying file.
+    #[must_use]
+    pub fn log(&self) -> &ShadowLog {
+        &self.log
+    }
+
+    /// Is the phase open?
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    /// Open the phase — subsequent [`Self::write`] calls are allowed.
+    pub fn open(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+
+    /// Write `record` **iff the phase is open**, then re-check: a close that overtook the write
+    /// removes it, so a late writer can never resurrect a closed phase. Returns whether the record
+    /// stands.
+    pub fn write(&self, record: &ShadowRecord) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        if self.log.write(record).is_err() {
+            return false;
+        }
+        if !self.is_open() {
+            let _ = self.log.discard();
+            return false;
+        }
+        true
+    }
+
+    /// Close the phase: refuse future writes and remove the file. Never blocks on a writer — the
+    /// writer's re-check discards anything it raced onto disk.
+    pub fn close(&self) {
+        self.open.store(false, Ordering::SeqCst);
+        let _ = self.log.discard();
+    }
+}
+
+/// Encode a session id into a path-safe filename component: ASCII alphanumerics and `-` are kept,
+/// every other byte becomes `_XX` (lowercase hex). The encoding is injective, so two sessions can
+/// never map to one file.
+#[must_use]
+pub fn shadow_key(sid: &str) -> String {
+    let mut key = String::with_capacity(sid.len());
+    for byte in sid.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            key.push(char::from(byte));
+        } else {
+            key.push('_');
+            key.push_str(&format!("{byte:02x}"));
+        }
+    }
+    key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thread::ThreadState;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-dynmem-active-{tag}-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn record(sid: &str, turn: u64, capture: CapturePoint) -> ShadowRecord {
+        ShadowRecord {
+            sid: sid.into(),
+            turn,
+            capture,
+            standing: Vec::new(),
+            pins: vec![ShadowPin {
+                id: "u1".into(),
+                text: "ship the shadow".into(),
+                topic: "shadow".into(),
+                kind: ShadowKind::Objective,
+                turn,
+                touched: turn,
+            }],
+            resolved: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_key_is_injective_and_path_safe() {
+        assert_eq!(shadow_key("sess-arm"), "sess-arm");
+        assert_eq!(shadow_key("a/b"), "a_2fb");
+        assert_eq!(shadow_key("a_2fb"), "a_5f2fb");
+        assert_ne!(shadow_key("a/b"), shadow_key("a_2fb"));
+    }
+
+    #[test]
+    fn a_shadow_is_one_atomic_file_and_a_new_write_supersedes_it() {
+        let dir = scratch("supersede");
+        let log = ShadowLog::new(&dir, "s1");
+        log.write(&record("s1", 1, CapturePoint::PerTurn)).unwrap();
+        log.write(&record("s1", 2, CapturePoint::PerTurn)).unwrap();
+
+        let read = log.read().expect("the newest record is readable");
+        assert_eq!(read.turn, 2, "the later phase supersedes the earlier one");
+        assert!(
+            !log.path().with_extension("json.tmp").exists(),
+            "no tmp left"
+        );
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(files, 1, "exactly one shadow file, never two phases");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_mismatched_sid_or_turn_is_discarded_on_read() {
+        let dir = scratch("stale");
+        let log = ShadowLog::new(&dir, "s1");
+        log.write(&record("s1", 3, CapturePoint::SessionStart))
+            .unwrap();
+
+        assert!(!log.discard_if_stale(3), "matching phase is accepted");
+        assert!(log.path().exists());
+
+        assert!(log.discard_if_stale(0), "a later phase's shadow is stale");
+        assert!(!log.path().exists(), "superseded means the file is absent");
+
+        log.write(&record("s2", 0, CapturePoint::SessionStart))
+            .unwrap();
+        assert!(log.discard_if_stale(0), "another session's shadow is stale");
+        assert!(!log.path().exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn discard_of_a_missing_file_is_success() {
+        let dir = scratch("missing");
+        assert!(ShadowLog::new(&dir, "s1").discard().is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The architect's ordering check: the phase closes (file removed) and a writer that runs
+    /// **after** the close must neither write nor resurrect the shadow.
+    #[test]
+    fn a_closed_phase_cannot_be_resurrected_by_a_late_writer() {
+        let dir = scratch("closed");
+        let log = ShadowLog::new(&dir, "s1");
+        let mut state = ThreadState::new(true).with_shadow_log(log.clone());
+        state.begin_shadow();
+        assert!(
+            state.write_shadow(CapturePoint::PerTurn),
+            "an open phase writes its shadow"
+        );
+        assert!(log.path().exists());
+
+        state.shadow_phase().expect("armed").close();
+        assert!(
+            !log.path().exists(),
+            "the boundary removes the shadow before its records are written"
+        );
+        assert!(
+            !state.write_shadow(CapturePoint::PerTurn),
+            "a late writer is refused"
+        );
+        assert!(
+            !log.path().exists(),
+            "and the closed phase's file is not resurrected"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn session_start_discards_a_foreign_phase_and_writes_the_restored_state() {
+        let dir = scratch("start");
+        let log = ShadowLog::new(&dir, "s1");
+        log.write(&record("s1", 7, CapturePoint::PerTurn)).unwrap();
+
+        let mut state = ThreadState::new(true).with_shadow_log(log.clone());
+        state.begin_shadow();
+
+        let read = log.read().expect("the session-start shadow is readable");
+        assert_eq!(read.turn, 0, "the in-memory turn resets at a restart");
+        assert_eq!(read.capture, CapturePoint::SessionStart);
+        assert_eq!(read.sid, "s1");
+        assert_eq!(
+            read.pins.len(),
+            0,
+            "nothing invented: the fresh state has no pins"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_persisted_text_is_capped_verbatim() {
+        let pin = Pin {
+            id: "u1".into(),
+            text: "x".repeat(DONE_TEXT_CAP + 10),
+            topic: "t".into(),
+            kind: PinKind::Objective,
+            turn: 1,
+            touched: 1,
+        };
+        assert_eq!(
+            ShadowPin::from_pin(&pin).text.chars().count(),
+            DONE_TEXT_CAP
+        );
+    }
+}
