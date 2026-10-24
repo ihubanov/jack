@@ -72,5 +72,5 @@ crates/jack-sage/src/wire.rs:586	Default key FILENAME, observed on the peer's in
 # jack-cli — the #158 plugin-root contract: the ON-DISK manifest directory name every plugin root
 # carries (docs/spec/plugins/plugin-load-path.md §2). Not prose and not a vendor claim: it is the
 # captured directory name the load path must open, so the value cannot live anywhere else.
-crates/jack-cli/src/plugin_cmd.rs:215	`PLUGIN_MANIFEST_DIR` — the on-disk manifest directory name every plugin root carries (spec §2); the load path builds from it
+crates/jack-cli/src/plugin_cmd.rs:228	`PLUGIN_MANIFEST_DIR` — the on-disk manifest directory name every plugin root carries (spec §2); the load path builds from it
 crates/jack-cli/tests/cli.rs:226	Test fixture: writes a plugin root's manifest directory — the #158 E2–E4 shape; jack-cli has no lib target, so `tests/` cannot import the const
