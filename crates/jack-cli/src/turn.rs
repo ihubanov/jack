@@ -337,6 +337,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // The observed reason for a completed `-p` turn. The other reasons (and the
             // error-exit paths) are unobserved, so Jack does not emit a value it has not seen.
             prep.hooks.session_end("other");
+            // §13 (#303 S2): the session-end lifecycle observation, fail-soft like every write.
+            if let Some(capture) = &prep.memory {
+                capture.record_session_end("other", None);
+            }
             ExitCode::from(verdict.exit_code())
         }
         Err(err) => {
@@ -578,6 +582,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
 
     // Normal exit (stdin EOF): unlink the socket + registry entry.
     peer.cleanup();
+    // §13 (#303 S2): the held session's end is still a session end.
+    if let Some(capture) = &prep.memory {
+        capture.record_session_end("eof", None);
+    }
     ExitCode::SUCCESS
 }
 
@@ -626,6 +634,9 @@ struct Prepared {
     /// This session's lifecycle-hook seam (#256). Armed once here and shared: the `Agent` runner
     /// gets a clone for the subagent pair, the `-p` driver fires the turn-loop quartet over this.
     hooks: jack_core::hooks::SubagentHookSeam,
+    /// §13 (#303 S2): the same capture the agent holds, kept for the session-end lifecycle
+    /// observation. `None` when no bridge was reachable at startup.
+    memory: Option<jack_core::MemoryCapture>,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -683,7 +694,10 @@ async fn prepare(
     // `remember_fact` record tool (#103) joins them, so the model can stage a fact and the
     // observed staging result appears in the transcript.
     let mut set = jack_tools::default_set_with_history(file_history.clone());
-    crate::sage::register(&mut set);
+    // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
+    // capture talk through the same client.
+    let sage_surface = crate::sage::session_surface();
+    crate::sage::register_with(&mut set, sage_surface.clone());
     // #164: `--disallowed-tools` REMOVES the named bare tools (unknown names ignored; a scoped
     // `Bash(git:*)` entry does not remove). Applied before the set is advertised or dispatched.
     set.disallow(&crate::toolsel::denied_names(disallowed_tools));
@@ -840,6 +854,14 @@ async fn prepare(
     // share the spawn record with the `Agent`-tool runner above.
     .with_auto_dispatch(dispatch_settings)
     .with_task_registry(tasks);
+    // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
+    // node leaves it off — the startup notice above already names the absent bridge, and the turn
+    // path stays byte-identical.
+    let memory = crate::sage::memory_capture(&sage_surface).ok();
+    let agent = match &memory {
+        Some(capture) => agent.with_memory_capture(capture.clone()),
+        None => agent,
+    };
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).
@@ -868,6 +890,7 @@ async fn prepare(
         history: file_history,
         peer_identity,
         hooks,
+        memory,
     })
 }
 

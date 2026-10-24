@@ -39,6 +39,9 @@ pub mod dispatch;
 // The lifecycle-hook firing seam (#174 / umbrella #256): the call path from the agents runtime
 // into `jack-hooks`, which had no caller outside its own tests.
 pub mod hooks;
+// §13 memory capture at turn/task completion (#303 S2): the record shape and the fail-soft write
+// path. The transport is a caller-supplied sink; the core never depends on the memory crate.
+pub mod memory;
 pub mod prompt;
 pub mod session;
 mod stop;
@@ -64,6 +67,9 @@ pub use agents::{
 pub use dispatch::{
     decide, directive, DispatchDecision, DispatchMode, DispatchReason, DispatchSettings,
     DispatchState, DispatchTurn,
+};
+pub use memory::{
+    MemoryCapture, MemoryKind, MemoryRecord, MemorySink, MEMORY_NUDGE, MEMORY_UNAVAILABLE_NOTICE,
 };
 pub use stop::{StopCondition, TurnOutcome};
 pub use tasks::{TaskEntry, TaskRegistry, TaskStatus};
