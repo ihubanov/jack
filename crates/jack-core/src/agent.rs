@@ -2191,11 +2191,15 @@ impl Agent {
                 .filter(|item| !verbatim.contains(item.text.trim()))
                 .collect();
             if !items.is_empty() {
+                // The witness name is the one the S4 design records
+                // (`docs/303-s4-read-side-design.md`): `appended sid=… items=… ids=…`.
+                let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
                 let memo = attachment_with_header(&items, "mid-turn-recall");
                 jack_provider::debug::log(&format!(
-                    "jack-midturn: memo sid={} items={}",
+                    "jack-midturn: appended sid={} items={} ids={}",
                     thread.session_id(),
-                    recalled_items(&memo)
+                    recalled_items(&memo),
+                    ids.join(",")
                 ));
                 out.push(memo);
             }
