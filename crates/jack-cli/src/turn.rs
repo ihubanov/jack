@@ -756,6 +756,14 @@ async fn prepare(
     // sessions sharing this cwd/store never recall each other. `JACK_DYNMEM_SCOPE=project` opts the
     // deployment back into whole-cwd recall.
     agent_config.dynmem_scope = jack_core::dynmem::scope_mode_from_env();
+    // §11.5 auto-dispatch (#303 S1): the directive switch and the enforcement gate resolve from
+    // the environment (`JACK_AUTODISPATCH`, `JACK_AUTODISPATCH_GATE`); the two hard skips the
+    // harness cannot infer are this run's shape — `-p` is headless (the process exits and would
+    // kill its workers), and `--permission-mode plan` is read-only reasoning.
+    let mut dispatch_settings = jack_core::DispatchSettings::from_env();
+    dispatch_settings.headless = true;
+    dispatch_settings.plan_mode = permission_mode == Some("plan");
+    agent_config.dispatch = dispatch_settings.clone();
     // The system prompt a turn sends (#335): the **assembled** prompt (P-01/P-02/P-13 plus the
     // conditional sections P-12/14/15/16/17/18) built from THIS session's resolved facts — or the
     // #155 S1 `--system-prompt` override — with the discovered-skills section (#187) appended.
@@ -784,6 +792,9 @@ async fn prepare(
     // Wrapping the existing runner in an `AgentToolRunner` intercepts `Agent` calls and dispatches
     // them; every other tool still falls through to `SendMessageRunner`.
     let channel = NotificationChannel::new();
+    // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
+    // runner (which registers every child it starts).
+    let tasks = jack_core::TaskRegistry::shared();
     // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
     // cwd, once for the whole session. The `Agent` runner gets a clone for the subagent pair; the
     // `-p` driver fires the turn-loop quartet over this one.
@@ -803,6 +814,8 @@ async fn prepare(
         // The same seam, cloned into the `Agent` runner: a real spawn fires
         // `SubagentStart`/`SubagentStop` — not just the unit test.
         Some(hooks.clone()),
+        // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
+        tasks.clone(),
         Box::new(runner),
     );
     let agent = Agent::new(
@@ -822,7 +835,11 @@ async fn prepare(
     // #223 arming: the report-back gate — force one more turn when a turn driven by a finished
     // background work report did not tell the user the outcome. Default ON, fail-open (no reachable
     // judge leaves the turn path byte-identical).
-    .with_report_back_from_env();
+    .with_report_back_from_env()
+    // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate, and
+    // share the spawn record with the `Agent`-tool runner above.
+    .with_auto_dispatch(dispatch_settings)
+    .with_task_registry(tasks);
 
     // Open (or copy, or create) the transcript before the model call, so the user turn is on
     // disk even if this process is killed mid-turn (§5, §6).

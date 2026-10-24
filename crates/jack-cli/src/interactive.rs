@@ -561,6 +561,12 @@ pub async fn run_interactive(
     // #220 slice 4: session-scoped recall by default (two sessions in one cwd/store never recall
     // each other); `JACK_DYNMEM_SCOPE=project` opts back into whole-cwd recall.
     agent_config.dynmem_scope = jack_core::dynmem::scope_mode_from_env();
+    // §11.5 auto-dispatch (#303 S1): the directive switch and the enforcement gate resolve from
+    // the environment (`JACK_AUTODISPATCH`, `JACK_AUTODISPATCH_GATE`). The interactive session is
+    // not headless; `--permission-mode plan` is read-only reasoning and never dispatches.
+    let mut dispatch_settings = jack_core::DispatchSettings::from_env();
+    dispatch_settings.plan_mode = permission_mode == Some("plan");
+    agent_config.dispatch = dispatch_settings.clone();
     // #277 witness (hidden): `--resident-stats <budget_kib>` samples the release on both sides at
     // each prompt and lowers the budget so the pass is reachable in a bounded number of prompts.
     // `None` is every ordinary launch — no sampling line, shipped 64 MiB budget.
@@ -592,6 +598,9 @@ pub async fn run_interactive(
     // non-destructively) and this loop (which deposits a prompt typed mid-turn and, once the turn
     // settles, drains it to give it its own turn).
     let queued_prompts = jack_core::PromptQueue::new();
+    // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
+    // runner (which registers every child it starts).
+    let tasks = jack_core::TaskRegistry::shared();
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -612,6 +621,8 @@ pub async fn run_interactive(
             plugin_dirs,
             &plan.id,
         )),
+        // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
+        tasks.clone(),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
@@ -637,7 +648,11 @@ pub async fn run_interactive(
         .with_thread_tier_for_session(&config_home, &plan.id)
         // #223 arming: the report-back gate — force one more turn when a turn driven by a finished
         // background work report did not tell the user the outcome. Default ON, fail-open.
-        .with_report_back_from_env(),
+        .with_report_back_from_env()
+        // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate,
+        // and share the spawn record with the `Agent`-tool runner above.
+        .with_auto_dispatch(dispatch_settings)
+        .with_task_registry(tasks),
     );
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
