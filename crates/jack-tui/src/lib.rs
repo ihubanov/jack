@@ -218,6 +218,20 @@ pub enum UiEvent {
         /// The turn this belongs to.
         turn: TurnId,
     },
+    /// Provider-reported token accounting for the turn's **current model call** (T-09, #295-U2).
+    ///
+    /// A turn with tool rounds makes several model calls, so this may arrive more than once per
+    /// turn; the counts describe the call that just reported. A live renderer draws them on the
+    /// status row next to the elapsed time (token **in** = prompt, **out** = completion). The
+    /// terminal run-level totals travel separately in [`UiEvent::RunResult`].
+    UsageUpdated {
+        /// The turn this belongs to.
+        turn: TurnId,
+        /// Prompt tokens for this model call.
+        input_tokens: u64,
+        /// Completion tokens for this model call.
+        output_tokens: u64,
+    },
     /// A chunk of streamed **thinking** (reasoning) text (**T-24**). Zero or more per turn, before
     /// the turn's answer or its first tool call.
     ///
