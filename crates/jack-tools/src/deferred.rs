@@ -938,6 +938,11 @@ impl Inner {
 
     fn evict_idle(&mut self) {
         let keep_after = self.policy.idle_turns;
+        // §7: `0` means "keep for the session", not "evict on the first idle check" — without
+        // this guard the `>= keep_after` filter matches every loaded tool immediately.
+        if keep_after == 0 {
+            return;
+        }
         let evict: Vec<String> = self
             .pool
             .iter()
@@ -1262,6 +1267,24 @@ mod tests {
             "idle tool evicted back to a stub"
         );
         assert!(sel.stubs.iter().any(|s| s.name == "db_migrate"));
+    }
+
+    #[test]
+    fn zero_idle_turns_keeps_loaded_tools_for_the_session() {
+        let mut policy = DeferredPolicy::default();
+        policy.idle_turns = 0;
+        let st = DeferredState::new(policy, Arc::new(TokenOverlap), pool());
+        st.mark_used("pdf_merge");
+        // Many idle turns: with `0` the tool must survive every eviction sweep.
+        for turn in 2..=8 {
+            st.end_turn();
+            let _ = st.begin_request(turn, "completely unrelated weather words");
+        }
+        let sel = st.begin_request(9, "completely unrelated weather words");
+        assert!(
+            sel.is_loaded("pdf_merge"),
+            "idle_turns=0 means keep for the session (§7)"
+        );
     }
 
     #[test]

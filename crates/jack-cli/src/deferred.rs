@@ -52,21 +52,10 @@ impl DeferredSelector {
         }
     }
 
-    /// Judge the shortlist with the session's configured judge, if one is reachable.
-    ///
-    /// The transport is the dynmem one ([`jack_dynmem::live_judge_transport_with_model`]);
-    /// without the `live-transport` feature it is `NoTransport`, whose answer is `None` — the
-    /// gate's documented fail-open, so the shortlist is kept whole.
+    /// Attach `gate` as the stage-2 selection gate.
     #[must_use]
-    pub fn with_judge_from_env(mut self) -> Self {
-        let transport: Box<dyn JudgeTransport> = jack_dynmem::live_judge_transport_with_model(
-            jack_dynmem::judge_config(),
-            JudgeProvision::from_env(),
-            None,
-        );
-        self.gate = Some(Arc::new(JudgeGate {
-            transport: Arc::from(transport),
-        }));
+    fn with_gate(mut self, gate: Option<Arc<dyn Gate>>) -> Self {
+        self.gate = gate;
         self
     }
 
@@ -121,9 +110,42 @@ impl ToolSelector for DeferredSelector {
 /// all advertise the loader from the same construction (the #216 rule).
 #[must_use]
 pub fn arm(set: &mut ToolSet, defs: &[ToolDefinition]) -> Arc<DeferredSelector> {
-    let selector = Arc::new(DeferredSelector::from_definitions(defs).with_judge_from_env());
-    set.register(Arc::new(FindTools::new(selector.state())));
+    arm_with(set, defs, judge_gate_from_env())
+}
+
+/// The same wiring with an injected gate — the seam the unit tests drive without a judge.
+///
+/// The gate is shared: §7's two-stage selection applies to BOTH the turn-start preload and the
+/// model's own `find_tools` call, so the loader must not be left with token overlap alone.
+#[must_use]
+fn arm_with(
+    set: &mut ToolSet,
+    defs: &[ToolDefinition],
+    gate: Option<Arc<dyn Gate>>,
+) -> Arc<DeferredSelector> {
+    let selector = Arc::new(DeferredSelector::from_definitions(defs).with_gate(gate.clone()));
+    let mut loader = FindTools::new(selector.state());
+    if let Some(gate) = gate {
+        loader = loader.with_gate(gate);
+    }
+    set.register(Arc::new(loader));
     selector
+}
+
+/// The session's judge gate, if one is reachable.
+///
+/// The transport is the dynmem one ([`jack_dynmem::live_judge_transport_with_model`]); without
+/// the `live-transport` feature it is `NoTransport`, whose answer is `None` — the gate's
+/// documented fail-open, so the shortlist is kept whole.
+fn judge_gate_from_env() -> Option<Arc<dyn Gate>> {
+    let transport: Box<dyn JudgeTransport> = jack_dynmem::live_judge_transport_with_model(
+        jack_dynmem::judge_config(),
+        JudgeProvision::from_env(),
+        None,
+    );
+    Some(Arc::new(JudgeGate {
+        transport: Arc::from(transport),
+    }))
 }
 
 /// The §7 stage-2 gate over the dynmem judge transport.
@@ -173,5 +195,150 @@ impl Gate for JudgeGate {
             answers.push(*verdicts.get(&key)?);
         }
         Some(answers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use jack_tools::{Outcome, Tool, ToolContext, FIND_TOOLS};
+
+    /// Counts consultations and loads everything it is asked about, so a test can tell whether
+    /// a path went through stage 2 at all.
+    struct CountingGate {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Gate for CountingGate {
+        async fn judge(&self, ctx: &GateContext) -> Option<Vec<f64>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(ctx.candidates.iter().map(|_| 1.0).collect())
+        }
+    }
+
+    /// The deferred tool under test: registered in the set, described in the catalogue, and
+    /// answerable once loaded.
+    struct PdfMerge;
+
+    #[async_trait]
+    impl Tool for PdfMerge {
+        fn name(&self) -> &str {
+            "pdf_merge"
+        }
+
+        fn description(&self) -> &str {
+            "Merge PDF files into one document."
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "files": { "type": "array" } }
+            })
+        }
+
+        async fn call(&self, _input: serde_json::Value, _ctx: &ToolContext) -> Outcome {
+            Outcome::ok("merged")
+        }
+    }
+
+    fn defs() -> Vec<ToolDefinition> {
+        let def = |name: &str, description: &str| ToolDefinition {
+            name: name.to_string(),
+            description: description.to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        vec![
+            def("Bash", "Run a shell command."),
+            def(FIND_TOOLS, "Load deferred tools by keyword."),
+            def("pdf_merge", "Merge PDF files into one document."),
+        ]
+    }
+
+    fn tool_set() -> ToolSet {
+        let mut set = ToolSet::new();
+        set.register(Arc::new(PdfMerge));
+        set
+    }
+
+    fn ctx() -> ToolContext {
+        ToolContext {
+            workspace_root: "/w".into(),
+            cwd: "/w".into(),
+            call_id: "t1".into(),
+            allowed_roots: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn model_discovery_consults_the_shared_gate() {
+        let counter = Arc::new(CountingGate {
+            calls: AtomicUsize::new(0),
+        });
+        let gate: Arc<dyn Gate> = counter.clone();
+        let mut set = tool_set();
+        let _selector = arm_with(&mut set, &defs(), Some(gate));
+        let loader = set.get(FIND_TOOLS).expect("the loader is registered");
+        let outcome = loader
+            .call(serde_json::json!({ "query": "merge pdf files" }), &ctx())
+            .await;
+        let content = match outcome {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("find_tools failed: {other:?}"),
+        };
+        assert!(content.contains("pdf_merge"), "{content}");
+        assert!(
+            counter.calls.load(Ordering::SeqCst) >= 1,
+            "the model-initiated path must judge its shortlist, not load on token overlap alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn loading_by_query_makes_the_tool_callable_on_the_next_turn() {
+        let mut set = tool_set();
+        let selector = arm_with(&mut set, &defs(), None);
+
+        // Turn 1 shares no tokens with the pooled tool: the eager core is all that is advertised.
+        let before = selector.begin_turn(1, "summarize the weather").await;
+        assert!(
+            before.is_loaded("Bash"),
+            "the eager core is always surfaced"
+        );
+        assert!(
+            !before.is_loaded("pdf_merge"),
+            "a deferred tool is not advertised before it is loaded"
+        );
+
+        // The model loads it by keyword through the registered loader.
+        let loader = set.get(FIND_TOOLS).expect("the loader is registered");
+        let loaded = loader
+            .call(serde_json::json!({ "query": "merge pdf files" }), &ctx())
+            .await;
+        let content = match loaded {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("find_tools failed: {other:?}"),
+        };
+        assert!(content.contains("pdf_merge"), "{content}");
+
+        // Turn 2 shares no tokens either, so only the load can explain the new advertisement.
+        let after = selector.begin_turn(2, "zzz qqq").await;
+        assert!(
+            after.is_loaded("pdf_merge"),
+            "the loaded tool joins the advertised set"
+        );
+
+        // And the call the model would now make executes.
+        let tool = set
+            .get("pdf_merge")
+            .expect("the deferred tool is registered");
+        let outcome = tool.call(serde_json::json!({ "files": [] }), &ctx()).await;
+        let content = match outcome {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("the loaded tool failed: {other:?}"),
+        };
+        assert_eq!(content, "merged");
     }
 }
