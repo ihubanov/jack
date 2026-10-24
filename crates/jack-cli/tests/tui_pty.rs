@@ -4576,3 +4576,942 @@ fn source_gate_numbers_are_unique() {
          {duplicates:?}"
     );
 }
+
+// ===========================================================================
+// #306 / #303 ACCEPTANCE — the spec-lane scenarios, `#[ignore]`d until the harness feature lands.
+//
+// These are written to the CONTRACT and deliberately skipped, so a green CI run cannot be
+// mistaken for a passing acceptance. Each one names the slice that must land before its
+// `#[ignore]` is removed; removing it then produces a REAL red witness, not a vacuous pass.
+//
+// Every row drives the shipped binary under a real pty (`Session`) through a CONTENT-ROUTED
+// scripted gateway. Routing is by the request's top-level `model`: the lead runs `JACK_MODEL`;
+// each child is dispatched with an Agent-tool `model` override (`child-a` / `child-b`), which
+// `ChildFactory::build` applies (crates/jack-cli/src/subagents.rs). A pure connection-order
+// script would race the lead's post-tool call against the child's first model call, so the
+// route is a field of the request, never an arrival index.
+//
+// Where a child seam exists the assertion reads it — which model calls happened and what they
+// carried (`GatewayLog`) — and only then reads the rendered grid for the user surface. No
+// assertion rests on a prompt string, and none claims a behaviour the gateway itself scripted.
+//
+// Contract sources: #306 description; #306 build contract (notes 15456/15472); the operator's
+// live-status addition (note 15455); #303 note 15465 (active-thread tier) and note 15480 (the
+// S2a/S2b split). H- rows are bound in the #303 build contract note (15359) and the S2b note.
+// ---------------------------------------------------------------------------
+
+/// One scripted SSE reply, optionally held so the child is observably still running.
+#[derive(Clone)]
+struct GatewayReply {
+    body: String,
+    delay: Duration,
+}
+
+impl GatewayReply {
+    fn now(body: String) -> Self {
+        Self {
+            body,
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn held(body: String, delay: Duration) -> Self {
+        Self { body, delay }
+    }
+}
+
+/// A model gateway scripted by the request's top-level `model`: a child route answers the child's
+/// model override; every other request takes the next lead reply (the last repeats).
+struct GatewayScript {
+    lead: Vec<GatewayReply>,
+    children: Vec<(String, Vec<GatewayReply>)>,
+}
+
+/// What the gateway was asked, in arrival order — the child-seam evidence a grid assertion alone
+/// cannot give. `served` counts child replies actually written, so "still running" is measured
+/// (its final reply has not been served) rather than inferred from the clock.
+#[derive(Default)]
+struct GatewayLog {
+    lead: Vec<serde_json::Value>,
+    children: Vec<(String, serde_json::Value)>,
+    served: std::collections::BTreeMap<String, usize>,
+}
+
+impl GatewayLog {
+    fn lead_count(&self) -> usize {
+        self.lead.len()
+    }
+
+    /// The lead request body as text (an empty string when that call has not happened).
+    fn lead_body_text(&self, index: usize) -> String {
+        self.lead
+            .get(index)
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    }
+
+    fn child_calls(&self, model: &str) -> usize {
+        self.children.iter().filter(|(m, _)| m == model).count()
+    }
+
+    fn child_served(&self, model: &str) -> usize {
+        *self.served.get(model).unwrap_or(&0)
+    }
+}
+
+/// Parse the JSON body out of a raw HTTP request (`head\r\n\r\nbody`).
+fn request_json(raw: &[u8]) -> Option<serde_json::Value> {
+    let sep = find_bytes(raw, b"\r\n\r\n")?;
+    serde_json::from_slice(&raw[sep + 4..]).ok()
+}
+
+/// Serve a scripted model gateway on loopback. A held reply sleeps on its own writer thread, so a
+/// still-running child never blocks the lead's next request (the `status?` and stall rows need
+/// both in flight at once).
+fn serve_gateway(script: GatewayScript) -> (String, Arc<Mutex<GatewayLog>>) {
+    assert!(
+        !script.lead.is_empty(),
+        "a gateway script needs at least one lead reply"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted gateway");
+    let addr = listener.local_addr().expect("scripted gateway addr");
+    let log = Arc::new(Mutex::new(GatewayLog::default()));
+    let hits = Arc::clone(&log);
+    std::thread::spawn(move || {
+        let mut lead_i = 0usize;
+        let mut child_i: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let raw = read_full_request(&mut sock);
+            let body = request_json(&raw).unwrap_or(serde_json::Value::Null);
+            let model = body
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let (reply, served_model) = match script.children.iter().position(|(m, _)| *m == model)
+            {
+                Some(route) => {
+                    let replies = &script.children[route].1;
+                    let index = {
+                        let mut n = child_i.entry(model.clone()).or_insert(0);
+                        let seen = *n;
+                        *n += 1;
+                        seen
+                    };
+                    let reply = replies[index.min(replies.len() - 1)].clone();
+                    hits.lock().unwrap().children.push((model.clone(), body));
+                    (reply, Some(model))
+                }
+                None => {
+                    let index = lead_i.min(script.lead.len() - 1);
+                    lead_i += 1;
+                    let reply = script.lead[index].clone();
+                    hits.lock().unwrap().lead.push(body);
+                    (reply, None)
+                }
+            };
+            let GatewayReply { body, delay } = reply;
+            let writer_log = Arc::clone(&hits);
+            std::thread::spawn(move || {
+                let mut sock = sock;
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+                // Counted only when the reply is actually WRITTEN: a held final reply is the
+                // evidence that the child was still running at the assertion point.
+                if let Some(model) = served_model {
+                    *writer_log.lock().unwrap().served.entry(model).or_insert(0) += 1;
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), log)
+}
+
+/// A loopback `/v1/judge` stub. `answer` receives the parsed request and returns the response
+/// JSON (`{ "results": { "<check-id>": { "p_yes": p } } }`). Unanswered check ids are omitted,
+/// which is the judge's fail-open `None`.
+fn serve_judge<F>(answer: F) -> String
+where
+    F: Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge stub");
+    let addr = listener.local_addr().expect("judge stub addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let raw = read_full_request(&mut sock);
+            let body = request_json(&raw).unwrap_or(serde_json::Value::Null);
+            let out = answer(&body).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                out.len(),
+                out
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Boot the shipped TUI against a scripted gateway, with per-test env and extra argv.
+fn boot_accept(
+    base_url: &str,
+    home: &std::path::Path,
+    child_env: &[(&str, &str)],
+    extra: &[&str],
+) -> Session {
+    let sess = Session::start_full(base_url, home, extra, true, child_env, true);
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        report_blocked("the composer never appeared");
+    }
+    sess
+}
+
+/// Type `text` and press Enter, with the short gap the dispatch reader needs (the same rhythm the
+/// existing gates use for a prompt).
+fn submit(sess: &Session, text: &str) {
+    sess.send(text.as_bytes());
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+}
+
+/// A scripted `Agent` tool call that dispatches `child_model` in the background.
+fn agent_call(id: &str, description: &str, prompt: &str, child_model: &str) -> String {
+    tool_use_turn_body(
+        id,
+        "Agent",
+        // No `subagent_type`: the child gets the default (general-purpose) allowlist, so a tool
+        // the acceptance needs (e.g. `SendMessage`) is not refused by an Explore allowlist before
+        // the feature under test is reached.
+        &serde_json::json!({
+            "description": description,
+            "prompt": prompt,
+            "run_in_background": true,
+            "model": child_model,
+        })
+        .to_string(),
+    )
+}
+
+/// The `[thread]` lines the active-thread tier wrote to `JACK_DYN_MEM_DEBUG_FILE`.
+fn thread_lines(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("[thread]"))
+        .map(str::to_string)
+        .collect()
+}
+
+const BRIEF_A: &str = "survey the parser internals";
+const BRIEF_B: &str = "watch the CI pipeline";
+const RESULT_A: &str = "the parser drops empty input at line 88";
+const RESULT_B: &str = "CI is green on job build";
+
+/// #306 S1 row 1 — a finished background report is relayed with **no further user input**.
+///
+/// Contract: when a background sub-agent finishes, the interactive session starts a lead turn on
+/// its own; the report is never waited on by a user message. Closing assertion: the relayed
+/// outcome renders after the dispatch turn ends and the gateway records the autonomous lead call.
+#[test]
+#[ignore = "#306 S1: the interactive driver does not yet wake on a background report"]
+fn accept_306_report_is_relayed_with_no_user_input() {
+    let _serial = pty_lock();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Find why the parser drops empty input.",
+                "child-a",
+            )),
+            GatewayReply::now(text_turn_body("Explore is on it; I will report back.")),
+            GatewayReply::now(text_turn_body(RESULT_A)),
+        ],
+        children: vec![(
+            "child-a".to_string(),
+            vec![GatewayReply::now(text_turn_body(RESULT_A))],
+        )],
+    });
+    let home = private_home("306-relay");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "find the parser bug and report back to me");
+
+    // Nothing else is typed after this point — that is the row's whole point.
+    let relayed = sess.wait_for(30, |s| s.grid_text().contains(RESULT_A));
+    let leads = log.lock().unwrap().lead_count();
+    assert!(
+        relayed,
+        "the finished background report was NEVER relayed without user input (#306 S1). \
+         lead requests={leads}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        leads >= 3,
+        "no autonomous lead turn started: the lead made {leads} request(s), so the report waited \
+         for a user message (#306 S1)"
+    );
+}
+
+/// #306 S1 row 3 — a report that lands while the user is typing is relayed, never lost.
+///
+/// The discriminating assertion is ORDER at the seam: the user's second turn is answered first
+/// (`lead[2]` carries their words), and the relay turn is the one after it (`lead[3]` carries the
+/// folded report). A harness that relays mid-typing would invert those two.
+#[test]
+#[ignore = "#306 S1: pending_relay / composer-empty gating is not built"]
+fn accept_306_report_arriving_while_user_types_is_not_lost() {
+    let _serial = pty_lock();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Find why the parser drops empty input.",
+                "child-a",
+            )),
+            GatewayReply::now(text_turn_body("Explore is on it.")),
+            GatewayReply::now(text_turn_body("Lexer check queued after the current turn.")),
+            GatewayReply::now(text_turn_body(RESULT_A)),
+        ],
+        children: vec![(
+            "child-a".to_string(),
+            // Held past the typing window: the report must arrive WHILE the user's text is
+            // unsent, so the row tests the queue rather than a relay that already happened.
+            vec![GatewayReply::held(
+                text_turn_body(RESULT_A),
+                Duration::from_millis(5000),
+            )],
+        )],
+    });
+    let home = private_home("306-typing");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "find the parser bug and report back to me");
+    assert!(
+        sess.wait_for(30, |_| log.lock().unwrap().lead_count() >= 2),
+        "the dispatch turn never ended"
+    );
+
+    // The child is still held, so type WITHOUT submitting: the report lands while the composer
+    // is non-empty, which is exactly the queueing arm.
+    sess.send(b"also check the lexer");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !sess.grid_text().contains(RESULT_A),
+        "the report was relayed while the composer held unsent user text — it must wait for the \
+         user's turn to end (or for idle), never interleave it (#306 S1)"
+    );
+    sess.send(b"\r");
+
+    let seen = sess.wait_for(30, |s| {
+        s.grid_text().contains("Lexer check queued") && s.grid_text().contains(RESULT_A)
+    });
+    let (leads, second, third) = {
+        let log = log.lock().unwrap();
+        (
+            log.lead_count(),
+            log.lead_body_text(2),
+            log.lead_body_text(3),
+        )
+    };
+    assert!(
+        seen,
+        "the pending report was lost when a user turn intervened (#306 S1). lead requests={leads}\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        leads >= 4,
+        "the report was never relayed after the user's turn: lead requests={leads}"
+    );
+    assert!(
+        second.contains("also check the lexer"),
+        "the user's turn was not the request immediately after the report arrived — the relay \
+         interleaved with a running/typed turn"
+    );
+    assert!(
+        third.contains(RESULT_A),
+        "the relay turn did not carry the folded report ({RESULT_A})"
+    );
+}
+
+/// #306 S1 row 2 — two children finishing together are relayed in ONE lead turn.
+///
+/// The count is the assertion: dispatch A → dispatch B → end → began, plus exactly ONE relay turn.
+/// A second relay turn would be a fifth lead request (and is the defect the row exists to catch).
+#[test]
+#[ignore = "#306 S1: coalescing + one autonomous turn per batch is not built"]
+fn accept_306_two_reports_are_relayed_in_one_turn() {
+    let _serial = pty_lock();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Find why the parser drops empty input.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call(
+                "agent-b",
+                BRIEF_B,
+                "Watch the CI pipeline and report the outcome.",
+                "child-b",
+            )),
+            GatewayReply::now(text_turn_body("Both are working; I will report back.")),
+            GatewayReply::now(text_turn_body(&format!(
+                "Explore A: {RESULT_A}. Explore B: {RESULT_B}."
+            ))),
+        ],
+        children: vec![
+            (
+                "child-a".to_string(),
+                vec![GatewayReply::now(text_turn_body(RESULT_A))],
+            ),
+            (
+                "child-b".to_string(),
+                vec![GatewayReply::now(text_turn_body(RESULT_B))],
+            ),
+        ],
+    });
+    let home = private_home("306-two");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser and watch CI, then report back");
+
+    let both = sess.wait_for(30, |s| {
+        s.grid_text().contains(RESULT_A) && s.grid_text().contains(RESULT_B)
+    });
+    assert!(both, "both finished reports were not relayed (#306 S1)");
+    // Let any spurious second relay turn reach the gateway before counting.
+    std::thread::sleep(Duration::from_millis(500));
+    let (leads, relay) = {
+        let log = log.lock().unwrap();
+        (log.lead_count(), log.lead_body_text(3))
+    };
+    assert_eq!(
+        leads, 4,
+        "two reports finishing together must be relayed in ONE turn: expected 4 lead requests \
+         (two dispatches, the turn end, one relay), saw {leads}"
+    );
+    assert!(
+        relay.contains(RESULT_A) && relay.contains(RESULT_B),
+        "the single relay turn did not carry BOTH folded reports"
+    );
+}
+
+/// #306 S1/row 6 — the report-back gate forces a continuation when the final message is only
+/// bookkeeping. The judge stub answers the `report` check below the bar (0.0); the harness must
+/// inject its nudge and run exactly one more turn that tells the user the outcome.
+#[test]
+#[ignore = "#306: the gate exists but no autonomous turn reaches it yet"]
+fn accept_306_report_back_gate_blocks_bookkeeping_only_final_message() {
+    let _serial = pty_lock();
+    let checks = Arc::new(Mutex::new(0u32));
+    let hits = Arc::clone(&checks);
+    let judge = serve_judge(move |body| {
+        let mut results = serde_json::Map::new();
+        if let Some(map) = body.get("checks").and_then(serde_json::Value::as_object) {
+            if map.contains_key("report") {
+                *hits.lock().unwrap() += 1;
+                results.insert("report".to_string(), serde_json::json!({ "p_yes": 0.0 }));
+            }
+        }
+        serde_json::json!({ "results": results })
+    });
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Find why the parser drops empty input.",
+                "child-a",
+            )),
+            GatewayReply::now(text_turn_body("Explore is on it.")),
+            GatewayReply::now(text_turn_body("Standing by — no action needed.")),
+            GatewayReply::now(text_turn_body(RESULT_A)),
+        ],
+        children: vec![(
+            "child-a".to_string(),
+            vec![GatewayReply::now(text_turn_body(RESULT_A))],
+        )],
+    });
+    let home = private_home("306-gate");
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+    submit(&sess, "find the parser bug and report back to me");
+
+    let relayed = sess.wait_for(30, |s| s.grid_text().contains(RESULT_A));
+    let (leads, last) = {
+        let log = log.lock().unwrap();
+        (log.lead_count(), log.lead_body_text(3))
+    };
+    let consulted = *checks.lock().unwrap();
+    assert!(
+        relayed,
+        "the bookkeeping-only final message was accepted: the outcome was never told to the user \
+         (#306 report-back gate). lead requests={leads}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        leads, 4,
+        "the gate must force EXACTLY ONE continuation: expected 4 lead requests, saw {leads}"
+    );
+    assert!(
+        consulted >= 1,
+        "the gate never consulted its judge — the forced continuation has no measured cause"
+    );
+    assert!(
+        last.contains("[report-back]"),
+        "the fourth lead request does not carry the harness nudge; the continuation was not \
+         the gate's"
+    );
+}
+
+/// #306 S2 (operator addition, note 15455) — the user surface shows a live line per running
+/// child, and the child was a REAL background child (the gateway saw its model calls and its
+/// tool round). Both children are still running: their final replies have not been served.
+#[test]
+#[ignore = "#306 S2: TaskEntry activity + the TUI teammate block are not wired"]
+fn accept_306_live_status_lines_show_running_children() {
+    let _serial = pty_lock();
+    let held = Duration::from_secs(10);
+    let child_script = || {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body(RESULT_A), held),
+        ]
+    };
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
+            GatewayReply::now(text_turn_body("Both are working.")),
+        ],
+        children: vec![
+            ("child-a".to_string(), child_script()),
+            ("child-b".to_string(), child_script()),
+        ],
+    });
+    let home = private_home("306-live");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser and watch CI");
+
+    let shown = sess.wait_for(30, |s| {
+        let grid = s.grid_text();
+        grid.contains(BRIEF_A) && grid.contains(BRIEF_B) && grid.contains("agent.rs")
+    });
+    let (calls_a, served_a, calls_b, served_b) = {
+        let log = log.lock().unwrap();
+        (
+            log.child_calls("child-a"),
+            log.child_served("child-a"),
+            log.child_calls("child-b"),
+            log.child_served("child-b"),
+        )
+    };
+    assert!(
+        shown,
+        "no live status line (name/brief/activity) for the running children (#306 S2)\n\
+         child-a calls={calls_a} served={served_a}; child-b calls={calls_b} served={served_b}\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        calls_a >= 2 && calls_b >= 2,
+        "the status block did not correspond to real children: expected each child to make a \
+         tool round (2 calls), saw child-a={calls_a} child-b={calls_b}"
+    );
+    assert_eq!(
+        (served_a, served_b),
+        (1, 1),
+        "a child's final reply had already been served — the line was not read while it was \
+         RUNNING"
+    );
+}
+
+/// #306 S2 (note 15455) — a content milestone from a child reaches the lead without any user
+/// input. The child emits it with `SendMessage`; the lead's relay request must CARRY that line
+/// (seam evidence) and the surface must show the child's lifecycle notice.
+#[test]
+#[ignore = "#306 S2/R6: children have no SendMessage transport and no milestone notices"]
+fn accept_306_milestone_is_posted_without_a_prompt() {
+    let _serial = pty_lock();
+    let milestone = "opened MR !999";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(text_turn_body("Explore is on it.")),
+            GatewayReply::now(text_turn_body("Explore finished; see the notice above.")),
+        ],
+        children: vec![(
+            "child-a".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "msg-1",
+                    "SendMessage",
+                    &serde_json::json!({ "to": "lead", "message": milestone }).to_string(),
+                )),
+                GatewayReply::now(text_turn_body("done")),
+            ],
+        )],
+    });
+    let home = private_home("306-milestone");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser");
+
+    let posted = sess.wait_for(30, |s| s.grid_text().contains(milestone));
+    let (leads, carried) = {
+        let log = log.lock().unwrap();
+        let leads = log.lead_count();
+        (
+            leads,
+            (2..leads).any(|i| log.lead_body_text(i).contains(milestone)),
+        )
+    };
+    assert!(
+        posted && leads >= 3,
+        "the child's milestone never reached the user without a prompt (#306 S2/R6). \
+         lead requests={leads}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        carried,
+        "no lead request after the dispatch carries the child milestone — nothing delivered it, \
+         so the rendered line could only be fabricated"
+    );
+}
+
+/// #306 S2 (note 15455) — `status?` mid-run is answered from the injected live state while both
+/// children keep running. The seam assertion is the `<teammates>` block in the status turn's
+/// request: the answer is grounded in rendered harness state, not invented by the model.
+#[test]
+#[ignore = "#306 S2: the <teammates> injection and the live block do not exist"]
+fn accept_306_status_question_is_answered_mid_run() {
+    let _serial = pty_lock();
+    let held = Duration::from_secs(10);
+    let child_script = || {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body(RESULT_A), held),
+        ]
+    };
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
+            GatewayReply::now(text_turn_body("Both are working.")),
+            GatewayReply::now(text_turn_body(
+                "Both teammates are running: A is reading agent.rs; B is watching CI.",
+            )),
+        ],
+        children: vec![
+            ("child-a".to_string(), child_script()),
+            ("child-b".to_string(), child_script()),
+        ],
+    });
+    let home = private_home("306-status");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser and watch CI");
+    assert!(
+        sess.wait_for(30, |_| log.lock().unwrap().lead_count() >= 3),
+        "the dispatch turn never ended"
+    );
+
+    submit(&sess, "status?");
+    let answered = sess.wait_for(30, |s| s.grid_text().contains("Both teammates are running"));
+    let (status_body, served_a, served_b) = {
+        let log = log.lock().unwrap();
+        (
+            log.lead_body_text(3),
+            log.child_served("child-a"),
+            log.child_served("child-b"),
+        )
+    };
+    assert!(
+        answered,
+        "a mid-run `status?` was not answered (#306 S2)\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        status_body.contains("<teammates>")
+            && status_body.contains(BRIEF_A)
+            && status_body.contains(BRIEF_B),
+        "the status turn's request carries no live <teammates> state (or omits a child): the \
+         answer was not grounded in harness-rendered state"
+    );
+    assert_eq!(
+        (served_a, served_b),
+        (1, 1),
+        "a child was interrupted to answer `status?` — its final reply had already been served"
+    );
+}
+
+/// #306 S2 (note 15455) — a child that stops making progress is FLAGGED as stalled and is never
+/// auto-cancelled. `JACK_STALL_SECS=2`; the child's final reply is held well past that.
+#[test]
+#[ignore = "#306 S2: TaskStatus::Stalled and the stall watcher are not built"]
+fn accept_306_stalled_child_is_flagged_not_cancelled() {
+    let _serial = pty_lock();
+    let held = Duration::from_secs(10);
+    let child_script = || {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body(RESULT_A), held),
+        ]
+    };
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
+            GatewayReply::now(text_turn_body("Both are working.")),
+        ],
+        children: vec![
+            ("child-a".to_string(), child_script()),
+            ("child-b".to_string(), child_script()),
+        ],
+    });
+    let home = private_home("306-stall");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[("JACK_DYN_MEM_THREAD", "0"), ("JACK_STALL_SECS", "2")],
+        &["--debug-file", debug_s.as_str()],
+    );
+    submit(&sess, "survey the parser and watch CI");
+
+    let flagged = sess.wait_for(30, |s| s.grid_text().contains("no activity for"));
+    let (served_a, served_b) = {
+        let log = log.lock().unwrap();
+        (log.child_served("child-a"), log.child_served("child-b"))
+    };
+    assert!(
+        flagged,
+        "no stalled notice appeared after >2 s of child inactivity (#306 S2)\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        (served_a, served_b),
+        (1, 1),
+        "a stalled child was auto-cancelled — stall flags, it never cancels (#306 S2)"
+    );
+    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        log_text.contains("[teammate]") && log_text.contains("Stalled"),
+        "the stall transition is absent from the --debug log; the flag has no measured cause"
+    );
+}
+
+/// #303 (note 15465) — the active-thread tier across objective A → referent → standing rule →
+/// objective B → back to A → "thanks, that's done".
+///
+/// Each turn's judge verdict is scripted from the CONTRACT, not from the implementation: the pin
+/// check says yes only to an objective/referent, the switch check says yes only to B, and the
+/// retire checks say yes only to the closing turn. The `[thread] pins:` lines are the assertion
+/// surface (they quote every live pin verbatim).
+///
+/// Two clauses need the fold seam to be observable on the wire (a short scripted transcript never
+/// exceeds the fold budget): the rule's presence in the STANDING slots and A's presence in the
+/// done ledger. They are bound to the S2b/H- rows; they are deliberately NOT asserted here rather
+/// than asserted vacuously.
+///
+/// The "no added reply latency" clause is a design property of the fire-and-forget thread, not a
+/// wall-clock observable on a contended runner — timing it here would manufacture flakes (#244).
+///
+/// Scope note: the supervisor assigned this row from note 15465. A later architectural relay
+/// reports a narrowing to completion-only (active-thread per-turn pins out); that relay is
+/// unverified and is NOT treated as a ruling here. If it is confirmed, retarget this row rather
+/// than leaving a green skip standing in for the tier.
+#[test]
+#[ignore = "#303 S2b: standing/identity slots and retire-without-pin are not implemented"]
+fn accept_303_thread_tier_objective_switch_and_done() {
+    let _serial = pty_lock();
+    const TURN_A: &str = "Objective A: make the parser reject empty input";
+    const TURN_REFERENT: &str = "Also, when I say my table I mean the conformance fixtures table";
+    const TURN_RULE: &str = "Never touch the golden fixtures without asking";
+    const TURN_B: &str = "Objective B: speed up the lexer";
+    const TURN_BACK: &str = "Back to A: make the parser reject empty input again";
+    const TURN_DONE: &str = "thanks, that's done";
+    const TURN_AFTER: &str = "ok";
+
+    let judge_url = serve_judge(move |body| {
+        let turn = body
+            .pointer("/context/turn")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mut results = serde_json::Map::new();
+        if let Some(checks) = body.get("checks").and_then(serde_json::Value::as_object) {
+            for id in checks.keys() {
+                let p: f64 = match id.as_str() {
+                    "pin" => {
+                        if turn.contains("parser reject empty input") || turn.contains("my table") {
+                            0.95
+                        } else {
+                            0.05
+                        }
+                    }
+                    "switch" => {
+                        if turn.contains("speed up the lexer") {
+                            0.95
+                        } else {
+                            0.05
+                        }
+                    }
+                    // The referent turn names a term; every other pinnable turn is an objective.
+                    "head" => {
+                        if turn.contains("my table") {
+                            0.05
+                        } else {
+                            0.95
+                        }
+                    }
+                    // A retire check is keyed by the id of the pin it judges.
+                    _ => {
+                        if turn.contains("that's done") {
+                            0.95
+                        } else {
+                            0.05
+                        }
+                    }
+                };
+                results.insert(id.clone(), serde_json::json!({ "p_yes": p }));
+            }
+        }
+        serde_json::json!({ "results": results })
+    });
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-thread");
+    let debug = home.join("dynmem-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_DYN_MEM_DEBUG_FILE", debug_s.as_str()),
+            ("JACK_JUDGE_URL", judge_url.as_str()),
+        ],
+        &[],
+    );
+
+    let turns = [
+        TURN_A,
+        TURN_REFERENT,
+        TURN_RULE,
+        TURN_B,
+        TURN_BACK,
+        TURN_DONE,
+        TURN_AFTER,
+    ];
+    for (index, text) in turns.iter().enumerate() {
+        submit(&sess, text);
+        let want = index + 1;
+        assert!(
+            sess.wait_for(30, |_| thread_lines(&debug).len() >= want),
+            "the tier did not judge turn {} ({text:?}); debug:\n{}",
+            index + 1,
+            std::fs::read_to_string(&debug).unwrap_or_default()
+        );
+    }
+
+    let lines = thread_lines(&debug);
+    assert!(
+        lines[0].contains(TURN_A),
+        "objective A was not pinned verbatim: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(TURN_REFERENT),
+        "the referent turn was not pinned: {}",
+        lines[1]
+    );
+    assert!(
+        !lines[2].contains(TURN_RULE),
+        "a standing rule was pinned as a live OBJECTIVE {}. A standing rule belongs to the \
+         standing slots and is never retired by the objective path (#303 note 15465)",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains("speed up the lexer"),
+        "objective B was not pinned: {}",
+        lines[3]
+    );
+    assert!(
+        !lines[3].contains("parser reject empty input"),
+        "objective A survived the clean switch to B: {}",
+        lines[3]
+    );
+    assert!(
+        lines[4].contains("parser reject empty input"),
+        "objective A did not resurface when the user returned to it: {}",
+        lines[4]
+    );
+    assert!(
+        !lines[5].contains("parser reject empty input"),
+        "the objective the user closed with {TURN_DONE:?} stayed live: {}",
+        lines[5]
+    );
+    assert!(
+        !lines[5].contains(TURN_DONE),
+        "the closing acknowledgement was itself pinned as an objective: {}",
+        lines[5]
+    );
+    assert!(
+        !lines[6].contains("parser reject empty input"),
+        "objective A reappeared after the turn that resolved it: {}",
+        lines[6]
+    );
+}
