@@ -778,8 +778,9 @@ struct Prepared {
     reports: NotificationChannel,
     /// #306 S1: the spawn registry, so `-p` also waits for a child that has not finished yet.
     tasks: Arc<jack_core::TaskRegistry>,
-    /// #306 S1: woken by [`NotificationChannel::on_report`] so the headless wait stops sleeping
-    /// the instant a report lands instead of polling the queue.
+    /// #306 S2: woken by [`jack_core::TaskRegistry::on_change`] so the headless wait stops
+    /// sleeping the instant the registry settles a child — after the dispatcher has deposited
+    /// its report — instead of polling the queue.
     relay_wake: Arc<tokio::sync::Notify>,
 }
 
@@ -962,17 +963,18 @@ async fn prepare(
     // Wrapping the existing runner in an `AgentToolRunner` intercepts `Agent` calls and dispatches
     // them; every other tool still falls through to `SendMessageRunner`.
     let channel = NotificationChannel::new();
-    // #306 S1 (headless half): `-p` waits for a background report after its turn ends, so the
-    // wake hook is installed here, once, on the one channel every child deposits into. The
-    // permit `notify_one` leaves behind closes the check-then-wait window in the driver loop.
+    // #306 S2 (note 15456 R1): `-p` waits for a background report after its turn ends. The wake
+    // lives on the REGISTRY — the one decision point — not on the channel. The dispatcher deposits
+    // the report and then finishes the entry, so this wake observes a non-empty queue. The permit
+    // `notify_one` leaves behind closes the check-then-wait window in the driver loop.
     let relay_wake = Arc::new(tokio::sync::Notify::new());
-    {
-        let wake = Arc::clone(&relay_wake);
-        channel.on_report(move || wake.notify_one());
-    }
     // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
     // runner (which registers every child it starts).
     let tasks = jack_core::TaskRegistry::shared();
+    {
+        let wake = Arc::clone(&relay_wake);
+        tasks.on_change(move || wake.notify_one());
+    }
     // #174 / umbrella #256: arm the lifecycle seam with THIS session's id, transcript path and
     // cwd, once for the whole session. The `Agent` runner gets a clone for the subagent pair; the
     // `-p` driver fires the turn-loop quartet over this one.

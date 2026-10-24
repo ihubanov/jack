@@ -49,9 +49,30 @@ pub struct TaskEntry {
 }
 
 /// The lead's shared record of dispatched children.
-#[derive(Debug, Default)]
+///
+/// #306 S2 (note 15456 R1): the registry is the ONE wake decision point. `register`, `finish` and
+/// the S2 activity updates bump the installed waker; both drivers (interactive and `-p`) install a
+/// callback that only calls `Notify::notify_one`. [`crate::NotificationChannel`] no longer carries
+/// a waker — it is a pure report queue — so a relay cannot be decided in two places.
+#[derive(Default)]
 pub struct TaskRegistry {
     entries: Mutex<Vec<TaskEntry>>,
+    /// The runtime-agnostic wake callback (#306 S2). Shared behind an `Arc` so a clone reaches the
+    /// same callback; core stays free of a tokio type here, exactly as the channel's S1 hook was.
+    waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for TaskRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let entries = self
+            .entries
+            .lock()
+            .map(|entries| entries.len())
+            .unwrap_or(0);
+        f.debug_struct("TaskRegistry")
+            .field("entries", &entries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TaskRegistry {
@@ -67,12 +88,30 @@ impl TaskRegistry {
         Arc::new(Self::new())
     }
 
+    /// Install the wake callback invoked after any lifecycle change (#306 S2). It runs on the
+    /// **changing** thread, so it must be cheap and must not block on the session's executor — the
+    /// drivers' callbacks only call `Notify::notify_one`. A later call replaces the previous one.
+    pub fn on_change(&self, waker: impl Fn() + Send + Sync + 'static) {
+        *self.waker.lock().expect("task waker poisoned") = Some(Arc::new(waker));
+    }
+
+    /// Fire the installed wake callback, if any. Clone the callback out and release the lock
+    /// BEFORE calling it, so a waker that (however indirectly) reaches back into the registry can
+    /// never deadlock the changing thread.
+    fn wake(&self) {
+        let waker = self.waker.lock().expect("task waker poisoned").clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
     /// Record a spawn and return its id. An empty brief is recorded as-is — the acceptance
     /// asserts on it, so silently repairing it would hide exactly the defect the registry exists
     /// to surface.
     pub fn register(&self, entry: TaskEntry) -> String {
         let id = entry.id.clone();
         self.entries.lock().unwrap().push(entry);
+        self.wake();
         id
     }
 
@@ -87,6 +126,7 @@ impl TaskRegistry {
         {
             entry.status = status;
         }
+        self.wake();
     }
 
     /// Everything registered, in spawn order.

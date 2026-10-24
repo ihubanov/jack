@@ -113,6 +113,15 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             if let Some(hooks) = &job.hooks {
                 hooks.stop(&job.handle.id, &job.agent_type, None, &report);
             }
+            // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
+            // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
+            // reversing these two would let the driver wake, find nothing, and sleep past the
+            // report until the next unrelated event.
+            job.channel.notify(CompletionNotification {
+                handle: job.handle.clone(),
+                report,
+                is_error,
+            });
             // #303 S1: close the registry entry the dispatch opened — a background child that
             // never joins would hold the worker cap down forever.
             if let Some(tasks) = &job.tasks {
@@ -125,11 +134,6 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     },
                 );
             }
-            job.channel.notify(CompletionNotification {
-                handle: job.handle,
-                report,
-                is_error,
-            });
         });
     }
 }

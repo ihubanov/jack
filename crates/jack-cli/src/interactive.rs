@@ -613,20 +613,22 @@ pub async fn run_interactive(
     // to end — and a burst is drained into ONE relay request (coalescing).
     let reports_inbox = NotificationChannel::new();
     let relay_reports = NotificationChannel::new();
-    // The idle REPL waits for a keystroke OR a report. `Notify` stores a permit, so a report
-    // deposited between two waits is never missed (no polling).
+    // The idle REPL waits for a keystroke OR a lifecycle change. `Notify` stores a permit, so a
+    // change between two waits is never missed (no polling).
     let report_wake = Arc::new(tokio::sync::Notify::new());
+    // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
+    // runner (which registers every child it starts).
+    let tasks = jack_core::TaskRegistry::shared();
+    // #306 S2 (note 15456 R1): the registry is the ONE wake point. The dispatcher deposits the
+    // report and THEN finishes the entry, so this wake observes a non-empty `reports_inbox`.
     {
         let wake = Arc::clone(&report_wake);
-        reports_inbox.on_report(move || wake.notify_one());
+        tasks.on_change(move || wake.notify_one());
     }
     // #252: the queued-user-prompt channel, shared by the turn (which peeks it at every tool round,
     // non-destructively) and this loop (which deposits a prompt typed mid-turn and, once the turn
     // settles, drains it to give it its own turn).
     let queued_prompts = jack_core::PromptQueue::new();
-    // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
-    // runner (which registers every child it starts).
-    let tasks = jack_core::TaskRegistry::shared();
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
