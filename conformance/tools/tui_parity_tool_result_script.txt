@@ -1,0 +1,26 @@
+# TUI #295/U6 keystroke script — a LONG TOOL RESULT, not a greeting.
+# Consumed by tui_parity_gate.py. One step per line; '#' comments and blanks are ignored.
+#
+# WHY A SECOND SCRIPT: tui_parity_script.txt is the 120x40 parity oracle's control and must not
+# move. Its turn renders no tool call, so `CAPTURE DIFF: IDENTICAL — all 4 step(s) match` on it
+# cannot witness U6 (a long tool result folding and truncating under its call).
+#
+# HOW TO RUN IT: `--record DIR --jack BIN --cols 160 --rows 40 --mock-tool Read
+# --script conformance/tools/tui_parity_tool_result_script.txt`. With `--mock-tool Read` the
+# harness answers the first model call with a `Read` tool_use for `long-tool-result.json` — one
+# line of JSON (~1000 characters) it writes into the clean fixture repo — and the next call with
+# the end-turn text. Without that flag the mock is text-only and this script would record a
+# greeting; the capture's manifest then says `mock_tool: "Read"`, and two captures with different
+# mock scenarios refuse to diff (exit 2).
+#
+# WHAT A GREEN MUST SHOW (judge the capture grid, not only the diff): in the `submit` step there
+# is a tool-call row `● Read(long-tool-result.json)`; beneath it the result's first row starts at
+# the `  ⎿  ` lead-in, its continuation row is INDENTED five spaces (hangs under the call, never
+# flush-left at column 0), and the last row ends `… +N chars`. A flush-left wrapped stripe, or the
+# whole 1000-character line drawn across the pane, is the pre-U6 defect — a red, not a pass.
+#
+# Steps: paint -> type a prompt -> submit (the turn runs Read) -> ctrl-c.
+paint
+type read the long tool result fixture
+submit
+ctrl-c

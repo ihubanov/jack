@@ -23,6 +23,14 @@ the previous merged capture at the same window). Capture and diff never touch th
 oracle or `conformance/fixtures/tui/parity/`: re-recording that baseline would invalidate its
 own PASS control.
 
+A capture that must SHOW A TOOL RESULT (#295/U6) adds `--mock-tool Read`: the mock gateway then
+answers the FIRST model call with a `tool_use` for `Read` of `long-tool-result.json` — a one-line
+JSON the gate writes into the clean fixture repo — and every later call with the end-turn text.
+The flag is default-OFF, so the 120x40 oracle and the existing 160x40 chain are untouched; it is
+valid only with `--record` and is recorded in the manifest, because a capture that rendered a tool
+row must never be compared against one that had no tool turn. See
+`conformance/tools/tui_parity_tool_result_script.txt` for the matching keystroke script.
+
 Two oracle forms: a LIVE reference (`--ref`, flaky at startup, retried) or RECORDED reference grids
 (`--baseline`, the stable form used in CI: `conformance/fixtures/tui/parity`). Take the baseline
 with `--record DIR --jack <reference>` — the recorded grids are normalised at write time.
@@ -264,18 +272,90 @@ def _sse_body(reply: str) -> bytes:
     return "".join(f"event: {n}\ndata: {json.dumps(d)}\n\n" for n, d in events).encode()
 
 
+# --- the #295/U6 tool-result scenario ---------------------------------------------------------
+# A text-only turn can never render a tool row, so a capture built on it cannot witness U6 (a long
+# tool result folding and truncating under its call). `--mock-tool Read` makes the FIRST model call
+# a `tool_use` and the next one the end-turn, so the post-`submit` frame contains a REAL tool call
+# and result. Both are fixed against the clean fixture repo, like everything else the gate drives:
+# the `Read` returns one line of JSON the gate writes there, ~1000 characters, which is the shape
+# U6 fixes (a one-line JSON blob that used to wrap into a flush-left stripe under its call).
+MOCK_TOOL_NAME = "Read"
+MOCK_TOOL_FILE = "long-tool-result.json"
+MOCK_TOOL_CONTENT = json.dumps(
+    {"matches": [f"crates/jack-tui/src/tool_render.rs:{n}:0" for n in range(1, 25)]},
+    separators=(",", ":"),
+) + "\n"
+
+
+def _sse_tool_body(tool_id: str, name: str, tool_input: str, first_text: str = "") -> bytes:
+    """One Messages SSE turn whose LAST block is a `tool_use` — the shape the TUI executes."""
+    events = [
+        ("message_start", {"type": "message_start", "message": {"id": "parity-tool",
+            "type": "message", "role": "assistant", "content": [], "model": "parity",
+            "stop_reason": None, "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 0}}}),
+        ("content_block_start", {"type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+            "delta": {"type": "text_delta", "text": first_text}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        ("content_block_start", {"type": "content_block_start", "index": 1,
+            "content_block": {"type": "tool_use", "id": tool_id, "name": name, "input": {}}}),
+        ("content_block_delta", {"type": "content_block_delta", "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": tool_input}}),
+        ("content_block_stop", {"type": "content_block_stop", "index": 1}),
+        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(f"event: {n}\ndata: {json.dumps(d)}\n\n" for n, d in events).encode()
+
+
 class _MockGateway:
-    """Serve the fixed SSE turn on 127.0.0.1 for every request until closed."""
-    def __init__(self):
+    """Serve a fixed SSE turn on 127.0.0.1 for every request until closed.
+
+    `tool_use` is `(name, input_json)` for the U6 scenario: the FIRST request is answered with a
+    `tool_use` and every later one (the follow-up carrying the tool result) with the end-turn text.
+    Without it every request gets the text-only turn, byte-identical to what this gateway has
+    always served.
+    """
+    def __init__(self, tool_use=None):
         import http.server
         import threading
-        body = _sse_body(MOCK_REPLY)
+        self._lock = threading.Lock()
+        self._hits = 0
+        self._text = _sse_body(MOCK_REPLY)
+        self._tool = (_sse_tool_body("parity-tool-1", tool_use[0], tool_use[1])
+                      if tool_use else None)
+
+        owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):  # silence per-request logging
                 pass
 
-            def _reply(self):
+            def _drain(self):
+                # Read the WHOLE request before answering: closing with unread bytes sends an RST
+                # that aborts the client's body read (the in-tree harness learned this in #244,
+                # and the tool-result follow-up body is the largest this gateway will see).
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = 0
+                if n:
+                    self.rfile.read(n)
+
+            def _reply(self, count=False):
+                self._drain()
+                body = owner._text
+                if count:
+                    # Only a MODEL call advances the scenario: a health GET must not consume the
+                    # tool turn and leave the capture with no tool row.
+                    with owner._lock:
+                        hit = owner._hits
+                        owner._hits += 1
+                    if owner._tool is not None and hit == 0:
+                        body = owner._tool
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(body)))
@@ -283,8 +363,11 @@ class _MockGateway:
                 self.end_headers()
                 self.wfile.write(body)
 
-            do_POST = _reply
-            do_GET = _reply
+            def do_POST(self):
+                self._reply(count=True)
+
+            def do_GET(self):
+                self._reply()
 
         self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self._srv.server_address[1]}"
@@ -543,7 +626,8 @@ def load_baseline(dir_path, steps):
 
 
 def record_baseline(dir_path, steps, snaps, oracle, exited,
-                    cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None):
+                    cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None,
+                    mock_tool=None):
     """Write the oracle's grids, NORMALISED, plus a manifest naming window/script/oracle.
 
     The same writer serves the 120x40 parity baseline and the #295 capture: a capture is just a
@@ -564,6 +648,10 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
     }
     if capture_label:
         manifest["capture_label"] = capture_label
+    if mock_tool:
+        # A capture that rendered a TOOL ROW must never be diffed against one that had no tool
+        # turn: the manifest carries the scenario so the comparison can refuse, not mislead.
+        manifest["mock_tool"] = mock_tool
     with open(os.path.join(dir_path, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
         f.write("\n")
@@ -613,6 +701,12 @@ def compare_captures(before_dir, after_dir):
     if [l for l, _ in before] != [l for l, _ in after]:
         sys.exit(f"tui_parity_gate: script mismatch {[l for l, _ in before]} vs "
                  f"{[l for l, _ in after]} — a before/after pair must run the SAME script")
+    # The script LABEL cannot see the mock scenario: the same script run with and without
+    # `--mock-tool` would compare a tool-row capture against one that never made a tool call.
+    # Missing key = the original text-only turn, so existing captures keep their meaning.
+    if bm.get("mock_tool") != am.get("mock_tool"):
+        sys.exit(f"tui_parity_gate: mock-tool mismatch {bm.get('mock_tool')!r} vs "
+                 f"{am.get('mock_tool')!r} — a before/after pair must run the SAME mock scenario")
     results = []
     for (label, br), (_, ar) in zip(before, after):
         diff = []
@@ -1025,11 +1119,38 @@ def self_test():
         except SystemExit:
             ok("a window mismatch is exit 2, never a PASS")
 
+    # The U6 tool-result scenario: a DIFFERENT SSE shape (a `tool_use` block), a fixture that is
+    # one LONG line, and a capture comparison that refuses to pair it with a text-only capture
+    # even when the script labels are identical.
+    if b"tool_use" in _sse_tool_body("t1", "Read", "{}") and \
+            b"tool_use" not in _sse_body(MOCK_REPLY):
+        ok("the tool-result turn emits a tool_use block; the text turn never does")
+    else:
+        bad("the tool-result turn must emit a tool_use block the text turn does not")
+    if len(MOCK_TOOL_CONTENT.strip()) > 512 and "\n" not in MOCK_TOOL_CONTENT.strip():
+        ok("the tool-result fixture is ONE long line (the U6 fold shape)")
+    else:
+        bad(f"the tool-result fixture must be one long line: {MOCK_TOOL_CONTENT[:80]!r}…")
+    with tempfile.TemporaryDirectory() as td:
+        tool_dir = os.path.join(td, "tool")
+        text_dir = os.path.join(td, "text")
+        st = [("paint", ""), ("type hello world", "")]
+        grids = [("paint", "❯\n? for shortcuts"), ("type hello world", "❯ hello world")]
+        record_baseline(tool_dir, st, grids, "jack", True, cols=160, rows=40,
+                        mock_tool="Read")
+        record_baseline(text_dir, st, grids, "jack", True, cols=160, rows=40)
+        try:
+            compare_captures(tool_dir, text_dir)
+            bad("a mock-tool mismatch must not compare")
+        except SystemExit:
+            ok("a mock-tool mismatch is exit 2, never a PASS")
+
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s) failed.", file=sys.stderr)
         return 1
     print("SELF-TEST PASS: normalisation masks legible noise and keeps content; the diff fires on a "
-          "diverged step, an empty grid, and an exit mismatch.")
+          "diverged step, an empty grid, and an exit mismatch; the U6 tool turn emits a tool_use "
+          "block the text turn never does.")
     return 0
 
 
@@ -1047,7 +1168,7 @@ def main(argv):
         usage()
         return 0
 
-    ref = jack = script = outdir = baseline = record = diff = label = None
+    ref = jack = script = outdir = baseline = record = diff = label = mock_tool = None
     cols, rows = DEFAULT_COLS, DEFAULT_ROWS
     settle, ready, exit_wait, attempts = DEFAULT_SETTLE, DEFAULT_READY, DEFAULT_EXIT, 3
     turn_wait, use_mock = DEFAULT_TURN, True
@@ -1090,6 +1211,8 @@ def main(argv):
             turn_wait = float(v)
         elif k == "--attempts":
             attempts = int(v)
+        elif k == "--mock-tool":
+            mock_tool = v
         elif k == "--no-mock":
             use_mock = False
         else:
@@ -1112,6 +1235,17 @@ def main(argv):
     if ref and (baseline or record):
         sys.exit("tui_parity_gate: --ref is the live oracle; it cannot be combined with "
                  "--baseline/--record (the recorded oracle IS the reference)")
+    if mock_tool is not None:
+        # The U6 tool turn is a CAPTURE input: only Jack runs under the mock (the reference
+        # ignores it), so a parity run against a baseline could never compare the tool row.
+        if not record:
+            sys.exit("tui_parity_gate: --mock-tool is a capture input; it requires --record")
+        if not use_mock:
+            sys.exit("tui_parity_gate: --mock-tool needs the mock gateway; it conflicts "
+                     "with --no-mock")
+        if mock_tool != MOCK_TOOL_NAME:
+            sys.exit(f"tui_parity_gate: unsupported --mock-tool {mock_tool!r}; the gate knows "
+                     f"{MOCK_TOOL_NAME!r}")
 
     # pyte is required; re-exec under the conventional venv if it is missing.
     try:
@@ -1124,12 +1258,21 @@ def main(argv):
                  "/tmp/ptyenv/bin/pip install pyte")
 
     steps = parse_script(script)
+    cwd = fixture_cwd()
+    # The U6 tool turn reads a file INSIDE the driven command's workspace (a `Read` outside it is
+    # refused by design), so it is written into the clean fixture repo just before the drive. With
+    # no --mock-tool the gate never touches this path.
+    tool_turn = None
+    if mock_tool is not None:
+        tool_path = os.path.join(cwd, MOCK_TOOL_FILE)
+        with open(tool_path, "w", encoding="utf-8") as f:
+            f.write(MOCK_TOOL_CONTENT)
+        tool_turn = (MOCK_TOOL_NAME, json.dumps({"file_path": tool_path}))
     # A deterministic mock gateway (unless --no-mock) so the post-`submit` transcript is identical
     # on both sides; a real gateway makes even reference-vs-reference nondeterministic.
-    mock = _MockGateway() if use_mock else None
+    mock = _MockGateway(tool_turn) if use_mock else None
     endpoint = mock.url if mock else os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
     model = os.environ.get("ANTHROPIC_MODEL", "nvidia/DeepSeek-V4.1-Flash-NVFP4")
-    cwd = fixture_cwd()
     # Jack asks a first-run workspace-trust question the reference does not; pre-record the fixture
     # as trusted in a scratch config home so the comparison is of the MAIN UI, not a modal. The
     # reference ignores JACK_CONFIG_DIR. First-run onboarding is declared non-coverage.
@@ -1191,7 +1334,7 @@ def main(argv):
 
     if record:
         record_baseline(record, steps, jack_snaps, " ".join(jack.split()), jack_exited,
-                        cols, rows, label)
+                        cols, rows, label, mock_tool=mock_tool)
         print(f"[tui_parity_gate] CAPTURE: recorded {len(jack_snaps)} step(s) from {jack} "
               f"at {cols}x{rows} -> {record}")
         return 0
