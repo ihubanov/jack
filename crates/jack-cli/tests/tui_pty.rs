@@ -5032,7 +5032,6 @@ const RESULT_B: &str = "CI is green on job build";
 /// its own; the report is never waited on by a user message. Closing assertion: the relayed
 /// outcome renders after the dispatch turn ends and the gateway records the autonomous lead call.
 #[test]
-#[ignore = "#306 S1: the interactive driver does not yet wake on a background report"]
 fn accept_306_report_is_relayed_with_no_user_input() {
     let _serial = pty_lock();
     let (url, log) = serve_gateway(GatewayScript {
@@ -5077,7 +5076,6 @@ fn accept_306_report_is_relayed_with_no_user_input() {
 /// (`lead[2]` carries their words), and the relay turn is the one after it (`lead[3]` carries the
 /// folded report). A harness that relays mid-typing would invert those two.
 #[test]
-#[ignore = "#306 S1: pending_relay / composer-empty gating is not built"]
 fn accept_306_report_arriving_while_user_types_is_not_lost() {
     let _serial = pty_lock();
     let (url, log) = serve_gateway(GatewayScript {
@@ -5158,7 +5156,6 @@ fn accept_306_report_arriving_while_user_types_is_not_lost() {
 /// The count is the assertion: dispatch A → dispatch B → end → began, plus exactly ONE relay turn.
 /// A second relay turn would be a fifth lead request (and is the defect the row exists to catch).
 #[test]
-#[ignore = "#306 S1: coalescing + one autonomous turn per batch is not built"]
 fn accept_306_two_reports_are_relayed_in_one_turn() {
     let _serial = pty_lock();
     let (url, log) = serve_gateway(GatewayScript {
@@ -5219,7 +5216,6 @@ fn accept_306_two_reports_are_relayed_in_one_turn() {
 /// bookkeeping. The judge stub answers the `report` check below the bar (0.0); the harness must
 /// inject its nudge and run exactly one more turn that tells the user the outcome.
 #[test]
-#[ignore = "#306: the gate exists but no autonomous turn reaches it yet"]
 fn accept_306_report_back_gate_blocks_bookkeeping_only_final_message() {
     let _serial = pty_lock();
     let checks = Arc::new(Mutex::new(0u32));
