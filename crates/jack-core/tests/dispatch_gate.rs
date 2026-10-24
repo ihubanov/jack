@@ -84,6 +84,14 @@ impl TurnObserver for Recorder {
     }
 }
 
+/// Whether this request carries the auto-dispatch directive. The base system prompt is present on
+/// every request, so the directive block — not `system.is_none()` — is the witness.
+fn armed(system: &Option<String>) -> bool {
+    system
+        .as_deref()
+        .is_some_and(|text| text.contains("# Auto-dispatch armed"))
+}
+
 fn tool_result(message: &Message) -> (&str, bool) {
     match &message.content[0] {
         ContentBlock::ToolResult {
@@ -187,27 +195,27 @@ async fn a_refused_read_then_a_real_delegation_lands_a_child_in_the_registry() {
     assert_eq!(recorded[0].status, TaskStatus::Completed);
 
     // 4. The directive was in the request while armed, and gone once the hand-off stood it down.
+    //    The base system prompt persists either way, so the witness is the directive BLOCK.
     let requests = provider.requests();
     assert_eq!(requests.len(), 3, "Read round, delegation round, wrap-up");
-    let directive = requests[0]
-        .system
-        .as_deref()
-        .expect("the armed turn carries a directive on its first model call");
+    let system = |index: usize| requests[index].system.as_deref().unwrap_or_default();
     assert!(
-        directive.to_ascii_lowercase().contains("delegate"),
-        "the directive must name the hand-off, got: {directive}"
+        armed(&requests[0].system),
+        "the armed turn carries the directive on its first model call"
     );
     assert!(
-        requests[1]
-            .system
-            .as_deref()
-            .is_some_and(|s| s == directive),
-        "the directive rides every model call of the armed turn"
+        system(0).to_ascii_lowercase().contains("delegate"),
+        "the directive must name the hand-off, got: {}",
+        system(0)
     );
     assert!(
-        requests[2].system.is_none(),
-        "a hand-off stands the directive down permanently: {:?}",
-        requests[2].system
+        armed(&requests[1].system),
+        "a refusal does not disarm the turn: {}",
+        system(1)
+    );
+    assert!(
+        !armed(&requests[2].system),
+        "a hand-off stands the directive down permanently"
     );
 
     // 5. The next turn does not inherit the directive: arming is re-decided at every turn start.
@@ -218,9 +226,8 @@ async fn a_refused_read_then_a_real_delegation_lands_a_child_in_the_registry() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 4, "one more model call for the second turn");
     assert!(
-        requests[3].system.is_none(),
-        "a one-shot directive must not leak into the next turn: {:?}",
-        requests[3].system
+        !armed(&requests[3].system),
+        "a one-shot directive must not leak into the next turn"
     );
     let decisions = recorder.decisions.lock().unwrap().clone();
     assert_eq!(
