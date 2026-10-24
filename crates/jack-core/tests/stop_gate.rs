@@ -158,15 +158,22 @@ fn gate(confirm: bool) -> VerificationSettings {
     }
 }
 
-fn agent(provider: SharedStub, judge: Arc<ScriptedJudge>, settings: VerificationSettings) -> Agent {
-    Agent::new(
-        Box::new(provider),
-        AgentConfig {
-            verify: settings,
+fn config(settings: VerificationSettings) -> AgentConfig {
+    AgentConfig {
+        verify: settings,
+        // These rows are about §10.2, not §11.5: stand auto-dispatch down so a tool call in a row
+        // executes and the row measures the stop gate alone.
+        dispatch: jack_core::DispatchSettings {
+            mode: jack_core::DispatchMode::Off,
             ..Default::default()
         },
-    )
-    .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+        ..Default::default()
+    }
+}
+
+fn agent(provider: SharedStub, judge: Arc<ScriptedJudge>, settings: VerificationSettings) -> Agent {
+    Agent::new(Box::new(provider), config(settings))
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
 }
 
 fn observed(recorder: &Recorder) -> Vec<(String, String)> {
@@ -385,21 +392,15 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
         Some(0.95),
     );
     let contexts = Arc::clone(&judge);
-    let result = Agent::new(
-        Box::new(provider.clone()),
-        AgentConfig {
-            verify: gate(true),
-            ..Default::default()
-        },
-    )
-    .with_tools(
-        vec![tool_definition("Read")],
-        Box::new(StubToolRunner::returning("stale lock at line 4")),
-    )
-    .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
-    .run_with(vec![user(REQUEST)], None)
-    .await
-    .expect("the turn completes");
+    let result = Agent::new(Box::new(provider.clone()), config(gate(true)))
+        .with_tools(
+            vec![tool_definition("Read")],
+            Box::new(StubToolRunner::returning("stale lock at line 4")),
+        )
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+        .run_with(vec![user(REQUEST)], None)
+        .await
+        .expect("the turn completes");
 
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     assert_eq!(
