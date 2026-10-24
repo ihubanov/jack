@@ -1151,14 +1151,25 @@ tui-parity:
     # valid outcomes and must not red the job: for a look-and-feel slice, DIFFERENT is the
     # deliverable, and the row lines say exactly what moved. Exit 2 (incomparable — missing
     # manifest/step or a window mismatch) is a harness defect and is the only red.
+    #
+    # rc alone cannot carry that contract. The comparability guards call `sys.exit(str)`, which
+    # is status 1 — the SAME status as DIFFERENT — and they exit before `run_capture_diff` prints
+    # its verdict, so a refusal emits no `CAPTURE DIFF:` line at all. Reading rc alone would call
+    # that refusal "the slice moved" and green it. The printed verdict is the only discriminator,
+    # so require it explicitly (the reproducibility step above already grep-asserts its own).
     - >-
       bash -c 'set +e;
       /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
       --diff "$(ls -d conformance/fixtures/tui/capture-160x40/[0-9]*/ | sort | tail -1)"
-      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture";
+      "$CI_PROJECT_DIR/artifacts/tui-capture-160x40/capture" >/tmp/slice-diff.txt 2>&1;
       rc=$?;
+      cat /tmp/slice-diff.txt;
       echo "SLICE CAPTURE DIFF rc=$rc (0 identical, 1 slice changed the render, 2 incomparable)";
       if [ "$rc" -eq 2 ]; then exit 2; fi;
+      if ! grep -qE "CAPTURE DIFF: (IDENTICAL|DIFFERENT)" /tmp/slice-diff.txt; then
+        echo "SLICE CAPTURE DIFF: no CAPTURE DIFF verdict line — incomparable capture, harness defect";
+        exit 2;
+      fi;
       exit 0'
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
@@ -1849,6 +1860,12 @@ plugin-payload-kinds:
 # cleared for free by `--write`. BLOCKING on EVERY pipeline, main and MRs included.
 m8-evidence-drift:
   <<: *evidence-shared
+  # NOT interruptible (same rule and same reason as `surface-coverage-gate`, which states it for
+  # the sibling release-inputs gates): a canceled gate is indistinguishable from an absent one, and
+  # the closing evidence is this job reaching a TERMINAL status on a main release-inputs pipeline.
+  # Measured cost of omitting it: every main supersession reaped this job while it still read
+  # `created` — three rolls on the same cause (84246 p6171, 84559 p6182, 85406 p6213), never a run.
+  interruptible: false
   cache: { key: "m8-evidence-drift", paths: [] }
   script:
     - python3 ops/m8-evidence-generate.py --self-test
