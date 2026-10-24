@@ -1065,6 +1065,10 @@ impl Agent {
         messages: Vec<Message>,
         observer: Option<&dyn TurnObserver>,
     ) -> Result<RunResult, ProviderError> {
+        // The worker count the record reports is **this turn's** dispatches, not the session
+        // total: snapshot before the run so an earlier turn's spawn cannot make every later turn
+        // read as multi-step.
+        let spawned_before = self.tasks.len();
         let result = self.run_with_inner(messages, observer).await;
         if let Err(err) = &result {
             // #292: a terminal turn failure is logged in full, in the SAME spelling the status row
@@ -1080,7 +1084,7 @@ impl Agent {
                 &run.messages,
                 &run.outcome,
                 run.turns,
-                self.tasks.len(),
+                self.tasks.len().saturating_sub(spawned_before),
                 self.config.session_id.as_deref(),
                 observer,
             );
