@@ -1643,15 +1643,29 @@ impl Agent {
             // the store recall; with one, pins and the done-ledger are prepended (strictly
             // additive — they can never remove a recall hit, and a de-dupe by id keeps both tiers
             // from doubling an item).
-            let merged = match self.thread_state.as_ref() {
+            // #303 S4: the rendered pin set is snapshotted in the **same lock scope** as `inject` —
+            // "the tier's pin set at prefix build" must be one instant. A pin landing between a
+            // render lock and a second snapshot lock would be recorded as already-rendered while
+            // being absent from the prefix, so `append_pin_delta` would filter it out for the rest
+            // of the session (the prefix is rebuilt only on a re-fold).
+            let (merged, pin_ids) = match self.thread_state.as_ref() {
                 Some(state) => {
                     let mut st = state.lock().expect("thread tier poisoned");
                     // #221 slice 8: the tier's own groups-aware entry point — identical to
                     // `inject_pins_first` when groups are off (or no head is classified), and the
                     // active-group render (advancing the read-time cursor) when they are on.
-                    st.inject(&cue, &recalled, opts.cap)
+                    let merged = st.inject(&cue, &recalled, opts.cap);
+                    // Recorded from the tier rather than from the rendered items: under
+                    // working-memory groups the rendered ids are group ids, and matching those
+                    // would re-inject every pin.
+                    let pin_ids: Vec<String> = st
+                        .pins()
+                        .iter()
+                        .map(|pin| format!("pin:{}", pin.id))
+                        .collect();
+                    (merged, pin_ids)
                 }
-                None => recalled,
+                None => (recalled, Vec::new()),
             };
             let qexpand = anchors.len();
             let count = |source: jack_dynmem::RecallSource| {
@@ -1670,20 +1684,8 @@ impl Agent {
             if merged.is_empty() {
                 (None, None)
             } else {
-                // #303 S4: remember the tier's pin set at build time, so a later request appends
-                // only pins written **after** the prefix (the same-turn pin delta). Recorded from
-                // the tier rather than from the rendered items: under working-memory groups the
-                // rendered ids are group ids, and matching those would re-inject every pin.
-                let pin_ids: Vec<String> = match self.thread_state.as_ref() {
-                    Some(state) => state
-                        .lock()
-                        .expect("thread tier poisoned")
-                        .pins()
-                        .iter()
-                        .map(|pin| format!("pin:{}", pin.id))
-                        .collect(),
-                    None => Vec::new(),
-                };
+                // #303 S4: remember the tier's pin set captured with the render above, so a later
+                // request appends only pins written **after** the prefix (the same-turn pin delta).
                 cache.set_rendered_pin_ids(&thread, pin_ids);
                 let attachment = attachment_message(&merged);
                 // On a re-fold the cache already holds a prefix and `fold_history` prefers it over
