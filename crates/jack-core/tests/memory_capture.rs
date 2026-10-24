@@ -226,7 +226,10 @@ async fn an_unverified_turn_commits_nothing_and_drops_what_was_staged() {
     assert_eq!(result.outcome, TurnOutcome::MaxTurns);
 
     let records = sink.records.lock().unwrap();
-    assert!(records.is_empty(), "a capped turn records nothing: {records:?}");
+    assert!(
+        records.is_empty(),
+        "a capped turn records nothing: {records:?}"
+    );
     assert_eq!(
         *sink.commits.lock().unwrap(),
         vec![false],
