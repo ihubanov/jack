@@ -6468,6 +6468,15 @@ mod tests {
         );
 
         let history = s4_folded_history();
+        // (b) The note's item-3 acceptance must not regress under the #201 filter: the pinned text
+        // has no transcript source, so the no-duplication rule cannot be what keeps the prefix
+        // stable here — this arm is purely the tail delta + byte equality.
+        assert!(
+            !history
+                .iter()
+                .any(|m| message_text(m).contains("pin the release checklist")),
+            "the pinned text must not be verbatim in the history, or this arm proves nothing"
+        );
         let first = agent.request_messages(&history);
         let prefix = first[0].clone();
 
@@ -6640,6 +6649,29 @@ mod tests {
         }
     }
 
+    /// A decisions tier with fixed items — the SAGE producer's shape, in-process. Used with
+    /// `jack_dynmem::WithDecisions` so the **composite** (not just the CLI adapter) is exercised.
+    struct FixedDecisions(Vec<jack_dynmem::RecalledItem>);
+
+    impl jack_dynmem::RecallDeps for FixedDecisions {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            self.0.clone()
+        }
+    }
+
     fn s4_pin(id: &str, text: &str, topic: &str, turn: u64) -> jack_dynmem::Pin {
         jack_dynmem::Pin {
             id: id.into(),
@@ -6664,11 +6696,19 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_dynmem(Box::new(NumberedRecall {
-            queries: Arc::new(Mutex::new(Vec::new())),
-            calls: Arc::new(Mutex::new(0)),
-            items: 0,
-        }))
+        // The real composite: no transcript hits, one SAGE-shaped decision.
+        .with_dynmem(Box::new(jack_dynmem::WithDecisions::new(
+            Box::new(NumberedRecall {
+                queries: Arc::new(Mutex::new(Vec::new())),
+                calls: Arc::new(Mutex::new(0)),
+                items: 0,
+            }),
+            Box::new(FixedDecisions(vec![jack_dynmem::RecalledItem {
+                id: "sage://decision-1".into(),
+                text: "DECISION: the read side ships below the fold budget".into(),
+                source: jack_dynmem::RecallSource::Decision,
+            }])),
+        )))
         .with_thread_tier(
             jack_dynmem::ThreadState::new(true),
             Some(Arc::new(ObjectiveJudge)),
@@ -6726,6 +6766,17 @@ mod tests {
             !block.contains("objective ALPHA: ship the read path"),
             "a pin whose turn is verbatim in the transcript is not re-injected: {block}"
         );
+        // (a) The whole reason the decisions tier exists: a SAGE-sourced item survives the verbatim
+        // filter and is rendered — it has no transcript source, so it must never be dropped.
+        let memo = blocks
+            .iter()
+            .find(|text| text.contains("<mid-turn-recall>"))
+            .expect("the SAGE decision must be rendered below the budget");
+        assert!(
+            memo.contains("DECISION: the read side ships below the fold budget"),
+            "a Decision-source item must survive the verbatim filter: {memo}"
+        );
+        assert!(memo.contains(TRUSTED_CONTINUITY));
     }
 
     /// #201 no-duplication rule, above the budget: a pin whose turn survived into the emitted

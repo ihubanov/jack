@@ -45,15 +45,16 @@ that did **not** re-fold; the test is named accordingly.
 New call `self.mid_turn_recall(&messages)` at `agent.rs:1309` (after the single tool-result user
 message is pushed, before `continue`).
 
-- main thread only, and only when the fold is armed (`should_virtualize` on the history tokens);
-  below budget the transcript is verbatim and no memo is injected.
-- latch: one qualifying attempt per `run_with_inner`, reset at `:1145`. A batch with no usable cue
-  (all result text under the 8-character floor) does not consume it.
+- main thread only, and **below the fold budget too** — the read side is not a fold privilege
+  (revised by #201; the earlier `should_virtualize` gate left a short session with no read side).
+- trigger: the **normalised cue alone**. A pin write is deliberately not a trigger (the pin already
+  rides `<memory>` on the next request), so two model calls on the same batch ask the store exactly
+  once. The key is recorded on an empty answer too, so a miss is not re-asked.
 - cue: text from the last tool-result user message, last two results, trailing ≤800 chars (§13.5),
   minimum 8 chars.
 - recall: `recall_for_request_anchored(&cue, &[], self.recall,
-  RecallOptions { transcript_k: 12, decisions_k: 0, cap: 4, expansion: false })` — the synchronous
-  in-process store only (warm store; no network), fail-open.
+  RecallOptions { transcript_k: 12, decisions_k: DEFAULT_DECISIONS_K, cap: MID_TURN_CAP, expansion: false })`
+  — the synchronous warm store **plus the cross-session decisions tier** (see §2.5), fail-open.
 - the ≤4 items are held in an agent field for the current turn; `request_messages` appends them as a
   **separate meta attachment after the folded prefix and the verbatim tail**, i.e. after the tool
   results. It is re-appended on every later request in the same turn; the live history is never
@@ -85,6 +86,39 @@ the new prefix's pins. The prefix bytes never change.
 delta records the tier's whole pin set, so that cap deciding at build time means a pin dropped by the
 cap is not surfaced by the delta either. The delta is the cap's second consumer; lifting or
 rethinking the cap is not part of S4.
+
+### 2.5 No duplication, and SAGE recall under the budget (#201)
+
+**The rule, stated so the witness is citable here rather than inferred from a test name:** a memory
+item is injected only if its **own source text is not already verbatim in the emitted transcript**.
+`append_memory_blocks` builds the set **before any block is pushed** — every message in `out` with
+`!is_meta() && is_user_turn()`, mapped through `user_text().trim()`, empty strings dropped (a
+tool-result turn has no text block, so it can never contribute a match). An item is dropped when its
+**trimmed text is exactly equal** to a set entry — never a substring test, which would discard a
+recall hit that merely mentions an earlier turn. The same set is applied to the `<memory>` block and
+to the mid-turn memo, which is therefore stored **unrendered** (`Option<Vec<RecalledItem>>`) and
+rendered only at append time. Below the budget a pin whose user turn is still in the messages
+collapses out of the block; above it, the same set covers a pin whose turn survived into the emitted
+tail. The synthesized aggregates — `thread://standing` (`thread.rs` `standing_ledger`) and
+`thread://done` (`thread.rs` `done_ledger`) — are multi-line headers over joined slots and cannot
+equal a user turn, so they survive by construction. The prefix bytes are never touched: the filter
+runs on the assembled `out`, not on the prefix.
+
+**Known bounded duplication (recorded, not fixed):** if a recent pin's turn lands in the tail *at
+prefix-build time*, that pin may appear both in the built prefix and in the tail. Making the prefix
+cue-dependent to avoid it would cost prefix stability, so it is accepted here.
+
+**Decisions tier.** `RecallDeps::recall_decisions` was empty by contract, so `decisions_k: 0` meant a
+short session never saw cross-session memory. `jack_dynmem::WithDecisions` splices a decisions
+producer into the armed recall (`NoRecall` as the base when no store is armed), and jack-core exposes
+`Agent::with_decision_tier` — deliberately **without** a jack-sage dependency. The CLI supplies
+`SageDecisionRecall` over `SageSurface::recall`: `memory_id` → `id`, `content` → `text`,
+`source = Decision`; `k == 0` and an empty cue return immediately; a `SageError` yields an empty tier.
+The blocking wire call runs on a helper thread with a **1500 ms** deadline, because the client's own
+socket timeout is 60 s and a dead node must never stall the turn path.
+
+**Typed-link badges remain absent** (acceptance item 2): no `RecalledItem` metadata and no edge
+producer exist; deferred, not stubbed. See §3.
 
 ## 3. BLOCKED — typed-link badges (acceptance item 2) have no producer
 
