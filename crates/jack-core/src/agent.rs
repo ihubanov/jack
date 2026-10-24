@@ -817,12 +817,13 @@ struct MidTurnRecall {
     /// rather than a delta.
     prefix_ids: std::collections::BTreeSet<String>,
     /// The cue (normalised) the last associative recall ran against — the material-change key.
+    /// Only a real **subject** change re-runs recall (#201): a pin write is not one, because a
+    /// pin already rides the `<memory>` block on the very next request.
     last_cue: Option<String>,
-    /// The tier's pin ids when that recall ran: a new pin is itself a material change.
-    last_pin_ids: Vec<String>,
-    /// The rendered attachment every later request in the same turn carries, after the tool
-    /// results.
-    memo: Option<Message>,
+    /// The items every later request in the same turn carries, after the tool results. Stored
+    /// **unrendered** so `append_memory_blocks` can drop an item whose source text is already
+    /// verbatim in the transcript before rendering (#201: no duplication).
+    memo: Option<Vec<jack_dynmem::RecalledItem>>,
 }
 
 impl Agent {
@@ -972,6 +973,26 @@ impl Agent {
     pub fn with_dynmem_store(mut self, store: crate::dynmem::DynmemStore) -> Self {
         self.recall = Some(store.recall_deps(self.recall_scope()));
         self.sink = Some(store);
+        self
+    }
+
+    /// #201: arm the **cross-session decisions tier** — the SAGE `sage://decisions` recall that a
+    /// short (below-budget) session otherwise never sees.
+    ///
+    /// `jack-core` must not depend on `jack-sage`, so the CLI supplies the producer as an opaque
+    /// [`jack_dynmem::RecallDeps`] whose only live method is `recall_decisions`. It **wraps** the
+    /// already-armed `self.recall` (transcript recall is unchanged); with no store armed the base
+    /// is [`jack_dynmem::NoRecall`], so decisions alone still inject. The tier must itself be
+    /// fail-open — an unreachable node yields an empty list, never an error on the turn path.
+    pub fn with_decision_tier(
+        mut self,
+        decisions: Box<dyn jack_dynmem::RecallDeps + Send + Sync>,
+    ) -> Self {
+        let base: Box<dyn jack_dynmem::RecallDeps + Send + Sync> = match self.recall.take() {
+            Some(base) => base,
+            None => Box::new(jack_dynmem::NoRecall),
+        };
+        self.recall = Some(Box::new(jack_dynmem::WithDecisions::new(base, decisions)));
         self
     }
 
@@ -2093,6 +2114,18 @@ impl Agent {
             let st = self.mid_turn.lock().expect("mid-turn recall poisoned");
             st.prefix_ids.clone()
         };
+        // #201: an item whose own source text is already **verbatim** in the transcript must not
+        // be injected again — that is pure duplication. Built from `out` BEFORE any block is
+        // pushed: below the fold budget this is every pin whose user turn is still in the
+        // messages; above it, the same set also covers a pin whose turn survived into the emitted
+        // tail. Meta turns (attachments, reports) are excluded by `is_meta`, and tool-result turns
+        // yield an empty `user_text`, which the empty filter below drops — so no false hits.
+        let verbatim: std::collections::BTreeSet<String> = out
+            .iter()
+            .filter(|m| !m.is_meta() && m.is_user_turn())
+            .map(|m| m.user_text().trim().to_string())
+            .filter(|text| !text.is_empty())
+            .collect();
         if let Some(state) = self.thread_state.as_ref() {
             let block: Vec<jack_dynmem::RecalledItem> = {
                 let st = state.lock().expect("thread tier poisoned");
@@ -2111,6 +2144,9 @@ impl Agent {
             let delta: Vec<jack_dynmem::RecalledItem> = block
                 .into_iter()
                 .filter(|item| !prefix_ids.contains(&item.id))
+                // Exact equality on the trimmed text, never a substring test: a recall hit that
+                // merely mentions an earlier turn is genuinely new information.
+                .filter(|item| !verbatim.contains(item.text.trim()))
                 .collect();
             if !delta.is_empty() {
                 let ids: Vec<&str> = delta.iter().map(|item| item.id.as_str()).collect();
@@ -2127,13 +2163,22 @@ impl Agent {
             let st = self.mid_turn.lock().expect("mid-turn recall poisoned");
             st.memo.clone()
         };
-        if let Some(memo) = memo {
-            jack_provider::debug::log(&format!(
-                "jack-midturn: memo sid={} items={}",
-                thread.session_id(),
-                recalled_items(&memo)
-            ));
-            out.push(memo);
+        if let Some(items) = memo {
+            // The same no-duplication rule applies to the associative memo: an item already
+            // verbatim in the transcript is dropped before rendering, not after.
+            let items: Vec<jack_dynmem::RecalledItem> = items
+                .into_iter()
+                .filter(|item| !verbatim.contains(item.text.trim()))
+                .collect();
+            if !items.is_empty() {
+                let memo = attachment_with_header(&items, "mid-turn-recall");
+                jack_provider::debug::log(&format!(
+                    "jack-midturn: memo sid={} items={}",
+                    thread.session_id(),
+                    recalled_items(&memo)
+                ));
+                out.push(memo);
+            }
         }
     }
 
@@ -2170,15 +2215,16 @@ impl Agent {
     fn reset_mid_turn(&self) {
         let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
         st.last_cue = None;
-        st.last_pin_ids.clear();
         st.memo = None;
     }
 
     /// #303 S4 / #201: mid-turn **associative recall** — key recall on the tail of what was just
     /// learned (a tool batch, a report folded mid-turn), re-running only when the cue **materially
-    /// changes** or the pin set changes. Runs below the fold budget too: the read side is not a
-    /// fold privilege. In-process (warm) store only, ≤4 items, fail-open. The memo rides every
-    /// later request in the same turn (see [`Self::append_memory_blocks`]).
+    /// changes** (a real subject change). A pin write is deliberately **not** a trigger: a pin
+    /// already rides the `<memory>` block on the very next request, so re-running here would spend
+    /// a store query for nothing. Runs below the fold budget too: the read side is not a fold
+    /// privilege. Warm store + the decisions tier, ≤4 items, fail-open. The memo rides every later
+    /// request in the same turn (see [`Self::append_memory_blocks`]).
     fn mid_turn_recall(&self, messages: &[Message], base_cue: &str) {
         let Some(thread) = self.main_thread() else {
             return;
@@ -2193,26 +2239,21 @@ impl Agent {
             self.mid_turn_debug(&thread, "skipped reason=cue-too-short");
             return;
         }
-        let pin_ids: Vec<String> = match self.thread_state.as_ref() {
-            Some(state) => state
-                .lock()
-                .expect("thread tier poisoned")
-                .pins()
-                .iter()
-                .map(|pin| pin.id.clone())
-                .collect(),
-            None => Vec::new(),
-        };
         let normalised = normalise_cue(&cue);
         {
             let st = self.mid_turn.lock().expect("mid-turn recall poisoned");
-            if st.last_cue.as_deref() == Some(normalised.as_str()) && st.last_pin_ids == pin_ids {
+            // #201: the cue alone is the key. A pin write must not cause a second recall — the pin
+            // rides `<memory>` on the next request, and only a subject change invalidates the memo.
+            if st.last_cue.as_deref() == Some(normalised.as_str()) {
                 return;
             }
         }
         let opts = jack_dynmem::RecallOptions {
             transcript_k: MID_TURN_TRANSCRIPT_K,
-            decisions_k: 0,
+            // #201: decisions_k = 0 left the cross-session tier with no producer, so a short
+            // (below-budget) session never saw SAGE at all. The producer is armed by the CLI
+            // (`with_decision_tier`); the merged list is still capped by `MID_TURN_CAP` below.
+            decisions_k: jack_dynmem::DEFAULT_DECISIONS_K,
             cap: MID_TURN_CAP,
             expansion: false,
         };
@@ -2242,7 +2283,6 @@ impl Agent {
         {
             let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
             st.last_cue = Some(normalised);
-            st.last_pin_ids = pin_ids;
         }
         if items.is_empty() {
             // The cue moved and the store has nothing for it: the previous cue's memo must not
@@ -2264,9 +2304,10 @@ impl Agent {
                 ids.join(",")
             ),
         );
-        let memo = attachment_with_header(&items, "mid-turn-recall");
+        // Stored unrendered: `append_memory_blocks` drops any item already verbatim in the
+        // transcript before it renders the memo (the #201 no-duplication rule).
         let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
-        st.memo = Some(memo);
+        st.memo = Some(items);
     }
 
     /// The `--debug` witness for the mid-turn recall path.
@@ -6457,11 +6498,12 @@ mod tests {
         assert!(block.contains(TRUSTED_CONTINUITY));
     }
 
-    /// #201 acceptance: a SHORT session (well under the fold budget) injects the pinned objective
-    /// on **every** request, and a tool result about a new file re-runs recall as a delta — with
-    /// the transcript bytes it was handed left untouched.
+    /// #201 acceptance: a SHORT session (well under the fold budget) does **not** re-inject a pin
+    /// whose user turn is still verbatim in the transcript — that is pure duplication — while a
+    /// tool result about a new file still re-runs recall as a delta, and the transcript bytes the
+    /// agent was handed stay untouched.
     #[tokio::test]
-    async fn a_short_session_injects_pins_on_every_request_and_reads_a_new_subject() {
+    async fn a_short_session_does_not_reduplicate_a_verbatim_pin_and_reads_a_new_subject() {
         let debug_path = install_debug_sink();
         let queries = Arc::new(Mutex::new(Vec::new()));
         let agent = Agent::new(
@@ -6500,14 +6542,21 @@ mod tests {
             first[0], history[0],
             "below budget the transcript is untouched"
         );
-        let block = first
-            .iter()
-            .skip(1)
-            .map(s4_attachment_text)
-            .find(|text| text.contains("<memory>"))
-            .expect("below the budget the pin still reaches the model");
-        assert!(block.contains("objective ALPHA"));
-        assert!(block.contains(TRUSTED_CONTINUITY));
+        // The pin's own turn is still verbatim in the transcript, so the read side must NOT append
+        // it again as `<memory>` — under the budget the pin set collapses to nothing.
+        assert!(
+            !first
+                .iter()
+                .skip(1)
+                .map(s4_attachment_text)
+                .any(|text| text.contains("<memory>") && text.contains("objective ALPHA")),
+            "a pin whose user turn is verbatim in the transcript must not be re-injected: {:?}",
+            first
+                .iter()
+                .skip(1)
+                .map(s4_attachment_text)
+                .collect::<Vec<_>>()
+        );
 
         // A later request INSIDE THE SAME TURN: a tool result about a new file.
         history.push(Message {
@@ -6527,15 +6576,13 @@ mod tests {
             second[0], first[0],
             "the injected transcript prefix is byte-identical across the two requests"
         );
-        let block = second
-            .iter()
-            .skip(1)
-            .map(s4_attachment_text)
-            .find(|text| text.contains("<memory>"))
-            .expect("the pinned objective is still injected on the later request");
+        // The transcript itself carries the objective, so the dropped pin loses nothing: a later
+        // request inside the same turn still sees ALPHA in the user turn above.
         assert!(
-            block.contains("objective ALPHA"),
-            "a later request inside the same turn still sees the pin"
+            second
+                .iter()
+                .any(|m| message_text(m).contains("objective ALPHA")),
+            "the objective is still visible — verbatim in the transcript"
         );
         assert!(
             second
@@ -6548,10 +6595,8 @@ mod tests {
 
         // The `--debug` witness: the delta is named in the debug file, not just in-process.
         let logged = std::fs::read_to_string(&debug_path).expect("the debug log is on disk");
-        assert!(
-            logged.contains("jack-midturn: memory-block"),
-            "the per-request memory block must be logged:\n{logged}"
-        );
+        // No `memory-block` line here on purpose: the only pin is verbatim, so the block is empty
+        // and nothing is appended. The block path is witnessed by the standing test below.
         assert!(
             logged.contains("jack-midturn: built cue_chars="),
             "the mid-turn recall delta must be logged:\n{logged}"
@@ -6565,6 +6610,281 @@ mod tests {
                 .iter()
                 .any(|q| q.contains("NEWFILE")),
             "the recall cue must be the new tool-result subject"
+        );
+    }
+
+    /// A judge that retires every pin whose text shares a word with the new turn — the supersede
+    /// arm the flat `ObjectiveJudge` never takes (`supersedes` returns an empty vec there), used to
+    /// populate the done ledger.
+    struct RetiringJudge;
+
+    impl jack_dynmem::ThreadJudge for RetiringJudge {
+        fn defines_objective(&self, turn_text: &str) -> Option<jack_dynmem::Objective> {
+            jack_dynmem::objective_from_verdict(1.0, 0.0, turn_text)
+        }
+
+        fn supersedes(
+            &self,
+            _turn_text: &str,
+            existing: &[jack_dynmem::Pin],
+        ) -> Option<Vec<String>> {
+            // Retire exactly the BRAVO pin: a word-overlap rule would also swallow ALPHA (both
+            // texts contain "the"), which would make the verbatim-drop arm below vacuous.
+            Some(
+                existing
+                    .iter()
+                    .filter(|pin| pin.text.contains("BRAVO"))
+                    .map(|pin| pin.id.clone())
+                    .collect(),
+            )
+        }
+    }
+
+    fn s4_pin(id: &str, text: &str, topic: &str, turn: u64) -> jack_dynmem::Pin {
+        jack_dynmem::Pin {
+            id: id.into(),
+            text: text.into(),
+            topic: topic.into(),
+            kind: jack_dynmem::PinKind::Objective,
+            turn,
+            touched: turn,
+        }
+    }
+
+    /// #201 no-duplication rule, below the budget: an item whose source text is already **verbatim**
+    /// in the emitted transcript is dropped, while the standing aggregate (a synthesized multi-slot
+    /// text) and the done ledger (a synthesized aggregate, `thread.rs` `done_ledger`) survive.
+    #[tokio::test]
+    async fn below_budget_a_verbatim_pin_is_dropped_but_standing_and_done_survive() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-201-verbatim".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(0)),
+            items: 0,
+        }))
+        .with_thread_tier(
+            jack_dynmem::ThreadState::new(true),
+            Some(Arc::new(ObjectiveJudge)),
+        );
+        let tier = agent
+            .thread_state
+            .clone()
+            .expect("the thread tier is armed");
+        tier.lock().unwrap().set_standing(vec![s4_pin(
+            "thread://identity",
+            "Identity: core lane, terse status lines.",
+            "identity",
+            0,
+        )]);
+        // ALPHA's text is the verbatim user turn below: it must NOT be re-injected.
+        tier.lock().unwrap().observe_turn(
+            "sess-201-verbatim:u1",
+            "objective ALPHA: ship the read path",
+            &ObjectiveJudge,
+        );
+        // BRAVO: a second live pin (not verbatim) plus a retiring third turn, so the done ledger
+        // is non-empty and its aggregate text is exercised by the same filter.
+        tier.lock().unwrap().observe_turn(
+            "sess-201-verbatim:u2",
+            "objective BRAVO: rotate the keys",
+            &ObjectiveJudge,
+        );
+        tier.lock().unwrap().observe_turn(
+            "sess-201-verbatim:u3",
+            "objective BRAVO rotate the keys now",
+            &RetiringJudge,
+        );
+
+        let history = vec![s4_user("objective ALPHA: ship the read path")];
+        let out = agent.request_messages(&history);
+        let blocks: Vec<String> = out.iter().skip(1).map(s4_attachment_text).collect();
+        let block = blocks
+            .iter()
+            .find(|text| text.contains("<memory>"))
+            .expect("standing and the live BRAVO pin still render a block");
+
+        assert!(
+            block.contains("Identity: core lane, terse status lines."),
+            "the standing slots survive the verbatim filter: {block}"
+        );
+        assert!(
+            block.contains("rotate the keys now"),
+            "a live pin that is NOT verbatim in the transcript is still injected: {block}"
+        );
+        assert!(
+            block.contains(jack_dynmem::RESOLVED_HEADER),
+            "the done ledger survives the verbatim filter (it is a synthesized aggregate): {block}"
+        );
+        assert!(
+            !block.contains("objective ALPHA: ship the read path"),
+            "a pin whose turn is verbatim in the transcript is not re-injected: {block}"
+        );
+    }
+
+    /// #201 no-duplication rule, above the budget: a pin whose turn survived into the emitted
+    /// **verbatim tail** is filtered by the same rule, while a pin only in the folded prefix is
+    /// already excluded by `prefix_ids` and a genuinely new pin still rides.
+    #[tokio::test]
+    async fn above_budget_a_pin_verbatim_in_the_tail_is_not_reinjected() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-201-tail".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(0)),
+            items: 1,
+        }))
+        .with_thread_tier(
+            jack_dynmem::ThreadState::new(true),
+            Some(Arc::new(ObjectiveJudge)),
+        );
+
+        let mut history = s4_folded_history();
+        let first = agent.request_messages(&history);
+        let prefix = first[0].clone();
+        assert!(s4_attachment_text(&prefix).contains("<recalled-memory>"));
+
+        // The tail is the newest slice of the history. Pin a turn whose text is verbatim there,
+        // under a fresh turn id so it is NOT in the prefix's rendered id set.
+        let tail_text = match &history.last().expect("non-empty history").content[0] {
+            ContentBlock::Text { text } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        let tier = agent
+            .thread_state
+            .clone()
+            .expect("the thread tier is armed");
+        tier.lock()
+            .unwrap()
+            .observe_turn("sess-201-tail:u9", &tail_text, &ObjectiveJudge);
+        let second = agent.request_messages(&history);
+        assert_eq!(
+            second[0], prefix,
+            "no re-fold: the prefix bytes are unchanged"
+        );
+        let blocks: Vec<String> = second.iter().skip(1).map(s4_attachment_text).collect();
+        assert!(
+            !blocks
+                .iter()
+                .any(|text| text.contains("<memory>") && text.contains(tail_text.trim())),
+            "a pin verbatim in the emitted tail is not injected a second time: {blocks:?}"
+        );
+
+        // Control: a pin whose text is nowhere in the transcript still rides the delta. Without
+        // this arm the assertion above would pass on a delta that never renders anything.
+        tier.lock().unwrap().observe_turn(
+            "sess-201-tail:u10",
+            "objective CHARLIE: a fresh objective with no transcript source",
+            &ObjectiveJudge,
+        );
+        let third = agent.request_messages(&history);
+        assert_eq!(
+            third[0], prefix,
+            "no re-fold: the prefix bytes are unchanged"
+        );
+        let block = third
+            .iter()
+            .skip(1)
+            .map(s4_attachment_text)
+            .find(|text| text.contains("<memory>"))
+            .expect("a genuinely new pin must ride the memory block");
+        assert!(block.contains("objective CHARLIE"));
+    }
+
+    /// #201 trigger rule: recall is keyed on the **cue alone**. Two model calls on the SAME batch
+    /// ask the store exactly once, and a pin write in between does **not** re-run recall — the pin
+    /// already rides `<memory>`, so a second query would be spent for nothing.
+    #[tokio::test]
+    async fn a_pin_write_does_not_rerun_the_same_batch_recall() {
+        let calls = Arc::new(Mutex::new(0));
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-201-key".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            calls: calls.clone(),
+            items: 1,
+        }))
+        .with_thread_tier(
+            jack_dynmem::ThreadState::new(true),
+            Some(Arc::new(ObjectiveJudge)),
+        );
+
+        let mut history = s4_folded_history();
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: Value::String("NEWFILE src/one.rs — batch one".into()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+        agent.mid_turn_recall(&history, "the fallback ask");
+        let first = *calls.lock().unwrap();
+        assert_eq!(first, 1, "the first request on a batch asks the store once");
+
+        // Same batch again: exactly one query, not two.
+        agent.mid_turn_recall(&history, "the fallback ask");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "two model calls on the SAME batch must ask the store exactly once"
+        );
+
+        // A pin write is NOT a material change: it must not re-run recall.
+        agent
+            .thread_state
+            .clone()
+            .expect("the thread tier is armed")
+            .lock()
+            .unwrap()
+            .observe_turn(
+                "sess-201-key:u1",
+                "objective DELTA: pin without recalling",
+                &ObjectiveJudge,
+            );
+        agent.mid_turn_recall(&history, "the fallback ask");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "a pin write must not cause a second recall"
+        );
+
+        // Control: a real subject change DOES re-run it.
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t2".into(),
+                content: Value::String("NEWFILE src/two.rs — batch two".into()),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+        });
+        agent.mid_turn_recall(&history, "the fallback ask");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "a new tool-result subject re-runs recall exactly once"
         );
     }
 

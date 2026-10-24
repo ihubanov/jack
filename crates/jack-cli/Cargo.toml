@@ -32,6 +32,10 @@ tui = ["jack-tui/tui", "dep:crossterm", "live-transport"]
 [dependencies]
 jack-config.workspace = true
 jack-core.workspace = true
+# #201: the read side's decisions tier. `RecallDeps` is jack-dynmem's trait, so the SAGE adapter
+# in this crate must implement exactly that type. Same feature set as jack-core's own dependency
+# so cargo unifies a single build of the crate.
+jack-dynmem = { path = "../jack-dynmem", features = ["provider-msg"] }
 jack-provider.workspace = true
 # The on-disk task board (`<config-home>/tasks`, #175) behind the hidden `--dump-tasks` surface.
 # A path dep like jack-sage: the crate joins the workspace via the `crates/*` glob, so the root

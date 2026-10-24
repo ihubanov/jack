@@ -904,6 +904,7 @@ dependencies = [
  "crossterm",
  "jack-config",
  "jack-core",
+ "jack-dynmem",
  "jack-herdr",
  "jack-mcp",
  "jack-peer",
