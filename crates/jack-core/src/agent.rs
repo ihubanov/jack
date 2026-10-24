@@ -1279,7 +1279,8 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
     ) -> Result<RunResult, ProviderError> {
         let mut messages = messages;
-        // #303 S4: a new user turn gets its own once-per-turn mid-turn recall latch.
+        // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
+        // re-runs recall for its own cue.
         self.reset_mid_turn();
         // #277: bound resident memory before the turn starts. The previous turn was already
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
@@ -2095,13 +2096,16 @@ impl Agent {
         if let Some(state) = self.thread_state.as_ref() {
             let block: Vec<jack_dynmem::RecalledItem> = {
                 let st = state.lock().expect("thread tier poisoned");
+                // The frame must never be truncated by the recall cap: one standing item + at most
+                // MAX_PINS live pins + one done-ledger item. `DEFAULT_CAP` (8) would drop the done
+                // ledger at a full pin set, which is exactly the read gap #201 closes.
                 jack_dynmem::inject_pins_first(
                     cue,
                     st.standing(),
                     st.pins(),
                     st.resolved(),
                     &[],
-                    jack_dynmem::DEFAULT_CAP,
+                    jack_dynmem::MAX_PINS + 2,
                 )
             };
             let delta: Vec<jack_dynmem::RecalledItem> = block
