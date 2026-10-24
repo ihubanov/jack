@@ -4580,11 +4580,13 @@ fn source_gate_numbers_are_unique() {
 }
 
 // ===========================================================================
-// #306 / #303 ACCEPTANCE — the spec-lane scenarios, `#[ignore]`d until the harness feature lands.
+// #306 / #303 ACCEPTANCE — the spec-lane scenarios. A row with no `#[ignore]` is LIVE and its
+// green IS evidence; an `#[ignore]`d row is skipped, and its reason names the slice that must
+// land before the marker is removed.
 //
-// These are written to the CONTRACT and deliberately skipped, so a green CI run cannot be
-// mistaken for a passing acceptance. Each one names the slice that must land before its
-// `#[ignore]` is removed; removing it then produces a REAL red witness, not a vacuous pass.
+// Each is written to the CONTRACT and an ignored one is deliberately skipped, so a green CI run
+// cannot be mistaken for that acceptance. Removing an `#[ignore]` then produces a REAL red
+// witness, not a vacuous pass.
 //
 // Every row drives the shipped binary under a real pty (`Session`) through a CONTENT-ROUTED
 // scripted gateway. Routing is by the request's top-level `model`: the lead runs `JACK_MODEL`;
@@ -4843,9 +4845,14 @@ fn thread_lines(path: &std::path::Path) -> Vec<String> {
 //
 // Capture points: `session_start` after the done-ledger restore and before the first model request;
 // `per_turn` in the existing fire-and-forget tier thread after `observe_turn`, off the reply path.
-// At each VERIFIED TURN END the turn path removes this sid's file (NotFound ignored) and then
-// writes the new `per_turn` record carrying the new turn. A crash between remove and write loses
-// both — accepted by design: no window exists where a finished turn's shadow is readable.
+// While a turn is in flight the shadow is live — `per_turn` lands mid-turn, after the turn's own
+// reply was judged, so a crash there leaves the in-flight record on disk. (The one record outside
+// a turn is `session_start`: it is written at construction, before the first turn, and is removed
+// by the first turn's close.) At each VERIFIED TURN END `close()` removes this sid's file
+// (NotFound ignored): any `per_turn` write must already have landed, and a late writer is refused
+// rather than resurrecting the closed phase. No window exists where a FINISHED turn's shadow is
+// readable. Observability only: nothing ever RECOVERS a pin from the shadow — a restart resets
+// `turn` to 0, so any record with `turn ≥ 1` is stale and deleted (row 4).
 //
 // Acceptance across a restart is EQUALITY, not ordering: accept iff `sid` is the current session
 // AND `turn == ThreadState.turn`; any mismatch in EITHER direction deletes the record and recovers
@@ -4990,15 +4997,16 @@ fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
 }
 
 /// The on-disk key for a sid, per core's settled rule: every byte outside `[A-Za-z0-9-]` becomes
-/// `_XX` hex. A UUID sid is entirely inside the class, so the key is the sid itself; the helper
-/// exists so the rule is asserted at the seam rather than restated in prose.
+/// `_XX` **lowercase** hex (`crates/jack-dynmem/src/active.rs:317-331 @ 54fd71d6`). A UUID sid is
+/// entirely inside the class, so the key is the sid itself; the helper exists so the rule is
+/// asserted at the seam rather than restated in prose.
 fn shadow_key(sid: &str) -> String {
     let mut key = String::with_capacity(sid.len());
     for byte in sid.bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'-' {
             key.push(byte as char);
         } else {
-            key.push_str(&format!("_{byte:02X}"));
+            key.push_str(&format!("_{byte:02x}"));
         }
     }
     key
@@ -5019,6 +5027,45 @@ where
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Poll until EVERY `active-*` dirent is gone, or the deadline passes. The negative twin of
+/// [`wait_shadow`]: at a verified turn end `close()` removes the shadow, so absence is the
+/// boundary witness — a record left standing after the turn is the S2b-3 red.
+fn wait_no_shadow(home: &std::path::Path, secs: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if shadow_dirents(home).is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Scripted judge for the S2b rows: the pin check answers yes only to one of `objectives`, so the
+/// tier pins that user turn verbatim and the mid-turn record carries it.
+fn s2b_objective_judge(objectives: &'static [&'static str]) -> String {
+    serve_judge(move |body| {
+        let turn = body
+            .pointer("/context/turn")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mut results = serde_json::Map::new();
+        if let Some(checks) = body.get("checks").and_then(serde_json::Value::as_object) {
+            for id in checks.keys() {
+                let p = if objectives.iter().any(|o| turn.contains(o)) {
+                    0.95
+                } else {
+                    0.05
+                };
+                results.insert(id.clone(), serde_json::json!({ "p_yes": p }));
+            }
+        }
+        serde_json::json!({ "results": results })
+    })
 }
 
 const BRIEF_A: &str = "survey the parser internals";
@@ -5726,7 +5773,6 @@ fn accept_303_thread_tier_objective_switch_and_done() {
 /// serde), `:326` (initial value), `:347-350` (`restore_done` fills only `resolved`), all at
 /// `566eef87`.
 #[test]
-#[ignore = "#303 S2b: no cold-start shadow is written under dynmem/active-<key>.json"]
 fn accept_303_s2b_session_start_shadow_shape() {
     let _serial = pty_lock();
     let (url, _log) = serve_gateway(GatewayScript {
@@ -5810,23 +5856,34 @@ fn accept_303_s2b_session_start_shadow_shape() {
     );
 }
 
-/// #303 S2b row 2 — the first VERIFIED TURN END replaces the start record with a `per_turn` record
-/// at the new turn. Superseded is an absence: after the turn there is exactly one record (no
-/// marker field, no turn-0 twin), and `turn == 1`.
+/// #303 S2b row 2 — while the first turn is IN FLIGHT the shadow carries a `per_turn` record at
+/// turn 1: the pin that turn just judged, verbatim, replacing the `session_start` record rather
+/// than accumulating beside it. At the VERIFIED TURN END the file is ABSENT.
 ///
-/// Pairing: the gateway must have received the turn, so the record describes a real turn end and
+/// The in-flight window is scripted, not raced: the first reply is a tool call, so the turn
+/// continues past `record_tier` (where the tier thread writes the record), and the reply to the
+/// post-tool request is HELD — the turn cannot end while it is held. Presence mid-turn plus
+/// absence after the turn is the pair that makes absence a boundary witness, not an accident.
+///
+/// Pairing: the gateway must have received the turn, so the record describes a judged turn and
 /// not a value the test could have produced by itself.
 #[test]
-#[ignore = "#303 S2b: the turn path never writes the per_turn shadow at turn end"]
-fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
+fn accept_303_s2b_per_turn_shadow_is_visible_mid_turn() {
     let _serial = pty_lock();
     const TURN: &str = "Objective A: make the parser reject empty input";
     let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "call_303_perturn",
+                "Bash",
+                "{\"command\":\"echo S2B\"}",
+            )),
+            GatewayReply::held(text_turn_body("Noted."), Duration::from_secs(10)),
+        ],
         children: vec![],
     });
     let home = private_home("303-s2b-perturn");
-    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let judge = s2b_objective_judge(&["parser reject empty input"]);
     let sess = boot_accept(
         &url,
         &home,
@@ -5846,12 +5903,23 @@ fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
         .to_string();
 
     submit(&sess, TURN);
-    let live = wait_shadow(&home, 30, |r| {
+    // The second model call is the post-tool request: `record_tier` has already run for this turn
+    // and its reply is held, so the turn is in flight for the whole window asserted below.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while log.lock().unwrap().lead_count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the post-tool request never reached the gateway — the turn never entered the \
+             in-flight window"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let live = wait_shadow(&home, 10, |r| {
         shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(1)
     })
     .unwrap_or_else(|| {
         panic!(
-            "no per_turn shadow at turn 1 after the first verified turn; records on disk = {:?}; \
+            "no per_turn shadow while the first turn was in flight; records on disk = {:?}; \
              lead calls = {}",
             live_shadows(&home),
             log.lock().unwrap().lead_count()
@@ -5864,6 +5932,23 @@ fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
         Some(sid.as_str()),
         "the per_turn record belongs to a different session than the session_start record — one \
          shadow per session, replaced in place (#303 S2b)"
+    );
+    let mut pin_texts: Vec<String> = Vec::new();
+    for array in ["standing", "pins", "resolved"] {
+        if let Some(entries) = live.get(array).and_then(serde_json::Value::as_array) {
+            for pin in entries {
+                if let Some(text) = shadow_str(pin, "text") {
+                    pin_texts.push(text.to_string());
+                }
+            }
+        }
+    }
+    assert!(
+        pin_texts
+            .iter()
+            .any(|text| text.contains("parser reject empty input")),
+        "the in-flight record carries no pin for the turn just judged — the `per_turn` capture \
+         must describe the live state, not an empty one: pin texts = {pin_texts:?}"
     );
     assert_eq!(
         live_shadows(&home).len(),
@@ -5879,23 +5964,47 @@ fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
             .contains("parser reject empty input"),
         "the record describes a turn the gateway never received — the pair must agree on the text"
     );
+
+    // The held reply is served, the turn verifies, `close()` removes the file. Absence is the
+    // boundary: a record left standing here is the S2b-3 red (the discard arm missing).
+    assert!(
+        wait_no_shadow(&home, 30),
+        "the shadow survived the verified turn end — close() must remove it: {:?}",
+        shadow_dirents(&home)
+    );
 }
 
-/// #303 S2b row 3 — EACH verified turn end writes the new turn: turn two supersedes the turn-1
-/// record with a turn-2 `per_turn` record. `turn` is post-increment (`thread.rs:525` —
-/// `saturating_add(1)` is the first line of `observe_turn`).
+/// #303 S2b row 3 — EACH turn's in-flight record carries that turn's number: turn one's
+/// `per_turn` sits at turn 1, turn two's at turn 2, and neither survives its own turn end (no
+/// accumulation across turns). `turn` is post-increment (`thread.rs:525` — `saturating_add(1)` is
+/// the first line of `observe_turn`).
+///
+/// Each turn is held open exactly as in row 2 (a tool round, then a held post-tool reply), so both
+/// records are observed while in flight and both boundaries are observed as absence.
 #[test]
-#[ignore = "#303 S2b: later turns do not advance the shadow turn"]
-fn accept_303_s2b_second_turn_advances_the_turn() {
+fn accept_303_s2b_each_turn_advances_the_in_flight_turn() {
     let _serial = pty_lock();
     const TURN: &str = "Objective A: make the parser reject empty input";
     const TURN2: &str = "Objective B: speed up the lexer";
     let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        lead: vec![
+            GatewayReply::now(tool_use_turn_body(
+                "call_303_turn1",
+                "Bash",
+                "{\"command\":\"echo S2B-1\"}",
+            )),
+            GatewayReply::held(text_turn_body("Noted."), Duration::from_secs(10)),
+            GatewayReply::now(tool_use_turn_body(
+                "call_303_turn2",
+                "Bash",
+                "{\"command\":\"echo S2B-2\"}",
+            )),
+            GatewayReply::held(text_turn_body("Noted."), Duration::from_secs(10)),
+        ],
         children: vec![],
     });
     let home = private_home("303-s2b-turn2");
-    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let judge = s2b_objective_judge(&["parser reject empty input", "speed up the lexer"]);
     let sess = boot_accept(
         &url,
         &home,
@@ -5906,15 +6015,39 @@ fn accept_303_s2b_second_turn_advances_the_turn() {
         &[],
     );
 
+    let wait_lead = |want: usize, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while log.lock().unwrap().lead_count() < want {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: model call {want} never reached the gateway"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
     submit(&sess, TURN);
+    wait_lead(2, "turn one");
+    let first = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(1)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no turn-1 per_turn record while turn one was in flight; records = {:?}; lead calls = {}",
+            live_shadows(&home),
+            log.lock().unwrap().lead_count()
+        )
+    });
+    assert_shadow_shape(&first);
     assert!(
-        wait_shadow(&home, 30, |r| shadow_u64(r, "turn") == Some(1)).is_some(),
-        "precondition: no turn-1 record after turn one; records = {:?}",
-        live_shadows(&home)
+        wait_no_shadow(&home, 30),
+        "the turn-1 record survived turn one's verified end: {:?}",
+        shadow_dirents(&home)
     );
 
     submit(&sess, TURN2);
-    let live = wait_shadow(&home, 30, |r| {
+    wait_lead(4, "turn two");
+    let live = wait_shadow(&home, 10, |r| {
         shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(2)
     })
     .unwrap_or_else(|| {
@@ -5929,35 +6062,52 @@ fn accept_303_s2b_second_turn_advances_the_turn() {
     assert_eq!(
         live_shadows(&home).len(),
         1,
-        "the turn-1 record accumulated beside the turn-2 one — each turn end REPLACES it: {:?}",
+        "the turn-1 record accumulated beside the turn-2 one — a turn's shadow is removed at its \
+         end, so at most one is ever live: {:?}",
         live_shadows(&home)
     );
     assert!(
         log.lock()
             .unwrap()
-            .lead_body_text(1)
+            .lead_body_text(2)
             .contains("speed up the lexer"),
-        "the turn-2 record does not correspond to the second gateway request"
+        "the turn-2 record does not correspond to the second turn's gateway request"
+    );
+    assert!(
+        wait_no_shadow(&home, 30),
+        "the turn-2 record survived turn two's verified end: {:?}",
+        shadow_dirents(&home)
     );
 }
 
-/// #303 S2b row 4 — a crash-left record is STALE on the next start. Acceptance is EQUALITY on
-/// `(sid, turn)`: a record written at turn 1 fails against a process whose `turn` is 0, is
-/// deleted, and is replaced by the current session's turn-0 `session_start` record.
+/// #303 S2b row 4 — a crash-left in-flight record is STALE on the next start. Acceptance is
+/// EQUALITY on `(sid, turn)`: a record written during turn two (turn 2) fails against a process
+/// whose `turn` is 0, is deleted, and is replaced by the current session's turn-0 `session_start`
+/// record. Nothing is recovered — the shadow is observability only.
+///
+/// Turn one completes, so its shadow is removed at its verified end. Turn two is held in flight
+/// (a tool round, then a held post-tool reply) and killed once its `per_turn` record is on disk:
+/// that is the only window in which a crash can leave a record at all.
 ///
 /// The restart uses `--continue`, which reuses the latest session id
 /// (`crates/jack-core/src/session.rs:340-350`) — so the crash-left file IS this session's path, the
 /// one case in which a stale record is read at all. A record under a DEAD sid is never read and
 /// never collected (accepted bounded leak — see `accept_303_s2b_dead_sid_record_is_not_swept`).
 #[test]
-#[ignore = "#303 S2b: a crash-left record at turn 1 is not deleted by the next start"]
 fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
     let _serial = pty_lock();
     const TURN: &str = "Objective A: make the parser reject empty input";
     const TURN2: &str = "Objective B: speed up the lexer";
     let (url, log) = serve_gateway(GatewayScript {
         lead: vec![
+            // Turn one: a plain reply ends it.
             GatewayReply::now(text_turn_body("Noted.")),
+            // Turn two: a tool round, then a held reply — the in-flight window.
+            GatewayReply::now(tool_use_turn_body(
+                "call_303_crash",
+                "Bash",
+                "{\"command\":\"echo S2B-CRASH\"}",
+            )),
             GatewayReply::held(text_turn_body("Still working."), Duration::from_secs(20)),
         ],
         children: vec![],
@@ -5979,28 +6129,40 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
         .expect("the session_start shadow has no sid")
         .to_string();
 
-    // Turn one completes, so the transcript exists and the turn-1 record is the one a crash in
-    // turn two leaves on disk.
+    // Turn one completes, so the transcript exists and the turn-1 shadow is removed at its end.
     submit(&sess, TURN);
     assert!(
-        wait_shadow(&home, 30, |r| {
-            shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(1)
-        })
-        .is_some(),
-        "precondition: no turn-1 record after turn one; records = {:?}",
-        live_shadows(&home)
+        wait_no_shadow(&home, 30),
+        "the turn-1 record survived turn one's verified end: {:?}",
+        shadow_dirents(&home)
     );
 
-    // Turn two is in flight when the process dies: no boundary, so turn 1 stays on disk.
+    // Turn two is in flight when the process dies: no boundary, so its record stays on disk.
     submit(&sess, TURN2);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while log.lock().unwrap().lead_count() < 2 {
+    while log.lock().unwrap().lead_count() < 3 {
         assert!(
             Instant::now() < deadline,
-            "turn two never reached the gateway"
+            "turn two's post-tool request never reached the gateway — no in-flight window"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    let in_flight = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(2)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no turn-2 per_turn record while turn two was in flight — the kill cannot leave a \
+             record: {:?}",
+            live_shadows(&home)
+        )
+    });
+    assert_eq!(
+        shadow_str(&in_flight, "sid"),
+        Some(sid.as_str()),
+        "the in-flight record is not this session's: {in_flight:?}"
+    );
+
     drop(sess); // SIGKILL — the in-flight turn never reaches a boundary.
     let crashed = live_shadows(&home);
     assert_eq!(
@@ -6012,13 +6174,23 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
     );
     assert_eq!(
         shadow_u64(&crashed[0], "turn"),
-        Some(1),
-        "the crash-left record must sit at turn 1: {:?}",
+        Some(2),
+        "the crash-left record must sit at turn 2: {:?}",
+        crashed[0]
+    );
+    // The POSITIVE pre-state at the same path the restart will delete: without this leg the
+    // absence-after-restart arm passes vacuously when the killed turn never wrote at all — which
+    // is exactly the epoch-parity failure mode !712 fixes, so it would hide itself.
+    assert_eq!(
+        shadow_str(&crashed[0], "sid"),
+        Some(sid.as_str()),
+        "the crash-left record must carry THIS session's sid, or the restart's delete cannot \
+         witness equality on (sid, turn): {:?}",
         crashed[0]
     );
 
     // Cold start on the SAME config home with the SAME sid (`--continue`). `turn` is 0 again, so
-    // the turn-1 record fails the predicate and must be deleted, not recovered.
+    // the turn-2 record fails the predicate and must be deleted, not recovered.
     let sess2 = Session::start_full(&url, &home, &["--continue"], true, &child_env, true);
     assert!(
         sess2.wait_until(|s| s.composer_row_index().is_some()),
@@ -6039,7 +6211,7 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
     assert_eq!(
         live_shadows(&home).len(),
         1,
-        "the crash-left turn-1 record outlived the restart — acceptance is EQUALITY on \
+        "the crash-left turn-2 record outlived the restart — acceptance is EQUALITY on \
          (sid, turn), not ordering; records = {:?}",
         live_shadows(&home)
     );
@@ -6052,7 +6224,6 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
 /// This row exists so a later "fix" that adds a sweep goes RED instead of silently deleting a live
 /// session's shadow. It asserts a leak on purpose; do not retarget it to a deletion.
 #[test]
-#[ignore = "#303 S2b: the store deletes another session's dead-sid record (a sweep is forbidden)"]
 fn accept_303_s2b_dead_sid_record_is_not_swept() {
     let _serial = pty_lock();
     const DEAD_SID: &str = "00000000-dead-4000-8000-000000000000";
