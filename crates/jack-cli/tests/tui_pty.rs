@@ -2212,8 +2212,8 @@ fn gate18_a_continued_session_renders_its_history() {
 #[test]
 fn gate31_a_resumed_session_renders_its_history() {
     let _serial = pty_lock();
-    // A DEDICATED home: `temp_home()` is keyed by process id and SHARED across tests, so gate18's
-    // session would sit beside this one and `sole_session_id` could resume the wrong id.
+    // A DEDICATED home: `sole_session_id` must resume THIS gate's session only. (`temp_home()` is
+    // per call since #291, so it would isolate too; the dedicated dir keeps the scenario explicit.)
     let home = std::env::temp_dir().join(format!("jack-tui-pty-resume-{}", std::process::id()));
     std::fs::create_dir_all(&home).expect("scratch home (gate31)");
     let base = serve_sse("PRIORREPLY_ZZZ");
@@ -3213,15 +3213,16 @@ fn gate37_path_token_opens_the_dropdown_and_tab_completes_a_directory() {
 ///
 /// A single `Ctrl-C` (0x03) on the open workspace-trust dialog must resolve to the same intent as
 /// `Esc`: jack refuses (fail closed) and exits — NOT a signal death, and NOT a hang. The dialog is
-/// reached by launching WITHOUT `--trust-workspace` under a **fresh, private** config home, so no
-/// trust record exists (the shared `temp_home()` is dirtied by the other gates that DO record one).
+/// reached by launching WITHOUT `--trust-workspace` under a **fresh, private** config home that is
+/// emptied before use, so no trust record can exist for the session to honour instead of asking.
 ///
 /// **Non-coverage:** the permission dialog (§8) has no live loop yet (#75); this drives the one
 /// dialog that exists. The double-`Ctrl-C`-exits path is gate22.
 #[test]
 fn gate53_ctrl_c_on_an_open_dialog_answers_no() {
     let _serial = pty_lock();
-    // A home that can hold NO trust record, unique to this gate (not the shared temp_home()).
+    // A home that can hold NO trust record: created empty, owned by this gate. (`temp_home()` is
+    // per call since #291; this gate keeps its own path so the trust scenario does not lean on it.)
     let home = std::env::temp_dir().join(format!("jack-pty-t38-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("scratch home");
@@ -3312,7 +3313,8 @@ fn gate53_ctrl_c_on_an_open_dialog_answers_no() {
 #[test]
 fn gate55_a_stop_gate_failure_names_its_cause_in_the_ui_and_transcript() {
     let _serial = pty_lock();
-    // A PRIVATE home: `transcripts()` scans it, and `temp_home()` is shared by every pty gate.
+    // A PRIVATE home: `transcripts()` scans it, so it must hold only this gate's session. (Per-call
+    // `temp_home()` is enough for isolation since #291; the tag keeps the scanned dir self-describing.)
     let home = private_home("290a");
     let base = serve_bodies(
         Some(stop_gate_turn_body("I was about to run the command.")),
