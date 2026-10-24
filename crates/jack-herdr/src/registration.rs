@@ -406,8 +406,6 @@ impl Registrar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -448,10 +446,30 @@ mod tests {
             log.display(),
             marker.display()
         );
-        let mut f = std::fs::File::create(&bin).unwrap();
-        f.write_all(script.as_bytes()).unwrap();
-        drop(f);
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Install through a short-lived child, the same shape as
+        // `crates/jack-cli/tests/sage_wipe_empties.rs::write_executable`. Writing the executable
+        // in place leaves a window where this process holds a write fd for the inode; `cargo
+        // test` forks on parallel threads, a child inherits that fd, and its `execve` of this
+        // path then fails with ETXTBSY ("Text file busy", os error 26).
+        //
+        // A staging inode plus `rename` is NOT enough: the rename makes the staging inode the
+        // executable, and the still-open write fd follows it across the rename (measured in job
+        // 73289). The child exits before this function returns, so no write fd for the installed
+        // inode survives for a sibling fork to copy.
+        let staging = bin.with_extension("tmp-herdr");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+            .arg("sh")
+            .arg(&staging)
+            .arg(&script)
+            .arg(&bin)
+            .status()
+            .expect("install fake herdr");
+        assert!(
+            status.success(),
+            "the fake herdr installer failed: {status}"
+        );
         bin
     }
 
@@ -671,6 +689,71 @@ mod tests {
             stream_registration(path.clone()).verify_stream_socket(),
             Err(Error::SocketNotUtf8(path))
         );
+    }
+
+    /// Negative control: the failure [`fake_herdr`]'s child installer prevents is reachable here,
+    /// and it surfaces as [`Error::Herdr`] rather than a silent "pane gone".
+    ///
+    /// Same planted shape as `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`
+    /// in `crates/jack-cli/tests/sage_wipe_empties.rs` (`:699 @ 2b1a41f0`): hold a write handle on
+    /// the executable's own inode — what an in-place install leaves — then spawn. Without this
+    /// control the suite could pass vacuously on a kernel or filesystem that never reports
+    /// `ETXTBSY`, and the installer fix would be unmeasured.
+    ///
+    /// That sibling control's post-`drop` tail ("the very next exec succeeds") is deliberately
+    /// NOT copied. It is only deterministic behind that file's `FORK_EXEC` lock, which serializes
+    /// every fork against the open-writer window; this module has no such seam (the production
+    /// forks live inside [`Registrar::pane_exists`] / [`Registrar::report_once`]). Without the
+    /// lock a sibling test's `fork()` can copy the write fd and hold the inode open past `drop` —
+    /// the flake jobs 76722/76724 measured — so a tail here would be a probabilistic assertion,
+    /// and a probabilistic control is worse than none.
+    #[test]
+    fn a_write_handle_on_the_herdr_binary_fails_the_spawn_with_executable_file_busy() {
+        /// `ETXTBSY` from `execve` — the write fd reaching the exec.
+        const ETXTBSY: i32 = 26;
+
+        let dir = tmp_dir("etxtbsy");
+        let bin = fake_herdr(&dir, true);
+        let registrar = Registrar::new(&bin, PaneRegistration::new("w1:p2H", "jack"));
+
+        // In place: this handle is for the executable's own inode, not a staging path.
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&bin)
+            .expect("open the fake herdr for writing");
+
+        // The raw errno first, so the control cannot pass on a spawn that failed for some other
+        // reason (a missing interpreter, a bad shebang, a permissions error).
+        let err = Command::new(&bin)
+            .arg("pane")
+            .arg("get")
+            .arg("w1:p2H")
+            .output()
+            .expect_err("exec while a write handle is open must fail with ETXTBSY");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(ETXTBSY),
+            "the spawn failed for a reason other than ETXTBSY: {err:?}"
+        );
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ExecutableFileBusy,
+            "code 26 must NAME ExecutableFileBusy, not just be non-zero: {err:?}"
+        );
+
+        // Then the production surface: a spawn failure must be *named*, never folded into
+        // `Ok(false)` ("gone pane"), which would stop the refresh silently on a broken install.
+        match registrar.pane_exists() {
+            Err(Error::Herdr(msg)) => {
+                assert!(
+                    msg.contains("Text file busy") && msg.contains("os error 26"),
+                    "the Herdr error must carry the ETXTBSY cause: {msg}"
+                );
+            }
+            other => panic!("a write handle on the binary must not read as a gone pane: {other:?}"),
+        }
+
+        drop(writer);
     }
 
     #[test]
