@@ -369,7 +369,7 @@ impl ThreadState {
         };
         phase.log().discard_if_stale(self.turn);
         phase.open();
-        phase.write(&self.shadow_record(crate::active::CapturePoint::SessionStart));
+        let _ = phase.write(&self.shadow_record(crate::active::CapturePoint::SessionStart));
     }
 
     /// #303 S2b — the `per_turn` capture point: best-effort write of the live state, off the turn

@@ -28,16 +28,18 @@
 //!
 //! Every write and every discard is **best-effort**, exactly like the done file: a filesystem
 //! failure never reaches the turn path and never fails a turn. The per-turn capture runs inside the
-//! tier's existing fire-and-forget thread, and [`ShadowPhase`]'s open flag — **not the state lock**,
-//! so closing never blocks on a judge call — stops a late writer from resurrecting a phase that has
-//! already closed. The protocol is: check open → write → re-check open, and discard our own write
-//! if a close overtook it, so the file is absent exactly when the phase is closed.
+//! tier's existing fire-and-forget thread, and [`ShadowPhase`] — **not the state lock**, so closing
+//! never blocks on a judge call — keeps a late writer out of a phase it no longer belongs to. Its
+//! counter is a **monotonic epoch** (odd = open, even = closed), because a boolean cannot tell
+//! "closed" from "closed and re-opened": a writer captures the epoch, and a short write gate held
+//! only across file I/O refuses it if the phase moved. So no late writer can land stale bytes on a
+//! newer phase, and no close can delete a newer phase's record.
 
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -80,7 +82,9 @@ pub struct ShadowPin {
 }
 
 impl ShadowPin {
-    fn from_pin(pin: &Pin) -> Self {
+    /// Project a live [`Pin`] into its serialised shadow form (the verbatim text capped).
+    #[must_use]
+    pub fn from_pin(pin: &Pin) -> Self {
         Self {
             id: pin.id.clone(),
             text: pin.text.chars().take(DONE_TEXT_CAP).collect(),
@@ -198,24 +202,32 @@ impl ShadowLog {
     }
 }
 
-/// The shared gate for one session's shadow: the file and the **phase-open flag**.
+/// The shared gate for one session's shadow: the file, the **phase epoch**, and a write gate held
+/// only across file I/O.
 ///
-/// The state's clones and the CLI's turn boundary share one `Arc<AtomicBool>`, so a turn boundary
+/// The state's clones and the CLI's turn boundary share one `Arc<AtomicU64>`, so a turn boundary
 /// can close the phase without taking the state lock — the fire-and-forget tier thread may hold that
-/// lock across a judge call, and the reply must not wait for it.
+/// lock across a judge call, and the reply must not wait for it. The epoch is **monotonic and
+/// parity-typed**: opening bumps it to an odd value, closing bumps it to the next even one, so a
+/// writer that captured an earlier phase's epoch can never be mistaken for the current phase (a
+/// boolean cannot distinguish "closed" from "closed and re-opened"). The gate serialises the few
+/// microseconds of a write against a close — never a judge call — so a close deletes the file only
+/// when no writer is mid-write, and a writer refuses if the phase moved between capture and gate.
 #[derive(Debug, Clone)]
 pub struct ShadowPhase {
     log: ShadowLog,
-    open: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+    gate: Arc<Mutex<()>>,
 }
 
 impl ShadowPhase {
-    /// A closed phase over `log`.
+    /// A closed (never-opened) phase over `log`.
     #[must_use]
     pub fn new(log: ShadowLog) -> Self {
         Self {
             log,
-            open: Arc::new(AtomicBool::new(false)),
+            epoch: Arc::new(AtomicU64::new(0)),
+            gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -225,38 +237,56 @@ impl ShadowPhase {
         &self.log
     }
 
-    /// Is the phase open?
+    /// The current epoch: odd = a phase is open, even = closed (`0` = never opened).
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Is a phase open?
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.open.load(Ordering::SeqCst)
+        self.epoch() % 2 == 1
     }
 
-    /// Open the phase — subsequent [`Self::write`] calls are allowed.
-    pub fn open(&self) {
-        self.open.store(true, Ordering::SeqCst);
+    /// Open a phase: bump the epoch to the next odd value. Returns the new epoch.
+    pub fn open(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Write `record` **iff the phase is open**, then re-check: a close that overtook the write
-    /// removes it, so a late writer can never resurrect a closed phase. Returns whether the record
-    /// stands.
+    /// Write `record` for the **current** phase. The epoch is captured, and the record only lands
+    /// if the same phase is still open when the write gate is held — so a writer from a closed
+    /// phase can neither land its bytes on the next phase nor touch that phase's file.
     pub fn write(&self, record: &ShadowRecord) -> bool {
-        if !self.is_open() {
-            return false;
-        }
-        if self.log.write(record).is_err() {
-            return false;
-        }
-        if !self.is_open() {
-            let _ = self.log.discard();
-            return false;
-        }
-        true
+        self.write_at(self.epoch(), record)
     }
 
-    /// Close the phase: refuse future writes and remove the file. Never blocks on a writer — the
-    /// writer's re-check discards anything it raced onto disk.
+    /// [`Self::write`] for a caller that captured the epoch earlier (the ordering tests' late
+    /// writer). Returns whether the record was written for a still-current open phase.
+    #[must_use]
+    pub fn write_at(&self, epoch: u64, record: &ShadowRecord) -> bool {
+        if epoch % 2 == 0 {
+            return false;
+        }
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return false;
+        }
+        self.log.write(record).is_ok()
+    }
+
+    /// Close the phase: bump the epoch to the next even value and remove the file. Waits only for a
+    /// writer's file I/O (never for a judge call), which is what makes the delete safe: no writer
+    /// can be mid-write after this returns, and any later writer sees a closed epoch.
     pub fn close(&self) {
-        self.open.store(false, Ordering::SeqCst);
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.log.discard();
     }
 }
@@ -398,6 +428,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The ABA case a boolean cannot see: a writer from phase N runs after phase N closed **and**
+    /// phase N+1 opened. It must neither land its stale bytes nor delete phase N+1's record.
+    #[test]
+    fn a_late_writer_from_a_closed_phase_cannot_touch_the_next_phase() {
+        let dir = scratch("aba");
+        let log = ShadowLog::new(&dir, "s1");
+        let phase = ShadowPhase::new(log.clone());
+
+        let first = phase.open();
+        assert!(phase.write_at(first, &record("s1", 1, CapturePoint::PerTurn)));
+        phase.close();
+        assert!(!log.path().exists(), "the close removed phase 1's file");
+
+        let second = phase.open();
+        assert!(phase.write_at(second, &record("s1", 2, CapturePoint::PerTurn)));
+
+        assert!(
+            !phase.write_at(first, &record("s1", 1, CapturePoint::PerTurn)),
+            "phase 1's late writer is refused after the reopen"
+        );
+        let read = log
+            .read()
+            .expect("the newer phase's record survives the late writer");
+        assert_eq!(read.turn, 2, "neither overwritten nor deleted");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn session_start_discards_a_foreign_phase_and_writes_the_restored_state() {
         let dir = scratch("start");
@@ -411,9 +468,8 @@ mod tests {
         assert_eq!(read.turn, 0, "the in-memory turn resets at a restart");
         assert_eq!(read.capture, CapturePoint::SessionStart);
         assert_eq!(read.sid, "s1");
-        assert_eq!(
-            read.pins.len(),
-            0,
+        assert!(
+            read.pins.is_empty(),
             "nothing invented: the fresh state has no pins"
         );
         std::fs::remove_dir_all(&dir).ok();
