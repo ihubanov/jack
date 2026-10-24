@@ -428,17 +428,27 @@ impl DeferredState {
     /// `pool` entries whose name is eager are dropped here rather than by the caller: eager is
     /// a policy property, and a caller that registers a tool twice must not get a stub line
     /// for something it also surfaces in full.
+    ///
+    /// Dropping is only half the rule. A name matched by an eager *prefix* is not in
+    /// `policy.eager`, so dropping it without adding it to `loaded` would make the whole
+    /// family invisible — neither surfaced nor stubbed. Eager entries therefore join the
+    /// loaded set as they are filtered out of the pool.
     #[must_use]
     pub fn new(
         policy: DeferredPolicy,
         relevance: Arc<dyn Relevance>,
         pool: Vec<DeferredTool>,
     ) -> Self {
-        let pool: Vec<DeferredTool> = pool
-            .into_iter()
-            .filter(|t| !policy.is_eager(&t.name))
-            .collect();
-        let loaded = policy.eager.clone();
+        let mut loaded = policy.eager.clone();
+        let mut pooled: Vec<DeferredTool> = Vec::with_capacity(pool.len());
+        for tool in pool {
+            if policy.is_eager(&tool.name) {
+                loaded.insert(tool.name);
+            } else {
+                pooled.push(tool);
+            }
+        }
+        let pool = pooled;
         let idle = loaded.iter().map(|n| (n.clone(), 0)).collect();
         Self {
             inner: Arc::new(Mutex::new(Inner {
@@ -1158,11 +1168,17 @@ mod tests {
 
     #[test]
     fn load_clamps_to_the_hard_maximum() {
+        // Two halves, so each query token is carried by half the pool. A token carried by
+        // every entry ranks nothing (`token_overlap_skips_a_token_shared_by_the_whole_pool`),
+        // so a single-token fixture would measure that rule instead of the clamp.
         let many: Vec<DeferredTool> = (0..40)
-            .map(|i| stub(&format!("pdf_tool_{i}"), "pdf helper", &[]))
+            .map(|i| {
+                let family = if i < 20 { "alpha" } else { "beta" };
+                stub(&format!("pdf_{family}_{i}"), "pdf helper", &[])
+            })
             .collect();
         let st = state(many);
-        let report = st.load("pdf", Some(1000));
+        let report = st.load("alpha beta", Some(1000));
         assert_eq!(report.names.len(), 25, "clamped, not 40 and not 1000");
     }
 
@@ -1531,10 +1547,26 @@ mod tests {
                 &[],
             ));
         }
-        tools.push(stub("pdf_split", "Split a PDF into pages.", &[]));
+        // Enough split installs that neither capability's token dominates the pool: a token
+        // carried by over four fifths of the entries ranks nothing, and `merge` would sit at
+        // 20/21 without them.
+        for i in 0..8 {
+            tools.push(stub(
+                &format!("mcp__server{i}__pdf_split"),
+                "Split a PDF into pages.",
+                &[],
+            ));
+        }
         let st = state(tools);
         let report = st
-            .load_gated("pdf", Some(25), Framing::ModelDiscovery, "pdf", None, None)
+            .load_gated(
+                "pdf merge split",
+                Some(25),
+                Framing::ModelDiscovery,
+                "pdf",
+                None,
+                None,
+            )
             .await;
         assert_eq!(
             report.names.len(),

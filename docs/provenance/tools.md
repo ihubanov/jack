@@ -50,5 +50,39 @@ Observation-backed provenance for the **tools** area (spec: `docs/spec/tools/`).
 | 2026-10-24 | **Selection is two-stage: a semantic shortlist of 12, then one batched judge call that keeps candidates at P ≥ 0.5.** Stage 1 embeds `name: description` for every pooled tool (vectors cached by name+description), over-fetches ×2 before collapsing duplicate installs of one capability to a single copy, and caps the shortlist at 12; when no embedder answers it falls back to token overlap rather than returning nothing. Stage 2 asks the judge one batched question per candidate, in one of two framings — turn-start preload (judged against the request) or model discovery (judged against the query alone) — and sorts survivors by probability, capped at `max_results`. **Fail-open:** a missing, unreachable, misaligned or non-finite judgement keeps the shortlist whole; only a scorer that cannot answer at all is a degradation. **Declared addition (Jack design, not observed on the reference surface):** the embedder and judge are injected seams, so this build runs token-overlap-only until a session wires them. The reference surface shows only the loader's inputs and the next-turn load, not how candidates are chosen | Design drawn from `docs/AGENTIC_HARNESS_SPEC.md` §7 (shortlist 12, cosine on `name: description`, duplicate-collapse, P ≥ 0.5, framing split) and §8 (fail contract: a filtering caller treats null as keep-everything; `no_if` names the look-alike). No reference surface was probed for this row | `docs/AGENTIC_HARNESS_SPEC.md` §7, §8 | — (no fixture: selection is internal; the two-stage arms are asserted by unit tests in `deferred.rs`) | `crates/jack-tools/src/deferred.rs`; `crates/jack-tools/src/lib.rs` |
 | 2026-10-24 | **The gated loader must pin the element type of its kept set at the binding, not leave it to flow back from the report struct.** CI `fmt-clippy` on pipeline 6307 (`995cfd48`) rejected `inner.loaded.insert(name.clone())` with `error[E0282]: type annotations needed … cannot infer type` (`deferred.rs:751:33`) even though `LoadReport::names` is `Vec<String>` and `Inner::loaded` is `BTreeSet<String>` — rustc reported the argument type as unresolved at that expression even though both `LoadReport::names` and `Inner::loaded` are fully typed. Cure applied: pin `let kept: Vec<String>` at the match and use `String::clone(name)` in the loop so the binding and the clone receiver are both explicit; whether that clears the row is the next pipeline's evidence, not this entry's. Local compilation is forbidden in this fleet, so this class of error is only observable as a CI row | Job 87955 (`fmt-clippy`, pipeline 6307 @ `995cfd48`, `refs/merge-requests/699/head`) failed at `crates/jack-tools/src/deferred.rs:751:33` with E0282; the same file at that sha has `LoadReport::names: Vec<String>` (`:396`) and `Inner::loaded: BTreeSet<String>` (`:414`) | issue #305 (`load_gated`, two-stage selection) | — (no fixture: a compile error, not a behaviour) | `crates/jack-tools/src/deferred.rs` |
 
+# #305 — an eager prefix family is surfaced, not dropped
+
+**The observation.** Pipeline `6313` at `47d5dbb5`, jobs `88139` (`test`), `88143`
+(`feature-webfetch`) and `88144` (`feature-grep-tool`): the same three
+`jack_tools::deferred::tests::*` rows failed in all three — `eager_prefix_keeps_a_family_surfaced`
+(`left` side of `sel.is_loaded("sage_recall")` false), `load_clamps_to_the_hard_maximum`
+(`left: 0, right: 25`) and `shortlist_caps_at_twelve_and_collapses_duplicate_installs`
+(`left: 0, right: 2`). The other 99 (`test`) / 105 (feature rows) passed, including
+`relevance_preloads_the_matching_tool` and `load_returns_matches_best_first`, so the ranking
+path itself was working.
+
+**Mechanism 1 — a real defect: dropping is not surfacing.** `DeferredState::new` filtered every
+`policy.is_eager(&t.name)` entry out of the pool, then seeded `loaded` from `policy.eager` alone.
+`is_eager` also answers true for the `eager_prefixes` family (`sage_`), and no member of that
+family is in `policy.eager`, so each member was removed from the stub catalogue *and* was not in
+the loaded set: the family became invisible — neither surfaced nor stubbed. `new` now inserts
+each filtered eager name into `loaded` as it removes it from the pool.
+
+**Mechanism 2 — two fixtures measured a different rule.** `TokenOverlap::rank` deliberately skips
+any query token carried by more than four fifths of the pool (the rule behind
+`token_overlap_skips_a_token_shared_by_the_whole_pool`). The clamp fixture named all 40 entries
+`pdf_tool_{i}` with the summary "pdf helper" and asked for `"pdf"`, so `pdf` was carried by
+40/40 and earned nothing: 0 matches, and the `0` is the tell that the clamp never ran. The
+collapse fixture had 20 `pdf_merge` installs against a single `pdf_split`, so `merge` sat at
+20/21 and was skipped the same way. Both fixtures now split the pool so each query token is
+carried by a minority: `pdf_alpha_*` / `pdf_beta_*` with the query `alpha beta`, and
+`pdf merge split` against 20 merge + 8 split installs. The clamp and the collapse are then
+measured, rather than the dominance rule being measured twice.
+
+**Why the assertion is the specification.** The three rows were written before the code that
+satisfies them; the failure of the first exposed a defect in `new`, and the failure of the other
+two exposed fixtures that could not reach the code under test. No assertion was weakened: the
+counts (`25`, `2`) and the surfacing claim are unchanged.
+
 | 2026-10-23 | **`Write`'s NEW-FILE success contract is EXECUTED by the conformance suite, not merely captured (#41, #192 §C.6).** `fixtures/tools/invoke-write-new.meta.json` (active) pins the reference bytes from `tools/edit-write.json` `write.new_file`: content `File created successfully at: <path>` and `toolUseResult {type:"create", filePath, content, structuredPatch:[], originalFile:null}`. To make a MUTATING case honest, `conformance/runner.py` gained a `workspace` seam for `kind:"tool"`: the manifest's `workspace.files` is materialized in a `mkdtemp`, `$WORKSPACE` in `invoke.input` resolves to it, the binary runs with that directory as cwd, and the tree is deleted afterwards. Without it a success Write would write into the invoking tree — passing once, failing on every later run, and dirtying a developer checkout. A `workspace` normaliser maps the scratch root to `<WORKSPACE>` on both sides (including `json_subset`); using the token or the normaliser without a `workspace` block is a validation ERROR, so a typo cannot silently compare a literal `$WORKSPACE`. **The Edit-success half is declared, not faked:** `fixtures/tools/invoke-edit-success.meta.json` is `pending` because `jack --invoke-tool` (`crates/jack-cli/src/main.rs:1622`) builds a fresh `jack_tools::default_set()` per process, so the shared `ReadLedger` is empty and Edit always takes the §1 refusal — the §2.1 success branch is unreachable until a turn-level driver performs `Read → Edit` in one process | Ran the new case through `conformance/runner.py --fixtures-dir <tmp> --jack-bin <shipped jack>`: **1 active passed**. Negative control on the SAME manifest with the workspace pre-seeded at `notes.md` → the case FAILS, and the diff is the §1 gate (`status: expected 'ok', got 'error'`; content `<tool_use_error>File has not been read yet…</tool_use_error>`), proving the pass came from the writable workspace and not from a vacuous expectation. `python3 conformance/runner.py --self-test` now also covers the seam: WITH a workspace the stub case passes and the file lands in the scratch root (never in the runner's cwd), WITHOUT the `workspace` normaliser the same case fails, and `$WORKSPACE` without a `workspace` block is rejected by `validate_meta` | `#41`, `#192`; `docs/spec/tools/edit-write.md` §3.1, §6 | `tools/invoke-write-new.meta.json`, `tools/invoke-edit-success.meta.json`, `conformance/runner.py` |
 
