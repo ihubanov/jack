@@ -4995,15 +4995,16 @@ fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
 }
 
 /// The on-disk key for a sid, per core's settled rule: every byte outside `[A-Za-z0-9-]` becomes
-/// `_XX` hex. A UUID sid is entirely inside the class, so the key is the sid itself; the helper
-/// exists so the rule is asserted at the seam rather than restated in prose.
+/// `_XX` **lowercase** hex (`crates/jack-dynmem/src/active.rs:317-331 @ 54fd71d6`). A UUID sid is
+/// entirely inside the class, so the key is the sid itself; the helper exists so the rule is
+/// asserted at the seam rather than restated in prose.
 fn shadow_key(sid: &str) -> String {
     let mut key = String::with_capacity(sid.len());
     for byte in sid.bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'-' {
             key.push(byte as char);
         } else {
-            key.push_str(&format!("_{byte:02X}"));
+            key.push_str(&format!("_{byte:02x}"));
         }
     }
     key
@@ -6176,6 +6177,16 @@ fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
         shadow_u64(&crashed[0], "turn"),
         Some(2),
         "the crash-left record must sit at turn 2: {:?}",
+        crashed[0]
+    );
+    // The POSITIVE pre-state at the same path the restart will delete: without this leg the
+    // absence-after-restart arm passes vacuously when the killed turn never wrote at all — which
+    // is exactly the epoch-parity failure mode !712 fixes, so it would hide itself.
+    assert_eq!(
+        shadow_str(&crashed[0], "sid"),
+        Some(sid.as_str()),
+        "the crash-left record must carry THIS session's sid, or the restart's delete cannot \
+         witness equality on (sid, turn): {:?}",
         crashed[0]
     );
 
