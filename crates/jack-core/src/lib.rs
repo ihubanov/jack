@@ -52,6 +52,9 @@ mod stop;
 pub mod tasks;
 pub mod team;
 pub mod testing;
+// §10.2 turn-end verification gate (#303 S3): the three axes, the confirm pass, and the one
+// verified bit the memory tier commits on.
+pub mod verify;
 
 pub use agent::{
     provider_failure_detail, Agent, AgentConfig, CompletionNotification, EmptyTurn,
@@ -85,3 +88,4 @@ pub use team::{
     send_message_tool_definition, Address, Clock, FixedClock, SendMessageRunner, SystemClock,
     TeamInbox, TeamMessage, TeammateBus, UdsTransport, DEFAULT_SENDER, DEFAULT_TEAM,
 };
+pub use verify::{StopVerdict, ToolCall, VerificationSettings};

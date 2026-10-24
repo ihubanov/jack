@@ -575,6 +575,10 @@ pub async fn run_interactive(
     let mut dispatch_settings = jack_core::DispatchSettings::from_env();
     dispatch_settings.plan_mode = permission_mode == Some("plan");
     agent_config.dispatch = dispatch_settings.clone();
+    // §10.2 turn-end verification gate (#303 S3): resolved from the environment
+    // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). Off unless set.
+    let verify_settings = jack_core::VerificationSettings::from_env();
+    agent_config.verify = verify_settings.clone();
     // #277 witness (hidden): `--resident-stats <budget_kib>` samples the release on both sides at
     // each prompt and lowers the budget so the pass is reachable in a bounded number of prompts.
     // `None` is every ordinary launch — no sampling line, shipped 64 MiB budget.
@@ -676,6 +680,8 @@ pub async fn run_interactive(
     // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate,
     // and share the spawn record with the `Agent`-tool runner above.
     .with_auto_dispatch(dispatch_settings)
+    // §10.2 (#303 S3): arm the turn-end verification gate and its judge (gate off by default).
+    .with_verify_gate(verify_settings)
     .with_task_registry(tasks);
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice printed before the screen is the only warning, and
@@ -1508,7 +1514,9 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
     match outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
         TurnOutcome::Aborted => StopReason::Interrupted,
-        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) => StopReason::Error,
+        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) | TurnOutcome::StopGatePrevented => {
+            StopReason::Error
+        }
     }
 }
 

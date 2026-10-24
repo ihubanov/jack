@@ -27,6 +27,10 @@ pub enum TurnOutcome {
     StopCondition(StopCondition),
     /// The turn was aborted (user interrupt or cancellation).
     Aborted,
+    /// §10.2 (#303 S3): the turn-end verification gate blocked the turn, the model was given one
+    /// self-correction turn, and the gate blocked it again — honored as prevent-continuation so a
+    /// stubborn model cannot loop. The turn is **not** verified: staged facts are dropped.
+    StopGatePrevented,
 }
 
 impl TurnOutcome {
@@ -43,6 +47,10 @@ impl TurnOutcome {
                 Some(format!("stopped after {turns} turns (turn limit reached)"))
             }
             TurnOutcome::StopCondition(condition) => Some(condition.plain_english().to_string()),
+            TurnOutcome::StopGatePrevented => Some(
+                "the turn was ended by the verification gate (it blocked the turn twice)"
+                    .to_string(),
+            ),
         }
     }
 }
@@ -104,17 +112,26 @@ mod tests {
             .expect("the turn cap names itself");
         assert!(capped.contains("8 turns"), "{capped}");
 
+        let prevented = TurnOutcome::StopGatePrevented
+            .failure_detail(3)
+            .expect("the verification gate names itself");
+        assert!(
+            prevented.contains("verification gate"),
+            "the prevented turn says which gate ended it: {prevented}"
+        );
+
         assert_eq!(TurnOutcome::EndTurn.failure_detail(1), None);
         assert_eq!(TurnOutcome::Aborted.failure_detail(1), None);
 
         // The #145 rule: no enum/debug/wire spelling may leak into displayed text.
-        for detail in [lost, narrated, capped] {
+        for detail in [lost, narrated, capped, prevented] {
             for wire in [
                 "streamed_tool_call_lost",
                 "narrated_tool_call",
                 "StreamedToolCallLost",
                 "NarratedToolCall",
                 "MaxTurns",
+                "StopGatePrevented",
                 "end_turn",
             ] {
                 assert!(
