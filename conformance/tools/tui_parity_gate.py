@@ -151,8 +151,11 @@ _HINTS = re.compile(r"\? for shortcuts|↑↓ scroll|esc to interrupt|\? for hel
 # Jack right-aligns a permission-MODE chip (measured: `default`) on the composer row the reference
 # leaves bare. Same class as the hint copy. The tail must be a known mode word so typed text with
 # runs of spaces is never mistaken for a chip; an unlisted chip makes the gate RED rather than
-# silently masking. Typed echo LEFT of it is still compared.
-_CHIP = re.compile(r"^(❯ .*?)\s{2,}(?:default|plan|acceptEdits|bypass|auto|ask)\s*$")
+# silently masking. Typed echo LEFT of it is still compared. #295 U4 spells the mode out
+# (`default permissions` / `bypass permissions`), so the word may carry the trailing noun.
+_CHIP = re.compile(
+    r"^(❯ .*?)\s{2,}(?:default|plan|acceptEdits|bypass|auto|ask)(?:\s+permissions)?\s*$"
+)
 # The reference's right-aligned model chip (`● high · /effort`) appears on the row below the
 # composer once the hint text is gone (measured: present on the `type` step, absent at `paint` —
 # timing, not TUI). Right-aligned only: a REPLY row starts `● ` at column 0 and is content.
@@ -1051,6 +1054,13 @@ def self_test():
         ok("normalise masks the composer's right-aligned mode chip")
     else:
         bad(f"the mode chip must be masked: {normalise('❯ hello world' + ' '*45 + 'default')}")
+    if normalise("❯ hello world" + " " * 21 + "default permissions") == ["❯ hello world"]:
+        ok("normalise masks the spelled-out mode chip (#295 U4)")
+    else:
+        bad(
+            "the spelled-out mode chip must be masked: "
+            f"{normalise('❯ hello world' + ' ' * 21 + 'default permissions')}"
+        )
     if normalise("❯ keep  these  spaces       word") == ["❯ keep  these  spaces       word"]:
         ok("typed text with runs of spaces is not mistaken for a chip")
     else:

@@ -282,7 +282,8 @@ pub struct TuiUi<B: Backend> {
     composer_cursor: Mutex<u16>,
     /// The composer's permission-mode indicator (**T-40**): the label of the mode currently in
     /// force, drawn on the composer row. Set by the interactive key reader when `shift+tab`
-    /// cycles the mode ([`TuiUi::set_permission_mode`]); defaults to `default`.
+    /// cycles the mode ([`TuiUi::set_permission_mode`]); defaults to the default mode's own
+    /// label, so the chrome names a real mode before the runner paints it (#295 U4).
     perm_mode: Mutex<String>,
     /// The full-screen transcript scrollback view (**T-44**). When `true`, [`TuiUi::draw`] renders
     /// the transcript alone, filling the frame, instead of the prompt screen (header / transcript
@@ -343,7 +344,7 @@ impl<B: Backend> TuiUi<B> {
             thinking_collapsed: Mutex::new(false),
             scroll_back: Mutex::new(0),
             composer_cursor: Mutex::new(0),
-            perm_mode: Mutex::new("default".to_string()),
+            perm_mode: Mutex::new(crate::keymap::PermMode::Default.label().to_string()),
             transcript_screen: Mutex::new(false),
             keymap: Mutex::new(crate::keymap::Keymap::defaults()),
         };
@@ -1352,7 +1353,14 @@ impl<B: Backend> TuiUi<B> {
                         if let Some(started) = turn_started {
                             metrics.elapsed_ms = started.elapsed().as_millis() as u64;
                         }
-                        Row::working(turn, metrics)
+                        // #295 U4: the interrupt key comes from the live keymap, like the idle
+                        // hints. No background-work COUNT is drawn: background sub-agents run via
+                        // `subagents::RuntimeDispatcher`, but it keeps no in-flight registry and
+                        // `NotificationChannel` carries only COMPLETED reports; no `UiEvent`
+                        // carries a count either. A number the process cannot observe would be
+                        // fabricated — the counter is a separate item that needs that source.
+                        let interrupt = self.keymap.lock().unwrap().interrupt_hint();
+                        Row::working(turn, metrics, interrupt.as_deref())
                     }
                     None => Row::idle(&self.keymap.lock().unwrap().composer_hints()),
                 };
@@ -2682,6 +2690,40 @@ mod tests {
         );
     }
 
+    /// #295 U4 — the bottom chrome names runtime state in words instead of a bare wire token, says
+    /// which key changes that mode, and a running turn advertises the key that interrupts it. No
+    /// background-work count is drawn: the process has no in-flight source for one (the dispatcher
+    /// keeps no registry and the notification channel carries only completed reports — see the MR
+    /// body). No `ctrl+t` hint is drawn either: nothing in the composer binds it (#145/T-50).
+    #[tokio::test]
+    async fn footer_names_the_mode_and_the_interrupt_key() {
+        let ui = TuiUi::new(TestBackend::new(80, 8));
+        let idle = frame(&ui);
+        assert!(
+            idle.contains("default permissions"),
+            "idle footer must name the permission mode in words:\n{idle}"
+        );
+        assert!(
+            idle.contains("shift+\u{21e5} mode"),
+            "idle footer must advertise the mode-cycle key:\n{idle}"
+        );
+        assert!(
+            !idle.contains("esc to interrupt"),
+            "the interrupt hint belongs to a running turn only:\n{idle}"
+        );
+        ui.emit(UiEvent::TurnStarted { turn: 3 }).await;
+        let busy = frame(&ui);
+        assert!(
+            busy.contains("esc to interrupt"),
+            "busy footer must say how to interrupt the running turn:\n{busy}"
+        );
+        witness(
+            "WITNESS #295-U4: idle_mode=\"default permissions\"; \
+             idle_mode_key=\"shift+tab\"; busy_interrupt=\"esc to interrupt\"; \
+             background_count_source=none; ctrl_t_source=none",
+        );
+    }
+
     /// #12 grid 3 — the same `Row` rendered under two themes: every span takes the colour its
     /// segment's token resolves to, and the two renders differ **exactly** on the overridden tokens.
     #[test]
@@ -2693,6 +2735,7 @@ mod tests {
                 output_tokens: 5,
                 time_to_first_token_ms: None,
             },
+            Some("esc to interrupt"),
         );
         let dark = Theme::dark();
         let alt = Theme::new(

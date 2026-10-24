@@ -325,11 +325,15 @@ impl PermMode {
     }
 
     /// The composer indicator's label for this mode.
+    ///
+    /// Spelled out, never the bare wire token (#295 U4): a footer reading just `default` told the
+    /// user nothing. The words say what the engine does — `default` consults the ruleset,
+    /// `bypass` allows everything.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "default",
-            Self::BypassPermissions => "bypass",
+            Self::Default => "default permissions",
+            Self::BypassPermissions => "bypass permissions",
         }
     }
 }
@@ -465,8 +469,11 @@ impl Keymap {
     /// The idle status-row hint line, derived from the **live** bindings (T-50).
     ///
     /// The first three hints name composer _keys_ outside this table (scrolling, the slash menu and
-    /// Tab completion are raw-key paths); the cancel/exit hints are read from the table so a
-    /// rebound key is advertised under its new name and an unbound action disappears.
+    /// Tab completion are raw-key paths); the mode-cycle, cancel and exit hints are read from the
+    /// table so a rebound key is advertised under its new name and an unbound action disappears.
+    /// The mode-cycle hint is what makes the composer's right-aligned mode chip actionable (#295
+    /// U4); no `ctrl+t` hint is drawn because nothing in the composer binds that key — advertising
+    /// it would be the dead-key class the status row bans (#145/T-50).
     #[must_use]
     pub fn composer_hints(&self) -> String {
         let mut parts: Vec<String> = vec![
@@ -474,6 +481,13 @@ impl Keymap {
             "/ cmds".to_string(),
             "\u{21e5} complete".to_string(),
         ];
+        if let Some((key, _)) = self
+            .composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::CycleMode)
+        {
+            parts.push(format!("{} mode", key.label()));
+        }
         if let Some((key, _)) = self
             .composer
             .iter()
@@ -494,6 +508,19 @@ impl Keymap {
             parts.push(format!("{} exit", key.label()));
         }
         parts.join(" \u{b7} ")
+    }
+
+    /// The busy status-row hint: the key bound to [`ComposerKey::Interrupt`], e.g.
+    /// `esc to interrupt` (#295 U4).
+    ///
+    /// Derived from the **live** table like [`Self::composer_hints`] (T-50), so a rebound
+    /// interrupt key is advertised under its new name; `None` when no key is bound.
+    #[must_use]
+    pub fn interrupt_hint(&self) -> Option<String> {
+        self.composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::Interrupt)
+            .map(|(key, _)| format!("{} to interrupt", key.label()))
     }
 }
 
@@ -557,8 +584,8 @@ mod tests {
     fn perm_mode_cycles_between_the_two_wired_modes() {
         assert_eq!(PermMode::Default.cycle(), PermMode::BypassPermissions);
         assert_eq!(PermMode::BypassPermissions.cycle(), PermMode::Default);
-        assert_eq!(PermMode::Default.label(), "default");
-        assert_eq!(PermMode::BypassPermissions.label(), "bypass");
+        assert_eq!(PermMode::Default.label(), "default permissions");
+        assert_eq!(PermMode::BypassPermissions.label(), "bypass permissions");
         assert!(!PermMode::Default.bypass());
         assert!(PermMode::BypassPermissions.bypass());
         assert_eq!(PermMode::from_bypass(true), PermMode::BypassPermissions);
@@ -681,8 +708,10 @@ mod tests {
     fn hints_follow_the_live_bindings() {
         assert_eq!(
             Keymap::defaults().composer_hints(),
-            "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} ^C cancel \
-             \u{b7} ^D exit"
+            concat!(
+                "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} ",
+                "shift+\u{21e5} mode \u{b7} ^C cancel \u{b7} ^D exit"
+            )
         );
         let mut keymap = Keymap::defaults();
         keymap
@@ -697,6 +726,59 @@ mod tests {
             !hints.contains("^D exit"),
             "hints still advertise the old key: {hints}"
         );
+    }
+
+    /// #295 U4: the idle hint line advertises the mode-cycle key that makes the composer's mode
+    /// chip actionable — derived from the LIVE table like every other hint (T-50), so a rebound
+    /// key is named and an unbound action disappears. No `ctrl+t` hint: nothing in the composer
+    /// binds it (#145/T-50 dead-key ban).
+    #[test]
+    fn hints_name_the_live_mode_cycle_key() {
+        let defaults = Keymap::defaults().composer_hints();
+        assert!(
+            defaults.contains("shift+\u{21e5} mode"),
+            "default hints must advertise shift+tab: {defaults}"
+        );
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_composer_override("cycle-mode", Some("ctrl+g"))
+            .expect("cycle-mode override");
+        let hints = keymap.composer_hints();
+        assert!(
+            hints.contains("^G mode"),
+            "hints did not follow the mode-cycle rebind: {hints}"
+        );
+        assert!(
+            !hints.contains("shift+\u{21e5} mode"),
+            "hints still advertise the old mode key: {hints}"
+        );
+        keymap
+            .apply_composer_override("cycle-mode", None)
+            .expect("unbind cycle-mode");
+        assert!(
+            !keymap.composer_hints().contains("mode"),
+            "an unbound mode cycle must leave no hint: {}",
+            keymap.composer_hints()
+        );
+    }
+
+    /// #295 U4: the busy footer names the key that actually interrupts the running turn, from the
+    /// live table — `esc to interrupt` by default, and a rebound key under its new name.
+    #[test]
+    fn interrupt_hint_names_the_live_interrupt_key() {
+        assert_eq!(
+            Keymap::defaults().interrupt_hint().as_deref(),
+            Some("esc to interrupt")
+        );
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_composer_override("interrupt", Some("ctrl+j"))
+            .expect("interrupt override");
+        assert_eq!(keymap.interrupt_hint().as_deref(), Some("^J to interrupt"));
+        keymap
+            .apply_composer_override("interrupt", None)
+            .expect("unbind interrupt");
+        assert_eq!(keymap.interrupt_hint(), None);
     }
 
     /// T-49: dialog actions are overridable through the same table.
