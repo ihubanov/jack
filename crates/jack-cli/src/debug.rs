@@ -99,6 +99,7 @@ impl jack_provider::debug::DebugSink for FileSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_provider::debug::DebugSink;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// A unique scratch dir under the system temp dir (no `tempfile` dep).
