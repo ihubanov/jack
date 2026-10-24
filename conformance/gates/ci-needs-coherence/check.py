@@ -34,6 +34,17 @@ every job that is not `interruptible: false`, and GitLab then SKIPS its dependen
 compiles, the pipeline terminates, and nothing is red. `interruptible` defaults to `true`, so an
 ABSENT key is the hazard, not the exception (`fmt-clippy` today). A job is only exempt when it
 declares `interruptible: false`, inherits it from a template, or the `default:` block sets it.
+
+RULE-LEVEL PRECEDENCE, added 2026-10-24. GitLab accepts `interruptible:` INSIDE a `rules:` item
+(measured: `POST /ci/lint` accepts `{if: ..., interruptible: true}` and rejects the misspelled key
+and a non-boolean value, so the key is really parsed). A rule that MATCHES overrides the job-level
+key, which means a job-level `interruptible: false` beside a default-branch arm carrying
+`interruptible: true` is interruptible exactly where the artifact chain matters — the reading of
+the job key alone is a vacuous GREEN for precisely the shape this clause is meant to catch. So the
+question is asked of the arm that CREATES the job on the default branch: if any arm that can
+create there resolves `true` (by its own rule-level key, or by the job-level/`default:` fallback
+when it names none), the edge is unsafe. An arm scoped to merge-request pipelines does not decide
+default-branch safety; being interruptible there is the point of the split.
 This applies to non-optional edges; `optional: true` accepts a job's ABSENCE from the pipeline, but
 a created-then-canceled job still skips the dependent, so it is not a cure — it is simply out of
 scope for the shape this gate was widened for (the `build: needs: [sage-node, fmt-clippy]` edge).
@@ -298,6 +309,88 @@ class CiFile:
                 return m.group(1) == "true"
         return None
 
+    def _rule_interruptible(self, job, rule):
+        """A rule item's own `interruptible:` flag: True/False, None when absent.
+
+        Returns the string "unreadable" for a value that is not a literal boolean. GitLab rejects
+        `interruptible: $VAR` in a rule, so that shape cannot be live — but the repair might be a
+        variable-lookalike this gate would otherwise read as "absent" and pass. Refusing to judge
+        is the only honest verdict for a shape we cannot evaluate.
+        """
+        val = _unquoted_field(rule, "interruptible")
+        if val is None:
+            return None
+        if val not in ("true", "false"):
+            self.errors.append(
+                f"{job}: rule `interruptible: {val}` is not a literal boolean — this gate cannot "
+                f"judge whether a supersede would cancel it and skip its dependents")
+            return "unreadable"
+        return val == "true"
+
+    def _creates_on_default_branch(self, rule):
+        """Whether this rule can create its job on a push to the default branch.
+
+        Excluded only when the rule deletes (`when: never`) or is scoped to a merge-request
+        pipeline. Everything else counts as capable — `changes:`, `exists:`, `when: always`, and
+        any `if:` this gate cannot evaluate. That is the STRICT direction: wrongly treating an arm
+        as default-branch capable can only red a file, while wrongly excluding one would let a
+        rule-level `interruptible: true` through unnoticed.
+        """
+        if not _creates(rule):
+            return False
+        if "merge_request_event" in rule or "CI_MERGE_REQUEST_" in rule:
+            return False
+        return True
+
+    def interruptible_on_default_branch(self, job):
+        """(flag, provenance) — is `job` interruptible in a pipeline created by a default push?
+
+        `flag` is True/False, or None when a rule's `interruptible:` is a shape this gate cannot
+        read. A rule that CREATES the job on the default branch overrides the job-level key, so
+        `flag` is True as soon as any such arm resolves True — by its own rule-level key, or by
+        the job-level/template/`default:` fallback when it names none.
+        """
+        job_level = self.interruptible.get(job, self.default_interruptible)
+        rules = self.rules.get(job)
+        if not rules:
+            return job_level, "job-level `interruptible:` (no `rules:`)"
+        capable = [r for r in rules if self._creates_on_default_branch(r)]
+        unreadable = False
+        for rule in capable:
+            flag = self._rule_interruptible(job, rule)
+            if flag == "unreadable":
+                unreadable = True
+            elif flag is True:
+                return True, f"default-branch rules arm `{rule[:90]}`"
+        if unreadable:
+            return None, "a default-branch rules arm sets a non-boolean `interruptible:`"
+        if capable:
+            return False, "every default-branch rules arm resolves false"
+        return job_level, "no default-branch rules arm — job-level key decides"
+
+
+def _unquoted_field(text, key):
+    """The bare value of `key:` in a rule item, ignoring any occurrence inside a quoted string.
+
+    `_seq_items` joins a rule's lines into one string, so `if: '... "x" ...'` and a sibling
+    `interruptible: true` live in the same text. Blanking quoted regions keeps an
+    `if:`-embedded word from being read as the job's own key.
+    """
+    bare, quote = [], None
+    for ch in text:
+        if quote:
+            bare.append("\x00")
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            bare.append("\x00")
+            continue
+        bare.append(ch)
+    m = re.search(rf"\b{key}\s*:\s*([^\s,}}\]]+)", "".join(bare))
+    return m.group(1) if m else None
+
 
 def _split_flow_list(inner):
     """Split a YAML flow sequence at top-level commas (`{job: X, optional: true}` is one entry).
@@ -403,14 +496,19 @@ def judge(text, label="ci", root=None):
         runs, the pipeline terminates, and nothing reports red. `interruptible` defaults to TRUE,
         so the ABSENT key is the hazard (the current `fmt-clippy` shape).
         """
-        if ci.interruptible.get(name, True):
+        flag, why = ci.interruptible_on_default_branch(name)
+        if flag is None:
+            out.append(f"  UNREADABLE  {job} needs {name}: {why}")
+            return 1
+        if flag:
             out.append(
-                f"  UNSAFE      {job} needs {name}, which is interruptible (no `interruptible: "
-                f"false`): a superseding commit CANCELS {name} and GitLab then SKIPS {job} — the "
-                f"pipeline ends having never run it. Set `{name}: interruptible: false`"
+                f"  UNSAFE      {job} needs {name}, which is interruptible on the default branch "
+                f"({why}): a superseding commit CANCELS {name} and GitLab then SKIPS {job} — the "
+                f"pipeline ends having never run it. Set `{name}: interruptible: false` on the arm "
+                f"that creates it there"
             )
             return 1
-        out.append(f"  ok          {job} needs {name} ({suffix})")
+        out.append(f"  ok          {job} needs {name} ({suffix}; {why})")
         return 0
 
     pairs = 0
@@ -730,6 +828,83 @@ build:
   interruptible: false
   needs: [fmt-clippy]
   script: [x]
+"""),
+    # --- rule-level `interruptible:` overrides the job-level key (added 2026-10-24) --------
+    ("x: a default-branch rules arm saying `true` beats a job-level `false`", False, """
+build:
+  interruptible: false
+  rules:
+    - when: always
+      interruptible: true
+  script: [x]
+e2e:
+  rules:
+    - when: always
+  needs: [build]
+  script: [y]
+"""),
+    ("y: an MR arm may be interruptible when the default-branch arm says `false`", True, """
+build:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      interruptible: true
+    - when: always
+      interruptible: false
+  script: [x]
+e2e:
+  rules:
+    - when: always
+  needs: [build]
+  script: [y]
+"""),
+    ("z: a rule-level `false` is enough — no job-level key needed", True, """
+build:
+  rules:
+    - when: always
+      interruptible: false
+  script: [x]
+e2e:
+  rules:
+    - when: always
+  needs: [build]
+  script: [y]
+"""),
+    ("aa: a non-literal rule-level `interruptible:` is refused, never read as absent", False, """
+build:
+  rules:
+    - when: always
+      interruptible: $CI_FOO
+  script: [x]
+e2e:
+  rules:
+    - when: always
+  needs: [build]
+  script: [y]
+"""),
+    ("ab: an MR-only job with a rule-level `true` — no default-branch arm, job key decides", True, """
+.inputs: &inputs
+  - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    interruptible: true
+build:
+  interruptible: false
+  rules: *inputs
+  script: [x]
+e2e:
+  rules: *inputs
+  needs: [build]
+  script: [y]
+"""),
+    ("ac: `interruptible:` written INSIDE a quoted `if:` is not the job's key", True, """
+.inputs: &inputs
+  - if: '$CI_COMMIT_MESSAGE =~ /interruptible: true/'
+    interruptible: false
+build:
+  rules: *inputs
+  script: [x]
+e2e:
+  rules: *inputs
+  needs: [build]
+  script: [y]
 """),
 ]
 
