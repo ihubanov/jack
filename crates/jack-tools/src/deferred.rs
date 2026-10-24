@@ -270,7 +270,11 @@ impl DeferredState {
     /// a policy property, and a caller that registers a tool twice must not get a stub line
     /// for something it also surfaces in full.
     #[must_use]
-    pub fn new(policy: DeferredPolicy, relevance: Box<dyn Relevance>, pool: Vec<DeferredTool>) -> Self {
+    pub fn new(
+        policy: DeferredPolicy,
+        relevance: Box<dyn Relevance>,
+        pool: Vec<DeferredTool>,
+    ) -> Self {
         let pool: Vec<DeferredTool> = pool
             .into_iter()
             .filter(|t| !policy.is_eager(&t.name))
@@ -391,7 +395,12 @@ impl DeferredState {
     /// End the turn: age every pooled loaded tool by one.
     pub fn end_turn(&self) {
         let mut inner = self.lock();
-        for name in inner.pool.iter().map(|t| t.name.clone()).collect::<Vec<_>>() {
+        for name in inner
+            .pool
+            .iter()
+            .map(|t| t.name.clone())
+            .collect::<Vec<_>>()
+        {
             if inner.loaded.contains(&name) {
                 *inner.idle.entry(name).or_insert(0) += 1;
             }
@@ -435,7 +444,9 @@ impl DeferredState {
             out.push('\n');
         }
         if let Some(reason) = &sel.degraded {
-            out.push_str(&format!("note: relevance preload degraded ({reason}); loaded set kept.\n"));
+            out.push_str(&format!(
+                "note: relevance preload degraded ({reason}); loaded set kept.\n"
+            ));
         }
         out.push_str("</available-deferred-tools>");
         out
@@ -444,7 +455,9 @@ impl DeferredState {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // A poisoned lock means a panic while holding only this bookkeeping state; recover the
         // data rather than propagating a panic that would take the whole turn down.
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -578,7 +591,11 @@ mod tests {
 
     fn pool() -> Vec<DeferredTool> {
         vec![
-            stub("pdf_merge", "Merge PDF files into one document.", &["files"]),
+            stub(
+                "pdf_merge",
+                "Merge PDF files into one document.",
+                &["files"],
+            ),
             stub("pdf_split", "Split a PDF into pages.", &["file"]),
             stub("db_migrate", "Run database migrations.", &["target"]),
             stub("csv_query", "Query a CSV file with SQL.", &["sql"]),
@@ -619,7 +636,10 @@ mod tests {
         let st = state(pool());
         let a = st.begin_request(3, "merge pdf");
         let b = st.begin_request(3, "completely different text about migrations");
-        assert_eq!(a.loaded, b.loaded, "a rebuild within one turn must not rescore");
+        assert_eq!(
+            a.loaded, b.loaded,
+            "a rebuild within one turn must not rescore"
+        );
     }
 
     #[test]
@@ -649,8 +669,15 @@ mod tests {
 
         // "!!!" yields no usable tokens → the scorer cannot answer.
         let second = st.begin_request(2, "!!!");
-        assert!(second.is_loaded("pdf_merge"), "previous set kept: {:?}", second.loaded);
-        assert!(second.degraded.is_some(), "degradation is reported, not silent");
+        assert!(
+            second.is_loaded("pdf_merge"),
+            "previous set kept: {:?}",
+            second.loaded
+        );
+        assert!(
+            second.degraded.is_some(),
+            "degradation is reported, not silent"
+        );
         let block = st.render_stubs(&second);
         assert!(block.contains("degraded"), "{block}");
     }
@@ -669,7 +696,10 @@ mod tests {
         }
         let sel = st.begin_request(6, "completely unrelated weather words");
         assert!(sel.is_loaded("pdf_merge"), "warm tool kept");
-        assert!(!sel.is_loaded("db_migrate"), "idle tool evicted back to a stub");
+        assert!(
+            !sel.is_loaded("db_migrate"),
+            "idle tool evicted back to a stub"
+        );
         assert!(sel.stubs.iter().any(|s| s.name == "db_migrate"));
     }
 
@@ -689,9 +719,15 @@ mod tests {
         let sel = st.begin_request(1, "!!!!");
         let block = st.render_stubs(&sel);
         assert!(block.contains("<available-deferred-tools>"), "{block}");
-        assert!(block.contains("- pdf_merge (args: files) — Merge PDF files"), "{block}");
+        assert!(
+            block.contains("- pdf_merge (args: files) — Merge PDF files"),
+            "{block}"
+        );
         assert!(block.contains("- db_migrate (args: target)"), "{block}");
-        assert!(!block.contains("- find_tools"), "the loader is eager, never a stub");
+        assert!(
+            !block.contains("- find_tools"),
+            "the loader is eager, never a stub"
+        );
     }
 
     #[test]
@@ -699,7 +735,10 @@ mod tests {
         let st = state(pool());
         let report = st.load("zzzzz", None);
         assert!(report.names.is_empty(), "no token overlap loads nothing");
-        assert!(report.degraded.is_none(), "a scored miss is not a degradation");
+        assert!(
+            report.degraded.is_none(),
+            "a scored miss is not a degradation"
+        );
     }
 
     #[test]
@@ -708,7 +747,10 @@ mod tests {
             .map(|i| stub(&format!("mcp_tool_{i}"), "mcp server tool", &[]))
             .collect();
         let ranked = TokenOverlap.rank("mcp", &shared).unwrap();
-        assert!(ranked.is_empty(), "a ubiquitous prefix ranks nothing: {ranked:?}");
+        assert!(
+            ranked.is_empty(),
+            "a ubiquitous prefix ranks nothing: {ranked:?}"
+        );
     }
 
     #[tokio::test]
