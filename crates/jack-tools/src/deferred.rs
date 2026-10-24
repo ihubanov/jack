@@ -686,7 +686,7 @@ impl DeferredState {
             };
         }
 
-        let kept = match gate {
+        let kept: Vec<String> = match gate {
             Some(gate) => {
                 let ctx = {
                     let inner = self.lock();
@@ -748,8 +748,8 @@ impl DeferredState {
         let mut inner = self.lock();
         inner.last_degraded = None;
         for name in &kept {
-            inner.loaded.insert(name.clone());
-            inner.idle.insert(name.clone(), 0);
+            inner.loaded.insert(String::clone(name));
+            inner.idle.insert(String::clone(name), 0);
         }
         LoadReport {
             names: kept,
