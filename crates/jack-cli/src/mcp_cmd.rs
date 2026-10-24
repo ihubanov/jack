@@ -45,20 +45,22 @@ use jack_mcp::{McpServerConfig, TransportConfig};
 use crate::dump;
 use crate::turn;
 
-/// The `mcp` subcommands (#170). Seven of the eight names the pinned sweep advertises (§2.3) — the
-/// eighth is the deferred desktop-import one the module note explains — so `--help` and the surface
-/// gate see these; only the ones with an established runtime behaviour act.
+// The `mcp` subcommands (#170). Seven of the eight names the pinned sweep advertises (§2.3) — the
+// eighth is the deferred desktop-import one the module note explains — so `--help` and the surface
+// gate see these; only the ones with an established runtime behaviour act.
 #[derive(Debug, Subcommand)]
 pub enum McpCommand {
     /// List MCP servers and their connection health (`Checking MCP server health...`).
     List,
-    /// Print a server's configuration. An unknown name is refused with the observed sentence.
+    // Print a server's configuration. An unknown name is refused with the observed sentence.
+    /// Print a server's configuration.
     Get {
         /// The server name to look up.
         name: String,
     },
-    /// Add an MCP server. A MISSING name is refused with the observed sentence; a supplied server
-    /// is accepted-and-ignored (persistence is a declared non-coverage).
+    // Add an MCP server. A MISSING name is refused with the observed sentence; a supplied server is
+    // accepted-and-ignored (persistence is a declared non-coverage).
+    /// Add an MCP server.
     Add {
         /// Any tokens after `add` — options and the positional name/command/args. Captured raw
         /// (`trailing_var_arg`, so an option like `-t stdio` is kept rather than refused by clap) so
@@ -72,7 +74,8 @@ pub enum McpCommand {
         )]
         extra: Vec<String>,
     },
-    /// Add a server from a JSON object. Accepted-and-ignored (no established runtime).
+    // Add a server from a JSON object. Accepted-and-ignored (no established runtime).
+    /// Add a server from a JSON object. Accepted and ignored.
     AddJson {
         /// Raw tokens after `add-json` (options + the JSON string).
         #[arg(
@@ -84,7 +87,8 @@ pub enum McpCommand {
         )]
         extra: Vec<String>,
     },
-    /// Remove an MCP server. Accepted-and-ignored (no established runtime).
+    // Remove an MCP server. Accepted-and-ignored (no established runtime).
+    /// Remove an MCP server. Accepted and ignored.
     Remove {
         /// The server name to remove.
         #[arg(value_name = "name")]
@@ -92,12 +96,15 @@ pub enum McpCommand {
     },
     /// Reset all project-scoped (`.mcp.json`) server approvals and rejections.
     ResetProjectChoices,
-    /// Run Jack as an MCP server. Accepted-and-ignored (no established runtime).
+    // Run Jack as an MCP server. Accepted-and-ignored (no established runtime).
+    /// Run Jack as an MCP server. Accepted and ignored.
     Serve {
-        /// `-d, --debug` (observed option; accepted-and-ignored).
+        // `-d, --debug` (observed option; accepted-and-ignored).
+        /// Enable debug output.
         #[arg(short = 'd', long = "debug", action = clap::ArgAction::SetTrue)]
         debug: bool,
-        /// `--verbose` (observed option; accepted-and-ignored).
+        // `--verbose` (observed option; accepted-and-ignored).
+        /// Enable verbose output.
         #[arg(long = "verbose", action = clap::ArgAction::SetTrue)]
         verbose: bool,
     },

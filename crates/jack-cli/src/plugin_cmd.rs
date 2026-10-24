@@ -21,51 +21,60 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 
-/// The `plugin` subcommands (#172). Every leaf parses and then REFUSES; none acts.
+// The `plugin` subcommands (#172). Every leaf parses and then REFUSES; none acts.
 #[derive(Debug, Subcommand)]
 pub enum PluginCommand {
-    /// Not supported: Jack has no plugin registry, so there is nothing to disable.
+    // Not supported: Jack has no plugin registry, so there is nothing to disable.
+    /// Disable a plugin (not supported).
     Disable {
-        /// Accepted so the advertised grammar parses; the command refuses before using it.
+        // Accepted so the advertised grammar parses; the command refuses before using it.
+        /// Accepted so the grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Not supported: Jack has no plugin registry, so there is nothing to enable.
+    // Not supported: Jack has no plugin registry, so there is nothing to enable.
+    /// Enable a plugin (not supported).
     Enable {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Not supported: Jack installs nothing at runtime — it runs the tools and commands it ships.
+    // Not supported: Jack installs nothing at runtime — it runs the tools and commands it ships.
+    /// Install a plugin (not supported).
     Install {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Not supported: Jack has no plugin registry, so there is nothing to list.
+    // Not supported: Jack has no plugin registry, so there is nothing to list.
+    /// List plugins (not supported).
     List {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Manage plugin marketplaces (not supported: Jack has no marketplace to manage).
+    // Manage plugin marketplaces (not supported: Jack has no marketplace to manage).
+    /// Manage plugin marketplaces (not supported).
     Marketplace {
         #[command(subcommand)]
         cmd: Option<MarketplaceCommand>,
     },
-    /// Not supported: Jack installs nothing at runtime, so there is nothing to uninstall.
+    // Not supported: Jack installs nothing at runtime, so there is nothing to uninstall.
+    /// Uninstall a plugin (not supported).
     Uninstall {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Not supported: Jack installs nothing at runtime, so there is nothing to update.
+    // Not supported: Jack installs nothing at runtime, so there is nothing to update.
+    /// Update a plugin (not supported).
     Update {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Not supported: Jack has no manifest format to validate.
+    // Not supported: Jack has no manifest format to validate.
+    /// Validate a plugin manifest (not supported).
     Validate {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
@@ -73,28 +82,32 @@ pub enum PluginCommand {
     },
 }
 
-/// The `plugin marketplace` children (#172). They parse and refuse, exactly like their parent.
+// The `plugin marketplace` children (#172). They parse and refuse, exactly like their parent.
 #[derive(Debug, Subcommand)]
 pub enum MarketplaceCommand {
-    /// Not supported: Jack has no marketplace, so there is no source to add.
+    // Not supported: Jack has no marketplace, so there is no source to add.
+    /// Add a marketplace source (not supported).
     Add {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Not supported: Jack has no marketplace, so there is nothing to list.
+    // Not supported: Jack has no marketplace, so there is nothing to list.
+    /// List marketplace sources (not supported).
     List {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Not supported: Jack has no marketplace, so there is nothing to remove.
+    // Not supported: Jack has no marketplace, so there is nothing to remove.
+    /// Remove a marketplace source (not supported).
     Remove {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
         rest: Vec<String>,
     },
-    /// Not supported: Jack has no marketplace, so there is nothing to update.
+    // Not supported: Jack has no marketplace, so there is nothing to update.
+    /// Update a marketplace source (not supported).
     Update {
         /// Accepted so the advertised grammar parses; the command refuses before using it.
         #[arg(value_name = "arguments", num_args = 0.., hide = true)]
