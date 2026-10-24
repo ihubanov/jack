@@ -48,7 +48,8 @@ PROJ = os.environ.get("CI_PROJECT_ID") or j.PROJECT
 
 
 def arm(iid):
-    r = subprocess.run(["curl", "-sk", "-X", "PUT", "-H", f"PRIVATE-TOKEN: {TOKEN}",
+    # The token rides in a mode-600 curl -K config, never a `-H` on the command line (fleet rule).
+    r = subprocess.run(["curl", "-sk", "-X", "PUT", "-K", j.curl_cfg(TOKEN),
                         "--data", "merge_when_pipeline_succeeds=true",
                         f"{API}/projects/{PROJ}/merge_requests/{iid}/merge"],
                        capture_output=True, text=True)
@@ -62,7 +63,7 @@ def disarm(iid):
     """Cancel merge-when-pipeline-succeeds. Mirrors arm()'s own curl pattern deliberately:
     jack_ops.gl() is GET-only (signature is gl(path)), so routing a POST through it raises
     TypeError and takes the whole reconciler down."""
-    r = subprocess.run(["curl", "-sk", "-X", "POST", "-H", f"PRIVATE-TOKEN: {TOKEN}",
+    r = subprocess.run(["curl", "-sk", "-X", "POST", "-K", j.curl_cfg(TOKEN),
                         f"{API}/projects/{PROJ}/merge_requests/{iid}"
                         "/cancel_merge_when_pipeline_succeeds"],
                        capture_output=True, text=True)
