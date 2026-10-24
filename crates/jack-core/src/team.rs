@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn send_message_description_is_the_captured_text() {
         // The captured `description` is 1,990 chars / 2,002 bytes; the declared voice
-        // substitutions (`Claude`→`Jack`) bring it to 1,988 chars / 2,000 bytes (six em
+        // substitutions (vendor name → `Jack`) bring it to 1,988 chars / 2,000 bytes (six em
         // dashes cost 3 bytes each, so bytes = chars + 12). Both units are asserted and
         // both are named in the failure messages: the pin is on BYTES so a re-wrap or a
         // silent edit reds here, and the gate (`ops/tool-descriptions-gate.py`) is what
