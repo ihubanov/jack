@@ -1084,9 +1084,11 @@ tui-parity:
         - "crates/jack-provider/**/*"
         - "conformance/tools/tui_parity_gate.py"
         - "conformance/tools/tui_parity_script.txt"
+        - "conformance/tools/tui_parity_tool_result_script.txt"
         - "conformance/tools/capture_tui.py"
         - "conformance/fixtures/tui/parity/**/*"
         - "conformance/fixtures/tui/capture-160x40/**/*"
+        - "conformance/fixtures/tui/capture-160x40-u6/**/*"
         - ".gitlab-ci.yml"
         - Cargo.toml
         - Cargo.lock
@@ -1171,12 +1173,73 @@ tui-parity:
         exit 2;
       fi;
       exit 0'
+    # --- #295/U6: the TOOL-RESULT capture. A second script, because neither capture above can
+    # witness U6: the 120x40 oracle and the 160x40 greeting chain both render a turn with no tool
+    # call. Same binary, same PTY driver, one build. `--mock-tool Read` is what makes the mock
+    # gateway answer the FIRST model call with a `Read` of a ~1000-char fixture — without it this
+    # script records a greeting, and the manifest would say so.
+    #
+    # U6 fixtures must live in `conformance/fixtures/tui/capture-160x40-u6/`, never in
+    # `capture-160x40/`: the slice diff above selects `[0-9]*/ | sort | tail -1` there, so a U6
+    # grid (manifest mock_tool=Read) would become "the latest fixture" and be diffed against this
+    # job's text-only capture — exit 2, a red with nothing wrong with the product.
+    - CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_tool_result_script.txt
+      --mock-tool Read --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6"
+    # Same determinism precondition as the chain above: a U6 grid is evidence only once the same
+    # binary reproduces it byte-for-byte. `--diff` refuses a mock-tool mismatch on its own, so
+    # this pair cannot silently compare against a text-only capture.
+    - >-
+      bash -c 'set -o pipefail;
+      CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --record "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture-b"
+      --jack "$CI_PROJECT_DIR/target/debug/jack"
+      --script conformance/tools/tui_parity_tool_result_script.txt --mock-tool Read
+      --cols 160 --rows 40
+      --label "CI pipeline ${CI_PIPELINE_ID} job ${CI_JOB_ID} sha ${CI_COMMIT_SHA} u6 (re-record)"'
+    - >-
+      bash -c 'set -o pipefail;
+      /tmp/ptyenv/bin/python conformance/tools/tui_parity_gate.py
+      --diff "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture"
+      "$CI_PROJECT_DIR/artifacts/tui-capture-u6/capture-b" | tee /tmp/capture-repro-u6.txt;
+      grep -q "CAPTURE DIFF: IDENTICAL" /tmp/capture-repro-u6.txt;
+      grep -q "all 4 step(s) match at 160x40" /tmp/capture-repro-u6.txt'
+    # The witness, asserted on the RECORDED GRID, not on the diff: the script's own header names
+    # the shape a green must show — a `● Read(long-tool-result.json)` row, beneath it the result's
+    # first row on the `  ⎿  ` lead-in, a continuation row hanging under the call, and a `… +N
+    # chars` end. A flush-left stripe, or the whole 1000-char line drawn across the pane, is the
+    # pre-U6 defect and must be RED. Glyph and count are matched loosely so a reworded suffix
+    # reads as a fold rather than as a false red; the grid is also printed for the eye verdict.
+    - >-
+      /tmp/ptyenv/bin/python -c 'import json,sys;
+      d="artifacts/tui-capture-u6/capture";
+      m=json.load(open(d+"/manifest.json"));
+      assert m["window"]==[160,40], m["window"];
+      assert len(m["script"])==4, m["script"];
+      assert m.get("mock_tool")=="Read", m.get("mock_tool");
+      assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label");
+      rows=open(d+"/submit.txt").read().rstrip("\n").split("\n");
+      call=[i for i,r in enumerate(rows) if "Read" in r and "\u25cf" in r];
+      assert call, "no tool-call row (\u25cf Read) in the submit grid";
+      lead=[i for i,r in enumerate(rows) if i>call[0] and "\u23bf" in r];
+      assert lead, "no result lead-in (\u23bf) row beneath the tool call";
+      assert not rows[lead[0]].startswith("\u23bf"), "the \u23bf lead-in is flush-left, not indented under the call";
+      assert [r for r in rows[lead[0]:] if "chars" in r and "+" in r], "no +N chars row — the result is not folded/truncated";
+      assert [r for r in rows[lead[0]+1:] if r[:1]==" " and r.strip()], "no indented continuation row — the result hangs nowhere";
+      print("U6 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"]);
+      print("U6 SUBMIT GRID (tool block):");
+      print("\n".join(rows[call[0]:lead[0]+6]))'
+      "$CI_PIPELINE_ID"
   artifacts:
     # Always: a red job's capture grids are the most useful thing it produces.
     when: always
     expire_in: 1 week
     paths:
       - artifacts/tui-capture-160x40/
+      - artifacts/tui-capture-u6/
 
 # The SHIPPED binary is the intersection of two M8 concerns: it must be statically linked
 # (#99) and it must arrive as ONE artifact (#100). `ops/release.sh` builds it with all
