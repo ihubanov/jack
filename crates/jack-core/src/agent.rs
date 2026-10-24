@@ -1067,8 +1067,10 @@ impl Agent {
     ) -> Result<RunResult, ProviderError> {
         // The worker count the record reports is **this turn's** dispatches, not the session
         // total: snapshot before the run so an earlier turn's spawn cannot make every later turn
-        // read as multi-step.
+        // read as multi-step. `history_len` plays the same role for the transcript the capture
+        // reads — it is where this turn's appended messages begin.
         let spawned_before = self.tasks.len();
+        let history_len = messages.len();
         let result = self.run_with_inner(messages, observer).await;
         if let Err(err) = &result {
             // #292: a terminal turn failure is logged in full, in the SAME spelling the status row
@@ -1082,6 +1084,7 @@ impl Agent {
         if let (Ok(run), Some(capture)) = (&result, &self.memory) {
             capture.record_turn(
                 &run.messages,
+                history_len,
                 &run.outcome,
                 run.turns,
                 self.tasks.len().saturating_sub(spawned_before),

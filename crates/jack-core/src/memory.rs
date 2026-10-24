@@ -141,13 +141,14 @@ impl MemoryCapture {
     pub fn record_turn(
         &self,
         messages: &[Message],
+        turn_start: usize,
         outcome: &TurnOutcome,
         turns: u32,
         spawned: usize,
         session_id: Option<&str>,
         observer: Option<&dyn TurnObserver>,
     ) -> usize {
-        self.turn_records(messages, outcome, turns, spawned, session_id)
+        self.turn_records(messages, turn_start, outcome, turns, spawned, session_id)
             .iter()
             .filter(|record| self.write(record, observer))
             .count()
@@ -159,14 +160,22 @@ impl MemoryCapture {
     pub fn turn_records(
         &self,
         messages: &[Message],
+        turn_start: usize,
         outcome: &TurnOutcome,
         turns: u32,
         spawned: usize,
         session_id: Option<&str>,
     ) -> Vec<MemoryRecord> {
-        let request = one_line(&last_text(messages, Role::User, true), 200);
-        let reply = one_line(&last_text(messages, Role::Assistant, false), 300);
-        let tool_calls = messages
+        // Everything below is scoped to **this turn**: `messages` is the whole conversation, so
+        // counting tool uses over it (or reading the newest assistant text) would let an earlier
+        // turn's work mislabel every later turn as multi-step, and would replay the previous
+        // turn's reply as this one's. `turn_start` is where this turn's appended messages begin;
+        // the request it answered sits in the history, because the prompt was part of the input.
+        let split = turn_start.min(messages.len());
+        let (history, turn) = messages.split_at(split);
+        let request = one_line(&last_text(history, Role::User, true), 200);
+        let reply = one_line(&last_text(turn, Role::Assistant, false), 300);
+        let tool_calls = turn
             .iter()
             .flat_map(|message| &message.content)
             .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
@@ -318,6 +327,7 @@ mod tests {
         let capture = armed_capture(sink.clone());
         let stored = capture.record_turn(
             &[user("what changed in the gate?"), assistant("two rules moved")],
+            1,
             &TurnOutcome::EndTurn,
             1,
             0,
@@ -342,6 +352,7 @@ mod tests {
         let capture = armed_capture(sink.clone());
         let stored = capture.record_turn(
             &[user("fix the gate"), assistant("done")],
+            1,
             &TurnOutcome::EndTurn,
             3,
             1,
@@ -368,6 +379,7 @@ mod tests {
             assert_eq!(
                 capture.record_turn(
                     &[user("do the thing"), assistant("done")],
+                    1,
                     &TurnOutcome::EndTurn,
                     1,
                     0,
@@ -413,6 +425,7 @@ mod tests {
         };
         capture.record_turn(
             &[user("the real ask"), assistant("done"), meta],
+            2,
             &TurnOutcome::EndTurn,
             1,
             0,
@@ -422,5 +435,41 @@ mod tests {
         let records = sink.records.lock().unwrap();
         assert!(records[0].content.contains("the real ask"));
         assert!(!records[0].content.contains("folded teammate report"));
+    }
+
+    #[test]
+    fn an_earlier_turns_reply_and_tool_uses_do_not_leak_into_the_next_record() {
+        let sink = Arc::new(RecordingSink {
+            records: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let capture = armed_capture(sink.clone());
+        // Turn 1 read a file; turn 2 is a cold single call. `message_start` is where turn 2's
+        // appended messages begin, so the first four entries are history.
+        let session = vec![
+            user("first ask"),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({"file_path": "src/lib.rs"}),
+                }],
+                is_meta: false,
+            },
+            assistant("first reply"),
+            user("second ask"),
+            assistant("second reply"),
+        ];
+        let records = capture.turn_records(&session, 4, &TurnOutcome::EndTurn, 1, 0, None);
+        assert_eq!(
+            records.len(),
+            1,
+            "a cold second turn is one observation, got {records:#?}"
+        );
+        assert!(records[0].content.contains("second reply"));
+        assert!(records[0].content.contains("second ask"));
+        assert!(!records[0].content.contains("first reply"));
+        assert!(records[0].content.contains("0 tool call(s)"));
     }
 }
