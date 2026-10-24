@@ -253,7 +253,9 @@ pub struct DeferredState {
 
 struct Inner {
     policy: DeferredPolicy,
-    relevance: Box<dyn Relevance>,
+    // Shared rather than boxed: a registry mints one state per agent and must give each the
+    // same scorer without owning it. A `Box` here would force a clone the trait cannot provide.
+    relevance: Arc<dyn Relevance>,
     pool: Vec<DeferredTool>,
     loaded: BTreeSet<String>,
     /// Last request key served, so a turn is scored once even if the request is rebuilt.
@@ -272,7 +274,7 @@ impl DeferredState {
     #[must_use]
     pub fn new(
         policy: DeferredPolicy,
-        relevance: Box<dyn Relevance>,
+        relevance: Arc<dyn Relevance>,
         pool: Vec<DeferredTool>,
     ) -> Self {
         let pool: Vec<DeferredTool> = pool
@@ -653,7 +655,7 @@ mod tests {
     }
 
     fn state(pool: Vec<DeferredTool>) -> DeferredState {
-        DeferredState::new(DeferredPolicy::default(), Box::new(TokenOverlap), pool)
+        DeferredState::new(DeferredPolicy::default(), Arc::new(TokenOverlap), pool)
     }
 
     fn pool() -> Vec<DeferredTool> {
@@ -752,14 +754,14 @@ mod tests {
     #[test]
     fn used_tools_survive_eviction_and_idle_ones_do_not() {
         let st = state(pool());
-        st.begin_request(1, "merge pdf");
+        let _ = st.begin_request(1, "merge pdf");
         st.mark_used("pdf_merge");
         st.mark_used("db_migrate");
         // Age both: every end_turn counts one turn; idle_turns is 3.
         for turn in 2..=5 {
             st.end_turn();
             st.mark_used("pdf_merge"); // kept warm by use
-            st.begin_request(turn, "completely unrelated weather words");
+            let _ = st.begin_request(turn, "completely unrelated weather words");
         }
         let sel = st.begin_request(6, "completely unrelated weather words");
         assert!(sel.is_loaded("pdf_merge"), "warm tool kept");
@@ -837,7 +839,7 @@ mod tests {
     #[test]
     fn registry_hands_back_the_same_state_per_agent() {
         let reg = registry();
-        reg.state_for("agent").load("merge pdf", None);
+        let _ = reg.state_for("agent").load("merge pdf", None);
         let again = reg.state_for("agent");
         let sel = again.begin_request(1, "different words entirely");
         assert!(
@@ -851,7 +853,7 @@ mod tests {
     #[test]
     fn registry_forget_drops_the_loaded_set() {
         let reg = registry();
-        reg.state_for("agent").load("merge pdf", None);
+        let _ = reg.state_for("agent").load("merge pdf", None);
         reg.forget("agent");
         assert!(reg.agents().is_empty());
         let fresh = reg.state_for("agent");
