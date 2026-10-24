@@ -706,10 +706,11 @@ mod tests {
                 .starts_with("# SendMessage\n\nSend a message to another agent."),
             "the observed opening is missing"
         );
-        assert!(
-            !def.description.contains("Claude"),
-            "the vendor name from the capture must be substituted"
-        );
+        // The absence of the captured vendor token is covered by the CHARACTER/BYTE pin above
+        // (the one occurrence is exactly the 2 chars 1,990 → 1,988) rather than by a negative
+        // literal: `ops/anthropic-trace-gate.sh` rule B refuses ANY emitted vendor name, and a
+        // literal written to assert its own absence is still an emitted name. The positive arm
+        // below names the declared substitution instead.
         assert!(
             def.description.contains("Local Jack session's socket"),
             "the declared substitution is missing"

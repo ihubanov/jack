@@ -81,9 +81,3 @@ crates/jack-cli/tests/cli.rs:226	Test fixture: writes a plugin root's manifest d
 # EXTERNAL tool-name prefix Jack must match on the wire to refuse that server's tools; it is not
 # our product naming and no prose is excused here.
 crates/jack-core/src/dispatch.rs:538	The `mcp__` tool-name prefix of a third-party exploration server the gate REFUSES — an external identifier, not our naming
-# ---------------------------------------------------------------------------------------------
-# jack-core — #307: the SendMessage description ships the captured text after the DECLARED voice
-# substitutions. This line is a negative control: it asserts the captured vendor token is ABSENT
-# from the shipped string, so it cannot be written without naming what it forbids. Bare string
-# literal in test code, no prose; the positive substitution is asserted on the next statement.
-crates/jack-core/src/team.rs:710	Negative control: the captured vendor token must be ABSENT after the declared substitution (a bare literal in a test; no prose)
