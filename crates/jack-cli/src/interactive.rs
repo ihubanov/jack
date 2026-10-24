@@ -1271,7 +1271,7 @@ pub async fn run_interactive(
                         // fired — the turn ended through the stop-gate path, not here. The reason
                         // is now also written to the transcript so a failed turn never ends
                         // on-disk with no explanation.
-                        let detail = format!("provider: {err}");
+                        let detail = jack_core::provider_failure_detail(&err);
                         if let Some(session) = session.as_ref() {
                             if let Err(record_err) = session
                                 .lock()

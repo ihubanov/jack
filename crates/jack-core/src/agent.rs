@@ -962,6 +962,21 @@ impl Agent {
         messages: Vec<Message>,
         observer: Option<&dyn TurnObserver>,
     ) -> Result<RunResult, ProviderError> {
+        let result = self.run_with_inner(messages, observer).await;
+        if let Err(err) = &result {
+            // #292: a terminal turn failure is logged in full, in the SAME spelling the status row
+            // and the transcript carry ([`provider_failure_detail`]) — one formatter, not two.
+            jack_provider::debug::log(&provider_failure_detail(err));
+        }
+        result
+    }
+
+    /// The body of [`Self::run_with`]; the wrapper logs any error it returns exactly once.
+    async fn run_with_inner(
+        &self,
+        messages: Vec<Message>,
+        observer: Option<&dyn TurnObserver>,
+    ) -> Result<RunResult, ProviderError> {
         let mut messages = messages;
         // #277: bound resident memory before the turn starts. The previous turn was already
         // persisted in full by the caller (session write precedes the next `run`), so releasing old
@@ -1155,12 +1170,15 @@ impl Agent {
     ///
     /// `model` is the model id for THIS call — normally `self.config.model`, but the
     /// `--fallback-model` retry (#167) passes the fallback for the one overload-recovery call.
+    /// `attempt` is the 1-based model-call attempt for this request (#292), carried so the debug
+    /// log can tag the response status with it.
     async fn stream_turn(
         &self,
         messages: &[Message],
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
+        attempt: u32,
     ) -> Result<jack_provider::AssistantTurn, ProviderError> {
         // #220 slice 3 (#235): record the turns this request carries into the dynmem store BEFORE
         // the fold reads it, so the fold recalls what this session has written (main thread only).
@@ -1178,7 +1196,7 @@ impl Agent {
             logprobs: false,
             top_logprobs: None,
         };
-        drive(self.provider.stream(request)?, observer).await
+        drive(self.provider.stream_attempt(request, attempt)?, observer).await
     }
 
     /// One model call with **bounded same-model retry** on transient gateway failures (#290,
@@ -1209,7 +1227,10 @@ impl Agent {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            match self.stream_turn(messages, streamed, observer, model).await {
+            match self
+                .stream_turn(messages, streamed, observer, model, attempt)
+                .await
+            {
                 Ok(turn) => return Ok(turn),
                 Err(err) => {
                     if !is_transient_error(&err) {
@@ -1225,6 +1246,13 @@ impl Agent {
                     if let Some(obs) = observer {
                         obs.model_retry(&detail, attempt + 1, TRANSIENT_ATTEMPTS);
                     }
+                    // #292: the retry ladder, in the debug log the operator actually reads —
+                    // `n/N` plus the cause that triggered it.
+                    jack_provider::debug::log(&format!(
+                        "model retry attempt {}/{} cause {detail}",
+                        attempt + 1,
+                        TRANSIENT_ATTEMPTS
+                    ));
                     // `attempt` is the count of failures so far, so the first wait is the base.
                     (self.retry_sleep)(transient_backoff_ms(attempt) + jitter_ms());
                 }
@@ -1783,6 +1811,14 @@ fn teams_ended_note(ended: &[EndedTeammate]) -> String {
          needed; do not wait for their reports.",
     );
     note
+}
+
+/// The one spelling of a terminal provider failure (#292; the same string #290's turn-failure
+/// slice carries in `TurnFinished.detail`): the status row, the session transcript, and the
+/// `--debug` log all use it, so a failed turn reads identically in all three places.
+#[must_use]
+pub fn provider_failure_detail(err: &ProviderError) -> String {
+    format!("provider: {err}")
 }
 
 /// Total attempts (the first call included) for a transient model-call failure (#297). The
@@ -3079,6 +3115,74 @@ mod tests {
             "WITNESS #290 B control: dead port not retried; requests={} err=\"{err}\"",
             stub.requests().len()
         ));
+    }
+
+    #[tokio::test]
+    async fn debug_log_names_each_retry_and_the_terminal_error() {
+        // #292: with a debug sink installed, the retry ladder and the terminal failure land in the
+        // log. The sink writes to a FILE and the assertions read the bytes back from disk — never
+        // an in-memory view, so a buffering regression in a sink goes RED here. Only this test
+        // installs the process-wide sink (every other test runs debug-off, so `log` is their
+        // no-op), so the first install wins.
+        struct FileSink(std::path::PathBuf);
+        impl jack_provider::debug::DebugSink for FileSink {
+            fn log(&self, message: &str) {
+                use std::io::Write as _;
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.0)
+                {
+                    let _ = file.write_all(format!("{message}\n").as_bytes());
+                }
+            }
+        }
+        let path = std::env::temp_dir().join(format!("jack-292-core-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            jack_provider::debug::install(std::sync::Arc::new(FileSink(path.clone()))),
+            "the first install of the process-wide sink wins"
+        );
+
+        let fail = || {
+            vec![Err(ProviderError::Transport(
+                "HTTP 504 Gateway Timeout: upstream timed out".into(),
+            ))]
+        };
+        let stub = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail()),
+        );
+        let mut agent = Agent::new(Box::new(stub), AgentConfig::default());
+        // #297's shipped ladder is 121.5 s of waits; this assertion is about the LOG, not the
+        // clock, so drive the same ten attempts with a no-op sleeper.
+        agent.retry_sleep = |_| {};
+
+        let err = agent.run(vec![]).await.unwrap_err();
+
+        let logged = std::fs::read_to_string(&path).expect("the debug log is on disk");
+        assert!(
+            logged.contains("model retry attempt 2/10 cause HTTP 504"),
+            "the first retry must be logged as n/N with its cause:\n{logged}"
+        );
+        assert!(
+            logged.contains("model retry attempt 10/10 cause HTTP 504"),
+            "the last retry must be logged as n/N with its cause:\n{logged}"
+        );
+        assert!(
+            logged.contains(&format!("provider: {err}")),
+            "the terminal failure must be logged in the shared spelling:\n{logged}"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[tokio::test]

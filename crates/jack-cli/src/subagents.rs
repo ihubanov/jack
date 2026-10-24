@@ -54,6 +54,13 @@ impl Provider for SharedProvider {
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
         self.0.stream(request)
     }
+
+    // The wrapper must forward the attempt tag too (#292): the trait's default would call
+    // `stream` and drop it, so the transport would never log `model request status=… attempt=…`
+    // for a run that goes through this wrapper — which is every shipped `-p` and TUI turn.
+    fn stream_attempt(&self, request: Request, attempt: u32) -> Result<EventStream, ProviderError> {
+        self.0.stream_attempt(request, attempt)
+    }
 }
 
 /// Wrap a shared wire as the lead's provider, so the lead and its child factory use one transport.
@@ -498,5 +505,60 @@ mod tests {
         assert_eq!(payload["last_assistant_message"], "BGOK");
         // The background dispatcher carries no resolved mode, so the field is omitted, not faked.
         assert!(payload.get("permission_mode").is_none());
+    }
+
+    /// #292: the lead's provider is wrapped so its one wire can be shared with children, and the
+    /// wrapper must forward the **attempt tag**. The trait's default `stream_attempt` calls
+    /// `stream`, which drops the tag — and every shipped `-p`/TUI turn goes through this wrapper,
+    /// so a dropped tag means no `model request status=… attempt=…` line ever reaches the debug
+    /// log. That was the #292 red: the retry lines were written, the per-request statuses were not.
+    #[test]
+    fn shared_provider_forwards_the_attempt_tag() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct Recorder(AtomicU32);
+
+        impl Provider for Recorder {
+            fn name(&self) -> &str {
+                "recorder"
+            }
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                self.0.store(0, Ordering::SeqCst);
+                Err(ProviderError::Transport(
+                    "reached the untagged stream".into(),
+                ))
+            }
+            fn stream_attempt(
+                &self,
+                _request: Request,
+                attempt: u32,
+            ) -> Result<EventStream, ProviderError> {
+                self.0.store(attempt, Ordering::SeqCst);
+                Err(ProviderError::Transport("reached the tagged stream".into()))
+            }
+        }
+
+        let recorder = Arc::new(Recorder(AtomicU32::new(0)));
+        let shared = shared_provider(recorder.clone());
+        let request = Request {
+            model: "jack-1".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 16,
+            stream: true,
+            effort: None,
+            logprobs: false,
+            top_logprobs: None,
+        };
+        let _ = shared.stream_attempt(request, 7);
+        assert_eq!(
+            recorder.0.load(Ordering::SeqCst),
+            7,
+            "the wrapper must carry the attempt tag to the inner provider, never fall back to `stream`"
+        );
     }
 }

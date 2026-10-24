@@ -1226,6 +1226,11 @@ async fn run(cli: Cli) -> ExitCode {
             eprintln!("Error: {}: {err}", path.display());
             return ExitCode::from(1);
         }
+        // #292: install the sink for the layers that emit below the CLI — the provider transport
+        // (one line per model request, with the HTTP status and attempt) and the agent loop
+        // (retries and the terminal failure). Installed after the startup line so the file is
+        // known writable; the startup line above is the first thing in it.
+        jack_provider::debug::install(std::sync::Arc::new(debug::FileSink::new(path)));
     }
 
     // Hidden test-only surfaces (#56), siblings of `--invoke-tool`. `--resident-stats` (#277) is

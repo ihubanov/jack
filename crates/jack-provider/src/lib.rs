@@ -19,6 +19,7 @@
 
 #![deny(missing_docs)]
 
+pub mod debug;
 mod egress;
 mod event;
 #[cfg(feature = "live-transport")]
@@ -189,6 +190,24 @@ pub trait Provider: Send + Sync {
     /// Returns [`ProviderError`] if the request cannot be started (bad config, missing
     /// credentials, transport down). Per-frame failures appear as `Err` items later.
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError>;
+
+    /// Start one turn, tagging the debug log with the model call's **attempt number** (#292).
+    ///
+    /// The agent loop retries a transient gateway failure up to three times; the status line needs
+    /// to say which attempt it was. The default forwards to [`Self::stream`], so an adapter that
+    /// does not thread the tag (or a stub) keeps its existing behaviour; the live adapters override
+    /// it to carry the number into the transport.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stream`].
+    fn stream_attempt(
+        &self,
+        request: Request,
+        _attempt: u32,
+    ) -> Result<EventStream, ProviderError> {
+        self.stream(request)
+    }
 }
 
 /// Errors raised by the provider seam.

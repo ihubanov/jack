@@ -685,11 +685,26 @@ impl Provider for OpenAiCompat {
     }
 
     fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+        self.start(request, None)
+    }
+
+    fn stream_attempt(&self, request: Request, attempt: u32) -> Result<EventStream, ProviderError> {
+        self.start(request, Some(attempt))
+    }
+}
+
+impl OpenAiCompat {
+    /// Encode and send one turn; when `attempt` is set, the transport tags the debug status line
+    /// with it (#292).
+    fn start(&self, request: Request, attempt: Option<u32>) -> Result<EventStream, ProviderError> {
         // Same client-level egress guard as the Messages path (#102): refuse a denylisted host
         // before encoding or sending, tagged for the inference call site.
         crate::egress::check_inference(&self.base_url)?;
         let wire = encode_request(&self.base_url, &request)?;
-        let body = self.transport.send(&wire)?;
+        let body = match attempt {
+            Some(attempt) => self.transport.send_with_attempt(&wire, attempt)?,
+            None => self.transport.send(&wire)?,
+        };
         Ok(Box::pin(OpenAiStream::new(body)))
     }
 }

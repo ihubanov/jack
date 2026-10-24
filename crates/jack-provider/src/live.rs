@@ -105,6 +105,16 @@ fn model_stalled_midstream(deadline: Duration, produced: usize) -> String {
     )
 }
 
+/// #292: log a request that never reached a response (connect failure or the never-started
+/// deadline). No status exists, so the line names that instead of inventing one.
+fn log_no_response(attempt: Option<u32>) {
+    if let Some(attempt) = attempt {
+        crate::debug::log(&format!(
+            "model request status=no-response attempt={attempt}"
+        ));
+    }
+}
+
 /// A [`Transport`] that speaks HTTP to the Messages endpoint via `reqwest`.
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
@@ -139,6 +149,26 @@ impl ReqwestTransport {
 
 impl Transport for ReqwestTransport {
     fn send(&self, request: &WireRequest) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+        self.send_inner(request, None)
+    }
+
+    fn send_with_attempt(
+        &self,
+        request: &WireRequest,
+        attempt: u32,
+    ) -> Result<Box<dyn BufRead + Send>, ProviderError> {
+        self.send_inner(request, Some(attempt))
+    }
+}
+
+impl ReqwestTransport {
+    /// Send one request. When `attempt` is set, log the response status tagged with it (#292);
+    /// the line carries no header, body, or credential — see [`crate::debug`].
+    fn send_inner(
+        &self,
+        request: &WireRequest,
+        attempt: Option<u32>,
+    ) -> Result<Box<dyn BufRead + Send>, ProviderError> {
         let client = self.client.clone();
         let request = request.clone();
         let first_byte = self.timeouts.first_byte;
@@ -175,16 +205,28 @@ impl Transport for ReqwestTransport {
                 {
                     Ok(Ok(resp)) => resp,
                     Ok(Err(e)) => {
+                        log_no_response(attempt);
                         let _ = ready_tx.send(Err(ProviderError::Transport(e.to_string())));
                         return;
                     }
                     Err(_elapsed) => {
+                        log_no_response(attempt);
                         let _ = ready_tx.send(Err(ProviderError::Timeout(model_never_responded(
                             first_byte,
                         ))));
                         return;
                     }
                 };
+
+                // #292: one line per model request, carrying the response status and the attempt.
+                // Status only — never the headers (the `Authorization` value must not reach the
+                // file) and never the body.
+                if let Some(attempt) = attempt {
+                    crate::debug::log(&format!(
+                        "model request status={} attempt={attempt}",
+                        resp.status().as_u16()
+                    ));
+                }
 
                 if !resp.status().is_success() {
                     let status = resp.status();
