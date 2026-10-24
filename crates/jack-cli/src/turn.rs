@@ -842,6 +842,11 @@ async fn prepare(
     dispatch_settings.headless = true;
     dispatch_settings.plan_mode = permission_mode == Some("plan");
     agent_config.dispatch = dispatch_settings.clone();
+    // §10.2 turn-end verification gate (#303 S3): resolved from the environment
+    // (`JACK_VERIFY_GATE`, `JACK_VERIFY_CONFIRM`, `JACK_VERIFY_PREGATE_TOOLS`). Off unless set —
+    // the spec states no default and no ruling has set one for Jack.
+    let verify_settings = jack_core::VerificationSettings::from_env();
+    agent_config.verify = verify_settings.clone();
     // The system prompt a turn sends (#335): the **assembled** prompt (P-01/P-02/P-13 plus the
     // conditional sections P-12/14/15/16/17/18) built from THIS session's resolved facts — or the
     // #155 S1 `--system-prompt` override — with the discovered-skills section (#187) appended.
@@ -929,6 +934,8 @@ async fn prepare(
     // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate, and
     // share the spawn record with the `Agent`-tool runner above.
     .with_auto_dispatch(dispatch_settings)
+    // §10.2 (#303 S3): arm the turn-end verification gate and its judge (gate off by default).
+    .with_verify_gate(verify_settings)
     .with_task_registry(tasks.clone());
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice above already names the absent bridge, and the turn
@@ -1154,7 +1161,9 @@ fn emit_turn(
     let stop_reason = match result.outcome {
         TurnOutcome::EndTurn => StopReason::EndTurn,
         TurnOutcome::Aborted => StopReason::Interrupted,
-        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) => StopReason::Error,
+        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) | TurnOutcome::StopGatePrevented => {
+            StopReason::Error
+        }
     };
     let terminal = ResultEvent::from_run(
         prep.session_id.clone(),

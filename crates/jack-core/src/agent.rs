@@ -110,6 +110,11 @@ pub struct AgentConfig {
     /// Plain data only — the judge transport is armed on the agent
     /// ([`Agent::with_auto_dispatch_judge`]) because it is not comparable.
     pub dispatch: DispatchSettings,
+    /// §10.2 turn-end verification gate (#303 S3): the gate switch, the confirm pass, and the
+    /// optional pre-gate tool list. Plain data only — the judge transport is armed on the agent
+    /// ([`Agent::with_verify_judge`]) because it is not comparable. Default **off**: the turn path
+    /// is byte-identical until a caller or the environment turns it on.
+    pub verify: crate::verify::VerificationSettings,
 }
 
 impl Default for AgentConfig {
@@ -127,6 +132,7 @@ impl Default for AgentConfig {
             fallback_model: None,
             resident_stats_kib: None,
             dispatch: DispatchSettings::default(),
+            verify: crate::verify::VerificationSettings::default(),
         }
     }
 }
@@ -212,6 +218,12 @@ pub trait TurnObserver: Send + Sync {
     ///
     /// Defaulted to a no-op so existing observers compile unchanged.
     fn dispatch_decision(&self, _mode: &str, _armed: bool, _score: Option<f64>, _reason: &str) {}
+    /// §10.2 turn-end verification gate (#303 S3): one record per decision. `axis` is `A`/`B`/`C`
+    /// (or `-` when no axis fired), `decision` is `ok`, `block`, `overturned`, `confirmed`,
+    /// `prevented`, `skipped` or `unjudged`, `score` is the judge's `p_yes` for the deciding axis
+    /// (`None` when no axis fired), and `reason` is the enforced instruction (the pass/skip
+    /// spelling when none). Defaulted to a no-op.
+    fn stop_gate_verdict(&self, _axis: &str, _decision: &str, _score: Option<f64>, _reason: &str) {}
     /// A **plain-language, user-facing** notice from the harness (not model text). First used by
     /// the auto-dispatch gate's fail-open path, which must say that it stood down. Defaulted to a
     /// no-op.
@@ -590,6 +602,12 @@ pub struct RunResult {
     pub outcome: TurnOutcome,
     /// How many provider round-trips the loop made.
     pub turns: u32,
+    /// §10.2 (#303 S3): **the one verified bit** (§13.8). `true` only when the turn concluded
+    /// through the stop gate — `EndTurn` with the gate passing — and was **not** a hand-off turn.
+    /// The turn cap, an abort, a stop condition, a gate that blocked twice (`StopGatePrevented`),
+    /// and a hand-off turn (§13.11) all leave it `false`; §13 commits staged facts only when it is
+    /// true. With the gate off this is `!handoff`, which is exactly the pre-S3 behaviour.
+    pub verified: bool,
 }
 
 /// #193: a turn that ended (`EndTurn`) but whose final assistant message carried **zero content
@@ -786,6 +804,9 @@ pub struct Agent {
     /// The turn key handed to the selector: `run` calls bump it, so the same request rebuilt
     /// within one turn is scored once and a new turn always gets a fresh preload.
     turn_seq: AtomicU64,
+    /// §10.2 (#303 S3): the turn-end verification gate's judge. `None` fails open (no judgement,
+    /// the turn concludes); the gate itself is `config.verify.gate`.
+    verify_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
 }
 
 /// #303 S4: the mid-turn associative recall's per-turn state.
@@ -826,6 +847,7 @@ impl Agent {
             mid_turn: Mutex::new(MidTurnRecall::default()),
             selector: None,
             turn_seq: AtomicU64::new(0),
+            verify_judge: None,
         }
     }
 
@@ -871,6 +893,35 @@ impl Agent {
             self.dispatch_judge = Some(Arc::from(transport));
         }
         self.config.dispatch = settings;
+        self
+    }
+
+    /// Arm the §10.2 turn-end verification gate's **judge** (#303 S3). `None` fails open: the
+    /// gate still runs only when `config.verify.gate` is on, and without a judge it never blocks.
+    #[must_use]
+    pub fn with_verify_judge(
+        mut self,
+        judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
+    ) -> Self {
+        self.verify_judge = judge;
+        self
+    }
+
+    /// Arm §10.2 from a **resolved** settings value (#303 S3). When the gate is on, the judge is
+    /// the live transport ([`jack_dynmem::live_judge_transport_with_model`]) — fail-open, so a
+    /// build without `live-transport`, or with no provisioned judge, answers `None` and the turn
+    /// concludes (the gate never blocks on doubt).
+    #[must_use]
+    pub fn with_verify_gate(mut self, settings: crate::verify::VerificationSettings) -> Self {
+        if settings.gate {
+            let transport = jack_dynmem::live_judge_transport_with_model(
+                jack_dynmem::judge_config(),
+                jack_dynmem::JudgeProvision::from_env(),
+                Some(self.config.model.as_str()),
+            );
+            self.verify_judge = Some(Arc::from(transport));
+        }
+        self.config.verify = settings;
         self
     }
 
@@ -1189,7 +1240,9 @@ impl Agent {
         if let Some(capture) = &self.memory {
             match &result {
                 Ok(run) => {
-                    let verified = matches!(run.outcome, TurnOutcome::EndTurn);
+                    // §10.2 (#303 S3): the bit is the loop's, not a re-derivation from the outcome
+                    // — a hand-off turn ends `EndTurn` but has no verified bit (§13.11).
+                    let verified = run.verified;
                     capture.finish_turn(verified, observer);
                     if verified {
                         capture.record_turn(
@@ -1283,6 +1336,13 @@ impl Agent {
         // It must survive intervening tool rounds — a report answered with a tool call and then a
         // silent final turn is exactly the swallow the gate exists to prevent.
         let mut pending_report: Option<String> = None;
+        // §10.2 (#303 S3): this turn's tool calls as the gate's judges see them, whether the turn
+        // was already blocked once (the stop-loop invariant), and whether the next model call must
+        // be non-streaming — the retry after a block is forced atomic so a tool call cannot be
+        // dropped by a streaming gateway (spec :132, the #290 precedent).
+        let mut used: Vec<crate::verify::ToolCall> = Vec::new();
+        let mut blocked_once = false;
+        let mut force_non_stream = false;
 
         loop {
             if self.config.max_turns.is_some_and(|max| turns >= max) {
@@ -1290,6 +1350,7 @@ impl Agent {
                     messages,
                     outcome: TurnOutcome::MaxTurns,
                     turns,
+                    verified: false,
                 });
             }
 
@@ -1309,11 +1370,13 @@ impl Agent {
 
             let quirks = self.provider.quirks();
             // The stream plan keys on the definitions actually sent: a turn whose deferred set is
-            // empty is a no-tool turn even when the catalogue is large.
-            let streamed = matches!(
-                quirks.stream_plan(self.config.stream, !advertised.is_empty()),
-                StreamPlan::Stream
-            );
+            // empty is a no-tool turn even when the catalogue is large. S3's forced non-streaming
+            // continuation (a verify re-try) overrides the plan.
+            let streamed = !force_non_stream
+                && matches!(
+                    quirks.stream_plan(self.config.stream, !advertised.is_empty()),
+                    StreamPlan::Stream
+                );
 
             // #167: `--fallback-model` — a model call that fails with an OVERLOAD error is retried
             // ONCE against the configured fallback model (the documented behaviour, realised here).
@@ -1403,6 +1466,14 @@ impl Agent {
                     let out = self
                         .run_tool_guarded(&id, &name, &input, selection.as_ref(), observer)
                         .await;
+                    // §10.2 (#303 S3): the gate's judges read the turn's calls and result shapes,
+                    // never the transcript — a completion claim is only judgeable against what the
+                    // turn actually ran.
+                    used.push(crate::verify::ToolCall::new(
+                        name.clone(),
+                        out.is_error,
+                        &out.content,
+                    ));
                     // One transcript. `content` is what the model receives (a block array for an
                     // image, else the string); `tool_use_result` is the transcript-only payload (a
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
@@ -1457,10 +1528,58 @@ impl Agent {
             }
 
             let outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
+            if !matches!(outcome, TurnOutcome::EndTurn) {
+                return Ok(RunResult {
+                    messages,
+                    outcome,
+                    turns,
+                    verified: false,
+                });
+            }
+            // §10.2 (#303 S3): before the turn may conclude, the stop gate judges the three axes.
+            // A confirmed failure forces exactly ONE more turn (forced non-streaming); a second
+            // block is honored as prevent-continuation, so a stubborn model cannot loop.
+            if let Some(verdict) = self.stop_verify(&used, &messages, blocked_once, observer) {
+                if !blocked_once {
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: format!(
+                                "{}\n\nThe turn continues: address this, then end the turn with \
+                                 the check satisfied.",
+                                verdict.reason
+                            ),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                    });
+                    blocked_once = true;
+                    force_non_stream = true;
+                    continue;
+                }
+                if let Some(observer) = observer {
+                    observer.stop_gate_verdict(
+                        verdict.axis,
+                        "prevented",
+                        Some(verdict.score),
+                        &verdict.reason,
+                    );
+                }
+                return Ok(RunResult {
+                    messages,
+                    outcome: TurnOutcome::StopGatePrevented,
+                    turns,
+                    verified: false,
+                });
+            }
+            // A hand-off turn ends normally but has no verified bit: it did no work itself, so
+            // anything the model staged is dropped (§13.11).
+            let verified = !crate::verify::is_handoff_turn(&used);
             return Ok(RunResult {
                 messages,
                 outcome,
                 turns,
+                verified,
             });
         }
     }
@@ -2193,6 +2312,103 @@ impl Agent {
             return TurnOutcome::StopCondition(StopCondition::NarratedToolCall);
         }
         TurnOutcome::EndTurn
+    }
+
+    /// §10.2 (#303 S3): judge this tool-free turn's three axes and return a **confirmed** block —
+    /// the caller gives the model one self-correction turn, then prevents continuation. `None`
+    /// means the turn may conclude: the gate is off, the turn is a hand-off, the pre-gate skipped
+    /// it, the judge did not answer, no axis was a confident failure, or the confirm pass
+    /// overturned the proposed block. Every decision is reported to the observer and the debug
+    /// trace, so a gate that never fires is distinguishable from a gate that passed.
+    ///
+    /// The live judge blocks on its own runtime, which would panic inside this session's async
+    /// runtime — so both calls run on a dedicated OS thread and are joined, exactly as
+    /// [`Self::report_back_gate_fires`] does.
+    fn stop_verify(
+        &self,
+        used: &[crate::verify::ToolCall],
+        messages: &[Message],
+        blocked_once: bool,
+        observer: Option<&dyn TurnObserver>,
+    ) -> Option<crate::verify::StopVerdict> {
+        let settings = &self.config.verify;
+        if !settings.gate {
+            return None;
+        }
+        let emit = |axis: &str, decision: &str, score: Option<f64>, reason: &str| {
+            if let Some(observer) = observer {
+                observer.stop_gate_verdict(axis, decision, score, reason);
+            }
+            let score = score.map_or_else(|| "-".to_string(), |p| format!("{p:.2}"));
+            jack_provider::debug::log(&format!(
+                "stop-gate: axis={axis} decision={decision} score={score} reason={reason}"
+            ));
+        };
+        if crate::verify::is_handoff_turn(used) {
+            emit("-", "skipped", None, "hand-off turn");
+            return None;
+        }
+        if !crate::verify::pregate_runs(settings, used) {
+            emit("-", "skipped", None, "pre-gate: no work tool used");
+            return None;
+        }
+        let Some(judge) = &self.verify_judge else {
+            emit("-", "unjudged", None, "no judge armed");
+            return None;
+        };
+        let request = messages
+            .iter()
+            .rev()
+            .filter(|message| message.is_user_turn() && !message.is_meta())
+            // A tool-result message is also a user turn (`is_user_turn` is role-only), so the
+            // request is the most recent user turn that actually carries text.
+            .map(|message| message.user_text().into_owned())
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default();
+        let final_message = self.last_assistant_text(messages);
+        let context = crate::verify::context(&request, &final_message, used);
+
+        // The stop-loop invariant (spec :317): on the retry after a block, axis (C) is dropped.
+        let proposed = std::thread::scope(|scope| {
+            scope
+                .spawn(|| crate::verify::evaluate(judge.as_ref(), &context, !blocked_once))
+                .join()
+                .ok()
+                .flatten()
+        });
+        let Some(verdict) = proposed else {
+            emit("-", "ok", None, "no confident failure");
+            return None;
+        };
+        emit(verdict.axis, "block", Some(verdict.score), &verdict.reason);
+        // The confirm pass (spec :317, :320): an absent or silent judge leaves the block standing.
+        let stands = if settings.confirm {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| crate::verify::confirm_block(judge.as_ref(), &context, &verdict))
+                    .join()
+                    .ok()
+                    .unwrap_or(true)
+            })
+        } else {
+            true
+        };
+        if !stands {
+            emit(
+                verdict.axis,
+                "overturned",
+                Some(verdict.score),
+                &verdict.reason,
+            );
+            return None;
+        }
+        emit(
+            verdict.axis,
+            "confirmed",
+            Some(verdict.score),
+            &verdict.reason,
+        );
+        Some(verdict)
     }
 
     /// Drain the background-report channel and inject anything pending as a lead-visible user

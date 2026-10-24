@@ -1,0 +1,467 @@
+//! #303 S3 acceptance, driven through the **real** agent loop.
+//!
+//! The unit tests in [`jack_core::verify`] pin the judge arithmetic. What they cannot show is the
+//! loop's contract around it: one self-correction turn after a confirmed block, a second block
+//! honoured as prevent-continuation, the retry forced **non-streaming**, and a block that is
+//! overturned leaving the turn to conclude. The judge here is a scripted
+//! [`jack_dynmem::JudgeTransport`], so every row asserts the loop's decision at the
+//! [`TurnOutcome`] and transcript seams.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
+use jack_core::{
+    verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK},
+    Agent, AgentConfig, TurnObserver, TurnOutcome, VerificationSettings,
+};
+use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
+use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use serde_json::Value;
+
+const REQUEST: &str = "fix the failing release gate and tell me whether it is done";
+
+fn user(text: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        is_meta: false,
+    }
+}
+
+fn text_turn(text: &str) -> Vec<Event> {
+    vec![
+        Event::TextDelta { text: text.into() },
+        Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        },
+    ]
+}
+
+fn tool_turn(id: &str, name: &str, input: Value) -> Vec<Event> {
+    vec![
+        Event::ToolCallDelta {
+            id: id.into(),
+            name: Some(name.into()),
+            arguments_json: input.to_string(),
+        },
+        Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        },
+    ]
+}
+
+fn tool_definition(name: &str) -> ToolDefinition {
+    ToolDefinition {
+        name: name.into(),
+        description: format!("the {name} tool"),
+        input_schema: serde_json::json!({ "type": "object" }),
+    }
+}
+
+fn text_of(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn probs(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_string(), *value))
+        .collect()
+}
+
+/// The gate's judge, scripted per axis question. `answers` is consumed one entry per **axis** call
+/// (the last entry repeats when the script runs out); `confirm` answers the confirm pass (`None` =
+/// a silent judge, which must leave a block standing).
+struct ScriptedJudge {
+    answers: Mutex<Vec<BTreeMap<String, f64>>>,
+    confirm: Option<f64>,
+    axis_efforts: Mutex<Vec<Option<Effort>>>,
+    contexts: Mutex<Vec<Value>>,
+}
+
+impl ScriptedJudge {
+    fn scripted(answers: Vec<BTreeMap<String, f64>>, confirm: Option<f64>) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Mutex::new(answers),
+            confirm,
+            axis_efforts: Mutex::new(Vec::new()),
+            contexts: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl JudgeTransport for ScriptedJudge {
+    fn judge(
+        &self,
+        context: &Value,
+        checks: &BTreeMap<String, YesNoCheck>,
+        effort: Option<Effort>,
+        _timeout_ms: u64,
+    ) -> Option<BTreeMap<String, f64>> {
+        self.contexts.lock().unwrap().push(context.clone());
+        if checks.contains_key(CONFIRM_CHECK) {
+            return Some(match self.confirm {
+                Some(p) => probs(&[(CONFIRM_CHECK, p)]),
+                None => BTreeMap::new(),
+            });
+        }
+        self.axis_efforts.lock().unwrap().push(effort);
+        let mut script = self.answers.lock().unwrap();
+        let answer = if script.len() > 1 {
+            script.remove(0)
+        } else {
+            script.first().cloned().unwrap_or_default()
+        };
+        // Answer only the checks actually asked (the retry drops axis C).
+        Some(
+            answer
+                .into_iter()
+                .filter(|(key, _)| checks.contains_key(key))
+                .collect(),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Recorder {
+    verdicts: Mutex<Vec<(String, String)>>,
+}
+
+impl TurnObserver for Recorder {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+
+    fn stop_gate_verdict(&self, axis: &str, decision: &str, _score: Option<f64>, _reason: &str) {
+        self.verdicts
+            .lock()
+            .unwrap()
+            .push((axis.to_string(), decision.to_string()));
+    }
+}
+
+fn gate(confirm: bool) -> VerificationSettings {
+    VerificationSettings {
+        gate: true,
+        confirm,
+        pregate_tools: Vec::new(),
+    }
+}
+
+fn config(settings: VerificationSettings) -> AgentConfig {
+    AgentConfig {
+        verify: settings,
+        // These rows are about §10.2, not §11.5: stand auto-dispatch down so a tool call in a row
+        // executes and the row measures the stop gate alone.
+        dispatch: jack_core::DispatchSettings {
+            mode: jack_core::DispatchMode::Off,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn agent(provider: SharedStub, judge: Arc<ScriptedJudge>, settings: VerificationSettings) -> Agent {
+    Agent::new(Box::new(provider), config(settings))
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+}
+
+/// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides them
+/// for a PASSING test, so a witness printed with `eprintln!` would never reach the CI trace (same
+/// discipline as `witness()` in `agent.rs` and `tests/tui_pty.rs`). `fd 2` belongs to the harness:
+/// we write to it, we never close it.
+fn witness(line: &str) {
+    use std::io::Write as _;
+    use std::os::unix::io::FromRawFd as _;
+    let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let _ = writeln!(fd2, "{line}");
+}
+
+fn observed(recorder: &Recorder) -> Vec<(String, String)> {
+    recorder.verdicts.lock().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_confirmed_block_gets_one_correction_turn_then_concludes() {
+    // turn 1: an unchecked "done" · turn 2: the corrected wrap-up
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — I fixed the release gate"))
+            .with_script(text_turn(
+                "checked: the gate now accepts the archive (test passed)",
+            )),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![
+            probs(&[
+                (AXIS_A_CHECK, 0.05),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+            ]),
+            probs(&[
+                (AXIS_A_CHECK, 0.95),
+                (AXIS_B_CHECK, 0.95),
+                (AXIS_C_CHECK, 0.95),
+            ]),
+        ],
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let result = agent(provider.clone(), judge, gate(true))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the turn completes");
+
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "the correction turn concluded"
+    );
+    assert_eq!(result.turns, 2, "exactly one self-correction turn");
+    assert!(result.verified, "a gate-passed turn is verified");
+
+    // The feedback is a META user turn carrying the axis instruction, not the user's words.
+    let feedback: Vec<&Message> = result
+        .messages
+        .iter()
+        .filter(|message| message.is_meta && message.role == Role::User)
+        .collect();
+    assert_eq!(feedback.len(), 1, "one harness feedback turn");
+    let text = text_of(feedback[0]);
+    assert!(
+        text.contains("(A) verification"),
+        "the reason names the axis: {text}"
+    );
+    assert!(
+        text.contains("The turn continues"),
+        "the feedback instructs the model to continue: {text}"
+    );
+
+    // §10.2 :132 / the #290 precedent: the retry after a block is forced NON-streaming, so a
+    // streaming gateway cannot drop the correction's tool call.
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].stream,
+        "the first call uses the requested stream path"
+    );
+    assert!(
+        !requests[1].stream,
+        "the correction turn is forced non-streaming"
+    );
+
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("A".to_string(), "block".to_string()),
+            ("A".to_string(), "confirmed".to_string()),
+            ("-".to_string(), "ok".to_string()),
+        ],
+        "a block, its confirmation, then a passing re-check"
+    );
+    witness(
+        "WITNESS #303-S3 block=confirmed correction_turns=1 retry_stream=false \
+         outcome=end-turn verified=true",
+    );
+}
+
+#[tokio::test]
+async fn a_second_confident_failure_prevents_continuation() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done — fixed it"))
+            .with_script(text_turn("done — definitely fixed it"))
+            .with_script(text_turn("third reply, never requested")),
+    );
+    let failing = probs(&[
+        (AXIS_A_CHECK, 0.05),
+        (AXIS_B_CHECK, 0.95),
+        (AXIS_C_CHECK, 0.95),
+    ]);
+    let judge = ScriptedJudge::scripted(vec![failing], Some(0.95));
+    let recorder = Recorder::default();
+    let result = agent(provider.clone(), judge, gate(true))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::StopGatePrevented,
+        "a second confident failure is honoured as prevent-continuation"
+    );
+    assert_eq!(result.turns, 2, "the loop does not ask a third time");
+    assert!(!result.verified, "a prevented turn is never verified");
+    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(
+        observed(&recorder)
+            .last()
+            .map(|(axis, decision)| (axis.as_str(), decision.as_str())),
+        Some(("A", "prevented")),
+        "the observer records the prevention"
+    );
+    witness(
+        "WITNESS #303-S3 block=confirmed twice=true outcome=stop-gate-prevented verified=false",
+    );
+}
+
+#[tokio::test]
+async fn an_overturned_block_concludes_the_turn() {
+    // The axes say "not verified"; the max-effort confirm pass says the reason is false.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA).with_script(text_turn("done — fixed it")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.05),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.95),
+        ])],
+        Some(0.15),
+    );
+    let recorder = Recorder::default();
+    let result = agent(provider.clone(), judge, gate(true))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the turn completes");
+
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(result.turns, 1, "an overturned block forces no extra turn");
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("A".to_string(), "block".to_string()),
+            ("A".to_string(), "overturned".to_string()),
+        ]
+    );
+    witness("WITNESS #303-S3 block=overturned correction_turns=0 outcome=end-turn");
+}
+
+#[tokio::test]
+async fn a_repeated_stated_but_not_done_does_not_re_block() {
+    // Both turns announce a call they never make; the retry must drop axis C entirely, so the
+    // turn concludes instead of wedging (spec :317, the stop-loop invariant).
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("now I'll run the tests"))
+            .with_script(text_turn("next I'll run the tests")),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.05),
+        ])],
+        Some(0.95),
+    );
+    let recorder = Recorder::default();
+    let result = agent(provider, judge, gate(true))
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        result.outcome,
+        TurnOutcome::EndTurn,
+        "a repeated (C) must not re-block or prevent continuation"
+    );
+    assert_eq!(result.turns, 2, "one block, one self-correction turn");
+    assert_eq!(
+        observed(&recorder),
+        [
+            ("C".to_string(), "block".to_string()),
+            ("C".to_string(), "confirmed".to_string()),
+            ("-".to_string(), "ok".to_string()),
+        ]
+    );
+    witness("WITNESS #303-S3 axis_c=repeated re_block=false outcome=end-turn");
+}
+
+#[tokio::test]
+async fn the_judge_sees_the_users_request_across_a_tool_round() {
+    // A tool-result message is a user-role turn too; the gate must still see the REQUEST, not the
+    // tool traffic, or every checked turn would be judged against an empty request.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "r1",
+                "Read",
+                serde_json::json!({ "file_path": "gate.sh" }),
+            ))
+            .with_script(text_turn(
+                "the gate rejects on a stale lock; not verified further",
+            )),
+    );
+    let judge = ScriptedJudge::scripted(
+        vec![probs(&[
+            (AXIS_A_CHECK, 0.95),
+            (AXIS_B_CHECK, 0.95),
+            (AXIS_C_CHECK, 0.95),
+        ])],
+        Some(0.95),
+    );
+    let contexts = Arc::clone(&judge);
+    let result = Agent::new(Box::new(provider.clone()), config(gate(true)))
+        .with_tools(
+            vec![tool_definition("Read")],
+            Box::new(StubToolRunner::returning("stale lock at line 4")),
+        )
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+        .run_with(vec![user(REQUEST)], None)
+        .await
+        .expect("the turn completes");
+
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "one tool round, one final turn"
+    );
+    let contexts = contexts.contexts.lock().unwrap();
+    assert_eq!(
+        contexts.len(),
+        1,
+        "one axis judgement for the tool-free turn"
+    );
+    assert_eq!(
+        contexts[0]["request"], REQUEST,
+        "the judge sees the user's request, never the tool-result turn"
+    );
+    let tools = contexts[0]["tools"]
+        .as_array()
+        .expect("the turn's tool calls");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "Read");
+    assert_eq!(tools[0]["result"], "stale lock at line 4");
+    witness("WITNESS #303-S3 judge_request=user context_tools=1 outcome=end-turn");
+}
+
+#[tokio::test]
+async fn a_gate_that_is_off_asks_no_judge() {
+    let provider =
+        SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("done")));
+    let judge = ScriptedJudge::scripted(vec![], Some(0.95));
+    let asked = Arc::clone(&judge);
+    let result = agent(provider, judge, VerificationSettings::default())
+        .run_with(vec![user(REQUEST)], None)
+        .await
+        .expect("the turn completes");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(result.turns, 1);
+    assert!(
+        asked.axis_efforts.lock().unwrap().is_empty(),
+        "a gate that is off must not ask the judge"
+    );
+    witness("WITNESS #303-S3 gate=off judge_calls=0 outcome=end-turn");
+}
