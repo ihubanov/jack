@@ -667,15 +667,17 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
     omitted when not given, so the parity baseline's manifest stays byte-unchanged.
 
     Each step gets TWO files: `<step>.txt`, the normalised grid the comparison reads (unchanged
-    bytes), and `<step>.raw.txt`, the pyte display verbatim with one trailing newline — no mask,
-    no rstrip, no wrap, blank rows kept as empty lines. The sidecar is written in the CAPTURE path
-    only; `--diff` neither writes nor requires it.
+    bytes), and `<step>.raw.txt`, the pyte display verbatim — no mask, no per-line rstrip, no
+    wrap; blank rows between content stay empty lines. The sidecar is written in the CAPTURE path
+    only; `--diff` neither writes nor requires it. `raw_steps` is recorded only here, where the
+    files are actually written, so the manifest can never claim a sidecar that is not on disk.
     """
     os.makedirs(dir_path, exist_ok=True)
     for label, grid in snaps:
         norm = "\n".join(normalise(grid)) + "\n"
-        # `grid` is already "\n".join(screen.display) — one line per row, no terminator.
-        raw = grid if grid.endswith("\n") else grid + "\n"
+        # `grid` is the rendered TEXT ("\n".join(screen.display)), one line per row — joining it
+        # again would join characters. No terminator, so the file is the joined rows exactly.
+        raw = grid.rstrip("\n")
         with open(_step_file(dir_path, label), "w") as f:
             f.write(norm)
         with open(_raw_step_file(dir_path, label), "w") as f:
@@ -684,6 +686,9 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
         # someone has to go looking for.
         print(f"[tui_parity_gate] step {label!r}: raw {len(raw)} B, normalised {len(norm)} B")
     manifest = {
+        # True because the sidecars above were just written; a capture without files must never
+        # carry this flag (a provenance lie the reader would trust).
+        "raw_steps": True,
         "window": [cols, rows],
         "script": step_labels(steps),
         "oracle": oracle,
@@ -1147,6 +1152,11 @@ def self_test():
             ok("a capture records the 160x40 window in its manifest")
         else:
             bad(f"capture manifest window should be [160, 40]: {m['window']}")
+        if m.get("raw_steps") is True and \
+                os.path.exists(_raw_step_file(before_dir, "type hello world")):
+            ok("the manifest's raw_steps is backed by files on disk")
+        else:
+            bad(f"raw_steps must be true only with sidecars present: {m.get('raw_steps')!r}")
         record_baseline(after_dir, st, before, "jack", True, cols=160, rows=40)
         window, results = compare_captures(before_dir, after_dir)
         if window == [160, 40] and all(not d for _, _, d in results):
@@ -1163,16 +1173,42 @@ def self_test():
             bad(f"a capture must write {raw_fn!r}")
         with open(raw_fn) as f:
             raw_text = f.read()
-        if raw_text == "❯ hello world\n":
-            ok("the raw sidecar is the pyte display verbatim, plus one trailing newline")
+        if raw_text == "❯ hello world":
+            ok("the raw sidecar is the rendered text verbatim (rows joined, no terminator)")
         else:
-            bad(f"the raw sidecar must be verbatim + one newline: {raw_text!r}")
+            bad(f"the raw sidecar must be the grid verbatim: {raw_text!r}")
+        # Blank rows are ROWS: an internal empty line must survive, or the layout below it shifts.
+        # (normalise drops it; that is exactly why the sidecar exists.)
+        blank_dir = os.path.join(td, "blank")
+        record_baseline(blank_dir, [("paint", "")], [("paint", "a\n\nb")], "jack", True)
+        with open(_raw_step_file(blank_dir, "paint")) as f:
+            if f.read() == "a\n\nb":
+                ok("an internal blank row stays an empty line in the raw grid")
+            else:
+                bad("an internal blank row must survive in the raw grid")
         with open(_step_file(before_dir, "type hello world")) as f:
             norm_text = f.read()
         if norm_text == "\n".join(normalise("❯ hello world")) + "\n":
             ok("the normalised step stays byte-unchanged by the sidecar")
         else:
             bad(f"the normalised step must not change: {norm_text!r}")
+        # The perturbed-grid control — the whole reason for the sidecar. A grid carrying a REAL
+        # call row and one carrying a plain reply normalise to the SAME rows, so a layout assert
+        # written against a normalised file can never see the call row. Raw keeps it.
+        call = "● Read(long-tool-result.json)\n  ⎿ 1012 chars\n jack ▸ PARITYOK"
+        plain = "● Hello there\n jack ▸ PARITYOK"
+        if normalise(call) == normalise(plain):
+            ok("normalise erases a real tool-call row (a masked grid cannot witness layout)")
+        else:
+            bad(f"expected the call row masked away: {normalise(call)} vs {normalise(plain)}")
+        call_dir = os.path.join(td, "call")
+        record_baseline(call_dir, [("submit", "")], [("submit", call)], "jack", True)
+        with open(_raw_step_file(call_dir, "submit")) as f:
+            call_raw = f.read()
+        if call_raw == call and "Read(long-tool-result.json)" in call_raw:
+            ok("the raw sidecar keeps the call row the normalised grid erased")
+        else:
+            bad(f"the raw sidecar must keep the call row verbatim: {call_raw!r}")
         # A sidecar is capture evidence, never a baseline: --diff must ignore it on EITHER side, and
         # must not require it (an older capture, recorded before the sidecar existed, still diffs).
         os.remove(_raw_step_file(after_dir, "type hello world"))
@@ -1237,7 +1273,8 @@ def self_test():
         return 1
     print("SELF-TEST PASS: normalisation masks legible noise and keeps content; the diff fires on a "
           "diverged step, an empty grid, and an exit mismatch; the U6 tool turn emits a tool_use "
-          "block the text turn never does.")
+          "block the text turn never does; a capture writes a masked step AND a raw-grid sidecar "
+          "that keeps the call row normalisation erases, and --diff ignores the sidecar.")
     return 0
 
 
