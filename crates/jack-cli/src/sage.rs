@@ -643,6 +643,88 @@ pub(crate) fn status_word(status: RecallStatus) -> &'static str {
     }
 }
 
+/// #201: the cross-session **decisions tier** of the read side — a [`jack_dynmem::RecallDeps`]
+/// whose only live method is `recall_decisions`, answered by [`SageSurface::recall`].
+///
+/// It lives in `jack-cli` because `jack-core` must not depend on `jack-sage`; the agent splices it
+/// in with `Agent::with_decision_tier`. **Fail-open and bounded:** a broken or withheld answer
+/// yields no items, never an error, and the blocking wire call runs under a short wall clock so an
+/// unreachable node can never stall a turn.
+///
+/// Only the live turn (`live-transport`) and the interactive loop (`tui`) construct it, and those
+/// modules are feature-gated — an un-gated adapter is dead code (a `-D warnings` error) in the
+/// default build. Gated with its call sites, not `expect`-suspended.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+pub(crate) struct SageDecisionRecall {
+    surface: SageSurface,
+}
+
+/// Bound on the decisions-tier call. The wire client's own socket timeouts are tens of seconds
+/// (60 s read/write); the read side must not inherit them — a mid-turn request must never block on
+/// a dead node. A healthy local node answers in milliseconds.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+const DECISION_RECALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+impl SageDecisionRecall {
+    /// Wrap a session surface as the decisions tier.
+    pub(crate) fn new(surface: SageSurface) -> Self {
+        Self { surface }
+    }
+}
+
+#[cfg(any(feature = "live-transport", feature = "tui"))]
+impl jack_dynmem::RecallDeps for SageDecisionRecall {
+    fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn search_transcript(
+        &self,
+        _query_vec: Option<&[f32]>,
+        _query_text: &str,
+        _k: usize,
+    ) -> Vec<jack_dynmem::RecalledItem> {
+        // The transcript tiers belong to the warm store; this adapter contributes tier B only.
+        Vec::new()
+    }
+
+    fn recall_decisions(&self, cues: &str, k: usize) -> Vec<jack_dynmem::RecalledItem> {
+        if k == 0 || cues.trim().is_empty() {
+            return Vec::new();
+        }
+        // The blocking wire call runs on a helper thread so the deadline is ours. A call that
+        // overruns is abandoned: the thread holds a cloned surface and its result is dropped.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let surface = self.surface.clone();
+        let query = cues.to_string();
+        if std::thread::Builder::new()
+            .name("jack-sage-decisions".to_string())
+            .spawn(move || {
+                let _ = tx.send(surface.recall(&query));
+            })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Ok(Ok(outcome)) = rx.recv_timeout(DECISION_RECALL_TIMEOUT) else {
+            // Timeout or a broken transport: fail open with an empty tier.
+            return Vec::new();
+        };
+        outcome
+            .envelope()
+            .memories
+            .iter()
+            .take(k)
+            .map(|record| jack_dynmem::RecalledItem {
+                id: record.memory_id.clone(),
+                text: record.content.clone(),
+                source: jack_dynmem::RecallSource::Decision,
+            })
+            .collect()
+    }
+}
+
 /// The `remember_fact` model tool (observed name/description/schema), backed by [`SageSurface`].
 pub(crate) struct RememberFactTool {
     surface: SageSurface,
@@ -1050,6 +1132,60 @@ mod tests {
         assert_eq!(outcome.status(), RecallStatus::Empty);
         assert!(outcome.sentinel().is_none());
         assert!(!outcome.render().contains(jack_sage::MEMORY_SENTINEL));
+    }
+
+    /// #201: the decisions tier maps SAGE `MemoryRecord`s onto `RecalledItem`s (id → memory_id,
+    /// text → content, source → Decision), honours `k`, and **fails open**: `k == 0` and a
+    /// node-less staging surface both yield an empty list, never an error or a hang.
+    ///
+    /// Gated with the adapter: `test` builds without `live-transport`/`tui`, so the witness runs
+    /// in `feature-live-transport` and `msrv-floor` sets 2/3. NOT `feature-tui`: its jack-cli
+    /// invocation is filtered to `--test tui_pty`, so bin unit tests never execute there.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
+    #[test]
+    fn the_decisions_tier_maps_sage_records_and_fails_open() {
+        let surface = SageSurface::new(Some(json!({
+            "memories": [
+                {
+                    "memory_id": "aaa-111", "content": "decision one", "confidence": 0.93,
+                    "type": "fact", "domain": "core", "status": "committed",
+                    "created_at": "2026-10-24T00:00:00Z", "content_hash": "00",
+                    "submitting_agent": "11", "corroboration_count": 1,
+                    "challenge_count": 0, "source_kind": "local_native", "foreign": false,
+                    "classification": 0, "trust": "", "evidence_counts_available": false
+                },
+                {
+                    "memory_id": "bbb-222", "content": "decision two", "confidence": 0.91,
+                    "type": "fact", "domain": "core", "status": "committed",
+                    "created_at": "2026-10-24T00:00:01Z", "content_hash": "01",
+                    "submitting_agent": "11", "corroboration_count": 0,
+                    "challenge_count": 0, "source_kind": "local_native", "foreign": false,
+                    "classification": 0, "trust": "", "evidence_counts_available": false
+                }
+            ],
+            "total_count": 2, "confidence_floor": 0.7
+        })));
+        let tier = SageDecisionRecall::new(surface);
+        let items = jack_dynmem::RecallDeps::recall_decisions(&tier, "anything", 1);
+        assert_eq!(items.len(), 1, "k caps the tier");
+        assert_eq!(items[0].id, "aaa-111");
+        assert_eq!(items[0].text, "decision one");
+        assert!(
+            matches!(items[0].source, jack_dynmem::RecallSource::Decision),
+            "the mapped item must claim the decisions tier"
+        );
+        assert!(
+            jack_dynmem::RecallDeps::recall_decisions(&tier, "anything", 0).is_empty(),
+            "k == 0 is an empty tier, not a call"
+        );
+
+        // No node configured (staging, no canned response): the recall is BROKEN, and the tier
+        // must fail open — an unreachable node can never error or stall the turn path.
+        let broken = SageDecisionRecall::new(SageSurface::new(None));
+        assert!(
+            jack_dynmem::RecallDeps::recall_decisions(&broken, "anything", 4).is_empty(),
+            "a broken transport yields an empty tier"
+        );
     }
 
     /// #185: with **no node** (Staging), all four kanban tools are ERRORS — never a silent

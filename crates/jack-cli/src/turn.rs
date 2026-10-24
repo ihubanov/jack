@@ -923,6 +923,12 @@ async fn prepare(
     // fold recalls what this session has written (#235). Fail-open — an empty store leaves the
     // request byte-identical until memory exists (invariant 3).
     .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
+    // #201: the cross-session decisions tier — a short (below-budget) session still sees SAGE
+    // recall. Wraps the transcript store armed on the line above; the adapter is fail-open and
+    // bounds the wire call so an unreachable node can never stall the turn.
+    .with_decision_tier(Box::new(crate::sage::SageDecisionRecall::new(
+        sage_surface.clone(),
+    )))
     // #221 arming: build the active-thread tier (its done file beside the dynmem store, restored
     // for this session) and the live judge, then arm it. Fail-open — an unreachable judge leaves
     // the tier a quiet no-op.

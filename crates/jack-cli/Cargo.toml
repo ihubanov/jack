@@ -32,6 +32,14 @@ tui = ["jack-tui/tui", "dep:crossterm", "live-transport"]
 [dependencies]
 jack-config.workspace = true
 jack-core.workspace = true
+# #201 + #305, ONE entry: a duplicate key in this table is a hard manifest error.
+# #201: the read side's decisions tier. `RecallDeps` is jack-dynmem's trait, so the SAGE adapter
+# in this crate must implement exactly that type. Same feature set as jack-core's own dependency
+# so cargo unifies a single build of the crate.
+# #305: also the judge transport for the §7 deferred-tool gate. Its `live-transport` feature is
+# forwarded through jack-core's, so this edge adds no build variant: without the feature the
+# transport is the documented fail-open floor.
+jack-dynmem = { path = "../jack-dynmem", features = ["provider-msg"] }
 jack-provider.workspace = true
 # The on-disk task board (`<config-home>/tasks`, #175) behind the hidden `--dump-tasks` surface.
 # A path dep like jack-sage: the crate joins the workspace via the `crates/*` glob, so the root
@@ -55,10 +63,6 @@ jack-sage = { path = "../jack-sage" }
 # scheme-A/scheme-B tokens. Dep-light (serde only), so unconditional like jack-peer/jack-tasks:
 # the default rustc-1.87 build needs no extra feature flag.
 jack-herdr = { path = "../jack-herdr" }
-# The judge transport for the §7 deferred-tool gate (#305). Its `live-transport` feature is
-# forwarded through jack-core's, so this edge adds no build variant: without the feature the
-# transport is the documented fail-open floor.
-jack-dynmem = { path = "../jack-dynmem" }
 # The MCP client seam, used only by the live `-p` turn (behind `live-transport`).
 jack-mcp = { workspace = true, optional = true }
 # Terminal key input for the interactive runner, behind `tui`.

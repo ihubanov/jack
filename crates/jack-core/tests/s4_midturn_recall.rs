@@ -179,15 +179,24 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
     );
 
     let requests = provider.requests();
+    // #201 read side: the memo also rides the turn's FIRST request — with no tool batch yet the
+    // live ask is the fallback cue, so the first memo-bearing request is preceded by the user turn,
+    // not by a tool result. Select the first request where the memo follows a tool result: that is
+    // the seam this row witnesses.
     let memo_request = requests
         .iter()
         .find(|request| {
-            request
-                .messages
+            let messages = &request.messages;
+            messages
                 .last()
                 .is_some_and(|message| message_text(message).contains("<mid-turn-recall>"))
+                && messages.len() >= 2
+                && has_tool_result(&messages[messages.len() - 2])
         })
-        .expect("a same-turn request must carry the mid-turn memo");
+        .expect(
+            "no request shaped [.., tool-result, <mid-turn-recall>]: the memo is appended nowhere \
+             after a tool batch",
+        );
     let memo = memo_request.messages.last().unwrap();
     let memo_text = message_text(memo);
     assert!(
@@ -206,6 +215,23 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
         has_tool_result(&memo_request.messages[memo_request.messages.len() - 2]),
         "the memo is appended after the tool results"
     );
+
+    // Universal arm: wherever a request carries both a tool result and the memo, the memo must sit
+    // AFTER the last tool result. The existential arm above still finds a good request if a later
+    // one inverts the order, so this arm is what reds on an inversion anywhere in the transcript.
+    for request in &requests {
+        let messages = &request.messages;
+        let memo_at = messages
+            .iter()
+            .position(|message| message_text(message).contains("<mid-turn-recall>"));
+        let tool_at = messages.iter().rposition(has_tool_result);
+        if let (Some(memo_at), Some(tool_at)) = (memo_at, tool_at) {
+            assert!(
+                memo_at > tool_at,
+                "request {memo_at}/{tool_at}: the mid-turn memo sits before a tool result"
+            );
+        }
+    }
 
     // The `--debug` witness lines are on disk, not inferred from a green exit.
     let logged = std::fs::read_to_string(&path).expect("the debug log is on disk");

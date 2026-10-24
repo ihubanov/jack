@@ -225,6 +225,72 @@ pub trait RecallDeps {
     fn recall_decisions(&self, cues: &str, k: usize) -> Vec<RecalledItem>;
 }
 
+/// A recall source with **nothing** in either tier.
+///
+/// The neutral base for [`WithDecisions`] when no transcript store is armed: a session can still
+/// inject cross-session decisions while the warm store is empty (#201).
+pub struct NoRecall;
+
+impl RecallDeps for NoRecall {
+    fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+        None
+    }
+
+    fn search_transcript(
+        &self,
+        _query_vec: Option<&[f32]>,
+        _query_text: &str,
+        _k: usize,
+    ) -> Vec<RecalledItem> {
+        Vec::new()
+    }
+
+    fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
+        Vec::new()
+    }
+}
+
+/// A **composite** recall source (#201): the transcript tiers are answered by `base`, the
+/// decisions tier by `decisions`.
+///
+/// `jack-core` must not depend on `jack-sage`, so the cross-session decisions producer (the CLI's
+/// `SageSurface`) arrives as an opaque [`RecallDeps`] and is spliced in here. The split is strict:
+/// `decisions` never sees the transcript path and cannot remove a `base` hit.
+pub struct WithDecisions {
+    base: Box<dyn RecallDeps + Send + Sync>,
+    decisions: Box<dyn RecallDeps + Send + Sync>,
+}
+
+impl WithDecisions {
+    /// Wrap `base`'s transcript tiers with `decisions`' tier B.
+    #[must_use]
+    pub fn new(
+        base: Box<dyn RecallDeps + Send + Sync>,
+        decisions: Box<dyn RecallDeps + Send + Sync>,
+    ) -> Self {
+        Self { base, decisions }
+    }
+}
+
+impl RecallDeps for WithDecisions {
+    fn embed_one(&self, text: &str) -> Option<Vec<f32>> {
+        self.base.embed_one(text)
+    }
+
+    fn search_transcript(
+        &self,
+        query_vec: Option<&[f32]>,
+        query_text: &str,
+        k: usize,
+    ) -> Vec<RecalledItem> {
+        self.base.search_transcript(query_vec, query_text, k)
+    }
+
+    fn recall_decisions(&self, cues: &str, k: usize) -> Vec<RecalledItem> {
+        self.decisions.recall_decisions(cues, k)
+    }
+}
+
 /// Recall the memory to inject for this request: tier B (decisions) + tier A (transcript), merged.
 ///
 /// **Fail-open:** an empty/blank cue, or an empty result from either tier, yields a list that may be
