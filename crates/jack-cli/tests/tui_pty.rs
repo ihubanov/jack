@@ -4814,6 +4814,134 @@ fn thread_lines(path: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// #303 S2b — the crash-recovery shadow (note 15480; architect Flags 1 + 2 and core's S2b note,
+// 2026-10-24).
+//
+// ONE shadow record per live session, so a mid-turn crash is recognisable on the next start.
+// Pinned shape and lifecycle (all measured, not assumed; cites re-read at `78d7f6c3` / core tip
+// `1ad9079b`):
+//
+//   <config-home>/dynmem/active-<sid>.json    {sid, point, phase, text, at}   (one JSON object)
+//   point ∈ {session_start, per_turn}   phase IS `ThreadState.turn` — NO `turn` field: the pair
+//                                       would assert one number twice and measure nothing
+//   `text` ≤ DONE_TEXT_CAP (1500 chars)   `at` = Unix seconds (u64)
+//   stem = the sid sanitised to [A-Za-z0-9._-]; if that changed it or it is > 64 chars, the stem
+//   becomes `<truncated-to-40>-<16 hex FNV-1a of the raw sid>` (stable across toolchains, so the
+//   name survives a rebuild + restart). The raw `sid` stays a field inside as the cross-check.
+//   replaced atomically via `<final name>.json.tmp` → rename (per-sid, so two writers never
+//   clobber one rename)
+//   superseded = the OLD record is ABSENT — no marker field, no empty-object state
+//
+// Capture points: `session_start` writes phase 0 once (beside `DoneLog::new`, agent.rs:912); at
+// each VERIFIED TURN END the turn path removes this sid's file (NotFound ignored) and then
+// tmp+renames the new `per_turn` record carrying the new phase. A crash between remove and rename
+// loses both — accepted by design: no window exists where a finished turn's shadow is readable.
+//
+// Acceptance across a restart is EQUALITY, not ordering: accept iff `sid` is the current session
+// AND `phase == ThreadState.turn`; any mismatch in EITHER direction deletes the record and
+// recovers nothing. `turn` does not survive a restart — `thread.rs:326` sets it to 0 in the
+// constructor, `:525` is its only mutation, `restore_done` (:343-360) never touches it — so a
+// crash-left `phase: 1` is STALE, never "the future". Fail-open: the reader never fails a turn.
+//
+// `text` is the EMPTY STRING at BOTH capture points. The active record is an existence/phase
+// marker, not a content store: content is S2a's capped summary in the done ledger, and duplicating
+// it here would either re-derive the objective at the write or park the finished turn's summary
+// under the NEXT phase label. `DONE_TEXT_CAP` is the done-ledger's constant and is not used here.
+//
+// Accepted bounded leak (core, §4 — do not "fix"): records left by a crashed process under a DEAD
+// sid are never collected. Per-sid filenames plus "never delete another session's shadow" mean no
+// cross-session sweep can be safe, since any sweep is exactly the deletion race Flag 1 closed.
+// At most one small file per crash. A sweep must not be added later as a fix.
+// ---------------------------------------------------------------------------
+
+/// The S2b shadow records on disk: every `<config-home>/dynmem/active-*.json` that parses.
+/// A stranded `.tmp` is deliberately excluded here — it is not a live record (`shadow_dirents`
+/// is what exposes one).
+fn live_shadows(home: &std::path::Path) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(home.join("dynmem")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("active-") && name.ends_with(".json")
+        })
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .filter_map(|text| serde_json::from_str(&text).ok())
+        .collect()
+}
+
+/// Every `active-*` dirent — a live record OR a stranded `.tmp` left by a writer that died
+/// between remove and rename.
+fn shadow_dirents(home: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(home.join("dynmem")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("active-"))
+        .collect()
+}
+
+fn shadow_str<'a>(record: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    record.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn shadow_u64(record: &serde_json::Value, key: &str) -> Option<u64> {
+    record.get(key).and_then(serde_json::Value::as_u64)
+}
+
+/// The record's shape is pinned as exactly these five names — `turn` must NOT be among them.
+fn assert_shadow_shape(record: &serde_json::Value) {
+    let mut keys: Vec<&str> = record
+        .as_object()
+        .map(|object| object.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["at", "phase", "point", "sid", "text"],
+        "the shadow shape is pinned as {{sid, point, phase, text, at}} and nothing else (#303 S2b)"
+    );
+    assert_eq!(
+        shadow_str(record, "text"),
+        Some(""),
+        "`text` is pinned as the EMPTY STRING at both capture points — the record is an \
+         existence/phase marker, not a content store (#303 S2b)"
+    );
+    assert!(
+        shadow_str(record, "sid").is_some_and(|sid| !sid.is_empty()),
+        "the record carries no raw session id — the sanitised/hashed stem is path safety only, \
+         the sid field is the cross-check (#303 S2b)"
+    );
+    assert!(
+        shadow_u64(record, "at").is_some(),
+        "`at` is pinned as Unix seconds (u64): {:?}",
+        record.get("at")
+    );
+}
+
+/// Poll until a live shadow satisfies `pred`, or the deadline passes.
+fn wait_shadow<P>(home: &std::path::Path, secs: u64, mut pred: P) -> Option<serde_json::Value>
+where
+    P: FnMut(&serde_json::Value) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(record) = live_shadows(home).into_iter().find(|record| pred(record)) {
+            return Some(record);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 const BRIEF_A: &str = "survey the parser internals";
 const BRIEF_B: &str = "watch the CI pipeline";
 const RESULT_A: &str = "the parser drops empty input at line 88";
@@ -5513,5 +5641,367 @@ fn accept_303_thread_tier_objective_switch_and_done() {
         !lines[6].contains("parser reject empty input"),
         "objective A reappeared after the turn that resolved it: {}",
         lines[6]
+    );
+}
+
+/// #303 S2b row 1 — the cold-start shadow carries the pinned shape, at phase 0.
+///
+/// Shape `{sid, point, phase, text: "", at}`, `point == "session_start"`, and **no `turn` field** —
+/// `phase` IS `ThreadState.turn`, so shipping both would assert one number twice and measure
+/// nothing. Phase is 0 because `turn` is set to 0 at construction and is not restored:
+/// `crates/jack-dynmem/src/thread.rs:326` / `:343-360` @ `78d7f6c3`.
+#[test]
+#[ignore = "#303 S2b: no cold-start shadow is written under dynmem/active-<sid>.json"]
+fn accept_303_s2b_session_start_shadow_shape() {
+    let _serial = pty_lock();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-start");
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let _sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+
+    let record = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "point") == Some("session_start")
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no session_start shadow appeared under {:?}; records on disk = {:?}",
+            home.join("dynmem"),
+            live_shadows(&home)
+        )
+    });
+
+    assert_shadow_shape(&record);
+    assert!(
+        record.get("turn").is_none(),
+        "the shadow carries a `turn` field: `phase` IS ThreadState.turn, so the pair would assert \
+         one number twice and measure nothing (#303 S2b)"
+    );
+    assert_eq!(
+        shadow_u64(&record, "phase"),
+        Some(0),
+        "a cold start must record phase 0 — `turn` does not survive a restart \
+         (thread.rs:326 @ 78d7f6c3)"
+    );
+    assert_eq!(
+        live_shadows(&home).len(),
+        1,
+        "one live session must publish exactly one shadow record"
+    );
+    assert_eq!(
+        shadow_dirents(&home).len(),
+        1,
+        "a stranded `.tmp` sits beside the live record: {:?}",
+        shadow_dirents(&home)
+    );
+}
+
+/// #303 S2b row 2 — the first VERIFIED TURN END replaces the start record with a `per_turn` record
+/// at the new phase. Superseded is an absence: after the turn there is exactly one record (no
+/// marker field, no phase-0 twin), and `phase == 1`.
+///
+/// Pairing: the gateway must have received the turn, so the record describes a real turn end and
+/// not a value the test could have produced by itself.
+#[test]
+#[ignore = "#303 S2b: the turn path never writes the per_turn shadow at turn end"]
+fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
+    let _serial = pty_lock();
+    const TURN: &str = "Objective A: make the parser reject empty input";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-perturn");
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+
+    let start = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "point") == Some("session_start")
+    })
+    .expect("precondition: the session_start shadow never appeared");
+    let sid = shadow_str(&start, "sid")
+        .expect("the session_start shadow has no sid")
+        .to_string();
+
+    submit(&sess, TURN);
+    let live = wait_shadow(&home, 30, |r| {
+        shadow_str(r, "point") == Some("per_turn") && shadow_u64(r, "phase") == Some(1)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no per_turn shadow at phase 1 after the first verified turn; records on disk = {:?}; \
+             lead calls = {}",
+            live_shadows(&home),
+            log.lock().unwrap().lead_count()
+        )
+    });
+
+    assert_shadow_shape(&live);
+    assert_eq!(
+        shadow_str(&live, "sid"),
+        Some(sid.as_str()),
+        "the per_turn record belongs to a different session than the session_start record — one \
+         shadow per session, replaced in place (#303 S2b)"
+    );
+    assert_eq!(
+        live_shadows(&home).len(),
+        1,
+        "the superseded session_start record survived beside the per_turn one — superseded is FILE \
+         ABSENT, never a marker field: {:?}",
+        live_shadows(&home)
+    );
+    assert!(
+        log.lock()
+            .unwrap()
+            .lead_body_text(0)
+            .contains("parser reject empty input"),
+        "the record describes a turn the gateway never received — the pair must agree on the text"
+    );
+}
+
+/// #303 S2b row 3 — EACH verified turn end writes the new phase: turn two supersedes the phase-1
+/// record with a phase-2 `per_turn` record. `phase` is post-increment (`thread.rs:525` —
+/// `saturating_add(1)` is the first line of `observe_turn`).
+#[test]
+#[ignore = "#303 S2b: later turns do not advance the shadow phase"]
+fn accept_303_s2b_second_turn_advances_the_phase() {
+    let _serial = pty_lock();
+    const TURN: &str = "Objective A: make the parser reject empty input";
+    const TURN2: &str = "Objective B: speed up the lexer";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-phase2");
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+
+    submit(&sess, TURN);
+    assert!(
+        wait_shadow(&home, 30, |r| shadow_u64(r, "phase") == Some(1)).is_some(),
+        "precondition: no phase-1 record after turn one; records = {:?}",
+        live_shadows(&home)
+    );
+
+    submit(&sess, TURN2);
+    let live = wait_shadow(&home, 30, |r| {
+        shadow_str(r, "point") == Some("per_turn") && shadow_u64(r, "phase") == Some(2)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "the second turn did not advance the shadow to phase 2; records = {:?}; lead calls = {}",
+            live_shadows(&home),
+            log.lock().unwrap().lead_count()
+        )
+    });
+
+    assert_shadow_shape(&live);
+    assert_eq!(
+        live_shadows(&home).len(),
+        1,
+        "the phase-1 record accumulated beside the phase-2 one — each turn end REPLACES it: {:?}",
+        live_shadows(&home)
+    );
+    assert!(
+        log.lock()
+            .unwrap()
+            .lead_body_text(1)
+            .contains("speed up the lexer"),
+        "the phase-2 record does not correspond to the second gateway request"
+    );
+}
+
+/// #303 S2b row 4 — a crash-left record is STALE on the next start. Acceptance is EQUALITY on
+/// `(sid, phase)`: a record written at phase 1 fails against a process whose `turn` is 0, is
+/// deleted, and is replaced by the current session's phase-0 `session_start` record.
+///
+/// The restart uses `--continue`, which reuses the latest session id
+/// (`crates/jack-core/src/session.rs:340-350`) — so the crash-left file IS this session's path, the
+/// one case in which a stale record is read at all. A record under a DEAD sid is never read and
+/// never collected (accepted bounded leak — see `accept_303_s2b_dead_sid_record_is_not_swept`).
+#[test]
+#[ignore = "#303 S2b: a crash-left record at phase 1 is not deleted by the next start"]
+fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
+    let _serial = pty_lock();
+    const TURN: &str = "Objective A: make the parser reject empty input";
+    const TURN2: &str = "Objective B: speed up the lexer";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(text_turn_body("Noted.")),
+            GatewayReply::held(text_turn_body("Still working."), Duration::from_secs(20)),
+        ],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-restart");
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    // The RESTARTED process must carry the same env: without `JACK_JUDGE_URL` the clean default
+    // judge is HTTP and would reach for a live endpoint (never let a gate depend on one).
+    let child_env = [
+        ("JACK_DYN_MEM_THREAD", "1"),
+        ("JACK_JUDGE_URL", judge.as_str()),
+    ];
+    let sess = boot_accept(&url, &home, &child_env, &[]);
+    let start = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "point") == Some("session_start")
+    })
+    .expect("precondition: the session_start shadow never appeared");
+    let sid = shadow_str(&start, "sid")
+        .expect("the session_start shadow has no sid")
+        .to_string();
+
+    // Turn one completes, so the transcript exists and the phase-1 record is the one a crash in
+    // turn two leaves on disk.
+    submit(&sess, TURN);
+    assert!(
+        wait_shadow(&home, 30, |r| {
+            shadow_str(r, "point") == Some("per_turn") && shadow_u64(r, "phase") == Some(1)
+        })
+        .is_some(),
+        "precondition: no phase-1 record after turn one; records = {:?}",
+        live_shadows(&home)
+    );
+
+    // Turn two is in flight when the process dies: no boundary, so phase 1 stays on disk.
+    submit(&sess, TURN2);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while log.lock().unwrap().lead_count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "turn two never reached the gateway"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(sess); // SIGKILL — the in-flight turn never reaches a boundary.
+    let crashed = live_shadows(&home);
+    assert_eq!(
+        crashed.len(),
+        1,
+        "the kill must leave exactly one record on disk, or this row cannot witness a discard: \
+         {:?}",
+        crashed
+    );
+    assert_eq!(
+        shadow_u64(&crashed[0], "phase"),
+        Some(1),
+        "the crash-left record must sit at phase 1: {:?}",
+        crashed[0]
+    );
+
+    // Cold start on the SAME config home with the SAME sid (`--continue`). `turn` is 0 again, so
+    // the phase-1 record fails the predicate and must be deleted, not recovered.
+    let sess2 = Session::start_full(&url, &home, &["--continue"], true, &child_env, true);
+    assert!(
+        sess2.wait_until(|s| s.composer_row_index().is_some()),
+        "the resumed session never reached the composer"
+    );
+    let fresh = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "sid") == Some(sid.as_str())
+            && shadow_str(r, "point") == Some("session_start")
+            && shadow_u64(r, "phase") == Some(0)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no phase-0 session_start record for sid {sid:?} after the restart; records = {:?}",
+            live_shadows(&home)
+        )
+    });
+    assert_shadow_shape(&fresh);
+    assert_eq!(
+        live_shadows(&home).len(),
+        1,
+        "the crash-left phase-1 record outlived the restart — acceptance is EQUALITY on \
+         (sid, phase), not ordering; records = {:?}",
+        live_shadows(&home)
+    );
+}
+
+/// #303 S2b row 5 — the accepted bounded leak, pinned as INTENT: a record under a DEAD sid is
+/// never read and never collected. Per-sid filenames plus "never delete another session's shadow"
+/// mean no cross-session sweep can be safe — any sweep is exactly the deletion race Flag 1 closed.
+///
+/// This row exists so a later "fix" that adds a sweep goes RED instead of silently deleting a live
+/// session's shadow. It asserts a leak on purpose; do not retarget it to a deletion.
+#[test]
+#[ignore = "#303 S2b: the store deletes another session's dead-sid record (a sweep is forbidden)"]
+fn accept_303_s2b_dead_sid_record_is_not_swept() {
+    let _serial = pty_lock();
+    const DEAD_SID: &str = "00000000-dead-4000-8000-000000000000";
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-deadsid");
+    let store = home.join("dynmem");
+    std::fs::create_dir_all(&store).expect("create the dynmem store");
+    let dead_path = store.join(format!("active-{DEAD_SID}.json"));
+    let dead = serde_json::json!({
+        "sid": DEAD_SID,
+        "point": "per_turn",
+        "phase": 9u64,
+        "text": "",
+        "at": 0u64,
+    });
+    std::fs::write(&dead_path, dead.to_string()).expect("plant a dead-sid record");
+
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let _sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+
+    // The current session publishes its own phase-0 record…
+    wait_shadow(&home, 10, |r| {
+        shadow_str(r, "point") == Some("session_start")
+    })
+    .expect("the current session wrote no session_start shadow");
+    // …and the dead-sid file is left exactly as planted: no cross-session sweep.
+    let planted_text = std::fs::read_to_string(&dead_path).unwrap_or_else(|err| {
+        panic!(
+            "the dead-sid record was deleted ({err}) — a cross-session sweep is the deletion race \
+             Flag 1 closed and must not be added as a fix (core §4, accepted bounded leak)"
+        )
+    });
+    let planted: serde_json::Value =
+        serde_json::from_str(&planted_text).expect("the dead-sid record no longer parses");
+    assert_eq!(
+        planted, dead,
+        "the dead-sid record was rewritten — another session's shadow must never be touched"
+    );
+    assert_eq!(
+        live_shadows(&home).len(),
+        2,
+        "expected the dead-sid record beside the live one; found {:?}",
+        shadow_dirents(&home)
     );
 }
