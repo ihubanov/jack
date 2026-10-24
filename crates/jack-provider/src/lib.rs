@@ -223,9 +223,39 @@ pub enum ProviderError {
     /// A transient gateway failure that Jack retried with bounded backoff and gave up on (#290).
     /// Carries Jack's own terminal sentence naming the status (or `transport reset`), the number of
     /// attempts, and that retries happened — e.g.
-    /// `model call failed: HTTP 504 after 3 attempts`. Distinct from [`ProviderError::Transport`]
-    /// so the UI does not prefix it with a second transport-error frame: the sentence is the whole
-    /// story the user needs.
+    /// `model call failed: HTTP 504 after 10 attempts`. Distinct from
+    /// [`ProviderError::Transport`] so the UI does not prefix it with a second transport-error
+    /// frame: the sentence is the whole story the user needs.
     #[error("{0}")]
     RetriesExhausted(String),
+}
+
+/// #297: the marker a decoder puts on a [`ProviderError::Protocol`] that carries a **status-less
+/// gateway error page** — an HTML 502/503/504 body the upstream swapped in after a `200` was
+/// already committed, so there is no parseable HTTP status. Both the decoders (the producer) and
+/// `jack-core`'s retry classifier (the consumer) use this one constant, so the two cannot drift.
+pub const STATUS_LESS_GATEWAY_PAGE: &str = "status-less gateway error page:";
+
+/// #297: whether a response body looks like an HTML document rather than a wire body. The body is
+/// trimmed first: a proxy page may open with whitespace or a leading newline.
+pub(crate) fn looks_like_html(body: &str) -> bool {
+    body.trim_start().starts_with('<')
+}
+
+/// #297: a bounded, single-line preview of a body for an error message. Whitespace is collapsed so
+/// a multi-line HTML page cannot mangle a log or a TUI line, and the result is capped so a large
+/// non-SSE body cannot bloat the error.
+pub(crate) fn body_preview(body: &str) -> String {
+    const LIMIT: usize = 1024;
+    let mut out = String::new();
+    for word in body.split_whitespace() {
+        if out.len() + word.len() + 1 > LIMIT {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }

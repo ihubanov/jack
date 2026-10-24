@@ -919,6 +919,10 @@ impl Session {
             std::env::set_var("JACK_API_KEY", "placeholder");
             std::env::set_var("JACK_CONFIG_DIR", home);
             std::env::set_var("HOME", home);
+            // #297: cap each transient-retry wait in EVERY gate. An incidental transport reset
+            // must not stall a gate for the shipped two-minute ladder (it would read as BLOCKED
+            // in an unrelated gate). Attempt counts are unchanged; `child_env` may override.
+            std::env::set_var("JACK_RETRY_WAIT_CAP_MS", "1");
             for (k, v) in child_env {
                 std::env::set_var(k, v);
             }
@@ -3416,7 +3420,9 @@ fn gate56_a_kill_between_rounds_leaves_the_pair_on_disk_and_resume_sees_it() {
 ///
 /// The dogfood report showed a bare `failed` and NO `[error]` line, which means the provider path
 /// never fired (the turn stopped through the stop-gate instead). This gate proves that when the
-/// provider path IS reached, it renders — and that a 503 is retried three times, then named.
+/// provider path IS reached, it renders — and that a 503 is retried all ten times (#297), then
+/// named. The harness caps each retry wait to 1 ms (`JACK_RETRY_WAIT_CAP_MS`) so the exhaustion
+/// lands inside the gate's wait deadline; the attempt count is the shipped one.
 #[test]
 fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
     let _serial = pty_lock();
@@ -3432,7 +3438,7 @@ fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
     std::thread::sleep(Duration::from_millis(80));
     sess.send(b"\r"); // submit
 
-    const SENTENCE: &str = "model call failed: HTTP 503 after 3 attempts";
+    const SENTENCE: &str = "model call failed: HTTP 503 after 10 attempts";
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains(SENTENCE)),
         "the provider-error row never rendered the retry sentence (#290):\n{}",
@@ -3458,7 +3464,7 @@ fn gate57_a_gateway_outage_names_the_retried_status_in_the_ui_and_transcript() {
         "the transcript never recorded the retried provider failure (#290)"
     );
     witness(&format!(
-        "A/B: gateway 503 -> retried 3x -> rendered and recorded: {SENTENCE}"
+        "A/B: gateway 503 -> retried 10x -> rendered and recorded: {SENTENCE}"
     ));
     sess.quit();
 }

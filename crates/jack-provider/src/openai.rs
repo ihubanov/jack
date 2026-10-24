@@ -407,9 +407,21 @@ impl<R: BufRead> OpenAiDecoder<R> {
         let parsed: Value = match serde_json::from_str(&body) {
             Ok(v) => v,
             Err(err) => {
-                self.pending.push_back(Err(ProviderError::Protocol(format!(
-                    "invalid OpenAI JSON body: {err}"
-                ))));
+                // #297: a gateway that already committed `200` and then swapped in an HTML error
+                // page lands here as a non-JSON single body. Name it as the status-less page and
+                // preserve a bounded preview, so the retry classifier can see the canonical
+                // status line; an ordinary malformed JSON body keeps its exact message.
+                let message = if crate::looks_like_html(&body) {
+                    format!(
+                        "invalid OpenAI JSON body: {err}; {} {}",
+                        crate::STATUS_LESS_GATEWAY_PAGE,
+                        crate::body_preview(&body),
+                    )
+                } else {
+                    format!("invalid OpenAI JSON body: {err}")
+                };
+                self.pending
+                    .push_back(Err(ProviderError::Protocol(message)));
                 return;
             }
         };
@@ -730,6 +742,28 @@ mod tests {
             vec![ContentBlock::Text {
                 text: "Alright".into()
             }]
+        );
+    }
+
+    #[test]
+    fn a_status_less_html_page_is_named_in_the_json_parse_error() {
+        // #297: the same status-less page can arrive on the OpenAI wire. The decoder reads a
+        // non-`data:` first line as a single JSON body; parsing an HTML page fails, and the error
+        // now carries the shared marker plus a bounded preview so `jack-core` can classify it.
+        // A body FRAGMENT, not a copied vendor page — `looks_like_html` only needs a tag opener.
+        let page = "<title>502 Bad Gateway</title>";
+        let err = OpenAiDecoder::new(Cursor::new(page.as_bytes()))
+            .find_map(|frame| frame.err())
+            .expect("the page is surfaced, not read as an empty turn");
+        let msg = err.to_string();
+        assert!(matches!(err, ProviderError::Protocol(_)), "got {err:?}");
+        assert!(
+            msg.contains(crate::STATUS_LESS_GATEWAY_PAGE),
+            "the error must carry the shared marker: {msg}"
+        );
+        assert!(
+            msg.contains("502 Bad Gateway"),
+            "the canonical status line must survive into the error: {msg}"
         );
     }
 
