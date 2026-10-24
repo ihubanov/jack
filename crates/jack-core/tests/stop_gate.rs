@@ -176,6 +176,17 @@ fn agent(provider: SharedStub, judge: Arc<ScriptedJudge>, settings: Verification
         .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
 }
 
+/// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides them
+/// for a PASSING test, so a witness printed with `eprintln!` would never reach the CI trace (same
+/// discipline as `witness()` in `agent.rs` and `tests/tui_pty.rs`). `fd 2` belongs to the harness:
+/// we write to it, we never close it.
+fn witness(line: &str) {
+    use std::io::Write as _;
+    use std::os::unix::io::FromRawFd as _;
+    let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+    let _ = writeln!(fd2, "{line}");
+}
+
 fn observed(recorder: &Recorder) -> Vec<(String, String)> {
     recorder.verdicts.lock().unwrap().clone()
 }
@@ -258,6 +269,10 @@ async fn a_confirmed_block_gets_one_correction_turn_then_concludes() {
         ],
         "a block, its confirmation, then a passing re-check"
     );
+    witness(
+        "WITNESS #303-S3 block=confirmed correction_turns=1 retry_stream=false \
+         outcome=end-turn verified=true",
+    );
 }
 
 #[tokio::test]
@@ -295,6 +310,9 @@ async fn a_second_confident_failure_prevents_continuation() {
         Some(("A", "prevented")),
         "the observer records the prevention"
     );
+    witness(
+        "WITNESS #303-S3 block=confirmed twice=true outcome=stop-gate-prevented verified=false",
+    );
 }
 
 #[tokio::test]
@@ -327,6 +345,7 @@ async fn an_overturned_block_concludes_the_turn() {
             ("A".to_string(), "overturned".to_string()),
         ]
     );
+    witness("WITNESS #303-S3 block=overturned correction_turns=0 outcome=end-turn");
 }
 
 #[tokio::test]
@@ -366,6 +385,7 @@ async fn a_repeated_stated_but_not_done_does_not_re_block() {
             ("-".to_string(), "ok".to_string()),
         ]
     );
+    witness("WITNESS #303-S3 axis_c=repeated re_block=false outcome=end-turn");
 }
 
 #[tokio::test]
@@ -424,6 +444,7 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], "Read");
     assert_eq!(tools[0]["result"], "stale lock at line 4");
+    witness("WITNESS #303-S3 judge_request=user context_tools=1 outcome=end-turn");
 }
 
 #[tokio::test]
@@ -442,4 +463,5 @@ async fn a_gate_that_is_off_asks_no_judge() {
         asked.axis_efforts.lock().unwrap().is_empty(),
         "a gate that is off must not ask the judge"
     );
+    witness("WITNESS #303-S3 gate=off judge_calls=0 outcome=end-turn");
 }
