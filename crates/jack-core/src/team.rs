@@ -708,9 +708,9 @@ mod tests {
         );
         // The absence of the captured vendor token is covered by the CHARACTER/BYTE pin above
         // (the one occurrence is exactly the 2 chars 1,990 → 1,988) rather than by a negative
-        // literal: `ops/anthropic-trace-gate.sh` rule B refuses ANY emitted vendor name, and a
-        // literal written to assert its own absence is still an emitted name. The positive arm
-        // below names the declared substitution instead.
+        // literal: the emitted-vendor-name gate refuses ANY vendor name, and a literal written
+        // to assert its own absence is still an emitted name. The positive arm below names the
+        // declared substitution instead.
         assert!(
             def.description.contains("Local Jack session's socket"),
             "the declared substitution is missing"
