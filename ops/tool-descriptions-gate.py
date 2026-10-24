@@ -55,6 +55,10 @@ SUBSTITUTIONS: tuple[tuple[str, str], ...] = (
         "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
         "Co-Authored-By: <name> <version> <email>",
     ),
+    # `SendMessage` names the vendor's *session*, not its product (#307): the
+    # `Claude Code` pair below does not match this occurrence, and the whole word
+    # `Claude` is what `ops/anthropic-trace-gate.sh` reds on.
+    ("Local Claude session's socket", "Local Jack session's socket"),
     ("Claude Code", "Jack"),
 )
 
@@ -174,6 +178,47 @@ def check_generated(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[
     return failures
 
 
+def check_core_verbatim(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[str]:
+    """Check the `jack-core` descriptions that are the capture verbatim (everything but `Agent`).
+
+    `Agent.txt` is generated (see `check_generated`); every other `*.txt` under
+    `crates/jack-core/src/descriptions/` must equal the capture after the declared voice
+    substitutions, exactly as the `jack-tools` files do (#307). The embedded check below is the
+    arm that stops a stand-in coming back: a module that reverts to inline prose while leaving the
+    captured file on disk no longer `include_str!`s it, so the file would pass the byte compare
+    while no model reads it — a failure, not a silent pass.
+    """
+    observed = load_fixture(fixture_path)
+    failures: list[str] = []
+    shipped_files = sorted(p for p in desc_dir.glob("*.txt") if p.name != "Agent.txt")
+    if not shipped_files:
+        return [
+            f"no *.txt under {desc_dir} besides the generated Agent.txt — nothing was checked"
+        ]
+    embedded = embedded_descriptions(src_root)
+    for path in shipped_files:
+        name = path.stem
+        if name not in observed:
+            failures.append(f"{path}: no description for tool `{name}` in the capture")
+            continue
+        expected = apply_substitutions(observed[name])
+        shipped = path.read_text(encoding="utf-8")
+        if shipped != expected:
+            limit = min(len(shipped), len(expected))
+            offset = next(
+                (i for i in range(limit) if shipped[i] != expected[i]), limit
+            )
+            failures.append(
+                f"{path.name}: shipped {len(shipped)} B, capture"
+                f"{'+substitutions ' if expected != observed[name] else ' '}"
+                f"{len(expected)} B; first difference at char {offset}: "
+                f"{shipped[offset:offset + 40]!r} != {expected[offset:offset + 40]!r}"
+            )
+        if path.name not in embedded:
+            failures.append(f"{path.name}: no `include_str!` of it under {src_root}")
+    return failures
+
+
 def embedded_descriptions(root: Path) -> set[str]:
     """The `descriptions/*.txt` files some module under `root` actually `include_str!`s."""
     pattern = "descriptions/"
@@ -194,6 +239,7 @@ def self_test() -> int:
         "🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
         "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\n"
         "Claude Code reads images.\n"
+        "A Local Claude session's socket.\n"
     )
     clean = apply_substitutions(capture)
     results: list[tuple[str, bool, list[str]]] = []
@@ -239,7 +285,7 @@ def self_test() -> int:
         )
         case(
             "stale substitution pair fails",
-            3,
+            4,
             lambda entries, desc: (
                 write(desc, apply_substitutions("nothing to substitute")),
                 [{"name": "Demo", "description": "nothing to substitute"}],
@@ -297,6 +343,47 @@ def self_test() -> int:
             "Intro line.\n\nNo list here.\n",
         )
 
+    # The core verbatim arm (#307): `SendMessage` ships the capture. The controls prove a
+    # verbatim copy passes, a paraphrase fails, and a captured file nothing `include_str!`s
+    # fails — the last one is the stand-in-come-back arm.
+    core_capture = "Send a message to another agent.\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        desc = tmpdir / "descriptions"
+        desc.mkdir()
+        fixture = tmpdir / "tools.json"
+        fixture.write_text(
+            json.dumps([{"name": "SendMessage", "description": core_capture}]),
+            encoding="utf-8",
+        )
+
+        def case_core(label: str, expected_failures: int, shipped: str, embed: bool) -> None:
+            (desc / "SendMessage.txt").write_text(shipped, encoding="utf-8")
+            (tmpdir / "team.rs").write_text(
+                'const D: &str = include_str!("descriptions/SendMessage.txt");\n'
+                if embed
+                else 'const D: &str = "Send a message to another agent.";\n',
+                encoding="utf-8",
+            )
+            failures = check_core_verbatim(fixture, desc, tmpdir)
+            results.append((label, len(failures) == expected_failures, failures))
+
+        case_core(
+            "core verbatim copy passes", 0, apply_substitutions(core_capture), embed=True
+        )
+        case_core(
+            "core paraphrase fails",
+            1,
+            apply_substitutions(core_capture.replace("another agent", "a teammate")),
+            embed=True,
+        )
+        case_core(
+            "core description nothing embeds fails",
+            1,
+            apply_substitutions(core_capture),
+            embed=False,
+        )
+
     failed = False
     for label, ok, failures in results:
         print(f"  {'ok:  ' if ok else 'FAIL:'} {label}")
@@ -310,7 +397,8 @@ def self_test() -> int:
         + ": a verbatim copy passes; a re-wrap, a re-introduced vendor name, a stale"
         " substitution and an unbacked capture entry each fail; the generated Agent copy"
         " passes and a scaffold drift, a leftover per-machine list and a vanished list"
-        " block each fail."
+        " block each fail; the core verbatim copy passes and a paraphrase and a captured"
+        " file nothing embeds each fail."
     )
     return 1 if failed else 0
 
@@ -321,6 +409,7 @@ def main(argv: list[str]) -> int:
 
     failures = check(ROOT / FIXTURE, ROOT / DESCRIPTIONS)
     failures += check_generated(ROOT / FIXTURE, ROOT / CORE_DESCRIPTIONS, ROOT / CORE_SRC)
+    failures += check_core_verbatim(ROOT / FIXTURE, ROOT / CORE_DESCRIPTIONS, ROOT / CORE_SRC)
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}")
@@ -328,8 +417,9 @@ def main(argv: list[str]) -> int:
         return 1
     print(
         "TOOL-DESCRIPTIONS: PASS — every shipped description is the captured text"
-        " after the declared voice substitutions, and the generated Agent description is"
-        " the capture with the per-machine agent list replaced by the declared pointer."
+        " after the declared voice substitutions (including the `jack-core` verbatim"
+        " SendMessage description), and the generated Agent description is the capture with"
+        " the per-machine agent list replaced by the declared pointer."
     )
     return 0
 

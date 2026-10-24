@@ -730,8 +730,15 @@ def record_baseline(dir_path, steps, snaps, oracle, exited,
         with open(_raw_step_file(dir_path, label), "w") as f:
             f.write(raw)
         # Visible per step, so a missing sidecar is a line in the trace rather than an absent file
-        # someone has to go looking for.
-        print(f"[tui_parity_gate] step {label!r}: raw {len(raw)} B, normalised {len(norm)} B")
+        # someone has to go looking for. Both operands are `str`, so both counts are CHARACTERS,
+        # not bytes — the files are written text-mode and a U6 grid carries `●`/`⎿` at 3 bytes
+        # each. `norm` keeps its terminator on disk; the print drops it so the two numbers are
+        # the same kind of quantity (at 160x40 a healthy capture is 6439 by geometry).
+        norm_chars = len(norm.rstrip("\n"))
+        print(
+            f"[tui_parity_gate] step {label!r}: raw {len(raw)} chars, "
+            f"normalised {norm_chars} chars"
+        )
     manifest = {
         # True because the sidecars above were just written; a capture without files must never
         # carry this flag (a provenance lie the reader would trust).
