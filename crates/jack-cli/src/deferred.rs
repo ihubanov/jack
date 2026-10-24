@@ -150,9 +150,26 @@ impl Gate for JudgeGate {
             );
         }
         let context = serde_json::json!({ "request": ctx.request });
-        let verdicts =
-            self.transport
-                .judge(&context, &checks, Some(Effort::Low), GATE_TIMEOUT_MS)?;
+        // The live transport `block_on`s its own runtime, and this gate runs on the session's
+        // async turn path — calling it here panics with "Cannot start a runtime from within a
+        // runtime" (observed in dynmem-resident-budget). The documented contract is that the
+        // caller runs the judge OFF the async runtime, so hand it to a plain OS thread and await
+        // the answer; a panicking or failing judge leaves the channel closed, which is the same
+        // fail-open `None` as an unreachable one.
+        let transport = Arc::clone(&self.transport);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("jack-tool-gate".to_string())
+            .spawn(move || {
+                let _ = tx.send(transport.judge(
+                    &context,
+                    &checks,
+                    Some(Effort::Low),
+                    GATE_TIMEOUT_MS,
+                ));
+            })
+            .ok()?;
+        let verdicts = rx.await.ok()??;
         let mut answers = Vec::with_capacity(keys.len());
         for key in keys {
             // One missing or malformed answer is NO answer: the whole judgement fails open
