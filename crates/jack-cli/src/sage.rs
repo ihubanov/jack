@@ -1138,8 +1138,9 @@ mod tests {
     /// text → content, source → Decision), honours `k`, and **fails open**: `k == 0` and a
     /// node-less staging surface both yield an empty list, never an error or a hang.
     ///
-    /// Gated with the adapter: `test` builds without `live-transport`/`tui`, so the witness's
-    /// rows are `feature-live-transport` and `feature-tui`, not the default `test` job.
+    /// Gated with the adapter: `test` builds without `live-transport`/`tui`, so the witness runs
+    /// in `feature-live-transport` and `msrv-floor` sets 2/3. NOT `feature-tui`: its jack-cli
+    /// invocation is filtered to `--test tui_pty`, so bin unit tests never execute there.
     #[cfg(any(feature = "live-transport", feature = "tui"))]
     #[test]
     fn the_decisions_tier_maps_sage_records_and_fails_open() {
