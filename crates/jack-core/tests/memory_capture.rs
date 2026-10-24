@@ -100,10 +100,7 @@ async fn a_scripted_turn_writes_one_observation_with_domain_and_type() {
     );
     let handle = stub.clone();
     let sink = Arc::new(RecordingSink::default());
-    let agent = agent_with(
-        MemoryCapture::new(sink.clone(), "project.test"),
-        stub,
-    );
+    let agent = agent_with(MemoryCapture::new(sink.clone(), "project.test"), stub);
 
     let result = agent.run(vec![user(REQUEST)]).await.expect("turn");
 
@@ -192,16 +189,11 @@ async fn an_unreachable_bridge_never_blocks_the_turn_and_warns_once() {
             .with_script(text_turn("done anyway"))
             .with_script(text_turn("done again")),
     );
-    let agent = agent_with(
-        MemoryCapture::new(Arc::new(DownSink), "project.test"),
-        stub,
-    );
+    let agent = agent_with(MemoryCapture::new(Arc::new(DownSink), "project.test"), stub);
     let observer = Notices::default();
 
     for _ in 0..2 {
-        let result = agent
-            .run_with(vec![user(REQUEST)], Some(&observer))
-            .await;
+        let result = agent.run_with(vec![user(REQUEST)], Some(&observer)).await;
         assert!(result.is_ok(), "memory is fail-soft, never a turn failure");
         assert_eq!(result.unwrap().outcome, TurnOutcome::EndTurn);
     }

@@ -209,11 +209,7 @@ impl MemoryCapture {
     }
 
     /// Record the **session end** lifecycle observation (§13.4). Same fail-soft contract.
-    pub fn record_session_end(
-        &self,
-        reason: &str,
-        observer: Option<&dyn TurnObserver>,
-    ) -> bool {
+    pub fn record_session_end(&self, reason: &str, observer: Option<&dyn TurnObserver>) -> bool {
         let record = MemoryRecord {
             kind: MemoryKind::Observation,
             domain: self.domain.clone(),
@@ -231,9 +227,9 @@ fn outcome_label(outcome: &TurnOutcome, turns: u32) -> String {
     match outcome {
         TurnOutcome::EndTurn => "end-turn".to_string(),
         TurnOutcome::Aborted => "aborted".to_string(),
-        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) => {
-            outcome.failure_detail(turns).unwrap_or_else(|| format!("{outcome:?}"))
-        }
+        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) => outcome
+            .failure_detail(turns)
+            .unwrap_or_else(|| format!("{outcome:?}")),
     }
 }
 
@@ -326,7 +322,10 @@ mod tests {
         });
         let capture = armed_capture(sink.clone());
         let stored = capture.record_turn(
-            &[user("what changed in the gate?"), assistant("two rules moved")],
+            &[
+                user("what changed in the gate?"),
+                assistant("two rules moved"),
+            ],
             1,
             &TurnOutcome::EndTurn,
             1,
