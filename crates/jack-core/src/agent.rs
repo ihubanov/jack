@@ -1958,6 +1958,17 @@ impl Agent {
                 None => Vec::new(),
             };
             let recalled = jack_dynmem::recall_for_request_anchored(cue, &anchors, deps, opts);
+            // #201 (P2, note 16164): this recall just answered `cue`, so record it as the mid-turn
+            // key. On the first request of a turn there are no tool results yet, `mid_turn_cue`
+            // falls back to the very same cue, and `last_cue` is `None` after the turn-boundary
+            // reset — without this, the same subject is queried twice and the second answer is
+            // mostly filtered by `prefix_ids`. A tool-batch cue normalises differently and still
+            // triggers its own recall; below budget this branch is not reached, so the first
+            // request there keeps its `None` key and the decisions tier still fires.
+            {
+                let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
+                st.last_cue = Some(normalise_cue(cue));
+            }
             // #221: the active-thread tier injects the user's pinned objectives FIRST, ahead of
             // recall, so the attachment anchors the live ask. With no tier armed `merged` is exactly
             // the store recall; with one, pins and the done-ledger are prepended (strictly
@@ -6802,7 +6813,7 @@ mod tests {
             Some(Arc::new(ObjectiveJudge)),
         );
 
-        let mut history = s4_folded_history();
+        let history = s4_folded_history();
         let first = agent.request_messages(&history);
         let prefix = first[0].clone();
         assert!(s4_attachment_text(&prefix).contains("<recalled-memory>"));
@@ -6852,6 +6863,53 @@ mod tests {
             .find(|text| text.contains("<memory>"))
             .expect("a genuinely new pin must ride the memory block");
         assert!(block.contains("objective CHARLIE"));
+    }
+
+    /// #201 (P2, note 16164): above the budget, the first request of a turn has no tool results,
+    /// so the mid-turn cue falls back to the live cue the fold just used. The fold records that cue
+    /// as the mid-turn key, so the store is asked **once** — not twice with the second answer
+    /// mostly filtered by `prefix_ids`.
+    #[tokio::test]
+    async fn the_first_request_of_a_turn_queries_the_store_once() {
+        let calls = Arc::new(Mutex::new(0));
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-201-once".into()),
+                ..Default::default()
+            },
+        )
+        .with_dynmem(Box::new(NumberedRecall {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            calls: calls.clone(),
+            items: 1,
+        }))
+        .with_thread_tier(
+            jack_dynmem::ThreadState::new(true),
+            Some(Arc::new(ObjectiveJudge)),
+        );
+
+        let history = s4_folded_history();
+        let first = agent.request_messages(&history);
+        assert!(
+            s4_attachment_text(&first[0]).contains("<recalled-memory>"),
+            "an above-budget request folds, so the prefix carries the recall"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "the fold recall answers the cue; the mid-turn fallback must not ask the same cue again"
+        );
+
+        // Control: another request in the same turn reuses the prefix and asks nothing at all.
+        let second = agent.request_messages(&history);
+        assert_eq!(second[0], first[0], "the cached prefix is reused verbatim");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "a cached prefix with an unchanged cue must not re-query the store"
+        );
     }
 
     /// #201 trigger rule: recall is keyed on the **cue alone**. Two model calls on the SAME batch

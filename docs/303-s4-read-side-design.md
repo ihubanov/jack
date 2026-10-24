@@ -50,6 +50,14 @@ message is pushed, before `continue`).
 - trigger: the **normalised cue alone**. A pin write is deliberately not a trigger (the pin already
   rides `<memory>` on the next request), so two model calls on the same batch ask the store exactly
   once. The key is recorded on an empty answer too, so a miss is not re-asked.
+- `normalise_cue` is an **order-insensitive** word set (split on non-alphanumerics, words of ≥3
+  chars, lowercased, sorted, deduped), so "A blocks B" and "B blocks A" share a key and the second
+  subject will not re-recall. That is a deliberate normalisation, not a bug.
+- above the budget, a fold that runs a **fresh** recall records the cue as this key. The first
+  request of a turn has no tool results, so the mid-turn cue falls back to the live cue the fold
+  just used; without the recorded key the same subject would be queried twice and the second
+  answer mostly filtered by `prefix_ids`. Below the budget the fold returns before recall, so the
+  key stays unset and the first request's decisions-tier recall still fires.
 - cue: text from the last tool-result user message, last two results, trailing ≤800 chars (§13.5),
   minimum 8 chars.
 - recall: `recall_for_request_anchored(&cue, &[], self.recall,

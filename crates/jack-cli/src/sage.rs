@@ -650,6 +650,11 @@ pub(crate) fn status_word(status: RecallStatus) -> &'static str {
 /// in with `Agent::with_decision_tier`. **Fail-open and bounded:** a broken or withheld answer
 /// yields no items, never an error, and the blocking wire call runs under a short wall clock so an
 /// unreachable node can never stall a turn.
+///
+/// Only the live turn (`live-transport`) and the interactive loop (`tui`) construct it, and those
+/// modules are feature-gated — an un-gated adapter is dead code (a `-D warnings` error) in the
+/// default build. Gated with its call sites, not `expect`-suspended.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
 pub(crate) struct SageDecisionRecall {
     surface: SageSurface,
 }
@@ -657,8 +662,10 @@ pub(crate) struct SageDecisionRecall {
 /// Bound on the decisions-tier call. The wire client's own socket timeouts are tens of seconds
 /// (60 s read/write); the read side must not inherit them — a mid-turn request must never block on
 /// a dead node. A healthy local node answers in milliseconds.
+#[cfg(any(feature = "live-transport", feature = "tui"))]
 const DECISION_RECALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 
+#[cfg(any(feature = "live-transport", feature = "tui"))]
 impl SageDecisionRecall {
     /// Wrap a session surface as the decisions tier.
     pub(crate) fn new(surface: SageSurface) -> Self {
@@ -666,6 +673,7 @@ impl SageDecisionRecall {
     }
 }
 
+#[cfg(any(feature = "live-transport", feature = "tui"))]
 impl jack_dynmem::RecallDeps for SageDecisionRecall {
     fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
         None
@@ -1129,6 +1137,10 @@ mod tests {
     /// #201: the decisions tier maps SAGE `MemoryRecord`s onto `RecalledItem`s (id → memory_id,
     /// text → content, source → Decision), honours `k`, and **fails open**: `k == 0` and a
     /// node-less staging surface both yield an empty list, never an error or a hang.
+    ///
+    /// Gated with the adapter: `test` builds without `live-transport`/`tui`, so the witness's
+    /// rows are `feature-live-transport` and `feature-tui`, not the default `test` job.
+    #[cfg(any(feature = "live-transport", feature = "tui"))]
     #[test]
     fn the_decisions_tier_maps_sage_records_and_fails_open() {
         let surface = SageSurface::new(Some(json!({
