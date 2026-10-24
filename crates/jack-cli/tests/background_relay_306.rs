@@ -9,8 +9,12 @@
 //!   relay instruction (the instruction is appended as a meta message, and the fold merges the
 //!   report into it — so the two travel together).
 //! - R5, the opt-in bound: `JACK_BACKGROUND_WAIT_SECS` is the ONLY way a headless run may drop a
-//!   report, and when it fires the run must end non-zero saying the report was not relayed. Unset
-//!   means unbounded, which the stream-json test exercises implicitly (it never sets the knob).
+//!   report, and when it fires the run must exit 1 with
+//!   `error: background work was still running after N s; its report was not relayed`.
+//!   The fail-path test drives a child that NEVER reports (its gateway request is held open), so
+//!   the deadline is the only thing that can end the run — a late-but-successful child would let
+//!   an ordinary completion stand in for the bound firing. Unset means unbounded, which the
+//!   stream-json relay test exercises implicitly (it never sets the knob).
 //!
 //! The discriminating evidence is at the gateway, not in the transcript: a run must make a THIRD
 //! lead request after the dispatch turn, and that request's body must carry the child's report.
@@ -108,10 +112,12 @@ fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
 
 /// Serve the scripted gateway on loopback. `child_delay` is how long the child's reply takes —
 /// long enough that the dispatch turn is certainly over, so a relay can only come from the
-/// run-end wait. Returns (base URL, lead request bodies in order).
+/// run-end wait. `None` means the child NEVER reports: its request is held open for the life of
+/// the test, so the only way the run can end is the opt-in wait bound firing.
+/// Returns (base URL, lead request bodies in order).
 fn serve_gateway(
     child_model: &'static str,
-    child_delay: Duration,
+    child_delay: Option<Duration>,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
@@ -135,8 +141,18 @@ fn serve_gateway(
                     .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
                     .unwrap_or_default();
                 let body_sse = if model == child_model {
-                    std::thread::sleep(child_delay);
-                    text_turn(CHILD_REPORT)
+                    match child_delay {
+                        Some(delay) => {
+                            std::thread::sleep(delay);
+                            text_turn(CHILD_REPORT)
+                        }
+                        // A child that NEVER reports. Holding `sock` open (this thread sleeps) is
+                        // the point: the request stays in flight, so the run cannot end by being
+                        // told the child finished — only the opt-in bound can end it.
+                        None => loop {
+                            std::thread::sleep(Duration::from_secs(60));
+                        },
+                    }
                 } else {
                     let index = {
                         let mut rows = log.lock().unwrap();
@@ -196,7 +212,7 @@ fn held_frame() -> Vec<u8> {
 #[test]
 fn single_turn_run_waits_for_the_background_child_and_relays_its_report() {
     let child_model = "stub-child-306";
-    let (base_url, leads) = serve_gateway(child_model, Duration::from_millis(2000));
+    let (base_url, leads) = serve_gateway(child_model, Some(Duration::from_millis(2000)));
     let home = scratch_home("single");
 
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -257,7 +273,7 @@ fn single_turn_run_waits_for_the_background_child_and_relays_its_report() {
 #[test]
 fn held_stream_json_run_relays_a_report_between_turns() {
     let child_model = "stub-child-306";
-    let (base_url, leads) = serve_gateway(child_model, Duration::from_millis(2000));
+    let (base_url, leads) = serve_gateway(child_model, Some(Duration::from_millis(2000)));
     let home = scratch_home("held");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -336,8 +352,10 @@ fn held_stream_json_run_relays_a_report_between_turns() {
 #[test]
 fn an_opted_in_wait_bound_that_fires_exits_non_zero_and_says_the_report_was_not_relayed() {
     let child_model = "stub-child-306";
-    // The child needs longer than the bound, so the bound is what ends the wait.
-    let (base_url, leads) = serve_gateway(child_model, Duration::from_millis(5000));
+    // The child NEVER reports: its request is held open, so the opt-in bound is the only thing
+    // that can end the run. A child that merely finishes late would let an unrelated completion
+    // stand in for the deadline and prove nothing about the bound firing.
+    let (base_url, leads) = serve_gateway(child_model, None);
     let home = scratch_home("bound");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
@@ -373,15 +391,20 @@ fn an_opted_in_wait_bound_that_fires_exits_non_zero_and_says_the_report_was_not_
     let out = child.wait_with_output().expect("wait for bounded jack");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    // R5: dropping a report can only be an opt-in, and it must never read as success.
-    assert!(
-        !out.status.success(),
-        "the run exited 0 after dropping the report; exiting 0 claims delivery (#306 R5). \
+    // R5: dropping a report can only be an opt-in, and it must never read as success. The contract
+    // a driver keys on is the EXIT CODE and the REASON STRING, so assert both literally rather
+    // than "non-zero" plus a substring — a run that failed for some other reason must not pass.
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the bounded run must exit 1 after dropping the report (#306 R5). \
          stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
-        stderr.contains("its report was not relayed"),
-        "the run did not say the report was not relayed (#306 R5). stderr: {stderr}"
+        stderr.contains(
+            "error: background work was still running after 1 s; its report was not relayed"
+        ),
+        "the run did not print the bound's contract line (#306 R5). stderr: {stderr}"
     );
     // The bound fired before the child could report, so no relay turn was attempted.
     let rows = leads.lock().unwrap().clone();
