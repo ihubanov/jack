@@ -252,6 +252,10 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     };
 
     let mut messages = history;
+    // #304: the `Agent` description is a static pointer; the per-machine agent-type list arrives
+    // here, once per session, as a meta `<system-reminder>` turn — so the tool schemas stay
+    // cache-stable and a different agent set changes only this reminder.
+    jack_core::ensure_agent_types_reminder(&mut messages);
     messages.push(Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
@@ -474,6 +478,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         },
         None => Vec::new(),
     };
+
+    // #304: same session-start reminder as `-p` — a held session answers several turns, so it is
+    // pushed once here, not per turn. A resumed transcript that already carries it is left alone.
+    jack_core::ensure_agent_types_reminder(&mut messages);
 
     let permission = permission_mode.unwrap_or("default").to_string();
     let stdin = std::io::stdin();

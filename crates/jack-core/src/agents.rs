@@ -53,35 +53,40 @@ its tool output out of your context — so you can keep chatting with the user w
 it when research or multi-step implementation work would otherwise fill your context with raw output you
 won't need again. **If you ARE the fork** — execute directly; do not re-delegate."##;
 
-/// The `Agent` tool's model-facing description.
+/// The `Agent` tool's model-facing description — the **observed reference scaffold**, verbatim
+/// (#304).
 ///
-/// **§10 of `docs/HARNESS_AGENT_PROMPTS.md` is reproduced here, verbatim** (the #230 supervisor ruling,
-/// 2026-10-18): the two fenced blocks the document carries — classic delegation and fork mode — appear
-/// above as [`SPEC_AGENT_DELEGATION`] and [`SPEC_AGENT_FORK`] and are composed into this string
-/// unchanged. The document says the remaining part of the tool description ("guidance on *writing the
-/// prompt* for a sub-agent … worked examples of good vs. poor delegation") is **not reproduced in full**
-/// (§10, final paragraph); that gap is filled by Jack's own text (the first and last paragraphs below),
-/// which is Jack's existing wording — **not invented here**, and marked as covering the gap.
+/// It is the captured reference description (`conformance/fixtures/tools/tools.json`, `Agent`)
+/// with exactly one generated region replaced: the capture's
+/// `Available agent types and the tools they have access to:` block (the capture machine's
+/// installed agents) is removed and [`AGENT_TYPES_POINTER`] takes its place. Everything else —
+/// the "when NOT to use" rules, the foreground/background guidance, the parallel-launch rules and
+/// the whole `## Writing the prompt` section — is the observation byte for byte.
+///
+/// **The list is not inline.** The reference moves it to a session-start `<system-reminder>`
+/// because a per-machine list inside the tool schema busts the prompt cache whenever the agent
+/// set changes; Jack does the same, generated from [`SUBAGENT_TYPES`] by
+/// [`agent_types_section`] and injected by [`ensure_agent_types_reminder`].
+///
+/// **Declared divergences from the capture** (see
+/// `docs/provenance/tools/304-verbatim-descriptions.md`): the type list → [`AGENT_TYPES_POINTER`];
+/// the §10 fork-mode fence ([`SPEC_AGENT_FORK`]) is **not** included because Jack has no fork
+/// mode (an omitted `subagent_type` selects `general-purpose`); the earlier Jack-authored
+/// gap-filling prose is dropped because the observed `## Writing the prompt` section covers the
+/// same ground.
 ///
 /// The `input_schema` below mirrors the observed reference schema; the schema *prose* is a concise
-/// stand-in. (Provenance: structure `observed`, the two reproduced fences `operator-specified`, the
-/// gap-filling prose `operator-specified`.)
-pub const AGENT_TOOL_DESCRIPTION: &str = r##"Launch a sub-agent to carry out a complex, multi-step task on its own, and get its report back.
+/// stand-in.
+pub const AGENT_TOOL_DESCRIPTION: &str = include_str!("descriptions/Agent.txt");
 
-Use the Agent tool with specialized agents when the task at hand matches the agent's description.
-Subagents are valuable for parallelizing independent queries or for protecting the main context window
-from excessive results, but they should not be used excessively when not needed. Importantly, avoid
-duplicating work that subagents are already doing - if you delegate research to a subagent, do not also
-perform the same searches yourself.
+/// The static pointer that replaces the captured per-machine agent-type list inside the `Agent`
+/// tool description. The list itself is delivered once per session as a system reminder
+/// ([`agent_types_section`]).
+pub const AGENT_TYPES_POINTER: &str =
+    "Available agent types are listed in <system-reminder> messages in the conversation.";
 
-Calling the Agent tool without a subagent_type creates a fork, which runs in the background and keeps
-its tool output out of your context — so you can keep chatting with the user while it works. Reach for
-it when research or multi-step implementation work would otherwise fill your context with raw output you
-won't need again. **If you ARE the fork** — execute directly; do not re-delegate.
-
-Write the task for a colleague who cannot see this conversation: give the goal, the constraints, and
-exactly what you want back. Name the files, paths, or symbols you already know. The sub-agent starts
-with no history but your prompt."##;
+/// The header line of the session-start agent-type reminder.
+pub const AGENT_TYPES_REMINDER_HEADER: &str = "Available agent types for the Agent tool:";
 
 /// The `Agent` tool definition as advertised to the model.
 ///
@@ -237,6 +242,108 @@ pub fn tool_allowlist(subagent_type: Option<&str>) -> ToolAllowlist {
             "NotebookEdit".into(),
         ]),
         Some(_) => ToolAllowlist::All,
+    }
+}
+
+/// Render a [`ToolAllowlist`] the way the observed `Agent` description does (#304):
+/// `*` for everything, a comma-joined list for an allow-list, `All tools except A, B` for a
+/// deny-list, and `None` for an empty allow-list.
+#[must_use]
+pub fn render_tool_allowlist(allow: &ToolAllowlist) -> String {
+    match allow {
+        ToolAllowlist::All => "*".to_string(),
+        ToolAllowlist::AllExcept(names) => format!("All tools except {}", names.join(", ")),
+        ToolAllowlist::Only(names) if names.is_empty() => "None".to_string(),
+        ToolAllowlist::Only(names) => names.join(", "),
+    }
+}
+
+/// One reminder entry, in the observed format:
+/// `- {agentType}: {whenToUse} (Tools: {tools})`.
+#[must_use]
+pub fn agent_type_line(agent_type: &str, when_to_use: &str, allow: &ToolAllowlist) -> String {
+    format!(
+        "- {agent_type}: {when_to_use} (Tools: {})",
+        render_tool_allowlist(allow)
+    )
+}
+
+/// The session-start agent-type reminder for `types`, generated from Jack's own registry.
+///
+/// The header is [`AGENT_TYPES_REMINDER_HEADER`]; each entry is
+/// [`agent_type_line`] built from [`subagent_definition`]'s `when_to_use` and
+/// [`tool_allowlist`]. Every type is Jack's own — nothing here is copied from another
+/// installation's agent set.
+#[must_use]
+pub fn agent_types_section_for(types: &[&str]) -> String {
+    let mut out = String::from(AGENT_TYPES_REMINDER_HEADER);
+    for &agent_type in types {
+        let definition = subagent_definition(Some(agent_type));
+        out.push('\n');
+        out.push_str(&agent_type_line(
+            agent_type,
+            definition.when_to_use,
+            &tool_allowlist(Some(agent_type)),
+        ));
+    }
+    out
+}
+
+/// The agent-type reminder for every type Jack can spawn ([`SUBAGENT_TYPES`]).
+#[must_use]
+pub fn agent_types_section() -> String {
+    agent_types_section_for(SUBAGENT_TYPES)
+}
+
+/// The agent-type reminder's exact text — the `<system-reminder>` block a session sends.
+///
+/// `--dump-agents` prints these bytes too, so the dumped text and the sent text are the same by
+/// construction (the #216 property: a surface report cannot disagree with the surface).
+#[must_use]
+pub fn agent_types_reminder_text() -> String {
+    format!(
+        "<system-reminder>\n{}\n</system-reminder>",
+        agent_types_section()
+    )
+}
+
+/// Build the session-start reminder message: one meta user turn carrying the agent-type list
+/// inside a `<system-reminder>` block ([`agent_types_reminder_text`]).
+///
+/// Meta means the dynmem fold does not read it as the user's ask (neither a recall cue nor an
+/// objective pin), exactly like the other harness-authored turns.
+#[must_use]
+pub fn agent_types_reminder_message() -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: agent_types_reminder_text(),
+        }],
+        is_meta: true,
+    }
+}
+
+/// Whether `message` already carries the agent-type reminder.
+///
+/// Used at session start so a resumed transcript that already holds the reminder does not get a
+/// second copy (and a transcript written before #304 still gets one).
+#[must_use]
+pub fn is_agent_types_reminder(message: &Message) -> bool {
+    message.is_meta
+        && message.content.iter().any(|block| match block {
+            ContentBlock::Text { text } => text.contains(AGENT_TYPES_REMINDER_HEADER),
+            _ => false,
+        })
+}
+
+/// Push the agent-type reminder onto `history` unless it is already there.
+///
+/// Called once at session start by each driver (`-p`, held `stream-json`, interactive). The
+/// reminder is built once and kept stable for the whole session — the tool schemas never change,
+/// so a different agent set changes only this reminder.
+pub fn ensure_agent_types_reminder(history: &mut Vec<Message>) {
+    if !history.iter().any(is_agent_types_reminder) {
+        history.push(agent_types_reminder_message());
     }
 }
 
@@ -2194,23 +2301,111 @@ mod tests {
     }
 
     #[test]
-    fn agent_tool_description_carries_the_spec_delegation_fences() {
-        // §10 (2026-10-18 supervisor ruling): every part the document reproduces is in, verbatim —
-        // the two fenced blocks (classic delegation, fork mode). These fences carry no stand-in, so
-        // the assembly-time voice rename leaves them untouched.
+    fn the_agent_description_is_the_observed_scaffold_with_the_list_moved_out() {
+        // #304: the captured reference scaffold, with exactly one generated region replaced —
+        // the per-machine agent-type list becomes a static pointer. Everything a model needs to
+        // know *when* and *how* to delegate is here, in the observation's own words.
         let d = AGENT_TOOL_DESCRIPTION;
         assert!(
-            d.contains(SPEC_AGENT_DELEGATION),
-            "the classic-delegation fence is missing from the Agent tool description"
+            d.starts_with("Launch a new agent to handle complex, multi-step tasks autonomously."),
+            "the observed opening line is missing:\n{}",
+            &d[..80.min(d.len())]
         );
         assert!(
-            d.contains(SPEC_AGENT_FORK),
-            "the fork-mode fence is missing from the Agent tool description"
+            d.contains(AGENT_TYPES_POINTER),
+            "the description must point at the system-reminder list"
         );
-        // The part the document does NOT reproduce ("guidance on writing the prompt") is filled with
-        // Jack's own existing wording, not invented — marked as the gap in the const's doc comment.
-        assert!(d.contains("exactly what you want back"));
-        assert!(d.contains("The sub-agent starts"));
+        assert!(
+            !d.contains("Available agent types and the tools they have access to:"),
+            "the per-machine agent list must not be inline in the tool schema"
+        );
+        // Declared divergence: Jack has no fork mode (an omitted `subagent_type` selects
+        // `general-purpose`), so advertising the fork fence would describe behaviour Jack does
+        // not have. Provenance: docs/provenance/tools/304-verbatim-descriptions.md.
+        assert!(
+            !d.contains(SPEC_AGENT_FORK),
+            "the fork-mode fence describes behaviour Jack does not have"
+        );
+        // The observation's own working-method guidance survives — the measured #304 defect was
+        // the model using Bash for everything and never delegating.
+        for phrase in [
+            "When NOT to use the Agent tool",
+            "## Writing the prompt",
+            "**Never delegate understanding.**",
+            "Foreground vs background",
+        ] {
+            assert!(d.contains(phrase), "missing observed guidance: {phrase}");
+        }
+    }
+
+    #[test]
+    fn the_agent_types_reminder_lists_every_type_in_the_observed_format() {
+        let section = agent_types_section();
+        let lines: Vec<&str> = section.lines().collect();
+        assert_eq!(lines[0], AGENT_TYPES_REMINDER_HEADER);
+        assert_eq!(lines.len(), SUBAGENT_TYPES.len() + 1);
+
+        for (line, &agent_type) in lines[1..].iter().zip(SUBAGENT_TYPES) {
+            let definition = subagent_definition(Some(agent_type));
+            assert_eq!(
+                *line,
+                agent_type_line(
+                    agent_type,
+                    definition.when_to_use,
+                    &tool_allowlist(Some(agent_type))
+                )
+                .as_str(),
+                "entry for `{agent_type}` is not the observed `- type: whenToUse (Tools: tools)`"
+            );
+        }
+        // The rendered tool spelling matches the observation's three forms.
+        assert!(section.contains("- general-purpose: "));
+        assert!(section.contains(" (Tools: *)"));
+        assert!(section
+            .contains(" (Tools: All tools except Agent, ExitPlanMode, Edit, Write, NotebookEdit)"));
+        assert!(section.contains("- statusline-setup:"));
+        assert!(section.contains(" (Tools: Read, Edit)"));
+    }
+
+    #[test]
+    fn a_different_agent_set_changes_only_the_reminder_not_the_tool_schema() {
+        // The acceptance property from #304: the tool schema is one static string per session;
+        // the agent set lives in the reminder. Two different sets therefore differ in the
+        // reminder and nowhere in the `Agent` definition.
+        let one = agent_types_section_for(&["general-purpose"]);
+        let all = agent_types_section_for(SUBAGENT_TYPES);
+        assert_ne!(one, all);
+        assert_eq!(agent_tool_definition().description, AGENT_TOOL_DESCRIPTION);
+        // No agent-set data reaches either half of the tool schema.
+        assert!(!AGENT_TOOL_DESCRIPTION.contains("- general-purpose:"));
+        assert!(!agent_tool_definition()
+            .input_schema
+            .to_string()
+            .contains("statusline-setup"));
+        assert_eq!(one.lines().count(), 2);
+        assert_eq!(all.lines().count(), SUBAGENT_TYPES.len() + 1);
+    }
+
+    #[test]
+    fn the_reminder_is_a_meta_system_reminder_pushed_once() {
+        let message = agent_types_reminder_message();
+        assert_eq!(message.role, Role::User);
+        assert!(
+            message.is_meta,
+            "harness context must not look like the user's ask"
+        );
+        assert!(is_agent_types_reminder(&message));
+        let text = match &message.content[0] {
+            ContentBlock::Text { text } => text,
+            other => panic!("reminder must be a text block, got {other:?}"),
+        };
+        assert!(text.starts_with("<system-reminder>\n"));
+        assert!(text.ends_with("\n</system-reminder>"));
+
+        // Session start is idempotent: a resumed transcript keeps its single copy.
+        let mut history = vec![message];
+        ensure_agent_types_reminder(&mut history);
+        assert_eq!(history.len(), 1);
     }
 
     /// Both §10 fences are the document's own text, byte-for-byte, so an edit to the Rust string (or

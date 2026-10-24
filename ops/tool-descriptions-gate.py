@@ -30,6 +30,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = Path("conformance/fixtures/tools/tools.json")
 DESCRIPTIONS = Path("crates/jack-tools/src/descriptions")
+# `Agent` lives in jack-core, not jack-tools, and is a *generated* description: the capture's
+# per-machine agent-type list is replaced by a static pointer, and the list itself travels in a
+# session-start system reminder (#304). The transform below is the declared divergence; everything
+# else must still match the capture byte for byte.
+CORE_DESCRIPTIONS = Path("crates/jack-core/src/descriptions")
+CORE_SRC = Path("crates/jack-core/src")
+AGENT_LIST_HEADER = "Available agent types and the tools they have access to:\n"
+AGENT_LIST_END = "\n\nWhen using the Agent tool"
+AGENT_POINTER = (
+    "Available agent types are listed in <system-reminder> messages in the conversation."
+)
 
 # The declared divergence. The publish voice gate forbids vendor names anywhere in
 # the export and does not allowlist prose, and the capture's examples name the
@@ -114,6 +125,55 @@ def check(fixture_path: Path, desc_dir: Path) -> list[str]:
     return failures
 
 
+def generated_expected(observed: str) -> str:
+    """The capture with the per-machine agent-type list replaced by the static pointer.
+
+    This is the ONE declared structural divergence for `Agent` (#304): the reference builds the
+    list per session and moves it to a system reminder, so the captured bytes necessarily contain
+    the capture machine's agents. A capture with no list block is a STALE transform — fail, never
+    silently skip.
+    """
+    start = observed.find(AGENT_LIST_HEADER)
+    if start < 0:
+        raise ValueError(
+            f"capture has no {AGENT_LIST_HEADER!r} — the generated transform is stale"
+        )
+    end = observed.find(AGENT_LIST_END, start)
+    if end < 0:
+        raise ValueError(
+            f"capture has no {AGENT_LIST_END!r} after the agent list — the transform is stale"
+        )
+    return observed[:start] + AGENT_POINTER + observed[end:]
+
+
+def check_generated(fixture_path: Path, desc_dir: Path, src_root: Path) -> list[str]:
+    """Check the descriptions built from a capture plus a declared transform (`Agent`)."""
+    observed = load_fixture(fixture_path)
+    if "Agent" not in observed:
+        return [f"{fixture_path}: no `Agent` description in the capture"]
+    try:
+        expected = apply_substitutions(generated_expected(observed["Agent"]))
+    except ValueError as exc:
+        return [f"Agent: {exc}"]
+
+    path = desc_dir / "Agent.txt"
+    if not path.exists():
+        return [f"{path}: missing — the observed Agent scaffold is not shipped"]
+    shipped = path.read_text(encoding="utf-8")
+    failures: list[str] = []
+    if shipped != expected:
+        limit = min(len(shipped), len(expected))
+        offset = next((i for i in range(limit) if shipped[i] != expected[i]), limit)
+        failures.append(
+            f"{path.name}: shipped {len(shipped)} B, capture+pointer {len(expected)} B; "
+            f"first difference at char {offset}: "
+            f"{shipped[offset:offset + 40]!r} != {expected[offset:offset + 40]!r}"
+        )
+    if path.name not in embedded_descriptions(src_root):
+        failures.append(f"{path.name}: no `include_str!` of it under {src_root}")
+    return failures
+
+
 def embedded_descriptions(root: Path) -> set[str]:
     """The `descriptions/*.txt` files some module under `root` actually `include_str!`s."""
     pattern = "descriptions/"
@@ -191,6 +251,52 @@ def self_test() -> int:
             lambda entries, desc: ([], entries)[1],
         )
 
+    # The generated-description arm: removing the per-machine agent list is a DECLARED transform,
+    # so the controls must prove both halves — a transformed copy passes, and a leftover list, a
+    # drifted scaffold or a capture whose list block vanished each go red.
+    agent_capture = (
+        "Intro line.\n\n"
+        "Available agent types and the tools they have access to:\n"
+        "- demo: a demo agent (Tools: *)\n"
+        "\n"
+        "When using the Agent tool, pick a subagent_type.\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        desc = tmpdir / "descriptions"
+        desc.mkdir()
+        (tmpdir / "demo.rs").write_text(
+            'const D: &str = include_str!("descriptions/Agent.txt");\n',
+            encoding="utf-8",
+        )
+        fixture = tmpdir / "tools.json"
+
+        def case_agent(label: str, expected_failures: int, shipped: str, capture: str) -> None:
+            fixture.write_text(
+                json.dumps([{"name": "Agent", "description": capture}]), encoding="utf-8"
+            )
+            (desc / "Agent.txt").write_text(shipped, encoding="utf-8")
+            failures = check_generated(fixture, desc, tmpdir)
+            results.append((label, len(failures) == expected_failures, failures))
+
+        clean = generated_expected(agent_capture)
+        case_agent("generated scaffold copy passes", 0, clean, agent_capture)
+        case_agent(
+            "generated scaffold drift fails",
+            1,
+            clean.replace("Intro line.", "Intro lines."),
+            agent_capture,
+        )
+        case_agent(
+            "per-machine list left inline fails", 1, agent_capture, agent_capture
+        )
+        case_agent(
+            "capture with no list block fails",
+            1,
+            clean,
+            "Intro line.\n\nNo list here.\n",
+        )
+
     failed = False
     for label, ok, failures in results:
         print(f"  {'ok:  ' if ok else 'FAIL:'} {label}")
@@ -202,7 +308,9 @@ def self_test() -> int:
         "SELF-TEST "
         + ("FAIL" if failed else "PASS")
         + ": a verbatim copy passes; a re-wrap, a re-introduced vendor name, a stale"
-        " substitution and an unbacked capture entry each fail."
+        " substitution and an unbacked capture entry each fail; the generated Agent copy"
+        " passes and a scaffold drift, a leftover per-machine list and a vanished list"
+        " block each fail."
     )
     return 1 if failed else 0
 
@@ -212,6 +320,7 @@ def main(argv: list[str]) -> int:
         return self_test()
 
     failures = check(ROOT / FIXTURE, ROOT / DESCRIPTIONS)
+    failures += check_generated(ROOT / FIXTURE, ROOT / CORE_DESCRIPTIONS, ROOT / CORE_SRC)
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}")
@@ -219,7 +328,8 @@ def main(argv: list[str]) -> int:
         return 1
     print(
         "TOOL-DESCRIPTIONS: PASS — every shipped description is the captured text"
-        " after the declared voice substitutions and nothing else."
+        " after the declared voice substitutions, and the generated Agent description is"
+        " the capture with the per-machine agent list replaced by the declared pointer."
     )
     return 0
 

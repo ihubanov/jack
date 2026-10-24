@@ -791,6 +791,9 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
 /// prompt — or the fallback when a type supplies none. This is the surface that shows a sub-agent
 /// is sent its own prompt and not the lead's; it is what the acceptance runs against the binary,
 /// rather than a test asserting the string merely exists.
+///
+/// Since #304 the text form leads with the session-start agent-type reminder (the exact
+/// `<system-reminder>` bytes a session sends, from the same builder), then the per-type lines.
 pub fn dump_agents(json_out: bool) -> ExitCode {
     let defs: Vec<Value> = jack_core::SUBAGENT_TYPES
         .iter()
@@ -813,6 +816,10 @@ pub fn dump_agents(json_out: bool) -> ExitCode {
     if json_out {
         println!("{}", Value::Array(defs));
     } else {
+        // #304: the exact reminder text a session sends at start, printed from the same builder —
+        // the dumped bytes and the sent bytes are the same by construction.
+        println!("{}", jack_core::agent_types_reminder_text());
+        println!();
         for def in &defs {
             println!(
                 "{} (own prompt: {})",
