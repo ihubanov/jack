@@ -735,6 +735,10 @@ pub struct Agent {
     /// §13 (#303 S2): the harness-side memory write path. `None` keeps the turn path
     /// byte-identical — no nudge in the system prompt, no writes at turn end.
     memory: Option<MemoryCapture>,
+    /// #303 S2b: the active-turn shadow's phase gate, shared with the thread state. Held here so
+    /// the turn boundary opens/closes the phase **without the state lock** — the fire-and-forget
+    /// tier thread may hold that lock across a judge call, and the reply must not wait for it.
+    shadow_phase: Option<jack_dynmem::ShadowPhase>,
 }
 
 impl Agent {
@@ -761,6 +765,7 @@ impl Agent {
             dispatch_judge: None,
             tasks: TaskRegistry::shared(),
             memory: None,
+            shadow_phase: None,
         }
     }
 
@@ -909,11 +914,20 @@ impl Agent {
         if sid.is_empty() || !jack_dynmem::thread_enabled() {
             return self;
         }
-        let done_log = jack_dynmem::DoneLog::new(config_home.as_ref().join("dynmem"), sid);
+        let store = config_home.as_ref().join("dynmem");
+        let done_log = jack_dynmem::DoneLog::new(&store, sid);
         let mut state = jack_dynmem::ThreadState::new(true).with_done_log(done_log);
         // Cold start: restore the newest finished objectives for this session before any new turn
         // is judged (the done ledger, slice 6).
         state.restore_done(sink_path.as_deref());
+        // #303 S2b: the `session_start` capture point. Armed on the same store as the done ledger;
+        // the record is written here, before the first model request, and a shadow whose session or
+        // phase does not match this one is discarded first (`begin_shadow`). The phase gate is
+        // cloned onto the agent so the turn boundary can open/close it without taking the state
+        // lock.
+        state = state.with_shadow_log(jack_dynmem::ShadowLog::new(&store, sid));
+        state.begin_shadow();
+        let shadow_phase = state.shadow_phase();
         // #272: carry the session's own model. The judge override (`JACK_JUDGE_MODEL`) wins; when
         // it names nothing the library child's managed file names this value — the record's
         // decision ("model from the session's own config"), and what a model-less file measurably
@@ -924,6 +938,7 @@ impl Agent {
             Some(self.config.model.as_str()),
         );
         let mut agent = self.with_thread_tier(state, Some(Arc::new(judge)));
+        agent.shadow_phase = shadow_phase;
         // #225 part 2: arm the sufficiency judge only when it has somewhere to write. Both share
         // the session's model (`JACK_JUDGE_MODEL` still wins) so the measurement reads what the
         // session would have read.
@@ -1071,11 +1086,22 @@ impl Agent {
         // reads — it is where this turn's appended messages begin.
         let spawned_before = self.tasks.len();
         let history_len = messages.len();
+        // #303 S2b: this run is one turn's phase. Open the shadow gate before the turn's first
+        // request; the tier's fire-and-forget writer performs the `per_turn` capture under it.
+        if let Some(phase) = &self.shadow_phase {
+            phase.open();
+        }
         let result = self.run_with_inner(messages, observer).await;
         if let Err(err) = &result {
             // #292: a terminal turn failure is logged in full, in the SAME spelling the status row
             // and the transcript carry ([`provider_failure_detail`]) — one formatter, not two.
             jack_provider::debug::log(&provider_failure_detail(err));
+        }
+        // #303 S2b: the phase ends with this run. Close the gate and remove the shadow **before**
+        // any boundary record is written (the spec's order); the close is final, so a late
+        // fire-and-forget writer is refused rather than resurrecting a completed phase.
+        if let Some(phase) = &self.shadow_phase {
+            phase.close();
         }
         // §13 (#303 S2): a **verified** turn is recorded here — once per `run_with`, so no path
         // can double-record. The verified bit (§13.8 `:530`) is the same signal that ends a turn
@@ -1752,6 +1778,9 @@ impl Agent {
                 let mut st = state.lock().expect("thread tier poisoned");
                 let _ = st.observe_turn(&turn_id, &text, judge.as_ref());
                 jack_dynmem::log_pins(sink.as_deref(), &session, "main", st.pins());
+                // #303 S2b: the `per_turn` capture point — the pin this turn just judged, written
+                // best-effort from this already-off-turn-path thread. A closed phase refuses it.
+                st.write_shadow(jack_dynmem::CapturePoint::PerTurn);
             });
     }
 

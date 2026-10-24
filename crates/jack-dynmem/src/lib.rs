@@ -50,6 +50,9 @@
 
 #![deny(missing_docs)]
 
+/// #303 S2b — the **active-turn shadow**: the harness-side writer's mid-turn record, replaced
+/// atomically per phase and discarded at the turn boundary.
+pub mod active;
 pub mod debug;
 pub mod done;
 pub mod embed;
@@ -66,6 +69,10 @@ pub mod thread_judge;
 pub mod vector;
 pub mod virtualize;
 
+pub use active::{
+    shadow_key, CapturePoint, ShadowKind, ShadowLog, ShadowPhase, ShadowPin, ShadowRecord,
+    ACTIVE_PREFIX, ACTIVE_SUFFIX,
+};
 pub use debug::{
     emit, fold_line, recalled_line, sink, sink_from, sufficiency_line, thread_line, truthy, TAG,
 };

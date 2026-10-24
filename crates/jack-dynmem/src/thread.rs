@@ -299,6 +299,9 @@ pub struct ThreadState {
     /// a restart. `None` = in-memory only (the pre-slice-6 behaviour). The per-project done file is
     /// written on the retire-as-done path and restored on cold start ([`Self::restore_done`]).
     done_log: Option<crate::done::DoneLog>,
+    /// #303 S2b: the per-session **active-turn shadow** gate ([`crate::active::ShadowPhase`]).
+    /// `None` = no shadow is armed for this session.
+    shadow: Option<crate::active::ShadowPhase>,
 }
 
 impl Default for ThreadState {
@@ -325,6 +328,7 @@ impl ThreadState {
             seen: HashSet::new(),
             turn: 0,
             done_log: None,
+            shadow: None,
         }
     }
 
@@ -334,6 +338,65 @@ impl ThreadState {
     pub fn with_done_log(mut self, log: crate::done::DoneLog) -> Self {
         self.done_log = Some(log);
         self
+    }
+
+    /// #303 S2b: arm the per-session **active-turn shadow** ([`crate::active::ShadowLog`]). With no
+    /// log armed, every shadow method below is a no-op.
+    #[must_use]
+    pub fn with_shadow_log(mut self, log: crate::active::ShadowLog) -> Self {
+        self.shadow = Some(crate::active::ShadowPhase::new(log));
+        self
+    }
+
+    /// #303 S2b: the shared phase gate, so the CLI's turn boundary can open/close it **without the
+    /// state lock** (the fire-and-forget tier thread may hold that lock across a judge call).
+    /// `None` when no shadow is armed.
+    #[must_use]
+    pub fn shadow_phase(&self) -> Option<crate::active::ShadowPhase> {
+        self.shadow.clone()
+    }
+
+    /// #303 S2b — the `session_start` capture point: discard a shadow that does not belong to this
+    /// session and phase, open the phase, then write the initial record (the state restored from the
+    /// done ledger, before the first model request).
+    ///
+    /// Acceptance is the S2b rule: a shadow is accepted iff its `sid` matches **and** its `turn`
+    /// equals this state's in-memory turn; any mismatch is deleted. The in-memory turn is 0 at a
+    /// cold start, so a shadow from a process that completed a turn is never accepted.
+    pub fn begin_shadow(&mut self) {
+        let Some(phase) = self.shadow.clone() else {
+            return;
+        };
+        phase.log().discard_if_stale(self.turn);
+        phase.open();
+        let _ = phase.write(&self.shadow_record(crate::active::CapturePoint::SessionStart));
+    }
+
+    /// #303 S2b — the `per_turn` capture point: best-effort write of the live state, off the turn
+    /// path. Returns whether the record stands; a closed phase (or no armed log) writes nothing.
+    pub fn write_shadow(&self, capture: crate::active::CapturePoint) -> bool {
+        let Some(phase) = &self.shadow else {
+            return false;
+        };
+        phase.write(&self.shadow_record(capture))
+    }
+
+    /// The record written by the capture points — exactly the three collections [`Self::inject`]
+    /// renders into a request, so the shadow can never invent state.
+    fn shadow_record(&self, capture: crate::active::CapturePoint) -> crate::active::ShadowRecord {
+        use crate::active::{ShadowPin, ShadowRecord};
+        let map = |pins: &[Pin]| pins.iter().map(ShadowPin::from_pin).collect();
+        ShadowRecord {
+            sid: self
+                .shadow
+                .as_ref()
+                .map_or_else(String::new, |phase| phase.log().sid().to_string()),
+            turn: self.turn,
+            capture,
+            standing: map(&self.standing),
+            pins: map(&self.pins),
+            resolved: map(&self.resolved),
+        }
     }
 
     /// #221 slice 6: on a cold start, restore the newest [`Self::max_resolved`] finished objectives
