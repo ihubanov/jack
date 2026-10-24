@@ -268,7 +268,12 @@ pub enum Error {
     /// `stream_sock` was not an existing socket — refusing to advertise a path herdr-web cannot
     /// use. Existence only: a stale socket with no listener passes (liveness is not probed).
     SocketNotListening(PathBuf),
-    /// The herdr binary could not be run, or it failed.
+    /// The herdr binary could not be **spawned** — a missing or non-executable file, or `ETXTBSY`
+    /// from a write handle on its inode. Distinct from [`Self::Herdr`], which names a herdr that
+    /// RAN and failed: folding both into one variant made an `ETXTBSY`-class spawn failure
+    /// indistinguishable from a refusal in a post-mortem (#299).
+    Spawn(String),
+    /// The herdr binary ran but the call failed.
     Herdr(String),
 }
 
@@ -298,7 +303,9 @@ impl std::fmt::Display for Error {
                 "refusing to advertise `stream_sock`: {} is not an existing socket (liveness is not probed)",
                 path.display()
             ),
-            Self::Herdr(msg) => write!(f, "herdr: {msg}"),
+            // One rendering for both: the variant is the classification the trace gains, and the
+            // human-readable line stays byte-identical to what earlier post-mortems quoted.
+            Self::Spawn(msg) | Self::Herdr(msg) => write!(f, "herdr: {msg}"),
         }
     }
 }
@@ -346,18 +353,18 @@ impl Registrar {
     ///
     /// A binary that cannot be **run at all** is not a gone pane: folding a spawn failure into
     /// "gone" would stop the refresh silently on a broken install. It is named as
-    /// [`Error::Herdr`] instead, which exits non-zero.
+    /// [`Error::Spawn`] instead, which exits non-zero.
     ///
     /// # Errors
     ///
-    /// [`Error::Herdr`] when `herdr` cannot be spawned.
+    /// [`Error::Spawn`] when `herdr` cannot be spawned.
     pub fn pane_exists(&self) -> Result<bool, Error> {
         let out = Command::new(&self.bin)
             .arg("pane")
             .arg("get")
             .arg(&self.registration.pane_id)
             .output()
-            .map_err(|e| Error::Herdr(format!("cannot run {}: {e}", self.bin.display())))?;
+            .map_err(|e| Error::Spawn(format!("cannot run {}: {e}", self.bin.display())))?;
         Ok(out.status.success())
     }
 
@@ -365,8 +372,9 @@ impl Registrar {
     ///
     /// # Errors
     ///
-    /// The [`PaneRegistration::argv`] validation errors, or [`Error::Herdr`] when the binary
-    /// cannot be spawned or exits non-zero (herdr's stderr is carried into the message).
+    /// The [`PaneRegistration::argv`] validation errors, [`Error::Spawn`] when the binary cannot be
+    /// spawned, or [`Error::Herdr`] when it runs and exits non-zero (herdr's stderr is carried into
+    /// the message).
     pub fn report_once(&self) -> Result<(), Error> {
         let argv = self.registration.argv(&self.bin)?;
         let (bin, args) = argv
@@ -375,7 +383,7 @@ impl Registrar {
         let out = Command::new(bin)
             .args(args)
             .output()
-            .map_err(|e| Error::Herdr(format!("cannot run {}: {e}", Path::new(bin).display())))?;
+            .map_err(|e| Error::Spawn(format!("cannot run {}: {e}", Path::new(bin).display())))?;
         if out.status.success() {
             Ok(())
         } else {
@@ -392,8 +400,8 @@ impl Registrar {
     ///
     /// # Errors
     ///
-    /// [`PaneRegistration::argv`] validation errors, or [`Error::Herdr`] when `herdr` cannot be
-    /// run or the report call fails.
+    /// [`PaneRegistration::argv`] validation errors, [`Error::Spawn`] when `herdr` cannot be run,
+    /// or [`Error::Herdr`] when the report call fails.
     pub fn refresh_once(&self) -> Result<Outcome, Error> {
         if !self.pane_exists()? {
             return Ok(Outcome::PaneGone);
@@ -692,7 +700,7 @@ mod tests {
     }
 
     /// Negative control: the failure [`fake_herdr`]'s child installer prevents is reachable here,
-    /// and it surfaces as [`Error::Herdr`] rather than a silent "pane gone".
+    /// and it surfaces as [`Error::Spawn`] rather than a silent "pane gone".
     ///
     /// Same planted shape as `an_open_write_handle_makes_the_spawn_fail_with_executable_file_busy`
     /// in `crates/jack-cli/tests/sage_wipe_empties.rs` (`:699 @ 2b1a41f0`): hold a write handle on
@@ -743,11 +751,13 @@ mod tests {
 
         // Then the production surface: a spawn failure must be *named*, never folded into
         // `Ok(false)` ("gone pane"), which would stop the refresh silently on a broken install.
+        // #299: the variant itself must say "spawn", not the generic "ran and failed" — that
+        // distinction is the whole classification the trace gains.
         match registrar.pane_exists() {
-            Err(Error::Herdr(msg)) => {
+            Err(Error::Spawn(msg)) => {
                 assert!(
                     msg.contains("Text file busy") && msg.contains("os error 26"),
-                    "the Herdr error must carry the ETXTBSY cause: {msg}"
+                    "the Spawn error must carry the ETXTBSY cause: {msg}"
                 );
             }
             other => panic!("a write handle on the binary must not read as a gone pane: {other:?}"),
@@ -762,7 +772,7 @@ mod tests {
         let missing = dir.join("no-such-herdr");
         let registrar = Registrar::new(&missing, PaneRegistration::new("w1:p2H", "jack"));
         match registrar.refresh_once() {
-            Err(Error::Herdr(msg)) => assert!(
+            Err(Error::Spawn(msg)) => assert!(
                 msg.contains("cannot run") && msg.contains("no-such-herdr"),
                 "names the binary and the failure: {msg}"
             ),
