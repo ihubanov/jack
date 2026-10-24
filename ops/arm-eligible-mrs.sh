@@ -20,6 +20,26 @@ sys.path.insert(0, "ops")
 import jack_ops as j
 
 DRY = "--dry-run" in sys.argv
+
+
+def is_byjack(m):
+    """HARD FILTER, not a reminder (supervisor ruling 2026-10-24): an MR labeled `by-jack`
+    (Jack's own dogfood work) is reviewed and merged by the SUPERVISOR only. The train must
+    never arm it — green is irrelevant to this decision."""
+    return "by-jack" in (m.get("labels") or [])
+
+
+if "--self-test" in sys.argv:
+    # Prove the filter refuses both a fresh and an already-armed by-jack MR, and that it does
+    # not refuse an ordinary one — a skip nobody watches fire is not a hard filter.
+    assert is_byjack({"labels": ["P1", "by-jack", "dogfood"]})
+    assert is_byjack({"labels": ["by-jack"]})
+    assert not is_byjack({"labels": ["P1", "dogfood"]})
+    assert not is_byjack({"labels": None})
+    print("SELF-TEST PASS: an MR carrying the by-jack label is refused by the train; an MR "
+          "without it is not.")
+    raise SystemExit(0)
+
 # In CI (a scheduled pipeline), use the job's variable + GitLab's own constants; locally fall back
 # to jack_ops (the ~/.git-credentials token + the hardcoded project).
 TOKEN = os.environ.get("ARM_MRS_TOKEN") or j.token()
@@ -28,7 +48,8 @@ PROJ = os.environ.get("CI_PROJECT_ID") or j.PROJECT
 
 
 def arm(iid):
-    r = subprocess.run(["curl", "-sk", "-X", "PUT", "-H", f"PRIVATE-TOKEN: {TOKEN}",
+    # The token rides in a mode-600 curl -K config, never a `-H` on the command line (fleet rule).
+    r = subprocess.run(["curl", "-sk", "-X", "PUT", "-K", j.curl_cfg(TOKEN),
                         "--data", "merge_when_pipeline_succeeds=true",
                         f"{API}/projects/{PROJ}/merge_requests/{iid}/merge"],
                        capture_output=True, text=True)
@@ -42,7 +63,7 @@ def disarm(iid):
     """Cancel merge-when-pipeline-succeeds. Mirrors arm()'s own curl pattern deliberately:
     jack_ops.gl() is GET-only (signature is gl(path)), so routing a POST through it raises
     TypeError and takes the whole reconciler down."""
-    r = subprocess.run(["curl", "-sk", "-X", "POST", "-H", f"PRIVATE-TOKEN: {TOKEN}",
+    r = subprocess.run(["curl", "-sk", "-X", "POST", "-K", j.curl_cfg(TOKEN),
                         f"{API}/projects/{PROJ}/merge_requests/{iid}"
                         "/cancel_merge_when_pipeline_succeeds"],
                        capture_output=True, text=True)
@@ -61,6 +82,20 @@ if mrs is None:
 arm2d, skipped = [], []
 for m in mrs:
     iid, ds = m["iid"], m.get("detailed_merge_status")
+    if is_byjack(m):
+        # The creation-time hook arms before anyone can label-check, so a by-jack MR can reach
+        # here ALREADY ARMED. Skipping alone would leave it armed and it would merge on green —
+        # DISARM is the half that makes the filter hard. Observed 2026-10-24: !681 and !698 both
+        # merged on green without the supervisor's review.
+        if m.get("merge_when_pipeline_succeeds"):
+            disarm(iid)
+            fresh = j.gl("/merge_requests/%s" % iid) or {}
+            still = fresh.get("merge_when_pipeline_succeeds")
+            skipped.append((iid, "by-jack — DISARMED; supervisor reviews and merges it%s"
+                            % ("" if not still else " (cancel did NOT take — check by hand)")))
+        else:
+            skipped.append((iid, "by-jack — supervisor reviews and merges it; never armed by the train"))
+        continue
     if m.get("draft"):
         skipped.append((iid, "draft"))
         continue
