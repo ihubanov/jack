@@ -155,7 +155,8 @@ impl ToolCall {
 
 /// A confirmed failure: the axis and the instruction the loop injects as feedback. The reason
 /// **names the failed check and what to do**, as the spec requires (spec :315).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// No `Eq`: `score` is an `f64`, which is only `PartialEq`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct StopVerdict {
     /// `A`, `B` or `C`.
     pub axis: &'static str,
