@@ -201,10 +201,12 @@ impl Gate for JudgeGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use jack_tools::{Outcome, Tool, ToolContext, FIND_TOOLS};
+    use jack_core::{ToolOutput, ToolRunner};
+    use jack_tools::{FIND_TOOLS, Outcome, Tool, ToolContext};
 
     /// Counts consultations and loads everything it is asked about, so a test can tell whether
     /// a path went through stage 2 at all.
@@ -233,6 +235,35 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(message.to_string());
         }
+    }
+
+    /// The one debug sink for this test binary.
+    ///
+    /// `debug::install` is process-wide and first-wins, so two tests each installing their own
+    /// sink makes whichever runs second see nothing. The tests that read the `--debug` lines
+    /// share this sink and select their own lines by shape.
+    fn debug_sink() -> Arc<CaptureSink> {
+        static SINK: std::sync::OnceLock<Arc<CaptureSink>> = std::sync::OnceLock::new();
+        SINK.get_or_init(|| {
+            let sink = Arc::new(CaptureSink::default());
+            assert!(
+                jack_provider::debug::install(sink.clone()),
+                "the test binary installs the debug sink once"
+            );
+            sink
+        })
+        .clone()
+    }
+
+    /// Write a witness line to fd 2 DIRECTLY: libtest captures the Rust print macros and hides
+    /// them for a PASSING test, so a witness printed with `println!` would never reach the CI
+    /// trace. Same discipline as `witness()` in `jack-core`'s agent tests (#295 U3); fd 2
+    /// belongs to the harness, so it is `ManuallyDrop` — we write to it, we never close it.
+    fn witness(line: &str) {
+        use std::io::Write as _;
+        use std::os::unix::io::FromRawFd as _;
+        let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+        let _ = writeln!(fd2, "{line}");
     }
 
     /// The deferred tool under test: registered in the set, described in the catalogue, and
@@ -319,13 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_debug_line_names_only_the_eager_core_plus_loaded_tools() {
-        let sink = Arc::new(CaptureSink::default());
-        // First-wins and process-wide: this test binary is the only owner of the sink, and the
-        // other tests' lines are irrelevant because the assertions grep by prefix.
-        assert!(
-            jack_provider::debug::install(sink.clone()),
-            "this test binary installs the sink before any turn"
-        );
+        let sink = debug_sink();
 
         // An unrelated request advertises the eager core alone.
         let mut unrelated = tool_set();
@@ -409,5 +434,431 @@ mod tests {
             other => panic!("the loaded tool failed: {other:?}"),
         };
         assert_eq!(content, "merged");
+    }
+
+    /// The real session-shaped pool for the N3 witness: the eager core the CLI always sends,
+    /// plus one tool per topic the scripted session visits.
+    fn session_defs() -> Vec<ToolDefinition> {
+        let def = |name: &str, description: &str| ToolDefinition {
+            name: name.to_string(),
+            description: description.to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        vec![
+            def("Bash", "Run a shell command."),
+            def("Read", "Read a file from disk."),
+            def("Edit", "Edit a file in place."),
+            def("Write", "Write a file to disk."),
+            def(FIND_TOOLS, "Load deferred tools by keyword."),
+            def(
+                "WebFetch",
+                "Fetch a web page and answer a question about it.",
+            ),
+            def("WebSearch", "Search the web and return results."),
+            def("SendMessage", "Send a message to a teammate's session."),
+        ]
+    }
+
+    /// #310 / N3: ONE selector through a scripted session — edit -> web lookup -> messaging —
+    /// with the `--debug` line showing the advertised set change turn by turn and the eager
+    /// core present on every turn.
+    ///
+    /// This is a session at the selector seam, not two single-turn selectors: the load state
+    /// and the idle age carry across the scripted turns exactly as they do under the turn loop.
+    #[tokio::test]
+    async fn a_scripted_session_advertises_only_the_relevant_tools_turn_by_turn() {
+        let sink = debug_sink();
+        let mark = sink
+            .lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+
+        let mut set = ToolSet::new();
+        let selector = arm_with(&mut set, &session_defs(), None);
+        let eager = ["Bash", "Read", "Edit", "Write", FIND_TOOLS];
+        let assert_turn = |sel: &ToolSelection, present: &[&str], absent: &[&str], what: &str| {
+            for name in present {
+                assert!(
+                    sel.is_loaded(name),
+                    "{what}: `{name}` must be advertised: {:?}",
+                    sel.loaded
+                );
+            }
+            for name in absent {
+                assert!(
+                    !sel.is_loaded(name),
+                    "{what}: `{name}` must not be advertised: {:?}",
+                    sel.loaded
+                );
+            }
+        };
+
+        // Turn 1 — edit a file. The eager core is advertised; none of the topic tools are.
+        let edit = selector
+            .begin_turn(1, "edit src/main.rs fix failing test")
+            .await;
+        assert_turn(
+            &edit,
+            &eager,
+            &["WebFetch", "WebSearch", "SendMessage"],
+            "the edit turn",
+        );
+        selector.end_turn();
+
+        // Turn 2 — look something up. The web tools join, messaging does not.
+        let lookup = selector
+            .begin_turn(2, "search web rust release notes")
+            .await;
+        assert_turn(&lookup, &eager, &["SendMessage"], "the lookup turn");
+        assert!(
+            lookup.is_loaded("WebFetch") && lookup.is_loaded("WebSearch"),
+            "the lookup turn advertises both web tools: {:?}",
+            lookup.loaded
+        );
+        selector.end_turn();
+
+        // Two neutral turns age the lookup tools past the 3-turn idle policy, so they are gone
+        // by the messaging turn. This is what makes the advertised set a property of the
+        // SESSION rather than of the last request alone.
+        for key in [3, 4] {
+            // Function words would score (`TokenOverlap` has no stopword list), so the sweep
+            // requests are token-neutral: neither description shares a token or a prefix.
+            let neutral = selector.begin_turn(key, "queue job").await;
+            assert_turn(&neutral, &eager, &[], "a neutral turn");
+            selector.end_turn();
+        }
+
+        // Turn 5 — message a teammate. The messaging tool joins; the aged lookup tools do not
+        // leak into it.
+        let message = selector.begin_turn(5, "send message teammate alice").await;
+        assert_turn(
+            &message,
+            &eager,
+            &["WebFetch", "WebSearch"],
+            "the messaging turn",
+        );
+        assert!(
+            message.is_loaded("SendMessage"),
+            "the messaging turn advertises SendMessage: {:?}",
+            message.loaded
+        );
+        selector.end_turn();
+
+        // The `--debug` witness, selected by shape: the other tests in this binary use
+        // `pdf_merge` and cannot produce these names. The stub counts pin the three turns that
+        // matter (only this session's pool has three, two, and one stubs at those points).
+        let lines = sink
+            .lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mine = &lines[mark.min(lines.len())..];
+        let find = |predicate: &dyn Fn(&str) -> bool| -> Option<usize> {
+            mine.iter()
+                .position(|line| line.starts_with("tool-preload ") && predicate(line))
+        };
+        let edit_line = find(&|line: &str| line.contains("stubs=3") && line.contains("Bash"));
+        let lookup_line = find(&|line: &str| {
+            line.contains("stubs=1") && line.contains("WebSearch") && !line.contains("SendMessage")
+        });
+        let message_line = find(&|line: &str| {
+            line.contains("stubs=2") && line.contains("SendMessage") && !line.contains("WebSearch")
+        });
+        assert!(
+            edit_line.is_some() && lookup_line.is_some() && message_line.is_some(),
+            "the --debug line names each turn's set: {mine:#?}"
+        );
+        assert!(
+            edit_line < lookup_line && lookup_line < message_line,
+            "the lines appear in session order: {mine:#?}"
+        );
+        witness(&format!(
+            "WITNESS #310-N3 session=edit,lookup,neutral,neutral,message turns=5 \
+             edit=core-only lookup=WebFetch,WebSearch message=SendMessage eager_core=always"
+        ));
+    }
+
+    /// #310 / D3: the bytes the model is prompted with are the eager core plus exactly the
+    /// tools loaded this turn — never a pooled tool's full description before it is loaded.
+    #[tokio::test]
+    async fn the_advertised_prompt_is_the_eager_core_plus_only_the_loaded_tools() {
+        let mut set = jack_tools::default_set_with_history(None);
+        let catalogue_before_arm = crate::surface::advertised_tool_definitions(&set);
+        let selector = arm_with(&mut set, &catalogue_before_arm, None);
+        // The same re-advertise `turn::prepare` does after arming, so `find_tools` is on the
+        // list the request actually carries.
+        let catalogue = crate::surface::advertised_tool_definitions(&set);
+        let eager: BTreeSet<&str> = jack_tools::EAGER_CORE.iter().copied().collect();
+
+        let bytes = |defs: &[&ToolDefinition]| -> usize {
+            let body: usize = defs
+                .iter()
+                .map(|def| {
+                    serde_json::to_string(def)
+                        .expect("a tool definition serializes")
+                        .len()
+                })
+                .sum();
+            body + defs.len().saturating_sub(1) + 2
+        };
+
+        let full: Vec<&ToolDefinition> = catalogue.iter().collect();
+        let full_bytes = bytes(&full);
+        let webfetch = catalogue
+            .iter()
+            .find(|def| def.name == "WebFetch")
+            .expect("WebFetch is in the default surface");
+        assert!(
+            !eager.contains("WebFetch"),
+            "the size bound is about a POOLED tool; WebFetch must not be eager"
+        );
+        let webfetch_bytes = serde_json::to_string(webfetch)
+            .expect("a tool definition serializes")
+            .len();
+
+        // Turn 1 asks about none of the pooled tools: the prompt is the eager core alone.
+        // (`zzz qqq` is token-neutral even against the captured prose descriptions.)
+        let first = selector.begin_turn(1, "zzz qqq").await;
+        let first_defs: Vec<&ToolDefinition> = catalogue
+            .iter()
+            .filter(|def| first.is_loaded(&def.name))
+            .collect();
+        assert!(
+            first_defs
+                .iter()
+                .all(|def| eager.contains(def.name.as_str())),
+            "only eager definitions are advertised before a load: {:?}",
+            first_defs.iter().map(|def| &def.name).collect::<Vec<_>>()
+        );
+        assert!(!first.is_loaded("WebFetch"), "no pooled tool yet");
+        let eager_bytes = bytes(&first_defs);
+        assert!(
+            full_bytes > eager_bytes,
+            "the deferred catalogue keeps its pooled descriptions out of the prompt"
+        );
+        selector.end_turn();
+
+        // Turn 2 asks for the pooled tool by topic: its full description joins, and the
+        // arithmetic is byte-exact — one definition added, nothing else.
+        let second = selector.begin_turn(2, "confluence markdown").await;
+        assert!(second.is_loaded("WebFetch"), "{:?}", second.loaded);
+        let second_defs: Vec<&ToolDefinition> = catalogue
+            .iter()
+            .filter(|def| second.is_loaded(&def.name))
+            .collect();
+        assert_eq!(
+            second_defs.len(),
+            first_defs.len() + 1,
+            "exactly one definition joins the prompt"
+        );
+        let loaded_bytes = bytes(&second_defs);
+        assert_eq!(
+            loaded_bytes,
+            eager_bytes + webfetch_bytes - 1,
+            "the prompt is byte-exactly the eager core plus the loaded tool"
+        );
+        witness(&format!(
+            "WITNESS #310-D3 eager_bytes={eager_bytes} full_catalogue_bytes={full_bytes} \
+             after_load_bytes={loaded_bytes} deferred_bytes_kept_out={}",
+            full_bytes - eager_bytes
+        ));
+    }
+
+    /// Runs every tool through the session's own [`ToolSet`], so `find_tools` is the real loader
+    /// and a deferred tool really executes — not a recorded name.
+    struct SetRunner {
+        set: Arc<ToolSet>,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl ToolRunner for SetRunner {
+        async fn run(&self, _call_id: &str, tool: &str, input: &serde_json::Value) -> ToolOutput {
+            let Some(registered) = self.set.get(tool) else {
+                return ToolOutput {
+                    content: format!("no such tool: {tool}"),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                };
+            };
+            let output = match registered.call(input.clone(), &ctx()).await {
+                Outcome::Ok { content, .. } => ToolOutput {
+                    content,
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                },
+                Outcome::Error { message } => ToolOutput {
+                    content: message,
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                },
+                other => ToolOutput {
+                    content: format!("{other:?}"),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                },
+            };
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((tool.to_string(), output.content.clone()));
+            output
+        }
+    }
+
+    /// #310 / D2: a fake provider drives a REAL turn through `Agent::run_with`. The stub is
+    /// advertised, the model calls `find_tools`, and on the next turn of the same session the
+    /// loaded tool is advertised and its call executes through the session's own runner.
+    ///
+    /// Note 15777 recorded the path unreachable from the plain CLI surface; this is the
+    /// core-harness attempt that note scoped out, and it reaches the path.
+    #[tokio::test]
+    async fn a_real_turn_loads_the_stub_and_the_next_turn_calls_it() {
+        use jack_core::testing::{SharedStub, StubProvider};
+        use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+
+        let mut set = tool_set();
+        let selector = arm_with(&mut set, &defs(), None);
+        let set = Arc::new(set);
+        let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                // Turn 1, model call 1: the loader is advertised, so the model asks it.
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some(FIND_TOOLS.into()),
+                        arguments_json: r#"{"query":"merge pdf files"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                // Turn 1, model call 2: the loader's answer closes the turn.
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "loaded".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])
+                // Turn 2, model call 1: the tool is advertised now, so the model calls it.
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c2".into(),
+                        name: Some("pdf_merge".into()),
+                        arguments_json: r#"{"files":[]}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "merged".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let agent = jack_core::Agent::new(
+            Box::new(provider.clone()),
+            jack_core::AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            defs(),
+            Box::new(SetRunner {
+                set,
+                calls: calls.clone(),
+            }),
+        )
+        .with_tool_selector(selector);
+
+        let user = |text: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        };
+
+        let first = agent
+            .run(vec![user("look at the attachment")])
+            .await
+            .expect("turn 1 runs");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "turn 1 makes two model calls");
+        let turn1: Vec<&str> = requests[0]
+            .tools
+            .iter()
+            .map(|def| def.name.as_str())
+            .collect();
+        assert!(
+            turn1.contains(&FIND_TOOLS),
+            "the loader is advertised: {turn1:?}"
+        );
+        assert!(
+            !turn1.contains(&"pdf_merge"),
+            "the deferred tool is a stub, not a definition: {turn1:?}"
+        );
+
+        let second = agent
+            .run(first.messages)
+            .await
+            .expect("turn 2 runs in the same session");
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 4, "turn 2 makes two model calls");
+        let turn2: Vec<&str> = requests[2]
+            .tools
+            .iter()
+            .map(|def| def.name.as_str())
+            .collect();
+        assert!(
+            turn2.contains(&"pdf_merge"),
+            "the loaded tool joins the next turn's request: {turn2:?}"
+        );
+
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            calls
+                .iter()
+                .any(|(tool, content)| tool == FIND_TOOLS && content.contains("pdf_merge")),
+            "the real loader ran and advertised the tool: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(tool, content)| tool == "pdf_merge" && content == "merged"),
+            "the loaded tool executed through the session runner: {calls:?}"
+        );
+        drop(calls);
+
+        // The execution's result is in the committed transcript, not just the runner's log.
+        let ran = second.messages.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text { text } if text == "merged"))
+        });
+        assert!(
+            ran,
+            "the deferred call's turn completed: {:?}",
+            second.messages
+        );
+        witness(
+            "WITNESS #310-D2 provider=stub turn1_tools=find_tools turn2_tools=pdf_merge \
+             loader_ran=true deferred_call_executed=true",
+        );
     }
 }
