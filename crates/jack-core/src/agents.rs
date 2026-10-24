@@ -63,7 +63,7 @@ won't need again. **If you ARE the fork** — execute directly; do not re-delega
 /// the "when NOT to use" rules, the foreground/background guidance, the parallel-launch rules and
 /// the whole `## Writing the prompt` section — is the observation byte for byte.
 ///
-/// **The list is not inline.** The reference moves it to a session-start `<system-reminder>`
+/// **The list is not inline.** It arrives in a session-start `<system-reminder>`
 /// because a per-machine list inside the tool schema busts the prompt cache whenever the agent
 /// set changes; Jack does the same, generated from [`SUBAGENT_TYPES`] by
 /// [`agent_types_section`] and injected by [`ensure_agent_types_reminder`].
