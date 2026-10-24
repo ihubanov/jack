@@ -384,7 +384,7 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
         ])],
         Some(0.95),
     );
-    let contexts = judge.contexts.clone();
+    let contexts = Arc::clone(&judge);
     let result = Agent::new(
         Box::new(provider.clone()),
         AgentConfig {
@@ -407,7 +407,7 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
         2,
         "one tool round, one final turn"
     );
-    let contexts = contexts.lock().unwrap();
+    let contexts = contexts.contexts.lock().unwrap();
     assert_eq!(
         contexts.len(),
         1,
@@ -430,7 +430,7 @@ async fn a_gate_that_is_off_asks_no_judge() {
     let provider =
         SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("done")));
     let judge = ScriptedJudge::new(vec![], Some(0.95));
-    let axis_efforts = judge.axis_efforts.clone();
+    let asked = Arc::clone(&judge);
     let result = agent(provider, judge, VerificationSettings::default())
         .run_with(vec![user(REQUEST)], None)
         .await
@@ -438,7 +438,7 @@ async fn a_gate_that_is_off_asks_no_judge() {
     assert_eq!(result.outcome, TurnOutcome::EndTurn);
     assert_eq!(result.turns, 1);
     assert!(
-        axis_efforts.lock().unwrap().is_empty(),
+        asked.axis_efforts.lock().unwrap().is_empty(),
         "a gate that is off must not ask the judge"
     );
 }
