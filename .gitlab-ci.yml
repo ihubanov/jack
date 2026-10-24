@@ -187,8 +187,12 @@ tool-descriptions-gate:
   rules:
     # `.gitlab-ci.yml` is in the list so this job's OWN wiring is exercised by the pipeline that
     # adds it; without that the introducing MR could not run its own gate.
+    # The generated Agent scaffold lives in jack-core, not jack-tools: an Agent.txt-only edit
+    # changes what the model is told and must run the gate that judges it (the gate's generated
+    # arm reads this path). Measured gap: without it an Agent.txt-only MR schedules no gate at all.
     - changes:
         - "crates/jack-tools/src/descriptions/**/*"
+        - "crates/jack-core/src/descriptions/**/*"
         - "conformance/fixtures/tools/tools.json"
         - "ops/tool-descriptions-gate.py"
         - ".gitlab-ci.yml"
@@ -1199,6 +1203,28 @@ tui-parity:
       assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label");
       print("CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["capture_label"])'
       "$CI_PIPELINE_ID"
+    # Every step's raw sidecar is the FULL display grid: `record_baseline` writes
+    # `"\n".join(screen.display)` with no terminator (`tui_parity_gate.py:459`/`:727`), so its
+    # length is GEOMETRY, not content — `cols*rows + (rows-1)`, the same for every step no matter
+    # what painted. At 160x40 that is 6439, the value the writer reports for all four steps of the
+    # measured capture (job 87311 @ ed8dee46, trace `:417`-`:420`, printed there as `raw 6439 B`).
+    # That `B` is a MISLABEL: the number `len(raw)` counts is CHARACTERS of the rendered text, not
+    # bytes (`raw = grid.rstrip("\n")` over a `str`). The two differ as soon as a `●`, a `⎿` or a
+    # box-drawing glyph is in the grid. Asserting the character count is what makes a truncated
+    # grid (short) or wrapped rows (long) a red instead of a silently different capture.
+    - >-
+      /tmp/ptyenv/bin/python -c 'import glob,json;
+      d="artifacts/tui-capture-160x40/capture";
+      m=json.load(open(d+"/manifest.json"));
+      assert m.get("raw_steps") is True, m.get("raw_steps");
+      cols,rows=m["window"];
+      want=cols*rows+(rows-1);
+      files=sorted(glob.glob(d+"/*.raw.txt"));
+      assert len(files)==len(m["script"]), "expected one raw sidecar per script step: %d file(s) for %d step(s)" % (len(files), len(m["script"]));
+      texts=[(p,open(p,encoding="utf-8").read()) for p in files];
+      bad=[(p,len(s)) for p,s in texts if len(s)!=want];
+      assert not bad, "sidecar character length is not %d (%dx%d grid, rows joined, no terminator): %r" % (want, cols, rows, bad);
+      print("SIDECAR OK:", [(p.rsplit("/",1)[-1], len(s), len(s.encode("utf-8"))) for p,s in texts])'
     # The slice before/after. Exit 0 (identical) and 1 (the slice changed the render) are BOTH
     # valid outcomes and must not red the job: for a look-and-feel slice, DIFFERENT is the
     # deliverable, and the row lines say exactly what moved. Exit 2 (incomparable — missing
@@ -1284,13 +1310,21 @@ tui-parity:
       assert ("pipeline "+sys.argv[1]+" ") in m.get("capture_label",""), m.get("capture_label");
       raw=d+"/submit.raw.txt";
       assert os.path.exists(raw), "no submit.raw.txt sidecar: the RAW pty grid was not written, so the tool block cannot be judged at all";
-      rows=open(raw,encoding="utf-8").read().splitlines();
+      body=open(raw,encoding="utf-8").read();
+      want=m["window"][0]*m["window"][1]+(m["window"][1]-1);
+      assert len(body)==want, "submit.raw.txt is %d characters, expected %d (%dx%d grid, rows joined, no terminator)" % (len(body), want, m["window"][0], m["window"][1]);
+      rows=body.splitlines();
       assert rows, "submit.raw.txt is empty";
       call=[i for i,r in enumerate(rows) if "\u25cf" in r and "Read" in r];
       assert call, "no tool-call row (\u25cf Read) in the RAW submit grid";
       lead=[i for i,r in enumerate(rows) if i>call[0] and "\u23bf" in r];
       assert lead, "no result lead-in (\u23bf) row beneath the tool call";
       assert rows[lead[0]].startswith("  \u23bf"), "the \u23bf lead-in does not start at the two-space indent: " + repr(rows[lead[0]][:16]);
+      # UNIT PIN, after the structure asserts so their messages win first: `want` is a CHARACTER
+      # count, and this grid carries a \u25cf and a \u23bf, so its utf-8 byte count MUST exceed it.
+      # A byte-based arm (`wc -c`, `len(body.encode())`) would be comparing a different number;
+      # this line makes that difference a checked fact rather than a comment.
+      assert len(body.encode("utf-8"))>want, "submit.raw.txt bytes do not exceed its characters: the grid was expected to carry multi-byte glyphs, so this file is not the tool block";
       print("U6 CAPTURE MANIFEST OK:", m["window"], len(m["script"]), "step(s),", m["mock_tool"], m["capture_label"]);
       print("U6 RAW SUBMIT GRID (tool block), %d row(s):" % len(rows));
       print("\n".join(rows[call[0]:lead[0]+6]))'
