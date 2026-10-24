@@ -55,6 +55,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+// The §13 capture seam is reached only from the live agent loop (`turn`/`interactive`, which are
+// themselves `live-transport`-gated), so it carries the same gate: the default build must not
+// carry a write path it cannot reach.
+#[cfg(feature = "live-transport")]
 use jack_core::memory::{MemoryCapture, MemoryKind, MemoryRecord, MemorySink};
 use jack_sage::{
     BacklogRequest, HookedSage, HttpSageTransport, MemoryType, RecallOutcome, RecallStatus,
@@ -698,6 +702,7 @@ pub(crate) fn register(set: &mut ToolSet) {
 
 /// The session's SAGE surface, built once so the tool set and the §13 memory capture (#303 S2)
 /// share one client rather than constructing two.
+#[cfg(feature = "live-transport")]
 pub(crate) fn session_surface() -> SageSurface {
     SageSurface::for_session()
 }
@@ -717,11 +722,13 @@ pub(crate) fn register_with(set: &mut ToolSet, surface: SageSurface) {
 /// The type is sent **explicitly** — the wire defaults an untyped `sage_remember` to `fact`, which
 /// would file every turn-end observation as durable knowledge (§13.3) — and so is the domain, so a
 /// harness write can never land in the bookkeeping namespace that recall drops wholesale.
+#[cfg(feature = "live-transport")]
 #[derive(Debug, Clone)]
 struct SageMemorySink {
     surface: SageSurface,
 }
 
+#[cfg(feature = "live-transport")]
 impl MemorySink for SageMemorySink {
     fn write(&self, record: &MemoryRecord) -> Result<(), String> {
         let mut request = RememberRequest::new(record.content.clone());
@@ -747,6 +754,7 @@ impl MemorySink for SageMemorySink {
 /// existing startup notice already names the absent bridge loudly (`startup_notice`), so this is
 /// not a second warning. The fail-soft warning for a bridge that dies *mid-session* is emitted by
 /// `jack_core::memory::MemoryCapture` itself, once per session.
+#[cfg(feature = "live-transport")]
 pub(crate) fn memory_capture(surface: &SageSurface) -> Result<MemoryCapture, String> {
     if !surface.is_live() {
         return Err("no reachable SAGE node".to_string());
@@ -764,6 +772,7 @@ pub(crate) fn memory_capture(surface: &SageSurface) -> Result<MemoryCapture, Str
 /// `JACK_SAGE_DOMAIN` wins when set; otherwise a stable hash of the working directory, so two
 /// projects sharing one brain never mix their knowledge. This is deliberately **not** the session
 /// role: `JACK_SAGE_ROLE` is the signing principal, not a domain (spec §7).
+#[cfg(feature = "live-transport")]
 fn knowledge_domain() -> String {
     if let Some(domain) = std::env::var("JACK_SAGE_DOMAIN")
         .ok()
@@ -778,6 +787,7 @@ fn knowledge_domain() -> String {
 
 /// FNV-1a (64-bit): small, dependency-free and stable across builds — a domain must not change
 /// when the toolchain does.
+#[cfg(feature = "live-transport")]
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in bytes {
