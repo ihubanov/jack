@@ -207,21 +207,24 @@ impl Relevance for TokenOverlap {
             .collect();
 
         // A needle carried by almost every name is integration-prefix noise, not evidence of
-        // relevance, so it earns no whole-query boost either.
+        // relevance, so it earns no whole-query boost either. One tool cannot "share" a token
+        // with the pool, so a singleton catalogue never counts as noise.
         let name_hits = pool
             .iter()
             .filter(|t| t.name.to_lowercase().contains(&needle))
             .count();
-        let name_boost = name_hits * 5 <= pool.len() * 4;
+        let name_boost = name_hits < 2 || name_hits * 5 <= pool.len() * 4;
 
         let mut scored: Vec<(usize, u32)> = Vec::new();
         for (idx, bag) in bags.iter().enumerate() {
             let mut score = 0u32;
             for tok in &query_tokens {
                 if bag.contains(tok) {
-                    // Skip tokens that every tool carries: they rank nothing.
+                    // Skip tokens that every tool carries: they rank nothing. A token carried
+                    // by a single tool is that tool's own evidence, not shared noise — without
+                    // this floor a one-tool catalogue ranks nothing and is unreachable.
                     let hits = bags.iter().filter(|b| b.contains(tok)).count();
-                    if hits * 5 > pool.len() * 4 {
+                    if hits >= 2 && hits * 5 > pool.len() * 4 {
                         continue;
                     }
                     score += 3;
@@ -1421,6 +1424,20 @@ mod tests {
             "forget resets the loaded set: {:?}",
             sel.loaded
         );
+    }
+
+    #[test]
+    fn token_overlap_ranks_a_one_tool_pool_by_its_own_tokens() {
+        // A catalogue with a single deferred tool must still be reachable: 1/1 is not "shared".
+        let solo = vec![stub("pdf_merge", "Merge PDF files into one document.", &[])];
+        let ranked = TokenOverlap.rank("merge pdf files", &solo).unwrap();
+        assert_eq!(
+            ranked.first().map(|(idx, _)| *idx),
+            Some(0),
+            "the only pooled tool matches its own description: {ranked:?}"
+        );
+        let by_name = TokenOverlap.rank("pdf_merge", &solo).unwrap();
+        assert_eq!(by_name.first().map(|(idx, _)| *idx), Some(0));
     }
 
     #[test]
