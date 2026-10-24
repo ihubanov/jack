@@ -23,6 +23,9 @@ use crate::{Outcome, Tool, ToolContext};
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
 
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
+const DESCRIPTION: &str = include_str!("descriptions/Edit.txt");
+
 /// The `Edit` tool.
 pub struct Edit {
     ledger: ReadLedger,
@@ -56,8 +59,7 @@ impl Tool for Edit {
     }
 
     fn description(&self) -> &str {
-        "Performs exact string replacements in files. You must Read the file first; the edit \
-         fails if old_string is not unique (use replace_all) or not found."
+        DESCRIPTION
     }
 
     fn schema(&self) -> Value {
@@ -267,5 +269,14 @@ mod tests {
             .await;
         assert!(matches!(out, Outcome::Ok { .. }));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "y\ny\n");
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
+        assert_eq!(Edit::new(new_ledger()).description().len(), 1_095);
+        assert!(Edit::new(new_ledger())
+            .description()
+            .starts_with("Performs exact string replacements in files."));
     }
 }

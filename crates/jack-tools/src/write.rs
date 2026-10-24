@@ -23,6 +23,9 @@ use crate::{Outcome, Tool, ToolContext};
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
 
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
+const DESCRIPTION: &str = include_str!("descriptions/Write.txt");
+
 /// The `Write` tool.
 pub struct Write {
     ledger: ReadLedger,
@@ -56,8 +59,7 @@ impl Tool for Write {
     }
 
     fn description(&self) -> &str {
-        "Writes a file to the local filesystem, overwriting it if it exists. An existing file \
-         must be Read first; a new file needs no prior read."
+        DESCRIPTION
     }
 
     fn schema(&self) -> Value {
@@ -216,5 +218,14 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "overwrite");
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
+        assert_eq!(Write::new(new_ledger()).description().len(), 620);
+        assert!(Write::new(new_ledger())
+            .description()
+            .starts_with("Writes a file to the local filesystem."));
     }
 }

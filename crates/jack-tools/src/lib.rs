@@ -266,6 +266,7 @@ impl ToolSet {
 }
 
 mod bash;
+mod deferred;
 mod edit;
 mod exit_plan;
 mod file_history;
@@ -280,6 +281,11 @@ mod webfetch;
 mod write;
 
 pub use bash::Bash;
+pub use deferred::{
+    capability_key, cosine, DeferredPolicy, DeferredRegistry, DeferredState, DeferredTool,
+    Embedder, FindTools, Framing, Gate, GateCandidate, GateContext, LoadReport, Relevance,
+    Selection, TokenOverlap, EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST,
+};
 pub use edit::Edit;
 pub use exit_plan::ExitPlanMode;
 pub use file_history::{

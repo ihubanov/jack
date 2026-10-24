@@ -43,6 +43,9 @@ const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Maximum command timeout accepted.
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
+const DESCRIPTION: &str = include_str!("descriptions/Bash.txt");
+
 /// The `Bash` tool: executes one shell command and returns its output.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Bash;
@@ -62,7 +65,7 @@ impl Tool for Bash {
     }
 
     fn description(&self) -> &str {
-        "Executes a given shell command and returns its output (stdout, stderr, exit code)."
+        DESCRIPTION
     }
 
     fn schema(&self) -> Value {
@@ -323,5 +326,14 @@ mod tests {
             }
             other => panic!("expected Ok, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
+        assert_eq!(Bash::new().description().len(), 10_067);
+        assert!(Bash::new()
+            .description()
+            .starts_with("Executes a given bash command and returns its output."));
     }
 }

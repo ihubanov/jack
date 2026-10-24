@@ -25,6 +25,9 @@ use crate::{Outcome, Tool, ToolContext};
 /// Default cap on lines returned (observed description: "reads up to 2000 lines").
 const DEFAULT_LIMIT: usize = 2000;
 
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
+const DESCRIPTION: &str = include_str!("descriptions/Read.txt");
+
 /// The `Read` tool. Records each successfully-read path in the session ledger so `Edit`/`Write`
 /// can enforce the read-before-edit precondition.
 pub struct Read {
@@ -46,9 +49,7 @@ impl Tool for Read {
     }
 
     fn description(&self) -> &str {
-        "Reads a file from the local filesystem. Returns `cat -n`-style numbered lines \
-         (line number + tab); defaults to up to 2000 lines from the start, with optional \
-         offset/limit. file_path must be absolute."
+        DESCRIPTION
     }
 
     fn schema(&self) -> Value {
@@ -339,5 +340,14 @@ mod tests {
         let schema = Read::new(new_ledger()).schema();
         assert_eq!(schema["required"][0], "file_path");
         assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
+        assert_eq!(Read::new(new_ledger()).description().len(), 1_666);
+        assert!(Read::new(new_ledger())
+            .description()
+            .starts_with("Reads a file from the local filesystem."));
     }
 }

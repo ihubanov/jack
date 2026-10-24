@@ -168,6 +168,35 @@ gate-wiring:
     - bash conformance/gates/gate-wiring/tui-pty-coverage.sh --self-test
     - bash conformance/gates/gate-wiring/tui-pty-coverage.sh
 
+# #304 × #242 — every SHIPPED tool description must equal the captured text after exactly the
+# DECLARED voice substitutions and nothing else. The capture lives under `conformance/`, which the
+# publish export prunes, so this cannot be an `include_str!` pin inside the crate: a byte pin only
+# proves nothing changed since the pin was written, never that the text matches the observation. It
+# therefore runs here as its own lint row. `--self-test` FIRST, per the docs-gate convention: a
+# re-wrap, a re-introduced vendor name, a stale substitution pair and an unbacked capture entry each
+# have to go RED before the live check is worth anything. The rust image carries python3 (same
+# image as `ci-needs-coherence`); it is ASSERTED, never installed — an apt fetch is not guaranteed
+# on a DNS-less runner and exits 0 without it.
+tool-descriptions-gate:
+  # No compilation here: do not restore or save the heavy target/ + registry cache
+  # (the pattern already used by .artifact-gate, arm-mrs, ci-needs-coherence and four more).
+  cache: { key: "tool-descriptions-gate", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  before_script: []
+  rules:
+    # `.gitlab-ci.yml` is in the list so this job's OWN wiring is exercised by the pipeline that
+    # adds it; without that the introducing MR could not run its own gate.
+    - changes:
+        - "crates/jack-tools/src/descriptions/**/*"
+        - "conformance/fixtures/tools/tools.json"
+        - "ops/tool-descriptions-gate.py"
+        - ".gitlab-ci.yml"
+  script:
+    - python3 --version
+    - python3 ops/tool-descriptions-gate.py --self-test
+    - python3 ops/tool-descriptions-gate.py
+
 # needs-coherence (#204). `gate-wiring` answers "is every gate RUN?"; this answers the question one
 # level down — "can the pipeline that runs them EXIST?". A job that carries `needs: [X]` but is
 # created on pipelines where X is filtered out does not fail: it makes GitLab reject the WHOLE
