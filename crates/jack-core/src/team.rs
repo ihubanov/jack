@@ -36,20 +36,22 @@ pub const DEFAULT_SENDER: &str = "team-lead";
 /// The model-facing name of the teammate-messaging tool.
 pub const SEND_MESSAGE_TOOL_NAME: &str = "SendMessage";
 
+/// The model-visible `SendMessage` description: the captured text, unchanged except for the
+/// declared voice substitutions (#242 × #304/#307).
+pub const SEND_MESSAGE_TOOL_DESCRIPTION: &str = include_str!("descriptions/SendMessage.txt");
+
 /// The `SendMessage` tool as advertised to the model.
 ///
-/// The `to` / `summary` / `message` parameter set and the required list mirror the observed
-/// reference schema (`conformance/fixtures/agents/tools-agents.json`); the per-property prose
-/// is a concise stand-in, and the `message` union keeps only the plain-text branch (the
-/// structured `*_request`/`*_response` branches are protocol responses not exercised here).
+/// `description` is the captured text (`conformance/fixtures/tools/tools.json`, 1,990 chars) after
+/// the declared voice substitutions — not a hand-written summary (#307). The `to` / `summary` /
+/// `message` parameter set and the required list mirror the observed reference schema
+/// (`conformance/fixtures/agents/tools-agents.json`); the per-property schema prose is still a
+/// concise stand-in, and the `message` union keeps only the plain-text branch (the structured
+/// `*_request`/`*_response` branches are protocol responses not exercised here).
 pub fn send_message_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: SEND_MESSAGE_TOOL_NAME.into(),
-        description: "Send a message to another agent. `to` is a teammate name, \"*\" for \
-                      broadcast, \"uds:<socket-path>\" for a local peer, or \"bridge:<session-id>\" \
-                      for a Remote Control peer (use ListPeers to discover). Address a local peer \
-                      with the exact `uds:<path>` form; a bare name is NOT the wire address."
-            .into(),
+        description: SEND_MESSAGE_TOOL_DESCRIPTION.into(),
         input_schema: json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -674,6 +676,33 @@ mod tests {
             "the observed required set"
         );
         assert_eq!(def.input_schema["additionalProperties"], json!(false));
+    }
+
+    #[test]
+    fn send_message_description_is_the_captured_text() {
+        // The captured `description` is 1,990 chars / 2,002 bytes; the declared voice
+        // substitutions (`Claude`→`Jack`) bring it to 1,988 chars / 2,000 bytes. The pin is
+        // bytes so a re-wrap or a silent edit reds here, and the gate
+        // (`ops/tool-descriptions-gate.py`) is what proves it is the *capture*, not a paraphrase.
+        let def = send_message_tool_definition();
+        assert_eq!(
+            def.description.len(),
+            2_000,
+            "shipped bytes of the captured SendMessage description"
+        );
+        assert!(
+            def.description
+                .starts_with("# SendMessage\n\nSend a message to another agent."),
+            "the observed opening is missing"
+        );
+        assert!(
+            !def.description.contains("Claude"),
+            "the vendor name from the capture must be substituted"
+        );
+        assert!(
+            def.description.contains("Local Jack session's socket"),
+            "the declared substitution is missing"
+        );
     }
 
     #[test]
