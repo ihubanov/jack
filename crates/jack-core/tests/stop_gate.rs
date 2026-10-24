@@ -89,7 +89,7 @@ struct ScriptedJudge {
 }
 
 impl ScriptedJudge {
-    fn new(answers: Vec<BTreeMap<String, f64>>, confirm: Option<f64>) -> Arc<Self> {
+    fn scripted(answers: Vec<BTreeMap<String, f64>>, confirm: Option<f64>) -> Arc<Self> {
         Arc::new(Self {
             answers: Mutex::new(answers),
             confirm,
@@ -201,7 +201,7 @@ async fn a_confirmed_block_gets_one_correction_turn_then_concludes() {
                 "checked: the gate now accepts the archive (test passed)",
             )),
     );
-    let judge = ScriptedJudge::new(
+    let judge = ScriptedJudge::scripted(
         vec![
             probs(&[
                 (AXIS_A_CHECK, 0.05),
@@ -288,7 +288,7 @@ async fn a_second_confident_failure_prevents_continuation() {
         (AXIS_B_CHECK, 0.95),
         (AXIS_C_CHECK, 0.95),
     ]);
-    let judge = ScriptedJudge::new(vec![failing], Some(0.95));
+    let judge = ScriptedJudge::scripted(vec![failing], Some(0.95));
     let recorder = Recorder::default();
     let result = agent(provider.clone(), judge, gate(true))
         .run_with(vec![user(REQUEST)], Some(&recorder))
@@ -321,7 +321,7 @@ async fn an_overturned_block_concludes_the_turn() {
     let provider = SharedStub::new(
         StubProvider::new(Quirks::VANILLA).with_script(text_turn("done — fixed it")),
     );
-    let judge = ScriptedJudge::new(
+    let judge = ScriptedJudge::scripted(
         vec![probs(&[
             (AXIS_A_CHECK, 0.05),
             (AXIS_B_CHECK, 0.95),
@@ -357,7 +357,7 @@ async fn a_repeated_stated_but_not_done_does_not_re_block() {
             .with_script(text_turn("now I'll run the tests"))
             .with_script(text_turn("next I'll run the tests")),
     );
-    let judge = ScriptedJudge::new(
+    let judge = ScriptedJudge::scripted(
         vec![probs(&[
             (AXIS_A_CHECK, 0.95),
             (AXIS_B_CHECK, 0.95),
@@ -403,7 +403,7 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
                 "the gate rejects on a stale lock; not verified further",
             )),
     );
-    let judge = ScriptedJudge::new(
+    let judge = ScriptedJudge::scripted(
         vec![probs(&[
             (AXIS_A_CHECK, 0.95),
             (AXIS_B_CHECK, 0.95),
@@ -451,7 +451,7 @@ async fn the_judge_sees_the_users_request_across_a_tool_round() {
 async fn a_gate_that_is_off_asks_no_judge() {
     let provider =
         SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(text_turn("done")));
-    let judge = ScriptedJudge::new(vec![], Some(0.95));
+    let judge = ScriptedJudge::scripted(vec![], Some(0.95));
     let asked = Arc::clone(&judge);
     let result = agent(provider, judge, VerificationSettings::default())
         .run_with(vec![user(REQUEST)], None)
