@@ -260,13 +260,13 @@ mod tests {
         let bin = fake_herdr(&dir, false);
         let sock = dir.join("stream.sock");
         // `matches!`, not `assert_eq!`: the `Ok` arm carries an `Advertisement` (a live `Server`),
-        // so comparing the whole `Result` does not compile.
+        // so comparing the whole `Result` does not compile. The value is bound and mapped to `()`
+        // first so the failure message can PRINT it — without that, a non-`PaneGone` cause (a
+        // spawn error arrives as `Advertise`) is swallowed and the red cannot self-classify.
+        let got = launch("w1:p2H".into(), bin, "sess-1", sock.clone()).map(|_advertised| ());
         assert!(
-            matches!(
-                launch("w1:p2H".into(), bin, "sess-1", sock.clone()),
-                Err(Failure::PaneGone)
-            ),
-            "a launch in a gone pane names the pane"
+            matches!(got, Err(Failure::PaneGone)),
+            "a launch in a gone pane names the pane: {got:?}"
         );
         assert_eq!(calls(&dir), vec!["pane get w1:p2H".to_string()]);
         assert!(
