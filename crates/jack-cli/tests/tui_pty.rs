@@ -4580,11 +4580,13 @@ fn source_gate_numbers_are_unique() {
 }
 
 // ===========================================================================
-// #306 / #303 ACCEPTANCE — the spec-lane scenarios, `#[ignore]`d until the harness feature lands.
+// #306 / #303 ACCEPTANCE — the spec-lane scenarios. A row with no `#[ignore]` is LIVE and its
+// green IS evidence; an `#[ignore]`d row is skipped, and its reason names the slice that must
+// land before the marker is removed.
 //
-// These are written to the CONTRACT and deliberately skipped, so a green CI run cannot be
-// mistaken for a passing acceptance. Each one names the slice that must land before its
-// `#[ignore]` is removed; removing it then produces a REAL red witness, not a vacuous pass.
+// Each is written to the CONTRACT and an ignored one is deliberately skipped, so a green CI run
+// cannot be mistaken for that acceptance. Removing an `#[ignore]` then produces a REAL red
+// witness, not a vacuous pass.
 //
 // Every row drives the shipped binary under a real pty (`Session`) through a CONTENT-ROUTED
 // scripted gateway. Routing is by the request's top-level `model`: the lead runs `JACK_MODEL`;
