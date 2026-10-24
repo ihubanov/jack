@@ -188,8 +188,11 @@ tool-descriptions-gate:
     # `.gitlab-ci.yml` is in the list so this job's OWN wiring is exercised by the pipeline that
     # adds it; without that the introducing MR could not run its own gate.
     # The generated Agent scaffold lives in jack-core, not jack-tools: an Agent.txt-only edit
-    # changes what the model is told and must run the gate that judges it (the gate's generated
-    # arm reads this path). Measured gap: without it an Agent.txt-only MR schedules no gate at all.
+    # changes what the model is told, and without this path it schedules NO gate at all.
+    # Two halves, landed apart — read them as a PAIR. This entry only SCHEDULES the job: the
+    # script at this rev reads `crates/jack-tools/src/descriptions` alone (`DESCRIPTIONS`, :32),
+    # so a green here does not judge Agent.txt at all. The jack-core arm is #307's
+    # CORE_DESCRIPTIONS; until that lands, do not cite this job as Agent.txt coverage.
     - changes:
         - "crates/jack-tools/src/descriptions/**/*"
         - "crates/jack-core/src/descriptions/**/*"
