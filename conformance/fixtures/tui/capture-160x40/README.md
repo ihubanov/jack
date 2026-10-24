@@ -22,7 +22,7 @@ script, the oracle string, whether Ctrl-C exited, the `capture_label` provenance
 The writer is `record_baseline` in `conformance/tools/tui_parity_gate.py` (`_RAW_SUFFIX`
 :626, writer block :673-694 @ main `2031c4df`). Per step it writes `<step>.raw.txt` — the pyte
 display verbatim, with no normalisation mask and no per-line `rstrip` — beside the normalised
-`<step>.txt`, prints `step '<label>': raw N B, normalised M B`, and records `raw_steps: true`
+`<step>.txt`, prints `step '<label>': raw N chars, normalised M chars`, and records `raw_steps: true`
 in the manifest. `--diff` neither writes nor requires a sidecar (gate self-tests :1181 and
 :1229), so the before/after rules below are unchanged.
 
