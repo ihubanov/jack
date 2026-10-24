@@ -1606,6 +1606,11 @@ impl Agent {
     /// `--fallback-model` retry (#167) passes the fallback for the one overload-recovery call.
     /// `attempt` is the 1-based model-call attempt for this request (#292), carried so the debug
     /// log can tag the response status with it.
+    // §7 (#305) added the `selection` parameter (the stub block rides on the system prompt), which
+    // took this over clippy's limit. Bundling the request inputs into a struct would obscure a
+    // private call site with a single caller; the allow matches the crate's existing convention
+    // for the same shape (`memory.rs`, `interactive.rs`).
+    #[allow(clippy::too_many_arguments)]
     async fn stream_turn(
         &self,
         messages: &[Message],
