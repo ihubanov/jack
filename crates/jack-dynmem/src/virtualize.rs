@@ -412,6 +412,9 @@ pub struct FoldCache<T> {
     cues: HashMap<ThreadKey, String>,
     /// How many folds this thread has performed — the `#<n>` in the debug FOLD line (#225).
     folds: HashMap<ThreadKey, usize>,
+    /// The ids of the pin-sourced items rendered into `prefixes` (#303 S4). The same-turn pin
+    /// delta is `current pins − this set`, so the delta is derived from the same prefix build.
+    pin_ids: HashMap<ThreadKey, Vec<String>>,
 }
 
 impl<T> Default for FoldCache<T> {
@@ -428,6 +431,7 @@ impl<T> FoldCache<T> {
             prefixes: HashMap::new(),
             cues: HashMap::new(),
             folds: HashMap::new(),
+            pin_ids: HashMap::new(),
         }
     }
 
@@ -470,6 +474,26 @@ impl<T> FoldCache<T> {
         true
     }
 
+    /// The pin-item ids rendered into the stable prefix for `thread`, or `None` when no prefix was
+    /// built. Refuses a non-main thread.
+    #[must_use]
+    pub fn rendered_pin_ids(&self, thread: &ThreadKey) -> Option<&[String]> {
+        if !thread.is_main() {
+            return None;
+        }
+        self.pin_ids.get(thread).map(Vec::as_slice)
+    }
+
+    /// Record the pin-item ids rendered into the stable prefix for `thread` (#303 S4). Refuses a
+    /// non-main thread: nothing is written and `false` is returned.
+    pub fn set_rendered_pin_ids(&mut self, thread: &ThreadKey, ids: Vec<String>) -> bool {
+        if !thread.is_main() {
+            return false;
+        }
+        self.pin_ids.insert(thread.clone(), ids);
+        true
+    }
+
     /// The cached cue for `thread`, or `None`. Refuses a non-main thread.
     #[must_use]
     pub fn cue(&self, thread: &ThreadKey) -> Option<&str> {
@@ -497,6 +521,7 @@ impl<T> FoldCache<T> {
         self.prefixes.remove(thread);
         self.cues.remove(thread);
         self.folds.remove(thread);
+        self.pin_ids.remove(thread);
     }
 }
 
@@ -630,6 +655,33 @@ pub fn trim_tail_to_cap<T: HistoryItem>(
         trimmed += 1;
     }
     trimmed
+}
+
+/// The token count of the verbatim tail a fold would keep — measured with the caller's ruler, on
+/// the same [`split_tail_safe`] cut [`fold_history`] uses. Diagnostic input for the re-fold witness
+/// line; never a trigger by itself.
+#[must_use]
+pub fn tail_token_count<T: HistoryItem + Clone>(
+    history: &[T],
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> usize {
+    let (_, tail) = split_tail_safe(history, limits.tail_count);
+    tail.iter().map(estimate).sum()
+}
+
+/// Whether the verbatim tail has to lose items to the **token cap** — the sole trigger for
+/// re-running recall on a later fold (#303 S4, note 15730). Uses the same cut and trim as
+/// [`fold_history`], so the predicate cannot drift from the fold it predicts. A new cue alone
+/// never rebuilds the prefix.
+#[must_use]
+pub fn tail_overflows<T: HistoryItem + Clone>(
+    history: &[T],
+    limits: FoldLimits,
+    estimate: impl Fn(&T) -> usize,
+) -> bool {
+    let (_, mut tail) = split_tail_safe(history, limits.tail_count);
+    trim_tail_to_cap(&mut tail, limits.tail_token_cap, estimate) > 0
 }
 
 /// Why the fold refused to act on a thread.
@@ -1128,6 +1180,37 @@ mod tests {
     /// The test ruler: every item costs one token, so a token cap reads as an item count.
     fn unit_estimate(_: &TItem) -> usize {
         1
+    }
+
+    #[test]
+    fn tail_overflows_is_the_same_trim_the_fold_performs() {
+        // #303 S4: the re-fold predicate must agree with `fold_history`'s own tail trim — it is
+        // built on the same split/trim, not a second copy of the rule.
+        let history = [
+            TItem::UserText("u1"),
+            TItem::AssistantText("a1"),
+            TItem::UserText("u2"),
+            TItem::AssistantText("a2"),
+            TItem::UserText("u3"),
+            TItem::AssistantText("a3"),
+            TItem::UserText("u4"),
+        ];
+        let tight = FoldLimits {
+            budget: 1,
+            tail_count: 4,
+            tail_token_cap: 3,
+        };
+        assert!(
+            tail_overflows(&history, tight, unit_estimate),
+            "a 4-item tail under a 3-token cap must report overflow"
+        );
+        assert_eq!(tail_token_count(&history, tight, unit_estimate), 4);
+        let roomy = FoldLimits {
+            budget: 1,
+            tail_count: 4,
+            tail_token_cap: 8,
+        };
+        assert!(!tail_overflows(&history, roomy, unit_estimate));
     }
 
     #[test]
