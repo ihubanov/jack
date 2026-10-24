@@ -552,13 +552,34 @@ mod tests {
         dir
     }
 
+    /// Install `body` at `path` as an executable without ever holding a write fd for the inode
+    /// this process execs (#300 / #166). Writing `path` in place leaves a window where a
+    /// concurrent `fork()` inherits the write fd, and the child's `execve` then fails with
+    /// ETXTBSY ("Text file busy"). The write runs in a short-lived `sh` child (stage, chmod,
+    /// rename) that has exited before this returns; see `sage_wipe_empties.rs::write_executable`
+    /// for the measurements behind this shape.
+    fn write_executable(path: &Path, body: &str) -> PathBuf {
+        let staging = path.with_extension("tmp-install");
+        // Paths and body travel as positional args, never interpolated into the script.
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+            .arg("sh")
+            .arg(&staging)
+            .arg(body)
+            .arg(path)
+            .status()
+            .expect("install judge child");
+        assert!(
+            status.success(),
+            "the judge-child installer failed: {status}"
+        );
+        path.to_path_buf()
+    }
+
     fn child_script(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("judge-child.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-        path
+        write_executable(&path, &format!("#!/bin/sh\n{body}\n"))
     }
 
     /// A fake child that answers one verdict per request, echoing the request id. Responses go
