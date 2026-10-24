@@ -595,6 +595,7 @@ mod tests {
             1,
             TurnMetrics {
                 elapsed_ms: 1000,
+                input_tokens: 0,
                 output_tokens: 0,
                 time_to_first_token_ms: None,
             },
