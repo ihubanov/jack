@@ -1077,20 +1077,35 @@ impl Agent {
             // and the transcript carry ([`provider_failure_detail`]) — one formatter, not two.
             jack_provider::debug::log(&provider_failure_detail(err));
         }
-        // §13 (#303 S2): a **finished** turn is recorded here — once per `run_with`, so every
-        // `Ok` path (normal end, turn cap, abort) is covered and no path can double-record. A
-        // provider error returns no `RunResult` and so has no finished turn to record; the
-        // failure itself is already reported by the caller. Fail-soft inside: never an error.
-        if let (Ok(run), Some(capture)) = (&result, &self.memory) {
-            capture.record_turn(
-                &run.messages,
-                history_len,
-                &run.outcome,
-                run.turns,
-                self.tasks.len().saturating_sub(spawned_before),
-                self.config.session_id.as_deref(),
-                observer,
-            );
+        // §13 (#303 S2): a **verified** turn is recorded here — once per `run_with`, so no path
+        // can double-record. The verified bit (§13.8 `:530`) is the same signal that ends a turn
+        // normally: `EndTurn`. Every other outcome — turn cap, abort, stop-condition — and every
+        // provider error **drops** what the model staged and records nothing; a mid-turn belief
+        // must never persist unverified. Order is the spec's: commit the staged facts first, then
+        // record the turn's own observation. Fail-soft inside: never an error.
+        if let Some(capture) = &self.memory {
+            match &result {
+                Ok(run) => {
+                    let verified = matches!(run.outcome, TurnOutcome::EndTurn);
+                    capture.finish_turn(verified, observer);
+                    if verified {
+                        capture.record_turn(
+                            &run.messages,
+                            history_len,
+                            &run.outcome,
+                            run.turns,
+                            self.tasks.len().saturating_sub(spawned_before),
+                            self.config.session_id.as_deref(),
+                            observer,
+                        );
+                    }
+                }
+                Err(_) => {
+                    // The provider error is already reported by the caller; the turn did not
+                    // verify, so anything staged is dropped and nothing is recorded.
+                    capture.finish_turn(false, observer);
+                }
+            }
         }
         result
     }

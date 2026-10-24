@@ -89,6 +89,36 @@ pub trait SageTransport {
     /// [`SageError::Transport`] if the node cannot be reached; [`SageError::Rejected`] if the
     /// node answers with an error.
     fn call(&self, tool: &str, input: &Value) -> Result<Value, SageError>;
+
+    /// §13.8 commit: write one record **now**. The harness calls this at verified turn end; the
+    /// model's `sage_remember` tool call never reaches it.
+    ///
+    /// A staging-only transport has nothing to commit, so the default refuses loudly rather than
+    /// pretending a write landed.
+    ///
+    /// # Errors
+    ///
+    /// [`SageError::Transport`] when this transport has no commit route.
+    fn commit_remember(&self, _request: &RememberRequest) -> Result<(), SageError> {
+        Err(SageError::Transport(
+            "this SAGE transport stages records only; it has no commit route".into(),
+        ))
+    }
+
+    /// §13.8 commit: write **everything staged this turn**, returning how many records landed.
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure, after the buffer has been drained (a retry must not double-write
+    /// a record that already landed).
+    fn commit_staged(&self) -> Result<usize, SageError> {
+        Ok(0)
+    }
+
+    /// §13.8 drop: discard everything staged this turn, returning how many records were dropped.
+    fn drop_staged(&self) -> usize {
+        0
+    }
 }
 
 /// A typed SAGE client over a [`SageTransport`].
@@ -151,6 +181,29 @@ impl<T: SageTransport> SageClient<T> {
     /// [`SageError`] if the node is unreachable or the response is malformed.
     pub fn remember(&self, request: &RememberRequest) -> Result<StagedRecord, SageError> {
         self.call_typed("sage_remember", request)
+    }
+
+    /// §13.8 commit of one record at verified turn end (the harness path; not the tool path).
+    ///
+    /// # Errors
+    ///
+    /// [`SageError`] if the node is unreachable or refuses the write.
+    pub fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
+        self.transport.commit_remember(request)
+    }
+
+    /// §13.8 commit of every fact the model staged this turn.
+    ///
+    /// # Errors
+    ///
+    /// The first submit failure; the buffer is drained either way.
+    pub fn commit_staged(&self) -> Result<usize, SageError> {
+        self.transport.commit_staged()
+    }
+
+    /// §13.8 drop of every staged fact (an unverified turn commits nothing).
+    pub fn drop_staged(&self) -> usize {
+        self.transport.drop_staged()
     }
 
     /// `sage_reflect` (spec §4): submit a per-task fitness reflection.

@@ -449,8 +449,10 @@ pub struct HttpSageConfig {
     /// A domain restriction applied when the request does not set `domain` (`JACK_SAGE_DOMAIN`).
     /// The observed capture sent `""` (no restriction).
     pub domain_tag: Option<String>,
-    /// Whether `sage_remember` also submits the fact to the node (the commit half of the round
-    /// trip). The write shape is observed in the same capture (`POST /v1/memory/submit`).
+    /// Whether `sage_remember` submits **at the tool call** instead of staging for the harness
+    /// (§13.8 `:530`). Production reads `false`: a mid-turn write has no verified bit. Kept as a
+    /// field because the fence/read-back tests and any explicit single-round-trip caller still
+    /// exercise the call-time arm.
     pub commit_on_remember: bool,
     /// Opt-in read-back of a just-committed write (`JACK_SAGE_VERIFY_WRITE`, #210).
     ///
@@ -522,7 +524,11 @@ impl HttpSageConfig {
             top_k: OBSERVED_TOP_K,
             provider: OBSERVED_PROVIDER.to_string(),
             domain_tag,
-            commit_on_remember: true,
+            // §13.8 (`:530`): `remember` **stages**; the harness commits at the verified turn
+            // end. `true` here wrote a mid-turn fact with no verified bit, which is the exact
+            // anti-pattern the spec forbids and the opposite of what the model-visible
+            // `UNGROUNDED_NOTE` (`response.rs:227`) promises the model.
+            commit_on_remember: false,
             // #210: the write's read-back is opt-in. Absent/false keeps the write a single
             // round-trip; `1`/`true` asks for the landing assertion.
             verify_write: std::env::var(VERIFY_WRITE_ENV)
@@ -689,6 +695,11 @@ pub struct HttpSageTransport {
     /// of this transport, so at most **one** SAGE write is in flight per process. Across processes
     /// of the same user (who shares one signing key) the fence is handled by the held-retry below.
     write_lock: Arc<Mutex<()>>,
+    /// §13.8 stage-then-commit (`:530`): what the model staged with `sage_remember` during the
+    /// current turn. Nothing here has been written to the node; the harness commits or drops it
+    /// at turn end, once per turn. Shared by every clone so the CLI's sink handle and the tool
+    /// transport are the same buffer.
+    staged: Arc<Mutex<Vec<RememberRequest>>>,
 }
 
 /// The held-fence retry schedule for a SAGE write: 2/4/6 s between attempts (#238, port of the
@@ -732,6 +743,7 @@ impl HttpSageTransport {
             config,
             signer,
             write_lock: Arc::new(Mutex::new(())),
+            staged: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -936,6 +948,25 @@ impl HttpSageTransport {
         self.submit_with_schedule(request, &schedule)
     }
 
+    /// §13.8: commit one record **now** — the harness path, at verified turn end. This is the
+    /// same signed `POST /v1/memory/submit` the legacy call-time arm used; only *when* it runs
+    /// changes (the verified-end gate, never a mid-turn tool call).
+    fn commit_now(&self, request: &RememberRequest) -> Result<(), SageError> {
+        self.submit(request)
+    }
+
+    /// §13.8: take everything staged this turn out of the buffer. Draining before submitting is
+    /// deliberate — a record that already landed must never be resubmitted (no idempotency key
+    /// for non-task memory would double-write it).
+    fn take_staged(&self) -> Vec<RememberRequest> {
+        std::mem::take(
+            &mut *self
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     /// [`Self::submit`] with an explicit retry schedule (the unit tests pass `&[]` or zero-length
     /// delays so the fence logic is exercised without a real 2/4/6 s wait).
     fn submit_with_schedule(
@@ -1120,7 +1151,21 @@ impl SageTransport for HttpSageTransport {
                         tool: tool.to_string(),
                         detail: e.to_string(),
                     })?;
-                if self.config.commit_on_remember {
+                // §13.8 (`:530`) — **stage during the turn, commit at the verified end.** The
+                // default arm below writes nothing: the request lands in this transport's staged
+                // buffer and the harness commits or drops it at turn end (§13.8 `:530`). That is
+                // what makes the model-visible note (``StagedRecord::ungrounded``) true.
+                //
+                // `commit_on_remember` is the **legacy** call-time arm (it predates #303 S2 and
+                // writes mid-turn with no verified bit). It is off in the production config; it
+                // survives only so a caller that explicitly wants the old single round-trip can
+                // still ask for it, and so its fence/read-back tests keep a home.
+                if !self.config.commit_on_remember {
+                    self.staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(request);
+                } else {
                     // Best-effort commit: the *staging* contract is client-side and does not
                     // depend on the node, so a failed write still returns the observed staging
                     // result (a node that is down must not turn "record" into a hard error).
@@ -1181,6 +1226,26 @@ impl SageTransport for HttpSageTransport {
                 "SAGE tool `{other}` is not on the observed wire"
             ))),
         }
+    }
+
+    fn commit_remember(&self, request: &RememberRequest) -> Result<(), SageError> {
+        self.commit_now(request)
+    }
+
+    fn commit_staged(&self) -> Result<usize, SageError> {
+        // Drained up front: a failure must not leave landed records in the buffer to be written
+        // again. The first error is returned; whatever landed stays landed.
+        let pending = self.take_staged();
+        let mut landed = 0usize;
+        for request in &pending {
+            self.commit_now(request)?;
+            landed += 1;
+        }
+        Ok(landed)
+    }
+
+    fn drop_staged(&self) -> usize {
+        self.take_staged().len()
     }
 }
 
@@ -1280,6 +1345,66 @@ mod egress_tests {
                 "`{tool}` must name the missing write route: {err}"
             );
         }
+    }
+
+    // ---- #303 S2: stage-then-commit (§13.8 `:530`) ---------------------------------------------
+
+    /// `sage_remember` **stages** and writes nothing. The endpoint below is closed, so any submit
+    /// would fail the call — a returned staged record therefore proves no request was made.
+    #[test]
+    fn remember_stages_without_reaching_the_node() {
+        let t = transport("http://127.0.0.1:1");
+        let out = t
+            .call("sage_remember", &json!({"content": "a fact"}))
+            .unwrap();
+        assert_eq!(out["staged"].as_bool(), Some(true));
+        assert_eq!(
+            t.staged.lock().unwrap().len(),
+            1,
+            "the record is staged client-side, not written"
+        );
+    }
+
+    /// A verified turn end commits every staged record — one submit each, buffer drained.
+    #[test]
+    fn a_verified_turn_end_commits_every_staged_record() {
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![ok.clone(), ok]);
+        let t = transport(&endpoint);
+        t.call("sage_remember", &json!({"content": "first"}))
+            .unwrap();
+        t.call("sage_remember", &json!({"content": "second"}))
+            .unwrap();
+        assert_eq!(t.staged.lock().unwrap().len(), 2);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "staging a record must make no request"
+        );
+
+        assert_eq!(t.commit_staged().unwrap(), 2);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one submit per staged record");
+        assert_eq!(
+            request_body(&seen[0])["content"].as_str(),
+            Some("first"),
+            "the staged payloads are what lands"
+        );
+        assert_eq!(request_body(&seen[1])["content"].as_str(), Some("second"));
+        assert!(
+            t.staged.lock().unwrap().is_empty(),
+            "the buffer is drained: a landed record is never resubmitted"
+        );
+    }
+
+    /// An unverified turn drops everything staged and sends nothing.
+    #[test]
+    fn an_unverified_turn_drops_staged_without_a_request() {
+        let t = transport("http://127.0.0.1:1");
+        t.call("sage_remember", &json!({"content": "unverified"}))
+            .unwrap();
+        assert_eq!(t.drop_staged(), 1);
+        assert_eq!(t.commit_staged().unwrap(), 0, "nothing is left to commit");
     }
 
     // ---- #238: the signing-key fence on the write path -----------------------------------------

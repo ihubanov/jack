@@ -68,8 +68,8 @@ crates/jack-provider/src/lib.rs:94	Match arm on `ADAPTER_ANTHROPIC` — the Mess
 # lines below) and no allowlist entry is needed for the message.
 crates/jack-sage/src/wire.rs:66	Value OBSERVED on the peer's capture; required for interop (the `provider` field Jack must send/accept)
 crates/jack-sage/src/wire.rs:69	Value OBSERVED on the peer's capture; required for interop (the captured agent's own `domain_tag`)
-crates/jack-sage/src/wire.rs:585	Default key DIRECTORY, observed on the peer's installation — the live on-disk locator; renaming it silently breaks an existing setup
-crates/jack-sage/src/wire.rs:586	Default key FILENAME, observed on the peer's installation; `ops/sage-url-ownership-gate.sh` plants the key at this path, so renaming also breaks that gate
+crates/jack-sage/src/wire.rs:591	Default key DIRECTORY, observed on the peer's installation — the live on-disk locator; renaming it silently breaks an existing setup
+crates/jack-sage/src/wire.rs:592	Default key FILENAME, observed on the peer's installation; `ops/sage-url-ownership-gate.sh` plants the key at this path, so renaming also breaks that gate
 # ---------------------------------------------------------------------------------------------
 # jack-cli — the #158 plugin-root contract: the ON-DISK manifest directory name every plugin root
 # carries (docs/spec/plugins/plugin-load-path.md §2). Not prose and not a vendor claim: it is the
