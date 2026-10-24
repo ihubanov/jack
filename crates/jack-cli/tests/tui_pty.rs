@@ -4576,3 +4576,1540 @@ fn source_gate_numbers_are_unique() {
          {duplicates:?}"
     );
 }
+
+// ===========================================================================
+// #306 / #303 ACCEPTANCE — the spec-lane scenarios, `#[ignore]`d until the harness feature lands.
+//
+// These are written to the CONTRACT and deliberately skipped, so a green CI run cannot be
+// mistaken for a passing acceptance. Each one names the slice that must land before its
+// `#[ignore]` is removed; removing it then produces a REAL red witness, not a vacuous pass.
+//
+// Every row drives the shipped binary under a real pty (`Session`) through a CONTENT-ROUTED
+// scripted gateway. Routing is by the request's top-level `model`: the lead runs `JACK_MODEL`;
+// each child is dispatched with an Agent-tool `model` override (`child-a` / `child-b`), which
+// `ChildFactory::build` applies (crates/jack-cli/src/subagents.rs). A pure connection-order
+// script would race the lead's post-tool call against the child's first model call, so the
+// route is a field of the request, never an arrival index.
+//
+// Where a child seam exists the assertion reads it — which model calls happened and what they
+// carried (`GatewayLog`) — and only then reads the rendered grid for the user surface. No
+// assertion rests on a prompt string, and none claims a behaviour the gateway itself scripted.
+//
+// Contract sources: #306 description; #306 build contract (notes 15456/15472); the operator's
+// live-status addition (note 15455); #303 note 15465 (active-thread tier) and note 15480 (the
+// S2a/S2b split). H- rows are bound in the #303 build contract note (15359) and the S2b note.
+// ---------------------------------------------------------------------------
+
+/// One scripted SSE reply, optionally held so the child is observably still running.
+#[derive(Clone)]
+struct GatewayReply {
+    body: String,
+    delay: Duration,
+}
+
+impl GatewayReply {
+    fn now(body: String) -> Self {
+        Self {
+            body,
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn held(body: String, delay: Duration) -> Self {
+        Self { body, delay }
+    }
+}
+
+/// A model gateway scripted by the request's top-level `model`: a child route answers the child's
+/// model override; every other request takes the next lead reply (the last repeats).
+struct GatewayScript {
+    lead: Vec<GatewayReply>,
+    children: Vec<(String, Vec<GatewayReply>)>,
+}
+
+/// What the gateway was asked, in arrival order — the child-seam evidence a grid assertion alone
+/// cannot give. `served` counts child replies actually written, so "still running" is measured
+/// (its final reply has not been served) rather than inferred from the clock.
+#[derive(Default)]
+struct GatewayLog {
+    lead: Vec<serde_json::Value>,
+    children: Vec<(String, serde_json::Value)>,
+    served: std::collections::BTreeMap<String, usize>,
+}
+
+impl GatewayLog {
+    fn lead_count(&self) -> usize {
+        self.lead.len()
+    }
+
+    /// The lead request body as text (an empty string when that call has not happened).
+    fn lead_body_text(&self, index: usize) -> String {
+        self.lead
+            .get(index)
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    }
+
+    fn child_calls(&self, model: &str) -> usize {
+        self.children.iter().filter(|(m, _)| m == model).count()
+    }
+
+    fn child_served(&self, model: &str) -> usize {
+        *self.served.get(model).unwrap_or(&0)
+    }
+}
+
+/// Parse the JSON body out of a raw HTTP request (`head\r\n\r\nbody`).
+fn request_json(raw: &[u8]) -> Option<serde_json::Value> {
+    let sep = find_bytes(raw, b"\r\n\r\n")?;
+    serde_json::from_slice(&raw[sep + 4..]).ok()
+}
+
+/// Serve a scripted model gateway on loopback. A held reply sleeps on its own writer thread, so a
+/// still-running child never blocks the lead's next request (the `status?` and stall rows need
+/// both in flight at once).
+fn serve_gateway(script: GatewayScript) -> (String, Arc<Mutex<GatewayLog>>) {
+    assert!(
+        !script.lead.is_empty(),
+        "a gateway script needs at least one lead reply"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind scripted gateway");
+    let addr = listener.local_addr().expect("scripted gateway addr");
+    let log = Arc::new(Mutex::new(GatewayLog::default()));
+    let hits = Arc::clone(&log);
+    std::thread::spawn(move || {
+        let mut lead_i = 0usize;
+        let mut child_i: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let raw = read_full_request(&mut sock);
+            let body = request_json(&raw).unwrap_or(serde_json::Value::Null);
+            let model = body
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let (reply, served_model) = match script.children.iter().position(|(m, _)| *m == model)
+            {
+                Some(route) => {
+                    let replies = &script.children[route].1;
+                    let index = {
+                        let mut n = child_i.entry(model.clone()).or_insert(0);
+                        let seen = *n;
+                        *n += 1;
+                        seen
+                    };
+                    let reply = replies[index.min(replies.len() - 1)].clone();
+                    hits.lock().unwrap().children.push((model.clone(), body));
+                    (reply, Some(model))
+                }
+                None => {
+                    let index = lead_i.min(script.lead.len() - 1);
+                    lead_i += 1;
+                    let reply = script.lead[index].clone();
+                    hits.lock().unwrap().lead.push(body);
+                    (reply, None)
+                }
+            };
+            let GatewayReply { body, delay } = reply;
+            let writer_log = Arc::clone(&hits);
+            std::thread::spawn(move || {
+                let mut sock = sock;
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(response.as_bytes());
+                let _ = sock.flush();
+                // Counted only when the reply is actually WRITTEN: a held final reply is the
+                // evidence that the child was still running at the assertion point.
+                if let Some(model) = served_model {
+                    *writer_log.lock().unwrap().served.entry(model).or_insert(0) += 1;
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), log)
+}
+
+/// A loopback `/v1/judge` stub. `answer` receives the parsed request and returns the response
+/// JSON (`{ "results": { "<check-id>": { "p_yes": p } } }`). Unanswered check ids are omitted,
+/// which is the judge's fail-open `None`.
+fn serve_judge<F>(answer: F) -> String
+where
+    F: Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge stub");
+    let addr = listener.local_addr().expect("judge stub addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let raw = read_full_request(&mut sock);
+            let body = request_json(&raw).unwrap_or(serde_json::Value::Null);
+            let out = answer(&body).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                out.len(),
+                out
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Boot the shipped TUI against a scripted gateway, with per-test env and extra argv.
+fn boot_accept(
+    base_url: &str,
+    home: &std::path::Path,
+    child_env: &[(&str, &str)],
+    extra: &[&str],
+) -> Session {
+    let sess = Session::start_full(base_url, home, extra, true, child_env, true);
+    if !sess.wait_until(|s| s.composer_row_index().is_some()) {
+        report_blocked("the composer never appeared");
+    }
+    sess
+}
+
+/// Type `text` and press Enter, with the short gap the dispatch reader needs (the same rhythm the
+/// existing gates use for a prompt).
+fn submit(sess: &Session, text: &str) {
+    sess.send(text.as_bytes());
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r");
+}
+
+/// A scripted `Agent` tool call that dispatches `child_model` in the background.
+fn agent_call(id: &str, description: &str, prompt: &str, child_model: &str) -> String {
+    tool_use_turn_body(
+        id,
+        "Agent",
+        // No `subagent_type`: the child gets the default (general-purpose) allowlist, so a tool
+        // the acceptance needs (e.g. `SendMessage`) is not refused by an Explore allowlist before
+        // the feature under test is reached.
+        &serde_json::json!({
+            "description": description,
+            "prompt": prompt,
+            "run_in_background": true,
+            "model": child_model,
+        })
+        .to_string(),
+    )
+}
+
+/// The `[thread]` lines the active-thread tier wrote to `JACK_DYN_MEM_DEBUG_FILE`.
+fn thread_lines(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with("[thread]"))
+        .map(str::to_string)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// #303 S2b — the crash-recovery shadow (note 15480; architect Flags 1 + 2 and core's S2b note,
+// 2026-10-24).
+//
+// ONE shadow record per live session, so a mid-turn crash is recognisable on the next start.
+// Pinned shape and lifecycle from core's settled note at `566eef87` (main contains !704/1ad9079b):
+//
+//   <config-home>/dynmem/active-<key>.json    one JSON object
+//   key = the sid with each byte outside [A-Za-z0-9-] encoded `_XX` hex; the exact `sid` is also a
+//   field inside as the cross-check. A UUID sid is entirely inside the class, so key == sid.
+//   shape: {sid, turn, capture, standing: [pin], pins: [pin], resolved: [pin]}
+//   capture ∈ {session_start, per_turn}
+//   `turn` = `ThreadState.turn`. There is NO `phase` field: zero `phase`/`Phase`/`phase_reset`
+//   symbols exist in jack-dynmem + jack-core — one counter, so one name.
+//   pin = {id, text (verbatim, ≤1500 chars), topic, kind ∈ {objective, referent}, turn, touched}
+//   `turn` and `touched` are both u64 (core, 2026-10-24). Content = exactly the injected request
+//   state, nothing invented: on a fresh config home every one of the three pin arrays is [] —
+//   `ThreadState::new(true)` starts empty and `restore_done` over an empty done ledger restores
+//   nothing.
+//   replaced atomically: the writer writes `active-<key>.json.tmp` — the final path plus `.tmp` —
+//   then renames it over the final path. After a COMPLETED write no `active-*.tmp` remains; a
+//   crash MID-write can leave one, so the rows assert "no stranded tmp after completion", never
+//   "a tmp can never exist".
+//   superseded = the OLD record is ABSENT — no marker field, no empty-object state
+//
+// Capture points: `session_start` after the done-ledger restore and before the first model request;
+// `per_turn` in the existing fire-and-forget tier thread after `observe_turn`, off the reply path.
+// At each VERIFIED TURN END the turn path removes this sid's file (NotFound ignored) and then
+// writes the new `per_turn` record carrying the new turn. A crash between remove and write loses
+// both — accepted by design: no window exists where a finished turn's shadow is readable.
+//
+// Acceptance across a restart is EQUALITY, not ordering: accept iff `sid` is the current session
+// AND `turn == ThreadState.turn`; any mismatch in EITHER direction deletes the record and recovers
+// nothing. `turn` does not survive a restart — ThreadState has no serde (thread.rs:272-302), it is
+// initialised to 0 (:326), its only mutation is `saturating_add(1)` (:525), and `restore_done`
+// (:347-350) fills only `resolved`; restored pins carry `turn: 0` (done.rs:62-71) — so a crash-left
+// `turn: 1` is STALE, never "the future". Fail-open: the reader never fails a turn.
+//
+// Accepted bounded leak: records left by a crashed process under a DEAD sid are never collected.
+// Per-sid filenames plus "never delete another session's shadow" mean no cross-session sweep can be
+// safe, since any sweep is exactly the deletion race Flag 1 closed. At most one small file per
+// crash. A sweep must not be added later as a fix. Confirmed by core (2026-10-24): every operation
+// targets exactly `active-<this session's key>.json` and the writer never enumerates the directory,
+// so a dead-sid file is untouched — see accept_303_s2b_dead_sid_record_is_not_swept.
+// ---------------------------------------------------------------------------
+
+/// The S2b shadow records on disk: every `<config-home>/dynmem/active-*.json` that parses.
+/// A stranded `.tmp` is deliberately excluded here — it is not a live record (`shadow_dirents`
+/// is what exposes one).
+fn live_shadows(home: &std::path::Path) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(home.join("dynmem")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("active-") && name.ends_with(".json")
+        })
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .filter_map(|text| serde_json::from_str(&text).ok())
+        .collect()
+}
+
+/// Every `active-*` dirent — a live record OR a `active-<key>.json.tmp` stranded by a writer that
+/// died mid-write (the tmp name is `<final path>.tmp`; a completed write renames it away).
+fn shadow_dirents(home: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(home.join("dynmem")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("active-"))
+        .collect()
+}
+
+fn shadow_str<'a>(record: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    record.get(key).and_then(serde_json::Value::as_str)
+}
+
+fn shadow_u64(record: &serde_json::Value, key: &str) -> Option<u64> {
+    record.get(key).and_then(serde_json::Value::as_u64)
+}
+
+fn sorted_keys(value: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = value
+        .as_object()
+        .map(|object| object.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    keys.sort_unstable();
+    keys
+}
+
+/// The record's shape, settled by core at `566eef87`: exactly these six names. `phase` must NOT
+/// appear — there is one counter and its name is `turn`.
+fn assert_shadow_shape(record: &serde_json::Value) {
+    assert_eq!(
+        sorted_keys(record),
+        ["capture", "pins", "resolved", "sid", "standing", "turn"],
+        "the shadow shape is pinned as {{sid, turn, capture, standing, pins, resolved}} and \
+         nothing else — `phase` is not a field, `turn` is the one counter (#303 S2b)"
+    );
+    assert!(
+        matches!(
+            shadow_str(record, "capture"),
+            Some("session_start" | "per_turn")
+        ),
+        "`capture` is one of session_start|per_turn, found {:?}",
+        record.get("capture")
+    );
+    assert!(
+        shadow_str(record, "sid").is_some_and(|sid| !sid.is_empty()),
+        "the record carries no raw session id — the keyed stem is path safety only, the sid field \
+         is the cross-check (#303 S2b)"
+    );
+    assert!(
+        shadow_u64(record, "turn").is_some(),
+        "`turn` is pinned as a u64: {:?}",
+        record.get("turn")
+    );
+    for array in ["standing", "pins", "resolved"] {
+        let entries = record
+            .get(array)
+            .and_then(serde_json::Value::as_array)
+            .unwrap_or_else(|| panic!("`{array}` is not an array: {:?}", record.get(array)));
+        for pin in entries {
+            assert_pin_shape(array, pin);
+        }
+    }
+}
+
+/// One pin: `{id, text, topic, kind, turn, touched}`. `turn` and `touched` are both u64 (core,
+/// 2026-10-24) — the type is asserted, not just the key's presence.
+fn assert_pin_shape(array: &str, pin: &serde_json::Value) {
+    assert_eq!(
+        sorted_keys(pin),
+        ["id", "kind", "text", "topic", "touched", "turn"],
+        "a `{array}` pin is pinned as {{id, text, topic, kind, turn, touched}}: {pin:?}"
+    );
+    assert!(
+        shadow_str(pin, "id").is_some_and(|id| !id.is_empty()),
+        "a `{array}` pin carries no id: {pin:?}"
+    );
+    let text = shadow_str(pin, "text")
+        .unwrap_or_else(|| panic!("a `{array}` pin's text is not a string: {pin:?}"));
+    assert!(
+        text.chars().count() <= 1500,
+        "a `{array}` pin's text exceeds the pinned 1500-char cap ({} chars)",
+        text.chars().count()
+    );
+    assert!(
+        shadow_str(pin, "topic").is_some(),
+        "a `{array}` pin carries no topic string: {pin:?}"
+    );
+    assert!(
+        matches!(shadow_str(pin, "kind"), Some("objective" | "referent")),
+        "a `{array}` pin's kind is objective|referent, found {:?}",
+        pin.get("kind")
+    );
+    assert!(
+        shadow_u64(pin, "turn").is_some(),
+        "a `{array}` pin's turn is not a u64: {:?}",
+        pin.get("turn")
+    );
+    assert!(
+        shadow_u64(pin, "touched").is_some(),
+        "a `{array}` pin's touched is not a u64 (core pinned the type): {:?}",
+        pin.get("touched")
+    );
+}
+
+/// The on-disk key for a sid, per core's settled rule: every byte outside `[A-Za-z0-9-]` becomes
+/// `_XX` hex. A UUID sid is entirely inside the class, so the key is the sid itself; the helper
+/// exists so the rule is asserted at the seam rather than restated in prose.
+fn shadow_key(sid: &str) -> String {
+    let mut key = String::with_capacity(sid.len());
+    for byte in sid.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' {
+            key.push(byte as char);
+        } else {
+            key.push_str(&format!("_{byte:02X}"));
+        }
+    }
+    key
+}
+
+/// Poll until a live shadow satisfies `pred`, or the deadline passes.
+fn wait_shadow<P>(home: &std::path::Path, secs: u64, mut pred: P) -> Option<serde_json::Value>
+where
+    P: FnMut(&serde_json::Value) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(record) = live_shadows(home).into_iter().find(|record| pred(record)) {
+            return Some(record);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const BRIEF_A: &str = "survey the parser internals";
+const BRIEF_B: &str = "watch the CI pipeline";
+const RESULT_A: &str = "the parser drops empty input at line 88";
+const RESULT_B: &str = "CI is green on job build";
+
+/// #306 S1 row 1 — a finished background report is relayed with **no further user input**.
+///
+/// Contract: when a background sub-agent finishes, the interactive session starts a lead turn on
+/// its own; the report is never waited on by a user message. Closing assertion: the relayed
+/// outcome renders after the dispatch turn ends and the gateway records the autonomous lead call.
+#[test]
+#[ignore = "#306 S1: the interactive driver does not yet wake on a background report"]
+fn accept_306_report_is_relayed_with_no_user_input() {
+    let _serial = pty_lock();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Find why the parser drops empty input.",
+                "child-a",
+            )),
+            GatewayReply::now(text_turn_body("Explore is on it; I will report back.")),
+            GatewayReply::now(text_turn_body(RESULT_A)),
+        ],
+        children: vec![(
+            "child-a".to_string(),
+            vec![GatewayReply::now(text_turn_body(RESULT_A))],
+        )],
+    });
+    let home = private_home("306-relay");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "find the parser bug and report back to me");
+
+    // Nothing else is typed after this point — that is the row's whole point.
+    let relayed = sess.wait_until(|s| s.grid_text().contains(RESULT_A));
+    let leads = log.lock().unwrap().lead_count();
+    assert!(
+        relayed,
+        "the finished background report was NEVER relayed without user input (#306 S1). \
+         lead requests={leads}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        leads >= 3,
+        "no autonomous lead turn started: the lead made {leads} request(s), so the report waited \
+         for a user message (#306 S1)"
+    );
+}
+
+/// #306 S1 row 3 — a report that lands while the user is typing is relayed, never lost.
+///
+/// The discriminating assertion is ORDER at the seam: the user's second turn is answered first
+/// (`lead[2]` carries their words), and the relay turn is the one after it (`lead[3]` carries the
+/// folded report). A harness that relays mid-typing would invert those two.
+#[test]
+#[ignore = "#306 S1: pending_relay / composer-empty gating is not built"]
+fn accept_306_report_arriving_while_user_types_is_not_lost() {
+    let _serial = pty_lock();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Find why the parser drops empty input.",
+                "child-a",
+            )),
+            GatewayReply::now(text_turn_body("Explore is on it.")),
+            GatewayReply::now(text_turn_body("Lexer check queued after the current turn.")),
+            GatewayReply::now(text_turn_body(RESULT_A)),
+        ],
+        children: vec![(
+            "child-a".to_string(),
+            // Held past the typing window: the report must arrive WHILE the user's text is
+            // unsent, so the row tests the queue rather than a relay that already happened.
+            vec![GatewayReply::held(
+                text_turn_body(RESULT_A),
+                Duration::from_millis(5000),
+            )],
+        )],
+    });
+    let home = private_home("306-typing");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "find the parser bug and report back to me");
+    assert!(
+        sess.wait_until(|_| log.lock().unwrap().lead_count() >= 2),
+        "the dispatch turn never ended"
+    );
+
+    // The child is still held, so type WITHOUT submitting: the report lands while the composer
+    // is non-empty, which is exactly the queueing arm.
+    sess.send(b"also check the lexer");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !sess.grid_text().contains(RESULT_A),
+        "the report was relayed while the composer held unsent user text — it must wait for the \
+         user's turn to end (or for idle), never interleave it (#306 S1)"
+    );
+    sess.send(b"\r");
+
+    let seen = sess.wait_until(|s| {
+        s.grid_text().contains("Lexer check queued") && s.grid_text().contains(RESULT_A)
+    });
+    let (leads, second, third) = {
+        let log = log.lock().unwrap();
+        (
+            log.lead_count(),
+            log.lead_body_text(2),
+            log.lead_body_text(3),
+        )
+    };
+    assert!(
+        seen,
+        "the pending report was lost when a user turn intervened (#306 S1). lead requests={leads}\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        leads >= 4,
+        "the report was never relayed after the user's turn: lead requests={leads}"
+    );
+    assert!(
+        second.contains("also check the lexer"),
+        "the user's turn was not the request immediately after the report arrived — the relay \
+         interleaved with a running/typed turn"
+    );
+    assert!(
+        third.contains(RESULT_A),
+        "the relay turn did not carry the folded report ({RESULT_A})"
+    );
+}
+
+/// #306 S1 row 2 — two children finishing together are relayed in ONE lead turn.
+///
+/// The count is the assertion: dispatch A → dispatch B → end → began, plus exactly ONE relay turn.
+/// A second relay turn would be a fifth lead request (and is the defect the row exists to catch).
+#[test]
+#[ignore = "#306 S1: coalescing + one autonomous turn per batch is not built"]
+fn accept_306_two_reports_are_relayed_in_one_turn() {
+    let _serial = pty_lock();
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Find why the parser drops empty input.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call(
+                "agent-b",
+                BRIEF_B,
+                "Watch the CI pipeline and report the outcome.",
+                "child-b",
+            )),
+            GatewayReply::now(text_turn_body("Both are working; I will report back.")),
+            GatewayReply::now(text_turn_body(&format!(
+                "Explore A: {RESULT_A}. Explore B: {RESULT_B}."
+            ))),
+        ],
+        children: vec![
+            (
+                "child-a".to_string(),
+                vec![GatewayReply::now(text_turn_body(RESULT_A))],
+            ),
+            (
+                "child-b".to_string(),
+                vec![GatewayReply::now(text_turn_body(RESULT_B))],
+            ),
+        ],
+    });
+    let home = private_home("306-two");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser and watch CI, then report back");
+
+    let both =
+        sess.wait_until(|s| s.grid_text().contains(RESULT_A) && s.grid_text().contains(RESULT_B));
+    assert!(both, "both finished reports were not relayed (#306 S1)");
+    // Let any spurious second relay turn reach the gateway before counting.
+    std::thread::sleep(Duration::from_millis(500));
+    let (leads, relay) = {
+        let log = log.lock().unwrap();
+        (log.lead_count(), log.lead_body_text(3))
+    };
+    assert_eq!(
+        leads, 4,
+        "two reports finishing together must be relayed in ONE turn: expected 4 lead requests \
+         (two dispatches, the turn end, one relay), saw {leads}"
+    );
+    assert!(
+        relay.contains(RESULT_A) && relay.contains(RESULT_B),
+        "the single relay turn did not carry BOTH folded reports"
+    );
+}
+
+/// #306 S1/row 6 — the report-back gate forces a continuation when the final message is only
+/// bookkeeping. The judge stub answers the `report` check below the bar (0.0); the harness must
+/// inject its nudge and run exactly one more turn that tells the user the outcome.
+#[test]
+#[ignore = "#306: the gate exists but no autonomous turn reaches it yet"]
+fn accept_306_report_back_gate_blocks_bookkeeping_only_final_message() {
+    let _serial = pty_lock();
+    let checks = Arc::new(Mutex::new(0u32));
+    let hits = Arc::clone(&checks);
+    let judge = serve_judge(move |body| {
+        let mut results = serde_json::Map::new();
+        if let Some(map) = body.get("checks").and_then(serde_json::Value::as_object) {
+            if map.contains_key("report") {
+                *hits.lock().unwrap() += 1;
+                results.insert("report".to_string(), serde_json::json!({ "p_yes": 0.0 }));
+            }
+        }
+        serde_json::json!({ "results": results })
+    });
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Find why the parser drops empty input.",
+                "child-a",
+            )),
+            GatewayReply::now(text_turn_body("Explore is on it.")),
+            GatewayReply::now(text_turn_body("Standing by — no action needed.")),
+            GatewayReply::now(text_turn_body(RESULT_A)),
+        ],
+        children: vec![(
+            "child-a".to_string(),
+            vec![GatewayReply::now(text_turn_body(RESULT_A))],
+        )],
+    });
+    let home = private_home("306-gate");
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+    submit(&sess, "find the parser bug and report back to me");
+
+    let relayed = sess.wait_until(|s| s.grid_text().contains(RESULT_A));
+    let (leads, last) = {
+        let log = log.lock().unwrap();
+        (log.lead_count(), log.lead_body_text(3))
+    };
+    let consulted = *checks.lock().unwrap();
+    assert!(
+        relayed,
+        "the bookkeeping-only final message was accepted: the outcome was never told to the user \
+         (#306 report-back gate). lead requests={leads}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        leads, 4,
+        "the gate must force EXACTLY ONE continuation: expected 4 lead requests, saw {leads}"
+    );
+    assert!(
+        consulted >= 1,
+        "the gate never consulted its judge — the forced continuation has no measured cause"
+    );
+    assert!(
+        last.contains("[report-back]"),
+        "the fourth lead request does not carry the harness nudge; the continuation was not \
+         the gate's"
+    );
+}
+
+/// #306 S2 (operator addition, note 15455) — the user surface shows a live line per running
+/// child, and the child was a REAL background child (the gateway saw its model calls and its
+/// tool round). Both children are still running: their final replies have not been served.
+#[test]
+#[ignore = "#306 S2: TaskEntry activity + the TUI teammate block are not wired"]
+fn accept_306_live_status_lines_show_running_children() {
+    let _serial = pty_lock();
+    let held = Duration::from_secs(10);
+    let child_script = || {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body(RESULT_A), held),
+        ]
+    };
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
+            GatewayReply::now(text_turn_body("Both are working.")),
+        ],
+        children: vec![
+            ("child-a".to_string(), child_script()),
+            ("child-b".to_string(), child_script()),
+        ],
+    });
+    let home = private_home("306-live");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser and watch CI");
+
+    let shown = sess.wait_until(|s| {
+        let grid = s.grid_text();
+        grid.contains(BRIEF_A) && grid.contains(BRIEF_B) && grid.contains("agent.rs")
+    });
+    let (calls_a, served_a, calls_b, served_b) = {
+        let log = log.lock().unwrap();
+        (
+            log.child_calls("child-a"),
+            log.child_served("child-a"),
+            log.child_calls("child-b"),
+            log.child_served("child-b"),
+        )
+    };
+    assert!(
+        shown,
+        "no live status line (name/brief/activity) for the running children (#306 S2)\n\
+         child-a calls={calls_a} served={served_a}; child-b calls={calls_b} served={served_b}\n\
+         grid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        calls_a >= 2 && calls_b >= 2,
+        "the status block did not correspond to real children: expected each child to make a \
+         tool round (2 calls), saw child-a={calls_a} child-b={calls_b}"
+    );
+    assert_eq!(
+        (served_a, served_b),
+        (1, 1),
+        "a child's final reply had already been served — the line was not read while it was \
+         RUNNING"
+    );
+}
+
+/// #306 S2 (note 15455) — a content milestone from a child reaches the lead without any user
+/// input. The child emits it with `SendMessage`; the lead's relay request must CARRY that line
+/// (seam evidence) and the surface must show the child's lifecycle notice.
+#[test]
+#[ignore = "#306 S2/R6: children have no SendMessage transport and no milestone notices"]
+fn accept_306_milestone_is_posted_without_a_prompt() {
+    let _serial = pty_lock();
+    let milestone = "opened MR !999";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(text_turn_body("Explore is on it.")),
+            GatewayReply::now(text_turn_body("Explore finished; see the notice above.")),
+        ],
+        children: vec![(
+            "child-a".to_string(),
+            vec![
+                GatewayReply::now(tool_use_turn_body(
+                    "msg-1",
+                    "SendMessage",
+                    &serde_json::json!({ "to": "lead", "message": milestone }).to_string(),
+                )),
+                GatewayReply::now(text_turn_body("done")),
+            ],
+        )],
+    });
+    let home = private_home("306-milestone");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser");
+
+    let posted = sess.wait_until(|s| s.grid_text().contains(milestone));
+    let (leads, carried) = {
+        let log = log.lock().unwrap();
+        let leads = log.lead_count();
+        (
+            leads,
+            (2..leads).any(|i| log.lead_body_text(i).contains(milestone)),
+        )
+    };
+    assert!(
+        posted && leads >= 3,
+        "the child's milestone never reached the user without a prompt (#306 S2/R6). \
+         lead requests={leads}\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        carried,
+        "no lead request after the dispatch carries the child milestone — nothing delivered it, \
+         so the rendered line could only be fabricated"
+    );
+}
+
+/// #306 S2 (note 15455) — `status?` mid-run is answered from the injected live state while both
+/// children keep running. The seam assertion is the `<teammates>` block in the status turn's
+/// request: the answer is grounded in rendered harness state, not invented by the model.
+#[test]
+#[ignore = "#306 S2: the <teammates> injection and the live block do not exist"]
+fn accept_306_status_question_is_answered_mid_run() {
+    let _serial = pty_lock();
+    let held = Duration::from_secs(10);
+    let child_script = || {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body(RESULT_A), held),
+        ]
+    };
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
+            GatewayReply::now(text_turn_body("Both are working.")),
+            GatewayReply::now(text_turn_body(
+                "Both teammates are running: A is reading agent.rs; B is watching CI.",
+            )),
+        ],
+        children: vec![
+            ("child-a".to_string(), child_script()),
+            ("child-b".to_string(), child_script()),
+        ],
+    });
+    let home = private_home("306-status");
+    let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    submit(&sess, "survey the parser and watch CI");
+    assert!(
+        sess.wait_until(|_| log.lock().unwrap().lead_count() >= 3),
+        "the dispatch turn never ended"
+    );
+
+    submit(&sess, "status?");
+    let answered = sess.wait_until(|s| s.grid_text().contains("Both teammates are running"));
+    let (status_body, served_a, served_b) = {
+        let log = log.lock().unwrap();
+        (
+            log.lead_body_text(3),
+            log.child_served("child-a"),
+            log.child_served("child-b"),
+        )
+    };
+    assert!(
+        answered,
+        "a mid-run `status?` was not answered (#306 S2)\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        status_body.contains("<teammates>")
+            && status_body.contains(BRIEF_A)
+            && status_body.contains(BRIEF_B),
+        "the status turn's request carries no live <teammates> state (or omits a child): the \
+         answer was not grounded in harness-rendered state"
+    );
+    assert_eq!(
+        (served_a, served_b),
+        (1, 1),
+        "a child was interrupted to answer `status?` — its final reply had already been served"
+    );
+}
+
+/// #306 S2 (note 15455) — a child that stops making progress is FLAGGED as stalled and is never
+/// auto-cancelled. `JACK_STALL_SECS=2`; the child's final reply is held well past that.
+#[test]
+#[ignore = "#306 S2: TaskStatus::Stalled and the stall watcher are not built"]
+fn accept_306_stalled_child_is_flagged_not_cancelled() {
+    let _serial = pty_lock();
+    let held = Duration::from_secs(10);
+    let child_script = || {
+        vec![
+            GatewayReply::now(tool_use_turn_body(
+                "read-1",
+                "Read",
+                &serde_json::json!({ "file_path": "crates/jack-core/src/agent.rs" }).to_string(),
+            )),
+            GatewayReply::held(text_turn_body(RESULT_A), held),
+        ]
+    };
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(agent_call(
+                "agent-a",
+                BRIEF_A,
+                "Survey the parser.",
+                "child-a",
+            )),
+            GatewayReply::now(agent_call("agent-b", BRIEF_B, "Watch CI.", "child-b")),
+            GatewayReply::now(text_turn_body("Both are working.")),
+        ],
+        children: vec![
+            ("child-a".to_string(), child_script()),
+            ("child-b".to_string(), child_script()),
+        ],
+    });
+    let home = private_home("306-stall");
+    let debug = home.join("jack-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[("JACK_DYN_MEM_THREAD", "0"), ("JACK_STALL_SECS", "2")],
+        &["--debug-file", debug_s.as_str()],
+    );
+    submit(&sess, "survey the parser and watch CI");
+
+    let flagged = sess.wait_until(|s| s.grid_text().contains("no activity for"));
+    let (served_a, served_b) = {
+        let log = log.lock().unwrap();
+        (log.child_served("child-a"), log.child_served("child-b"))
+    };
+    assert!(
+        flagged,
+        "no stalled notice appeared after >2 s of child inactivity (#306 S2)\ngrid:\n{}",
+        sess.grid_text()
+    );
+    assert_eq!(
+        (served_a, served_b),
+        (1, 1),
+        "a stalled child was auto-cancelled — stall flags, it never cancels (#306 S2)"
+    );
+    let log_text = std::fs::read_to_string(&debug).unwrap_or_default();
+    assert!(
+        log_text.contains("[teammate]") && log_text.contains("Stalled"),
+        "the stall transition is absent from the --debug log; the flag has no measured cause"
+    );
+}
+
+/// #303 (note 15465) — the active-thread tier across objective A → referent → standing rule →
+/// objective B → back to A → "thanks, that's done".
+///
+/// Each turn's judge verdict is scripted from the CONTRACT, not from the implementation: the pin
+/// check says yes only to an objective/referent, the switch check says yes only to B, and the
+/// retire checks say yes only to the closing turn. The `[thread] pins:` lines are the assertion
+/// surface (they quote every live pin verbatim).
+///
+/// Two clauses need the fold seam to be observable on the wire (a short scripted transcript never
+/// exceeds the fold budget): the rule's presence in the STANDING slots and A's presence in the
+/// done ledger. They are bound to the S2b/H- rows; they are deliberately NOT asserted here rather
+/// than asserted vacuously.
+///
+/// The "no added reply latency" clause is a design property of the fire-and-forget thread, not a
+/// wall-clock observable on a contended runner — timing it here would manufacture flakes (#244).
+///
+/// Scope note: the supervisor assigned this row from note 15465. A later architectural relay
+/// reports a narrowing to completion-only (active-thread per-turn pins out); that relay is
+/// unverified and is NOT treated as a ruling here. If it is confirmed, retarget this row rather
+/// than leaving a green skip standing in for the tier.
+#[test]
+#[ignore = "#303 S2b: standing/identity slots and retire-without-pin are not implemented"]
+fn accept_303_thread_tier_objective_switch_and_done() {
+    let _serial = pty_lock();
+    const TURN_A: &str = "Objective A: make the parser reject empty input";
+    const TURN_REFERENT: &str = "Also, when I say my table I mean the conformance fixtures table";
+    const TURN_RULE: &str = "Never touch the golden fixtures without asking";
+    const TURN_B: &str = "Objective B: speed up the lexer";
+    const TURN_BACK: &str = "Back to A: make the parser reject empty input again";
+    const TURN_DONE: &str = "thanks, that's done";
+    const TURN_AFTER: &str = "ok";
+
+    let judge_url = serve_judge(move |body| {
+        let turn = body
+            .pointer("/context/turn")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mut results = serde_json::Map::new();
+        if let Some(checks) = body.get("checks").and_then(serde_json::Value::as_object) {
+            for id in checks.keys() {
+                let p: f64 = match id.as_str() {
+                    "pin" => {
+                        if turn.contains("parser reject empty input") || turn.contains("my table") {
+                            0.95
+                        } else {
+                            0.05
+                        }
+                    }
+                    "switch" => {
+                        if turn.contains("speed up the lexer") {
+                            0.95
+                        } else {
+                            0.05
+                        }
+                    }
+                    // The referent turn names a term; every other pinnable turn is an objective.
+                    "head" => {
+                        if turn.contains("my table") {
+                            0.05
+                        } else {
+                            0.95
+                        }
+                    }
+                    // A retire check is keyed by the id of the pin it judges.
+                    _ => {
+                        if turn.contains("that's done") {
+                            0.95
+                        } else {
+                            0.05
+                        }
+                    }
+                };
+                results.insert(id.clone(), serde_json::json!({ "p_yes": p }));
+            }
+        }
+        serde_json::json!({ "results": results })
+    });
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-thread");
+    let debug = home.join("dynmem-debug.txt");
+    let debug_s = debug.to_str().expect("utf-8 debug path").to_string();
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_DYN_MEM_DEBUG_FILE", debug_s.as_str()),
+            ("JACK_JUDGE_URL", judge_url.as_str()),
+        ],
+        &[],
+    );
+
+    let turns = [
+        TURN_A,
+        TURN_REFERENT,
+        TURN_RULE,
+        TURN_B,
+        TURN_BACK,
+        TURN_DONE,
+        TURN_AFTER,
+    ];
+    for (index, text) in turns.iter().enumerate() {
+        submit(&sess, text);
+        let want = index + 1;
+        assert!(
+            sess.wait_until(|_| thread_lines(&debug).len() >= want),
+            "the tier did not judge turn {} ({text:?}); debug:\n{}",
+            index + 1,
+            std::fs::read_to_string(&debug).unwrap_or_default()
+        );
+    }
+
+    let lines = thread_lines(&debug);
+    assert!(
+        lines[0].contains(TURN_A),
+        "objective A was not pinned verbatim: {}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains(TURN_REFERENT),
+        "the referent turn was not pinned: {}",
+        lines[1]
+    );
+    assert!(
+        !lines[2].contains(TURN_RULE),
+        "a standing rule was pinned as a live OBJECTIVE {}. A standing rule belongs to the \
+         standing slots and is never retired by the objective path (#303 note 15465)",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains("speed up the lexer"),
+        "objective B was not pinned: {}",
+        lines[3]
+    );
+    assert!(
+        !lines[3].contains("parser reject empty input"),
+        "objective A survived the clean switch to B: {}",
+        lines[3]
+    );
+    assert!(
+        lines[4].contains("parser reject empty input"),
+        "objective A did not resurface when the user returned to it: {}",
+        lines[4]
+    );
+    assert!(
+        !lines[5].contains("parser reject empty input"),
+        "the objective the user closed with {TURN_DONE:?} stayed live: {}",
+        lines[5]
+    );
+    assert!(
+        !lines[5].contains(TURN_DONE),
+        "the closing acknowledgement was itself pinned as an objective: {}",
+        lines[5]
+    );
+    assert!(
+        !lines[6].contains("parser reject empty input"),
+        "objective A reappeared after the turn that resolved it: {}",
+        lines[6]
+    );
+}
+
+/// #303 S2b row 1 — the cold-start shadow carries the pinned shape, at turn 0, at the keyed path.
+///
+/// Shape `{sid, turn, capture, standing, pins, resolved}`, `capture == "session_start"`, and **no
+/// `phase` field** — `turn` IS `ThreadState.turn` and is the only counter. Turn is 0 because
+/// `ThreadState` is constructed with `turn: 0` and it is not restored: `thread.rs:272-302` (no
+/// serde), `:326` (initial value), `:347-350` (`restore_done` fills only `resolved`), all at
+/// `566eef87`.
+#[test]
+#[ignore = "#303 S2b: no cold-start shadow is written under dynmem/active-<key>.json"]
+fn accept_303_s2b_session_start_shadow_shape() {
+    let _serial = pty_lock();
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-start");
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let _sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+
+    let record = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "capture") == Some("session_start")
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no session_start shadow appeared under {:?}; records on disk = {:?}",
+            home.join("dynmem"),
+            live_shadows(&home)
+        )
+    });
+
+    assert_shadow_shape(&record);
+    assert_eq!(
+        shadow_u64(&record, "turn"),
+        Some(0),
+        "a cold start must record turn 0 — `turn` does not survive a restart \
+         (thread.rs:326 @ 566eef87)"
+    );
+    // The path rule is asserted, not restated: the record must live at the key computed from its
+    // own sid by core's `_XX` encoding.
+    let sid = shadow_str(&record, "sid").expect("the shadow has no sid");
+    let final_name = format!("active-{}.json", shadow_key(sid));
+    let keyed = home.join("dynmem").join(&final_name);
+    assert!(
+        keyed.is_file(),
+        "the shadow for sid {sid:?} is not at its keyed path {keyed:?}; dirents = {:?}",
+        shadow_dirents(&home)
+    );
+    // Fresh private home: nothing has been injected and the done ledger is empty, so all three pin
+    // arrays are [] — confirmed by core, 2026-10-24 (`ThreadState::new(true)` starts empty and
+    // `restore_done` over an empty ledger restores nothing).
+    for array in ["standing", "pins", "resolved"] {
+        assert!(
+            record
+                .get(array)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|entries| entries.is_empty()),
+            "`{array}` is not empty on a cold start of a fresh config home: {:?}",
+            record.get(array)
+        );
+    }
+    assert_eq!(
+        live_shadows(&home).len(),
+        1,
+        "one live session must publish exactly one shadow record"
+    );
+    // The tmp name is `<final path>.tmp` (core, 2026-10-24). A COMPLETED write leaves none: the
+    // single dirent must be the final name and the `.tmp` twin must be gone. A crash mid-write may
+    // legitimately leave one, so this asserts completion, never "a tmp can never exist".
+    assert_eq!(
+        shadow_dirents(&home),
+        [final_name.clone()],
+        "the store holds more than the one final record — a stranded `active-<key>.json.tmp` after \
+         a completed write, or a duplicate: {:?}",
+        shadow_dirents(&home)
+    );
+    assert!(
+        !home
+            .join("dynmem")
+            .join(format!("{final_name}.tmp"))
+            .exists(),
+        "the write's `active-<key>.json.tmp` survived a completed rename"
+    );
+}
+
+/// #303 S2b row 2 — the first VERIFIED TURN END replaces the start record with a `per_turn` record
+/// at the new turn. Superseded is an absence: after the turn there is exactly one record (no
+/// marker field, no turn-0 twin), and `turn == 1`.
+///
+/// Pairing: the gateway must have received the turn, so the record describes a real turn end and
+/// not a value the test could have produced by itself.
+#[test]
+#[ignore = "#303 S2b: the turn path never writes the per_turn shadow at turn end"]
+fn accept_303_s2b_per_turn_shadow_replaces_start_record() {
+    let _serial = pty_lock();
+    const TURN: &str = "Objective A: make the parser reject empty input";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-perturn");
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+
+    let start = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "capture") == Some("session_start")
+    })
+    .expect("precondition: the session_start shadow never appeared");
+    let sid = shadow_str(&start, "sid")
+        .expect("the session_start shadow has no sid")
+        .to_string();
+
+    submit(&sess, TURN);
+    let live = wait_shadow(&home, 30, |r| {
+        shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(1)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no per_turn shadow at turn 1 after the first verified turn; records on disk = {:?}; \
+             lead calls = {}",
+            live_shadows(&home),
+            log.lock().unwrap().lead_count()
+        )
+    });
+
+    assert_shadow_shape(&live);
+    assert_eq!(
+        shadow_str(&live, "sid"),
+        Some(sid.as_str()),
+        "the per_turn record belongs to a different session than the session_start record — one \
+         shadow per session, replaced in place (#303 S2b)"
+    );
+    assert_eq!(
+        live_shadows(&home).len(),
+        1,
+        "the superseded session_start record survived beside the per_turn one — superseded is FILE \
+         ABSENT, never a marker field: {:?}",
+        live_shadows(&home)
+    );
+    assert!(
+        log.lock()
+            .unwrap()
+            .lead_body_text(0)
+            .contains("parser reject empty input"),
+        "the record describes a turn the gateway never received — the pair must agree on the text"
+    );
+}
+
+/// #303 S2b row 3 — EACH verified turn end writes the new turn: turn two supersedes the turn-1
+/// record with a turn-2 `per_turn` record. `turn` is post-increment (`thread.rs:525` —
+/// `saturating_add(1)` is the first line of `observe_turn`).
+#[test]
+#[ignore = "#303 S2b: later turns do not advance the shadow turn"]
+fn accept_303_s2b_second_turn_advances_the_turn() {
+    let _serial = pty_lock();
+    const TURN: &str = "Objective A: make the parser reject empty input";
+    const TURN2: &str = "Objective B: speed up the lexer";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-turn2");
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+
+    submit(&sess, TURN);
+    assert!(
+        wait_shadow(&home, 30, |r| shadow_u64(r, "turn") == Some(1)).is_some(),
+        "precondition: no turn-1 record after turn one; records = {:?}",
+        live_shadows(&home)
+    );
+
+    submit(&sess, TURN2);
+    let live = wait_shadow(&home, 30, |r| {
+        shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(2)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "the second turn did not advance the shadow to turn 2; records = {:?}; lead calls = {}",
+            live_shadows(&home),
+            log.lock().unwrap().lead_count()
+        )
+    });
+
+    assert_shadow_shape(&live);
+    assert_eq!(
+        live_shadows(&home).len(),
+        1,
+        "the turn-1 record accumulated beside the turn-2 one — each turn end REPLACES it: {:?}",
+        live_shadows(&home)
+    );
+    assert!(
+        log.lock()
+            .unwrap()
+            .lead_body_text(1)
+            .contains("speed up the lexer"),
+        "the turn-2 record does not correspond to the second gateway request"
+    );
+}
+
+/// #303 S2b row 4 — a crash-left record is STALE on the next start. Acceptance is EQUALITY on
+/// `(sid, turn)`: a record written at turn 1 fails against a process whose `turn` is 0, is
+/// deleted, and is replaced by the current session's turn-0 `session_start` record.
+///
+/// The restart uses `--continue`, which reuses the latest session id
+/// (`crates/jack-core/src/session.rs:340-350`) — so the crash-left file IS this session's path, the
+/// one case in which a stale record is read at all. A record under a DEAD sid is never read and
+/// never collected (accepted bounded leak — see `accept_303_s2b_dead_sid_record_is_not_swept`).
+#[test]
+#[ignore = "#303 S2b: a crash-left record at turn 1 is not deleted by the next start"]
+fn accept_303_s2b_crash_left_record_is_stale_on_restart() {
+    let _serial = pty_lock();
+    const TURN: &str = "Objective A: make the parser reject empty input";
+    const TURN2: &str = "Objective B: speed up the lexer";
+    let (url, log) = serve_gateway(GatewayScript {
+        lead: vec![
+            GatewayReply::now(text_turn_body("Noted.")),
+            GatewayReply::held(text_turn_body("Still working."), Duration::from_secs(20)),
+        ],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-restart");
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    // The RESTARTED process must carry the same env: without `JACK_JUDGE_URL` the clean default
+    // judge is HTTP and would reach for a live endpoint (never let a gate depend on one).
+    let child_env = [
+        ("JACK_DYN_MEM_THREAD", "1"),
+        ("JACK_JUDGE_URL", judge.as_str()),
+    ];
+    let sess = boot_accept(&url, &home, &child_env, &[]);
+    let start = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "capture") == Some("session_start")
+    })
+    .expect("precondition: the session_start shadow never appeared");
+    let sid = shadow_str(&start, "sid")
+        .expect("the session_start shadow has no sid")
+        .to_string();
+
+    // Turn one completes, so the transcript exists and the turn-1 record is the one a crash in
+    // turn two leaves on disk.
+    submit(&sess, TURN);
+    assert!(
+        wait_shadow(&home, 30, |r| {
+            shadow_str(r, "capture") == Some("per_turn") && shadow_u64(r, "turn") == Some(1)
+        })
+        .is_some(),
+        "precondition: no turn-1 record after turn one; records = {:?}",
+        live_shadows(&home)
+    );
+
+    // Turn two is in flight when the process dies: no boundary, so turn 1 stays on disk.
+    submit(&sess, TURN2);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while log.lock().unwrap().lead_count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "turn two never reached the gateway"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(sess); // SIGKILL — the in-flight turn never reaches a boundary.
+    let crashed = live_shadows(&home);
+    assert_eq!(
+        crashed.len(),
+        1,
+        "the kill must leave exactly one record on disk, or this row cannot witness a discard: \
+         {:?}",
+        crashed
+    );
+    assert_eq!(
+        shadow_u64(&crashed[0], "turn"),
+        Some(1),
+        "the crash-left record must sit at turn 1: {:?}",
+        crashed[0]
+    );
+
+    // Cold start on the SAME config home with the SAME sid (`--continue`). `turn` is 0 again, so
+    // the turn-1 record fails the predicate and must be deleted, not recovered.
+    let sess2 = Session::start_full(&url, &home, &["--continue"], true, &child_env, true);
+    assert!(
+        sess2.wait_until(|s| s.composer_row_index().is_some()),
+        "the resumed session never reached the composer"
+    );
+    let fresh = wait_shadow(&home, 10, |r| {
+        shadow_str(r, "sid") == Some(sid.as_str())
+            && shadow_str(r, "capture") == Some("session_start")
+            && shadow_u64(r, "turn") == Some(0)
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "no turn-0 session_start record for sid {sid:?} after the restart; records = {:?}",
+            live_shadows(&home)
+        )
+    });
+    assert_shadow_shape(&fresh);
+    assert_eq!(
+        live_shadows(&home).len(),
+        1,
+        "the crash-left turn-1 record outlived the restart — acceptance is EQUALITY on \
+         (sid, turn), not ordering; records = {:?}",
+        live_shadows(&home)
+    );
+}
+
+/// #303 S2b row 5 — the accepted bounded leak, pinned as INTENT: a record under a DEAD sid is
+/// never read and never collected. Per-sid filenames plus "never delete another session's shadow"
+/// mean no cross-session sweep can be safe — any sweep is exactly the deletion race Flag 1 closed.
+///
+/// This row exists so a later "fix" that adds a sweep goes RED instead of silently deleting a live
+/// session's shadow. It asserts a leak on purpose; do not retarget it to a deletion.
+#[test]
+#[ignore = "#303 S2b: the store deletes another session's dead-sid record (a sweep is forbidden)"]
+fn accept_303_s2b_dead_sid_record_is_not_swept() {
+    let _serial = pty_lock();
+    const DEAD_SID: &str = "00000000-dead-4000-8000-000000000000";
+    let (url, _log) = serve_gateway(GatewayScript {
+        lead: vec![GatewayReply::now(text_turn_body("Noted."))],
+        children: vec![],
+    });
+    let home = private_home("303-s2b-deadsid");
+    let store = home.join("dynmem");
+    std::fs::create_dir_all(&store).expect("create the dynmem store");
+    // UUID sids are entirely inside [A-Za-z0-9-], so the key IS the sid; computed, not assumed.
+    let dead_path = store.join(format!("active-{}.json", shadow_key(DEAD_SID)));
+    let dead = serde_json::json!({
+        "sid": DEAD_SID,
+        "turn": 9u64,
+        "capture": "per_turn",
+        "standing": [],
+        "pins": [],
+        "resolved": [],
+    });
+    std::fs::write(&dead_path, dead.to_string()).expect("plant a dead-sid record");
+
+    let judge = serve_judge(|_| serde_json::json!({ "results": {} }));
+    let _sess = boot_accept(
+        &url,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "1"),
+            ("JACK_JUDGE_URL", judge.as_str()),
+        ],
+        &[],
+    );
+
+    // The current session publishes its own turn-0 record…
+    wait_shadow(&home, 10, |r| {
+        shadow_str(r, "capture") == Some("session_start")
+    })
+    .expect("the current session wrote no session_start shadow");
+    // …and the dead-sid file is left exactly as planted: no cross-session sweep.
+    let planted_text = std::fs::read_to_string(&dead_path).unwrap_or_else(|err| {
+        panic!(
+            "the dead-sid record was deleted ({err}) — a cross-session sweep is the deletion race \
+             Flag 1 closed and must not be added as a fix (core §4, accepted bounded leak)"
+        )
+    });
+    let planted: serde_json::Value =
+        serde_json::from_str(&planted_text).expect("the dead-sid record no longer parses");
+    assert_eq!(
+        planted, dead,
+        "the dead-sid record was rewritten — another session's shadow must never be touched"
+    );
+    assert_eq!(
+        live_shadows(&home).len(),
+        2,
+        "expected the dead-sid record beside the live one; found {:?}",
+        shadow_dirents(&home)
+    );
+}
