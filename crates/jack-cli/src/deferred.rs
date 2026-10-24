@@ -202,11 +202,11 @@ impl Gate for JudgeGate {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use jack_core::{ToolOutput, ToolRunner};
-    use jack_tools::{FIND_TOOLS, Outcome, Tool, ToolContext};
+    use jack_tools::{Outcome, Tool, ToolContext, FIND_TOOLS};
 
     /// Counts consultations and loads everything it is asked about, so a test can tell whether
     /// a path went through stage 2 at all.
