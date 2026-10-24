@@ -369,6 +369,11 @@ impl CompletionNotification {
     }
 }
 
+/// The wake callback an interactive driver installs so a report deposited while it waits for a
+/// keystroke wakes it instead of forcing a poll (#306 S1). Shared behind an `Arc` so every clone
+/// of the channel reaches the same callback.
+type ReportWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// The scheduler/notification channel `agents.rs:329` names as missing from the spawn seam: where a
 /// background child deposits its report (the sink) and where the lead collects it (the source).
 /// Cheap to clone; every clone shares one queue, so the runner and the lead can each hold one.
@@ -377,10 +382,24 @@ impl CompletionNotification {
 /// ([`Agent::with_background_reports`]), so a child's report reaches the lead **without the user
 /// prompting** for it. Every report is *also* retained whole — evidence the lead can cite on
 /// request (requirement 3), kept out of the reply by default.
-#[derive(Debug, Clone, Default)]
+///
+/// #306 S1 adds [`Self::on_report`]: a plain, runtime-agnostic wake hook so the interactive loop
+/// can leave its blocking input wait when a report lands. The hook is **not** a second consumer —
+/// the queue stays the one source of truth.
+#[derive(Clone, Default)]
 pub struct NotificationChannel {
     queue: Arc<Mutex<Vec<CompletionNotification>>>,
     evidence: Arc<Mutex<Vec<CompletionNotification>>>,
+    waker: Arc<Mutex<Option<ReportWaker>>>,
+}
+
+impl std::fmt::Debug for NotificationChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pending = self.queue.lock().map(|queue| queue.len()).unwrap_or(0);
+        f.debug_struct("NotificationChannel")
+            .field("pending", &pending)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NotificationChannel {
@@ -388,6 +407,14 @@ impl NotificationChannel {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Install the wake callback invoked after a report joins the queue (#306 S1). It runs on the
+    /// **depositing** thread, so it must be cheap and must not block on the session's executor —
+    /// the interactive driver's callback only calls `Notify::notify_one`. A later call replaces
+    /// the previous callback. Runtime-agnostic by design: core holds an ordinary closure.
+    pub fn on_report(&self, waker: impl Fn() + Send + Sync + 'static) {
+        *self.waker.lock().expect("notification waker poisoned") = Some(Arc::new(waker));
     }
 
     /// Deposit a completed child's report (called by the background scheduler). The report joins
@@ -401,6 +428,16 @@ impl NotificationChannel {
             .lock()
             .expect("notification evidence poisoned")
             .push(notification);
+        // Clone the callback out and release the lock BEFORE calling it, so a waker that (however
+        // indirectly) reaches back into the channel can never deadlock the depositing thread.
+        let waker = self
+            .waker
+            .lock()
+            .expect("notification waker poisoned")
+            .clone();
+        if let Some(waker) = waker {
+            waker();
+        }
     }
 
     /// Take every pending notification, oldest first (called by the lead). Does **not** clear the
@@ -3887,6 +3924,44 @@ mod tests {
             "the report is drained, not re-folded every turn"
         );
         assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    }
+
+    /// #306 S1: the interactive driver leaves its blocking input wait through this hook instead
+    /// of polling. It fires once per deposited report, and it is NOT a consumer — the queue still
+    /// holds the report for the lead's fold.
+    #[test]
+    fn a_report_wakes_the_installed_listener_and_stays_queued() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let channel = NotificationChannel::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        channel.on_report(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "no report yet");
+
+        channel.notify(CompletionNotification {
+            handle: SpawnHandle::new("spawn-w", "watch"),
+            report: "done".into(),
+            is_error: false,
+        });
+
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "the installed listener wakes once for the deposited report"
+        );
+        assert!(
+            !channel.is_empty(),
+            "the wake is not a consumer: the queue still holds the report for the fold"
+        );
+        assert_eq!(channel.drain().len(), 1);
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "draining does not fire the wake hook"
+        );
     }
 
     /// A resumed history: a lead that spawned one background teammate (`spawn-7`) that never

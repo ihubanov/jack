@@ -593,10 +593,24 @@ pub async fn run_interactive(
         &cwd,
         plugin_dirs,
     ));
-    // The free-lead wiring (#181): one channel shared by the `Agent`-tool runner (where a child's
-    // report lands) and the lead (drained at the top of each turn). The interactive loop reuses one
-    // `Agent` across turns, so a background report folds in on the next prompt.
-    let channel = NotificationChannel::new();
+    // The free-lead wiring (#181): the `Agent`-tool runner deposits a child's report on a
+    // `NotificationChannel`, and the lead (`Agent::with_background_reports`) drains it at the top
+    // of a turn. The interactive loop reuses one `Agent` across turns.
+    //
+    // #306 S1: TWO channels, so the *driver* owns the relay policy instead of the fold's timing.
+    // The dispatcher deposits into `reports_inbox`; the lead folds only `relay_reports`, which the
+    // driver fills at the instant it starts an autonomous turn. A report landing during a user
+    // turn therefore cannot be folded into that turn's mid-run tool loop — it waits for the turn
+    // to end — and a burst is drained into ONE relay request (coalescing).
+    let reports_inbox = NotificationChannel::new();
+    let relay_reports = NotificationChannel::new();
+    // The idle REPL waits for a keystroke OR a report. `Notify` stores a permit, so a report
+    // deposited between two waits is never missed (no polling).
+    let report_wake = Arc::new(tokio::sync::Notify::new());
+    {
+        let wake = Arc::clone(&report_wake);
+        reports_inbox.on_report(move || wake.notify_one());
+    }
     // #252: the queued-user-prompt channel, shared by the turn (which peeks it at every tool round,
     // non-destructively) and this loop (which deposits a prompt typed mid-turn and, once the turn
     // settles, drains it to give it its own turn).
@@ -615,7 +629,7 @@ pub async fn run_interactive(
         // derives the sub-agent trailer's `# Environment` block from them (P-22), so an interactive
         // child carries the same §2.11 text the lead does.
         facts.clone(),
-        channel.clone(),
+        reports_inbox.clone(),
         // #174 / umbrella #256: the interactive host arms the same lifecycle seam as `-p`, with
         // this session's id, transcript path and cwd.
         Some(jack_core::hooks::open_session_seam(
@@ -640,7 +654,7 @@ pub async fn run_interactive(
         agent_config,
     )
     .with_tools(tools, runner)
-    .with_background_reports(channel)
+    .with_background_reports(relay_reports.clone())
     .with_queued_prompts(queued_prompts.clone())
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
     // the fold recalls what this session has written (#235). Fail-open until memory exists.
@@ -874,21 +888,88 @@ pub async fn run_interactive(
             .map(|s| s.name.clone())
             .collect()
     };
+    // #306 S1: how long the inbox must stay quiet before a burst is relayed as ONE autonomous
+    // turn. Two children finishing "together" complete within a few milliseconds of each other;
+    // restarting this window on every arrival coalesces them, while a report that lands later
+    // (during the relay turn) still earns its own turn.
+    const RELAY_COALESCE: std::time::Duration = std::time::Duration::from_millis(250);
     loop {
-        // #252: a prompt typed while a turn was running was deposited on `queued_prompts` (below)
-        // rather than dropped. Once the turn settles, give the OLDEST such prompt its own turn
-        // before blocking on new input — the peek that already surfaced it was non-destructive.
-        let event = if let Some(queued) = queued_prompts.take_one() {
-            InputEvent::Submit { text: queued.text }
+        // #252 / #306 S1: pick the next turn. A prompt typed while a turn was running was
+        // deposited on `queued_prompts` rather than dropped, and always wins. Failing that, a
+        // finished background report becomes an AUTONOMOUS turn when the composer is empty (the
+        // user is idle); while the user is typing the report stays queued in `reports_inbox` and
+        // is delivered after their turn ends. Nothing is ever lost, and a relay never overtakes
+        // the user's own turn.
+        let (event, autonomous) = if let Some(queued) = queued_prompts.take_one() {
+            (InputEvent::Submit { text: queued.text }, false)
+        } else if !reports_inbox.is_empty() {
+            // A submit already queued in the input channel outranks a relay, so the user's own
+            // turn is never reordered behind an autonomous one.
+            match rx.try_recv() {
+                Ok(event) => (event, false),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    if ui.composer_text().trim().is_empty() {
+                        // Coalesce a burst: wait for a quiet window, restarting whenever another
+                        // report lands. Only then drain the whole batch into the fold channel.
+                        loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep(RELAY_COALESCE) => break,
+                                _ = report_wake.notified() => {}
+                            }
+                        }
+                        // A submit — or a draft — that landed during the window still outranks the
+                        // relay, so an autonomous turn never overtakes the user's own.
+                        match rx.try_recv() {
+                            Ok(event) => (event, false),
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                                if ui.composer_text().trim().is_empty() {
+                                    for report in reports_inbox.drain() {
+                                        relay_reports.notify(report);
+                                    }
+                                    // The request carries no user text; the folded report is the
+                                    // turn's input.
+                                    (
+                                        InputEvent::Submit {
+                                            text: String::new(),
+                                        },
+                                        true,
+                                    )
+                                } else {
+                                    match rx.recv().await {
+                                        Some(event) => (event, false),
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // The user is mid-draft: hold the report until their turn ends. The key
+                        // reader sends no event per keystroke, so block on the submit itself.
+                        match rx.recv().await {
+                            Some(event) => (event, false),
+                            None => break,
+                        }
+                    }
+                }
+            }
         } else {
-            match rx.recv().await {
-                Some(event) => event,
-                None => break,
+            tokio::select! {
+                event = rx.recv() => match event {
+                    Some(event) => (event, false),
+                    None => break,
+                },
+                // A report landed while the REPL was idle. Re-evaluate: an empty composer turns it
+                // into a relay above; a non-empty one leaves it queued for the user's turn end.
+                _ = report_wake.notified() => continue,
             }
         };
         match event {
             InputEvent::Submit { mut text } => {
-                if text.trim().is_empty() {
+                // An autonomous relay carries no user text: the folded report IS its input, and
+                // there is no user message to echo, journal, or record as the "last prompt".
+                if !autonomous && text.trim().is_empty() {
                     continue;
                 }
                 // T-42 (§9.2): a leading `!` runs the rest of the line as a SHELL command in the
@@ -1027,21 +1108,24 @@ pub async fn run_interactive(
                 // Render the user's own turn before the reply (#145): without this the transcript
                 // showed only the assistant's text, so the user's message was invisible and nothing
                 // marked who was speaking. Emitted before `agent.run` so it precedes the reply.
-                ui.emit(UiEvent::UserTurn {
-                    turn,
-                    text: text.clone(),
-                })
-                .await;
-
+                // #306 S1: an autonomous relay has no user turn to render or record — its input is
+                // the folded report the agent injects at the top of the run.
                 let start = history.len();
-                history.push(Message {
-                    role: Role::User,
-                    content: vec![ContentBlock::Text { text: text.clone() }],
-                    is_meta: false,
-                });
-                if let Some(session) = session.as_ref() {
-                    if let Err(err) = session.lock().unwrap().record_prompt(&text) {
-                        eprintln!("error: session: {err}");
+                if !autonomous {
+                    ui.emit(UiEvent::UserTurn {
+                        turn,
+                        text: text.clone(),
+                    })
+                    .await;
+                    history.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text { text: text.clone() }],
+                        is_meta: false,
+                    });
+                    if let Some(session) = session.as_ref() {
+                        if let Err(err) = session.lock().unwrap().record_prompt(&text) {
+                            eprintln!("error: session: {err}");
+                        }
                     }
                 }
 
@@ -1252,8 +1336,11 @@ pub async fn run_interactive(
                             if let Err(err) = session.record_message(&cancelled) {
                                 eprintln!("error: session: {err}");
                             }
-                            if let Err(err) = session.record_last_prompt(&text) {
-                                eprintln!("error: session: {err}");
+                            // #306 S1: an autonomous relay has no user prompt to record.
+                            if !autonomous {
+                                if let Err(err) = session.record_last_prompt(&text) {
+                                    eprintln!("error: session: {err}");
+                                }
                             }
                         }
                         history.push(cancelled.clone());
@@ -1266,19 +1353,27 @@ pub async fn run_interactive(
                         if let Some(session) = session.as_ref() {
                             let mut session = session.lock().unwrap();
                             // The observer already journaled every completed tool round; resume at
-                            // its high-water mark so nothing is written twice.
-                            let from = written
-                                .load(Ordering::SeqCst)
-                                .clamp(start + 1, result.messages.len());
+                            // its high-water mark so nothing is written twice. A user turn's
+                            // opening message was written by `record_prompt` (at `start`), so its
+                            // replay starts at `start + 1`; an autonomous relay has no such record,
+                            // and the folded report at `start` must be kept so the turn's assistant
+                            // reply never lands on disk without its input (#306 S1).
+                            let from = written.load(Ordering::SeqCst).clamp(
+                                if autonomous { start } else { start + 1 },
+                                result.messages.len(),
+                            );
                             for message in &result.messages[from..] {
                                 if let Err(err) = session.record_message(message) {
                                     eprintln!("error: session: {err}");
                                 }
                             }
-                            if let Err(err) =
-                                session.record_last_prompt_with_detail(&text, detail.as_deref())
-                            {
-                                eprintln!("error: session: {err}");
+                            // #306 S1: an autonomous relay has no user prompt to record.
+                            if !autonomous {
+                                if let Err(err) =
+                                    session.record_last_prompt_with_detail(&text, detail.as_deref())
+                                {
+                                    eprintln!("error: session: {err}");
+                                }
                             }
                         }
                         // #229 req 1/4: a turn that streamed live already rendered its text and
@@ -1304,12 +1399,16 @@ pub async fn run_interactive(
                         // on-disk with no explanation.
                         let detail = jack_core::provider_failure_detail(&err);
                         if let Some(session) = session.as_ref() {
-                            if let Err(record_err) = session
-                                .lock()
-                                .unwrap()
-                                .record_last_prompt_with_detail(&text, Some(&detail))
-                            {
-                                eprintln!("error: session: {record_err}");
+                            // #306 S1: an autonomous relay has no user prompt to record; the
+                            // failed turn is still reported to the user below.
+                            if !autonomous {
+                                if let Err(record_err) = session
+                                    .lock()
+                                    .unwrap()
+                                    .record_last_prompt_with_detail(&text, Some(&detail))
+                                {
+                                    eprintln!("error: session: {record_err}");
+                                }
                             }
                         }
                         eprintln!("error: {detail}");
