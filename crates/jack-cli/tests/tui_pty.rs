@@ -5116,9 +5116,8 @@ fn accept_306_two_reports_are_relayed_in_one_turn() {
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser and watch CI, then report back");
 
-    let both = sess.wait_until(|s| {
-        s.grid_text().contains(RESULT_A) && s.grid_text().contains(RESULT_B)
-    });
+    let both =
+        sess.wait_until(|s| s.grid_text().contains(RESULT_A) && s.grid_text().contains(RESULT_B));
     assert!(both, "both finished reports were not relayed (#306 S1)");
     // Let any spurious second relay turn reach the gateway before counting.
     std::thread::sleep(Duration::from_millis(500));
