@@ -609,6 +609,19 @@ def _step_file(dir_path, label):
     return os.path.join(dir_path, re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-") + ".txt")
 
 
+def refuse(message):
+    """Stop with status 2 — the INCOMPARABLE / vacuous-comparison exit.
+
+    The status is load-bearing, not decoration: the CI slice-diff step treats rc=1 as a valid
+    outcome ("the slice changed the render") and rc=2 as the only red. A bare
+    `sys.exit(message)` exits 1, so a harness defect (missing manifest or step, mismatched
+    window, mismatched mock scenario) would be read as a legitimate DIFFERENT render. Print the
+    reason, then exit 2.
+    """
+    print(message, file=sys.stderr)
+    sys.exit(2)
+
+
 def load_baseline(dir_path, steps):
     """The recorded reference grids: the ORACLE when no live --ref is given.
 
@@ -619,7 +632,7 @@ def load_baseline(dir_path, steps):
     for label in step_labels(steps):
         fn = _step_file(dir_path, label)
         if not os.path.exists(fn):
-            sys.exit(f"tui_parity_gate: baseline has no {fn!r} — refusing a vacuous PASS")
+            refuse(f"tui_parity_gate: baseline has no {fn!r} — refusing a vacuous PASS")
         with open(fn) as f:
             snaps.append((label, f.read().rstrip("\n")))
     return snaps
@@ -666,17 +679,17 @@ def load_capture(dir_path):
     """
     manifest_path = os.path.join(dir_path, "manifest.json")
     if not os.path.exists(manifest_path):
-        sys.exit(f"tui_parity_gate: {dir_path!r} has no manifest.json — not a capture directory")
+        refuse(f"tui_parity_gate: {dir_path!r} has no manifest.json — not a capture directory")
     with open(manifest_path) as f:
         manifest = json.load(f)
     labels = manifest.get("script")
     if not labels:
-        sys.exit(f"tui_parity_gate: {manifest_path!r} names no script — refusing a vacuous diff")
+        refuse(f"tui_parity_gate: {manifest_path!r} names no script — refusing a vacuous diff")
     snaps = []
     for label in labels:
         fn = _step_file(dir_path, label)
         if not os.path.exists(fn):
-            sys.exit(f"tui_parity_gate: capture has no {fn!r} — refusing a vacuous diff")
+            refuse(f"tui_parity_gate: capture has no {fn!r} — refusing a vacuous diff")
         with open(fn) as f:
             text = f.read()
         # An empty file is an EMPTY GRID (normalise() drops blank rows), not one blank row.
@@ -696,17 +709,17 @@ def compare_captures(before_dir, after_dir):
     bm, before = load_capture(before_dir)
     am, after = load_capture(after_dir)
     if bm.get("window") != am.get("window"):
-        sys.exit(f"tui_parity_gate: window mismatch {bm.get('window')} vs {am.get('window')} — "
-                 f"a before/after pair must be captured at the SAME window")
+        refuse(f"tui_parity_gate: window mismatch {bm.get('window')} vs {am.get('window')} — "
+               f"a before/after pair must be captured at the SAME window")
     if [l for l, _ in before] != [l for l, _ in after]:
-        sys.exit(f"tui_parity_gate: script mismatch {[l for l, _ in before]} vs "
-                 f"{[l for l, _ in after]} — a before/after pair must run the SAME script")
+        refuse(f"tui_parity_gate: script mismatch {[l for l, _ in before]} vs "
+               f"{[l for l, _ in after]} — a before/after pair must run the SAME script")
     # The script LABEL cannot see the mock scenario: the same script run with and without
     # `--mock-tool` would compare a tool-row capture against one that never made a tool call.
     # Missing key = the original text-only turn, so existing captures keep their meaning.
     if bm.get("mock_tool") != am.get("mock_tool"):
-        sys.exit(f"tui_parity_gate: mock-tool mismatch {bm.get('mock_tool')!r} vs "
-                 f"{am.get('mock_tool')!r} — a before/after pair must run the SAME mock scenario")
+        refuse(f"tui_parity_gate: mock-tool mismatch {bm.get('mock_tool')!r} vs "
+               f"{am.get('mock_tool')!r} — a before/after pair must run the SAME mock scenario")
     results = []
     for (label, br), (_, ar) in zip(before, after):
         diff = []
@@ -1080,8 +1093,11 @@ def self_test():
         try:
             load_baseline(td, st)
             bad("a missing baseline step must not load")
-        except SystemExit:
-            ok("a missing baseline step is exit 2, not a skip")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("a missing baseline step is exit 2, not a skip")
+            else:
+                bad(f"a missing baseline step must exit 2 for the CI wrapper, got {e.code}")
 
     # The #295 capture: the window is a PARAMETER (the 120x40 oracle path must stay untouched),
     # the record writer puts it in the manifest, and --diff names the STEP and ROW that moved.
@@ -1116,8 +1132,11 @@ def self_test():
         try:
             compare_captures(before_dir, after_dir)
             bad("a window mismatch must not compare")
-        except SystemExit:
-            ok("a window mismatch is exit 2, never a PASS")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("a window mismatch is exit 2, never a PASS")
+            else:
+                bad(f"a window mismatch must exit 2 for the CI wrapper, got {e.code}")
 
     # The U6 tool-result scenario: a DIFFERENT SSE shape (a `tool_use` block), a fixture that is
     # one LONG line, and a capture comparison that refuses to pair it with a text-only capture
@@ -1142,8 +1161,11 @@ def self_test():
         try:
             compare_captures(tool_dir, text_dir)
             bad("a mock-tool mismatch must not compare")
-        except SystemExit:
-            ok("a mock-tool mismatch is exit 2, never a PASS")
+        except SystemExit as e:
+            if e.code == 2:
+                ok("a mock-tool mismatch is exit 2, never a PASS")
+            else:
+                bad(f"a mock-tool mismatch must exit 2 for the CI wrapper, got {e.code}")
 
     if fails:
         print(f"SELF-TEST FAIL: {fails} case(s) failed.", file=sys.stderr)
