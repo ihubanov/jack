@@ -29,7 +29,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const CHILD_REPORT: &str = "CHILD-306-REPORT: the parser drops empty input at the lexer.";
-const DISPATCH_ANSWER: &str = "DISPATCHED-306: it is running, I will report back.";
+/// The first turn's own answer. Deliberately a DIFFERENT token from the relay's: if the run
+/// prints turn one and exits, `RELAYED-306` is absent and the `-p` witness fails.
+const FIRST_ANSWER: &str = "FIRST-306: it is running, I will report back.";
 const RELAY_ANSWER: &str = "RELAYED-306: the child says the lexer drops empty input.";
 /// The opener of `jack_core::BACKGROUND_RELAY_PROMPT` — the shared relay instruction. The prompt
 /// is quoted here rather than imported so the assertion reads as the wire text the model sees.
@@ -143,7 +145,7 @@ fn serve_gateway(
                     };
                     match index {
                         0 => agent_background_turn(child_model),
-                        1 => text_turn(DISPATCH_ANSWER),
+                        1 => text_turn(FIRST_ANSWER),
                         _ => text_turn(RELAY_ANSWER),
                     }
                 };
@@ -224,11 +226,13 @@ fn single_turn_run_waits_for_the_background_child_and_relays_its_report() {
         out.status
     );
 
-    // Text output prints the LAST turn's answer: the relay's, not the dispatch turn's.
+    // Text output prints the LAST turn's answer: the relay's, not the first turn's. The two
+    // answers carry different tokens on purpose, so a run that prints turn one and exits leaves
+    // `RELAYED-306` absent here.
     assert!(
         stdout.contains("RELAYED-306"),
-        "the printed answer is the dispatch turn's, so the background report was never relayed \
-         (#306). stdout={stdout}\nstderr: {stderr}"
+        "the printed answer is the first turn's (`FIRST-306`), so the background report was never \
+         relayed (#306). stdout={stdout}\nstderr: {stderr}"
     );
 
     let rows = leads.lock().unwrap().clone();
