@@ -1263,21 +1263,22 @@ def self_test():
             ok("the raw sidecar keeps the call row the normalised grid erased")
         else:
             bad(f"the raw sidecar must keep the call row verbatim: {call_raw!r}")
-        # The U6 block SHAPE. Both grids are copied from real CI traces, so the accept arm and the
-        # REJECT arm are measured, not imagined; a rule nobody watches reject is the
-        # printed-shape-with-a-green-job failure again.
+        # The U6 block SHAPE. These rows are PREFIXES of the measured grids (the full rows are 160
+        # columns wide) taken from the job artifacts, so the accept arm and the REJECT arm are
+        # measured, not imagined; a rule nobody watches reject is the
+        # printed-shape-with-a-green-job failure again. Verified on the artifacts themselves:
+        # 87311's capture and capture-b both reject, 87252's both accept.
         folded_rows = [
             "● Read(/tmp/tui-parity-fixture/long-tool-result.json)",
-            '  ⎿  {"matches":["crates/jack-tui/src/tool_render.rs:1:0",',
-            '     0","crates/jack-tui/src/tool_render.rs:3:0" … +825 chars',
+            '  ⎿  {"matches":["crates/jack-tui/src/tool_render.rs:1:0","crates/jack-tui/src/tool_render.rs:2:',
+            '     0","crates/jack-tui/src/tool_render.rs:3:0","crates/jack-tui/src/tool_render.rs:4:0","crates/jac … +825 chars',
             "",
             " jack ▸ PARITYOK",
         ]
         flush_rows = [
             "● Read(/tmp/tui-parity-fixture/long-tool-result.json)",
             "  ⎿",
-            '{"matches":["crates/jack-tui/src/tool_render.rs:1:0",',
-            '0","crates/jack-tui/src/tool_render.rs:3:0"',
+            '{"matches":["crates/jack-tui/src/tool_render.rs:1:0","crates/jack-tui/src/tool_render.rs:2:0","crates/jack-tui/src/tool_render.rs:3:0","crates/jack-tui/src/tool',
             "",
             " jack ▸ PARITYOK",
         ]
