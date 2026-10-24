@@ -3263,7 +3263,7 @@ mod tests {
         let agent = Agent::new(
             Box::new(provider),
             AgentConfig {
-                max_turns: 2,
+                max_turns: Some(2),
                 ..Default::default()
             },
         )
@@ -4137,7 +4137,7 @@ mod tests {
             Box::new(provider.clone()),
             AgentConfig {
                 model: "stub-model".into(),
-                max_turns: TURNS,
+                max_turns: Some(TURNS),
                 session_id: Some("sess-220".into()),
                 ..Default::default()
             },
@@ -4270,7 +4270,7 @@ mod tests {
             Box::new(provider.clone()),
             AgentConfig {
                 model: "stub-model".into(),
-                max_turns: TURNS,
+                max_turns: Some(TURNS),
                 session_id: Some("sess-shared".into()),
                 agent_id: Some("agent-7".into()),
                 ..Default::default()
@@ -4835,7 +4835,7 @@ mod tests {
             Box::new(provider.clone()),
             AgentConfig {
                 model: "stub-model".into(),
-                max_turns: TURNS,
+                max_turns: Some(TURNS),
                 session_id: Some("sess-scope-A".into()),
                 ..Default::default()
             },
