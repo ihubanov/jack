@@ -8,12 +8,13 @@
 
 use std::sync::Mutex;
 
-use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
+use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{
     agent_tool_definition, Agent, AgentConfig, AgentToolRunner, DispatchMode, DispatchSettings,
     SubagentRunner, SubagentSpec, TaskRegistry, TaskStatus, TurnObserver,
 };
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use serde_json::Value;
 
 const REQUEST: &str = "the release bundle gate rejects our archive every time; work out why";
 
@@ -67,19 +68,19 @@ fn enforced() -> DispatchSettings {
 #[derive(Default)]
 struct Recorder {
     decisions: Mutex<Vec<(bool, String)>>,
-    notices: Mutex<Vec<String>>,
 }
 
 impl TurnObserver for Recorder {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+
     fn dispatch_decision(&self, _mode: &str, armed: bool, _score: Option<f64>, reason: &str) {
         self.decisions
             .lock()
             .unwrap()
             .push((armed, reason.to_string()));
-    }
-
-    fn notice(&self, text: &str) {
-        self.notices.lock().unwrap().push(text.to_string());
     }
 }
 
@@ -87,7 +88,12 @@ fn tool_result(message: &Message) -> (&str, bool) {
     match &message.content[0] {
         ContentBlock::ToolResult {
             content, is_error, ..
-        } => (content.as_str(), *is_error),
+        } => (
+            content
+                .as_str()
+                .unwrap_or_else(|| panic!("expected a plain-text tool result, got {content}")),
+            *is_error,
+        ),
         other => panic!("expected a tool_result, got {other:?}"),
     }
 }
@@ -219,7 +225,7 @@ async fn a_refused_read_then_a_real_delegation_lands_a_child_in_the_registry() {
     let decisions = recorder.decisions.lock().unwrap().clone();
     assert_eq!(
         decisions,
-        vec![(true, "always".to_string()), (false, "ack".to_string())],
+        [(true, "always".to_string()), (false, "ack".to_string())],
         "turn 1 armed; the ack turn did not"
     );
 }
