@@ -320,6 +320,47 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     eprintln!("error: file-history: {err}");
                 }
             }
+            // #306 S1 (headless half): a background child can outlive the turn that dispatched it.
+            // The process must not exit while a child is still running or a finished report is
+            // still pending — otherwise the child dies with the runtime and its report is lost.
+            // Each relay is an ORDINARY turn: the same `run_with` path, the same fold (which injects
+            // the report as a meta user message) and the same report-back gate. No default timeout
+            // (R5): Ctrl-C is the operator's escape. The FIRST answer is not printed when a relay
+            // follows, so `-p` still ends with one answer — the final one, which names the outcome.
+            let mut result = result;
+            let mut messages = result.messages.clone();
+            while !prep.reports.is_empty() || prep.tasks.running() > 0 {
+                if prep.reports.is_empty() {
+                    // Nothing to fold yet. `notify_one` leaves a permit, so a report that landed
+                    // between the check above and this wait still wakes us immediately.
+                    prep.relay_wake.notified().await;
+                    continue;
+                }
+                let start = messages.len();
+                let relay = match prep
+                    .agent
+                    .run_with(messages.clone(), Some(&hook_observer))
+                    .await
+                {
+                    Ok(relay) => relay,
+                    Err(err) => {
+                        eprintln!("error: provider: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
+                // An autonomous turn has no user prompt to record (`record_prompt`), so only its
+                // messages are appended — the same shape the interactive driver journals.
+                if let Some(session) = prep.session.as_mut() {
+                    for message in &relay.messages[start..] {
+                        if let Err(err) = session.record_message(message) {
+                            eprintln!("error: session: {err}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                messages = relay.messages.clone();
+                result = relay;
+            }
             // #193: a turn that produced ZERO content blocks is NOT a success. `verdict` names
             // WHICH empty case it is (no model vs no content); the envelope carries a non-success
             // subtype and the process exits non-zero, so an empty turn can never read as an answer.
@@ -645,6 +686,14 @@ struct Prepared {
     /// §13 (#303 S2): the same capture the agent holds, kept for the session-end lifecycle
     /// observation. `None` when no bridge was reachable at startup.
     memory: Option<jack_core::MemoryCapture>,
+    /// #306 S1 (headless half): the same channel the lead folds and the background dispatcher
+    /// deposits into. The `-p` driver keeps the process alive until it is empty.
+    reports: NotificationChannel,
+    /// #306 S1: the spawn registry, so `-p` also waits for a child that has not finished yet.
+    tasks: Arc<jack_core::TaskRegistry>,
+    /// #306 S1: woken by [`NotificationChannel::on_report`] so the headless wait stops sleeping
+    /// the instant a report lands instead of polling the queue.
+    relay_wake: Arc<tokio::sync::Notify>,
 }
 
 /// Build the live provider, tools and session for a run. Shared by the single `-p` turn and the
@@ -814,6 +863,14 @@ async fn prepare(
     // Wrapping the existing runner in an `AgentToolRunner` intercepts `Agent` calls and dispatches
     // them; every other tool still falls through to `SendMessageRunner`.
     let channel = NotificationChannel::new();
+    // #306 S1 (headless half): `-p` waits for a background report after its turn ends, so the
+    // wake hook is installed here, once, on the one channel every child deposits into. The
+    // permit `notify_one` leaves behind closes the check-then-wait window in the driver loop.
+    let relay_wake = Arc::new(tokio::sync::Notify::new());
+    {
+        let wake = Arc::clone(&relay_wake);
+        channel.on_report(move || wake.notify_one());
+    }
     // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
     // runner (which registers every child it starts).
     let tasks = jack_core::TaskRegistry::shared();
@@ -845,7 +902,8 @@ async fn prepare(
         agent_config,
     )
     .with_tools(tools, runner)
-    .with_background_reports(channel)
+    // #306 S1: the driver keeps a clone so it can tell a pending report from none after `run`.
+    .with_background_reports(channel.clone())
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so the
     // fold recalls what this session has written (#235). Fail-open — an empty store leaves the
     // request byte-identical until memory exists (invariant 3).
@@ -861,7 +919,7 @@ async fn prepare(
     // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate, and
     // share the spawn record with the `Agent`-tool runner above.
     .with_auto_dispatch(dispatch_settings)
-    .with_task_registry(tasks);
+    .with_task_registry(tasks.clone());
     // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
     // node leaves it off — the startup notice above already names the absent bridge, and the turn
     // path stays byte-identical.
@@ -899,6 +957,9 @@ async fn prepare(
         peer_identity,
         hooks,
         memory,
+        reports: channel,
+        tasks,
+        relay_wake,
     })
 }
 
