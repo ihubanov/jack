@@ -210,9 +210,11 @@ impl ShadowLog {
 /// lock across a judge call, and the reply must not wait for it. The epoch is **monotonic and
 /// parity-typed**: opening bumps it to an odd value, closing bumps it to the next even one, so a
 /// writer that captured an earlier phase's epoch can never be mistaken for the current phase (a
-/// boolean cannot distinguish "closed" from "closed and re-opened"). The gate serialises the few
-/// microseconds of a write against a close — never a judge call — so a close deletes the file only
-/// when no writer is mid-write, and a writer refuses if the phase moved between capture and gate.
+/// boolean cannot distinguish "closed" from "closed and re-opened"). Opening is **idempotent**
+/// while a phase is open, because the agent opens once at construction and again at every run
+/// start; only closing moves to the next even value. The gate serialises the few microseconds of a
+/// write against a close — never a judge call — so a close deletes the file only when no writer is
+/// mid-write, and a writer refuses if the phase moved between capture and gate.
 #[derive(Debug, Clone)]
 pub struct ShadowPhase {
     log: ShadowLog,
@@ -249,8 +251,24 @@ impl ShadowPhase {
         self.epoch() % 2 == 1
     }
 
-    /// Open a phase: bump the epoch to the next odd value. Returns the new epoch.
+    /// Open a phase: if none is open, bump the epoch to the next odd value and return it; if one
+    /// is already open, return **the same epoch** unchanged. Returns the open epoch.
+    ///
+    /// Idempotence is required by the agent's call order: `begin_shadow` opens at construction (to
+    /// write the `session_start` record) and leaves the phase open, then `run_with` opens again at
+    /// every turn start. Bumping on the second call would flip the parity to "closed" and refuse
+    /// every `per_turn` write for the session's life — and leave `close()` on the wrong parity, so
+    /// the next turn's open lands even too. The gate is held so an open cannot interleave with a
+    /// close.
     pub fn open(&self) -> u64 {
+        let _gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        if epoch % 2 == 1 {
+            return epoch;
+        }
         self.epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -278,14 +296,19 @@ impl ShadowPhase {
         self.log.write(record).is_ok()
     }
 
-    /// Close the phase: bump the epoch to the next even value and remove the file. Waits only for a
-    /// writer's file I/O (never for a judge call), which is what makes the delete safe: no writer
-    /// can be mid-write after this returns, and any later writer sees a closed epoch.
+    /// Close the phase: if one is open, bump the epoch to the next even value and remove the file;
+    /// if none is open, do nothing (idempotent — a second close must not flip the parity back to
+    /// "open"). Waits only for a writer's file I/O (never for a judge call), which is what makes
+    /// the delete safe: no writer can be mid-write after this returns, and any later writer sees a
+    /// closed epoch.
     pub fn close(&self) {
         let _gate = self
             .gate
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if self.epoch.load(Ordering::SeqCst) % 2 == 0 {
+            return;
+        }
         self.epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.log.discard();
     }
@@ -452,6 +475,55 @@ mod tests {
             .read()
             .expect("the newer phase's record survives the late writer");
         assert_eq!(read.turn, 2, "neither overwritten nor deleted");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The agent's real call order: `begin_shadow` opens at construction (epoch 0 → 1, writes the
+    /// `session_start` record, leaves the phase open), then `run_with` opens again at the start of
+    /// every turn. The second open must keep the **same** phase; a bump would make the epoch even
+    /// (closed) and the tier thread's `per_turn` write would be refused on every turn — the
+    /// regression this test pins. The closing cycle must still work: close deletes and the next
+    /// open is a new odd phase.
+    #[test]
+    fn the_run_start_open_keeps_the_session_start_phase_open() {
+        let dir = scratch("run-open");
+        let log = ShadowLog::new(&dir, "s1");
+        let mut state = ThreadState::new(true).with_shadow_log(log.clone());
+        state.begin_shadow();
+        let start = state.shadow_phase().expect("armed").epoch();
+        assert_eq!(start % 2, 1, "session_start leaves the phase open");
+
+        // What `Agent::run_with` does at the start of every turn.
+        let run = state.shadow_phase().expect("armed").open();
+        assert_eq!(run, start, "a second open is a no-op, not a close");
+        assert!(
+            state.shadow_phase().expect("armed").is_open(),
+            "the phase is still open after the run-start open"
+        );
+
+        assert!(
+            state.write_shadow(CapturePoint::PerTurn),
+            "the per-turn write lands in the phase the run opened"
+        );
+        assert_eq!(
+            log.read().expect("the per-turn shadow is readable").capture,
+            CapturePoint::PerTurn
+        );
+
+        // The boundary still closes, and a second close is a no-op (it must not flip the parity
+        // back to "open").
+        let phase = state.shadow_phase().expect("armed");
+        phase.close();
+        assert!(!phase.is_open(), "a closed phase reports closed");
+        assert!(!log.path().exists(), "the boundary removes the shadow");
+        phase.close();
+        assert!(!phase.is_open(), "a second close is a no-op");
+        let next = state.shadow_phase().expect("armed").open();
+        assert_eq!(next, start + 2, "close then open advances two epochs");
+        assert!(
+            state.write_shadow(CapturePoint::PerTurn),
+            "the reopened phase writes"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
