@@ -138,6 +138,7 @@ impl MemoryCapture {
 
     /// Record a **finished turn** (§13.6): one observation always, plus a task record when the
     /// turn was multi-step. Returns the number of records stored.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_turn(
         &self,
         messages: &[Message],
