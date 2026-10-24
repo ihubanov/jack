@@ -61,9 +61,8 @@ use async_trait::async_trait;
 #[cfg(feature = "live-transport")]
 use jack_core::memory::{MemoryCapture, MemoryKind, MemoryRecord, MemorySink};
 use jack_sage::{
-    BacklogRequest, HookedSage, HttpSageTransport, MemoryType, RecallOutcome, RecallStatus,
-    ReflectRequest, RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest,
-    TurnRequest,
+    BacklogRequest, HookedSage, HttpSageTransport, RecallOutcome, RecallStatus, ReflectRequest,
+    RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest, TurnRequest,
 };
 use jack_tools::{Outcome, Tool, ToolContext, ToolSet};
 use serde_json::{json, Value};
@@ -733,8 +732,8 @@ impl MemorySink for SageMemorySink {
     fn write(&self, record: &MemoryRecord) -> Result<(), String> {
         let mut request = RememberRequest::new(record.content.clone());
         request.memory_type = Some(match record.kind {
-            MemoryKind::Observation => MemoryType::Observation,
-            MemoryKind::Task => MemoryType::Task,
+            MemoryKind::Observation => jack_sage::MemoryType::Observation,
+            MemoryKind::Task => jack_sage::MemoryType::Task,
         });
         request.domain = Some(record.domain.clone());
         request.confidence = Some(record.confidence);
