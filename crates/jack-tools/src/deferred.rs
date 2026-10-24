@@ -37,6 +37,9 @@ use crate::{Outcome, Tool, ToolContext};
 /// The tool name the loader is registered under — the name the model calls.
 pub const FIND_TOOLS: &str = "find_tools";
 
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
+const DESCRIPTION: &str = include_str!("descriptions/find_tools.txt");
+
 /// Policy for the deferred-tool layer.
 #[derive(Debug, Clone)]
 pub struct DeferredPolicy {
@@ -708,22 +711,18 @@ impl DeferredState {
                             .into_iter()
                             .enumerate()
                             .filter(|(_, p)| p.is_finite() && *p >= GATE_THRESHOLD)
-                            .map(|(pos, p)| (pos, p))
                             .collect();
                         survivors.sort_by(|a, b| {
                             b.1.partial_cmp(&a.1)
                                 .unwrap_or(std::cmp::Ordering::Equal)
                                 .then(a.0.cmp(&b.0))
                         });
-                        let names: Vec<String> = {
-                            let inner = self.lock();
-                            survivors
-                                .iter()
-                                .take(want)
-                                .map(|(pos, _)| inner.pool[shortlist[*pos]].name.clone())
-                                .collect()
-                        };
-                        names
+                        let inner = self.lock();
+                        survivors
+                            .iter()
+                            .take(want)
+                            .map(|(pos, _)| inner.pool[shortlist[*pos]].name.clone())
+                            .collect()
                     }
                     // Fail-open: no judgement is not a "no".
                     _ => {
@@ -1032,8 +1031,7 @@ impl Tool for FindTools {
     }
 
     fn description(&self) -> &str {
-        "Load tools that exist but are not currently available. Pass keywords describing \
-         what you want to do; matches are loaded and become callable on the next turn."
+        DESCRIPTION
     }
 
     fn schema(&self) -> Value {
@@ -1565,5 +1563,14 @@ mod tests {
             first.loaded, second.loaded,
             "same key returns the selection already made"
         );
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
+        assert_eq!(FindTools::new(state(pool())).description().len(), 302);
+        assert!(FindTools::new(state(pool()))
+            .description()
+            .starts_with("Load additional tools on demand."));
     }
 }

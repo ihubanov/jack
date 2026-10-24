@@ -19,6 +19,9 @@ use serde_json::{json, Value};
 
 use crate::{Outcome, Tool, ToolContext};
 
+/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
+const DESCRIPTION: &str = include_str!("descriptions/Glob.txt");
+
 /// The `Glob` tool.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Glob;
@@ -38,8 +41,7 @@ impl Tool for Glob {
     }
 
     fn description(&self) -> &str {
-        "Fast file pattern matching. Supports glob patterns like \"**/*.js\" or \"src/**/*.ts\"; \
-         returns matching file paths sorted by modification time."
+        DESCRIPTION
     }
 
     fn schema(&self) -> Value {
@@ -179,5 +181,14 @@ mod tests {
             other => panic!("expected Ok, got {other:?}"),
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn description_is_the_verbatim_reference_bytes() {
+        // Pinned from tools.json byte-for-byte; an edit or re-wrap moves the count.
+        assert_eq!(Glob::new().description().len(), 371);
+        assert!(Glob::new()
+            .description()
+            .starts_with("- Fast file pattern matching tool"));
     }
 }
