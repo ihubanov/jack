@@ -23,6 +23,7 @@ use serde_json::Value;
 use jack_dynmem::HistoryItem;
 
 use crate::dispatch::{self, DispatchSettings, DispatchState, DispatchTurn};
+use crate::memory::{MemoryCapture, MEMORY_NUDGE};
 use crate::stop::{StopCondition, TurnOutcome};
 use crate::tasks::TaskRegistry;
 
@@ -731,6 +732,9 @@ pub struct Agent {
     dispatch_judge: Option<Arc<dyn jack_dynmem::JudgeTransport>>,
     /// The children this agent has dispatched — the worker-cap input and the spawn evidence.
     tasks: Arc<TaskRegistry>,
+    /// §13 (#303 S2): the harness-side memory write path. `None` keeps the turn path
+    /// byte-identical — no nudge in the system prompt, no writes at turn end.
+    memory: Option<MemoryCapture>,
 }
 
 impl Agent {
@@ -756,7 +760,21 @@ impl Agent {
             dispatch_state: DispatchState::default(),
             dispatch_judge: None,
             tasks: TaskRegistry::shared(),
+            memory: None,
         }
+    }
+
+    /// Arm §13 turn-end **memory capture** (#303 S2).
+    ///
+    /// Once armed, every finished turn records one `observation` — plus a `task` record for
+    /// multi-step work — through the caller's bridge, and the system prompt carries
+    /// [`MEMORY_NUDGE`]. The harness decides; there is no tool call in this path, so the model
+    /// neither chooses nor suppresses the write. An unreachable bridge is fail-soft (see
+    /// [`MemoryCapture::write`]).
+    #[must_use]
+    pub fn with_memory_capture(mut self, capture: MemoryCapture) -> Self {
+        self.memory = Some(capture);
+        self
     }
 
     /// Arm the §11.5 auto-dispatch **judge** (#303 S1). Without one, `judged` mode and a
@@ -1053,6 +1071,20 @@ impl Agent {
             // and the transcript carry ([`provider_failure_detail`]) — one formatter, not two.
             jack_provider::debug::log(&provider_failure_detail(err));
         }
+        // §13 (#303 S2): a **finished** turn is recorded here — once per `run_with`, so every
+        // `Ok` path (normal end, turn cap, abort) is covered and no path can double-record. A
+        // provider error returns no `RunResult` and so has no finished turn to record; the
+        // failure itself is already reported by the caller. Fail-soft inside: never an error.
+        if let (Ok(run), Some(capture)) = (&result, &self.memory) {
+            capture.record_turn(
+                &run.messages,
+                &run.outcome,
+                run.turns,
+                self.tasks.len(),
+                self.config.session_id.as_deref(),
+                observer,
+            );
+        }
         result
     }
 
@@ -1344,14 +1376,23 @@ impl Agent {
     /// directive, if any. Pure over `(&self, turn state)`, so a per-turn rebuild cannot diverge
     /// from what was armed at turn start.
     fn system_for_request(&self) -> Option<String> {
-        match (
-            self.config.system.as_deref(),
-            self.dispatch_state.directive(),
-        ) {
-            (None, None) => None,
-            (Some(base), None) => Some(base.to_string()),
-            (None, Some(directive)) => Some(directive),
-            (Some(base), Some(directive)) => Some(format!("{base}\n\n{directive}")),
+        // §13 (#303 S2): the boot nudge rides on the system prompt whenever capture is armed —
+        // one constant line, never the §13.4 brain map (a follow-on).
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(base) = self.config.system.as_deref() {
+            parts.push(base);
+        }
+        if self.memory.is_some() {
+            parts.push(MEMORY_NUDGE);
+        }
+        let directive = self.dispatch_state.directive();
+        if let Some(directive) = directive.as_deref() {
+            parts.push(directive);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
         }
     }
 

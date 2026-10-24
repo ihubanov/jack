@@ -449,7 +449,10 @@ pub async fn run_interactive(
             .ok()
             .map(Arc::new);
     let mut set = jack_tools::default_set_with_history(file_history.clone());
-    crate::sage::register(&mut set);
+    // One SAGE surface for the whole session (#303 S2): the tool set and the turn-end memory
+    // capture talk through the same client.
+    let sage_surface = crate::sage::session_surface();
+    crate::sage::register_with(&mut set, sage_surface.clone());
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
     // the `-p` path applies), so the two launch paths cannot drift.
     set.disallow(&crate::toolsel::denied_names(disallowed_tools));
@@ -632,28 +635,35 @@ pub async fn run_interactive(
     );
     // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
     // thread, so the agent must outlive (and be borrowed by) a thread the loop does not join.
-    let agent = Arc::new(
-        Agent::new(
-            crate::subagents::shared_provider(provider.clone()),
-            agent_config,
-        )
-        .with_tools(tools, runner)
-        .with_background_reports(channel)
-        .with_queued_prompts(queued_prompts.clone())
-        // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
-        // the fold recalls what this session has written (#235). Fail-open until memory exists.
-        .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
-        // #221 arming: build the active-thread tier (its done file beside the dynmem store,
-        // restored for this session) and the live judge, then arm it. Fail-open.
-        .with_thread_tier_for_session(&config_home, &plan.id)
-        // #223 arming: the report-back gate — force one more turn when a turn driven by a finished
-        // background work report did not tell the user the outcome. Default ON, fail-open.
-        .with_report_back_from_env()
-        // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate,
-        // and share the spawn record with the `Agent`-tool runner above.
-        .with_auto_dispatch(dispatch_settings)
-        .with_task_registry(tasks),
-    );
+    let agent = Agent::new(
+        crate::subagents::shared_provider(provider.clone()),
+        agent_config,
+    )
+    .with_tools(tools, runner)
+    .with_background_reports(channel)
+    .with_queued_prompts(queued_prompts.clone())
+    // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so
+    // the fold recalls what this session has written (#235). Fail-open until memory exists.
+    .with_dynmem_store(jack_core::dynmem::DynmemStore::open(&config_home))
+    // #221 arming: build the active-thread tier (its done file beside the dynmem store,
+    // restored for this session) and the live judge, then arm it. Fail-open.
+    .with_thread_tier_for_session(&config_home, &plan.id)
+    // #223 arming: the report-back gate — force one more turn when a turn driven by a finished
+    // background work report did not tell the user the outcome. Default ON, fail-open.
+    .with_report_back_from_env()
+    // §11.5 (#303 S1): arm the turn-start directive and (when enabled) the enforcement gate,
+    // and share the spawn record with the `Agent`-tool runner above.
+    .with_auto_dispatch(dispatch_settings)
+    .with_task_registry(tasks);
+    // §13 (#303 S2): arm the harness-side turn-end memory capture over the live bridge. No live
+    // node leaves it off — the startup notice printed before the screen is the only warning, and
+    // the turn path stays byte-identical.
+    let memory = crate::sage::memory_capture(&sage_surface).ok();
+    let agent = match &memory {
+        Some(capture) => agent.with_memory_capture(capture.clone()),
+        None => agent,
+    };
+    let agent = Arc::new(agent);
 
     // Open (or copy, or create) the transcript before the first model call, as `-p` does.
     let store = SessionStore::from_env(cwd.clone())
@@ -1367,6 +1377,11 @@ pub async fn run_interactive(
         }
     }
 
+    // §13 (#303 S2): the interactive session's end is a session end — one lifecycle observation,
+    // fail-soft like every other write.
+    if let Some(capture) = &memory {
+        capture.record_session_end("quit", None);
+    }
     ExitCode::SUCCESS
 }
 

@@ -1,0 +1,220 @@
+//! #303 S2 acceptance, driven through the **real** agent loop.
+//!
+//! The in-crate units shape records; here a scripted turn runs through `Agent::run_with` and the
+//! assertions sit at the two seams the plan names (note 15346 §B, S2): the **stub bridge** must
+//! receive at least one write carrying a domain and a type, and a **bridge that cannot be
+//! reached** must leave the turn successful and emit exactly one plain-language warning.
+
+use std::sync::{Arc, Mutex};
+
+use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
+use jack_core::{
+    Agent, AgentConfig, MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnObserver,
+    TurnOutcome,
+};
+use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use serde_json::{json, Value};
+
+const REQUEST: &str = "the release bundle gate rejects our archive every time; work out why";
+
+fn user(text: &str) -> Message {
+    Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        is_meta: false,
+    }
+}
+
+fn text_turn(text: &str) -> Vec<Event> {
+    vec![
+        Event::TextDelta { text: text.into() },
+        Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        },
+    ]
+}
+
+fn tool_turn(id: &str, name: &str, input: Value) -> Vec<Event> {
+    vec![
+        Event::ToolCallDelta {
+            id: id.into(),
+            name: Some(name.into()),
+            arguments_json: input.to_string(),
+        },
+        Event::MessageStop {
+            stop_reason: StopReason::ToolUse,
+        },
+    ]
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    records: Mutex<Vec<MemoryRecord>>,
+}
+
+impl MemorySink for RecordingSink {
+    fn write(&self, record: &MemoryRecord) -> Result<(), String> {
+        self.records.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+}
+
+struct DownSink;
+
+impl MemorySink for DownSink {
+    fn write(&self, _record: &MemoryRecord) -> Result<(), String> {
+        Err("no SAGE node".to_string())
+    }
+}
+
+#[derive(Default)]
+struct Notices {
+    notices: Mutex<Vec<String>>,
+}
+
+impl TurnObserver for Notices {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+    fn notice(&self, text: &str) {
+        self.notices.lock().unwrap().push(text.to_string());
+    }
+}
+
+fn agent_with(capture: MemoryCapture, stub: SharedStub) -> Agent {
+    Agent::new(
+        Box::new(stub),
+        AgentConfig {
+            session_id: Some("s2".to_string()),
+            ..Default::default()
+        },
+    )
+    .with_memory_capture(capture)
+}
+
+#[tokio::test]
+async fn a_scripted_turn_writes_one_observation_with_domain_and_type() {
+    let stub = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA).with_script(text_turn("checked: two rules moved")),
+    );
+    let handle = stub.clone();
+    let sink = Arc::new(RecordingSink::default());
+    let agent = agent_with(
+        MemoryCapture::new(sink.clone(), "project.test"),
+        stub,
+    );
+
+    let result = agent.run(vec![user(REQUEST)]).await.expect("turn");
+
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    let records = sink.records.lock().unwrap();
+    assert!(
+        !records.is_empty(),
+        "the harness must record the finished turn without the model asking"
+    );
+    eprintln!(
+        "WITNESS #303-S2 turn_end writes={} kind={} domain={}",
+        records.len(),
+        records[0].kind.as_str(),
+        records[0].domain
+    );
+    assert_eq!(records[0].kind, MemoryKind::Observation);
+    assert_eq!(records[0].kind.as_str(), "observation");
+    assert_eq!(records[0].domain, "project.test");
+    assert!(
+        records[0].content.contains(REQUEST),
+        "the record names the turn's request: {}",
+        records[0].content
+    );
+    // The boot nudge is the one model-facing half: it rides the system prompt.
+    let requests = handle.requests();
+    let system = requests[0].system.as_deref().unwrap_or_default();
+    assert!(
+        system.contains("Institutional memory is available for this session"),
+        "the boot nudge points the session at memory: {system}"
+    );
+}
+
+#[tokio::test]
+async fn a_multi_step_turn_adds_a_task_record() {
+    // One user turn, two model calls: the model asks for a Read, clears it, then answers.
+    let stub = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "t1",
+                "Read",
+                json!({ "file_path": "/tmp/ops/release-gate.sh" }),
+            ))
+            .with_script(text_turn("the gate rejects signature-less archives")),
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let agent = Agent::new(
+        Box::new(stub),
+        AgentConfig {
+            session_id: Some("s2".to_string()),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![ToolDefinition {
+            name: "Read".to_string(),
+            description: "read a file".to_string(),
+            input_schema: json!({ "type": "object" }),
+        }],
+        Box::new(StubToolRunner::returning("archive gate contents")),
+    )
+    .with_memory_capture(MemoryCapture::new(sink.clone(), "project.test"));
+
+    let result = agent.run(vec![user(REQUEST)]).await.expect("turn");
+    assert_eq!(result.turns, 2);
+
+    let records = sink.records.lock().unwrap();
+    let kinds: Vec<MemoryKind> = records.iter().map(|record| record.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![MemoryKind::Observation, MemoryKind::Task],
+        "multi-step work is also a task record"
+    );
+    assert_eq!(records[0].domain, "project.test");
+    assert_eq!(records[0].kind.as_str(), "observation");
+    assert_eq!(records[1].kind.as_str(), "task");
+    eprintln!(
+        "WITNESS #303-S2 multi_step turns={} kinds=observation,task",
+        result.turns
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_bridge_never_blocks_the_turn_and_warns_once() {
+    let stub = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("done anyway"))
+            .with_script(text_turn("done again")),
+    );
+    let agent = agent_with(
+        MemoryCapture::new(Arc::new(DownSink), "project.test"),
+        stub,
+    );
+    let observer = Notices::default();
+
+    for _ in 0..2 {
+        let result = agent
+            .run_with(vec![user(REQUEST)], Some(&observer))
+            .await;
+        assert!(result.is_ok(), "memory is fail-soft, never a turn failure");
+        assert_eq!(result.unwrap().outcome, TurnOutcome::EndTurn);
+    }
+
+    let notices = observer.notices.lock().unwrap();
+    assert_eq!(
+        notices.len(),
+        1,
+        "one visible warning per session, got {notices:?}"
+    );
+    assert!(notices[0].contains("could not be recorded"));
+    eprintln!(
+        "WITNESS #303-S2 bridge=down outcome=end-turn notices={}",
+        notices.len()
+    );
+}

@@ -1,0 +1,426 @@
+//! §13 memory capture at turn/task completion (#303 S2).
+//!
+//! The harness — never the model — decides that a finished turn is worth a memory record. At the
+//! end of every turn the lead records **one** `observation` through the same bridge the memory
+//! tools use, plus a `task` record when the turn did real multi-step work (more than one model
+//! call, any tool call, or a dispatched worker). A session end records one lifecycle observation.
+//!
+//! This module is the core half of the seam only: it names the record shape, composes the
+//! content from the transcript, and owns the **fail-soft** contract (§13.1: off or unreachable,
+//! the overlay is a no-op). The transport lives in the CLI (`jack-sage`), which supplies a
+//! [`MemorySink`]; the core never depends on it.
+//!
+//! The model does not choose whether this happens and cannot suppress it — there is no tool
+//! call in this path. The only model-facing part is [`MEMORY_NUDGE`], the boot line that points
+//! a session with a live bridge at its memory; the full §13.4 brain-map injection is a
+//! follow-on and deliberately absent here.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use jack_provider::{ContentBlock, Message, Role};
+
+use crate::stop::TurnOutcome;
+use crate::TurnObserver;
+
+/// The module's one user-facing line, emitted at most once per session: a bridge that cannot be
+/// reached skips memory and says so, and the turn proceeds exactly as if the overlay were off.
+pub const MEMORY_UNAVAILABLE_NOTICE: &str =
+    "memory: this session's notes could not be recorded — the turn is unaffected.";
+
+/// The boot nudge: one model-facing line for a session whose bridge is armed. It points at the
+/// memory tools without prescribing a query (§13.4's full brain map is a follow-on).
+pub const MEMORY_NUDGE: &str =
+    "Institutional memory is available for this session: recall project notes before non-trivial \
+     work, corroborate what you verify, and record durable facts once they are true.";
+
+/// The memory tier a capture writes (§13.3). Two tiers are written by the harness: an
+/// `observation` at every turn end, and a `task` record for multi-step work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryKind {
+    /// Ephemeral, decaying context — the default `~0.80` tier.
+    Observation,
+    /// An actionable record of work worth tracking — does not decay while open.
+    Task,
+}
+
+impl MemoryKind {
+    /// The wire spelling (`observation` / `task`). The stub-bridge acceptance asserts this value,
+    /// so it is named here rather than formatted at the call site.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observation => "observation",
+            Self::Task => "task",
+        }
+    }
+}
+
+/// One record the harness asks the bridge to store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryRecord {
+    /// Which memory tier this is.
+    pub kind: MemoryKind,
+    /// The project-scoped knowledge domain (§13.3 — never the bookkeeping namespace).
+    pub domain: String,
+    /// The rendered record.
+    pub content: String,
+    /// Confidence to submit with the record (the tier's documented default).
+    pub confidence: f64,
+    /// Free-form tags; the harness uses `turn-end`, `multi-step`, `session-end`.
+    pub tags: Vec<String>,
+}
+
+/// The write seam. The CLI implements this over `jack-sage`; core tests implement it over a stub.
+///
+/// The error is a **plain string** on purpose: the core forwards it into one user-facing notice
+/// and must not need the transport's error type to do so.
+pub trait MemorySink: Send + Sync {
+    /// Store `record`. `Err` means the bridge could not be reached or refused the write — the
+    /// caller treats it as "memory is off", never as a turn failure.
+    fn write(&self, record: &MemoryRecord) -> Result<(), String>;
+}
+
+/// An armed write path: the sink, the session's domain, and the one-shot warning latch.
+///
+/// Cloning is cheap and shares the latch, so a CLI that keeps a handle for session end and an
+/// `Agent` that owns one emit at most **one** warning for the whole session.
+#[derive(Clone)]
+pub struct MemoryCapture {
+    sink: Arc<dyn MemorySink>,
+    domain: String,
+    warned: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for MemoryCapture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryCapture")
+            .field("domain", &self.domain)
+            .field("warned", &self.warned.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl MemoryCapture {
+    /// Arm the capture over `sink`, writing into `domain`.
+    pub fn new(sink: Arc<dyn MemorySink>, domain: impl Into<String>) -> Self {
+        Self {
+            sink,
+            domain: domain.into(),
+            warned: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The project-scoped domain every record from this capture carries.
+    #[must_use]
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
+    /// Write one record, **fail-soft**: an unreachable bridge is a no-op plus at most one
+    /// plain-language notice per session. Returns whether the record was stored.
+    ///
+    /// Never panics and never blocks the turn — the caller ignores the boolean unless it is
+    /// asserting in a test.
+    pub fn write(&self, record: &MemoryRecord, observer: Option<&dyn TurnObserver>) -> bool {
+        match self.sink.write(record) {
+            Ok(()) => true,
+            Err(_) => {
+                if !self.warned.swap(true, Ordering::SeqCst) {
+                    if let Some(observer) = observer {
+                        observer.notice(MEMORY_UNAVAILABLE_NOTICE);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Record a **finished turn** (§13.6): one observation always, plus a task record when the
+    /// turn was multi-step. Returns the number of records stored.
+    pub fn record_turn(
+        &self,
+        messages: &[Message],
+        outcome: &TurnOutcome,
+        turns: u32,
+        spawned: usize,
+        session_id: Option<&str>,
+        observer: Option<&dyn TurnObserver>,
+    ) -> usize {
+        self.turn_records(messages, outcome, turns, spawned, session_id)
+            .iter()
+            .filter(|record| self.write(record, observer))
+            .count()
+    }
+
+    /// The records a finished turn produces, without writing anything — pure, so the shaping is
+    /// testable on its own.
+    #[must_use]
+    pub fn turn_records(
+        &self,
+        messages: &[Message],
+        outcome: &TurnOutcome,
+        turns: u32,
+        spawned: usize,
+        session_id: Option<&str>,
+    ) -> Vec<MemoryRecord> {
+        let request = one_line(&last_text(messages, Role::User, true), 200);
+        let reply = one_line(&last_text(messages, Role::Assistant, false), 300);
+        let tool_calls = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+            .count();
+        let ended = outcome_label(outcome, turns);
+        let session = session_id.unwrap_or("-");
+        let mut records = vec![MemoryRecord {
+            kind: MemoryKind::Observation,
+            domain: self.domain.clone(),
+            content: format!(
+                "Turn ended ({ended}) after {turns} model call(s) and {tool_calls} tool call(s), \
+                 {spawned} worker(s) dispatched, session {session}. Request: \"{request}\" Final \
+                 reply: \"{reply}\""
+            ),
+            confidence: 0.80,
+            tags: vec!["turn-end".to_string()],
+        }];
+        if turns > 1 || tool_calls > 0 || spawned > 0 {
+            records.push(MemoryRecord {
+                kind: MemoryKind::Task,
+                domain: self.domain.clone(),
+                content: format!(
+                    "Multi-step turn completed: {turns} model call(s), {tool_calls} tool call(s), \
+                     {spawned} worker(s). Request: \"{request}\""
+                ),
+                confidence: 0.90,
+                tags: vec!["turn-end".to_string(), "multi-step".to_string()],
+            });
+        }
+        records
+    }
+
+    /// Record the **session end** lifecycle observation (§13.4). Same fail-soft contract.
+    pub fn record_session_end(
+        &self,
+        reason: &str,
+        observer: Option<&dyn TurnObserver>,
+    ) -> bool {
+        let record = MemoryRecord {
+            kind: MemoryKind::Observation,
+            domain: self.domain.clone(),
+            content: format!("Session ended ({reason})."),
+            confidence: 0.80,
+            tags: vec!["session-end".to_string()],
+        };
+        self.write(&record, observer)
+    }
+}
+
+/// The plain-English turn-end label. `EndTurn` is the normal case; every other outcome keeps the
+/// honest name `TurnOutcome::failure_detail` already renders for the UI.
+fn outcome_label(outcome: &TurnOutcome, turns: u32) -> String {
+    match outcome {
+        TurnOutcome::EndTurn => "end-turn".to_string(),
+        TurnOutcome::Aborted => "aborted".to_string(),
+        TurnOutcome::MaxTurns | TurnOutcome::StopCondition(_) => {
+            outcome.failure_detail(turns).unwrap_or_else(|| format!("{outcome:?}"))
+        }
+    }
+}
+
+/// The last text block of the newest message with `role`. `user_only_own` skips harness-synthesised
+/// (`is_meta`) user messages, so a folded report is never mistaken for the user's request (#228).
+fn last_text(messages: &[Message], role: Role, skip_meta: bool) -> String {
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == role && !(skip_meta && message.is_meta))
+        .find_map(|message| {
+            message.content.iter().find_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// Collapse whitespace to single spaces and truncate to `max` characters with an ellipsis. Keeps a
+/// record one paragraph long no matter what the model emitted.
+fn one_line(text: &str, max: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max {
+        return collapsed;
+    }
+    let shortened: String = collapsed.chars().take(max.saturating_sub(1)).collect();
+    format!("{shortened}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct RecordingSink {
+        records: std::sync::Mutex<Vec<MemoryRecord>>,
+        fail: bool,
+    }
+
+    impl MemorySink for RecordingSink {
+        fn write(&self, record: &MemoryRecord) -> Result<(), String> {
+            if self.fail {
+                return Err("no SAGE node".to_string());
+            }
+            self.records.lock().unwrap().push(record.clone());
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct NoticeLog {
+        notices: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TurnObserver for NoticeLog {
+        fn text_delta(&self, _text: &str) {}
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &serde_json::Value) {}
+        fn tool_result(&self, _call_id: &str, _content: &serde_json::Value, _is_error: bool) {}
+        fn notice(&self, text: &str) {
+            self.notices.lock().unwrap().push(text.to_string());
+        }
+    }
+
+    fn user(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn assistant(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn armed_capture(sink: Arc<dyn MemorySink>) -> MemoryCapture {
+        MemoryCapture::new(sink, "project.deadbeef")
+    }
+
+    #[test]
+    fn a_one_call_turn_is_one_observation_with_domain_and_type() {
+        let sink = Arc::new(RecordingSink {
+            records: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let capture = armed_capture(sink.clone());
+        let stored = capture.record_turn(
+            &[user("what changed in the gate?"), assistant("two rules moved")],
+            &TurnOutcome::EndTurn,
+            1,
+            0,
+            Some("s1"),
+            None,
+        );
+        assert_eq!(stored, 1);
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, MemoryKind::Observation);
+        assert_eq!(records[0].kind.as_str(), "observation");
+        assert_eq!(records[0].domain, "project.deadbeef");
+        assert!(records[0].content.contains("what changed in the gate?"));
+    }
+
+    #[test]
+    fn a_multi_step_turn_adds_a_task_record() {
+        let sink = Arc::new(RecordingSink {
+            records: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let capture = armed_capture(sink.clone());
+        let stored = capture.record_turn(
+            &[user("fix the gate"), assistant("done")],
+            &TurnOutcome::EndTurn,
+            3,
+            1,
+            None,
+            None,
+        );
+        assert_eq!(stored, 2);
+        let records = sink.records.lock().unwrap();
+        let kinds: Vec<_> = records.iter().map(|record| record.kind).collect();
+        assert_eq!(kinds, vec![MemoryKind::Observation, MemoryKind::Task]);
+        assert_eq!(records[1].domain, "project.deadbeef");
+        assert!(records[1].tags.contains(&"multi-step".to_string()));
+    }
+
+    #[test]
+    fn an_unreachable_bridge_warns_once_and_never_fails_the_turn() {
+        let sink = Arc::new(RecordingSink {
+            records: std::sync::Mutex::new(Vec::new()),
+            fail: true,
+        });
+        let capture = armed_capture(sink);
+        let observer = NoticeLog::default();
+        for _ in 0..2 {
+            assert_eq!(
+                capture.record_turn(
+                    &[user("do the thing"), assistant("done")],
+                    &TurnOutcome::EndTurn,
+                    1,
+                    0,
+                    None,
+                    Some(&observer),
+                ),
+                0
+            );
+        }
+        let notices = observer.notices.lock().unwrap();
+        assert_eq!(notices.len(), 1, "one warning per session, got {notices:?}");
+        assert!(notices[0].contains("could not be recorded"));
+    }
+
+    #[test]
+    fn session_end_is_a_lifecycle_observation() {
+        let sink = Arc::new(RecordingSink {
+            records: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let capture = armed_capture(sink.clone());
+        assert!(capture.record_session_end("eof", None));
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, MemoryKind::Observation);
+        assert!(records[0].content.contains("Session ended (eof)"));
+        assert!(records[0].tags.contains(&"session-end".to_string()));
+    }
+
+    #[test]
+    fn a_meta_user_message_is_not_the_request() {
+        let sink = Arc::new(RecordingSink {
+            records: std::sync::Mutex::new(Vec::new()),
+            fail: false,
+        });
+        let capture = armed_capture(sink.clone());
+        let meta = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "folded teammate report".into(),
+            }],
+            is_meta: true,
+        };
+        capture.record_turn(
+            &[user("the real ask"), assistant("done"), meta],
+            &TurnOutcome::EndTurn,
+            1,
+            0,
+            None,
+            None,
+        );
+        let records = sink.records.lock().unwrap();
+        assert!(records[0].content.contains("the real ask"));
+        assert!(!records[0].content.contains("folded teammate report"));
+    }
+}

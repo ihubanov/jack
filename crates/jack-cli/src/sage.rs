@@ -55,9 +55,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use jack_core::memory::{MemoryCapture, MemoryKind, MemoryRecord, MemorySink};
 use jack_sage::{
-    BacklogRequest, HookedSage, HttpSageTransport, RecallOutcome, RecallStatus, ReflectRequest,
-    RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest, TurnRequest,
+    BacklogRequest, HookedSage, HttpSageTransport, MemoryType, RecallOutcome, RecallStatus,
+    ReflectRequest, RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest,
+    TurnRequest,
 };
 use jack_tools::{Outcome, Tool, ToolContext, ToolSet};
 use serde_json::{json, Value};
@@ -694,14 +696,95 @@ pub(crate) fn register(set: &mut ToolSet) {
     register_with(set, SageSurface::for_session());
 }
 
+/// The session's SAGE surface, built once so the tool set and the §13 memory capture (#303 S2)
+/// share one client rather than constructing two.
+pub(crate) fn session_surface() -> SageSurface {
+    SageSurface::for_session()
+}
+
 /// Register the SAGE model tools over a caller-supplied surface (so the `--sage-board` probe can
 /// inspect the surface it registered the tools over).
-fn register_with(set: &mut ToolSet, surface: SageSurface) {
+pub(crate) fn register_with(set: &mut ToolSet, surface: SageSurface) {
     set.register(Arc::new(RememberFactTool::new_with(surface.clone())));
     set.register(Arc::new(SageBacklogTool::new(surface.clone())));
     set.register(Arc::new(SageTaskTool::new(surface.clone())));
     set.register(Arc::new(SageReflectTool::new(surface.clone())));
     set.register(Arc::new(SageTurnTool::new(surface)));
+}
+
+/// The §13 (#303 S2) write path: a `jack-core` [`MemorySink`] over the session's SAGE client.
+///
+/// The type is sent **explicitly** — the wire defaults an untyped `sage_remember` to `fact`, which
+/// would file every turn-end observation as durable knowledge (§13.3) — and so is the domain, so a
+/// harness write can never land in the bookkeeping namespace that recall drops wholesale.
+#[derive(Debug, Clone)]
+struct SageMemorySink {
+    surface: SageSurface,
+}
+
+impl MemorySink for SageMemorySink {
+    fn write(&self, record: &MemoryRecord) -> Result<(), String> {
+        let mut request = RememberRequest::new(record.content.clone());
+        request.memory_type = Some(match record.kind {
+            MemoryKind::Observation => MemoryType::Observation,
+            MemoryKind::Task => MemoryType::Task,
+        });
+        request.domain = Some(record.domain.clone());
+        request.confidence = Some(record.confidence);
+        request.tags = Some(record.tags.clone());
+        self.surface
+            .sage
+            .client()
+            .remember(&request)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+}
+
+/// Arm §13 turn-end memory capture (#303 S2) over a **live** session surface.
+///
+/// `Err` when no node is reachable: capture stays off and the turn path is unchanged — the
+/// existing startup notice already names the absent bridge loudly (`startup_notice`), so this is
+/// not a second warning. The fail-soft warning for a bridge that dies *mid-session* is emitted by
+/// `jack_core::memory::MemoryCapture` itself, once per session.
+pub(crate) fn memory_capture(surface: &SageSurface) -> Result<MemoryCapture, String> {
+    if !surface.is_live() {
+        return Err("no reachable SAGE node".to_string());
+    }
+    Ok(MemoryCapture::new(
+        Arc::new(SageMemorySink {
+            surface: surface.clone(),
+        }),
+        knowledge_domain(),
+    ))
+}
+
+/// The project-scoped knowledge domain every harness record carries (§13.3).
+///
+/// `JACK_SAGE_DOMAIN` wins when set; otherwise a stable hash of the working directory, so two
+/// projects sharing one brain never mix their knowledge. This is deliberately **not** the session
+/// role: `JACK_SAGE_ROLE` is the signing principal, not a domain (spec §7).
+fn knowledge_domain() -> String {
+    if let Some(domain) = std::env::var("JACK_SAGE_DOMAIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        return domain;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    format!("project.{:016x}", fnv1a64(cwd.to_string_lossy().as_bytes()))
+}
+
+/// FNV-1a (64-bit): small, dependency-free and stable across builds — a domain must not change
+/// when the toolchain does.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// One `--sage-board` step record: `{tool, status, content, data}` (the same shape
