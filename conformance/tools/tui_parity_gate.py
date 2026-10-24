@@ -17,7 +17,10 @@ same mechanics at Jack and diffs the two rendered grids.
 `--cols N --rows N` set the PTY window (default 120x40, the parity oracle's window). The #295
 **capture** is `--record DIR --jack BIN --cols 160 --rows 40`: it runs the same script, the same
 PTY mechanics and the same seeded HOME/scratch `JACK_CONFIG_DIR` as the 120x40 oracle, writes
-the script's normalised grids plus a `manifest.json` into DIR, and compares nothing. `--diff`
+the script's normalised grids plus a `manifest.json` into DIR, and compares nothing. Beside each
+normalised `<step>.txt` it also writes `<step>.raw.txt`, the pyte display VERBATIM (normalisation
+is lossy by design, so only the raw grid can witness layout); `--diff` reads steps by manifest
+name and therefore ignores the sidecars in both directions. `--diff`
 then reports, step by step, WHICH rows differ between two captures (a #295 slice's "before" is
 the previous merged capture at the same window). Capture and diff never touch the 120x40
 oracle or `conformance/fixtures/tui/parity/`: re-recording that baseline would invalidate its
@@ -605,8 +608,23 @@ def step_labels(steps):
     return [f"{c} {a}".strip() for c, a in steps]
 
 
+def _step_stem(label):
+    return re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-")
+
+
 def _step_file(dir_path, label):
-    return os.path.join(dir_path, re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-") + ".txt")
+    return os.path.join(dir_path, _step_stem(label) + ".txt")
+
+
+# The RAW sidecar beside a normalised step. `normalise()` is lossy BY DESIGN — it masks banners and
+# chips, collapses a reply block to `● <REPLY>`, and drops wrapped continuations — so a normalised
+# file can never witness what was actually painted. This one keeps the pyte display verbatim, for
+# assertions that are about layout. `--diff` never reads it: steps are named by the manifest.
+_RAW_SUFFIX = ".raw.txt"
+
+
+def _raw_step_file(dir_path, label):
+    return os.path.join(dir_path, _step_stem(label) + _RAW_SUFFIX)
 
 
 def refuse(message):
@@ -641,17 +659,30 @@ def load_baseline(dir_path, steps):
 def record_baseline(dir_path, steps, snaps, oracle, exited,
                     cols=DEFAULT_COLS, rows=DEFAULT_ROWS, capture_label=None,
                     mock_tool=None):
-    """Write the oracle's grids, NORMALISED, plus a manifest naming window/script/oracle.
+    """Write the oracle's grids (raw sidecar + NORMALISED step) plus a manifest.
 
     The same writer serves the 120x40 parity baseline and the #295 capture: a capture is just a
     recording at a caller-chosen window with no comparison — one harness, not two.
     `capture_label` is checked-in provenance (the build/job a committed capture came from); it is
     omitted when not given, so the parity baseline's manifest stays byte-unchanged.
+
+    Each step gets TWO files: `<step>.txt`, the normalised grid the comparison reads (unchanged
+    bytes), and `<step>.raw.txt`, the pyte display verbatim with one trailing newline — no mask,
+    no rstrip, no wrap, blank rows kept as empty lines. The sidecar is written in the CAPTURE path
+    only; `--diff` neither writes nor requires it.
     """
     os.makedirs(dir_path, exist_ok=True)
     for label, grid in snaps:
+        norm = "\n".join(normalise(grid)) + "\n"
+        # `grid` is already "\n".join(screen.display) — one line per row, no terminator.
+        raw = grid if grid.endswith("\n") else grid + "\n"
         with open(_step_file(dir_path, label), "w") as f:
-            f.write("\n".join(normalise(grid)) + "\n")
+            f.write(norm)
+        with open(_raw_step_file(dir_path, label), "w") as f:
+            f.write(raw)
+        # Visible per step, so a missing sidecar is a line in the trace rather than an absent file
+        # someone has to go looking for.
+        print(f"[tui_parity_gate] step {label!r}: raw {len(raw)} B, normalised {len(norm)} B")
     manifest = {
         "window": [cols, rows],
         "script": step_labels(steps),
@@ -676,6 +707,9 @@ def load_capture(dir_path):
 
     A capture is the `--record` output. Its manifest names the script and the window, so the
     comparison never needs a --script flag and cannot silently compare two different windows.
+
+    Steps are read BY NAME from the manifest, never by walking the directory, so the `<step>.raw.txt`
+    sidecars a capture also writes are invisible here — `--diff` ignores them in both directions.
     """
     manifest_path = os.path.join(dir_path, "manifest.json")
     if not os.path.exists(manifest_path):
@@ -1119,6 +1153,37 @@ def self_test():
             ok("two identical captures diff clean at 160x40")
         else:
             bad(f"identical captures must not differ: {results}")
+        # The RAW sidecar: normalisation is lossy by design (it masks banners, collapses the reply
+        # block, drops wrapped continuations), so it can never witness what was PAINTED. The writer
+        # keeps the pyte display verbatim beside each normalised step.
+        raw_fn = _raw_step_file(before_dir, "type hello world")
+        if os.path.exists(raw_fn):
+            ok("a capture writes a <step>.raw.txt sidecar beside the normalised grid")
+        else:
+            bad(f"a capture must write {raw_fn!r}")
+        with open(raw_fn) as f:
+            raw_text = f.read()
+        if raw_text == "❯ hello world\n":
+            ok("the raw sidecar is the pyte display verbatim, plus one trailing newline")
+        else:
+            bad(f"the raw sidecar must be verbatim + one newline: {raw_text!r}")
+        with open(_step_file(before_dir, "type hello world")) as f:
+            norm_text = f.read()
+        if norm_text == "\n".join(normalise("❯ hello world")) + "\n":
+            ok("the normalised step stays byte-unchanged by the sidecar")
+        else:
+            bad(f"the normalised step must not change: {norm_text!r}")
+        # A sidecar is capture evidence, never a baseline: --diff must ignore it on EITHER side, and
+        # must not require it (an older capture, recorded before the sidecar existed, still diffs).
+        os.remove(_raw_step_file(after_dir, "type hello world"))
+        with open(os.path.join(before_dir, "extra.raw.txt"), "w") as f:
+            f.write("a sidecar that is not named by the manifest\n")
+        _, results = compare_captures(before_dir, after_dir)
+        if all(not d for _, _, d in results):
+            ok("--diff ignores .raw.txt in both directions: neither writes nor requires it")
+        else:
+            bad(f"a raw sidecar must not enter the diff: {results}")
+        record_baseline(after_dir, st, before, "jack", True, cols=160, rows=40)
         planted = [("paint", "❯\n? for shortcuts"),
                    ("type hello world", "❯ hello worLd")]
         record_baseline(after_dir, st, planted, "jack", True, cols=160, rows=40)
