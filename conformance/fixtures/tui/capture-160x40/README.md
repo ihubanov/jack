@@ -12,8 +12,26 @@ CLAUDE_LOCAL_NO_AUTO_UPDATE=1 /tmp/ptyenv/bin/python conformance/tools/tui_parit
 ```
 
 A capture directory holds one normalised grid per script step (`paint.txt`,
-`type-hello-world.txt`, `submit.txt`, `ctrl-c.txt`) and a `manifest.json` naming the window,
-the script, the oracle string, whether Ctrl-C exited, and the `capture_label` provenance.
+`type-hello-world.txt`, `submit.txt`, `ctrl-c.txt`), on any tree containing `6369ba74` a raw
+sidecar of the same stem (`<step>.raw.txt`), and a `manifest.json` naming the window, the
+script, the oracle string, whether Ctrl-C exited, the `capture_label` provenance, and
+`raw_steps: true` whenever sidecars were written.
+
+## Raw sidecars vs. the committed directories
+
+The writer is `record_baseline` in `conformance/tools/tui_parity_gate.py` (`_RAW_SUFFIX`
+:626, writer block :673-694 @ main `2031c4df`). Per step it writes `<step>.raw.txt` — the pyte
+display verbatim, with no normalisation mask and no per-line `rstrip` — beside the normalised
+`<step>.txt`, prints `step '<label>': raw N B, normalised M B`, and records `raw_steps: true`
+in the manifest. `--diff` neither writes nor requires a sidecar (gate self-tests :1181 and
+:1229), so the before/after rules below are unchanged.
+
+**The committed `capture-160x40*` directories in this tree predate `6369ba74` and carry no
+sidecars** — they are normalised grids only, with no `raw_steps` key in their manifests, and
+they stay that way until a capture is re-recorded by a newer tree (the 120×40 baseline under
+`../parity/` is in the same epoch). Absence of a sidecar in a committed directory therefore
+says nothing about the current writer: on any tree containing `6369ba74`, a fresh `--record`
+writes one per step.
 
 **The 120×40 parity oracle is NOT this.** `../parity/` is the green reference-vs-Jack gate;
 re-recording it to make a comparison pass invalidates its own controls. Nothing here reads or
