@@ -383,14 +383,6 @@ mod tests {
         }
     }
 
-    fn ok_axes() -> Vec<(&'static str, f64)> {
-        vec![
-            (AXIS_A_CHECK, 0.95),
-            (AXIS_B_CHECK, 0.95),
-            (AXIS_C_CHECK, 0.95),
-        ]
-    }
-
     #[test]
     fn settings_parse_from_the_environment_switches() {
         let defaults = VerificationSettings::from_get(|_| None);
