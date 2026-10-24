@@ -282,8 +282,8 @@ mod write;
 
 pub use bash::Bash;
 pub use deferred::{
-    DeferredPolicy, DeferredState, DeferredTool, FindTools, LoadReport, Relevance, Selection,
-    TokenOverlap, EAGER_CORE, FIND_TOOLS,
+    DeferredPolicy, DeferredRegistry, DeferredState, DeferredTool, FindTools, LoadReport,
+    Relevance, Selection, TokenOverlap, EAGER_CORE, FIND_TOOLS,
 };
 pub use edit::Edit;
 pub use exit_plan::ExitPlanMode;

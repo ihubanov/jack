@@ -502,6 +502,73 @@ impl Inner {
     }
 }
 
+/// Per-agent [`DeferredState`]s over one catalogue.
+///
+/// A subagent gets its own loaded set: the parent's warmed tools must not silently appear in a
+/// child's request, and a child's preload must not leak back up. States are created on first
+/// use and can be dropped when the agent ends.
+pub struct DeferredRegistry {
+    policy: DeferredPolicy,
+    relevance: Arc<dyn Relevance>,
+    pool: Vec<DeferredTool>,
+    states: Mutex<std::collections::BTreeMap<String, DeferredState>>,
+}
+
+impl DeferredRegistry {
+    /// Build a registry that mints states from `policy`, `relevance` and `pool`.
+    #[must_use]
+    pub fn new(
+        policy: DeferredPolicy,
+        relevance: Arc<dyn Relevance>,
+        pool: Vec<DeferredTool>,
+    ) -> Self {
+        Self {
+            policy,
+            relevance,
+            pool,
+            states: Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// The state for `agent`, created on first use and shared thereafter.
+    #[must_use]
+    pub fn state_for(&self, agent: &str) -> DeferredState {
+        let mut states = self
+            .states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        states
+            .entry(agent.to_string())
+            .or_insert_with(|| {
+                DeferredState::new(
+                    self.policy.clone(),
+                    Arc::clone(&self.relevance),
+                    self.pool.clone(),
+                )
+            })
+            .clone()
+    }
+
+    /// Drop the state for `agent`. A no-op for an unknown agent.
+    pub fn forget(&self, agent: &str) {
+        let mut states = self
+            .states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        states.remove(agent);
+    }
+
+    /// The agents that currently have a state, sorted.
+    #[must_use]
+    pub fn agents(&self) -> Vec<String> {
+        let states = self
+            .states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        states.keys().cloned().collect()
+    }
+}
+
 /// The `find_tools` tool: load deferred tools by keyword.
 pub struct FindTools {
     state: DeferredState,
@@ -738,6 +805,61 @@ mod tests {
         assert!(
             report.degraded.is_none(),
             "a scored miss is not a degradation"
+        );
+    }
+
+    fn registry() -> DeferredRegistry {
+        DeferredRegistry::new(DeferredPolicy::default(), Arc::new(TokenOverlap), pool())
+    }
+
+    #[test]
+    fn registry_gives_each_agent_its_own_loaded_set() {
+        let reg = registry();
+        let parent = reg.state_for("parent");
+        let report = parent.load("merge pdf", None);
+        assert_eq!(report.names.first().map(String::as_str), Some("pdf_merge"));
+
+        let child = reg.state_for("child");
+        let child_sel = child.begin_request(1, "!!!");
+        assert!(
+            !child_sel.is_loaded("pdf_merge"),
+            "a child must not inherit the parent's warmed set: {:?}",
+            child_sel.loaded
+        );
+        let parent_sel = parent.begin_request(1, "!!!");
+        assert!(
+            parent_sel.is_loaded("pdf_merge"),
+            "the loading agent keeps it: {:?}",
+            parent_sel.loaded
+        );
+    }
+
+    #[test]
+    fn registry_hands_back_the_same_state_per_agent() {
+        let reg = registry();
+        reg.state_for("agent").load("merge pdf", None);
+        let again = reg.state_for("agent");
+        let sel = again.begin_request(1, "different words entirely");
+        assert!(
+            sel.is_loaded("pdf_merge"),
+            "same state shared: {:?}",
+            sel.loaded
+        );
+        assert_eq!(reg.agents(), vec!["agent".to_string()]);
+    }
+
+    #[test]
+    fn registry_forget_drops_the_loaded_set() {
+        let reg = registry();
+        reg.state_for("agent").load("merge pdf", None);
+        reg.forget("agent");
+        assert!(reg.agents().is_empty());
+        let fresh = reg.state_for("agent");
+        let sel = fresh.begin_request(1, "!!!");
+        assert!(
+            !sel.is_loaded("pdf_merge"),
+            "forget resets the loaded set: {:?}",
+            sel.loaded
         );
     }
 
