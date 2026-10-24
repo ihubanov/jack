@@ -55,6 +55,8 @@
 pub mod active;
 pub mod debug;
 pub mod done;
+/// #303 S4 write side — typed edges on warm-store chunks (§13.7 capture-side classification).
+pub mod edges;
 pub mod embed;
 pub mod groups;
 pub mod hybrid;
@@ -77,6 +79,7 @@ pub use debug::{
     emit, fold_line, recalled_line, sink, sink_from, sufficiency_line, thread_line, truthy, TAG,
 };
 pub use done::{append_done, restore_done, DoneLog, DoneRecord, DONE_FILE_NAME, DONE_TEXT_CAP};
+pub use edges::{classify_edges, Edge, Relation, EDGE_CANDIDATES, EDGE_CAP, LINK_JACCARD};
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use groups::{
     head_line, render_groups, GroupCursor, GROUP_HANDLES_HEADER, HEAD_LINE_LEN, MAX_GROUP_REFS,

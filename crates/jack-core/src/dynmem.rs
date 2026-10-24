@@ -51,8 +51,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{
-    add_chunk, chunk_candidate, open_vector_store, search_scoped, Chunk, RecallDeps, RecallSource,
-    RecalledItem, VectorStore,
+    add_chunk, chunk_candidate, classify_edges, open_vector_store, search_scoped, Chunk,
+    RecallDeps, RecallSource, RecalledItem, VectorStore, EDGE_CANDIDATES,
 };
 use jack_provider::Message;
 
@@ -270,19 +270,48 @@ impl DynmemStore {
     /// Persist one transcript chunk, tagged with its `session` (ledger #228 row 21).
     ///
     /// Only text clearing [`jack_dynmem::MIN_CHUNK_CHARS`] is recorded ([`chunk_candidate`]);
-    /// dedupe is the store's own, by chunk id. **Fail-open**: a write error is swallowed, never
-    /// failing the turn.
+    /// dedupe is by chunk id, and a chunk already in the store keeps the edges it was born with.
+    ///
+    /// **#303 S4 write side:** before the chunk is stored, [`classify_edges`] compares it with its
+    /// top same-session recall candidates and writes the determinable typed relations into
+    /// `meta.edges` (`{"rel": "...", "to": "<id>"}`). The read path then needs the warm store only,
+    /// never the network. The heuristic never mints `supersedes` (that needs the §13.7 judge), and
+    /// an empty edge list leaves `meta` exactly as before. **Fail-open**: a write error is
+    /// swallowed, never failing the turn.
     pub fn record(&self, session: &str, id: &str, text: &str) {
         let Some((id, text)) = chunk_candidate(id, text) else {
             return;
         };
+        let mut store = self.store.lock().expect("dynmem store poisoned");
+        // Re-recording is the transcript loop's normal case (every request replays the history).
+        // A chunk keeps its original edges; reclassifying later would let a newer turn rewrite an
+        // older turn's relations.
+        if store.chunks.iter().any(|chunk| chunk.id.as_str() == id) {
+            return;
+        }
+        let edges = {
+            let candidates = search_scoped(&store, None, text, EDGE_CANDIDATES, |chunk| {
+                chunk_session_id(chunk) == Some(session)
+            });
+            classify_edges(
+                text,
+                candidates
+                    .iter()
+                    .map(|chunk| (chunk.id.as_str(), chunk.text.as_str())),
+            )
+        };
+        let mut meta = serde_json::json!({ "sessionId": session });
+        if !edges.is_empty() {
+            if let Ok(rows) = serde_json::to_value(&edges) {
+                meta["edges"] = rows;
+            }
+        }
         let chunk = Chunk {
             id: id.to_string(),
             text: text.to_string(),
             vec: Vec::new(),
-            meta: Some(serde_json::json!({ "sessionId": session })),
+            meta: Some(meta),
         };
-        let mut store = self.store.lock().expect("dynmem store poisoned");
         let _ = add_chunk(&mut store, chunk);
     }
 
@@ -564,6 +593,43 @@ mod tests {
         assert_eq!(
             ScopeMode::from_config(Some(" PROJect ")),
             ScopeMode::Project
+        );
+    }
+
+    /// #303 S4 write side: the store, not a fixture, carries the relation the read path will
+    /// annotate. A conflicting same-session value change lands as `contradicts`; an unrelated chunk
+    /// gains no `edges` key at all (the control that keeps the above from being vacuous).
+    #[test]
+    fn record_writes_a_typed_edge_into_the_chunk_meta() {
+        let dir = std::env::temp_dir().join(format!("jack-dynmem-edges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DynmemStore::open(&dir);
+        store.record("sess-e", "a", "the deploy port is 8080");
+        store.record("sess-e", "b", "the deploy port is 9090");
+        store.record("sess-e", "c", "please water the plants tomorrow");
+
+        let reopened = open_vector_store(store.dir());
+        let b = reopened
+            .chunks
+            .iter()
+            .find(|c| c.id.as_str() == "b")
+            .expect("chunk b was not recorded");
+        let edges = b
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("edges"))
+            .expect("the conflicting chunk carries meta.edges");
+        assert_eq!(edges, &json!([{ "rel": "contradicts", "to": "a" }]));
+        let c = reopened
+            .chunks
+            .iter()
+            .find(|c| c.id.as_str() == "c")
+            .expect("chunk c was not recorded");
+        assert!(
+            c.meta
+                .as_ref()
+                .is_some_and(|meta| meta.get("edges").is_none()),
+            "an unrelated chunk gains no edges key"
         );
     }
 }
