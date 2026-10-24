@@ -2391,6 +2391,14 @@ mod tests {
         }
     }
 
+    /// The model-facing text of a tool result. A result's content is a JSON string or an array of
+    /// content blocks (#94); the dispatch tests only assert on the plain-string form.
+    fn result_text(content: &Value) -> &str {
+        content
+            .as_str()
+            .unwrap_or_else(|| panic!("expected a plain-text tool result, got {content}"))
+    }
+
     /// Records the observer callbacks in arrival order, for the #T-24 stream tests.
     struct RecordingObserver(std::sync::Mutex<Vec<String>>);
 
@@ -2785,10 +2793,16 @@ mod tests {
                 content, is_error, ..
             } => {
                 assert!(is_error, "the first Read must be refused: {content}");
-                assert!(content.contains("auto-dispatch is armed"), "{content}");
-                assert!(content.contains("refused (1 of 3)"), "{content}");
                 assert!(
-                    content.contains("Delegate now with the Agent tool"),
+                    result_text(content).contains("auto-dispatch is armed"),
+                    "{content}"
+                );
+                assert!(
+                    result_text(content).contains("refused (1 of 3)"),
+                    "{content}"
+                );
+                assert!(
+                    result_text(content).contains("Delegate now with the Agent tool"),
                     "the refusal names the way out: {content}"
                 );
             }
@@ -2912,7 +2926,7 @@ mod tests {
                 } => {
                     assert!(is_error, "round {round} is refused");
                     assert!(
-                        content.contains(&format!("refused ({} of 3)", round + 1)),
+                        result_text(content).contains(&format!("refused ({} of 3)", round + 1)),
                         "{content}"
                     );
                 }
