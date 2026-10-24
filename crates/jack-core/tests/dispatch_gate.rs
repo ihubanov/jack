@@ -204,7 +204,7 @@ async fn a_refused_read_then_a_real_delegation_lands_a_child_in_the_registry() {
         "the armed turn carries the directive on its first model call"
     );
     assert!(
-        system(0).to_ascii_lowercase().contains("delegate"),
+        system(0).to_ascii_lowercase().contains("hand it off"),
         "the directive must name the hand-off, got: {}",
         system(0)
     );
