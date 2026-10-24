@@ -496,7 +496,6 @@ pub async fn run_interactive(
         Arc::clone(&bypass),
         ui_engine,
     ));
-    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     // `--mcp-config` servers, connected once for the session (same discovery as `-p`).
     let (mcp_tools, mcp_defs, mcp_instructions) = match mcp_config {
@@ -509,7 +508,13 @@ pub async fn run_interactive(
             }
         },
     };
+    tools.extend(mcp_defs.iter().cloned());
+    // §7 (#305): the selector over the final catalogue, then re-advertise so `find_tools` is on
+    // the list the turn sends. MCP tools are the main thing deferred, so they must join the pool.
+    let selector = crate::deferred::arm(&mut set, &tools);
+    tools = crate::surface::advertised_tool_definitions_interactive(&set);
     tools.extend(mcp_defs);
+    let runtime = jack_tools::ToolRuntime::new(set, engine.clone(), cwd.clone(), trust);
 
     let model = crate::resolve_model(model);
     // #190: the information header — `jack · <model> · ~/cwd · branch ✱`. The runner is the only
@@ -654,6 +659,9 @@ pub async fn run_interactive(
         agent_config,
     )
     .with_tools(tools, runner)
+    // §7 (#305): the live session's advertised set is chosen per turn — semantic shortlist →
+    // judge gate — and ages between turns so a tool that stopped being relevant drops out.
+    .with_tool_selector(selector)
     .with_background_reports(relay_reports.clone())
     .with_queued_prompts(queued_prompts.clone())
     // #220 slices 2+3: arm the fold's recall AND the store WRITE seam over one shared store, so

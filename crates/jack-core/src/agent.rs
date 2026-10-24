@@ -10,6 +10,7 @@
 //! tool crate: the loop needs "given a name and parsed input, produce a result", and that
 //! is enough to run a full turn today. The richer `Tool` trait is wired in at M2.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -22,6 +23,7 @@ use serde_json::Value;
 
 use jack_dynmem::HistoryItem;
 
+use crate::deferred::{ToolSelection, ToolSelector};
 use crate::dispatch::{self, DispatchSettings, DispatchState, DispatchTurn};
 use crate::memory::{MemoryCapture, MEMORY_NUDGE};
 use crate::stop::{StopCondition, TurnOutcome};
@@ -778,6 +780,12 @@ pub struct Agent {
     shadow_phase: Option<jack_dynmem::ShadowPhase>,
     /// #303 S4: the mid-turn associative recall's once-per-turn latch and memo.
     mid_turn: Mutex<MidTurnRecall>,
+    /// §7 (#305): the per-turn advertised-set selector. `None` keeps the request's tool list
+    /// exactly the configured catalogue — the pre-#305 path, byte for byte.
+    selector: Option<Arc<dyn ToolSelector>>,
+    /// The turn key handed to the selector: `run` calls bump it, so the same request rebuilt
+    /// within one turn is scored once and a new turn always gets a fresh preload.
+    turn_seq: AtomicU64,
 }
 
 /// #303 S4: the mid-turn associative recall's per-turn state.
@@ -816,6 +824,8 @@ impl Agent {
             memory: None,
             shadow_phase: None,
             mid_turn: Mutex::new(MidTurnRecall::default()),
+            selector: None,
+            turn_seq: AtomicU64::new(0),
         }
     }
 
@@ -1056,6 +1066,18 @@ impl Agent {
         self
     }
 
+    /// Choose the advertised subset per turn (§7, #305).
+    ///
+    /// With a selector armed, each `run` asks it for the turn's set **before** the first model
+    /// call: only the returned names are sent, the rendered stub block rides on the system
+    /// prompt, a direct call to a pooled tool returns the load-first hint instead of running,
+    /// and the turn end ages every loaded tool for eviction. Without one, every call is
+    /// byte-identical to the pre-#305 behaviour.
+    pub fn with_tool_selector(mut self, selector: Arc<dyn ToolSelector>) -> Self {
+        self.selector = Some(selector);
+        self
+    }
+
     /// Fold background teammate reports back into this agent's context.
     ///
     /// This is the lead's half of the free-lead seam: the same [`NotificationChannel`] a background
@@ -1142,6 +1164,11 @@ impl Agent {
             phase.open();
         }
         let result = self.run_with_inner(messages, observer).await;
+        // §7 (#305): this turn is over, so every loaded deferred tool ages by one — the eviction
+        // clock is completed turns, not model calls, and it must tick even on a failed turn.
+        if let Some(selector) = &self.selector {
+            selector.end_turn();
+        }
         if let Err(err) = &result {
             // #292: a terminal turn failure is logged in full, in the SAME spelling the status row
             // and the transcript carry ([`provider_failure_detail`]) — one formatter, not two.
@@ -1226,6 +1253,28 @@ impl Agent {
         // §11.5 (#303 S1): decide once per user turn whether this request is handed off, and
         // set-or-clear the directive so a previous turn's never leaks forward.
         self.begin_dispatch(&messages, observer);
+        // §7 (#305): choose this turn's advertised tool set ONCE, before the first model call.
+        // The request text is the last text-bearing user turn — the ask the model is answering,
+        // not the tool-results traffic that follows it.
+        let selection = match &self.selector {
+            Some(selector) => {
+                let key = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+                let request = turn_request_text(&messages).map_or_else(String::new, |(t, _)| t);
+                Some(selector.begin_turn(key, &request).await)
+            }
+            None => None,
+        };
+        // The definitions this run sends. Without a selector this is the catalogue verbatim, so
+        // the pre-#305 request is unchanged.
+        let advertised: Vec<ToolDefinition> = match &selection {
+            Some(sel) => self
+                .tools
+                .iter()
+                .filter(|def| sel.is_loaded(&def.name))
+                .cloned()
+                .collect(),
+            None => self.tools.clone(),
+        };
         let mut turns = 0u32;
         // #252: the peek keys already surfaced THIS run — uuid-else-text, so a prompt with no id
         // still surfaces, and the same prompt never double-surfaces across the run's tool rounds.
@@ -1259,8 +1308,10 @@ impl Agent {
             self.peek_queued_prompts(&mut messages, &mut surfaced);
 
             let quirks = self.provider.quirks();
+            // The stream plan keys on the definitions actually sent: a turn whose deferred set is
+            // empty is a no-tool turn even when the catalogue is large.
             let streamed = matches!(
-                quirks.stream_plan(self.config.stream, !self.tools.is_empty()),
+                quirks.stream_plan(self.config.stream, !advertised.is_empty()),
                 StreamPlan::Stream
             );
 
@@ -1272,15 +1323,29 @@ impl Agent {
             // and connection resets); only after those are exhausted does an overload-class failure
             // reach the fallback. A 529 is not transient, so it still falls back immediately.
             let mut turn = match self
-                .stream_turn_with_retry(&messages, streamed, observer, &self.config.model)
+                .stream_turn_with_retry(
+                    &messages,
+                    &advertised,
+                    selection.as_ref(),
+                    streamed,
+                    observer,
+                    &self.config.model,
+                )
                 .await
             {
                 Ok(turn) => turn,
                 Err(err) if is_overload_error(&err) => {
                     match self.config.fallback_model.as_deref() {
                         Some(fallback) => {
-                            self.stream_turn_with_retry(&messages, streamed, observer, fallback)
-                                .await?
+                            self.stream_turn_with_retry(
+                                &messages,
+                                &advertised,
+                                selection.as_ref(),
+                                streamed,
+                                observer,
+                                fallback,
+                            )
+                            .await?
                         }
                         None => return Err(err),
                     }
@@ -1299,7 +1364,14 @@ impl Agent {
             {
                 lost_streamed_call = true;
                 turn = self
-                    .stream_turn_with_retry(&messages, false, observer, &self.config.model)
+                    .stream_turn_with_retry(
+                        &messages,
+                        &advertised,
+                        selection.as_ref(),
+                        false,
+                        observer,
+                        &self.config.model,
+                    )
                     .await?;
                 turns += 1;
             }
@@ -1328,7 +1400,9 @@ impl Agent {
                     }
                     // §11.5 (#303 S1): while the directive is armed, the gate refuses tools that
                     // do the work here (reads included). A hand-off stands it down.
-                    let out = self.run_tool_guarded(&id, &name, &input, observer).await;
+                    let out = self
+                        .run_tool_guarded(&id, &name, &input, selection.as_ref(), observer)
+                        .await;
                     // One transcript. `content` is what the model receives (a block array for an
                     // image, else the string); `tool_use_result` is the transcript-only payload (a
                     // document Read's pdf binary) that the wire adapter's send site drops (#107).
@@ -1382,7 +1456,7 @@ impl Agent {
                 }
             }
 
-            let outcome = self.stop_gate(&turn, lost_streamed_call);
+            let outcome = self.stop_gate(&turn, lost_streamed_call, &advertised);
             return Ok(RunResult {
                 messages,
                 outcome,
@@ -1447,6 +1521,7 @@ impl Agent {
         id: &str,
         name: &str,
         input: &Value,
+        selection: Option<&ToolSelection>,
         observer: Option<&dyn TurnObserver>,
     ) -> ToolOutput {
         if dispatch::tool_is_refused(&self.dispatch_state, self.config.dispatch.gate, name)
@@ -1468,7 +1543,26 @@ impl Agent {
                 is_error: true,
             };
         }
+        // §7 / §6 item 3 (#305): a direct call to a pooled tool whose schema this turn did not
+        // send is refused as a validation error that names the fix. The selector loads the tool
+        // as it answers, so the model's retry on the next step succeeds — the safety net: the
+        // turn is corrected, never stalled.
+        if let (Some(selector), Some(sel)) = (self.selector.as_ref(), selection) {
+            if !sel.is_loaded(name) {
+                if let Some(hint) = selector.direct_call_hint(name) {
+                    return ToolOutput {
+                        content: format!("InputValidationError: {hint}"),
+                        blocks: None,
+                        transcript: None,
+                        is_error: true,
+                    };
+                }
+            }
+        }
         let out = self.runner.run(id, name, input).await;
+        if let Some(selector) = &self.selector {
+            selector.mark_used(name);
+        }
         if dispatch::is_handoff_tool(name) && !out.is_error {
             self.dispatch_state.stand_down();
         }
@@ -1478,7 +1572,7 @@ impl Agent {
     /// The `system` block for the next model call: the configured prompt plus this turn's armed
     /// directive, if any. Pure over `(&self, turn state)`, so a per-turn rebuild cannot diverge
     /// from what was armed at turn start.
-    fn system_for_request(&self) -> Option<String> {
+    fn system_for_request(&self, selection: Option<&ToolSelection>) -> Option<String> {
         // §13 (#303 S2): the boot nudge rides on the system prompt whenever capture is armed —
         // one constant line, never the §13.4 brain map (a follow-on).
         let mut parts: Vec<&str> = Vec::new();
@@ -1487,6 +1581,13 @@ impl Agent {
         }
         if self.memory.is_some() {
             parts.push(MEMORY_NUDGE);
+        }
+        // §7 (#305): the deferred-tools stub block is a system block, not an inline message —
+        // the model sees what exists by name, and only the loaded names carry a full schema.
+        if let Some(sel) = selection {
+            if !sel.stubs.is_empty() {
+                parts.push(sel.stubs.as_str());
+            }
         }
         let directive = self.dispatch_state.directive();
         if let Some(directive) = directive.as_deref() {
@@ -1505,9 +1606,16 @@ impl Agent {
     /// `--fallback-model` retry (#167) passes the fallback for the one overload-recovery call.
     /// `attempt` is the 1-based model-call attempt for this request (#292), carried so the debug
     /// log can tag the response status with it.
+    // §7 (#305) added the `selection` parameter (the stub block rides on the system prompt), which
+    // took this over clippy's limit. Bundling the request inputs into a struct would obscure a
+    // private call site with a single caller; the allow matches the crate's existing convention
+    // for the same shape (`memory.rs`, `interactive.rs`).
+    #[allow(clippy::too_many_arguments)]
     async fn stream_turn(
         &self,
         messages: &[Message],
+        advertised: &[ToolDefinition],
+        selection: Option<&ToolSelection>,
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
@@ -1520,11 +1628,13 @@ impl Agent {
             model: model.to_string(),
             // §11.5 (#303 S1): the armed auto-dispatch directive rides on the system prompt, so
             // it is present on EVERY model call of the turn until a hand-off stands it down.
-            system: self.system_for_request(),
+            system: self.system_for_request(selection),
             // #220 request-assembly seam: the fold shapes the REQUEST only. `messages` (the live
             // transcript) is untouched, so the cue — and the session — survive the fold.
             messages: self.request_messages(messages),
-            tools: self.tools.clone(),
+            // §7 (#305): the turn's advertised subset — the eager core plus this turn's preloads
+            // (the whole catalogue when no selector is armed).
+            tools: advertised.to_vec(),
             max_tokens: self.config.max_tokens,
             stream: streamed,
             effort: self.config.effort.clone(),
@@ -1555,6 +1665,8 @@ impl Agent {
     async fn stream_turn_with_retry(
         &self,
         messages: &[Message],
+        advertised: &[ToolDefinition],
+        selection: Option<&ToolSelection>,
         streamed: bool,
         observer: Option<&dyn TurnObserver>,
         model: &str,
@@ -1563,7 +1675,9 @@ impl Agent {
         loop {
             attempt += 1;
             match self
-                .stream_turn(messages, streamed, observer, model, attempt)
+                .stream_turn(
+                    messages, advertised, selection, streamed, observer, model, attempt,
+                )
                 .await
             {
                 Ok(turn) => return Ok(turn),
@@ -2063,15 +2177,18 @@ impl Agent {
         &self,
         turn: &jack_provider::AssistantTurn,
         lost_streamed_call: bool,
+        advertised: &[ToolDefinition],
     ) -> TurnOutcome {
         // The call was lost on streaming and the non-streaming retry did not recover it.
         if lost_streamed_call {
             return TurnOutcome::StopCondition(StopCondition::StreamedToolCallLost);
         }
         // Narrate-and-stop: the quirk is declared and the tool-free turn's text names a tool.
+        // Only the ADVERTISED set counts: naming a deferred tool in prose is the very case
+        // #305 exists for, and it is not evidence the model meant to call one.
         if self.provider.quirks().narrates_instead_of_calling
             && turn.stop_reason == Some(StopReason::EndTurn)
-            && narration_names_a_tool(turn, &self.tools)
+            && narration_names_a_tool(turn, advertised)
         {
             return TurnOutcome::StopCondition(StopCondition::NarratedToolCall);
         }
@@ -6055,5 +6172,187 @@ mod tests {
             s4_attachment_text(&third[0]).contains("RECALL-2"),
             "a re-fold replaces the cached prefix"
         );
+    }
+
+    /// A selector with a frozen per-turn answer plus call recording, so the loop's SEAM
+    /// (§7 #305) can be asserted without a judge.
+    struct ScriptedSelector {
+        loaded: Vec<String>,
+        stubs: String,
+        begins: Mutex<Vec<String>>,
+        used: Mutex<Vec<String>>,
+        ends: Mutex<usize>,
+    }
+
+    impl ScriptedSelector {
+        fn new(loaded: &[&str], stubs: &str) -> Arc<Self> {
+            Arc::new(Self {
+                loaded: loaded.iter().map(|s| (*s).to_string()).collect(),
+                stubs: stubs.to_string(),
+                begins: Mutex::new(Vec::new()),
+                used: Mutex::new(Vec::new()),
+                ends: Mutex::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ToolSelector for ScriptedSelector {
+        async fn begin_turn(&self, _key: u64, request: &str) -> ToolSelection {
+            self.begins.lock().unwrap().push(request.to_string());
+            ToolSelection {
+                loaded: self.loaded.iter().cloned().collect(),
+                stubs: self.stubs.clone(),
+                degraded: None,
+            }
+        }
+
+        fn mark_used(&self, name: &str) {
+            self.used.lock().unwrap().push(name.to_string());
+        }
+
+        fn direct_call_hint(&self, name: &str) -> Option<String> {
+            (name == "web_search")
+                .then(|| format!("`{name}` is not loaded this turn — call find_tools, then retry"))
+        }
+
+        fn end_turn(&self) {
+            *self.ends.lock().unwrap() += 1;
+        }
+    }
+
+    /// A runner that records which tool names reached it (the refused call must NOT).
+    struct RecordingRunner {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolRunner for RecordingRunner {
+        async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
+            self.calls.lock().unwrap().push(tool.to_string());
+            ToolOutput {
+                content: "ok".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+            }
+        }
+    }
+
+    fn web_search_tool() -> ToolDefinition {
+        ToolDefinition {
+            name: "web_search".into(),
+            description: "Search the web".into(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_selector_narrows_the_advertised_request() {
+        // §7: the request carries ONLY the turn's loaded set, and the stub block rides the
+        // system prompt — the eager catalogue is what the preload replaced.
+        let provider = SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]));
+        let selector = ScriptedSelector::new(
+            &["read_file"],
+            "<available-deferred-tools>\n- web_search (args: q) — Search the web.\n</available-deferred-tools>",
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool(), web_search_tool()],
+            Box::new(RecordingRunner {
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }),
+        )
+        .with_tool_selector(selector.clone());
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "hello".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        let requests = provider.requests();
+        let request = &requests[0];
+        let names: Vec<&str> = request.tools.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["read_file"]);
+        let system = request.system.as_deref().unwrap_or_default();
+        assert!(system.contains("<available-deferred-tools>"), "{system}");
+        assert!(system.contains("- web_search"), "{system}");
+        assert_eq!(*selector.ends.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn unloaded_deferred_call_is_refused_with_a_load_first_hint() {
+        // §7: a direct call to a deferred tool the turn did not load is refused BEFORE the
+        // runner, and the hint tells the model to load it first.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("web_search".into()),
+                        arguments_json: r#"{"q":"rust"}"#.into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }]),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let selector = ScriptedSelector::new(&["read_file"], "");
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool(), web_search_tool()],
+            Box::new(RecordingRunner {
+                calls: calls.clone(),
+            }),
+        )
+        .with_tool_selector(selector);
+
+        let _ = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "search".into(),
+                }],
+                is_meta: false,
+            }])
+            .await;
+
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "refused call reached the runner"
+        );
+        let requests = provider.requests();
+        let result = requests
+            .get(1)
+            .and_then(|r| r.messages.last())
+            .map(|m| format!("{:?}", m.content))
+            .unwrap_or_default();
+        assert!(result.contains("InputValidationError"), "{result}");
+        assert!(result.contains("find_tools"), "{result}");
     }
 }

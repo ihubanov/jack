@@ -762,6 +762,11 @@ pub fn dump_tools(json_out: bool, disallowed: &[String]) -> ExitCode {
     let mut set = jack_tools::default_set();
     crate::sage::register(&mut set);
     set.disallow(&crate::toolsel::denied_names(disallowed));
+    // §7 (#305): the live turn registers the `find_tools` loader over its catalogue, so the
+    // report must too — otherwise the command that reports the model's surface omits the tool
+    // the model needs to reach every deferred tool (#216's drift, in a new form).
+    let advertised = crate::surface::advertised_tool_definitions(&set);
+    let _selector = crate::deferred::arm(&mut set, &advertised);
     // #216: build the list through the SAME function the live turn advertises, so `--dump-tools`
     // reports the exact surface the model is given — including the cli-level `SendMessage` (#104)
     // and `Agent` (#181) launchers, which live outside `jack_tools` and were silently omitted here.

@@ -55,6 +55,10 @@ jack-sage = { path = "../jack-sage" }
 # scheme-A/scheme-B tokens. Dep-light (serde only), so unconditional like jack-peer/jack-tasks:
 # the default rustc-1.87 build needs no extra feature flag.
 jack-herdr = { path = "../jack-herdr" }
+# The judge transport for the §7 deferred-tool gate (#305). Its `live-transport` feature is
+# forwarded through jack-core's, so this edge adds no build variant: without the feature the
+# transport is the documented fail-open floor.
+jack-dynmem = { path = "../jack-dynmem" }
 # The MCP client seam, used only by the live `-p` turn (behind `live-transport`).
 jack-mcp = { workspace = true, optional = true }
 # Terminal key input for the interactive runner, behind `tui`.
