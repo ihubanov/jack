@@ -73,10 +73,25 @@ the restart". (2) In that restart shape the resumed *conversation* carries no `t
 only injected content is the generic continuation exchange, and the control arm shows the same
 continuation without any team.
 
-**Declared limit.** This method reads what the CLI **writes into the transcript**. A note carried
-*only* in the per-turn system prompt would not appear there. The request-body channel was attempted
-and produced **zero captured requests** across two arms (local Anthropic-Messages gateway listening on
-`127.0.0.1:8788`, `ANTHROPIC_BASE_URL` exported, listener pid verified before each turn), so this page
-does **not** claim the note is absent from the wire — only that it is not in the resumed transcript.
-Jack's own note is therefore an **authored** behaviour (`docs/provenance/core/253-teams-ended.md`),
-not an imitation of an observed one.
+**Wire channel (A5, measured 2026-10-24).** The first attempt at this channel captured **zero
+requests**, and the cause was the harness, not the reference: the `claude-local` launcher sources its
+own `.env.profile` **after** the caller's environment, so an exported `ANTHROPIC_BASE_URL` is
+overwritten and the gateway is never addressed. Driving the entrypoint the launcher ends in
+(`node <launcher>/dist/cli.mjs`) against `conformance/tools/capture_gateway.py` on `127.0.0.1:8788`,
+with a scratch `HOME` / `CLAUDE_CONFIG_DIR`, does capture the body. In that shape the resumed request
+(`POST /v1/messages?beta=true`, 133 214 B):
+
+| probe | result |
+|---|---|
+| `teams-ended` occurrences in the whole body | **0** |
+| system blocks | 4, byte-identical to a **fresh** turn's apart from the billing-header hash and the `cwd`/memory paths |
+| messages | 9 — the replayed transcript (`TeamCreate` call, the `Agent` spawn, its `Spawned successfully.` tool_result) plus the continuation and the new prompt |
+| every `teammate` / team-name string | traced to the **original prompt text** and to the `TeamCreate`/`Agent` tool records; none is an injected note |
+
+**Declared limit (after A5).** The note is absent from the resumed **transcript** and from the
+**request body** of a non-interactive `--resume -p` turn. The **interactive** resume path — the shape
+the original observation describes — is **still not measured**: a pty drive reached the first-run
+theme picker and made no model call before its 60 s bound, so that arm is **blocked**, not negative,
+and this page claims nothing about the interactive path's wire content. Jack's own note therefore
+remains an **authored** behaviour (`docs/provenance/core/253-teams-ended.md`), not an imitation of an
+observed one.
