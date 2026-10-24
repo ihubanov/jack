@@ -395,6 +395,77 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
     }
 }
 
+/// #306: a held `stream-json` run does not move on while background work may still report, and
+/// every finished report earns its OWN relay turn before the next user turn. The report channel is
+/// folded at the top of each turn (`Agent::fold_background_reports`), so appending the shared relay
+/// line as a meta message is enough to start one — the model narrates the report the turn just
+/// folded.
+///
+/// The wait is UNBOUNDED by default: a headless run must not drop a report it could have relayed,
+/// so dropping one can only happen when an operator opted into the bound. `JACK_BACKGROUND_WAIT_SECS`
+/// is that opt-in cap for a driven deployment; when it fires the report is still on the channel,
+/// so the caller must end the run non-zero rather than exit 0 with the work lost. The returned
+/// flag is that "relay abandoned" signal.
+async fn relay_background(
+    prep: &Prepared,
+    mut result: RunResult,
+    observer: Option<&dyn jack_core::TurnObserver>,
+) -> (RunResult, bool) {
+    let bound = background_wait();
+    let deadline = bound.map(|wait| Instant::now() + wait);
+    loop {
+        if !prep.reports.is_empty() {
+            eprintln!("↳ relaying a background result");
+            let mut messages = result.messages.clone();
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: jack_core::BACKGROUND_RELAY_PROMPT.to_string(),
+                }],
+                is_meta: true,
+            });
+            match prep.agent.run_with(messages, observer).await {
+                Ok(next) => {
+                    result = next;
+                    continue;
+                }
+                Err(err) => {
+                    // The answer already produced is kept, but a report that never got relayed is
+                    // a non-success: say so and let the caller exit non-zero.
+                    eprintln!("error: provider (relay turn): {err}");
+                    eprintln!("error: the background report was not relayed");
+                    return (result, true);
+                }
+            }
+        }
+        if prep.tasks.running() > 0 {
+            let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            if expired {
+                let secs = bound.map(|wait| wait.as_secs()).unwrap_or_default();
+                eprintln!(
+                    "error: background work was still running after {secs} s; \
+                     its report was not relayed"
+                );
+                return (result, true);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            continue;
+        }
+        break;
+    }
+    (result, false)
+}
+
+/// The OPT-IN bound on how long a held run waits for background work (#306). Unset — the default —
+/// waits until every child has reported and every report is relayed; the knob exists only so a
+/// driver can cap a wedged child deliberately.
+fn background_wait() -> Option<std::time::Duration> {
+    std::env::var("JACK_BACKGROUND_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .map(std::time::Duration::from_secs)
+}
+
 /// Run a **held session** (#96): read newline-delimited `stream-json` user turns from stdin,
 /// run each as a turn, emit the `stream-json` events on stdout, and stay alive until
 /// stdin reaches EOF.
@@ -531,6 +602,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     let permission = permission_mode.unwrap_or("default").to_string();
     let stdin = std::io::stdin();
     let mut seq: u64 = 0;
+    // #306: set when a turn's background relay was abandoned (opt-in bound fired, or the relay turn
+    // failed). The run must then end non-zero: exiting 0 would claim a report was delivered when
+    // it was not.
+    let mut relay_abandoned = false;
 
     for line in stdin.lock().lines() {
         let line = match line {
@@ -583,6 +658,9 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         let history_turn = prep.history.as_ref().map(|h| h.begin_turn());
         match prep.agent.run(messages).await {
             Ok(result) => {
+                // #306: settle this turn's background work before the next stdin turn. No observer
+                // on this surface, so relay turns run without one too.
+                let (result, abandoned) = relay_background(&prep, result, None).await;
                 // #232: persist the turn BEFORE the file-history scan. The external scan runs a
                 // synchronous `git` subprocess; keeping it off the session-write path means a slow
                 // or stalled scan can never prevent the reply from being recorded (a
@@ -621,6 +699,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                     &mut seq,
                 );
                 messages = result.messages;
+                if abandoned {
+                    relay_abandoned = true;
+                    break;
+                }
             }
             Err(err) => {
                 eprintln!("error: provider: {err}");
@@ -631,11 +713,16 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
 
     // Normal exit (stdin EOF): unlink the socket + registry entry.
     peer.cleanup();
-    // §13 (#303 S2): the held session's end is still a session end.
+    // §13 (#303 S2): the held session's end is still a session end. A run that stopped because a
+    // report was abandoned did not reach EOF on its own, so it is `other`, not `eof`.
     if let Some(capture) = &prep.memory {
-        capture.record_session_end("eof", None);
+        capture.record_session_end(if relay_abandoned { "other" } else { "eof" }, None);
     }
-    ExitCode::SUCCESS
+    if relay_abandoned {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Unlink the peer socket and registry entry on `SIGTERM` — the M6 gate's teardown asserts each

@@ -88,9 +88,11 @@ pub const AGENT_TYPES_POINTER: &str =
 /// The header line of the session-start agent-type reminder.
 pub const AGENT_TYPES_REMINDER_HEADER: &str = "Available agent types for the Agent tool:";
 
-/// The prompt that drives one background-relay turn (#306). A finished background job's report is
-/// handed back to the model with this line, so the lead narrates the outcome instead of exiting
-/// with the work silently complete. Shared by the interactive driver and the headless `-p` loop.
+/// The prompt that drives one background-relay turn on the held `stream-json` surface (#306). A
+/// finished background job's report is handed back to the model in the same meta message as this
+/// line (the fold merges into a trailing user message), so the lead narrates the outcome instead
+/// of moving on with the work silently complete. The `-p` and interactive drivers run their own
+/// relay loops and do not use it.
 pub const BACKGROUND_RELAY_PROMPT: &str =
     "A background teammate has finished. Relay its result to \
      the user now — say what it found or did in plain words. Do not mention internal mechanics, \

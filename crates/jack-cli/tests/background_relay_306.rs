@@ -1,10 +1,21 @@
-//! #306 headless acceptance: a `-p` run does not exit while a background child is still working,
-//! and the finished report is relayed in its OWN lead turn before the answer is printed.
+//! #306 headless acceptance. The two headless surfaces are witnessed separately:
 //!
-//! The discriminating evidence is at the gateway, not in the transcript: the run must make a THIRD
+//! - `-p` (the single-turn driver): the run does not exit while a background child is still
+//!   working, and the printed answer is the relay turn's, not the dispatch turn's. After the
+//!   #306 split this path is the core lane's loop, so the assertions here are the headless
+//!   witness for it.
+//! - `--input-format stream-json` (the held driver): a finished report is relayed in its OWN turn
+//!   between stdin turns, and that relay request carries both the folded report and the shared
+//!   relay instruction (the instruction is appended as a meta message, and the fold merges the
+//!   report into it — so the two travel together).
+//! - R5, the opt-in bound: `JACK_BACKGROUND_WAIT_SECS` is the ONLY way a headless run may drop a
+//!   report, and when it fires the run must end non-zero saying the report was not relayed. Unset
+//!   means unbounded, which the stream-json test exercises implicitly (it never sets the knob).
+//!
+//! The discriminating evidence is at the gateway, not in the transcript: a run must make a THIRD
 //! lead request after the dispatch turn, and that request's body must carry the child's report.
-//! A build without the relay loop ends after the second lead call and prints "reported back" —
-//! the child's work would silently vanish with the process.
+//! A build without the relay loop ends after the second lead call — the child's work would
+//! silently vanish with the process.
 //!
 //! The provider is a local mock gateway (`TcpListener` replaying scripted SSE), and the child's
 //! reply is DELAYED so it necessarily finishes after the dispatch turn — otherwise a fast child
@@ -20,6 +31,9 @@ use std::time::Duration;
 const CHILD_REPORT: &str = "CHILD-306-REPORT: the parser drops empty input at the lexer.";
 const DISPATCH_ANSWER: &str = "DISPATCHED-306: it is running, I will report back.";
 const RELAY_ANSWER: &str = "RELAYED-306: the child says the lexer drops empty input.";
+/// The opener of `jack_core::BACKGROUND_RELAY_PROMPT` — the shared relay instruction. The prompt
+/// is quoted here rather than imported so the assertion reads as the wire text the model sees.
+const RELAY_INSTRUCTION_OPENER: &str = "A background teammate has finished";
 
 fn text_turn(reply: &str) -> String {
     let reply_json = serde_json::to_string(reply).expect("reply is JSON-encodable");
@@ -90,8 +104,13 @@ fn read_full_request(sock: &mut std::net::TcpStream) -> Vec<u8> {
     buf
 }
 
-/// Serve the scripted gateway on loopback. Returns (base URL, lead request bodies in order).
-fn serve_gateway(child_model: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+/// Serve the scripted gateway on loopback. `child_delay` is how long the child's reply takes —
+/// long enough that the dispatch turn is certainly over, so a relay can only come from the
+/// run-end wait. Returns (base URL, lead request bodies in order).
+fn serve_gateway(
+    child_model: &'static str,
+    child_delay: Duration,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
     let leads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -114,9 +133,7 @@ fn serve_gateway(child_model: &'static str) -> (String, Arc<Mutex<Vec<String>>>)
                     .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string))
                     .unwrap_or_default();
                 let body_sse = if model == child_model {
-                    // Late enough that the dispatch turn is certainly over: the relay must come from
-                    // the run-end wait, never from the dispatch turn's own loop.
-                    std::thread::sleep(Duration::from_millis(2000));
+                    std::thread::sleep(child_delay);
                     text_turn(CHILD_REPORT)
                 } else {
                     let index = {
@@ -143,13 +160,11 @@ fn serve_gateway(child_model: &'static str) -> (String, Arc<Mutex<Vec<String>>>)
     (format!("http://{addr}"), leads)
 }
 
-#[test]
-fn headless_run_waits_for_the_background_child_and_relays_its_report() {
-    let child_model = "stub-child-306";
-    let (base_url, leads) = serve_gateway(child_model);
-    let home = std::env::temp_dir().join(format!("jack-relay-306-{}", std::process::id()));
+/// A per-test scratch config home. Distinct per test because the tests share one process id and
+/// the trust recording plus the session file must not race.
+fn scratch_home(label: &str) -> std::path::PathBuf {
+    let home = std::env::temp_dir().join(format!("jack-relay-306-{}-{label}", std::process::id()));
     std::fs::create_dir_all(&home).expect("scratch home");
-
     let status = Command::new(env!("CARGO_BIN_EXE_jack"))
         .arg("--trust-workspace")
         .env("JACK_CONFIG_DIR", &home)
@@ -158,6 +173,29 @@ fn headless_run_waits_for_the_background_child_and_relays_its_report() {
         .status()
         .expect("run jack --trust-workspace");
     assert!(status.success(), "recording trust must succeed");
+    home
+}
+
+/// One held-session user frame on stdin.
+fn held_frame() -> Vec<u8> {
+    let frame = serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{ "type": "text", "text": "find the parser bug and report back to me" }],
+        },
+    })
+    .to_string();
+    let mut bytes = frame.into_bytes();
+    bytes.push(b'\n');
+    bytes
+}
+
+#[test]
+fn single_turn_run_waits_for_the_background_child_and_relays_its_report() {
+    let child_model = "stub-child-306";
+    let (base_url, leads) = serve_gateway(child_model, Duration::from_millis(2000));
+    let home = scratch_home("single");
 
     let out = Command::new(env!("CARGO_BIN_EXE_jack"))
         .args([
@@ -171,7 +209,6 @@ fn headless_run_waits_for_the_background_child_and_relays_its_report() {
         .env("JACK_BASE_URL", &base_url)
         .env("JACK_CONFIG_DIR", &home)
         .env("HOME", &home)
-        .env("JACK_BACKGROUND_WAIT_SECS", "30")
         .current_dir(&home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -206,10 +243,149 @@ fn headless_run_waits_for_the_background_child_and_relays_its_report() {
          receive the work it was started for (#306). request: {}",
         rows[2]
     );
+    // The relay-instruction assert lives on the stream-json test below: this surface is the core
+    // lane's loop after the #306 split, and that loop seeds its relay from the fold's own report
+    // marker rather than appending `BACKGROUND_RELAY_PROMPT`.
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn held_stream_json_run_relays_a_report_between_turns() {
+    let child_model = "stub-child-306";
+    let (base_url, leads) = serve_gateway(child_model, Duration::from_millis(2000));
+    let home = scratch_home("held");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "stub-lead-306",
+            // The peer socket is per-pid by default, and the held tests share this process's pid;
+            // an explicit per-test path keeps them from binding the same socket concurrently.
+            "--messaging-socket-path",
+        ])
+        .arg(home.join("held-ok.sock"))
+        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        // Deliberately NO `JACK_BACKGROUND_WAIT_SECS`: the default wait is unbounded, and the
+        // child finishes on its own, so the wait must end because every report was relayed.
+        .current_dir(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn jack --input-format stream-json");
+
+    {
+        let stdin = child.stdin.as_mut().expect("held stdin");
+        stdin.write_all(&held_frame()).expect("write frame");
+    }
+    // EOF ends the held session once the turn's background work has been settled.
+    drop(child.stdin.take());
+
+    let out = child.wait_with_output().expect("wait for held jack");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(
-        rows[2].contains("A background teammate has finished"),
+        out.status.success(),
+        "held run exited {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        out.status
+    );
+    assert!(
+        stderr.contains("relaying a background result"),
+        "the held run never announced a relay turn (#306). stdout: {stdout}\nstderr: {stderr}"
+    );
+    // The relay turn's answer is emitted as a later turn on the stream.
+    assert!(
+        stdout.contains("RELAYED-306"),
+        "the held run never emitted the relay turn's answer, so the report was dropped (#306). \
+         stdout={stdout}\nstderr: {stderr}"
+    );
+
+    let rows = leads.lock().unwrap().clone();
+    assert!(
+        rows.len() >= 3,
+        "the held run made {} lead request(s); a relay turn needs a third (#306). stderr: {stderr}",
+        rows.len()
+    );
+    assert!(
+        rows[2].contains("CHILD-306-REPORT"),
+        "the relay turn does not carry the folded child report (#306): {}",
+        rows[2]
+    );
+    assert!(
+        rows[2].contains(RELAY_INSTRUCTION_OPENER),
         "the relay turn was not seeded with the shared relay instruction (#306): {}",
         rows[2]
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn an_opted_in_wait_bound_that_fires_exits_non_zero_and_says_the_report_was_not_relayed() {
+    let child_model = "stub-child-306";
+    // The child needs longer than the bound, so the bound is what ends the wait.
+    let (base_url, leads) = serve_gateway(child_model, Duration::from_millis(5000));
+    let home = scratch_home("bound");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_jack"))
+        .args([
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            "bypassPermissions",
+            "--model",
+            "stub-lead-306",
+            "--messaging-socket-path",
+        ])
+        .arg(home.join("held-bound.sock"))
+        .env("JACK_BASE_URL", &base_url)
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .env("JACK_BACKGROUND_WAIT_SECS", "1")
+        .current_dir(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn jack with an opted-in wait bound");
+
+    {
+        let stdin = child.stdin.as_mut().expect("held stdin");
+        stdin.write_all(&held_frame()).expect("write frame");
+    }
+    drop(child.stdin.take());
+
+    let out = child.wait_with_output().expect("wait for bounded jack");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    // R5: dropping a report can only be an opt-in, and it must never read as success.
+    assert!(
+        !out.status.success(),
+        "the run exited 0 after dropping the report; exiting 0 claims delivery (#306 R5). \
+         stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("its report was not relayed"),
+        "the run did not say the report was not relayed (#306 R5). stderr: {stderr}"
+    );
+    // The bound fired before the child could report, so no relay turn was attempted.
+    let rows = leads.lock().unwrap().clone();
+    assert_eq!(
+        rows.len(),
+        2,
+        "the bound fired but a relay turn still happened: {}",
+        rows.len()
     );
 
     let _ = std::fs::remove_dir_all(&home);
