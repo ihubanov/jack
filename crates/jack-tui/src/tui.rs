@@ -2690,10 +2690,11 @@ mod tests {
         );
     }
 
-    /// #295 U4 — the bottom chrome names runtime state in words instead of a bare wire token, and a
-    /// running turn advertises the key that interrupts it. No background-work count is drawn: the
-    /// process has no in-flight source for one (the dispatcher keeps no registry and the
-    /// notification channel carries only completed reports — see the MR body).
+    /// #295 U4 — the bottom chrome names runtime state in words instead of a bare wire token, says
+    /// which key changes that mode, and a running turn advertises the key that interrupts it. No
+    /// background-work count is drawn: the process has no in-flight source for one (the dispatcher
+    /// keeps no registry and the notification channel carries only completed reports — see the MR
+    /// body). No `ctrl+t` hint is drawn either: nothing in the composer binds it (#145/T-50).
     #[tokio::test]
     async fn footer_names_the_mode_and_the_interrupt_key() {
         let ui = TuiUi::new(TestBackend::new(80, 8));
@@ -2701,6 +2702,10 @@ mod tests {
         assert!(
             idle.contains("default permissions"),
             "idle footer must name the permission mode in words:\n{idle}"
+        );
+        assert!(
+            idle.contains("shift+\u{21e5} mode"),
+            "idle footer must advertise the mode-cycle key:\n{idle}"
         );
         assert!(
             !idle.contains("esc to interrupt"),
@@ -2714,7 +2719,8 @@ mod tests {
         );
         witness(
             "WITNESS #295-U4: idle_mode=\"default permissions\"; \
-             busy_interrupt=\"esc to interrupt\"; background_count_source=none",
+             idle_mode_key=\"shift+tab\"; busy_interrupt=\"esc to interrupt\"; \
+             background_count_source=none; ctrl_t_source=none",
         );
     }
 

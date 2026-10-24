@@ -469,8 +469,11 @@ impl Keymap {
     /// The idle status-row hint line, derived from the **live** bindings (T-50).
     ///
     /// The first three hints name composer _keys_ outside this table (scrolling, the slash menu and
-    /// Tab completion are raw-key paths); the cancel/exit hints are read from the table so a
-    /// rebound key is advertised under its new name and an unbound action disappears.
+    /// Tab completion are raw-key paths); the mode-cycle, cancel and exit hints are read from the
+    /// table so a rebound key is advertised under its new name and an unbound action disappears.
+    /// The mode-cycle hint is what makes the composer's right-aligned mode chip actionable (#295
+    /// U4); no `ctrl+t` hint is drawn because nothing in the composer binds that key — advertising
+    /// it would be the dead-key class the status row bans (#145/T-50).
     #[must_use]
     pub fn composer_hints(&self) -> String {
         let mut parts: Vec<String> = vec![
@@ -478,6 +481,13 @@ impl Keymap {
             "/ cmds".to_string(),
             "\u{21e5} complete".to_string(),
         ];
+        if let Some((key, _)) = self
+            .composer
+            .iter()
+            .find(|(_, action)| *action == ComposerKey::CycleMode)
+        {
+            parts.push(format!("{} mode", key.label()));
+        }
         if let Some((key, _)) = self
             .composer
             .iter()
@@ -698,8 +708,10 @@ mod tests {
     fn hints_follow_the_live_bindings() {
         assert_eq!(
             Keymap::defaults().composer_hints(),
-            "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} ^C cancel \
-             \u{b7} ^D exit"
+            concat!(
+                "\u{2191}\u{2193} scroll \u{b7} / cmds \u{b7} \u{21e5} complete \u{b7} ",
+                "shift+\u{21e5} mode \u{b7} ^C cancel \u{b7} ^D exit"
+            )
         );
         let mut keymap = Keymap::defaults();
         keymap
@@ -713,6 +725,40 @@ mod tests {
         assert!(
             !hints.contains("^D exit"),
             "hints still advertise the old key: {hints}"
+        );
+    }
+
+    /// #295 U4: the idle hint line advertises the mode-cycle key that makes the composer's mode
+    /// chip actionable — derived from the LIVE table like every other hint (T-50), so a rebound
+    /// key is named and an unbound action disappears. No `ctrl+t` hint: nothing in the composer
+    /// binds it (#145/T-50 dead-key ban).
+    #[test]
+    fn hints_name_the_live_mode_cycle_key() {
+        let defaults = Keymap::defaults().composer_hints();
+        assert!(
+            defaults.contains("shift+\u{21e5} mode"),
+            "default hints must advertise shift+tab: {defaults}"
+        );
+        let mut keymap = Keymap::defaults();
+        keymap
+            .apply_composer_override("cycle-mode", Some("ctrl+g"))
+            .expect("cycle-mode override");
+        let hints = keymap.composer_hints();
+        assert!(
+            hints.contains("^G mode"),
+            "hints did not follow the mode-cycle rebind: {hints}"
+        );
+        assert!(
+            !hints.contains("shift+\u{21e5} mode"),
+            "hints still advertise the old mode key: {hints}"
+        );
+        keymap
+            .apply_composer_override("cycle-mode", None)
+            .expect("unbind cycle-mode");
+        assert!(
+            !keymap.composer_hints().contains("mode"),
+            "an unbound mode cycle must leave no hint: {}",
+            keymap.composer_hints()
         );
     }
 
