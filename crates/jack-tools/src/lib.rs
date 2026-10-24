@@ -284,7 +284,7 @@ pub use bash::Bash;
 pub use deferred::{
     capability_key, cosine, DeferredPolicy, DeferredRegistry, DeferredState, DeferredTool,
     Embedder, FindTools, Framing, Gate, GateCandidate, GateContext, LoadReport, Relevance,
-    Selection, TokenOverlap, EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST,
+    Selection, TokenOverlap, EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST, STUB_SUMMARY_CHARS,
 };
 pub use edit::Edit;
 pub use exit_plan::ExitPlanMode;

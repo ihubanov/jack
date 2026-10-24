@@ -95,7 +95,9 @@ pub const EAGER_CORE: &[&str] = &[
 pub struct DeferredTool {
     /// The tool's registered name.
     pub name: String,
-    /// One-line description.
+    /// The tool's description. After #304 this is the full captured text (multi-kB for the
+    /// larger tools), so it is the stage-1 embedding input; [`DeferredTool::stub_line`] is what
+    /// shortens it for the prompt.
     pub summary: String,
     /// Argument names, for the stub's `(args: …)` hint.
     pub arg_names: Vec<String>,
@@ -108,33 +110,62 @@ impl DeferredTool {
     /// wire protocol sees, so no tool has to describe itself twice.
     #[must_use]
     pub fn from_tool(tool: &dyn Tool) -> Self {
-        let schema = tool.schema();
+        Self::from_parts(tool.name(), tool.description(), &tool.schema())
+    }
+
+    /// Build a stub from the wire triple `(name, description, schema)`.
+    ///
+    /// The CLI advertises two launcher tools (`Agent`, `SendMessage`) that are not backed by a
+    /// [`Tool`], so its catalogue can only be described from the same three fields the wire
+    /// sees.
+    #[must_use]
+    pub fn from_parts(name: &str, description: &str, schema: &Value) -> Self {
         let arg_names = schema
             .get("properties")
             .and_then(Value::as_object)
             .map(|props| props.keys().cloned().collect())
             .unwrap_or_default();
         Self {
-            name: tool.name().to_string(),
-            summary: tool.description().to_string(),
+            name: name.to_string(),
+            summary: description.to_string(),
             arg_names,
         }
     }
 
     /// The stub line: `name (args: a, b) — summary`.
+    ///
+    /// A stub is one *line* by contract, so the display form is the description's first
+    /// sentence capped at [`STUB_SUMMARY_CHARS`] — the full text would swamp the prompt it
+    /// exists to keep small.
     #[must_use]
     pub fn stub_line(&self) -> String {
+        let summary = one_line_summary(&self.summary);
         if self.arg_names.is_empty() {
-            format!("- {} — {}", self.name, self.summary)
+            format!("- {} — {summary}", self.name)
         } else {
             format!(
-                "- {} (args: {}) — {}",
+                "- {} (args: {}) — {summary}",
                 self.name,
                 self.arg_names.join(", "),
-                self.summary
             )
         }
     }
+}
+
+/// Longest first-sentence summary a stub line carries, in characters.
+pub const STUB_SUMMARY_CHARS: usize = 120;
+
+/// The description's first sentence, on one line, capped at [`STUB_SUMMARY_CHARS`].
+fn one_line_summary(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    let end = line.find(['.', '!', '?']).map_or(line.len(), |dot| dot + 1);
+    let sentence = line[..end].trim();
+    if sentence.chars().count() <= STUB_SUMMARY_CHARS {
+        return sentence.to_string();
+    }
+    let mut out: String = sentence.chars().take(STUB_SUMMARY_CHARS - 1).collect();
+    out.push('…');
+    out
 }
 
 /// Scores pool entries against a request. `None` means the scorer cannot answer for this
@@ -1258,6 +1289,47 @@ mod tests {
             !block.contains("- find_tools"),
             "the loader is eager, never a stub"
         );
+    }
+
+    #[test]
+    fn a_captured_description_stays_one_short_stub_line_but_keeps_its_full_text() {
+        // #304 shipped full captured descriptions (multi-kB). The stub is one line; the
+        // embedding input must stay the WHOLE description, or stage 1 loses its signal.
+        let long = format!(
+            "Use this tool to merge the supplied PDF files into one document. {}",
+            "Formatting detail. ".repeat(400)
+        );
+        let tool = DeferredTool::from_parts(
+            "pdf_merge",
+            &long,
+            &serde_json::json!({
+                "type": "object",
+                "properties": { "files": { "type": "array" } }
+            }),
+        );
+        assert_eq!(tool.summary, long, "stage 1 embeds the full text");
+        assert_eq!(
+            tool.stub_line(),
+            "- pdf_merge (args: files) — Use this tool to merge the supplied PDF files into one document."
+        );
+    }
+
+    #[test]
+    fn an_unpunctuated_description_is_capped_on_a_char_boundary() {
+        let long = "word ".repeat(200);
+        let tool = DeferredTool::from_parts(
+            "thing",
+            &long,
+            &serde_json::json!({"type": "object", "properties": { "a": { "type": "string" } }}),
+        );
+        let line = tool.stub_line();
+        let summary = line.rsplit(" — ").next().expect("a summary");
+        assert_eq!(
+            summary.chars().count(),
+            STUB_SUMMARY_CHARS,
+            "capped summary: 119 chars plus the ellipsis"
+        );
+        assert!(summary.ends_with('…'), "{line}");
     }
 
     #[test]

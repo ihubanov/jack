@@ -30,6 +30,9 @@
 mod agent;
 // The prompt ASSEMBLER (P-01/P-02/P-13): ordered named sections + the static/dynamic cache boundary.
 pub mod agents;
+// §7 (#305) progressive tool disclosure: the per-turn advertised-set seam. The catalogue
+// mechanics live in `jack-tools`; core only decides what one turn sends.
+pub mod deferred;
 // The dynmem fold's live wiring (#220 slice 2): the request-side recall source the CLI arms the
 // agent with. The fold policy itself lives in `jack-dynmem`.
 pub mod dynmem;
@@ -68,6 +71,7 @@ pub use agents::{
     STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES, VERIFICATION_SUBAGENT_PROMPT,
     VERIFICATION_WHEN_TO_USE,
 };
+pub use deferred::{ToolSelection, ToolSelector};
 pub use dispatch::{
     decide, directive, DispatchDecision, DispatchMode, DispatchReason, DispatchSettings,
     DispatchState, DispatchTurn,
