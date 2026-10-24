@@ -1227,7 +1227,10 @@ impl Agent {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            match self.stream_turn(messages, streamed, observer, model, attempt).await {
+            match self
+                .stream_turn(messages, streamed, observer, model, attempt)
+                .await
+            {
                 Ok(turn) => return Ok(turn),
                 Err(err) => {
                     if !is_transient_error(&err) {
@@ -3150,19 +3153,29 @@ mod tests {
             StubProvider::new(Quirks::VANILLA)
                 .with_frames(fail())
                 .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
+                .with_frames(fail())
                 .with_frames(fail()),
         );
-        let agent = Agent::new(Box::new(stub), AgentConfig::default());
+        let mut agent = Agent::new(Box::new(stub), AgentConfig::default());
+        // #297's shipped ladder is 121.5 s of waits; this assertion is about the LOG, not the
+        // clock, so drive the same ten attempts with a no-op sleeper.
+        agent.retry_sleep = |_| {};
 
         let err = agent.run(vec![]).await.unwrap_err();
 
         let logged = std::fs::read_to_string(&path).expect("the debug log is on disk");
         assert!(
-            logged.contains("model retry attempt 2/3 cause HTTP 504"),
+            logged.contains("model retry attempt 2/10 cause HTTP 504"),
             "the first retry must be logged as n/N with its cause:\n{logged}"
         );
         assert!(
-            logged.contains("model retry attempt 3/3 cause HTTP 504"),
+            logged.contains("model retry attempt 10/10 cause HTTP 504"),
             "the last retry must be logged as n/N with its cause:\n{logged}"
         );
         assert!(

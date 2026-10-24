@@ -109,7 +109,9 @@ fn model_stalled_midstream(deadline: Duration, produced: usize) -> String {
 /// deadline). No status exists, so the line names that instead of inventing one.
 fn log_no_response(attempt: Option<u32>) {
     if let Some(attempt) = attempt {
-        crate::debug::log(&format!("model request status=no-response attempt={attempt}"));
+        crate::debug::log(&format!(
+            "model request status=no-response attempt={attempt}"
+        ));
     }
 }
 

@@ -3,8 +3,10 @@
 //!
 //! Drives the SHIPPED binary (`cargo`'s `CARGO_BIN_EXE_jack`) exactly as an operator does:
 //! `jack -p … --debug-file <path>` against a local TCP gateway that answers `504` to every
-//! request. The turn exhausts the same-model retry ladder (three attempts) and fails, so one run
-//! produces all three line kinds in the debug file. A real socket — no external egress.
+//! request. The turn exhausts the same-model retry ladder (#297: ten attempts) and fails, so one
+//! run produces all three line kinds in the debug file. A real socket — no external egress.
+//! `JACK_RETRY_WAIT_CAP_MS=1` shortens each shipped wait to a millisecond: the ASSERTION is about
+//! the log lines, and the issue's ten attempts are still all made.
 //!
 //! The child's `JACK_JUDGE_URL` is pinned to an in-test stub and the test asserts zero judge
 //! connections: the shipped judge default is the operator's LIVE `127.0.0.1:8791` service, so an
@@ -126,6 +128,9 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
         .env("HOME", &home)
         .env("JACK_JUDGE_URL", &judge_url)
         .env("JACK_JUDGE_MODE", "http")
+        // #297's shipped ladder waits 121.5 s in total; cap each wait at 1 ms so the witness
+        // covers all ten attempts without spending two minutes. The attempt COUNT is unchanged.
+        .env("JACK_RETRY_WAIT_CAP_MS", "1")
         .current_dir(&home)
         .output()
         .expect("run jack -p");
@@ -150,7 +155,7 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
     let lines: Vec<&str> = body.lines().collect();
 
     // 1. One line per model request, carrying the HTTP status AND the attempt number.
-    for attempt in 1..=3 {
+    for attempt in 1..=10 {
         let want = format!("model request status=504 attempt={attempt}");
         assert!(
             body.contains(&want),
@@ -160,8 +165,8 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
 
     // 2. One line per retry, carrying n/N and the cause.
     for retry in [
-        "model retry attempt 2/3 cause HTTP 504",
-        "model retry attempt 3/3 cause HTTP 504",
+        "model retry attempt 2/10 cause HTTP 504",
+        "model retry attempt 10/10 cause HTTP 504",
     ] {
         assert!(
             body.contains(retry),
@@ -170,7 +175,7 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
     }
 
     // 3. The full terminal error, in the same spelling the status row/transcript carry.
-    let terminal = "provider: model call failed: HTTP 504 after 3 attempts";
+    let terminal = "provider: model call failed: HTTP 504 after 10 attempts";
     assert!(
         body.contains(terminal),
         "missing the terminal error `{terminal}` in the debug log:\n{body}"
@@ -192,19 +197,19 @@ fn debug_file_records_status_retries_terminal_and_no_secret() {
     );
 
     assert!(
-        stderr.contains("error: provider: model call failed: HTTP 504 after 3 attempts"),
+        stderr.contains("error: provider: model call failed: HTTP 504 after 10 attempts"),
         "the failed turn must name the cause on stderr; got: {stderr}"
     );
 
     // Acceptance is the measured WITNESS line, not a green test.
     let status_line = lines
         .iter()
-        .find(|l| l.contains("status=504 attempt=3"))
+        .find(|l| l.contains("status=504 attempt=10"))
         .copied()
         .unwrap_or_default();
     writeln!(
         std::io::stderr(),
-        "WITNESS #292: request-status=504 attempts=1..3 retries=2/3,3/3 \
+        "WITNESS #292: request-status=504 attempts=1..10 retries=2/10,10/10 \
          terminal=\"{terminal}\" secrets-absent=PASS judge-pinned={judge_url} \
          judge-connections={judge_connections} (last status line: {status_line})"
     )
