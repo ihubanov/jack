@@ -704,6 +704,12 @@ pub async fn run_interactive(
     // open, and "all" is what `--continue` implies.
     emit_messages(&*ui, &history, 0).await;
 
+    // #304: the `Agent` description is a static pointer; the agent-type list arrives once per
+    // session as a meta `<system-reminder>` turn. Pushed AFTER the restored history is rendered
+    // (it is harness context, not a prior user turn) and only when the transcript does not already
+    // carry it, so a `--continue` never shows or sends it twice.
+    jack_core::ensure_agent_types_reminder(&mut history);
+
     // The permission *mode* is accepted (spec cli-surface §3) and recorded for the status line
     // (#76). #255 wires it into the engine (`base_mode`, above) so the mode is a behavioural
     // control, not just a label.

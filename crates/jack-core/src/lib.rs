@@ -56,13 +56,17 @@ pub use agent::{
     ToolRunner, TurnObserver, TurnVerdict, FOLD_MARKER, JACK_SYSTEM_PROMPT,
 };
 pub use agents::{
-    agent_tool_definition, is_read_only_subagent, subagent_definition, subagent_own_prompt,
-    subagent_system_prompt, subagent_trailer, AgentToolRunner, BackgroundDispatcher, BackgroundJob,
-    ChildAgentFactory, Isolation, ModelChoice, PermissionMode, SubagentDefinition, SubagentRunner,
-    SubagentSpawner, SubagentSpec, SubagentSpecError, ToolAllowlist, EXPLORE_SUBAGENT_PROMPT,
-    FALLBACK_SUBAGENT_PROMPT, GENERAL_PURPOSE_SUBAGENT_PROMPT, PLAN_SUBAGENT_PROMPT,
-    STATUSLINE_SETUP_SUBAGENT_PROMPT, STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES,
-    VERIFICATION_SUBAGENT_PROMPT, VERIFICATION_WHEN_TO_USE,
+    agent_tool_definition, agent_type_line, agent_types_reminder_message,
+    agent_types_reminder_text, agent_types_section, agent_types_section_for,
+    ensure_agent_types_reminder, is_agent_types_reminder, is_read_only_subagent,
+    render_tool_allowlist, subagent_definition, subagent_own_prompt, subagent_system_prompt,
+    subagent_trailer, AgentToolRunner, BackgroundDispatcher, BackgroundJob, ChildAgentFactory,
+    Isolation, ModelChoice, PermissionMode, SubagentDefinition, SubagentRunner, SubagentSpawner,
+    SubagentSpec, SubagentSpecError, ToolAllowlist, AGENT_TYPES_POINTER,
+    AGENT_TYPES_REMINDER_HEADER, EXPLORE_SUBAGENT_PROMPT, FALLBACK_SUBAGENT_PROMPT,
+    GENERAL_PURPOSE_SUBAGENT_PROMPT, PLAN_SUBAGENT_PROMPT, STATUSLINE_SETUP_SUBAGENT_PROMPT,
+    STATUSLINE_SETUP_WHEN_TO_USE, SUBAGENT_TYPES, VERIFICATION_SUBAGENT_PROMPT,
+    VERIFICATION_WHEN_TO_USE,
 };
 pub use dispatch::{
     decide, directive, DispatchDecision, DispatchMode, DispatchReason, DispatchSettings,
