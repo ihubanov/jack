@@ -163,6 +163,63 @@ fn longest_common_prefix(ms: &[String]) -> Option<String> {
     (end > 0).then(|| first[..end].to_string())
 }
 
+/// How many output lines a live tool card keeps on screen (#319). Fixed, so a chatty command
+/// scrolls in place instead of pushing the conversation off the pane; the rest is one keypress
+/// away in the expand pager.
+const CARD_TAIL: usize = 4;
+/// A running card's total height: two frame rows + the header + [`CARD_TAIL`] tail rows.
+const CARD_HEIGHT: u16 = (CARD_TAIL as u16) + 3;
+/// The most rows the pinned activity pane may take from the transcript (#319). Cards and the
+/// agent tree share it; anything beyond is summarised rather than squeezing the conversation.
+const ACTIVITY_MAX: u16 = 12;
+
+/// One running tool call, rendered as its own tinted card in the pinned activity pane (#319).
+#[derive(Debug, Clone)]
+struct ToolCard {
+    /// Correlates chunks/finish with the card the model opened.
+    call_id: String,
+    /// The one-line call header (`$ cargo test`, `» read src/lib.rs`).
+    summary: String,
+    /// When the call was requested — the card's clock starts here, before the permission pause,
+    /// so the elapsed figure matches what the operator waited.
+    started: Instant,
+    /// The whole output received so far; the pager and the tail are both derived from it.
+    full: String,
+}
+
+/// One sub-agent row in the pinned activity tree (#319).
+#[derive(Debug, Clone)]
+struct AgentRow {
+    agent_id: String,
+    kind: String,
+    label: String,
+    started: Instant,
+    /// `Some(ok)` once the child finished; `None` while it runs (the live `▖` row).
+    finished: Option<bool>,
+    /// Child tool calls, newest last (the `├─`/`└─` rows).
+    children: Vec<String>,
+    /// How many tools the child has called — the tree's count figure.
+    tools: usize,
+}
+
+/// The full output of one finished card, open in the expand pager (#319).
+#[derive(Debug, Clone)]
+struct CardPager {
+    title: String,
+    lines: Vec<String>,
+}
+
+/// A sub-agent label for the tree: one line, at most 40 cells, with an ellipsis when clipped.
+fn truncate_label(label: &str) -> String {
+    let first = label.lines().next().unwrap_or("").trim();
+    if first.chars().count() <= 40 {
+        return first.to_string();
+    }
+    let mut out: String = first.chars().take(39).collect();
+    out.push('\u{2026}');
+    out
+}
+
 /// A committed thinking block's footprint in the transcript (**T-24**).
 ///
 /// The transcript is a flat `Vec<Line>`, so to let `Ctrl-R` expand a block after it finished there
@@ -212,6 +269,18 @@ pub struct TuiUi<B: Backend> {
     turn_started: Mutex<Option<Instant>>,
     /// `call_id` → tool name, so a result can be rendered per tool (Edit/Write → a diff, #74).
     tool_names: Mutex<HashMap<String, String>>,
+    /// Running tool cards (#319), oldest first — the pinned activity pane draws them.
+    tool_cards: Mutex<Vec<ToolCard>>,
+    /// Full outputs of finished cards, keyed by `call_id`, so `ctrl+g` can open any of them.
+    finished_cards: Mutex<HashMap<String, CardPager>>,
+    /// The most recently finished card id — what `ctrl+g` opens.
+    last_finished_card: Mutex<Option<String>>,
+    /// The card currently open in the expand pager, if any (#319).
+    card_pager: Mutex<Option<CardPager>>,
+    /// Scroll offset (rows from the top) in the card pager.
+    card_pager_scroll: Mutex<u16>,
+    /// Sub-agent activity rows for the pinned tree (#319), in start order.
+    agent_rows: Mutex<Vec<AgentRow>>,
     /// The permission dialog currently awaiting an answer, if any (#75) — drawn as an overlay.
     pending_dialog: Mutex<Option<PermissionDialog>>,
     /// Scripted answers for [`Ui::request_permission`], drained in order (#75/#77). The live key
@@ -330,6 +399,12 @@ impl<B: Backend> TuiUi<B> {
             working: Mutex::new(None),
             turn_started: Mutex::new(None),
             tool_names: Mutex::new(HashMap::new()),
+            tool_cards: Mutex::new(Vec::new()),
+            finished_cards: Mutex::new(HashMap::new()),
+            last_finished_card: Mutex::new(None),
+            card_pager: Mutex::new(None),
+            card_pager_scroll: Mutex::new(0),
+            agent_rows: Mutex::new(Vec::new()),
             pending_dialog: Mutex::new(None),
             scripted_decisions: Mutex::new(VecDeque::new()),
             scripted_trust: Mutex::new(VecDeque::new()),
@@ -620,6 +695,22 @@ impl<B: Backend> TuiUi<B> {
     /// Apply a key-driven scroll request (#202). `Home` jumps to the top; `End` returns to the live
     /// tail. The only difference between the arrows and PgUp/PgDn is one line vs a page.
     pub fn scroll(&self, cmd: ScrollCmd) {
+        // #319: while the card pager is open it owns the scroll keys — the transcript is not on
+        // screen, so moving its offset would be an invisible edit the operator cannot see.
+        if self.card_pager.lock().unwrap().is_some() {
+            let mut s = self.card_pager_scroll.lock().unwrap();
+            match cmd {
+                ScrollCmd::LineUp => *s = s.saturating_add(1),
+                ScrollCmd::LineDown => *s = s.saturating_sub(1),
+                ScrollCmd::PageUp => *s = s.saturating_add(10),
+                ScrollCmd::PageDown => *s = s.saturating_sub(10),
+                ScrollCmd::Home => *s = 0,
+                ScrollCmd::End => *s = u16::MAX,
+            }
+            drop(s);
+            self.draw();
+            return;
+        }
         match cmd {
             ScrollCmd::LineUp => self.scroll_up(1),
             ScrollCmd::LineDown => self.scroll_down(1),
@@ -1181,6 +1272,243 @@ impl<B: Backend> TuiUi<B> {
         }
     }
 
+    /// Open the running card for a tool call (#319). The transcript gets nothing yet: tool output
+    /// is its own layer, and it collapses to one badge line when the call finishes.
+    fn card_start(&self, call_id: &str, name: &str, input: &serde_json::Value) {
+        // A sub-agent is drawn as a row in the pinned tree, not as a tool card: it is long-lived
+        // and its own run has its own activity.
+        if name == "Agent" {
+            let kind = input
+                .get("subagent_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("agent");
+            let label = input
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| input.get("prompt").and_then(serde_json::Value::as_str))
+                .unwrap_or("");
+            self.agent_rows.lock().unwrap().push(AgentRow {
+                agent_id: call_id.to_string(),
+                kind: kind.to_string(),
+                label: truncate_label(label),
+                started: Instant::now(),
+                finished: None,
+                children: Vec::new(),
+                tools: 0,
+            });
+            return;
+        }
+        let card = ToolCard {
+            call_id: call_id.to_string(),
+            summary: tool_render::card_summary(name, input),
+            started: Instant::now(),
+            full: String::new(),
+        };
+        let mut cards = self.tool_cards.lock().unwrap();
+        if let Some(existing) = cards.iter_mut().find(|c| c.call_id == call_id) {
+            existing.summary = card.summary;
+            existing.started = card.started;
+        } else {
+            cards.push(card);
+        }
+    }
+
+    /// Append a chunk to a running card's output (#319). The tail is the last [`CARD_TAIL`] lines
+    /// of everything received, so it scrolls in place; the whole text is kept for the pager.
+    fn card_delta(&self, call_id: &str, chunk: &str) {
+        let mut cards = self.tool_cards.lock().unwrap();
+        if let Some(card) = cards.iter_mut().find(|c| c.call_id == call_id) {
+            card.full.push_str(chunk);
+        }
+    }
+
+    /// Collapse a finished card to its one-line badge (#319) and keep the full output for the
+    /// expand pager. Only a failure is red; success is green and a denial is a warning.
+    fn card_finish(&self, call_id: &str, outcome: &crate::ToolOutcome) {
+        let card = {
+            let mut cards = self.tool_cards.lock().unwrap();
+            cards
+                .iter()
+                .position(|c| c.call_id == call_id)
+                .map(|i| cards.remove(i))
+        };
+        // A sub-agent row completes in the tree instead of leaving a transcript badge.
+        {
+            let mut agents = self.agent_rows.lock().unwrap();
+            if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == call_id) {
+                agent.finished = Some(matches!(outcome, crate::ToolOutcome::Ok { .. }));
+            }
+        }
+        let Some(card) = card else { return };
+        let elapsed = card.started.elapsed();
+        let lines = tool_render::card_line_count(outcome);
+        let (text, tone) = tool_render::card_badge(&card.summary, outcome, elapsed, lines);
+        let theme = self.theme.lock().unwrap().clone();
+        let style = match tone {
+            Tone::Plain => Style::default().fg(theme.resolve(Token::StatusText)),
+            Tone::Dim => Style::default().fg(theme.resolve(Token::DimDetail)),
+            Tone::Success => Style::default().fg(theme.resolve(Token::Success)),
+            Tone::Warning => Style::default().fg(theme.resolve(Token::Warning)),
+            Tone::Error => Style::default().fg(theme.resolve(Token::Error)),
+            Tone::Accent => Style::default().fg(theme.resolve(Token::SpeakerJack)),
+        };
+        self.push_styled(vec![Span::styled(text, style)]);
+        let pager = CardPager {
+            title: card.summary.clone(),
+            lines: tool_render::card_output(outcome)
+                .lines()
+                .map(str::to_string)
+                .collect(),
+        };
+        self.finished_cards
+            .lock()
+            .unwrap()
+            .insert(call_id.to_string(), pager);
+        *self.last_finished_card.lock().unwrap() = Some(call_id.to_string());
+    }
+
+    /// Open or close the expand pager for the **last finished** card (#319). The transcript pager
+    /// (`ctrl+o`) is a different view: this one is the tool's whole output, and chat never moves.
+    pub fn toggle_card_pager(&self) {
+        {
+            let mut pager = self.card_pager.lock().unwrap();
+            if pager.is_some() {
+                *pager = None;
+                *self.card_pager_scroll.lock().unwrap() = 0;
+            } else if let Some(id) = self.last_finished_card.lock().unwrap().clone() {
+                let card = self.finished_cards.lock().unwrap().get(&id).cloned();
+                *pager = card;
+                *self.card_pager_scroll.lock().unwrap() = 0;
+            }
+        }
+        self.draw();
+    }
+
+    /// Whether the card pager is open (#319) — the key reader uses it to route Esc.
+    #[must_use]
+    pub fn card_pager_open(&self) -> bool {
+        self.card_pager.lock().unwrap().is_some()
+    }
+
+    /// The pinned activity pane's rows (#319): running tool cards, then the sub-agent tree.
+    /// Empty between tools, so the transcript recovers the rows instead of leaving a gap.
+    fn activity_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let cards = self.tool_cards.lock().unwrap().clone();
+        let agents = self.agent_rows.lock().unwrap().clone();
+        if cards.is_empty() && agents.is_empty() {
+            return Vec::new();
+        }
+        let theme = self.theme.lock().unwrap().clone();
+        let bg = (!theme.is_mono()).then(|| theme.resolve(Token::CardBg));
+        let with_bg = |style: Style| match bg {
+            Some(bg) => style.bg(bg),
+            None => style,
+        };
+        let dim = with_bg(Style::default().fg(theme.resolve(Token::DimDetail)));
+        let body = with_bg(Style::default().fg(theme.resolve(Token::StatusText)));
+        let accent = with_bg(Style::default().fg(theme.resolve(Token::SpeakerJack)));
+        let plain = Style::default().fg(theme.resolve(Token::StatusText));
+        let success = Style::default().fg(theme.resolve(Token::Success));
+        let failure = Style::default().fg(theme.resolve(Token::Error));
+        let w = width.max(20) as usize;
+        let row = |text: String, style: Style| -> Line<'static> {
+            let used = text.chars().count();
+            let mut spans = vec![Span::styled(text, style)];
+            if used < w {
+                spans.push(Span::styled(" ".repeat(w - used), with_bg(Style::default())));
+            }
+            Line::from(spans)
+        };
+        let mut out: Vec<Line<'static>> = Vec::new();
+        for card in &cards {
+            let rule = "\u{2500}".repeat(w.saturating_sub(2));
+            out.push(row(format!("\u{256d}{rule}\u{256e}"), dim));
+            let frames = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2597}"];
+            let step = (card.started.elapsed().as_millis() / 120) as usize % frames.len();
+            out.push(row(
+                format!(
+                    "\u{2502} {}   {} {:.0}s",
+                    card.summary,
+                    frames[step],
+                    card.started.elapsed().as_secs_f64()
+                ),
+                accent,
+            ));
+            let lines: Vec<&str> = card.full.lines().collect();
+            let start = lines.len().saturating_sub(CARD_TAIL);
+            for i in 0..CARD_TAIL {
+                let text = lines.get(start + i).copied().unwrap_or("");
+                out.push(row(format!("\u{2502} {text}"), body));
+            }
+            out.push(row(format!("\u{2570}{rule}\u{256f}"), dim));
+        }
+        if !agents.is_empty() {
+            let all_done = agents.iter().all(|a| a.finished.is_some());
+            if all_done {
+                let ok = agents.iter().filter(|a| a.finished == Some(true)).count();
+                let tools: usize = agents.iter().map(|a| a.tools).sum();
+                let mark = if ok == agents.len() { "\u{2714}" } else { "\u{2718}" };
+                out.push(Line::from(Span::styled(
+                    format!(
+                        "\u{21e2} agents: {}/{} ok \u{b7} {tools} tools",
+                        ok,
+                        agents.len()
+                    ),
+                    if ok == agents.len() { success } else { failure },
+                )));
+            } else {
+                for agent in &agents {
+                    let (mark, style) = match agent.finished {
+                        None => (
+                            format!(
+                                "\u{2596} {:.0}s",
+                                agent.started.elapsed().as_secs_f64()
+                            ),
+                            plain,
+                        ),
+                        Some(true) => (
+                            format!(
+                                "\u{2714} {:.0}s \u{b7} {} tools",
+                                agent.started.elapsed().as_secs_f64(),
+                                agent.tools
+                            ),
+                            success,
+                        ),
+                        Some(false) => (
+                            format!(
+                                "\u{2718} {:.0}s \u{b7} {} tools",
+                                agent.started.elapsed().as_secs_f64(),
+                                agent.tools
+                            ),
+                            failure,
+                        ),
+                    };
+                    out.push(Line::from(vec![
+                        Span::styled("\u{21e2} agent:", plain),
+                        Span::styled(agent.kind.clone(), plain),
+                        Span::styled(format!(" \"{}\"   {mark}", agent.label), style),
+                    ]));
+                    for (i, child) in agent.children.iter().enumerate() {
+                        let branch = if i + 1 == agent.children.len() {
+                            "\u{2514}\u{2500}"
+                        } else {
+                            "\u{251c}\u{2500}"
+                        };
+                        out.push(Line::from(Span::styled(
+                            format!("  {branch} {child}"),
+                            Style::default().fg(theme.resolve(Token::DimDetail)),
+                        )));
+                    }
+                }
+            }
+        }
+        let cap = ACTIVITY_MAX as usize;
+        if out.len() > cap {
+            out.truncate(cap);
+        }
+        out
+    }
+
     fn set_status(&self, status: impl Into<String>) {
         *self.status.lock().unwrap() = status.into();
     }
@@ -1254,10 +1582,39 @@ impl<B: Backend> TuiUi<B> {
                 }
                 return;
             }
+            // #319: the expand pager for the last finished tool card. It owns the whole frame (like
+            // the transcript pager) so the full output can be read without moving a single chat row;
+            // the scroll keys are routed to it while it is open.
+            if let Some(card) = self.card_pager.lock().unwrap().clone() {
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!("{} \u{b7} output \u{b7} ctrl+g to close", card.title));
+                let body = Paragraph::new(
+                    card.lines
+                        .iter()
+                        .map(|l| {
+                            Line::from(Span::styled(
+                                l.clone(),
+                                Style::default().fg(theme.resolve(Token::StatusText)),
+                            ))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .block(block);
+                let max_scroll = card.lines.len().saturating_sub(f.area().height as usize) as u16;
+                let off = (*self.card_pager_scroll.lock().unwrap()).min(max_scroll);
+                f.render_widget(body.scroll((off, 0)), f.area());
+                return;
+            }
             // Panes (#190): an information header, the transcript (fills), the composer between two
             // rules, and a status row. The header carries model/cwd/branch so the top row is not a
             // bare word.
             let composer_line_count = composer.split('\n').count().max(1) as u16;
+            // #319: running tool cards and the sub-agent tree are pinned directly above the input,
+            // as their own pane. The transcript keeps `Min(1)`; when nothing is running the pane is
+            // zero rows and the conversation gets them back.
+            let activity = self.activity_lines(f.area().width);
+            let activity_h = activity.len() as u16;
             // #319: the startup banner stands above the header until the first turn lands, so it
             // greets the operator and then yields the screen to the conversation. It is skipped on
             // a frame too short or too narrow to hold it without squeezing the transcript.
@@ -1270,12 +1627,16 @@ impl<B: Backend> TuiUi<B> {
                 Constraint::Length(banner.len() as u16), // #319 ASCII mark
                 Constraint::Length(1),                   // header (#190)
                 Constraint::Min(1),                      // transcript
+                Constraint::Length(activity_h),          // live tool cards + agent tree (#319)
                 Constraint::Length(1),                   // rule above the composer (#200)
                 Constraint::Length(composer_line_count), // composer (T-11: grows with the buffer)
                 Constraint::Length(1),                   // rule below the composer (#200)
                 Constraint::Length(1),                   // status
             ])
             .split(f.area());
+            if activity_h > 0 {
+                f.render_widget(Paragraph::new(activity), chunks[3]);
+            }
             if !banner.is_empty() {
                 f.render_widget(Paragraph::new(banner), chunks[0]);
             }
@@ -1332,7 +1693,7 @@ impl<B: Backend> TuiUi<B> {
             // `conformance/fixtures/tui/pty/main-ui.txt`): a visibly bounded input with no side
             // borders, so a drag never grabs a frame glyph and the input no longer looks adrift.
             let rule = "\u{2500}".repeat(f.area().width as usize);
-            f.render_widget(Paragraph::new(rule.clone()), chunks[3]);
+            f.render_widget(Paragraph::new(rule.clone()), chunks[4]);
             // The composer prompt (#132, T-10/T-11): the chevron on the FIRST physical line, a
             // two-cell continuation indent on the rest so a multiline buffer aligns under the text.
             // One `Line` per physical line; ratatui's diff writes only the cells that changed.
@@ -1351,7 +1712,7 @@ impl<B: Backend> TuiUi<B> {
                 };
                 c_spans.push(Line::from(vec![lead, Span::raw(l.to_string())]));
             }
-            f.render_widget(Paragraph::new(c_spans), chunks[4]);
+            f.render_widget(Paragraph::new(c_spans), chunks[5]);
             // T-40: the permission-mode indicator, right-aligned on the composer's FIRST row — the
             // "composer's indicator" the row names. Drawn only when the first composer line leaves
             // it room, so it can never clobber the text the user is typing. The label names the
@@ -1360,10 +1721,10 @@ impl<B: Backend> TuiUi<B> {
             let badge = format!(" {mode} ");
             let first_line = c_lines.first().map_or(0, |l| l.chars().count()) as u16;
             let badge_w = badge.chars().count() as u16;
-            if chunks[4].width > badge_w + first_line + 4 {
+            if chunks[5].width > badge_w + first_line + 4 {
                 let badge_area = Rect {
-                    x: chunks[4].x + chunks[4].width - badge_w,
-                    y: chunks[4].y,
+                    x: chunks[5].x + chunks[5].width - badge_w,
+                    y: chunks[5].y,
                     width: badge_w,
                     height: 1,
                 };
@@ -1375,7 +1736,7 @@ impl<B: Backend> TuiUi<B> {
                     badge_area,
                 );
             }
-            f.render_widget(Paragraph::new(rule), chunks[5]);
+            f.render_widget(Paragraph::new(rule), chunks[6]);
             // #213 (T-53): the completion dropdown, drawn as a small overlay at the bottom of the
             // transcript pane — directly above the composer. A list, not a box: no side borders.
             let matches = self.slash_matches.lock().unwrap().clone();
@@ -1418,10 +1779,10 @@ impl<B: Backend> TuiUi<B> {
             // row, two cells in (past the `❯ `/continuation lead).
             let caret = *self.composer_cursor.lock().unwrap() as usize;
             let (caret_line, caret_col) = caret_line_col(&composer, caret);
-            let cursor_x = (chunks[4].x + 2 + caret_col as u16)
-                .min(chunks[4].x + chunks[4].width.saturating_sub(1));
-            let cursor_y = (chunks[4].y + caret_line as u16)
-                .min(chunks[4].y + chunks[4].height.saturating_sub(1));
+            let cursor_x = (chunks[5].x + 2 + caret_col as u16)
+                .min(chunks[5].x + chunks[5].width.saturating_sub(1));
+            let cursor_y = (chunks[5].y + caret_line as u16)
+                .min(chunks[5].y + chunks[5].height.saturating_sub(1));
             f.set_cursor_position((cursor_x, cursor_y));
             // Status row (#12, T-09/T-32/T-33). Three states, in precedence order:
             //   1. a set `status` — the app's stop label after a turn, or an error — wins;
@@ -1461,7 +1822,7 @@ impl<B: Backend> TuiUi<B> {
                 };
                 row_spans(&row, &theme)
             };
-            f.render_widget(Paragraph::new(Line::from(spans)), chunks[6]);
+            f.render_widget(Paragraph::new(Line::from(spans)), chunks[7]);
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
@@ -2358,22 +2719,66 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 self.tool_names
                     .lock()
                     .unwrap()
-                    .insert(call_id, name.clone());
-                // #190/T-23: tool calls wear Jack's one-line header — `● Name(args)` at column 0 —
-                // with a kind-shaped result drawn as a `⎿` detail beneath (not a wall of raw
-                // output). The header's argument shape comes from the same dispatcher as the
-                // result rows.
-                self.push_line(tool_render::call_header(&name, &input));
+                    .insert(call_id.clone(), name.clone());
+                // #319: the call opens a live card in the pinned activity pane — its own visual
+                // layer with a fixed-height tail. The transcript stays clean: the card collapses to
+                // one badge line when the call finishes, and the full output is one key away.
+                self.card_start(&call_id, &name, &input);
                 self.seal_assistant_block();
             }
             UiEvent::ToolCallStarted { .. } => {}
+            UiEvent::ToolOutputDelta { call_id, chunk } => {
+                self.card_delta(&call_id, &chunk);
+            }
             UiEvent::ToolCallFinished {
                 call_id, outcome, ..
             } => {
                 self.seal_thinking_block();
-                let tool = self.tool_names.lock().unwrap().get(&call_id).cloned();
-                self.push_tool_rows(tool.as_deref(), &outcome);
+                self.card_finish(&call_id, &outcome);
                 self.seal_assistant_block();
+            }
+            UiEvent::AgentStarted {
+                agent_id,
+                kind,
+                label,
+            } => {
+                let mut agents = self.agent_rows.lock().unwrap();
+                if !agents.iter().any(|a| a.agent_id == agent_id) {
+                    agents.push(AgentRow {
+                        agent_id,
+                        kind,
+                        label: truncate_label(&label),
+                        started: Instant::now(),
+                        finished: None,
+                        children: Vec::new(),
+                        tools: 0,
+                    });
+                }
+            }
+            UiEvent::AgentToolCall {
+                agent_id,
+                call_id: _,
+                name,
+                input,
+            } => {
+                let mut agents = self.agent_rows.lock().unwrap();
+                if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
+                    agent.tools += 1;
+                    agent.children.push(tool_render::card_summary(&name, &input));
+                    // Keep the tree's child list short; the count figure still tells the whole
+                    // story and the tree is a liveness cue, not a log.
+                    let excess = agent.children.len().saturating_sub(2);
+                    if excess > 0 {
+                        agent.children.drain(0..excess);
+                    }
+                }
+            }
+            UiEvent::AgentToolFinished { .. } => {}
+            UiEvent::AgentFinished { agent_id, ok } => {
+                let mut agents = self.agent_rows.lock().unwrap();
+                if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
+                    agent.finished = Some(ok);
+                }
             }
             UiEvent::Notice { message, .. } => {
                 self.seal_thinking_block();
@@ -2467,7 +2872,6 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tool_render::{TOOL_BULLET, TOOL_RESULT};
     use ratatui::backend::TestBackend;
 
     /// The current frame as text (one string per terminal row) — reads the `TestBackend` buffer
@@ -2565,6 +2969,259 @@ mod tests {
         assert!(
             !frame(&ui).contains("ctrl+o to close"),
             "toggling back restores the prompt screen"
+        );
+    }
+
+    /// #319 snapshot: a running tool card. It owns a tinted, framed pane above the input with a
+    /// **fixed** tail — eight lines arrive, the last four are on screen, and the first four have
+    /// scrolled out in place instead of pushing the conversation up.
+    #[tokio::test]
+    async fn a_running_tool_card_shows_a_fixed_tail_that_scrolls_in_place() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "card1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "cargo test -p jack-core"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallStarted {
+            call_id: "card1".into(),
+        })
+        .await;
+        for n in 1..=8 {
+            ui.emit(UiEvent::ToolOutputDelta {
+                call_id: "card1".into(),
+                chunk: format!("CARD_LINE_{n}\n"),
+            })
+            .await;
+        }
+        let text = frame(&ui);
+        assert!(
+            text.contains("$ cargo test -p jack-core"),
+            "the card header is the command line: \n{text}"
+        );
+        assert!(
+            text.contains('\u{256d}') && text.contains('\u{2570}'),
+            "the card carries its thin frame: \n{text}"
+        );
+        for n in 5..=8 {
+            assert!(
+                text.contains(&format!("CARD_LINE_{n}")),
+                "the newest four tail lines are on screen (missing {n}): \n{text}"
+            );
+        }
+        for n in 1..=4 {
+            assert!(
+                !text.contains(&format!("CARD_LINE_{n}")),
+                "an older line must scroll out of the fixed tail (found {n}): \n{text}"
+            );
+        }
+        // Exactly one card height: the frame's top and bottom rules each appear once.
+        assert_eq!(
+            text.matches('\u{256d}').count(),
+            1,
+            "one running card, one frame: \n{text}"
+        );
+        assert_eq!(
+            text.matches('\u{2570}').count(),
+            1,
+            "the tail never grows the card: \n{text}"
+        );
+    }
+
+    /// #319 snapshot: a finished ok card collapses to one badge line with the elapsed time and the
+    /// output's line count; the tail is gone from the transcript.
+    #[tokio::test]
+    async fn a_finished_ok_card_collapses_to_one_badge() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "ok1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "cargo test -p jack-core"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolOutputDelta {
+            call_id: "ok1".into(),
+            chunk: "still-running-tail\n".into(),
+        })
+        .await;
+        let content: String = (1..=61).map(|n| format!("passed_line_{n}\n")).collect();
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "ok1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content,
+                data: None,
+            },
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("$ cargo test -p jack-core  \u{2714} ok"),
+            "the badge names the call and its verdict: \n{text}"
+        );
+        assert!(
+            text.contains("61 lines"),
+            "the badge carries the line-count figure: \n{text}"
+        );
+        assert!(
+            !text.contains("still-running-tail") && !text.contains("passed_line_"),
+            "the output leaves the chat pane on collapse: \n{text}"
+        );
+        assert!(
+            !text.contains('\u{256d}'),
+            "no card remains once the call finished: \n{text}"
+        );
+    }
+
+    /// #319 snapshot: a failed card's badge names the exit code and is drawn in the error role.
+    #[tokio::test]
+    async fn a_failed_card_badge_names_the_exit_code_in_red() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "fail1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "false"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "fail1".into(),
+            outcome: crate::ToolOutcome::Error {
+                message: "Exit code 101".into(),
+            },
+        })
+        .await;
+        let text = frame(&ui);
+        assert!(
+            text.contains("$ false  \u{2718} exit 101"),
+            "a failure badge names the exit code: \n{text}"
+        );
+        // The only red row in the frame is the failure badge (the theme's Error hue).
+        let theme = Theme::dark();
+        let error = theme.resolve(Token::Error);
+        let term = ui.terminal.lock().unwrap();
+        let buf = term.backend().buffer();
+        let mut red_rows = 0;
+        for y in 0..buf.area.height {
+            let row_red = (0..buf.area.width).any(|x| buf[(x, y)].fg == error);
+            if row_red {
+                red_rows += 1;
+            }
+        }
+        assert_eq!(red_rows, 1, "only the failure badge is red: \n{text}");
+    }
+
+    /// #319 snapshot: the expand pager shows the whole output, scrolls to the end, and hides the
+    /// composer so chat never moves to make room.
+    #[tokio::test]
+    async fn the_card_pager_expands_the_full_output() {
+        let ui = TuiUi::new(TestBackend::new(80, 20));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "pager1".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "seq 1 40"}),
+        })
+        .await;
+        let content: String = (1..=40).map(|n| format!("PAGER_OUT_{n:02}\n")).collect();
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "pager1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content,
+                data: None,
+            },
+        })
+        .await;
+        assert!(!ui.card_pager_open(), "the pager starts closed");
+        ui.toggle_card_pager();
+        assert!(ui.card_pager_open(), "ctrl+g opens the last card");
+        let text = frame(&ui);
+        assert!(
+            text.contains("output \u{b7} ctrl+g to close"),
+            "the pager titles itself: \n{text}"
+        );
+        assert!(
+            text.contains("PAGER_OUT_01"),
+            "the pager starts at the top of the output: \n{text}"
+        );
+        assert!(
+            !text.contains('\u{276f}'),
+            "the composer is hidden while the pager owns the frame: \n{text}"
+        );
+        ui.scroll(ScrollCmd::End);
+        let tail = frame(&ui);
+        assert!(
+            tail.contains("PAGER_OUT_40"),
+            "the pager scrolls to the last line: \n{tail}"
+        );
+        ui.toggle_card_pager();
+        assert!(!ui.card_pager_open(), "the same key closes it");
+    }
+
+    /// #319 snapshot: a running sub-agent is a live tree row pinned above the input, with its child
+    /// tool calls beneath it; once everything finishes the tree shrinks to one summary line.
+    #[tokio::test]
+    async fn the_agent_tree_shows_a_live_row_then_a_one_line_summary() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "agent1".into(),
+            name: "Agent".into(),
+            input: serde_json::json!({"subagent_type": "Explore", "description": "map jack-core"}),
+        })
+        .await;
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "agent1".into(),
+            call_id: "child1".into(),
+            name: "Read".into(),
+            input: serde_json::json!({"file_path": "src/agent.rs"}),
+        })
+        .await;
+        ui.emit(UiEvent::AgentToolCall {
+            agent_id: "agent1".into(),
+            call_id: "child2".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "grep -n \"fn run\""}),
+        })
+        .await;
+        let running = frame(&ui);
+        assert!(
+            running.contains("\u{21e2} agent:Explore \"map jack-core\""),
+            "the tree names the agent and its task: \n{running}"
+        );
+        assert!(
+            running.contains("\u{2514}\u{2500} $ grep -n"),
+            "child tool calls hang under the agent: \n{running}"
+        );
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "agent1".into(),
+            ok: true,
+        })
+        .await;
+        // The tool call itself also finishes (the Agent tool's report), which closes the row.
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "agent1".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "report".into(),
+                data: None,
+            },
+        })
+        .await;
+        let done = frame(&ui);
+        assert!(
+            done.contains("\u{21e2} agents: 1/1 ok \u{b7} 2 tools"),
+            "the finished tree shrinks to a one-line summary: \n{done}"
+        );
+        assert!(
+            !done.contains("\u{2514}\u{2500}"),
+            "the child rows are gone once every agent finished: \n{done}"
         );
     }
 
@@ -3268,18 +3925,17 @@ mod tests {
         })
         .await;
         let text = frame(&ui);
-        assert!(
-            text.contains(&format!("{TOOL_BULLET}Bash")),
-            "frame=\n{text}"
-        );
-        assert!(text.contains(&format!("{TOOL_RESULT}hi")), "frame=\n{text}");
+        // #319: a finished call is one badge line — the command, its verdict and a figure.
+        assert!(text.contains("$ echo hi"), "frame=\n{text}");
+        assert!(text.contains("\u{2714} ok"), "frame=\n{text}");
+        assert!(text.contains("1 lines"), "frame=\n{text}");
         assert!(text.contains("[note] a note"), "frame=\n{text}");
     }
 
-    /// #295/U6: a long single-line result (compact JSON) is folded with a hanging indent and
-    /// truncated — the drawn frame never shows a flush-left continuation stripe under the call.
+    /// #319: a long single-line result never enters the chat pane. The transcript keeps the badge,
+    /// and the blob is whole in the expand pager (no fold is needed once output has its own layer).
     #[tokio::test]
-    async fn a_long_json_result_is_folded_under_its_call() {
+    async fn a_long_result_lives_in_the_pager_not_the_chat() {
         let ui = TuiUi::new(TestBackend::new(120, 20));
         ui.emit(UiEvent::ToolCallRequested {
             turn: 1,
@@ -3297,24 +3953,21 @@ mod tests {
             },
         })
         .await;
-        let lines: Vec<String> = frame(&ui).lines().map(str::to_string).collect();
-        let first = lines
-            .iter()
-            .position(|l| l.starts_with(&format!("{TOOL_RESULT}{{\"rows\"")))
-            .unwrap_or_else(|| panic!("the result row is missing: {lines:#?}"));
+        let chat = frame(&ui);
         assert!(
-            lines
-                .get(first + 1)
-                .is_some_and(|l| l.starts_with(tool_render::TOOL_RESULT_CONT)),
-            "the fold must hang under the call, not sit at column 0: {lines:#?}"
+            !chat.contains("{\"rows\""),
+            "the blob must not be drawn in the chat pane: {chat:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("\u{2026} +")),
-            "the long row must be truncated: {lines:#?}"
+            chat.contains("$ cat out.json") && chat.contains("1 lines"),
+            "the badge stands in for the output: {chat:?}"
         );
+        // The full line is one keypress away, at its own layer.
+        ui.toggle_card_pager();
+        let pager = frame(&ui);
         assert!(
-            !lines.iter().any(|l| l.starts_with(&blob)),
-            "the whole blob must not be drawn: {lines:#?}"
+            pager.contains("{\"rows\""),
+            "the pager carries the full result: {pager:?}"
         );
     }
 
@@ -3405,13 +4058,13 @@ mod tests {
             rows.iter().any(|l| l.starts_with(JACK_LABEL)),
             "the answer is headed by the `[jack]` speaker row: \n{drawn}"
         );
-        // Contrast: the tool row is the column-0 form the answer must NOT share.
+        // Contrast: the tool's badge is the column-0 form the answer must NOT share (#319).
         let tool = rows
             .iter()
-            .position(|l| l.contains("Bash") && l.contains("echo U8_TOOL"))
-            .unwrap_or_else(|| panic!("tool row missing: \n{drawn}"));
+            .position(|l| l.contains("echo U8_TOOL"))
+            .unwrap_or_else(|| panic!("tool badge missing: \n{drawn}"));
         assert!(
-            rows[tool].starts_with(TOOL_BULLET),
+            rows[tool].starts_with("$ "),
             "tool activity stays flush at column 0: \n{drawn}"
         );
         // Negative arm: the two shapes must not be interchangeable. A render that indents BOTH
@@ -3424,8 +4077,8 @@ mod tests {
             "the tool row must not adopt the answer gutter: \n{drawn}"
         );
         assert!(
-            !rows[first].starts_with(TOOL_BULLET),
-            "the answer must not adopt the tool bullet: \n{drawn}"
+            !rows[first].starts_with("$ "),
+            "the answer must not adopt the tool badge shape: \n{drawn}"
         );
         // A blank separator between paragraphs stays EMPTY: an eight-space span would be copied
         // by a drag-select as content.
@@ -3762,7 +4415,7 @@ mod tests {
             turn: 1,
             call_id: "g1".into(),
             name: "Bash".into(),
-            input: serde_json::json!({}),
+            input: serde_json::json!({"command": "res_ccc_cmd"}),
         })
         .await;
         ui.emit(UiEvent::ToolCallStarted {
@@ -3787,12 +4440,12 @@ mod tests {
         ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
         let text = frame(&ui);
         assert!(
-            text.contains(&format!("{TOOL_BULLET}Bash")),
-            "tool call line missing:\n{text}"
+            text.contains("$ res_ccc_cmd"),
+            "the tool call badge is missing:\n{text}"
         );
         assert!(
-            text.contains("RES_CCC"),
-            "tool result line missing:\n{text}"
+            text.contains("\u{2714} ok"),
+            "the tool result badge is missing:\n{text}"
         );
         assert!(
             text.lines().any(|l| l.contains("\u{2502} AFTER_BBB")),

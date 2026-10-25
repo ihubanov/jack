@@ -95,6 +95,9 @@ pub enum Token {
     Success,
     /// A warning word or mark (`warn`, a slow badge) (#319).
     Warning,
+    /// The tint behind a live tool card (#319), darker than chat so tool output reads as its own
+    /// layer. Used as a *background*, never as text; the mono theme never paints it.
+    CardBg,
 }
 
 impl Token {
@@ -121,12 +124,13 @@ impl Token {
             Token::Rule => 15,
             Token::Success => 16,
             Token::Warning => 17,
+            Token::CardBg => 18,
         }
     }
 
     /// Every token, in a fixed order — so a theme is a total function over the vocabulary and a
     /// missing arm is a compile error, not a silent fall-back.
-    pub const ALL: [Token; 18] = [
+    pub const ALL: [Token; 19] = [
         Token::RoleLabel,
         Token::ToolLine,
         Token::DimDetail,
@@ -145,6 +149,7 @@ impl Token {
         Token::Rule,
         Token::Success,
         Token::Warning,
+        Token::CardBg,
     ];
 }
 
@@ -314,6 +319,7 @@ const DARK_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0x3A, 0x3A, 0x3A), // Rule        — the exchange divider
     Rgb::new(0x4F, 0xD3, 0x7A), // Success     — `ok`, a done badge
     Rgb::new(0xFF, 0xB0, 0x00), // Warning     — `warn`, a slow badge
+    Rgb::new(0x0B, 0x10, 0x0D), // CardBg      — a notch darker than chat: tool output's own layer
 ];
 
 /// The light-terminal values (#319), in [`Token::index`] order.
@@ -339,6 +345,7 @@ const LIGHT_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0xC8, 0xC8, 0xC8), // Rule
     Rgb::new(0x0F, 0x7A, 0x3F), // Success
     Rgb::new(0x9A, 0x61, 0x00), // Warning
+    Rgb::new(0xE9, 0xEF, 0xEB), // CardBg
 ];
 
 /// No-colour values: every token is the terminal's own foreground. Separation comes from shapes

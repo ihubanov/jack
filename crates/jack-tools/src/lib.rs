@@ -63,6 +63,10 @@ pub struct ToolContext {
     /// This is a **scope** widening, deliberately separate from permissions: it decides *where* a
     /// read may reach, never *whether* a permission bypass applies.
     pub allowed_roots: Vec<PathBuf>,
+    /// A sink for a **running** tool's output chunks (#319), or `None` when nothing is drawing
+    /// live output (headless `-p`, tests). Display-only: the model still receives just the final
+    /// result. `Send + Sync` because a tool may drain its child's pipes on worker threads.
+    pub output: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl ToolContext {
@@ -85,7 +89,8 @@ impl ToolContext {
         let target = canonical_or_self(path);
         self.readable_roots()
             .any(|root| target.starts_with(canonical_or_self(root)))
-    }
+    },
+    output: None,
 }
 
 /// `p` canonicalised, or `p` unchanged when it cannot be (e.g. it does not exist yet).
@@ -397,6 +402,7 @@ mod tests {
             cwd: PathBuf::from("/w"),
             call_id: "c1".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 
@@ -453,6 +459,7 @@ mod tests {
             cwd: ws.clone(),
             call_id: "c".into(),
             allowed_roots: Vec::new(),
+            output: None,
         };
         assert!(without.permits_read(&f_in_ws), "workspace root is in scope");
         assert!(
@@ -463,8 +470,9 @@ mod tests {
 
         let with = ToolContext {
             allowed_roots: vec![main.clone()],
-            ..without.clone()
-        };
+            ..without.clone(),
+            output: None,
+};
         assert!(with.permits_read(&f_in_ws));
         assert!(
             with.permits_read(&f_in_main),

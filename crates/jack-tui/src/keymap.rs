@@ -97,6 +97,8 @@ impl Key {
     pub const CTRL_Q: Self = Self::ctrl_char('q');
     /// Ctrl+O — toggle the full-screen transcript scrollback view (**T-44**).
     pub const CTRL_O: Self = Self::ctrl_char('o');
+    /// Ctrl+G — expand the last finished tool card's full output in a pager (#319).
+    pub const CTRL_G: Self = Self::ctrl_char('g');
     /// Ctrl+R — collapse/expand the rendered thinking block (**T-24**).
     pub const CTRL_R: Self = Self::ctrl_char('r');
     /// Ctrl+T — toggles the onboarding syntax theme.
@@ -261,6 +263,8 @@ pub enum ComposerKey {
     ToggleTranscript,
     /// `Ctrl-R` — collapse/expand the rendered thinking block (**T-24**).
     ToggleThinking,
+    /// `Ctrl-G` — expand the last finished tool card's output in the pager (#319).
+    ToggleCardPager,
 }
 
 impl ComposerKey {
@@ -276,6 +280,7 @@ impl ComposerKey {
             "cycle-mode" | "cycle_mode" => Some(Self::CycleMode),
             "toggle-transcript" | "toggle_transcript" => Some(Self::ToggleTranscript),
             "toggle-thinking" | "toggle_thinking" => Some(Self::ToggleThinking),
+            "toggle-card-pager" | "toggle_card_pager" => Some(Self::ToggleCardPager),
             _ => None,
         }
     }
@@ -371,6 +376,7 @@ impl Keymap {
                 (Key::SHIFT_TAB, ComposerKey::CycleMode),
                 (Key::CTRL_O, ComposerKey::ToggleTranscript),
                 (Key::CTRL_R, ComposerKey::ToggleThinking),
+                (Key::CTRL_G, ComposerKey::ToggleCardPager),
             ],
             dialog: vec![
                 (Key::ENTER, DialogKey::Confirm),

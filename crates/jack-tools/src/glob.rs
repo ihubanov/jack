@@ -135,6 +135,7 @@ mod tests {
             cwd: cwd.to_path_buf(),
             call_id: "glob-test".into(),
             allowed_roots: Vec::new(),
+            output: None,
         }
     }
 

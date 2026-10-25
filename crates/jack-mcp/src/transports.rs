@@ -332,6 +332,7 @@ mod tests {
                     cwd: "/".into(),
                     call_id: "tu".into(),
                     allowed_roots: Vec::new(),
+                    output: None,
                 },
             )
             .await;

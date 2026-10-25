@@ -631,6 +631,11 @@ pub async fn run_interactive(
     // #303 S1: one spawn record shared by the lead (the worker-cap input) and the `Agent`-tool
     // runner (which registers every child it starts).
     let tasks = jack_core::TaskRegistry::shared();
+    // #319: the per-turn UI sender, published here so the runner can stream a running tool's
+    // output into the live card. The turn loop installs the channel it creates for the turn and
+    // clears it when the turn ends, so a late chunk from an abandoned turn is discarded.
+    let live_output: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let runner = crate::subagents::agent_tool_runner(
         provider.clone(),
         agent_config.clone(),
@@ -658,6 +663,7 @@ pub async fn run_interactive(
             mcp: mcp_tools,
             cwd: cwd.clone(),
             allowed_roots: add_dir.to_vec(),
+            live_output: Arc::clone(&live_output),
         }),
     );
     // The lead agent is shared behind an `Arc` (#212 T-08): each turn runs on its own dedicated
@@ -774,6 +780,8 @@ pub async fn run_interactive(
     // T-44: the key reader toggles the full-screen transcript view through this handle.
     let transcript_ui = Arc::clone(&ui);
     let thinking_ui = Arc::clone(&ui);
+    let card_pager_ui = Arc::clone(&ui);
+    let card_pager_query = Arc::clone(&ui);
     // T-49: the modal router needs the same live table to recognise a rebound dialog key.
     let modal_keymap = keymap.clone();
     // T-40: paint the initial indicator so the mode in force is visible before the first cycle.
@@ -892,6 +900,9 @@ pub async fn run_interactive(
         move || transcript_ui.toggle_transcript_screen(),
         // T-24: `ctrl+r` collapses/expands the rendered thinking block (renderer-owned rows).
         move || thinking_ui.toggle_thinking(),
+        // #319: `ctrl+g` expands the last finished tool card; `esc` closes it.
+        move || card_pager_ui.toggle_card_pager(),
+        move || card_pager_query.card_pager_open(),
     );
 
     // 5. One agent turn per submitted prompt.
@@ -1181,6 +1192,9 @@ pub async fn run_interactive(
                 // so an abandoned turn's late deltas are discarded rather than leaking into the
                 // next turn.
                 let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel::<UiEvent>();
+                // #319: point the tool runner at THIS turn's channel; the sink it builds tags each
+                // chunk with the call id, so a tool's output streams into its own live card.
+                *live_output.lock().unwrap() = Some(ui_tx.clone());
                 // #290: the durable-tool-round seam. `written` is the high-water mark of messages
                 // this turn has committed (it starts at the post-prompt history length); the
                 // observer advances it from the turn thread, and the driver resumes from it at the
@@ -1308,6 +1322,9 @@ pub async fn run_interactive(
                     }
                     streamed_live = true;
                 }
+                // #319: the turn is over; a late chunk must not hold the channel open or leak
+                // into the next turn's card.
+                *live_output.lock().unwrap() = None;
                 drop(ui_tx);
                 match outcome {
                     None => {
@@ -1925,7 +1942,7 @@ impl PermissionEngine for UiEngine {
 /// A read error (terminal gone) ends the session. Raw mode is owned by [`Screen`] (enabled before
 /// this thread starts, restored on exit incl. signals); this thread must not toggle it, or the
 /// restore races process exit.
-fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
+fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
     tx: tokio::sync::mpsc::UnboundedSender<InputEvent>,
     turn_active: Arc<std::sync::atomic::AtomicBool>,
     bypass: Arc<std::sync::atomic::AtomicBool>,
@@ -1940,6 +1957,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
     on_mode_confirm: G,
     on_transcript: T,
     on_thinking: R,
+    on_card_pager: U,
+    card_pager_open: V,
 ) where
     F: Fn(&str, usize) + Send + 'static,
     M: Fn(MouseHint) + Send + 'static,
@@ -1948,6 +1967,8 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
     D: Fn(crossterm::event::KeyCode, crossterm::event::KeyModifiers) -> ModalRoute + Send + 'static,
     O: Fn(&'static str) + Send + 'static,
     G: Fn() + Send + 'static,
+    U: Fn() + Send + 'static,
+    V: Fn() -> bool + Send + 'static,
     T: Fn() + Send + 'static,
     R: Fn() + Send + 'static,
 {
@@ -2106,6 +2127,12 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R>(
                         // renderer owns the row range, so the reader just asks it to flip; the
                         // reasoning already in the transcript is rewritten in place.
                         Some(ComposerKey::ToggleThinking) => on_thinking(),
+                        // #319: `ctrl+g` opens the last finished tool card's full output in a
+                        // pager; the renderer owns the view, the reader only asks it to flip.
+                        Some(ComposerKey::ToggleCardPager) => on_card_pager(),
+                        // #319: while the card pager is open, `esc` closes it rather than
+                        // interrupting a turn the operator cannot see.
+                        Some(ComposerKey::Interrupt) if card_pager_open() => on_card_pager(),
                         Some(ComposerKey::InterruptExit) => {
                             let now = std::time::Instant::now();
                             let is_double = last_ctrl_c
@@ -2434,16 +2461,36 @@ struct SessionRunner {
     cwd: PathBuf,
     /// Additional readable roots (`--add-dir`, #142), carried into every tool call's scope.
     allowed_roots: Vec<PathBuf>,
+    /// The current turn's UI channel (#319): a running tool's output chunks are sent here so its
+    /// live card can draw a tail. `None` between turns (and on a cancelled turn).
+    live_output: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>,
 }
 
 #[async_trait]
 impl ToolRunner for SessionRunner {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
+        // #319: a chunk sink tagged with this call, or none when no turn is drawing (e.g. the
+        // observer-less paths). Display-only — the final result still reaches the model unchanged.
+        let output: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>> = self
+            .live_output
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|tx| {
+                let call = call_id.to_string();
+                std::sync::Arc::new(move |chunk: &str| {
+                    let _ = tx.send(UiEvent::ToolOutputDelta {
+                        call_id: call.clone(),
+                        chunk: chunk.to_string(),
+                    });
+                }) as std::sync::Arc<dyn Fn(&str) + Send + Sync>
+            });
         let ctx = ToolContext {
             workspace_root: self.cwd.clone(),
             cwd: self.cwd.clone(),
             call_id: call_id.to_string(),
             allowed_roots: self.allowed_roots.clone(),
+            output,
         };
         if let Some(mcp) = self.mcp.iter().find(|t| t.name() == tool) {
             return crate::turn::tool_output(mcp.call(input.clone(), &ctx).await);

@@ -211,6 +211,11 @@ impl HeadlessUi {
             | UiEvent::ToolCallRequested { .. }
             | UiEvent::ToolCallStarted { .. }
             | UiEvent::ToolCallFinished { .. }
+            | UiEvent::ToolOutputDelta { .. }
+            | UiEvent::AgentStarted { .. }
+            | UiEvent::AgentToolCall { .. }
+            | UiEvent::AgentToolFinished { .. }
+            | UiEvent::AgentFinished { .. }
             | UiEvent::Notice { .. }
             | UiEvent::Error { .. } => {}
         }
@@ -265,6 +270,11 @@ impl HeadlessUi {
             UiEvent::TurnStarted { .. }
             | UiEvent::UserTurn { .. }
             | UiEvent::ToolCallStarted { .. }
+            | UiEvent::ToolOutputDelta { .. }
+            | UiEvent::AgentStarted { .. }
+            | UiEvent::AgentToolCall { .. }
+            | UiEvent::AgentToolFinished { .. }
+            | UiEvent::AgentFinished { .. }
             | UiEvent::RunResult { .. } => {}
         }
         out.flush()
