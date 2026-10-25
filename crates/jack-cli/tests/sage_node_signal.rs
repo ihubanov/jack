@@ -25,8 +25,6 @@
 //! and jack stays alive, with a live node, long enough to be signalled. No real SAGE node is needed,
 //! and no provider/trust is involved — `--dump-tasks` attaches a node before either.
 
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -54,15 +52,30 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+/// Install `body` at `path` as an executable without ever holding a write fd for the inode this
+/// process execs (#301, uniform installer shape). The write, chmod and rename run in a short-lived
+/// `sh` child that has exited before this returns, so no concurrent `fork()` can inherit a write fd
+/// and poison a child's `execve` with ETXTBSY. No hazard is live at this call site — the fd was
+/// already dropped before any spawn — the point is that the ETXTBSY-safe shape is the only
+/// installer here. See `sage_wipe_empties.rs::write_executable` for the measurements behind it.
+fn write_executable(path: &Path, body: &str) -> PathBuf {
+    let staging = path.with_extension("tmp-install");
+    // Paths and body travel as positional args, never interpolated into the script.
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg("set -e; printf '%s' \"$2\" > \"$1\"; chmod 0755 \"$1\"; mv -f \"$1\" \"$3\"")
+        .arg("sh")
+        .arg(&staging)
+        .arg(body)
+        .arg(path)
+        .status()
+        .expect("install fake node");
+    assert!(status.success(), "the fake node installer failed: {status}");
+    path.to_path_buf()
+}
+
 fn write_fake_node(dir: &Path) -> PathBuf {
-    let bin = dir.join("sage-gui");
-    let mut f = std::fs::File::create(&bin).expect("write fake node");
-    f.write_all(FAKE_NODE.as_bytes()).expect("write fake node");
-    drop(f);
-    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&bin, perms).unwrap();
-    bin
+    write_executable(&dir.join("sage-gui"), FAKE_NODE)
 }
 
 fn sentinel(dir: &Path) -> PathBuf {
