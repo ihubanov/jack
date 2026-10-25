@@ -689,8 +689,9 @@ mod tests {
             .find(|item| item.id == "b")
             .expect("chunk b is recalled with a");
         assert!(
-            b.links.iter().any(|edge| {
-                edge.rel == jack_dynmem::Relation::Contradicts && edge.to == "a"
+            b.links.contains(&jack_dynmem::Edge {
+                rel: jack_dynmem::Relation::Contradicts,
+                to: "a".to_string(),
             }),
             "the stored contradicts edge reaches the recalled item: {b:?}"
         );
