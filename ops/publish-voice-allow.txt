@@ -45,12 +45,12 @@ crates/jack-provider/src/wire.rs:1019	Test: expected egress-refusal message text
 crates/jack-provider/src/wire.rs:1023	Test: `AnthropicWire` egress pass-through with a non-denylisted host
 crates/jack-provider/src/wire.rs:1030	Test: constructs the `AnthropicWire` adapter
 crates/jack-provider/src/live.rs:36	`use crate::wire::AnthropicWire` — the Messages-API wire adapter
-crates/jack-provider/src/live.rs:314	`impl AnthropicWire` — the live transport half of the Messages-API adapter
-crates/jack-provider/src/live.rs:400	Test: `use crate::wire::AnthropicWire`
-crates/jack-provider/src/live.rs:432	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/live.rs:475	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/live.rs:537	Test: constructs the `AnthropicWire` adapter
-crates/jack-provider/src/live.rs:593	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/live.rs:340	`impl AnthropicWire` — the live transport half of the Messages-API adapter
+crates/jack-provider/src/live.rs:465	Test: `use crate::wire::AnthropicWire`
+crates/jack-provider/src/live.rs:497	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/live.rs:540	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/live.rs:602	Test: constructs the `AnthropicWire` adapter
+crates/jack-provider/src/live.rs:658	Test: constructs the `AnthropicWire` adapter
 crates/jack-provider/src/lib.rs:46	`pub use … AnthropicWire` — re-exports the Messages-API wire adapter
 crates/jack-provider/src/lib.rs:51	`ADAPTER_ANTHROPIC` const — the Messages API wire identifier
 crates/jack-provider/src/lib.rs:55	`ADAPTER_NAMES` lists `ADAPTER_ANTHROPIC` — the adapter registry
