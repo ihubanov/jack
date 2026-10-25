@@ -59,7 +59,7 @@ use async_trait::async_trait;
 // themselves `live-transport`-gated), so it carries the same gate: the default build must not
 // carry a write path it cannot reach.
 #[cfg(feature = "live-transport")]
-use jack_core::memory::{MemoryCapture, MemoryKind, MemoryRecord, MemorySink};
+use jack_core::memory::{MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnCommit};
 use jack_sage::{
     BacklogRequest, HookedSage, HttpSageTransport, RecallOutcome, RecallStatus, ReflectRequest,
     RememberRequest, SageError, SageTransport, StagedRecord, TaskRequest, TurnRequest,
@@ -880,13 +880,22 @@ impl MemorySink for SageMemorySink {
             .map_err(|err| err.to_string())
     }
 
-    fn finish_turn(&self, verified: bool) -> Result<usize, String> {
+    fn finish_turn(&self, verified: bool) -> Result<TurnCommit, String> {
         if verified {
-            self.surface.commit_staged().map_err(|err| err.to_string())
+            self.surface
+                .commit_staged()
+                .map(|committed| TurnCommit {
+                    committed,
+                    dropped: 0,
+                })
+                .map_err(|err| err.to_string())
         } else {
-            // §13.8 (`:530`): an aborted / errored / blocked turn drops everything staged.
-            let _dropped = self.surface.drop_staged();
-            Ok(0)
+            // §13.8 (`:530`): an aborted / errored / blocked turn drops everything staged, and
+            // the drop count is what the harness makes visible (#303 M2).
+            Ok(TurnCommit {
+                committed: 0,
+                dropped: self.surface.drop_staged(),
+            })
         }
     }
 }

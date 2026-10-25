@@ -1270,7 +1270,12 @@ impl Agent {
                     // §10.2 (#303 S3): the bit is the loop's, not a re-derivation from the outcome
                     // — a hand-off turn ends `EndTurn` but has no verified bit (§13.11).
                     let verified = run.verified;
-                    capture.finish_turn(verified, observer);
+                    let commit = capture.finish_turn(verified, observer);
+                    // #303 M2: the drop is observable even when nothing was staged (an honest
+                    // zero, never an omitted field) — the commit predicate itself is unchanged.
+                    if !verified {
+                        log_memory_drop(commit);
+                    }
                     if verified {
                         capture.record_turn(
                             &run.messages,
@@ -1286,7 +1291,7 @@ impl Agent {
                 Err(_) => {
                     // The provider error is already reported by the caller; the turn did not
                     // verify, so anything staged is dropped and nothing is recorded.
-                    capture.finish_turn(false, observer);
+                    log_memory_drop(capture.finish_turn(false, observer));
                 }
             }
         }
@@ -2723,6 +2728,16 @@ impl Agent {
             }),
         }
     }
+}
+
+/// #303 M2: make an unverified turn's memory drop visible on the `--debug` trace. The shape is
+/// fixed so the acceptance can assert it: `committed` and `staged_dropped` are the sink's own
+/// counts (0 when it staged nothing) — this line never invents a number.
+fn log_memory_drop(commit: crate::memory::TurnCommit) {
+    jack_provider::debug::log(&format!(
+        "jack-memory: blocked verified=false committed={} staged_dropped={}",
+        commit.committed, commit.dropped
+    ));
 }
 
 /// A background teammate a resumed session had spawned whose attributed report never folded back:

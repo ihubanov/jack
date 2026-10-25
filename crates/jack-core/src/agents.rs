@@ -1496,7 +1496,7 @@ mod tests {
     use super::*;
     use crate::agent::CompletionNotification;
     use crate::testing::{SharedStub, StubProvider};
-    use jack_provider::{Event, Quirks, StopReason};
+    use jack_provider::{Event, EventStream, Provider, Quirks, Request, StopReason};
 
     /// The operator's document — the single source every sub-agent prompt is pinned to (#230).
     const DOC: &str = include_str!(concat!(
@@ -2048,6 +2048,205 @@ mod tests {
             "the lead's next turn must carry the report, attributed to its spawn, with no user prompt"
         );
         assert!(channel.is_empty(), "the report is drained, not re-folded");
+    }
+
+    /// A witness written to fd 2 DIRECTLY: libtest captures the print macros and hides them for a
+    /// PASSING test (same discipline as `witness()` in `agent.rs` and `tests/stop_gate.rs`).
+    fn witness(line: &str) {
+        use std::io::Write as _;
+        use std::os::unix::io::FromRawFd as _;
+        let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
+        let _ = writeln!(fd2, "{line}");
+    }
+
+    /// #303 M3: a REAL background seam — each child runs on its own OS thread with its own
+    /// runtime, so `dispatch` returns at once and the child genuinely executes concurrently.
+    struct ThreadDispatcher {
+        // `Arc<Mutex<Sender>>` keeps the dispatcher `Sync` regardless of the sender's own auto
+        // traits: `dispatch` only locks to clone the sender.
+        done: Arc<std::sync::Mutex<std::sync::mpsc::Sender<String>>>,
+    }
+
+    impl BackgroundDispatcher for ThreadDispatcher {
+        fn dispatch(&self, job: BackgroundJob) {
+            let done = self.done.lock().unwrap().clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("a child runtime");
+                let messages = vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: job.prompt.clone(),
+                    }],
+                    is_meta: false,
+                }];
+                let run = runtime.block_on(job.child.run(messages));
+                let (report, is_error) = match run {
+                    Ok(result) => (final_report(&result.messages), false),
+                    Err(err) => (format!("background subagent failed: {err}"), true),
+                };
+                // #303 S1: close the registry entry at the JOIN, on the thread that ran it.
+                if let Some(tasks) = &job.tasks {
+                    tasks.finish(
+                        &job.handle.id,
+                        if is_error {
+                            crate::TaskStatus::Failed
+                        } else {
+                            crate::TaskStatus::Completed
+                        },
+                    );
+                }
+                job.channel.notify(CompletionNotification {
+                    handle: job.handle,
+                    report: report.clone(),
+                    is_error,
+                });
+                let _ = done.send(report);
+            });
+        }
+    }
+
+    /// The child's provider blocks inside `stream` until the test releases it, so the registry is
+    /// provably `Running` while the lead takes its second turn.
+    struct BlockingProvider {
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Provider for BlockingProvider {
+        fn name(&self) -> &str {
+            "blocking"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            let (lock, cvar) = &*self.gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(Event::TextDelta {
+                    text: "child report: found it".into(),
+                }),
+                Ok(Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                }),
+            ])))
+        }
+    }
+
+    /// #303 M3: the lead ENDS its turn within one round and answers a SECOND message while a
+    /// teammate is still RUNNING — asserted at the registry seam, never on prompt text.
+    #[tokio::test]
+    async fn the_lead_answers_a_second_message_while_a_child_is_running() {
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let tasks = crate::TaskRegistry::shared();
+        let channel = NotificationChannel::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(ThreadDispatcher {
+            done: Arc::new(std::sync::Mutex::new(done_tx)),
+        });
+
+        let factory = {
+            let release = Arc::clone(&release);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(BlockingProvider {
+                        gate: Arc::clone(&release),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher, channel.clone())
+            .with_task_registry(tasks.clone());
+
+        // Turn 1: spawn + wrap-up · turn 2: the second message · turn 3: the folded report.
+        let lead = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(bg_spawn_turn("find the bug"))
+                .with_script(text_turn("meanwhile, anything else?"))
+                .with_script(text_turn("second answer while the child runs"))
+                .with_script(text_turn("the child found it")),
+        );
+        let agent = Agent::new(Box::new(lead.clone()), crate::AgentConfig::default())
+            .with_tools(
+                vec![agent_tool_definition()],
+                Box::new(AgentToolRunner::only(runner)),
+            )
+            .with_background_reports(channel.clone());
+
+        // Round 1: the spawn returns a handle in ONE round; the child is genuinely Running.
+        let first = agent.run(vec![user("delegate this")]).await.unwrap();
+        assert_eq!(first.outcome, crate::TurnOutcome::EndTurn);
+        assert_eq!(first.turns, 2, "one tool round + the lead's wrap-up");
+        assert_eq!(lead.requests().len(), 2);
+        assert_eq!(tasks.running(), 1, "the child is Running, not joined");
+        let handle_id = tasks.snapshot()[0].id.clone();
+
+        // Round 2: a SECOND message is answered in exactly ONE model call while the child runs.
+        let mut second_messages = first.messages.clone();
+        second_messages.push(user("what is the status?"));
+        let second = agent.run(second_messages).await.unwrap();
+        assert_eq!(
+            second.turns, 1,
+            "the second message takes exactly one round"
+        );
+        assert_eq!(
+            lead.requests().len(),
+            3,
+            "exactly one model call for the second message"
+        );
+        assert_eq!(
+            tasks.running(),
+            1,
+            "the child was neither joined nor interrupted by the second turn"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the child cannot have finished before it is released"
+        );
+
+        // Release: the child reaches a terminal state and its report is deposited.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let report = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released child finishes");
+        assert!(report.contains("child report"), "report: {report}");
+        assert_eq!(tasks.running(), 0);
+        assert_eq!(tasks.snapshot()[0].status, crate::TaskStatus::Completed);
+        assert!(!channel.is_empty(), "the report is deposited for the lead");
+
+        // The next lead turn folds the report back, attributed to the spawn.
+        let mut third_messages = second.messages.clone();
+        third_messages.push(user("what did the child find?"));
+        let third = agent.run(third_messages).await.unwrap();
+        assert_eq!(third.turns, 1);
+        let requests = lead.requests();
+        let folded = requests.last().unwrap().messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text }
+                    if text.contains(&handle_id) && text.contains("child report: found it"))
+            })
+        });
+        assert!(
+            folded,
+            "the report must be folded back, attributed to the spawn"
+        );
+
+        witness(&format!(
+            "#303-M3 round=1 teammate=running second_turn_calls=1 child={} report=relayed",
+            tasks.snapshot()[0].status.as_str()
+        ));
     }
 
     #[tokio::test]
