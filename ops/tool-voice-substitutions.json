@@ -1,0 +1,25 @@
+{
+  "why": "The captured descriptions are the reference CLI's own prose; Jack ships them with only these declared renames and nothing else changed. This file is the ONE declaration both readers use — ops/tool-descriptions-gate.py over the published export, and the Rust drift test in crates/jack-tools/src/description.rs over every advertised tool — so the two copies cannot silently diverge. It lives in ops/ because the observed side names the vendor and ops/** is pruned from the publish export (a vendor literal in shipped source reds ops/publish-voice-gate.sh and ops/anthropic-trace-gate.sh). Order matters: longest first, since the footer and trailer contain the bare vendor name.",
+  "substitutions": [
+    {
+      "observed": "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+      "shipped": "🤖 Generated with Jack",
+      "why": "the Bash capture's attribution trailer — the whole trailer is renamed, URL included"
+    },
+    {
+      "observed": "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
+      "shipped": "Co-Authored-By: <name> <version> <email>",
+      "why": "the Bash capture's commit trailer — replaced by a shape, not another machine's identity"
+    },
+    {
+      "observed": "Local Claude session's socket",
+      "shipped": "Local Jack session's socket",
+      "why": "SendMessage names the vendor's session, not its product (#307): the `Claude Code` pair below does not match this occurrence"
+    },
+    {
+      "observed": "Claude Code",
+      "shipped": "Jack",
+      "why": "the bare product name wherever the captures use it in prose"
+    }
+  ]
+}

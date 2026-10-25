@@ -267,6 +267,7 @@ impl ToolSet {
 
 mod bash;
 mod deferred;
+pub mod description;
 mod edit;
 mod exit_plan;
 mod file_history;
@@ -286,6 +287,7 @@ pub use deferred::{
     Embedder, FindTools, Framing, Gate, GateCandidate, GateContext, LoadReport, Relevance,
     Selection, TokenOverlap, EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST, STUB_SUMMARY_CHARS,
 };
+pub use description::{Dedicated, DescriptionEnv};
 pub use edit::Edit;
 pub use exit_plan::ExitPlanMode;
 pub use file_history::{
@@ -316,15 +318,31 @@ pub fn default_set() -> ToolSet {
 /// `None` is the same unwired set [`default_set`] returns — `--dump-tools`, one-shot tool
 /// invocations and tests that never rewind a session. A live session passes `Some`, sharing one
 /// [`SessionHistory`] between the edit tools and its per-turn scan.
+///
+/// The `Bash`/`Read`/`Edit` descriptions are built from the **process environment** once, here
+/// (#304); [`default_set_with_history_in`] takes an explicit environment instead.
 #[must_use]
 pub fn default_set_with_history(history: Option<Arc<SessionHistory>>) -> ToolSet {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    default_set_with_history_in(history, &description::DescriptionEnv::from_process(&cwd))
+}
+
+/// The default built-in tool set described for `env` (#304).
+///
+/// A live session passes the environment it actually runs in, so the `Bash` guidance lists the
+/// dedicated tools this build advertises and the git guide appears only in a git repository.
+#[must_use]
+pub fn default_set_with_history_in(
+    history: Option<Arc<SessionHistory>>,
+    env: &description::DescriptionEnv,
+) -> ToolSet {
     let ledger = ledger::new_ledger();
     let mut set = ToolSet::new();
-    set.register(Arc::new(Bash::new()));
-    set.register(Arc::new(Read::new(ledger.clone())));
+    set.register(Arc::new(Bash::with_env(env)));
+    set.register(Arc::new(Read::with_env(ledger.clone(), env)));
     set.register(Arc::new(Glob::new()));
     set.register(Arc::new(
-        Edit::new(ledger.clone()).with_history(history.clone()),
+        Edit::with_env(ledger.clone(), env).with_history(history.clone()),
     ));
     set.register(Arc::new(Write::new(ledger).with_history(history)));
     #[cfg(feature = "grep-tool")]

@@ -23,22 +23,43 @@ use crate::ledger::{self, ReadLedger};
 use crate::{Outcome, Tool, ToolContext};
 
 /// Default cap on lines returned (observed description: "reads up to 2000 lines").
-const DEFAULT_LIMIT: usize = 2000;
+///
+/// The description's "up to N lines" is generated from **this** value (#304), so the guidance
+/// cannot promise a cap the reader does not enforce.
+pub(crate) const DEFAULT_LIMIT: usize = 2000;
 
-/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
-const DESCRIPTION: &str = include_str!("descriptions/Read.txt");
+/// Maximum PDF pages per request — the schema's `pages` limit and the description's "Maximum N
+/// pages per request" are generated from the same value (#304).
+pub(crate) const PDF_MAX_PAGES: usize = 20;
+
+/// Whether the tool numbers its output (`cat -n` format). The `Edit` description's line-prefix
+/// guidance is generated from this flag (#304), so the two tools cannot disagree.
+pub(crate) const LINE_PREFIX: bool = true;
 
 /// The `Read` tool. Records each successfully-read path in the session ledger so `Edit`/`Write`
 /// can enforce the read-before-edit precondition.
 pub struct Read {
     ledger: ReadLedger,
+    description: String,
 }
 
 impl Read {
-    /// A new `Read` tool sharing the session read-ledger.
+    /// A `Read` tool described for the captured reference environment.
+    ///
+    /// Session code builds the tool with [`Self::with_env`] so the guidance matches the model's
+    /// vision bridge and the reader's configured limits.
     #[must_use]
     pub fn new(ledger: ReadLedger) -> Self {
-        Self { ledger }
+        Self::with_env(ledger, &crate::description::DescriptionEnv::captured())
+    }
+
+    /// A `Read` tool whose description is rendered for `env`.
+    #[must_use]
+    pub fn with_env(ledger: ReadLedger, env: &crate::description::DescriptionEnv) -> Self {
+        Self {
+            ledger,
+            description: crate::description::read(env),
+        }
     }
 }
 
@@ -49,10 +70,13 @@ impl Tool for Read {
     }
 
     fn description(&self) -> &str {
-        DESCRIPTION
+        &self.description
     }
 
     fn schema(&self) -> Value {
+        let pages = format!(
+            "Page range for PDF files (e.g., \"1-5\", \"3\", \"10-20\"). Only applicable to PDF files. Maximum {PDF_MAX_PAGES} pages per request."
+        );
         json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -65,7 +89,7 @@ impl Tool for Read {
                 "offset": { "type": "integer", "minimum": 0, "maximum": 9007199254740991_u64,
                             "description": "The line number to start reading from. Only provide if the file is too large to read at once" },
                 "pages": { "type": "string",
-                           "description": "Page range for PDF files (e.g., \"1-5\", \"3\", \"10-20\"). Only applicable to PDF files. Maximum 20 pages per request." }
+                           "description": pages }
             }
         })
     }
@@ -349,5 +373,30 @@ mod tests {
         assert!(Read::new(new_ledger())
             .description()
             .starts_with("Reads a file from the local filesystem."));
+    }
+
+    #[test]
+    fn description_is_rendered_from_the_session_environment() {
+        // #304: the line cap and the image bullet come from what this session actually does.
+        let session = crate::description::DescriptionEnv {
+            vision: false,
+            read_lines: 500,
+            ..crate::description::DescriptionEnv::captured()
+        };
+        let rendered = Read::with_env(new_ledger(), &session);
+        assert!(rendered.description().contains("up to 500 lines"));
+        assert!(rendered
+            .description()
+            .contains("base64 `image` content block"));
+        assert!(!rendered.description().contains("presented visually"));
+        assert!(!rendered.description().contains("{{"));
+        // The schema's PDF cap follows the same constant as the description.
+        assert_eq!(
+            rendered.schema()["properties"]["pages"]["description"],
+            format!(
+                "Page range for PDF files (e.g., \"1-5\", \"3\", \"10-20\"). Only applicable to PDF files. Maximum {} pages per request.",
+                PDF_MAX_PAGES
+            )
+        );
     }
 }
