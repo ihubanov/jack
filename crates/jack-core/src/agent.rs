@@ -181,6 +181,14 @@ pub struct ToolOutput {
 /// between provider frames. A caller that needs async rendering (a TUI) should push onto a channel
 /// here and drain that channel on its own task — never await inside a callback.
 pub trait TurnObserver: Send + Sync {
+    /// A model call is being dispatched — fired once per attempt, before the request goes out.
+    ///
+    /// A caller that tracks whether a turn is still moving needs this to tell "the first token
+    /// has not arrived yet" from "nothing has moved for a long time": without it the two are the
+    /// same age (#306 S2).
+    ///
+    /// Defaulted to a no-op so existing observers compile unchanged.
+    fn model_call_start(&self) {}
     /// A chunk of streamed assistant text, in arrival order.
     fn text_delta(&self, text: &str);
     /// The assistant's streamed text for the current model call is complete.
@@ -1842,6 +1850,11 @@ impl Agent {
             logprobs: false,
             top_logprobs: None,
         };
+        // #306 S2: stamp the time-to-first-byte clock before the request goes out, so a call
+        // waiting on its first chunk is not read as a stalled one.
+        if let Some(obs) = observer {
+            obs.model_call_start();
+        }
         drive(self.provider.stream_attempt(request, attempt)?, observer).await
     }
 
