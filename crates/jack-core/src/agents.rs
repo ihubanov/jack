@@ -2193,7 +2193,10 @@ mod tests {
         let mut second_messages = first.messages.clone();
         second_messages.push(user("what is the status?"));
         let second = agent.run(second_messages).await.unwrap();
-        assert_eq!(second.turns, 1, "the second message takes exactly one round");
+        assert_eq!(
+            second.turns, 1,
+            "the second message takes exactly one round"
+        );
         assert_eq!(
             lead.requests().len(),
             3,

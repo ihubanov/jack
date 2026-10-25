@@ -884,7 +884,10 @@ impl MemorySink for SageMemorySink {
         if verified {
             self.surface
                 .commit_staged()
-                .map(|committed| TurnCommit { committed, dropped: 0 })
+                .map(|committed| TurnCommit {
+                    committed,
+                    dropped: 0,
+                })
                 .map_err(|err| err.to_string())
         } else {
             // §13.8 (`:530`): an aborted / errored / blocked turn drops everything staged, and

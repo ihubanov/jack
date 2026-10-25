@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{
     verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK},
-    Agent, AgentConfig, MemoryCapture, MemoryRecord, MemorySink, ToolOutput, ToolRunner, TurnCommit,
-    TurnObserver, TurnOutcome, VerificationSettings,
+    Agent, AgentConfig, MemoryCapture, MemoryRecord, MemorySink, ToolOutput, ToolRunner,
+    TurnCommit, TurnObserver, TurnOutcome, VerificationSettings,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
