@@ -46,12 +46,13 @@ use std::time::Instant;
 /// operator's text. Kept apart from Jack's header so a gate can assert the user's turn *with its
 /// own shape* — a form the model cannot produce by quoting the prompt back in its reply.
 const USER_PROMPT: &str = "operator@jack \u{276f} ";
-/// Continuation indent for a **multiline** user turn (T-11) — spaces matching
-/// [`USER_PROMPT`]'s width, so a prompt spanning two lines reads as one attributed block rather
+/// Continuation indent for a **multiline** user turn (T-11) — sixteen spaces, the exact display
+/// width of [`USER_PROMPT`], so a prompt spanning two lines reads as one attributed block rather
 /// than welding into `line1line2` (ratatui's `Line` eats `\n`, the #186 defect).
-const USER_CONT: &str = "                 ";
-/// Jack's turn opens with its own header line (`[jack] 23:41:07`) — machine identity plus a dim
-/// clock, replacing the old ` jack ▸ ` label (#319).
+const USER_CONT: &str = "                ";
+/// Jack's turn opens with its own header line (`[jack]`), replacing the old ` jack ▸ ` label
+/// (#319). Deliberately time-free: a wall clock in the header makes the rendered grid a function
+/// of the capture's clock, and the transcript must be byte-identical across two runs.
 const JACK_LABEL: &str = "[jack]";
 /// The gutter bar down the **full height** of Jack's reply (#319): the reply is a machine's output
 /// block, visibly distinct from the user's typed command. Unlike the old space gutter this IS
@@ -269,10 +270,6 @@ pub struct TuiUi<B: Backend> {
     /// truncates back to here and re-emits, so the message is drawn exactly once and updated in
     /// place as more text arrives.
     assistant_start: Mutex<usize>,
-    /// The header clock of the open assistant message (#319): `HH:MM:SS`, captured when the
-    /// message's first text arrives and cleared with the block. Held apart from the buffer so a
-    /// re-render on each delta draws the same time instead of ticking the header while it streams.
-    assistant_clock: Mutex<Option<String>>,
     /// Buffered reasoning text for the current thinking block (**T-24**). Re-rendered in place as
     /// each delta arrives, exactly like [`TuiUi::assistant_buf`] — but drawn dimmed and, when the
     /// user collapsed it, as one summary row. Empty means no live block.
@@ -350,7 +347,6 @@ impl<B: Backend> TuiUi<B> {
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
-            assistant_clock: Mutex::new(None),
             thinking_buf: Mutex::new(String::new()),
             thinking_start: Mutex::new(0),
             thinking_len: Mutex::new(0),
@@ -990,24 +986,16 @@ impl<B: Backend> TuiUi<B> {
         if lines.is_empty() {
             return;
         }
-        // #319: Jack's answer is a machine output block — a header row naming the speaker and the
-        // wall-clock time the message opened, then every body row behind the accent gutter. The
-        // clock is captured once per message (not per delta), so a streaming reply does not
-        // rewrite its own header.
-        let clock = self.assistant_clock();
+        // #319: Jack's answer is a machine output block — a `[jack]` header naming the speaker,
+        // then every body row behind the accent gutter. The header carries no clock on purpose:
+        // a timestamp would make the transcript a function of when it was captured.
         let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len() + 1);
-        out.push(Line::from(vec![
-            Span::styled(
-                JACK_LABEL,
-                Style::default()
-                    .fg(theme.resolve(Token::SpeakerJack))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" {clock}"),
-                Style::default().fg(theme.resolve(Token::DimDetail)),
-            ),
-        ]));
+        out.push(Line::from(vec![Span::styled(
+            JACK_LABEL,
+            Style::default()
+                .fg(theme.resolve(Token::SpeakerJack))
+                .add_modifier(Modifier::BOLD),
+        )]));
         let gutter = Style::default().fg(theme.resolve(Token::SpeakerJackDim));
         for line in lines {
             // A blank separator keeps the bar: the gutter runs the full height of the reply, so
@@ -1026,18 +1014,6 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript();
     }
 
-    /// The header clock for the open assistant message: `HH:MM:SS` local time, captured when the
-    /// message starts and kept until [`TuiUi::seal_assistant_block`].
-    fn assistant_clock(&self) -> String {
-        let mut slot = self.assistant_clock.lock().unwrap();
-        if let Some(clock) = slot.as_ref() {
-            return clock.clone();
-        }
-        let clock = clock_hms();
-        *slot = Some(clock.clone());
-        clock
-    }
-
     /// Seal the current assistant message block (#189). Any line that is **not** part of the
     /// message — a tool call/result, a notice, an error, the user's own turn — ends the block, so
     /// the next assistant delta opens a NEW block instead of re-rendering over those lines. Without
@@ -1046,7 +1022,6 @@ impl<B: Backend> TuiUi<B> {
     /// gate12/gate15 catch and the `post_tool_answer_*` unit test caught.
     fn seal_assistant_block(&self) {
         self.assistant_buf.lock().unwrap().clear();
-        *self.assistant_clock.lock().unwrap() = None;
         *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
     }
 
@@ -1777,44 +1752,6 @@ fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
     .into_iter()
     .map(|row| Line::from(Span::styled(row, style)))
     .collect()
-}
-
-/// `HH:MM:SS` in the machine's local time (#319) — the timestamp in Jack's header.
-///
-/// The standard library exposes UTC only, and spawning `date` on every message would make the
-/// transcript depend on an external process; `localtime_r` is the only dependency-free way to
-/// honour the machine's zone. A null return (an out-of-range clock) falls back to UTC seconds
-/// rather than printing a fabricated time.
-#[cfg(unix)]
-fn clock_hms() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as libc::time_t)
-        .unwrap_or(0);
-    // SAFETY: `tm` is a local this call owns, and `localtime_r` only writes through the pointer
-    // for the duration of the call; a null return is checked before `tm` is read.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        utc_hms(secs as u64)
-    } else {
-        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
-    }
-}
-
-/// The UTC fallback for a platform without POSIX time.
-#[cfg(not(unix))]
-fn clock_hms() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    utc_hms(secs)
-}
-
-/// Seconds since the epoch as a wall clock, without a timezone database.
-fn utc_hms(secs: u64) -> String {
-    let day = secs % 86_400;
-    format!("{:02}:{:02}:{:02}", day / 3_600, (day / 60) % 60, day % 60)
 }
 
 /// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
@@ -2868,8 +2805,9 @@ mod tests {
         );
     }
 
-    /// #319: Jack's reply is a machine block — a `[jack]` header carrying a dim wall clock, then
-    /// every body row behind the accent gutter, so the two speakers never look alike.
+    /// #319: Jack's reply is a machine block — a bare `[jack]` header (no clock: the grid must not
+    /// depend on when it was drawn), then every body row behind the accent gutter, so the two
+    /// speakers never look alike.
     #[tokio::test]
     async fn jacks_reply_opens_with_its_header_and_hangs_on_the_gutter() {
         let ui = TuiUi::new(TestBackend::new(60, 12));
@@ -2884,16 +2822,10 @@ mod tests {
             .iter()
             .position(|r| r.starts_with(JACK_LABEL))
             .unwrap_or_else(|| panic!("the `[jack]` header is missing: \n{screen}"));
-        let clock = &rows[header][JACK_LABEL.len()..];
-        assert_eq!(clock.len(), 9, "` HH:MM:SS` follows the label: {clock:?}");
-        let digits: Vec<char> = clock.chars().skip(1).collect();
-        assert!(
-            digits[0..2].iter().all(char::is_ascii_digit)
-                && digits[2] == ':'
-                && digits[3..5].iter().all(char::is_ascii_digit)
-                && digits[5] == ':'
-                && digits[6..8].iter().all(char::is_ascii_digit),
-            "the header carries a wall clock, not a placeholder: {clock:?}"
+        assert_eq!(
+            rows[header].trim_end(),
+            JACK_LABEL,
+            "the header is the bare label — a clock would make the grid clock-dependent: \n{screen}"
         );
         let body = rows
             .iter()
