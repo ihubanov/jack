@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{
-    Agent, AgentConfig, MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnObserver,
-    TurnOutcome,
+    Agent, AgentConfig, MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnCommit,
+    TurnObserver, TurnOutcome,
 };
 use jack_dynmem::{Objective, Pin, ThreadJudge, ThreadState, ThreadUpdate};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
@@ -61,9 +61,9 @@ impl MemorySink for RecordingSink {
         Ok(())
     }
 
-    fn finish_turn(&self, verified: bool) -> Result<usize, String> {
+    fn finish_turn(&self, verified: bool) -> Result<TurnCommit, String> {
         self.commits.lock().unwrap().push(verified);
-        Ok(0)
+        Ok(TurnCommit::default())
     }
 }
 

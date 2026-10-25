@@ -80,7 +80,8 @@ pub use dispatch::{
     DispatchState, DispatchTurn,
 };
 pub use memory::{
-    MemoryCapture, MemoryKind, MemoryRecord, MemorySink, MEMORY_NUDGE, MEMORY_UNAVAILABLE_NOTICE,
+    MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnCommit, MEMORY_NUDGE,
+    MEMORY_UNAVAILABLE_NOTICE,
 };
 pub use stop::{StopCondition, TurnOutcome};
 pub use tasks::{TaskEntry, TaskRegistry, TaskStatus};

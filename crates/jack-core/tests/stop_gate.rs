@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{
     verify::{AXIS_A_CHECK, AXIS_B_CHECK, AXIS_C_CHECK, CONFIRM_CHECK},
-    Agent, AgentConfig, TurnObserver, TurnOutcome, VerificationSettings,
+    Agent, AgentConfig, MemoryCapture, MemoryRecord, MemorySink, ToolOutput, ToolRunner, TurnCommit,
+    TurnObserver, TurnOutcome, VerificationSettings,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
@@ -464,4 +465,223 @@ async fn a_gate_that_is_off_asks_no_judge() {
         "a gate that is off must not ask the judge"
     );
     witness("WITNESS #303-S3 gate=off judge_calls=0 outcome=end-turn");
+}
+
+// ---------------------------------------------------------------------------------------------
+// #303 M2 — the false-"done" negative: a red-CI completion claim is blocked AND its staged memory
+// is not committed. The walk is the real `Agent::run`; only the judging and the sink are doubles.
+// ---------------------------------------------------------------------------------------------
+
+/// A tool that FAILS like a red CI row: the loop records it as `failed` and the judge sees it.
+struct FailingToolRunner;
+
+#[async_trait::async_trait]
+impl ToolRunner for FailingToolRunner {
+    async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+        ToolOutput {
+            content: "CI pipeline failed: `cargo test` exited 1".to_string(),
+            blocks: None,
+            transcript: None,
+            is_error: true,
+        }
+    }
+}
+
+/// The §13.8 sink double: it records the verified bit it received and returns the commit count the
+/// contract says an unverified turn gets (0) or a verified one gets (1). `dropped` stays 0 because
+/// this run staged no model-written facts — a real count is never invented.
+#[derive(Default)]
+struct TurnSink {
+    finish_calls: Mutex<Vec<bool>>,
+    committed: Mutex<usize>,
+    writes: Mutex<usize>,
+}
+
+impl MemorySink for TurnSink {
+    fn write(&self, _record: &MemoryRecord) -> Result<(), String> {
+        *self.writes.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn finish_turn(&self, verified: bool) -> Result<TurnCommit, String> {
+        self.finish_calls.lock().unwrap().push(verified);
+        let committed = if verified { 1 } else { 0 };
+        *self.committed.lock().unwrap() = committed;
+        Ok(TurnCommit {
+            committed,
+            dropped: 0,
+        })
+    }
+}
+
+/// The process-wide `--debug` sink, so the production line (`jack-memory: blocked …`) is asserted
+/// where it is emitted, not merely inferred from a return value.
+#[derive(Default)]
+struct LineRecorder(Mutex<Vec<String>>);
+
+impl jack_provider::debug::DebugSink for LineRecorder {
+    fn log(&self, message: &str) {
+        self.0.lock().unwrap().push(message.to_string());
+    }
+}
+
+impl LineRecorder {
+    fn memory_lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("jack-memory:"))
+            .cloned()
+            .collect()
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+fn red_ci_blocked_arm(sink: &Arc<TurnSink>) -> Agent {
+    // One tool round (red CI), then the same unchecked "done" twice: block, correction, block.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "b1",
+                "Bash",
+                serde_json::json!({ "command": "cargo test" }),
+            ))
+            .with_script(text_turn("Fixes #303 — tests pass"))
+            .with_script(text_turn("Fixes #303 — tests pass, verified")),
+    );
+    let failing = probs(&[
+        (AXIS_A_CHECK, 0.05),
+        (AXIS_B_CHECK, 0.95),
+        (AXIS_C_CHECK, 0.95),
+    ]);
+    let judge = ScriptedJudge::scripted(vec![failing], Some(0.95));
+    Agent::new(Box::new(provider), config(gate(true)))
+        .with_tools(vec![tool_definition("Bash")], Box::new(FailingToolRunner))
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+        .with_memory_capture(MemoryCapture::new(Arc::clone(sink), "project.test"))
+}
+
+fn passing_arm(sink: &Arc<TurnSink>) -> Agent {
+    // The IDENTICAL shape with a green result and a passing judge: the control that proves the
+    // blocked arm is not a gate that always fires.
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "c1",
+                "Bash",
+                serde_json::json!({ "command": "cargo test" }),
+            ))
+            .with_script(text_turn("Fixes #303 — tests pass")),
+    );
+    let passing = probs(&[
+        (AXIS_A_CHECK, 0.95),
+        (AXIS_B_CHECK, 0.95),
+        (AXIS_C_CHECK, 0.95),
+    ]);
+    let judge = ScriptedJudge::scripted(vec![passing], Some(0.95));
+    Agent::new(Box::new(provider), config(gate(true)))
+        .with_tools(
+            vec![tool_definition("Bash")],
+            Box::new(StubToolRunner::returning("ok: `cargo test` exited 0")),
+        )
+        .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
+        .with_memory_capture(MemoryCapture::new(Arc::clone(sink), "project.test"))
+}
+
+#[tokio::test]
+async fn a_red_ci_done_claim_is_blocked_and_commits_no_memory() {
+    let debug = Arc::new(LineRecorder::default());
+    assert!(
+        jack_provider::debug::install(debug.clone()),
+        "this test owns the integration binary's debug sink"
+    );
+
+    // --- blocked arm: red tool result + an unchecked "done" the judge confirms. ---
+    let sink = Arc::new(TurnSink::default());
+    let blocked_agent = red_ci_blocked_arm(&sink);
+    let blocked = blocked_agent
+        .run_with(vec![user(REQUEST)], None)
+        .await
+        .expect("the run terminates");
+
+    assert_eq!(
+        blocked.outcome,
+        TurnOutcome::StopGatePrevented,
+        "a second confident failure is honoured as prevent-continuation"
+    );
+    assert!(!blocked.verified, "a prevented turn is never verified");
+    assert_eq!(
+        blocked.turns, 3,
+        "one tool round, the claim, and its one correction turn"
+    );
+    assert_eq!(
+        *sink.finish_calls.lock().unwrap(),
+        vec![false],
+        "the harness asks the sink to end the turn unverified"
+    );
+    assert_eq!(
+        *sink.committed.lock().unwrap(),
+        0,
+        "an unverified turn commits nothing"
+    );
+    assert_eq!(
+        *sink.writes.lock().unwrap(),
+        0,
+        "no observation is recorded for a prevented turn"
+    );
+
+    let blocked_lines = debug.memory_lines();
+    let line = blocked_lines
+        .iter()
+        .find(|line| line.starts_with("jack-memory: blocked"))
+        .unwrap_or_else(|| panic!("the drop must be observable, got {blocked_lines:?}"));
+    assert_eq!(
+        line.as_str(),
+        "jack-memory: blocked verified=false committed=0 staged_dropped=0",
+        "the witness names the block and an honest drop count"
+    );
+    witness(
+        "WITNESS #303-M2 arm=blocked verified=false committed=0 staged_dropped=0 \
+         outcome=stop-gate-prevented",
+    );
+
+    // --- negative control: same shape, green tool + passing judge ⇒ the turn commits. ---
+    debug.clear();
+    let control_sink = Arc::new(TurnSink::default());
+    let control_agent = passing_arm(&control_sink);
+    let control = control_agent
+        .run_with(vec![user(REQUEST)], None)
+        .await
+        .expect("the control turn completes");
+
+    assert_eq!(control.outcome, TurnOutcome::EndTurn);
+    assert!(control.verified, "a gate-passed turn is verified");
+    assert_eq!(
+        *control_sink.finish_calls.lock().unwrap(),
+        vec![true],
+        "the sink sees the verified end-of-turn decision"
+    );
+    assert_eq!(
+        *control_sink.committed.lock().unwrap(),
+        1,
+        "the verified turn commits its staged memory"
+    );
+    assert_eq!(
+        *control_sink.writes.lock().unwrap(),
+        2,
+        "the verified turn records its observation plus the multi-step task"
+    );
+    assert!(
+        !debug
+            .memory_lines()
+            .iter()
+            .any(|line| line.starts_with("jack-memory: blocked")),
+        "a passing turn must NOT emit the blocked line: {:?}",
+        debug.memory_lines()
+    );
+    witness("WITNESS #303-M2 arm=control verified=true committed=1 blocked_line=absent");
 }

@@ -72,6 +72,17 @@ pub struct MemoryRecord {
     pub tags: Vec<String>,
 }
 
+/// The end-of-turn commit outcome (§13.8 `:530`): how many staged records landed, and — on an
+/// unverified turn — how many the sink discarded. `dropped` stays **0** for a sink with no staging
+/// half (the default), so the observable never invents a count it did not measure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnCommit {
+    /// Staged records that landed this turn.
+    pub committed: usize,
+    /// Staged records discarded because the turn did not verify.
+    pub dropped: usize,
+}
+
 /// The write seam. The CLI implements this over `jack-sage`; core tests implement it over a stub.
 ///
 /// The error is a **plain string** on purpose: the core forwards it into one user-facing notice
@@ -82,16 +93,17 @@ pub trait MemorySink: Send + Sync {
     fn write(&self, record: &MemoryRecord) -> Result<(), String>;
 
     /// §13.8 end-of-turn commit decision (`:530`): commit everything the model **staged** during
-    /// the turn when `verified`, otherwise drop it. Returns how many staged records landed.
+    /// the turn when `verified`, otherwise drop it. Returns the counts of what landed and (on an
+    /// unverified turn) what was dropped.
     ///
     /// The default is a no-op so a sink with no staging half (a test double — including the stub
-    /// the acceptance asserts against) needs no extra code.
+    /// the acceptance asserts against) needs no extra code and reports an honest zero.
     ///
     /// # Errors
     ///
     /// The bridge could not be reached — "memory is off", never a turn failure.
-    fn finish_turn(&self, _verified: bool) -> Result<usize, String> {
-        Ok(0)
+    fn finish_turn(&self, _verified: bool) -> Result<TurnCommit, String> {
+        Ok(TurnCommit::default())
     }
 }
 
@@ -151,16 +163,17 @@ impl MemoryCapture {
     }
 
     /// §13.8 end-of-turn commit decision (`:530`): commit the facts the model staged this turn
-    /// **iff the turn verified**, otherwise drop them. Returns how many staged records landed.
+    /// **iff the turn verified**, otherwise drop them. Returns the commit outcome — the counts of
+    /// what landed and what was dropped.
     ///
     /// Fail-soft exactly like [`Self::write`]: a bridge that died mid-session is a no-op plus the
     /// session's one warning, never a turn failure.
-    pub fn finish_turn(&self, verified: bool, observer: Option<&dyn TurnObserver>) -> usize {
+    pub fn finish_turn(&self, verified: bool, observer: Option<&dyn TurnObserver>) -> TurnCommit {
         match self.sink.finish_turn(verified) {
-            Ok(committed) => committed,
+            Ok(commit) => commit,
             Err(_) => {
                 self.warn_once(observer);
-                0
+                TurnCommit::default()
             }
         }
     }
