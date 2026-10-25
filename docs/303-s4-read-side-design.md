@@ -141,10 +141,11 @@ producer into the armed recall (`NoRecall` as the base when no store is armed), 
 The blocking wire call runs on a helper thread with a **1500 ms** deadline, because the client's own
 socket timeout is 60 s and a dead node must never stall the turn path.
 
-**Typed-link badges** (acceptance item 2): the local producer and renderer have landed (split A);
-the badge-on-both-sides and `↓` ranked-last parts remain open. See §3.
+**Typed-link badges** (acceptance item 2): producer, renderer and both remaining parts have landed
+— ⚠ on both recalled members and `↓` on the superseded member ranked last, both derived at **read
+time** from the one-directional stored row. See §3.
 
-## 3. Typed-link badges (acceptance item 2) — producer landed; two parts remain open
+## 3. Typed-link badges (acceptance item 2) — landed, including the two parts split A left open
 
 Ruled split A has landed (`0779a2a7`, !719), so the badges are fed by stored memory, not a fixture.
 At `4440b8c4`:
@@ -162,23 +163,33 @@ At `4440b8c4`:
   `↓ supersedes <id>`; inert relations render nothing, and an item with no links is byte-identical
   to the pre-badge render.
 
-Two parts of acceptance item 2 remain open, stated so they are not mistaken for done:
+Two parts of acceptance item 2 were still open at `4440b8c4`; both are now **read-side** (the store
+stays one-directional and `classify_edges` is untouched, so `the_heuristic_never_mints_supersedes`
+still holds):
 
-1. **"⚠ on both"** — one edge is stored on the **newer** chunk and points at the older one, and the
-   badge is rendered on the item that carries it. A recalled pair therefore shows ⚠ on one side,
-   not both; the older side has no reverse edge to render.
-2. **"`↓` superseded, ranked last"** — `classify_edges` never mints `supersedes` (§13.7 reserves it
-   for a supersede judge: a wrong supersede drops a correct answer, a wrong contradicts only
-   over-warns). The `↓` badge is render-ready if a stored row exists, but no producer writes one
-   and no read-path rule ranks a superseded item last.
+1. **"⚠ on both"** — one edge is stored on the **newer** chunk and points at the older one. The
+   reader derives the reverse annotation from the recalled set (`Link { rel, to, incoming: true }`,
+   `edges.rs`), so a recalled pair renders the warning on **both** members and no already-written
+   chunk is rewritten.
+2. **"`↓` superseded, ranked last"** — the producer still never mints `supersedes` (§13.7 reserves
+   it for a supersede judge: a wrong supersede drops a correct answer, a wrong contradicts only
+   over-warns). When a stored `supersedes` row exists (the warm-store producer / a later judge),
+   `↓ superseded by a newer memory` renders on the **superseded** member and
+   `annotate_and_rank` keeps it and stable-demotes it to the end, after the cap.
 
-The SAGE substrate half (split B — `get_links` plus a link-bearing `RecallDeps`) is **not** needed
-for either remaining part: both are warm-store read/write gaps. Network-backed edge retrieval stays
+**Decision on the under-specified case.** Note 15730 says "⚠ … on both sides (unless one side is
+itself superseded: then that side is demoted silently, no conflict badge)". When one side of a
+stored contradiction is itself superseded, the conflict annotation is dropped on **both** members
+and the superseded member keeps only `↓` — there is deliberately no half-conflict state, because a
+conflict badge cannot point at a partner that was demoted silently.
+
+The SAGE substrate half (split B — `get_links` plus a link-bearing `RecallDeps`) is still **not
+needed** for either part: both are warm-store read/write gaps. Network-backed edge retrieval stays
 unbuilt and outside "warm store only"; `jack-sage` still exposes `MemoryRecord.corroboration_count`
 (`crates/jack-sage/src/response.rs:41`) without `get_links`, and `StoreRecall::recall_decisions`
-remains empty by contract (`dynmem.rs:243-247`).
-
-Until those two parts land, S4 can claim acceptance 1 and 3, not 2.
+remains empty by contract (`dynmem.rs:243-247`). The `✓ corroborated by N agents` variant therefore
+still renders its local form (`✓ supports`) — with no agent-count source in the warm store, an
+"N agents" claim would be inferred, not measured.
 
 ## 4. Witness lines (`--debug`)
 

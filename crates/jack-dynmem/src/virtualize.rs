@@ -104,9 +104,12 @@ pub struct RecalledItem {
     pub text: String,
     /// Which tier produced it.
     pub source: RecallSource,
-    /// Typed relations this item's stored chunk carries (#303 S4, §13.7); empty when the chunk has
-    /// none. Only edges whose **both** endpoints were recalled are populated by the reader.
-    pub links: Vec<crate::edges::Edge>,
+    /// Typed-link annotations derived from stored edges (#303 S4, §13.7, note 15730 item 2); empty
+    /// when the chunk has no row whose **both** endpoints were recalled. A stored row is written on
+    /// the newer chunk only, so the reader contributes the reverse side itself: a carried row is
+    /// `incoming == false`, a row another recalled member carries toward this item is
+    /// `incoming == true` (see [`crate::edges::Link`]).
+    pub links: Vec<crate::edges::Link>,
 }
 
 /// Virtualize only once the history is big enough to be worth it, so short sessions stay
@@ -149,6 +152,57 @@ pub fn combine_recall(
         }
     }
     out
+}
+
+/// Resolve the **both-sides** rule and the **superseded-last** order over a recalled set (#303 S4
+/// acceptance item 2, note 15730). A stored row is written on the newer chunk only; [`RecalledItem`]
+/// already carries the derived reverse annotation (`incoming`), and this pass applies the two
+/// consequences that only make sense over the whole set:
+///
+/// 1. **A conflict badge never points at a silently demoted partner.** Note 15730: "⚠ … on both
+///    sides (unless one side is itself superseded: then that side is demoted silently, no conflict
+///    badge)". When one side of a contradicted pair is superseded the conflict annotation is
+///    dropped on **both** members and the superseded member keeps only its `↓` — there is no
+///    half-conflict state.
+/// 2. **A superseded item is kept and ranked last.** The partition is stable, so the surviving
+///    order (decisions first, then transcript rank) is otherwise unchanged.
+///
+/// A set with no superseded member is returned untouched: the common path allocates nothing and
+/// cannot reorder. Ordering is applied *after* the cap, so a superseded item is demoted within the
+/// injected list rather than dropped from it.
+#[must_use]
+pub fn annotate_and_rank(items: Vec<RecalledItem>) -> Vec<RecalledItem> {
+    let superseded: HashSet<String> = items
+        .iter()
+        .filter(|item| {
+            item.links
+                .iter()
+                .any(|link| link.incoming && link.rel == crate::edges::Relation::Supersedes)
+        })
+        .map(|item| item.id.clone())
+        .collect();
+    if superseded.is_empty() {
+        return items;
+    }
+    let mut items = items;
+    for item in &mut items {
+        let self_superseded = superseded.contains(item.id.as_str());
+        item.links.retain(|link| {
+            !(link.rel == crate::edges::Relation::Contradicts
+                && (self_superseded || superseded.contains(link.to.as_str())))
+        });
+    }
+    let mut kept = Vec::with_capacity(items.len());
+    let mut demoted = Vec::new();
+    for item in items {
+        if superseded.contains(item.id.as_str()) {
+            demoted.push(item);
+        } else {
+            kept.push(item);
+        }
+    }
+    kept.extend(demoted);
+    kept
 }
 
 /// Recall depths and result cap. `Default` yields the operator's shipped values
@@ -355,7 +409,7 @@ pub fn recall_for_request_anchored(
             transcript.push(it);
         }
     }
-    combine_recall(&decisions, &transcript, opts.cap)
+    annotate_and_rank(combine_recall(&decisions, &transcript, opts.cap))
 }
 
 /// Chunk a message's text for the transcript store: `id` keyed, and only when the text clears

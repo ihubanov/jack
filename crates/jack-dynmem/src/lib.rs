@@ -79,7 +79,7 @@ pub use debug::{
     emit, fold_line, recalled_line, sink, sink_from, sufficiency_line, thread_line, truthy, TAG,
 };
 pub use done::{append_done, restore_done, DoneLog, DoneRecord, DONE_FILE_NAME, DONE_TEXT_CAP};
-pub use edges::{classify_edges, Edge, Relation, EDGE_CANDIDATES, EDGE_CAP, LINK_JACCARD};
+pub use edges::{classify_edges, Edge, Link, Relation, EDGE_CANDIDATES, EDGE_CAP, LINK_JACCARD};
 pub use embed::{cosine, embed_config, embed_texts, EmbedConfig};
 pub use groups::{
     head_line, render_groups, GroupCursor, GROUP_HANDLES_HEADER, HEAD_LINE_LEN, MAX_GROUP_REFS,
@@ -119,9 +119,9 @@ pub use thread_judge::{
 };
 pub use vector::{add_chunk, open_vector_store, search, search_scoped, size, Chunk, VectorStore};
 pub use virtualize::{
-    chunk_candidate, combine_recall, fold_history, last_user_text, qexpand_enabled,
-    qexpand_enabled_from, recall_for_request, recall_for_request_anchored, resolve_cue,
-    should_virtualize, split_tail, split_tail_safe, tail_overflows, tail_token_count,
+    annotate_and_rank, chunk_candidate, combine_recall, fold_history, last_user_text,
+    qexpand_enabled, qexpand_enabled_from, recall_for_request, recall_for_request_anchored,
+    resolve_cue, should_virtualize, split_tail, split_tail_safe, tail_overflows, tail_token_count,
     trim_tail_to_cap, FoldCache, FoldLimits, FoldOutcome, FoldRefusal, HistoryItem, NoRecall,
     RecallDeps, RecallOptions, RecallSource, RecalledItem, ThreadKey, WithDecisions,
     DEFAULT_BUDGET, DEFAULT_CAP, DEFAULT_DECISIONS_K, DEFAULT_TAIL, DEFAULT_TOKEN_CAP,
