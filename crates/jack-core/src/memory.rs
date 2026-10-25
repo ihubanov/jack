@@ -15,8 +15,9 @@
 //! a session with a live bridge at its memory; the full §13.4 brain-map injection is a
 //! follow-on and deliberately absent here.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use jack_provider::{ContentBlock, Message, Role};
 
@@ -103,6 +104,9 @@ pub struct MemoryCapture {
     sink: Arc<dyn MemorySink>,
     domain: String,
     warned: Arc<AtomicBool>,
+    /// Source ids already written to the task ledger (#303 M4). Shared across clones, so a capture
+    /// handle kept for session end and the one on the `Agent` agree on what has been written.
+    recorded_objectives: Arc<Mutex<HashSet<String>>>,
 }
 
 impl std::fmt::Debug for MemoryCapture {
@@ -121,6 +125,7 @@ impl MemoryCapture {
             sink,
             domain: domain.into(),
             warned: Arc::new(AtomicBool::new(false)),
+            recorded_objectives: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -240,6 +245,31 @@ impl MemoryCapture {
             });
         }
         records
+    }
+
+    /// Record one **objective** as a task-ledger entry (#303 M4), deduped per `source_id`.
+    ///
+    /// The active-thread tier names an objective with a stable turn id, so a re-judged turn replay
+    /// of the same id cannot write twice. This writes to the configured memory tier — the ledger the
+    /// harness reads — not to the SAGE kanban RPC. **Fail-soft**: a sink error is never a turn
+    /// failure (same contract as [`Self::write`]); returns whether this call stored a record.
+    pub fn record_objective(&self, objective: &str, topic: &str, source_id: &str) -> bool {
+        if !self
+            .recorded_objectives
+            .lock()
+            .expect("objective ledger poisoned")
+            .insert(source_id.to_string())
+        {
+            return false;
+        }
+        let record = MemoryRecord {
+            kind: MemoryKind::Task,
+            domain: self.domain.clone(),
+            content: format!("Objective: \"{objective}\" (topic {topic})"),
+            confidence: 0.90,
+            tags: vec!["objective".to_string(), "task-ledger".to_string()],
+        };
+        self.sink.write(&record).is_ok()
     }
 
     /// Record the **session end** lifecycle observation (§13.4). Same fail-soft contract.
