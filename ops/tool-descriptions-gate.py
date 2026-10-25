@@ -74,23 +74,20 @@ AGENT_POINTER = (
 
 # The declared divergence. The publish voice gate forbids vendor names anywhere in
 # the export and does not allowlist prose, and the capture's examples name the
-# vendor. Longest first: the footer and trailer contain the bare vendor name, so
-# substituting the short form first would leave a scarred URL behind.
-SUBSTITUTIONS: tuple[tuple[str, str], ...] = (
-    (
-        "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-        "🤖 Generated with Jack",
-    ),
-    (
-        "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
-        "Co-Authored-By: <name> <version> <email>",
-    ),
-    # `SendMessage` names the vendor's *session*, not its product (#307): the
-    # `Claude Code` pair below does not match this occurrence, and the whole word
-    # `Claude` is what `ops/anthropic-trace-gate.sh` reds on.
-    ("Local Claude session's socket", "Local Jack session's socket"),
-    ("Claude Code", "Jack"),
-)
+# vendor. The declaration lives in a JSON file BESIDE this script — outside the
+# publish export, where the observed vendor wording is allowed — and the Rust drift
+# test reads the same file, so the two readers cannot silently diverge.
+VOICE_TABLE = Path(__file__).resolve().parent / "tool-voice-substitutions.json"
+
+
+def load_substitutions() -> tuple[tuple[str, str], ...]:
+    rows = json.loads(VOICE_TABLE.read_text(encoding="utf-8"))["substitutions"]
+    return tuple((row["observed"], row["shipped"]) for row in rows)
+
+
+# Longest first: the footer and trailer contain the bare vendor name, so substituting
+# the short form first would leave a scarred URL behind.
+SUBSTITUTIONS: tuple[tuple[str, str], ...] = load_substitutions()
 
 
 def apply_substitutions(text: str) -> str:
@@ -313,12 +310,15 @@ def embedded_descriptions(root: Path) -> set[str]:
 
 def self_test() -> int:
     """Planted controls: a clean copy passes; each drift class fails."""
+    # The synthetic capture carries every declared needle verbatim, DERIVED from the declaration:
+    # the self-test must not keep a private copy of the vendor wording that could drift from it.
+    footer, trailer, session, product = (observed for observed, _ in SUBSTITUTIONS)
     capture = (
         "two generated lines:\n"
-        "🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
-        "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\n"
-        "Claude Code reads images.\n"
-        "A Local Claude session's socket.\n"
+        f"{footer}\n"
+        f"{trailer}\n"
+        f"{product} reads images.\n"
+        f"A {session}.\n"
     )
     clean = apply_substitutions(capture)
     results: list[tuple[str, bool, list[str]]] = []
@@ -358,13 +358,13 @@ def self_test() -> int:
             "re-introduced vendor name fails",
             1,
             lambda entries, desc: (
-                write(desc, capture.replace("Claude Code reads", "Jack reads")),
+                write(desc, capture.replace(f"{product} reads", "Jack reads")),
                 entries,
             )[1],
         )
         case(
             "stale substitution pair fails",
-            4,
+            len(SUBSTITUTIONS),
             lambda entries, desc: (
                 write(desc, apply_substitutions("nothing to substitute")),
                 [{"name": "Demo", "description": "nothing to substitute"}],
@@ -476,12 +476,9 @@ def self_test() -> int:
         fixture = tmpdir / "tools.json"
 
         # `check` also asserts the voice-substitution table matches the capture; carry every
-        # needle in a second entry so this arm tests only the scaffold half.
-        voice_capture = (
-            "🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
-            "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\n"
-            "Local Claude session's socket\nClaude Code\n"
-        )
+        # needle in a second entry so this arm tests only the scaffold half. Derived from the
+        # declaration — one source, no private copy in the self-test.
+        voice_capture = "".join(f"{needle}\n" for needle, _ in SUBSTITUTIONS)
         (desc / "Voice.txt").write_text(
             apply_substitutions(voice_capture), encoding="utf-8"
         )

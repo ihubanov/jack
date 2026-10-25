@@ -294,33 +294,43 @@ mod tests {
         }
     }
 
-    /// The declared voice substitutions (#304 × #242) — a **mirror** of `SUBSTITUTIONS` in
-    /// `ops/tool-descriptions-gate.py`.
+    /// The declared voice substitutions (#304 × #242) — the **same declaration** the Python gate
+    /// reads, `ops/tool-voice-substitutions.json`.
     ///
-    /// The two copies exist because the Rust test drives the `ToolSet` while the Python gate
-    /// drives the publish export; if the declaration changes in one place and not the other this
-    /// test reds until they are re-synced, which is the wanted failure (a silent divergence would
-    /// turn the drift check into a licence).
-    const VOICE_SUBSTITUTIONS: [(&str, &str); 4] = [
-        (
-            "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-            "🤖 Generated with Jack",
-        ),
-        (
-            "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
-            "Co-Authored-By: <name> <version> <email>",
-        ),
-        (
-            "Local Claude session's socket",
-            "Local Jack session's socket",
-        ),
-        ("Claude Code", "Jack"),
-    ];
+    /// One file, two readers: the Rust test drives the advertised `ToolSet` while the Python gate
+    /// drives the publish export, and a change to either reader's copy would silently turn this
+    /// drift check into a licence. The observed side names the vendor, so it lives in `ops/`
+    /// (pruned from the publish export) rather than in this shipped source — a vendor literal here
+    /// reds `ops/publish-voice-gate.sh` and `ops/anthropic-trace-gate.sh`, cfg(test) or not.
+    fn voice_substitutions() -> Vec<(String, String)> {
+        // `include_str!`, not `fs::read`: the declaration is a build input, so a missing or moved
+        // file is a compile error, never an empty table that would make this comparison vacuous.
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ops/tool-voice-substitutions.json"
+        ));
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw).expect("the voice-substitution declaration parses");
+        parsed["substitutions"]
+            .as_array()
+            .expect("the declaration carries a substitutions array")
+            .iter()
+            .map(|row| {
+                (
+                    row["observed"]
+                        .as_str()
+                        .expect("observed is a string")
+                        .to_string(),
+                    row["shipped"].as_str().expect("shipped is a string").to_string(),
+                )
+            })
+            .collect()
+    }
 
     fn apply_voice_substitutions(text: &str) -> String {
         let mut out = text.to_string();
-        for (observed, shipped) in VOICE_SUBSTITUTIONS {
-            out = out.replace(observed, shipped);
+        for (observed, shipped) in voice_substitutions() {
+            out = out.replace(&observed, &shipped);
         }
         out
     }
