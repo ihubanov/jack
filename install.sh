@@ -176,12 +176,7 @@ fi
 
 [ -n "$BINARY" ] && [ -f "$BINARY" ] || die "could not locate the $PROG binary"
 
-# --- 2. install -----------------------------------------------------------------------
-DESTDIR="$PREFIX/bin"
-mkdir -p "$DESTDIR" || die "cannot create $DESTDIR"
-install -m 0755 "$BINARY" "$DESTDIR/$PROG" || die "failed to install to $DESTDIR/$PROG"
-
-# --- 2a. bundle pins (#269 / #272) -----------------------------------------------------
+# --- 2a. bundle pins (#269 / #272) — discriminate and preflight BEFORE ANY INSTALL (#82) -----
 # A FULL bundle carries `bundle.lock` next to this script and beside the binaries. Its presence
 # is what makes the pin + health checks MANDATORY; a legacy jack/sage-only artifact has no
 # bundle.lock and keeps the old behaviour byte-for-byte (its ops/ checks may be absent).
@@ -190,6 +185,12 @@ install -m 0755 "$BINARY" "$DESTDIR/$PROG" || die "failed to install to $DESTDIR
 # script. The discriminator is the artifact's own member set: every artifact carries `jack`
 # next to `install.sh`, and a checkout never does. Without this, `./install.sh` from a clone
 # would demand a tarball it is not — and worse, silently skip the repo's own install path.
+#
+# #82: the discriminator and the member-presence checks run BEFORE the jack / sage-gui / hunch
+# installs. A refused composition then leaves NO partial prefix (fail-clean, not just
+# fail-closed): with the checks after the installs, a refusal left jack, sage-gui and a
+# zero-byte hunch.pyz behind. The pin and health checks stay AFTER the installs because they read
+# the INSTALLED prefix (`bundle-pin-check.sh` reads `$PREFIX/lib/jack/hunch.pyz`).
 BUNDLE_ROOT=""
 BUNDLE_LOCK=""
 for root in "$SRCDIR" "${TMP:+$TMP/unpacked}"; do
@@ -198,6 +199,28 @@ for root in "$SRCDIR" "${TMP:+$TMP/unpacked}"; do
         BUNDLE_ROOT="$root"; BUNDLE_LOCK="$root/bundle.lock"; break
     fi
 done
+if [ -n "$BUNDLE_LOCK" ]; then
+    # A full bundle: refuse a composition that could never verify, BEFORE writing anything.
+    for c in bundle-pin-check.sh bundle-health-check.sh; do
+        [ -f "$BUNDLE_ROOT/ops/$c" ] ||
+            die "the bundle carries bundle.lock but not ops/$c — refusing an unverifiable bundle (#269 A1)"
+    done
+    # -s, not -e: release.sh stages each of these with `install -m 0644/0755`, so a release-built
+    # bundle is always regular and non-empty — the flag changes nothing there, but a zero-byte
+    # member (or a dangling symlink) is exactly the "missing or empty" the artifact gate refuses,
+    # and install.sh must not be laxer than that gate.
+    for c in jack sage-gui hunch.pyz; do
+        [ -s "$BUNDLE_ROOT/$c" ] || die "the bundle carries bundle.lock but $c is missing or empty — refusing an incomplete bundle (#269 A1/S2)"
+    done
+fi
+
+# --- 2. install -----------------------------------------------------------------------
+DESTDIR="$PREFIX/bin"
+mkdir -p "$DESTDIR" || die "cannot create $DESTDIR"
+install -m 0755 "$BINARY" "$DESTDIR/$PROG" || die "failed to install to $DESTDIR/$PROG"
+
+# The bundle discriminator and its member-presence preflight now run ABOVE section 2 (#82), so a
+# refused composition leaves no partial prefix. See "2a" just above.
 
 # --- 2b. Jack's own SAGE node (optional bundle, #147) ---------------------------------
 # Jack starts its OWN SAGE node for its brain (#147). If a `sage-gui` was shipped alongside the
@@ -335,18 +358,10 @@ fi
 # This is the defect #269 exists to fix: before this, the pin check lived only in a git checkout
 # (`ops/` is excluded from the export), so from an artifact install.sh silently took its
 # "could not verify" branch. In a FULL bundle the checks ship inside the tarball and MUST pass.
+# #82: the ops-script and member-presence checks already ran in section 2a, BEFORE the installs,
+# so a refusal here cannot leave a partial prefix. What remains is the pair that must read the
+# INSTALLED prefix.
 if [ -n "$BUNDLE_LOCK" ]; then
-    for c in bundle-pin-check.sh bundle-health-check.sh; do
-        [ -f "$BUNDLE_ROOT/ops/$c" ] ||
-            die "the bundle carries bundle.lock but not ops/$c — refusing an unverifiable bundle (#269 A1)"
-    done
-    # -s, not -e: release.sh stages each of these with `install -m 0644/0755`, so a release-built
-    # bundle is always regular and non-empty — the flag changes nothing there, but a zero-byte
-    # member (or a dangling symlink) is exactly the "missing or empty" the artifact gate refuses,
-    # and install.sh must not be laxer than that gate.
-    for c in jack sage-gui hunch.pyz; do
-        [ -s "$BUNDLE_ROOT/$c" ] || die "the bundle carries bundle.lock but $c is missing or empty — refusing an incomplete bundle (#269 A1/S2)"
-    done
     say "$PROG install: verifying the bundle against its pins (shipped ops/bundle-pin-check.sh)"
     PREFIX="$PREFIX" bash "$BUNDLE_ROOT/ops/bundle-pin-check.sh" ||
         die "bundle pin check FAILED — a component drifts from its lock (see ops/bundle-pin-check.sh); refusing to install a drifting bundle"
