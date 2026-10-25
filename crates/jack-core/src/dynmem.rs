@@ -51,8 +51,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{
-    add_chunk, chunk_candidate, open_vector_store, search_scoped, Chunk, RecallDeps, RecallSource,
-    RecalledItem, VectorStore,
+    add_chunk, chunk_candidate, classify_edges, open_vector_store, search_scoped, Chunk, Edge,
+    RecallDeps, RecallSource, RecalledItem, VectorStore, EDGE_CANDIDATES,
 };
 use jack_provider::Message;
 
@@ -154,6 +154,23 @@ impl RecallScope {
     }
 }
 
+/// The typed edges a chunk carries whose **other** endpoint was also recalled (#303 S4, §13.7).
+///
+/// An edge applies only when both endpoints are in the recalled set; the filter is also the
+/// access-control rule that keeps an edge from naming a chunk this reader may not see. Absent or
+/// malformed `meta.edges` yields an empty list — fail-open, never an error.
+fn chunk_links(chunk: &Chunk, returned: &HashSet<String>) -> Vec<Edge> {
+    chunk
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("edges"))
+        .and_then(|value| serde_json::from_value::<Vec<Edge>>(value.clone()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|edge| returned.contains(&edge.to))
+        .collect()
+}
+
 /// The `sessionId` a chunk was tagged with (by [`DynmemStore::record`]), or `None` if untagged.
 fn chunk_session_id(chunk: &Chunk) -> Option<&str> {
     chunk
@@ -208,12 +225,17 @@ impl RecallDeps for StoreRecall {
         let scope = &self.scope;
         // Scoped ranking: only this session's chunks (plus live ids) are candidates, while the BM25
         // corpus statistics stay store-wide (see the module doc / #220 slice 4).
-        search_scoped(&store, None, query_text, k, |chunk| scope.permits(chunk))
-            .into_iter()
+        let hits = search_scoped(&store, None, query_text, k, |chunk| scope.permits(chunk));
+        // §13.7's read-path reasoner applies an edge only when **both** endpoints are in the recalled
+        // set — which is also what makes the annotation access-control-safe. The reader therefore
+        // needs the whole returned id set before it can decide which stored edges survive.
+        let returned: HashSet<String> = hits.iter().map(|chunk| chunk.id.clone()).collect();
+        hits.into_iter()
             .map(|chunk| RecalledItem {
                 id: chunk.id.clone(),
                 text: chunk.text.clone(),
                 source: RecallSource::Transcript,
+                links: chunk_links(chunk, &returned),
             })
             .collect()
     }
@@ -270,19 +292,48 @@ impl DynmemStore {
     /// Persist one transcript chunk, tagged with its `session` (ledger #228 row 21).
     ///
     /// Only text clearing [`jack_dynmem::MIN_CHUNK_CHARS`] is recorded ([`chunk_candidate`]);
-    /// dedupe is the store's own, by chunk id. **Fail-open**: a write error is swallowed, never
-    /// failing the turn.
+    /// dedupe is by chunk id, and a chunk already in the store keeps the edges it was born with.
+    ///
+    /// **#303 S4 write side:** before the chunk is stored, [`classify_edges`] compares it with its
+    /// top same-session recall candidates and writes the determinable typed relations into
+    /// `meta.edges` (`{"rel": "...", "to": "<id>"}`). The read path then needs the warm store only,
+    /// never the network. The heuristic never mints `supersedes` (that needs the §13.7 judge), and
+    /// an empty edge list leaves `meta` exactly as before. **Fail-open**: a write error is
+    /// swallowed, never failing the turn.
     pub fn record(&self, session: &str, id: &str, text: &str) {
         let Some((id, text)) = chunk_candidate(id, text) else {
             return;
         };
+        let mut store = self.store.lock().expect("dynmem store poisoned");
+        // Re-recording is the transcript loop's normal case (every request replays the history).
+        // A chunk keeps its original edges; reclassifying later would let a newer turn rewrite an
+        // older turn's relations.
+        if store.chunks.iter().any(|chunk| chunk.id.as_str() == id) {
+            return;
+        }
+        let edges = {
+            let candidates = search_scoped(&store, None, text, EDGE_CANDIDATES, |chunk| {
+                chunk_session_id(chunk) == Some(session)
+            });
+            classify_edges(
+                text,
+                candidates
+                    .iter()
+                    .map(|chunk| (chunk.id.as_str(), chunk.text.as_str())),
+            )
+        };
+        let mut meta = serde_json::json!({ "sessionId": session });
+        if !edges.is_empty() {
+            if let Ok(rows) = serde_json::to_value(&edges) {
+                meta["edges"] = rows;
+            }
+        }
         let chunk = Chunk {
             id: id.to_string(),
             text: text.to_string(),
             vec: Vec::new(),
-            meta: Some(serde_json::json!({ "sessionId": session })),
+            meta: Some(meta),
         };
-        let mut store = self.store.lock().expect("dynmem store poisoned");
         let _ = add_chunk(&mut store, chunk);
     }
 
@@ -517,6 +568,7 @@ mod resident_stats_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_provider::ContentBlock;
     use serde_json::json;
 
     fn chunk(id: &str, session: Option<&str>) -> Chunk {
@@ -564,6 +616,129 @@ mod tests {
         assert_eq!(
             ScopeMode::from_config(Some(" PROJect ")),
             ScopeMode::Project
+        );
+    }
+
+    /// #303 S4 write side: the store, not a fixture, carries the relation the read path will
+    /// annotate. A conflicting same-session value change lands as `contradicts`; an unrelated chunk
+    /// gains no `edges` key at all (the control that keeps the above from being vacuous).
+    #[test]
+    fn record_writes_a_typed_edge_into_the_chunk_meta() {
+        let dir = std::env::temp_dir().join(format!("jack-dynmem-edges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DynmemStore::open(&dir);
+        store.record("sess-e", "a", "the deploy port is 8080");
+        store.record("sess-e", "b", "the deploy port is 9090");
+        store.record("sess-e", "c", "please water the plants tomorrow");
+
+        let reopened = open_vector_store(store.dir());
+        let b = reopened
+            .chunks
+            .iter()
+            .find(|c| c.id.as_str() == "b")
+            .expect("chunk b was not recorded");
+        let edges = b
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("edges"))
+            .expect("the conflicting chunk carries meta.edges");
+        assert_eq!(edges, &json!([{ "rel": "contradicts", "to": "a" }]));
+        let c = reopened
+            .chunks
+            .iter()
+            .find(|c| c.id.as_str() == "c")
+            .expect("chunk c was not recorded");
+        assert!(
+            c.meta
+                .as_ref()
+                .is_some_and(|meta| meta.get("edges").is_none()),
+            "an unrelated chunk gains no edges key"
+        );
+    }
+
+    fn rendered_text(items: &[RecalledItem], tag: &str) -> String {
+        let message = crate::agent::attachment_with_header(items, tag);
+        let ContentBlock::Text { text } = &message.content[0] else {
+            panic!("recall attachment is a text block");
+        };
+        text.clone()
+    }
+
+    /// #303 M1 read side: the badge the model sees comes from the **stored** edge, not a fixture,
+    /// and it appears only when §13.7's both-endpoints rule holds.
+    ///
+    /// Arm 1: `a` and `b` are both recalled, so the stored newer→older `contradicts` reaches `b` and
+    /// renders under the trusted-continuity header. Arm 2 (both-endpoints control): recall only the
+    /// top item — `b` alone — and its edge to the absent `a` must be filtered out, rendering no
+    /// badge. Arm 3 (no-edge control): the recalled `c` carries no stored edge and renders none.
+    #[test]
+    fn a_stored_edge_renders_a_badge_only_when_both_endpoints_are_recalled() {
+        let dir = std::env::temp_dir().join(format!("jack-dynmem-badges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DynmemStore::open(&dir);
+        store.record("sess-badge", "a", "the deploy port is 8080");
+        store.record("sess-badge", "b", "the deploy port is 9090");
+        store.record("sess-badge", "c", "please water the plants tomorrow");
+
+        // Arm 1 — both endpoints recalled: the store's edge becomes the item's link and renders.
+        let items = store
+            .recall_deps(RecallScope::session("sess-badge"))
+            .search_transcript(None, "the deploy port is 9090", 12);
+        let b = items
+            .iter()
+            .find(|item| item.id == "b")
+            .expect("chunk b is recalled with a");
+        assert!(
+            b.links.contains(&jack_dynmem::Edge {
+                rel: jack_dynmem::Relation::Contradicts,
+                to: "a".to_string(),
+            }),
+            "the stored contradicts edge reaches the recalled item: {b:?}"
+        );
+        let with_badge = rendered_text(std::slice::from_ref(b), "recalled-memory");
+        assert!(
+            with_badge.contains("[⚠ contradicts a]"),
+            "the badge renders from stored data: {with_badge}"
+        );
+        assert!(
+            with_badge.contains("trusted continuity"),
+            "the trusted header rides the same block: {with_badge}"
+        );
+
+        // Arm 2 — both-endpoints control: only the top item is returned, so `b`'s edge to the
+        // absent `a` is filtered and renders nothing.
+        let only_top = store
+            .recall_deps(RecallScope::session("sess-badge"))
+            .search_transcript(None, "the deploy port is 9090", 1);
+        assert_eq!(only_top.len(), 1, "k=1 returns exactly one item");
+        assert_eq!(
+            only_top[0].id, "b",
+            "the newer contradictory chunk ranks first"
+        );
+        assert!(
+            only_top[0].links.is_empty(),
+            "an edge to an endpoint outside the recalled set is dropped: {:?}",
+            only_top[0]
+        );
+        let no_badge = rendered_text(&only_top, "recalled-memory");
+        assert!(
+            !no_badge.contains('['),
+            "no badge when the far endpoint is not recalled: {no_badge}"
+        );
+
+        // Arm 3 — no-edge control: a recalled chunk whose meta carries no edges renders none.
+        let c = items
+            .iter()
+            .find(|item| item.id == "c")
+            .expect("chunk c is recalled");
+        assert!(c.links.is_empty(), "chunk c carries no stored edge");
+        assert!(
+            !rendered_text(std::slice::from_ref(c), "recalled-memory").contains('['),
+            "a chunk with no edge renders no badge"
+        );
+
+        eprintln!(
+            "WITNESS #303-M1 badges=1 header=trusted endpoints_control=no-badge no_edge_control=no-badge"
         );
     }
 }

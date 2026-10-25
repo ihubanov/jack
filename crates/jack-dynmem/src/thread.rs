@@ -186,6 +186,7 @@ impl Pin {
             id: format!("pin:{}", self.id),
             text: self.text.clone(),
             source: RecallSource::Pin,
+            links: Vec::new(),
         }
     }
 }
@@ -785,6 +786,7 @@ pub fn done_ledger(resolved: &[Pin]) -> Option<RecalledItem> {
             format_resolved(resolved, RESOLVED_WIDTH)
         ),
         source: RecallSource::Resolved,
+        links: Vec::new(),
     })
 }
 
@@ -811,6 +813,7 @@ pub fn standing_ledger(standing: &[Pin]) -> Option<RecalledItem> {
         id: "thread://standing".to_string(),
         text: format!("{STANDING_HEADER}\n{body}"),
         source: RecallSource::Standing,
+        links: Vec::new(),
     })
 }
 
@@ -996,6 +999,7 @@ mod tests {
             id: "r".into(),
             text: "recalled".into(),
             source: RecallSource::Transcript,
+            links: Vec::new(),
         }];
         let out = inject_heads_first(
             "cue",
@@ -1185,11 +1189,13 @@ mod tests {
                 id: "d1".into(),
                 text: "a decision".into(),
                 source: RecallSource::Decision,
+                links: Vec::new(),
             },
             RecalledItem {
                 id: "x1".into(),
                 text: "a transcript".into(),
                 source: RecallSource::Transcript,
+                links: Vec::new(),
             },
         ];
         let out = inject_pins_first(
@@ -1217,6 +1223,7 @@ mod tests {
             id: "d1".into(),
             text: "a".into(),
             source: RecallSource::Decision,
+            links: Vec::new(),
         }];
         assert!(inject_pins_first("cue", &[], &[], &[], &recalled, 0).is_empty());
         let out = inject_pins_first("cue", &[], &[], &[], &recalled, 8);
@@ -1269,6 +1276,7 @@ mod tests {
             id: "d1".into(),
             text: "a decision".into(),
             source: RecallSource::Decision,
+            links: Vec::new(),
         }];
         let out = inject_pins_first(
             "build the widget",
@@ -1386,6 +1394,7 @@ mod tests {
             id: "d1".into(),
             text: "a decision".into(),
             source: RecallSource::Decision,
+            links: Vec::new(),
         }];
         let out = inject_pins_first(
             "anything",

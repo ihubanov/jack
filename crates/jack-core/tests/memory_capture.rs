@@ -12,6 +12,7 @@ use jack_core::{
     Agent, AgentConfig, MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnObserver,
     TurnOutcome,
 };
+use jack_dynmem::{Objective, Pin, ThreadJudge, ThreadState, ThreadUpdate};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
 use serde_json::{json, Value};
 
@@ -264,5 +265,82 @@ async fn an_unreachable_bridge_never_blocks_the_turn_and_warns_once() {
     eprintln!(
         "WITNESS #303-S2 bridge=down outcome=end-turn notices={}",
         notices.len()
+    );
+}
+
+/// A judge that says every user turn defines an objective (#303 M4 witness).
+struct ObjectiveJudge;
+
+impl ThreadJudge for ObjectiveJudge {
+    fn defines_objective(&self, _turn_text: &str) -> Option<Objective> {
+        Some(Objective {
+            topic: "release".to_string(),
+            topic_switch: false,
+        })
+    }
+
+    fn supersedes(&self, _turn_text: &str, _existing: &[Pin]) -> Option<Vec<String>> {
+        Some(Vec::new())
+    }
+}
+
+/// #303 M4: a real `ThreadState` + stub judge pins an objective, and `record_objective` writes
+/// exactly one `task` record tagged `objective` into the configured memory tier. A second judged
+/// turn, and a replay of the first pin's source id, must not add a second entry. This is the
+/// task-ledger (the tier the harness reads) — **not** a SAGE `sage_task` RPC.
+#[test]
+fn an_objective_pin_writes_exactly_one_task_ledger_entry() {
+    let sink = Arc::new(RecordingSink::default());
+    let capture = MemoryCapture::new(sink.clone(), "project.test");
+    let judge = ObjectiveJudge;
+    let mut st = ThreadState::new(true);
+
+    // First judged turn: the tier pins the user's objective.
+    let first = st.observe_turn("s4:u0", "ship the release gate", &judge);
+    let ThreadUpdate::Pinned { pin: first_pin, .. } = &first else {
+        panic!("the objective turn is pinned: {first:?}")
+    };
+    assert_eq!(first_pin.topic, "release");
+    assert!(
+        capture.record_objective(&first_pin.text, &first_pin.topic, &first_pin.id),
+        "the first objective write lands"
+    );
+
+    // A second judged turn re-states the objective. The tier pins a new id; the ledger dedupes on
+    // the source id, so replaying the first one (a re-judged turn) must be a no-op.
+    let second = st.observe_turn("s4:u1", "ship the release gate now", &judge);
+    assert!(
+        matches!(&second, ThreadUpdate::Pinned { .. }),
+        "the second turn is judged objective too: {second:?}"
+    );
+    let suppressed = !capture.record_objective(&first_pin.text, &first_pin.topic, &first_pin.id);
+
+    let records = sink.records.lock().unwrap();
+    let objectives: Vec<&MemoryRecord> = records
+        .iter()
+        .filter(|record| {
+            record.kind == MemoryKind::Task && record.tags.iter().any(|tag| tag == "objective")
+        })
+        .collect();
+    assert_eq!(objectives.len(), 1, "one ledger entry: {records:?}");
+    assert!(
+        objectives[0].tags.iter().any(|tag| tag == "task-ledger"),
+        "the entry is tagged task-ledger: {:?}",
+        objectives[0]
+    );
+    assert_eq!(objectives[0].domain, "project.test");
+    assert_eq!(objectives[0].confidence, 0.90);
+    assert!(
+        objectives[0]
+            .content
+            .contains("Objective: \"ship the release gate\""),
+        "the entry names the objective: {}",
+        objectives[0].content
+    );
+    assert!(suppressed, "the replayed source id writes nothing");
+    eprintln!(
+        "WITNESS #303-M4 task-ledger entries={} dedupe={}",
+        objectives.len(),
+        if suppressed { 1 } else { 0 }
     );
 }
