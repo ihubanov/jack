@@ -573,10 +573,10 @@ mod tests {
             edit_line < lookup_line && lookup_line < message_line,
             "the lines appear in session order: {mine:#?}"
         );
-        witness(&format!(
+        witness(
             "WITNESS #310-N3 session=edit,lookup,neutral,neutral,message turns=5 \
-             edit=core-only lookup=WebFetch,WebSearch message=SendMessage eager_core=always"
-        ));
+             edit=core-only lookup=WebFetch,WebSearch message=SendMessage eager_core=always",
+        );
     }
 
     /// #310 / D3: the bytes the model is prompted with are the eager core plus exactly the
