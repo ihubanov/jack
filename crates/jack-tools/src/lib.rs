@@ -115,8 +115,7 @@ impl ToolContext {
         let target = canonical_or_self(path);
         self.readable_roots()
             .any(|root| target.starts_with(canonical_or_self(root)))
-    },
-    output: None,
+    }
 }
 
 /// `p` canonicalised, or `p` unchanged when it cannot be (e.g. it does not exist yet).
@@ -496,9 +495,8 @@ mod tests {
 
         let with = ToolContext {
             allowed_roots: vec![main.clone()],
-            ..without.clone(),
-            output: None,
-};
+            ..without.clone()
+        };
         assert!(with.permits_read(&f_in_ws));
         assert!(
             with.permits_read(&f_in_main),

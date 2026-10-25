@@ -658,6 +658,10 @@ pub async fn run_interactive(
         )),
         // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
         tasks.clone(),
+        // #319: spawns feed the live tree through this turn's slot.
+        Some(Arc::new(AgentTreeObserver {
+            tx: Arc::clone(&live_output),
+        })),
         Box::new(SessionRunner {
             runtime,
             mcp: mcp_tools,
@@ -1606,6 +1610,55 @@ struct TurnJournal {
     abandoned: Arc<AtomicBool>,
 }
 
+/// Forwards sub-agent lifecycle and tool calls into the current turn's UI channel (#319).
+///
+/// Reads the same per-turn slot the tool-output sink uses, so it is silent between turns and
+/// follows whatever turn is in flight. Only the child's identity, its tool names and its outcome
+/// cross this seam — never its text, which reaches the lead folded as the Agent result.
+struct AgentTreeObserver {
+    tx: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<UiEvent>>>>,
+}
+
+impl AgentTreeObserver {
+    fn send(&self, event: UiEvent) {
+        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+            // A dropped receiver (the turn was cancelled) is the expected, silent case.
+            let _ = tx.send(event);
+        }
+    }
+}
+
+impl jack_core::TurnObserver for AgentTreeObserver {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+
+    fn subagent_started(&self, id: &str, label: &str, kind: &str) {
+        self.send(UiEvent::AgentStarted {
+            agent_id: id.to_string(),
+            kind: kind.to_string(),
+            label: label.to_string(),
+        });
+    }
+
+    fn subagent_tool(&self, id: &str, call_id: &str, name: &str, input: &Value) {
+        self.send(UiEvent::AgentToolCall {
+            agent_id: id.to_string(),
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            input: input.clone(),
+        });
+    }
+
+    fn subagent_finished(&self, id: &str, ok: bool) {
+        self.send(UiEvent::AgentFinished {
+            agent_id: id.to_string(),
+            ok,
+        });
+    }
+}
+
 impl LiveObserver {
     fn send(&self, event: UiEvent) {
         // A dropped receiver (the turn was cancelled) is the expected, silent case.
@@ -2471,12 +2524,8 @@ impl ToolRunner for SessionRunner {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         // #319: a chunk sink tagged with this call, or none when no turn is drawing (e.g. the
         // observer-less paths). Display-only — the final result still reaches the model unchanged.
-        let output: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>> = self
-            .live_output
-            .lock()
-            .unwrap()
-            .clone()
-            .map(|tx| {
+        let output: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>> =
+            self.live_output.lock().unwrap().clone().map(|tx| {
                 let call = call_id.to_string();
                 std::sync::Arc::new(move |chunk: &str| {
                     let _ = tx.send(UiEvent::ToolOutputDelta {

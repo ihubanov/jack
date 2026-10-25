@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use crate::agent::{
     Agent, NotificationChannel, ReportFold, RunResult, SpawnHandle, ToolOutput, ToolRunner,
-    SPAWNED_MARKER,
+    TurnObserver, SPAWNED_MARKER,
 };
 use crate::hooks::SubagentHookSeam;
 use crate::stop::TurnOutcome;
@@ -1203,6 +1203,9 @@ pub struct BackgroundJob {
     pub agent_type: String,
     /// #303 S1: the lead's spawn record, carried so the join closes the entry the dispatch opened.
     pub tasks: Option<Arc<crate::tasks::TaskRegistry>>,
+    /// #319: the spawn observer, carried so a live tree row closes at the same join that fires
+    /// `SubagentStop` — not where the child was dispatched.
+    pub tree: Option<Arc<dyn TurnObserver>>,
 }
 
 /// The real [`SubagentSpawner`]: build a child agent and run it to completion.
@@ -1221,6 +1224,9 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     /// #303 S1: the lead's shared spawn record. `None` records nothing (a runner built without a
     /// lead — tests, embedders); the worker cap reads the running count from here.
     tasks: Option<Arc<crate::tasks::TaskRegistry>>,
+    /// #319: the spawn observer, so the UI can draw a live sub-agent tree. `None` observes nothing
+    /// (tests, headless `-p`).
+    observer: Option<Arc<dyn TurnObserver>>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -1234,7 +1240,17 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             report_fold: ReportFold::default(),
             hooks: None,
             tasks: None,
+            observer: None,
         }
+    }
+
+    /// Observe spawns (#319): the observer's `subagent_*` callbacks fire at the child boundary —
+    /// start before the child's first model call, each child tool call as it is requested, and the
+    /// terminal state at the join. Display-only: the lead's transcript is unchanged.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Share the lead's task registry (#303 S1): every spawn is recorded here, and the lead reads
@@ -1291,6 +1307,9 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         }
         // #303 S1: a directive string is not evidence a child exists — this registration is.
         self.register_task(&agent_id, &spec, agent_type, false);
+        if let Some(observer) = &self.observer {
+            observer.subagent_started(&agent_id, &spec.description, agent_type);
+        }
         let child = self.factory.build(&spec);
         // The child's own context: a single user message carrying the task prompt, no
         // parent history.
@@ -1301,11 +1320,26 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             }],
             is_meta: false,
         }];
-        let run = run_child_for_report(&child, &spec.description, messages).await;
+        // #319: the child's own tool calls are forwarded to the tree, tagged with the spawn id;
+        // its text never is — the lead's transcript carries only the folded report.
+        let child_observer = self.observer.as_ref().map(|tree| ChildToolObserver {
+            agent_id: &agent_id,
+            tree: Arc::clone(tree),
+        });
+        let run = run_child_for_report(
+            &child,
+            &spec.description,
+            messages,
+            child_observer.as_ref().map(|o| o as &dyn TurnObserver),
+        )
+        .await;
         let last_message = match &run {
             Ok(result) => final_report(result),
             Err(err) => subagent_error(err),
         };
+        if let Some(observer) = &self.observer {
+            observer.subagent_finished(&agent_id, run.is_ok());
+        }
         if let Some(hooks) = &self.hooks {
             hooks.stop(
                 &agent_id,
@@ -1386,6 +1420,9 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
         if let Some(hooks) = &self.hooks {
             hooks.start(&handle.id, agent_type);
         }
+        if let Some(observer) = &self.observer {
+            observer.subagent_started(&handle.id, &handle.description, agent_type);
+        }
         // #303 S1: a background child is RUNNING until the dispatcher's completion reports it; the
         // registry entry is carried on the job so the join can close it.
         self.register_task(&handle.id, &spec, agent_type, true);
@@ -1398,6 +1435,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             hooks: self.hooks.clone(),
             agent_type: agent_type.to_owned(),
             tasks: self.tasks.clone(),
+            tree: self.observer.clone(),
         });
         ToolOutput {
             content: format!(
@@ -1476,12 +1514,31 @@ const SALVAGED_PREFIX: &str = "[subagent ended without a final report";
 /// can take a user message (the last message is an assistant message with no pending tool call).
 /// Every pass is logged under `--debug` with its outcome, rounds and final-message shape, so a
 /// child that still ends empty is never a silent failure.
+/// Forwards a **child's** tool calls to the spawn observer as `subagent_tool` (#319).
+///
+/// Only tool calls cross this seam. The child's text and results stay out: the lead's transcript
+/// receives the child's report through the Agent tool result, folded, and nothing else.
+struct ChildToolObserver<'a> {
+    agent_id: &'a str,
+    tree: Arc<dyn TurnObserver>,
+}
+
+impl TurnObserver for ChildToolObserver<'_> {
+    fn text_delta(&self, _text: &str) {}
+    fn text_done(&self) {}
+    fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
+        self.tree.subagent_tool(self.agent_id, call_id, name, input);
+    }
+    fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+}
+
 async fn run_child_for_report(
     child: &Agent,
     label: &str,
     messages: Vec<Message>,
+    observer: Option<&dyn TurnObserver>,
 ) -> Result<RunResult, ProviderError> {
-    let first = child.run(messages).await?;
+    let first = child.run_with(messages, observer).await?;
     log_child_end(label, "first", &first);
     if !last_assistant_text(&first.messages).is_empty()
         || first.outcome == TurnOutcome::Aborted
@@ -1497,7 +1554,7 @@ async fn run_child_for_report(
         }],
         is_meta: false,
     });
-    match child.run(messages).await {
+    match child.run_with(messages, observer).await {
         Ok(second) => {
             log_child_end(label, "nudge", &second);
             Ok(RunResult {
@@ -1980,6 +2037,99 @@ mod tests {
         }
     }
 
+    /// Records the observer calls a live tree would receive (#319).
+    #[derive(Default)]
+    struct TreeLog(std::sync::Mutex<Vec<String>>);
+
+    impl TreeLog {
+        fn rows(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl TurnObserver for TreeLog {
+        fn text_delta(&self, text: &str) {
+            self.0.lock().unwrap().push(format!("text:{text}"));
+        }
+        fn text_done(&self) {}
+        fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
+        fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
+        fn subagent_started(&self, id: &str, label: &str, kind: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("start:{id}:{label}:{kind}"));
+        }
+        fn subagent_tool(&self, id: &str, call_id: &str, name: &str, _input: &Value) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("tool:{id}:{call_id}:{name}"));
+        }
+        fn subagent_finished(&self, id: &str, ok: bool) {
+            self.0.lock().unwrap().push(format!("finish:{id}:{ok}"));
+        }
+    }
+
+    /// #319: the tree is fed at the CHILD BOUNDARY — a started row before the child's first model
+    /// call, a finished row at the join — and the child's own text never crosses it. The label is
+    /// the description the lead wrote, the kind is the selected agent type.
+    #[tokio::test]
+    async fn a_spawn_reaches_the_observer_at_the_child_boundary() {
+        let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
+        let factory = move |_spec: &SubagentSpec| {
+            let events = child_scripts.lock().unwrap().take().unwrap();
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
+                crate::AgentConfig::default(),
+            )
+        };
+        let log = Arc::new(TreeLog::default());
+        let runner = AgentToolRunner::only(SubagentRunner::new(factory).with_observer(log.clone()));
+
+        runner
+            .run(
+                "call-1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "do a thing",
+                    "prompt": "find the bug",
+                }),
+            )
+            .await;
+
+        let rows = log.rows();
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with("start:") && r.contains("do a thing")),
+            "the tree opens a row carrying the lead's description: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with("finish:") && r.ends_with(":true")),
+            "the row closes with the child's outcome: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.starts_with("text:")),
+            "the child's text must not leak into the lead's observer: {rows:?}"
+        );
+    }
+
+    /// #319: a child's tool call is forwarded with the spawn id that owns it, so the tree can hang
+    /// it under the right row — and nothing else about the child crosses the seam.
+    #[test]
+    fn a_child_tool_call_is_forwarded_as_a_subagent_tool() {
+        let log = Arc::new(TreeLog::default());
+        let child = ChildToolObserver {
+            agent_id: "spawn-7",
+            tree: log.clone(),
+        };
+        child.tool_call("t-1", "Read", &serde_json::json!({"file_path": "x"}));
+        child.text_delta("child prose");
+
+        assert_eq!(log.rows(), vec!["tool:spawn-7:t-1:Read".to_string()]);
+    }
+
     /// #303 S1: a spawn is recorded in the lead's registry with the brief it received, and the
     /// entry is terminal by the time the sync spawn returns — the harness's own record that a
     /// child existed, not the directive string.
@@ -2220,6 +2370,7 @@ mod tests {
                     &job.child,
                     &job.handle.description,
                     messages,
+                    None,
                 ));
                 let (report, is_error) = match run {
                     Ok(result) => (final_report(&result), false),

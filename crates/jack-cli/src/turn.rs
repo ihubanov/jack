@@ -994,6 +994,8 @@ async fn prepare(
         Some(hooks.clone()),
         // #303 S1: the same registry the lead holds, so a spawn counts against the worker cap.
         tasks.clone(),
+        // #319: `-p` draws no tree, so no observer is wired (it would have no renderer to feed).
+        None,
         Box::new(runner),
     );
     let agent = Agent::new(
