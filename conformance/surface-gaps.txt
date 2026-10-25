@@ -30,7 +30,8 @@
 #           non-goal      -> requires a one-line reason in the fourth field
 #           hidden        -> a FLAG the binary accepts but deliberately keeps out of --help
 #                            (#312); requires a one-line reason; demonstrated by execution —
-#                            the gate probes the flag and REDs if it stopped parsing
+#                            the gate probes the flag and REDs if it stopped parsing, and also
+#                            REDs if the flag is back in --help (the declaration then lies)
 #
 # CORE 25 — must exist (docs/surface-scope.md; CORE items). Tracked under #155.
 # #165 landed `--debug` / `--debug-file`; #166 landed `--include-hook-events` /

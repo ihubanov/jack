@@ -297,6 +297,12 @@ gate() {
     fi
     if [ -n "${MEASURED[$k]:-}" ]; then
       hid_f_m=$((hid_f_m + 1))
+    elif grep -qxF -- "$name" "$tmp/impl_f"; then
+      # The declaration's other premise, also by measurement: a `hidden` row claims the flag is
+      # NOT in `--help`. If it is, the row now describes the opposite of the shipped surface
+      # (someone dropped `hide = true`) — RED rather than a ledger that quietly lies.
+      echo "  HIDDEN BUT ADVERTISED: $k is declared hidden, but Jack's --help lists '$name' — restore hide or drop the declaration" >&2
+      bad=$((bad + 1))
     fi
   done
   # THE COUNTS (#155): implemented | missing | non-goal (+ `hidden`, #312, for flags only).
@@ -492,6 +498,15 @@ REJECT
     ok "hidden-but-rejected RED — $(printf '%s' "$out" | grep -m1 'HIDDEN BUT NOT ACCEPTED')"
   else
     bad "hidden-but-rejected: RED for the WRONG reason: $out"
+  fi
+  #     ... and the OTHER premise a `hidden` row asserts is "not in --help": a binary whose help
+  #     DOES list it makes the declaration a lie -> RED (the flag went visible again).
+  if out="$(run "$tmp/bin-full" "$tmp/decl-hidden.txt")"; then
+    bad "hidden-but-advertised: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'HIDDEN BUT ADVERTISED'; then
+    ok "hidden-but-advertised RED — $(printf '%s' "$out" | grep -m1 'HIDDEN BUT ADVERTISED')"
+  else
+    bad "hidden-but-advertised: RED for the WRONG reason: $out"
   fi
 
   # 4. declare an item Jack DOES implement -> RED (stale)
