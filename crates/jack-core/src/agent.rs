@@ -3158,41 +3158,55 @@ const MID_TURN_CUE_CHARS: usize = 800;
 /// up the block (§13.7).
 const MAX_BADGES_PER_ITEM: usize = 3;
 
-/// The visible badge for one stored §13.7 relation, or `None` when the relation is inert /
-/// annotation-only (`related`, `causes`, `precedes`) and therefore renders nothing.
-fn link_badge(rel: jack_dynmem::Relation) -> Option<&'static str> {
-    match rel {
-        jack_dynmem::Relation::Contradicts => Some("⚠ contradicts"),
-        jack_dynmem::Relation::Supersedes => Some("↓ supersedes"),
-        jack_dynmem::Relation::Supports => Some("✓ supports"),
-        jack_dynmem::Relation::Refines => Some("⟐ refines"),
-        jack_dynmem::Relation::Duplicates => Some("≈ duplicate"),
-        jack_dynmem::Relation::Related
-        | jack_dynmem::Relation::Causes
-        | jack_dynmem::Relation::Precedes => None,
+/// The visible badge for one read-path annotation (#303 S4 acceptance item 2, note 15730), or
+/// `None` when the relation is inert / annotation-only (`related`, `causes`, `precedes`) or when
+/// the annotation points the "wrong" way for that relation and therefore says nothing to the model.
+///
+/// - `contradicts` is symmetric once the reader derives the reverse side, so both recalled members
+///   carry the same warning; the badge names no id because the partner is already in the block.
+/// - `supersedes` renders only on the **superseded** member (`incoming == true`); the replacement
+///   is not annotated.
+/// - `refines` renders only on the **richer** member (`incoming == false`); the refined one is not
+///   annotated.
+fn link_badge(link: &jack_dynmem::Link) -> Option<&'static str> {
+    use jack_dynmem::Relation;
+    match (link.rel, link.incoming) {
+        (Relation::Contradicts, _) => Some("⚠ conflicts with another recalled memory"),
+        (Relation::Supersedes, true) => Some("↓ superseded by a newer memory"),
+        (Relation::Supersedes, false) => None,
+        (Relation::Refines, false) => Some("⟐ refines"),
+        (Relation::Refines, true) => None,
+        (Relation::Supports, _) => Some("✓ supports"),
+        (Relation::Duplicates, _) => Some("≈ duplicate"),
+        (Relation::Related | Relation::Causes | Relation::Precedes, _) => None,
     }
 }
 
 /// Render items as a synthetic meta attachment under `tag`, led by the trusted-continuity header.
 ///
-/// #303 S4, §13.7: an item carrying stored typed edges gets them as bracketed badges on its bullet
-/// line (`- {text} [⚠ contradicts <id>]`). The header and the `- ` prefix are byte-identical when
-/// an item has no links, so prefix-stability and the existing renders do not move.
+/// #303 S4, §13.7: an item carrying typed-link annotations gets them as bracketed badges on its
+/// bullet line (`- {text} [⚠ conflicts with another recalled memory]`). A badge is shown at most
+/// once per item — the acceptance wording names no partner id, so two conflicts read the same.
+/// The header and the `- ` prefix are byte-identical when an item has no links, so prefix-stability
+/// and the existing renders do not move.
 pub(crate) fn attachment_with_header(items: &[jack_dynmem::RecalledItem], tag: &str) -> Message {
     let mut text = format!("<{tag}>\n{TRUSTED_CONTINUITY}\n");
     for item in items {
         text.push_str("- ");
         text.push_str(&item.text);
-        let mut shown = 0;
-        for edge in &item.links {
-            if shown == MAX_BADGES_PER_ITEM {
+        let mut seen: Vec<&'static str> = Vec::new();
+        for link in &item.links {
+            if seen.len() == MAX_BADGES_PER_ITEM {
                 break;
             }
-            let Some(label) = link_badge(edge.rel) else {
+            let Some(label) = link_badge(link) else {
                 continue;
             };
-            text.push_str(&format!(" [{label} {}]", edge.to));
-            shown += 1;
+            if seen.contains(&label) {
+                continue;
+            }
+            seen.push(label);
+            text.push_str(&format!(" [{label}]"));
         }
         text.push('\n');
     }
@@ -3434,13 +3448,15 @@ mod tests {
             text: "the deploy port is 9090".into(),
             source: jack_dynmem::RecallSource::Transcript,
             links: vec![
-                jack_dynmem::Edge {
+                jack_dynmem::Link {
                     rel: jack_dynmem::Relation::Contradicts,
                     to: "a".into(),
+                    incoming: false,
                 },
-                jack_dynmem::Edge {
+                jack_dynmem::Link {
                     rel: jack_dynmem::Relation::Related,
                     to: "z".into(),
+                    incoming: false,
                 },
             ],
         };
@@ -3454,12 +3470,13 @@ mod tests {
                 "header on <{tag}>: {text}"
             );
             assert!(
-                text.contains("[⚠ contradicts a]"),
+                text.contains("[⚠ conflicts with another recalled memory]"),
                 "the stored relation renders as a badge on <{tag}>: {text}"
             );
-            assert!(
-                !text.contains(" z]"),
-                "an inert `related` edge renders no badge on <{tag}>: {text}"
+            assert_eq!(
+                text.matches('[').count(),
+                1,
+                "only the contradiction renders; the inert `related` edge adds no badge on <{tag}>: {text}"
             );
             witness(&format!(
                 "WITNESS #303-M1 tag={tag} badge=contradicts header=trusted"

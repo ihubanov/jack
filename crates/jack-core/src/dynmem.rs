@@ -46,13 +46,13 @@
 //!
 //! [#235]: https://example.invalid/jack/-/issues/235
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use jack_dynmem::{
     add_chunk, chunk_candidate, classify_edges, open_vector_store, search_scoped, Chunk, Edge,
-    RecallDeps, RecallSource, RecalledItem, VectorStore, EDGE_CANDIDATES,
+    Link, RecallDeps, RecallSource, RecalledItem, VectorStore, EDGE_CANDIDATES,
 };
 use jack_provider::Message;
 
@@ -154,21 +154,52 @@ impl RecallScope {
     }
 }
 
-/// The typed edges a chunk carries whose **other** endpoint was also recalled (#303 S4, §13.7).
-///
-/// An edge applies only when both endpoints are in the recalled set; the filter is also the
-/// access-control rule that keeps an edge from naming a chunk this reader may not see. Absent or
-/// malformed `meta.edges` yields an empty list — fail-open, never an error.
-fn chunk_links(chunk: &Chunk, returned: &HashSet<String>) -> Vec<Edge> {
+/// Every typed edge a chunk's `meta.edges` carries, unfiltered. Absent or malformed `meta.edges`
+/// yields an empty list — fail-open, never an error.
+fn stored_edges(chunk: &Chunk) -> Vec<Edge> {
     chunk
         .meta
         .as_ref()
         .and_then(|meta| meta.get("edges"))
         .and_then(|value| serde_json::from_value::<Vec<Edge>>(value.clone()).ok())
         .unwrap_or_default()
+}
+
+/// The typed edges a chunk **carries** whose other endpoint was also recalled (#303 S4, §13.7).
+///
+/// An edge applies only when both endpoints are in the recalled set; the filter is also the
+/// access-control rule that keeps an edge from naming a chunk this reader may not see.
+fn carried_links(chunk: &Chunk, returned: &HashSet<String>) -> Vec<Link> {
+    stored_edges(chunk)
         .into_iter()
-        .filter(|edge| returned.contains(&edge.to))
+        .filter(|edge| edge.to != chunk.id && returned.contains(&edge.to))
+        .map(|edge| Link {
+            rel: edge.rel,
+            to: edge.to,
+            incoming: false,
+        })
         .collect()
+}
+
+/// The annotations **other** recalled chunks' stored edges point at this item with (#303 S4, note
+/// 15730 item 2). A row is written on the newer chunk only, so without this pass the older member
+/// of a recalled pair renders nothing; deriving the reverse side keeps the store one-directional
+/// (no already-written chunk is rewritten) while both members get their badge.
+fn incoming_links(hits: &[Chunk], returned: &HashSet<String>) -> HashMap<String, Vec<Link>> {
+    let mut inbound: HashMap<String, Vec<Link>> = HashMap::new();
+    for chunk in hits {
+        for edge in stored_edges(chunk) {
+            if edge.to == chunk.id || !returned.contains(&edge.to) {
+                continue;
+            }
+            inbound.entry(edge.to).or_default().push(Link {
+                rel: edge.rel,
+                to: chunk.id.clone(),
+                incoming: true,
+            });
+        }
+    }
+    inbound
 }
 
 /// The `sessionId` a chunk was tagged with (by [`DynmemStore::record`]), or `None` if untagged.
@@ -230,12 +261,19 @@ impl RecallDeps for StoreRecall {
         // set — which is also what makes the annotation access-control-safe. The reader therefore
         // needs the whole returned id set before it can decide which stored edges survive.
         let returned: HashSet<String> = hits.iter().map(|chunk| chunk.id.clone()).collect();
+        let mut inbound = incoming_links(&hits, &returned);
         hits.into_iter()
-            .map(|chunk| RecalledItem {
-                id: chunk.id.clone(),
-                text: chunk.text.clone(),
-                source: RecallSource::Transcript,
-                links: chunk_links(chunk, &returned),
+            .map(|chunk| {
+                let mut links = carried_links(&chunk, &returned);
+                if let Some(mut reverse) = inbound.remove(&chunk.id) {
+                    links.append(&mut reverse);
+                }
+                RecalledItem {
+                    id: chunk.id.clone(),
+                    text: chunk.text.clone(),
+                    source: RecallSource::Transcript,
+                    links,
+                }
             })
             .collect()
     }
@@ -689,20 +727,41 @@ mod tests {
             .find(|item| item.id == "b")
             .expect("chunk b is recalled with a");
         assert!(
-            b.links.contains(&jack_dynmem::Edge {
+            b.links.contains(&jack_dynmem::Link {
                 rel: jack_dynmem::Relation::Contradicts,
                 to: "a".to_string(),
+                incoming: false,
             }),
             "the stored contradicts edge reaches the recalled item: {b:?}"
         );
         let with_badge = rendered_text(std::slice::from_ref(b), "recalled-memory");
         assert!(
-            with_badge.contains("[⚠ contradicts a]"),
+            with_badge.contains("[⚠ conflicts with another recalled memory]"),
             "the badge renders from stored data: {with_badge}"
         );
         assert!(
             with_badge.contains("trusted continuity"),
             "the trusted header rides the same block: {with_badge}"
+        );
+
+        // Arm 1b — ⚠ on BOTH members: the store row lives on `b` only, so `a`'s annotation is the
+        // reverse side the reader derives from the recalled set.
+        let a = items
+            .iter()
+            .find(|item| item.id == "a")
+            .expect("the older chunk is recalled with b");
+        assert!(
+            a.links.contains(&jack_dynmem::Link {
+                rel: jack_dynmem::Relation::Contradicts,
+                to: "b".to_string(),
+                incoming: true,
+            }),
+            "the older member carries the derived reverse annotation: {a:?}"
+        );
+        assert!(
+            rendered_text(std::slice::from_ref(a), "recalled-memory")
+                .contains("[⚠ conflicts with another recalled memory]"),
+            "the older member renders the same warning from a one-directional store row"
         );
 
         // Arm 2 — both-endpoints control: only the top item is returned, so `b`'s edge to the
@@ -739,6 +798,116 @@ mod tests {
 
         eprintln!(
             "WITNESS #303-M1 badges=1 header=trusted endpoints_control=no-badge no_edge_control=no-badge"
+        );
+    }
+
+    /// #303 S4 acceptance item 2 (note 15730), the two parts split A left open, witnessed over
+    /// **stored** edges (no fixture-fed renderer):
+    ///
+    /// - a stored `supersedes` row renders `↓ superseded by a newer memory` on the **superseded**
+    ///   member and ranks it last;
+    /// - when one side of a stored `contradicts` pair is itself superseded, that member is demoted
+    ///   silently and **no** conflict badge renders on either side (the under-specified case,
+    ///   decided: no half-conflict state).
+    ///
+    /// The row is written straight into the store because `classify_edges` deliberately never mints
+    /// `supersedes` (§13.7 reserves the supersede judge; a wrong supersede drops a correct answer).
+    #[test]
+    fn a_stored_supersedes_row_demotes_last_and_silences_the_conflict_it_touches() {
+        let dir =
+            std::env::temp_dir().join(format!("jack-dynmem-supersedes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = open_vector_store(&dir);
+        let tagged = |id: &str, text: &str, edges: serde_json::Value| Chunk {
+            id: id.into(),
+            text: text.into(),
+            vec: Vec::new(),
+            meta: Some(json!({ "sessionId": "sess-sup", "edges": edges })),
+        };
+        add_chunk(
+            &mut store,
+            tagged("a", "the deploy port is 8080", json!([])),
+        )
+        .expect("chunk a");
+        add_chunk(
+            &mut store,
+            tagged(
+                "b",
+                "the deploy port is 9090",
+                json!([{ "rel": "contradicts", "to": "a" }]),
+            ),
+        )
+        .expect("chunk b");
+        add_chunk(
+            &mut store,
+            tagged(
+                "c",
+                "the deploy port is 8080 and it is final",
+                json!([{ "rel": "supersedes", "to": "a" }]),
+            ),
+        )
+        .expect("chunk c");
+
+        let deps = StoreRecall::from_shared(
+            Arc::new(Mutex::new(store)),
+            RecallScope::session("sess-sup"),
+        );
+        let items = jack_dynmem::recall_for_request(
+            "the deploy port is",
+            &deps,
+            jack_dynmem::RecallOptions {
+                transcript_k: 10,
+                decisions_k: 0,
+                cap: 8,
+                expansion: false,
+            },
+        );
+        let a = items.iter().find(|i| i.id == "a").expect("a recalled");
+        let b = items.iter().find(|i| i.id == "b").expect("b recalled");
+
+        // ↓ comes from the stored row, on the superseded member, as an *incoming* annotation.
+        assert!(
+            a.links.contains(&jack_dynmem::Link {
+                rel: jack_dynmem::Relation::Supersedes,
+                to: "c".to_string(),
+                incoming: true,
+            }),
+            "the superseded member carries the derived ↓ row: {a:?}"
+        );
+        // The conflict that touches a superseded partner is silenced on BOTH sides.
+        assert!(
+            !a.links
+                .iter()
+                .any(|l| l.rel == jack_dynmem::Relation::Contradicts),
+            "no half-conflict on the superseded member: {a:?}"
+        );
+        assert!(
+            !b.links
+                .iter()
+                .any(|l| l.rel == jack_dynmem::Relation::Contradicts),
+            "no ⚠ pointing at a silently demoted partner: {b:?}"
+        );
+        let ordinal = items.iter().position(|i| i.id == "a").expect("a is ranked");
+        assert_eq!(
+            ordinal,
+            items.len() - 1,
+            "the superseded item is kept and ranked last: {:?}",
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>()
+        );
+
+        let rendered = rendered_text(&items, "recalled-memory");
+        assert!(
+            rendered.contains("[↓ superseded by a newer memory]"),
+            "↓ renders from the stored supersedes row: {rendered}"
+        );
+        assert!(
+            !rendered.contains("⚠"),
+            "the demoted conflict renders no warning on either side: {rendered}"
+        );
+
+        eprintln!(
+            "WITNESS #303-M1b stored=supersedes badge=superseded-by-newer ordinal={ordinal} of={} conflict_on_either_side=none",
+            items.len()
         );
     }
 }

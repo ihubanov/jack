@@ -62,6 +62,28 @@ pub struct Edge {
     pub to: String,
 }
 
+/// One typed-link **annotation** as the read path sees it (#303 S4, note 15730 acceptance item 2).
+///
+/// [`Edge`] is the stored row and stays one-directional: it is written on the **newer** chunk and
+/// points at the older one, so no already-written chunk is ever rewritten. The reader derives both
+/// directions from the recalled set:
+///
+/// - `incoming == false` — this item's own chunk carries the stored row (`to` is the partner);
+/// - `incoming == true` — another recalled chunk carries a row that points at **this** item
+///   (`to` is the carrier).
+///
+/// The distinction is what lets `↓ superseded by a newer memory` render on the superseded member
+/// instead of on its replacement, and it is never persisted: only [`Edge`] is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The relation (§13.7).
+    pub rel: Relation,
+    /// The partner chunk id — the far endpoint of a carried row, the carrier of an incoming one.
+    pub to: String,
+    /// `true` when the stored row lives on the **other** endpoint and points at this item.
+    pub incoming: bool,
+}
+
 /// How many top recall candidates the capture side compares a new chunk against.
 pub const EDGE_CANDIDATES: usize = 12;
 /// Upper bound on edges stored per chunk, so `meta` stays small on a repetitive transcript.
