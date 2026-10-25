@@ -34,8 +34,8 @@ use crate::agent::{
     Agent, NotificationChannel, ReportFold, RunResult, SpawnHandle, ToolOutput, ToolRunner,
     SPAWNED_MARKER,
 };
-use crate::stop::TurnOutcome;
 use crate::hooks::SubagentHookSeam;
+use crate::stop::TurnOutcome;
 
 /// The model-facing name of the subagent-launcher tool.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -1575,17 +1575,21 @@ fn final_shape(messages: &[Message]) -> String {
         .iter()
         .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
         .count();
-    format!("{} blocks ({text} text, {tools} tool calls)", last.content.len())
+    format!(
+        "{} blocks ({text} text, {tools} tool calls)",
+        last.content.len()
+    )
 }
 
 /// How the child's run ended, in plain English.
 fn end_reason(result: &RunResult) -> String {
-    result.outcome.failure_detail(result.turns).unwrap_or_else(|| {
-        match result.outcome {
+    result
+        .outcome
+        .failure_detail(result.turns)
+        .unwrap_or_else(|| match result.outcome {
             TurnOutcome::Aborted => "it was aborted".into(),
             _ => "it finished its turn without writing text".into(),
-        }
-    })
+        })
 }
 
 /// The child's report: the text of its final assistant message. #313: when that is empty, the
@@ -2914,7 +2918,12 @@ mod report_313_tests {
     #[test]
     fn a_final_text_message_is_the_report_unchanged() {
         let run = result(
-            vec![user("task"), assistant(vec![ContentBlock::Text { text: "FINDINGS".into() }])],
+            vec![
+                user("task"),
+                assistant(vec![ContentBlock::Text {
+                    text: "FINDINGS".into(),
+                }]),
+            ],
             TurnOutcome::EndTurn,
             3,
         );
@@ -2926,7 +2935,9 @@ mod report_313_tests {
         let run = result(
             vec![
                 user("task"),
-                assistant(vec![ContentBlock::Text { text: "EARLY FINDINGS".into() }]),
+                assistant(vec![ContentBlock::Text {
+                    text: "EARLY FINDINGS".into(),
+                }]),
                 user("more"),
                 assistant(vec![]),
             ],
@@ -2955,7 +2966,10 @@ mod report_313_tests {
             7,
         );
         let report = final_report(&run);
-        assert!(report.starts_with("subagent ended without a report:"), "{report}");
+        assert!(
+            report.starts_with("subagent ended without a report:"),
+            "{report}"
+        );
         assert!(report.contains("stopped after 7 turns"), "{report}");
         assert!(report.contains("after 7 rounds"), "{report}");
         assert!(report.contains("1 tool calls"), "{report}");
@@ -3007,6 +3021,10 @@ mod report_313_tests {
         let out = runner.spawn(spec).await;
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("LATE REPORT"), "{}", out.content);
-        assert!(!out.content.contains("produced no report"), "{}", out.content);
+        assert!(
+            !out.content.contains("produced no report"),
+            "{}",
+            out.content
+        );
     }
 }
