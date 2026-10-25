@@ -1676,6 +1676,10 @@ def main(argv):
         # LIVE judge service, which is out of bounds. A CLOSED port (not mock.url, whose Messages
         # SSE body a judge POST cannot parse) refuses at once and fails open to None.
         "JACK_JUDGE_URL": "http://127.0.0.1:9",
+        # #319: Jack's `[jack] HH:MM:SSZ` header reads the wall clock once per message. A compared
+        # frame must not depend on WHEN it was captured, so pin it here as well as in the capture
+        # harness; the renderer honours the value verbatim.
+        "JACK_TUI_CLOCK": "00:00:00",
     }
 
     # Each side gets its OWN fresh seeded HOME. The reference's startup FRAME is a function of

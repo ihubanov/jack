@@ -50,10 +50,13 @@ const USER_PROMPT: &str = "operator@jack \u{276f} ";
 /// width of [`USER_PROMPT`], so a prompt spanning two lines reads as one attributed block rather
 /// than welding into `line1line2` (ratatui's `Line` eats `\n`, the #186 defect).
 const USER_CONT: &str = "                ";
-/// Jack's turn opens with its own header line (`[jack]`), replacing the old ` jack ▸ ` label
-/// (#319). Deliberately time-free: a wall clock in the header makes the rendered grid a function
-/// of the capture's clock, and the transcript must be byte-identical across two runs.
+/// Jack's turn opens with its own header line (`[jack] HH:MM:SSZ`), replacing the old
+/// ` jack ▸ ` label (#319). The clock is pinned by the capture harness through
+/// [`CLOCK_ENV`]; see [`header_clock`] for why the live value must not leak into a recorded grid.
 const JACK_LABEL: &str = "[jack]";
+/// The environment variable a capture harness sets to pin Jack's header clock. `--record` runs
+/// must be byte-identical, so the wall clock is read only when nothing pinned it.
+const CLOCK_ENV: &str = "JACK_TUI_CLOCK";
 /// The gutter bar down the **full height** of Jack's reply (#319): the reply is a machine's output
 /// block, visibly distinct from the user's typed command. Unlike the old space gutter this IS
 /// copied by a drag-select — the operator's newest look supersedes #173's space-only rule for this
@@ -986,16 +989,24 @@ impl<B: Backend> TuiUi<B> {
         if lines.is_empty() {
             return;
         }
-        // #319: Jack's answer is a machine output block — a `[jack]` header naming the speaker,
-        // then every body row behind the accent gutter. The header carries no clock on purpose:
-        // a timestamp would make the transcript a function of when it was captured.
+        // #319: Jack's answer is a machine output block — a `[jack]` header naming the speaker and
+        // the time the message opened, then every body row behind the accent gutter. The clock is
+        // read once here (the header is rebuilt on each delta, so reading it per delta would tick
+        // the header while the reply streams).
+        let clock = header_clock(std::env::var(CLOCK_ENV).ok().as_deref());
         let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len() + 1);
-        out.push(Line::from(vec![Span::styled(
-            JACK_LABEL,
-            Style::default()
-                .fg(theme.resolve(Token::SpeakerJack))
-                .add_modifier(Modifier::BOLD),
-        )]));
+        out.push(Line::from(vec![
+            Span::styled(
+                JACK_LABEL,
+                Style::default()
+                    .fg(theme.resolve(Token::SpeakerJack))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {clock}"),
+                Style::default().fg(theme.resolve(Token::DimDetail)),
+            ),
+        ]));
         let gutter = Style::default().fg(theme.resolve(Token::SpeakerJackDim));
         for line in lines {
             // A blank separator keeps the bar: the gutter runs the full height of the reply, so
@@ -1752,6 +1763,28 @@ fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
     .into_iter()
     .map(|row| Line::from(Span::styled(row, style)))
     .collect()
+}
+
+/// The timestamp in Jack's header: `HH:MM:SSZ` in UTC, or `pinned` verbatim when a capture
+/// harness set [`CLOCK_ENV`].
+///
+/// The live value is the wall clock, and a recorded grid that embeds it can never be reproduced —
+/// two `--record` runs a second apart differ in one row, which is exactly what the two-capture
+/// determinism arm checks. Pinning is therefore the *harness's* job (it knows it is recording),
+/// not the renderer's: the operator's live screen keeps a real time, and the recorded one is a
+/// constant. UTC rather than local time keeps the renderer free of a timezone dependency; the
+/// `Z` suffix makes the zone explicit instead of silently implying the reader's.
+#[must_use]
+fn header_clock(pinned: Option<&str>) -> String {
+    if let Some(p) = pinned {
+        return p.to_string();
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let day = secs % 86_400;
+    format!("{:02}:{:02}:{:02}Z", day / 3_600, (day / 60) % 60, day % 60)
 }
 
 /// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
@@ -2805,9 +2838,10 @@ mod tests {
         );
     }
 
-    /// #319: Jack's reply is a machine block — a bare `[jack]` header (no clock: the grid must not
-    /// depend on when it was drawn), then every body row behind the accent gutter, so the two
-    /// speakers never look alike.
+    /// #319: Jack's reply is a machine block — a `[jack] HH:MM:SSZ` header, then every body row
+    /// behind the accent gutter, so the two speakers never look alike. The clock's SHAPE is
+    /// asserted here; its determinism is the capture harness's (it pins [`CLOCK_ENV`]), pinned by
+    /// the pin assertion at the end of this test.
     #[tokio::test]
     async fn jacks_reply_opens_with_its_header_and_hangs_on_the_gutter() {
         let ui = TuiUi::new(TestBackend::new(60, 12));
@@ -2822,11 +2856,24 @@ mod tests {
             .iter()
             .position(|r| r.starts_with(JACK_LABEL))
             .unwrap_or_else(|| panic!("the `[jack]` header is missing: \n{screen}"));
-        assert_eq!(
-            rows[header].trim_end(),
-            JACK_LABEL,
-            "the header is the bare label — a clock would make the grid clock-dependent: \n{screen}"
+        let head = rows[header].trim_end();
+        let clock = head
+            .strip_prefix(&format!("{JACK_LABEL} "))
+            .unwrap_or_else(|| panic!("`{JACK_LABEL} ` must lead the header, got {head:?}"));
+        let bytes = clock.as_bytes();
+        assert!(
+            bytes.len() == 9
+                && bytes[8] == b'Z'
+                && bytes[2] == b':'
+                && bytes[5] == b':'
+                && bytes[..2].iter().all(u8::is_ascii_digit)
+                && bytes[3..5].iter().all(u8::is_ascii_digit)
+                && bytes[6..8].iter().all(u8::is_ascii_digit),
+            "the header carries HH:MM:SSZ, got {clock:?}: \n{screen}"
         );
+        // The live clock is the one nondeterministic cell in the grid; the capture harness pins
+        // it, so this asserts the pin is honoured verbatim rather than re-formatted.
+        assert_eq!(header_clock(Some("00:00:00")), "00:00:00");
         let body = rows
             .iter()
             .position(|r| r.starts_with(JACK_GUTTER) && r.contains("first line"))
