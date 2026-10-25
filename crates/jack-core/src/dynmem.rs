@@ -264,7 +264,7 @@ impl RecallDeps for StoreRecall {
         let mut inbound = incoming_links(&hits, &returned);
         hits.into_iter()
             .map(|chunk| {
-                let mut links = carried_links(&chunk, &returned);
+                let mut links = carried_links(chunk, &returned);
                 if let Some(mut reverse) = inbound.remove(&chunk.id) {
                     links.append(&mut reverse);
                 }
