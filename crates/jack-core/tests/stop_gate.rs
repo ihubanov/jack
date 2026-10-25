@@ -562,7 +562,7 @@ fn red_ci_blocked_arm(sink: &Arc<TurnSink>) -> Agent {
     Agent::new(Box::new(provider), config(gate(true)))
         .with_tools(vec![tool_definition("Bash")], Box::new(FailingToolRunner))
         .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
-        .with_memory_capture(MemoryCapture::new(Arc::clone(sink), "project.test"))
+        .with_memory_capture(MemoryCapture::new(sink.clone(), "project.test"))
 }
 
 fn passing_arm(sink: &Arc<TurnSink>) -> Agent {
@@ -589,7 +589,7 @@ fn passing_arm(sink: &Arc<TurnSink>) -> Agent {
             Box::new(StubToolRunner::returning("ok: `cargo test` exited 0")),
         )
         .with_verify_judge(Some(judge as Arc<dyn JudgeTransport>))
-        .with_memory_capture(MemoryCapture::new(Arc::clone(sink), "project.test"))
+        .with_memory_capture(MemoryCapture::new(sink.clone(), "project.test"))
 }
 
 #[tokio::test]
