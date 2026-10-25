@@ -250,7 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_a_command_and_returns_stdout() {
-        let out = Bash
+        let out = Bash::new()
             .call(json!({ "command": "printf 'hello-jack'" }), &ctx())
             .await;
         match out {
@@ -268,7 +268,7 @@ mod tests {
     #[tokio::test]
     async fn stderr_is_merged_into_stdout() {
         // Spec §3.1: both streams appear in the captured stdout; the `stderr` field is empty.
-        let out = Bash
+        let out = Bash::new()
             .call(
                 json!({ "command": "printf 'o-line\\n'; printf 'e-line\\n' 1>&2" }),
                 &ctx(),
@@ -288,7 +288,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_zero_exit_is_an_error() {
-        let out = Bash
+        let out = Bash::new()
             .call(json!({ "command": "printf out; exit 3" }), &ctx())
             .await;
         match out {
@@ -302,13 +302,13 @@ mod tests {
 
     #[tokio::test]
     async fn missing_command_is_an_error() {
-        let out = Bash.call(json!({}), &ctx()).await;
+        let out = Bash::new().call(json!({}), &ctx()).await;
         assert!(matches!(out, Outcome::Error { .. }));
     }
 
     #[tokio::test]
     async fn schema_pins_the_required_command_property() {
-        let schema = Bash.schema();
+        let schema = Bash::new().schema();
         assert_eq!(schema["required"][0], "command");
         assert_eq!(schema["additionalProperties"], false);
         let props = schema["properties"].as_object().unwrap();
@@ -332,7 +332,7 @@ mod tests {
             call_id: "cwd".into(),
             allowed_roots: Vec::new(),
         };
-        let out = Bash.call(json!({ "command": "pwd" }), &ctx).await;
+        let out = Bash::new().call(json!({ "command": "pwd" }), &ctx).await;
         match out {
             Outcome::Ok { data, .. } => {
                 let stdout = data.unwrap()["stdout"]
