@@ -65,11 +65,12 @@ const PREEXISTING: &str = "ZZPREEXISTINGZZ01234567890123456789012345678901234567
 const RESIDUE: &str = "PREEXISTINGZZ0123456789";
 /// A distinctive assistant reply so gate 7 can assert the reply text reached the grid.
 const REPLY: &str = "ASSISTANT_REPLY_ZZZ";
-/// The transcript attribution labels the renderer draws (#145). Asserted as literals: the user's
-/// turn must carry its OWN label, which the model cannot produce by quoting the prompt back.
-const USER_LABEL: &str = "  you \u{25b8} ";
-const ASSISTANT_LABEL: &str = " jack \u{25b8} ";
-/// The `● Name(args)` tool header, distinct from the ` jack ▸ ` prose gutter and drawn at column 0.
+/// The transcript attribution shapes the renderer draws (#319). Asserted as literals: the user's
+/// turn is a shell-style command prompt on its own row, and Jack's answer body hangs off the
+/// accent gutter — neither shape can be produced by the model quoting the prompt back.
+const USER_LABEL: &str = "operator@jack \u{276f} ";
+const ASSISTANT_LABEL: &str = "\u{2502} ";
+/// The `● Name(args)` tool header, distinct from Jack's `│ ` body gutter and drawn at column 0.
 const TOOL_BULLET: &str = "\u{25cf} ";
 
 const COLS: u16 = 120;
@@ -2208,7 +2209,7 @@ fn gate18_a_continued_session_renders_its_history() {
 /// pins the explicit-id path the same way.
 ///
 /// Driven under a real pty: turn 1 writes a persisted turn; turn 2 launches `--resume <id>` with the
-/// id read back from the config home, and the restored `you ▸`/`jack ▸` rows must render.
+/// id read back from the config home, and the restored prompt/gutter rows must render (#319).
 #[test]
 fn gate31_a_resumed_session_renders_its_history() {
     let _serial = pty_lock();

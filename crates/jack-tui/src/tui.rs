@@ -51,7 +51,7 @@ const USER_PROMPT: &str = "operator@jack \u{276f} ";
 /// than welding into `line1line2` (ratatui's `Line` eats `\n`, the #186 defect).
 const USER_CONT: &str = "                ";
 /// Jack's turn opens with its own header line (`[jack] HH:MM:SSZ`), replacing the old
-/// ` jack ▸ ` label (#319). The clock is pinned by the capture harness through
+/// prose label (#319). The clock is pinned by the capture harness through
 /// [`CLOCK_ENV`]; see [`header_clock`] for why the live value must not leak into a recorded grid.
 const JACK_LABEL: &str = "[jack]";
 /// The environment variable a capture harness sets to pin Jack's header clock. `--record` runs
@@ -66,10 +66,9 @@ const JACK_GUTTER: &str = "\u{2502} ";
 /// pane width at draw time, so the transcript stores a single-row line rather than a
 /// width-dependent run of glyphs.
 const EXCHANGE_RULE: &str = "\u{2500}";
->>>>>>> fcfa5d7d (feat(#319): speaker separation — command prompt, [jack] header + gutter)
 
-/// The thinking-block lead-in (`⋯`) — **T-24**. It sits in a 2-space indent, quieter than the
-/// ` jack ▸ ` prose gutter, because reasoning is context, not the answer; no frame glyph, so a
+/// The thinking-block lead-in (`⋯`) — **T-24**. It sits in a 2-space indent, quieter than
+/// Jack's answer gutter, because reasoning is context, not the answer; no frame glyph, so a
 /// drag-select copies only the text (#173). Laid out beside Jack's gutter (#319).
 const THINKING_PREFIX: &str = "  \u{22ef} ";
 
@@ -1012,7 +1011,6 @@ impl<B: Backend> TuiUi<B> {
             // A blank separator keeps the bar: the gutter runs the full height of the reply, so
             // a paragraph break is a bar with no text after it, not a hole in the mark.
             let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
->>>>>>> fcfa5d7d (feat(#319): speaker separation — command prompt, [jack] header + gutter)
             spans.extend(line.spans);
             out.push(Line::from(spans));
         }
@@ -3356,9 +3354,10 @@ mod tests {
         );
     }
 
-    /// #295 U8: the answer hangs off its ` jack ▸ ` gutter as ONE block, while tool activity keeps
-    /// the column-0 left edge (`● Name(args)` / `  ⎿  …`) — the two are no longer the same weight.
-    /// The continuation indent is spaces, so a drag-select copies the text, not a frame glyph.
+    /// #295 U8 / #319: the answer hangs off Jack's `│ ` gutter as ONE block, while tool activity
+    /// keeps the column-0 left edge (`● Name(args)` / `  ⎿  …`) — the two are not the same weight.
+    /// #319 supersedes U8's eight-space gutter with the accent bar; the separation property this
+    /// test names (answer block vs column-0 tool row) is unchanged.
     #[tokio::test]
     async fn the_answer_hangs_off_its_gutter_while_tool_rows_start_at_column_zero() {
         let ui = TuiUi::new(TestBackend::new(100, 24));
@@ -3395,12 +3394,16 @@ mod tests {
             .position(|l| l.contains("ANSWER_SECOND_BBB"))
             .unwrap_or_else(|| panic!("second answer row missing: \n{drawn}"));
         assert!(
-            rows[first].starts_with(ASSISTANT_PREFIX),
+            rows[first].starts_with(JACK_GUTTER),
             "the first answer row keeps the gutter: \n{drawn}"
         );
         assert!(
-            rows[second].starts_with(ASSISTANT_CONT),
+            rows[second].starts_with(JACK_GUTTER),
             "every following answer row hangs off the gutter: \n{drawn}"
+        );
+        assert!(
+            rows.iter().any(|l| l.starts_with(JACK_LABEL)),
+            "the answer is headed by the `[jack]` speaker row: \n{drawn}"
         );
         // Contrast: the tool row is the column-0 form the answer must NOT share.
         let tool = rows

@@ -22,8 +22,8 @@
 use crate::ToolOutcome;
 use serde_json::Value;
 
-/// The tool-call header bullet (`●`) — a one-line `● Name(args)` row at column 0, distinct from the
-/// ` you ▸ `/` jack ▸ ` prose gutter.
+/// The tool-call header bullet (`●`) — a one-line `● Name(args)` row at column 0, distinct from
+/// the transcript's prompt and answer gutters (#319).
 pub const TOOL_BULLET: &str = "\u{25cf} ";
 /// The tool-result detail lead-in (`⎿`) — result rows hang beneath the call header.
 pub const TOOL_RESULT: &str = "  \u{23bf}  ";
