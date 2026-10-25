@@ -31,8 +31,10 @@ use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition};
 use serde_json::Value;
 
 use crate::agent::{
-    Agent, NotificationChannel, ReportFold, SpawnHandle, ToolOutput, ToolRunner, SPAWNED_MARKER,
+    Agent, NotificationChannel, ReportFold, RunResult, SpawnHandle, ToolOutput, ToolRunner,
+    SPAWNED_MARKER,
 };
+use crate::stop::TurnOutcome;
 use crate::hooks::SubagentHookSeam;
 
 /// The model-facing name of the subagent-launcher tool.
@@ -1299,9 +1301,9 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             }],
             is_meta: false,
         }];
-        let run = child.run(messages).await;
+        let run = run_child_for_report(&child, &spec.description, messages).await;
         let last_message = match &run {
-            Ok(result) => final_report(&result.messages),
+            Ok(result) => final_report(result),
             Err(err) => subagent_error(err),
         };
         if let Some(hooks) = &self.hooks {
@@ -1319,7 +1321,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     // Folded, not forwarded: the lead receives a bounded summary of the child's
                     // report, never its output at original length (#180 lead-voice ruling,
                     // `ReportFold`).
-                    content: self.report_fold.fold(&final_report(&result.messages)),
+                    content: self.report_fold.fold(&final_report(&result)),
                     blocks: None,
                     transcript: None,
                     is_error: false,
@@ -1462,28 +1464,157 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
     }
 }
 
-/// The child's report: the concatenated text of its final assistant message.
-fn final_report(messages: &[Message]) -> String {
-    let text = messages
+/// #313: the one follow-up a child gets when its run ends without a text report.
+const REPORT_NUDGE: &str = "Your run ended without a final report. Reply now with your findings \
+     as plain text, with no tool calls.";
+
+/// #313: the prefix on a report salvaged from an earlier message of the child's run.
+const SALVAGED_PREFIX: &str = "[subagent ended without a final report";
+
+/// #313: run a child and make sure it hands back a report. A run that ends with no report text
+/// gets ONE follow-up request asking for it (bounded: never a loop), and only when the transcript
+/// can take a user message (the last message is an assistant message with no pending tool call).
+/// Every pass is logged under `--debug` with its outcome, rounds and final-message shape, so a
+/// child that still ends empty is never a silent failure.
+async fn run_child_for_report(
+    child: &Agent,
+    label: &str,
+    messages: Vec<Message>,
+) -> Result<RunResult, ProviderError> {
+    let first = child.run(messages).await?;
+    log_child_end(label, "first", &first);
+    if !last_assistant_text(&first.messages).is_empty()
+        || first.outcome == TurnOutcome::Aborted
+        || !can_take_nudge(&first.messages)
+    {
+        return Ok(first);
+    }
+    let mut messages = first.messages.clone();
+    messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: REPORT_NUDGE.into(),
+        }],
+        is_meta: false,
+    });
+    match child.run(messages).await {
+        Ok(second) => {
+            log_child_end(label, "nudge", &second);
+            Ok(RunResult {
+                turns: first.turns + second.turns,
+                ..second
+            })
+        }
+        Err(err) => {
+            jack_provider::debug::log(&format!(
+                "subagent-end label={label:?} pass=nudge error={err}"
+            ));
+            Ok(first)
+        }
+    }
+}
+
+/// #313: one `--debug` line per child run pass.
+fn log_child_end(label: &str, pass: &str, result: &RunResult) {
+    jack_provider::debug::log(&format!(
+        "subagent-end label={label:?} pass={pass} outcome={:?} rounds={} report_chars={} final={}",
+        result.outcome,
+        result.turns,
+        last_assistant_text(&result.messages).chars().count(),
+        final_shape(&result.messages),
+    ));
+}
+
+/// The transcript can take a plain user message: it ends on an assistant message that asked for
+/// no tool (a dangling tool call must be answered by its result, never by text).
+fn can_take_nudge(messages: &[Message]) -> bool {
+    messages.last().is_some_and(|message| {
+        message.role == Role::Assistant
+            && !message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+    })
+}
+
+/// The concatenated text blocks of one message.
+fn text_of(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The text of the child's final assistant message (empty when it wrote none).
+fn last_assistant_text(messages: &[Message]) -> String {
+    messages
         .iter()
         .rev()
         .find(|message| message.role == Role::Assistant)
-        .map(|message| {
-            message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    if text.is_empty() {
-        "subagent produced no report".into()
-    } else {
-        text
+        .map(text_of)
+        .unwrap_or_default()
+}
+
+/// The block makeup of the final assistant message, for the reason line.
+fn final_shape(messages: &[Message]) -> String {
+    let Some(last) = messages.iter().rev().find(|m| m.role == Role::Assistant) else {
+        return "no assistant message".into();
+    };
+    let text = last
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()))
+        .count();
+    let tools = last
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        .count();
+    format!("{} blocks ({text} text, {tools} tool calls)", last.content.len())
+}
+
+/// How the child's run ended, in plain English.
+fn end_reason(result: &RunResult) -> String {
+    result.outcome.failure_detail(result.turns).unwrap_or_else(|| {
+        match result.outcome {
+            TurnOutcome::Aborted => "it was aborted".into(),
+            _ => "it finished its turn without writing text".into(),
+        }
+    })
+}
+
+/// The child's report: the text of its final assistant message. #313: when that is empty, the
+/// last text it wrote earlier in the run is returned, marked as salvaged; when it wrote none at
+/// all, the report NAMES why (outcome, rounds, final-message shape), so the lead and the user
+/// can see the cause instead of a bare "no report".
+fn final_report(result: &RunResult) -> String {
+    let text = last_assistant_text(&result.messages);
+    if !text.trim().is_empty() {
+        return text;
+    }
+    let earlier = result
+        .messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == Role::Assistant)
+        .map(text_of)
+        .find(|text| !text.trim().is_empty());
+    match earlier {
+        Some(earlier) => format!(
+            "{SALVAGED_PREFIX} ({}); this is the last text it wrote]\n\n{earlier}",
+            end_reason(result)
+        ),
+        None => format!(
+            "subagent ended without a report: {} after {} rounds; its last message held {}",
+            end_reason(result),
+            result.turns,
+            final_shape(&result.messages)
+        ),
     }
 }
 
@@ -2081,9 +2212,13 @@ mod tests {
                     }],
                     is_meta: false,
                 }];
-                let run = runtime.block_on(job.child.run(messages));
+                let run = runtime.block_on(run_child_for_report(
+                    &job.child,
+                    &job.handle.description,
+                    messages,
+                ));
                 let (report, is_error) = match run {
-                    Ok(result) => (final_report(&result.messages), false),
+                    Ok(result) => (final_report(&result), false),
                     Err(err) => (format!("background subagent failed: {err}"), true),
                 };
                 // #303 S1: close the registry entry at the JOIN, on the thread that ran it.
@@ -2741,5 +2876,137 @@ mod tests {
         );
         assert!(lead.contains("you own the gate"));
         assert!(lead.contains("do not substitute"));
+    }
+}
+
+#[cfg(test)]
+mod report_313_tests {
+    //! #313: a child that ends without a text report never yields a bare "no report".
+    use super::*;
+    use crate::testing::StubProvider;
+    use jack_provider::{Event, Quirks, StopReason};
+
+    fn user(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    fn assistant(content: Vec<ContentBlock>) -> Message {
+        Message {
+            role: Role::Assistant,
+            content,
+            is_meta: false,
+        }
+    }
+
+    fn result(messages: Vec<Message>, outcome: TurnOutcome, turns: u32) -> RunResult {
+        RunResult {
+            messages,
+            outcome,
+            turns,
+            verified: false,
+        }
+    }
+
+    #[test]
+    fn a_final_text_message_is_the_report_unchanged() {
+        let run = result(
+            vec![user("task"), assistant(vec![ContentBlock::Text { text: "FINDINGS".into() }])],
+            TurnOutcome::EndTurn,
+            3,
+        );
+        assert_eq!(final_report(&run), "FINDINGS");
+    }
+
+    #[test]
+    fn an_empty_final_message_salvages_the_last_text_and_names_why() {
+        let run = result(
+            vec![
+                user("task"),
+                assistant(vec![ContentBlock::Text { text: "EARLY FINDINGS".into() }]),
+                user("more"),
+                assistant(vec![]),
+            ],
+            TurnOutcome::EndTurn,
+            5,
+        );
+        let report = final_report(&run);
+        assert!(report.contains("EARLY FINDINGS"), "{report}");
+        assert!(report.contains("ended without a final report"), "{report}");
+        assert!(report.contains("without writing text"), "{report}");
+        assert!(!report.contains("produced no report"), "{report}");
+    }
+
+    #[test]
+    fn a_run_with_no_text_at_all_names_the_outcome_rounds_and_shape() {
+        let run = result(
+            vec![
+                user("task"),
+                assistant(vec![ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                }]),
+            ],
+            TurnOutcome::MaxTurns,
+            7,
+        );
+        let report = final_report(&run);
+        assert!(report.starts_with("subagent ended without a report:"), "{report}");
+        assert!(report.contains("stopped after 7 turns"), "{report}");
+        assert!(report.contains("after 7 rounds"), "{report}");
+        assert!(report.contains("1 tool calls"), "{report}");
+    }
+
+    #[test]
+    fn a_dangling_tool_call_is_never_answered_with_the_nudge() {
+        let pending = vec![
+            user("task"),
+            assistant(vec![ContentBlock::ToolUse {
+                id: "t1".into(),
+                name: "Read".into(),
+                input: serde_json::json!({}),
+            }]),
+        ];
+        assert!(!can_take_nudge(&pending));
+        assert!(can_take_nudge(&[user("task"), assistant(vec![])]));
+        assert!(!can_take_nudge(&[user("task")]));
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ends_empty_is_asked_once_and_its_late_report_is_returned() {
+        let factory = |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(vec![Event::MessageStop {
+                            stop_reason: StopReason::EndTurn,
+                        }])
+                        .with_script(vec![
+                            Event::TextDelta {
+                                text: "LATE REPORT".into(),
+                            },
+                            Event::MessageStop {
+                                stop_reason: StopReason::EndTurn,
+                            },
+                        ]),
+                ),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = SubagentRunner::new(factory);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "probe",
+            "prompt": "map the crate",
+            "subagent_type": "Explore",
+        }))
+        .unwrap();
+        let out = runner.spawn(spec).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("LATE REPORT"), "{}", out.content);
+        assert!(!out.content.contains("produced no report"), "{}", out.content);
     }
 }
