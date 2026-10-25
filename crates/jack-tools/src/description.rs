@@ -18,6 +18,7 @@
 //! | `Read` | the PDF page cap | [`PDF_MAX_PAGES`](crate::read) — the same cap the schema states |
 //! | `Read` | the image bullet | the vision bridge flag ([`jack_bridge::vision_bridge_off`]) |
 //! | `Edit` | the line-prefix guidance | [`LINE_PREFIX`](crate::read) — whether `Read` numbers its output |
+//! | `WebSearch` | the "current month" line | the session clock's UTC month, read once at build |
 //!
 //! The static scaffold lives in `descriptions/{Bash,Read,Edit}.txt` with `{{slot}}` markers; the
 //! two large conditional blocks live in `descriptions/parts/` so this module and the Python gate
@@ -87,6 +88,12 @@ pub struct DescriptionEnv {
     pub pdf_pages: usize,
     /// Whether `Read` prefixes its output with `cat -n` line numbers.
     pub line_prefix: bool,
+    /// The month the session was built in, as `Month YYYY` (`October 2026`).
+    ///
+    /// WebSearch's captured guidance tells the model which year "recent" means; that fact comes
+    /// from the running session's clock, not from the capture, so it is rendered here once and
+    /// kept for the session like the other environment facts (#316 × #304).
+    pub month_year: String,
 }
 
 impl DescriptionEnv {
@@ -104,6 +111,7 @@ impl DescriptionEnv {
             read_lines: crate::read::DEFAULT_LIMIT,
             pdf_pages: crate::read::PDF_MAX_PAGES,
             line_prefix: crate::read::LINE_PREFIX,
+            month_year: "October 2026".to_string(),
         }
     }
 
@@ -128,6 +136,7 @@ impl DescriptionEnv {
             read_lines: crate::read::DEFAULT_LIMIT,
             pdf_pages: crate::read::PDF_MAX_PAGES,
             line_prefix: crate::read::LINE_PREFIX,
+            month_year: month_year_now(),
         }
     }
 }
@@ -142,6 +151,8 @@ pub(crate) const BASH_GIT: &str = include_str!("descriptions/parts/Bash.git.txt"
 pub(crate) const READ_TEMPLATE: &str = include_str!("descriptions/Read.txt");
 /// The static `Edit` scaffold, with `{{slot}}` markers.
 pub(crate) const EDIT_TEMPLATE: &str = include_str!("descriptions/Edit.txt");
+/// The static `WebSearch` scaffold, with the `{{current_month_year}}` slot (#316).
+pub(crate) const WEBSEARCH_TEMPLATE: &str = include_str!("descriptions/WebSearch.txt");
 
 /// The command list in the captured dedicated-tools block (rebuilt when a tool is absent).
 const CAPTURED_COMMAND_LIST: &str =
@@ -208,6 +219,54 @@ pub fn edit(env: &DescriptionEnv) -> String {
             RAW_LINE_GUIDANCE
         },
     )
+}
+
+/// The `WebSearch` description for `env` — the "current month" line follows the session clock.
+#[must_use]
+pub fn websearch(env: &DescriptionEnv) -> String {
+    WEBSEARCH_TEMPLATE.replace("{{current_month_year}}", &env.month_year)
+}
+
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// The current UTC month as `Month YYYY` — the value WebSearch's guidance states.
+///
+/// No date crate: the workspace keeps its dependency floor at 1.87, and this needs only the
+/// civil-date arithmetic below (which the unit test pins against known epoch days).
+fn month_year_now() -> String {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    let (year, month, _day) = civil_from_days(days);
+    format!("{} {year}", MONTH_NAMES[(month - 1) as usize])
+}
+
+/// Days since the Unix epoch → `(year, month, day)` (Howard Hinnant's civil-from-days).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32; // [1, 12]
+    (if month <= 2 { y + 1 } else { y }, month, day)
 }
 
 /// The name of the profile shell as the guidance states it.
@@ -289,9 +348,33 @@ mod tests {
 
     #[test]
     fn the_captured_environment_leaves_no_unexpanded_slot() {
-        for text in [bash(&env()), read(&env()), edit(&env())] {
+        for text in [bash(&env()), read(&env()), edit(&env()), websearch(&env())] {
             assert!(!text.contains("{{"), "a slot survived: {text}");
         }
+    }
+
+    #[test]
+    fn the_websearch_month_is_the_sessions_clock_not_a_frozen_string() {
+        let october = websearch(&DescriptionEnv {
+            month_year: "October 2026".to_string(),
+            ..env()
+        });
+        assert!(october.contains("The current month is October 2026."));
+        let february = websearch(&DescriptionEnv {
+            month_year: "February 2027".to_string(),
+            ..env()
+        });
+        assert!(february.contains("The current month is February 2027."));
+        assert!(!february.contains("October 2026"));
+    }
+
+    #[test]
+    fn civil_from_days_pins_known_epoch_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_days(20_751), (2026, 10, 25));
+        assert_eq!(civil_from_days(20_758), (2026, 11, 1));
+        assert_eq!(civil_from_days(20_850), (2027, 2, 1));
     }
 
     /// The declared voice substitutions (#304 × #242) — the **same declaration** the Python gate
@@ -376,6 +459,7 @@ mod tests {
             "Read",
             "TodoWrite",
             "WebFetch",
+            "WebSearch",
             "Write",
         ];
         #[cfg(feature = "grep-tool")]
