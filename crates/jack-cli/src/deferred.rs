@@ -653,9 +653,12 @@ mod tests {
             "exactly one definition joins the prompt"
         );
         let loaded_bytes = bytes(&second_defs);
+        // A JSON array of `n` elements is `[` + the elements joined by commas + `]`: adding one
+        // element adds its bytes AND one comma. The brackets are unchanged, so the delta is
+        // `webfetch_bytes + 1`, never `webfetch_bytes - 1`.
         assert_eq!(
             loaded_bytes,
-            eager_bytes + webfetch_bytes - 1,
+            eager_bytes + webfetch_bytes + 1,
             "the prompt is byte-exactly the eager core plus the loaded tool"
         );
         witness(&format!(

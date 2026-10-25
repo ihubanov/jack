@@ -25,8 +25,10 @@ builds the REAL default surface (`default_set_with_history` + `advertised_tool_d
 #304 captured descriptions are in play), arms the selector, and measures the serialized tool array
 for two turns. Before any load, every advertised name is in `EAGER_CORE` and the full catalogue is
 strictly larger (the pooled description is kept out); after a load, exactly one definition joins and
-the byte count equals `eager_bytes + webfetch_bytes - 1` — the one-comma, two-bracket arithmetic of
-a single array element, so the identity is measured, not asserted by name only.
+the byte count equals `eager_bytes + webfetch_bytes + 1` — the element's own bytes plus the ONE
+comma that joins it to the array (the enclosing brackets are unchanged, so they cancel) — measured
+arithmetic, not an assertion by name only. The first draft asserted `- 1`; the hand arithmetic is
+`W + 1`, and the test now pins that.
 
 **D2 — the load-then-call path IS reachable through a real turn.** `a_real_turn_loads_the_stub_and_the_next_turn_calls_it`
 drives `Agent::run_with` with a scripted `StubProvider` and a runner that dispatches through the
