@@ -207,21 +207,24 @@ impl Relevance for TokenOverlap {
             .collect();
 
         // A needle carried by almost every name is integration-prefix noise, not evidence of
-        // relevance, so it earns no whole-query boost either.
+        // relevance, so it earns no whole-query boost either. One tool cannot "share" a token
+        // with the pool, so a singleton catalogue never counts as noise.
         let name_hits = pool
             .iter()
             .filter(|t| t.name.to_lowercase().contains(&needle))
             .count();
-        let name_boost = name_hits * 5 <= pool.len() * 4;
+        let name_boost = name_hits < 2 || name_hits * 5 <= pool.len() * 4;
 
         let mut scored: Vec<(usize, u32)> = Vec::new();
         for (idx, bag) in bags.iter().enumerate() {
             let mut score = 0u32;
             for tok in &query_tokens {
                 if bag.contains(tok) {
-                    // Skip tokens that every tool carries: they rank nothing.
+                    // Skip tokens that every tool carries: they rank nothing. A token carried
+                    // by a single tool is that tool's own evidence, not shared noise — without
+                    // this floor a one-tool catalogue ranks nothing and is unreachable.
                     let hits = bags.iter().filter(|b| b.contains(tok)).count();
-                    if hits * 5 > pool.len() * 4 {
+                    if hits >= 2 && hits * 5 > pool.len() * 4 {
                         continue;
                     }
                     score += 3;
@@ -938,6 +941,11 @@ impl Inner {
 
     fn evict_idle(&mut self) {
         let keep_after = self.policy.idle_turns;
+        // §7: `0` means "keep for the session", not "evict on the first idle check" — without
+        // this guard the `>= keep_after` filter matches every loaded tool immediately.
+        if keep_after == 0 {
+            return;
+        }
         let evict: Vec<String> = self
             .pool
             .iter()
@@ -1265,6 +1273,26 @@ mod tests {
     }
 
     #[test]
+    fn zero_idle_turns_keeps_loaded_tools_for_the_session() {
+        let policy = DeferredPolicy {
+            idle_turns: 0,
+            ..Default::default()
+        };
+        let st = DeferredState::new(policy, Arc::new(TokenOverlap), pool());
+        st.mark_used("pdf_merge");
+        // Many idle turns: with `0` the tool must survive every eviction sweep.
+        for turn in 2..=8 {
+            st.end_turn();
+            let _ = st.begin_request(turn, "completely unrelated weather words");
+        }
+        let sel = st.begin_request(9, "completely unrelated weather words");
+        assert!(
+            sel.is_loaded("pdf_merge"),
+            "idle_turns=0 means keep for the session (§7)"
+        );
+    }
+
+    #[test]
     fn direct_call_loads_the_named_tool_and_returns_a_hint() {
         let st = state(pool());
         let hint = st.direct_call_hint("csv_query").expect("pooled tool");
@@ -1395,6 +1423,46 @@ mod tests {
             !sel.is_loaded("pdf_merge"),
             "forget resets the loaded set: {:?}",
             sel.loaded
+        );
+    }
+
+    #[test]
+    fn token_overlap_ranks_a_one_tool_pool_by_its_own_tokens() {
+        // A catalogue with a single deferred tool must still be reachable: 1/1 is not "shared".
+        let solo = vec![stub("pdf_merge", "Merge PDF files into one document.", &[])];
+        let ranked = TokenOverlap.rank("merge pdf files", &solo).unwrap();
+        assert_eq!(
+            ranked.first().map(|(idx, _)| *idx),
+            Some(0),
+            "the only pooled tool matches its own description: {ranked:?}"
+        );
+        let by_name = TokenOverlap.rank("pdf_merge", &solo).unwrap();
+        assert_eq!(by_name.first().map(|(idx, _)| *idx), Some(0));
+    }
+
+    #[test]
+    fn token_overlap_noise_floor_flips_at_two_carriers() {
+        // Pool of exactly two: a token carried by ONE tool is evidence for that tool; a token
+        // carried by BOTH is noise and ranks neither. This pins the `>= 2` boundary — relaxing
+        // it to `>= 1` silently breaks ranking in a real catalogue.
+        let pool = vec![
+            stub("pdf_merge", "Merge PDF files into one document.", &[]),
+            stub("pdf_split", "Split one document into pages.", &[]),
+        ];
+        let solo = TokenOverlap.rank("merge", &pool).unwrap();
+        // Exactly one pair, with its score: +3 for the `merge` token (carried by one of two,
+        // so not shared noise) and +100 for the name boost, which fires only because
+        // `pdf_merge` actually carries the needle. `pdf_split` scores nothing — pinning both
+        // halves of the score is what shows the boost cannot leak to a tool without the name.
+        assert_eq!(
+            solo,
+            vec![(0, 103)],
+            "a token carried by one of two tools still ranks that tool: {solo:?}"
+        );
+        let shared = TokenOverlap.rank("document", &pool).unwrap();
+        assert!(
+            shared.is_empty(),
+            "a token carried by both tools is noise and ranks neither: {shared:?}"
         );
     }
 
