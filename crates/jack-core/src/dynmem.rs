@@ -185,9 +185,9 @@ fn carried_links(chunk: &Chunk, returned: &HashSet<String>) -> Vec<Link> {
 /// 15730 item 2). A row is written on the newer chunk only, so without this pass the older member
 /// of a recalled pair renders nothing; deriving the reverse side keeps the store one-directional
 /// (no already-written chunk is rewritten) while both members get their badge.
-fn incoming_links(hits: &[Chunk], returned: &HashSet<String>) -> HashMap<String, Vec<Link>> {
+fn incoming_links(hits: &[&Chunk], returned: &HashSet<String>) -> HashMap<String, Vec<Link>> {
     let mut inbound: HashMap<String, Vec<Link>> = HashMap::new();
-    for chunk in hits {
+    for &chunk in hits {
         for edge in stored_edges(chunk) {
             if edge.to == chunk.id || !returned.contains(&edge.to) {
                 continue;
