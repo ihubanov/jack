@@ -1139,14 +1139,15 @@ impl<B: Backend> TuiUi<B> {
     /// only maps the dispatcher's [`Tone`] onto the renderer's palette. The dispatch itself is pure
     /// and unit-tested, so the headless sink runs the same code.
     fn push_tool_rows(&self, tool: Option<&str>, outcome: &crate::ToolOutcome) {
+        let theme = self.theme.lock().unwrap().clone();
         for row in tool_render::result_rows(tool, outcome) {
             let style = match row.tone {
-                Tone::Plain => Style::default(),
-                Tone::Dim => Style::default().fg(Color::DarkGray),
-                Tone::Success => Style::default().fg(Color::Green),
-                Tone::Warning => Style::default().fg(Color::Yellow),
-                Tone::Error => Style::default().fg(Color::Red),
-                Tone::Accent => Style::default().fg(Color::Cyan),
+                Tone::Plain => Style::default().fg(theme.resolve(Token::StatusText)),
+                Tone::Dim => Style::default().fg(theme.resolve(Token::DimDetail)),
+                Tone::Success => Style::default().fg(theme.resolve(Token::Success)),
+                Tone::Warning => Style::default().fg(theme.resolve(Token::Warning)),
+                Tone::Error => Style::default().fg(theme.resolve(Token::Error)),
+                Tone::Accent => Style::default().fg(theme.resolve(Token::SpeakerJack)),
             };
             // #295/U6: the dispatcher hands one logical row; the renderer folds it. Each physical
             // row is a real transcript line, so the pane's ratatui-measured heights stay
@@ -1242,7 +1243,10 @@ impl<B: Backend> TuiUi<B> {
             // The header (#190), dimmed chrome. Empty → a blank row (harmless).
             let header = self.header.lock().unwrap().clone();
             f.render_widget(
-                Paragraph::new(Span::styled(header, Style::default().fg(Color::DarkGray))),
+                Paragraph::new(Span::styled(
+                    header,
+                    Style::default().fg(theme.resolve(Token::Hint)),
+                )),
                 chunks[0],
             );
             // The transcript is **frameless** (#173 "never a box", extended by #295/U5). #173 banned
@@ -1295,7 +1299,7 @@ impl<B: Backend> TuiUi<B> {
             // signals it by changing colour. The chevron GLYPH stays `❯` — the M5 liveness needle
             // and the #132 prompt assertions read it — so the mode is carried by colour alone;
             // there are no side borders to recolour (#173: selectable content is never boxed).
-            let prompt_color = composer_prompt_color(&composer);
+            let prompt_color = composer_prompt_color(&composer, &theme);
             let mut c_spans: Vec<Line> = Vec::with_capacity(c_lines.len());
             for (i, l) in c_lines.iter().enumerate() {
                 let lead = if i == 0 {
@@ -1350,9 +1354,11 @@ impl<B: Backend> TuiUi<B> {
                     .enumerate()
                     .map(|(i, m)| {
                         let style = if i == sel {
-                            Style::default().fg(Color::Black).bg(Color::Cyan)
+                            Style::default()
+                                .fg(theme.resolve(Token::SpeakerJack))
+                                .add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default().fg(Color::Cyan)
+                            Style::default().fg(theme.resolve(Token::SpeakerUser))
                         };
                         Line::from(Span::styled(format!("  {m}"), style))
                     })
@@ -1495,11 +1501,11 @@ fn row_spans(row: &Row, theme: &Theme) -> Vec<Span<'static>> {
 /// `Green` (the ordinary prompt) otherwise. The test is the same one the key reader uses to route
 /// the submission (`text.trim_start().strip_prefix('!')`), so the colour can never advertise a
 /// mode the dispatcher did not take: leading whitespace is ignored on both sides.
-fn composer_prompt_color(composer: &str) -> Color {
+fn composer_prompt_color(composer: &str, theme: &Theme) -> Color {
     if composer.trim_start().starts_with('!') {
-        Color::Yellow
+        theme.resolve(Token::Warning)
     } else {
-        Color::Green
+        theme.resolve(Token::Success)
     }
 }
 
@@ -1749,7 +1755,7 @@ fn render_markdown_cached(
         // cached unit is the line.
         let line = lines[i];
         let key = format!("line\u{1f}{line}");
-        let block = cache.get_or_render(key, || vec![render_markdown_line(line)]);
+        let block = cache.get_or_render(key, || vec![render_markdown_line(line, theme)]);
         out.extend(block);
         i += 1;
     }
@@ -1759,7 +1765,7 @@ fn render_markdown_cached(
 /// Render one non-fence, non-table Markdown line: heading, blank, bullet, numbered item, block
 /// quote, or prose. Deterministic from the line's own text, which is what lets **T-29** cache it
 /// by that text alone.
-fn render_markdown_line(line: &str) -> Line<'static> {
+fn render_markdown_line(line: &str, theme: &Theme) -> Line<'static> {
     if let Some(heading) = heading_text(line) {
         // §6.1: a heading is bold **and** underlined (both emphasis modifiers).
         Line::from(Span::styled(
@@ -1770,23 +1776,26 @@ fn render_markdown_line(line: &str) -> Line<'static> {
         Line::from("")
     } else if let Some(item) = list_item(line) {
         let mut spans = vec![Span::raw("\u{2022} ")];
-        spans.extend(inline_spans(item));
+        spans.extend(inline_spans(item, theme));
         Line::from(spans)
     } else if let Some((num, item)) = numbered_item(line) {
         // An ordered-list item keeps its own number (#189) — `1. first` — so the reader can
         // tell it apart from a bullet list. The number is drawn in place of the bullet glyph.
         let mut spans = vec![Span::raw(format!("{num}. "))];
-        spans.extend(inline_spans(item));
+        spans.extend(inline_spans(item, theme));
         Line::from(spans)
     } else if let Some(quote) = blockquote_text(line) {
         // A block quote (#189): a `│` lead-in per spec §6.1, dimmed. The `│` is Jack's own
         // choice of glyph; it is not a frame cell (it is content, one per row, not a border).
-        let marker = Span::styled("\u{2502} ", Style::default().fg(Color::DarkGray));
+        let marker = Span::styled(
+            "\u{2502} ",
+            Style::default().fg(theme.resolve(Token::DimDetail)),
+        );
         let mut spans = vec![marker];
-        spans.extend(inline_spans(quote));
+        spans.extend(inline_spans(quote, theme));
         Line::from(spans)
     } else {
-        Line::from(inline_spans(line))
+        Line::from(inline_spans(line, theme))
     }
 }
 
@@ -1891,7 +1900,10 @@ fn fence_language(line: &str) -> String {
 fn code_line(lang: &str, line: &str, theme: &Theme) -> Line<'static> {
     if lang.is_empty() {
         let body = format!("{CODE_INDENT}{line}");
-        return Line::from(Span::styled(body, Style::default().fg(Color::Yellow)));
+        return Line::from(Span::styled(
+            body,
+            Style::default().fg(theme.resolve(Token::StatusText)),
+        ));
     }
     let mut spans: Vec<Span<'static>> = vec![Span::raw(CODE_INDENT.to_string())];
     for (kind, text) in crate::highlight::tokens(lang, line) {
@@ -1901,7 +1913,7 @@ fn code_line(lang: &str, line: &str, theme: &Theme) -> Line<'static> {
             Kind::Keyword => Style::default().fg(theme.resolve(Token::CodeKeyword)),
             Kind::Number => Style::default().fg(theme.resolve(Token::CodeNumber)),
             // Ordinary code keeps the one plain colour the fence body used before T-30.
-            Kind::Default => Style::default().fg(Color::Yellow),
+            Kind::Default => Style::default().fg(theme.resolve(Token::StatusText)),
         };
         spans.push(Span::styled(text.to_string(), style));
     }
@@ -2008,7 +2020,7 @@ fn table_rule(widths: &[usize], left: char, mid: char, right: char) -> String {
 
 /// Split `text` into styled spans, recognising `**bold**` and `` `code` `` (no nesting). An
 /// unterminated marker is emitted literally rather than swallowing the rest of the line.
-fn inline_spans(text: &str) -> Vec<Span<'static>> {
+fn inline_spans(text: &str, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut rest = text;
     loop {
@@ -2041,7 +2053,7 @@ fn inline_spans(text: &str) -> Vec<Span<'static>> {
                 let code = &rest[idx + 1..idx + 1 + end];
                 spans.push(Span::styled(
                     code.to_string(),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.resolve(Token::CodeKeyword)),
                 ));
                 rest = &rest[idx + 1 + end + 1..];
             } else {
@@ -2059,7 +2071,7 @@ fn inline_spans(text: &str) -> Vec<Span<'static>> {
             if url != label {
                 spans.push(Span::styled(
                     format!(" ({url})"),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme.resolve(Token::Hint)),
                 ));
             }
             rest = &rest[idx + consumed..];
@@ -2426,7 +2438,7 @@ mod tests {
     /// link whose label equals its URL, are handled without a spurious parenthetical.
     #[test]
     fn markdown_links_render_their_label_and_url() {
-        let spans = inline_spans("see [the docs](https://x.example/y) now");
+        let spans = inline_spans("see [the docs](https://x.example/y) now", &Theme::dark());
         let texts: Vec<String> = spans.iter().map(|s| s.content.to_string()).collect();
         assert_eq!(
             texts,
@@ -2435,14 +2447,14 @@ mod tests {
         assert_eq!(spans[1].style.add_modifier, Modifier::UNDERLINED);
 
         // label == url → the parenthetical would be a duplicate; it is omitted.
-        let same = inline_spans("[https://x.example](https://x.example)");
+        let same = inline_spans("[https://x.example](https://x.example)", &Theme::dark());
         assert_eq!(same.len(), 1);
         assert_eq!(same[0].content.to_string(), "https://x.example");
         assert_eq!(same[0].style.add_modifier, Modifier::UNDERLINED);
 
         // A bare `[` is not a link — the text is preserved. (It may be split across spans at the
         // `[`, but the concatenation is what renders, and it is unchanged.)
-        let bare = inline_spans("array[0] = 1");
+        let bare = inline_spans("array[0] = 1", &Theme::dark());
         let joined: String = bare.iter().map(|s| s.content.to_string()).collect();
         assert_eq!(joined, "array[0] = 1");
     }
@@ -3881,25 +3893,25 @@ mod tests {
 
         assert_eq!(
             prompt_fg(&ui),
-            Color::Green,
+            Theme::dark().resolve(Token::Success),
             "an empty composer is the ordinary prompt"
         );
         ui.set_composer("!echo hi");
         assert_eq!(
             prompt_fg(&ui),
-            Color::Yellow,
+            Theme::dark().resolve(Token::Warning),
             "a `!` line signals shell mode"
         );
         ui.set_composer("  !ls");
         assert_eq!(
             prompt_fg(&ui),
-            Color::Yellow,
+            Theme::dark().resolve(Token::Warning),
             "leading whitespace still selects shell mode (the dispatcher trims too)"
         );
         ui.set_composer("say !hi");
         assert_eq!(
             prompt_fg(&ui),
-            Color::Green,
+            Theme::dark().resolve(Token::Success),
             "a `!` later in the line is ordinary text, not a mode switch"
         );
     }

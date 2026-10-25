@@ -545,7 +545,11 @@ pub async fn run_interactive(
                     .unwrap_or(false);
                 (name, dirty)
             });
-        ui.set_header(jack_tui::header_line(
+        // #319: the palette follows the terminal. `NO_COLOR` disables hue entirely, `JACK_THEME`
+    // overrides, and a light `COLORFGBG` background picks the light table — the renderer itself
+    // never reads the environment, so tests stay deterministic.
+    ui.set_theme(jack_tui::Theme::from_env());
+    ui.set_header(jack_tui::header_line(
             &model,
             &cwd_disp,
             branch.as_ref().map(|(b, d)| (b.as_str(), *d)),
