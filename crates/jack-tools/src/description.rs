@@ -294,6 +294,99 @@ mod tests {
         }
     }
 
+    /// The declared voice substitutions (#304 × #242) — a **mirror** of `SUBSTITUTIONS` in
+    /// `ops/tool-descriptions-gate.py`.
+    ///
+    /// The two copies exist because the Rust test drives the `ToolSet` while the Python gate
+    /// drives the publish export; if the declaration changes in one place and not the other this
+    /// test reds until they are re-synced, which is the wanted failure (a silent divergence would
+    /// turn the drift check into a licence).
+    const VOICE_SUBSTITUTIONS: [(&str, &str); 4] = [
+        (
+            "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+            "🤖 Generated with Jack",
+        ),
+        (
+            "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
+            "Co-Authored-By: <name> <version> <email>",
+        ),
+        (
+            "Local Claude session's socket",
+            "Local Jack session's socket",
+        ),
+        ("Claude Code", "Jack"),
+    ];
+
+    fn apply_voice_substitutions(text: &str) -> String {
+        let mut out = text.to_string();
+        for (observed, shipped) in VOICE_SUBSTITUTIONS {
+            out = out.replace(observed, shipped);
+        }
+        out
+    }
+
+    /// Every tool the default set **advertises** must serve the captured description (#304).
+    ///
+    /// The per-tool byte pins beside each tool cannot tell a paraphrase from the capture, and a
+    /// pin only covers a tool that has one. This test iterates the advertised set itself, so a
+    /// tool cannot escape the fixture comparison by being registered with an inline copy or by
+    /// losing its description file: every advertised name must have a capture entry, and its
+    /// `description()` must equal that entry after the declared voice substitutions.
+    #[test]
+    fn every_advertised_tool_description_matches_the_capture() {
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/fixtures/tools/tools.json"
+        ))
+        .expect("the tool capture is present");
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&raw).expect("the tool capture parses");
+        let observed: std::collections::BTreeMap<String, String> = entries
+            .iter()
+            .filter_map(|entry| {
+                Some((
+                    entry["name"].as_str()?.to_string(),
+                    entry["description"].as_str()?.to_string(),
+                ))
+            })
+            .collect();
+
+        let set = crate::default_set_with_history_in(None, &env());
+
+        // The pin makes the loop non-vacuous and makes a registration change deliberate.
+        let advertised: Vec<&str> = set.names().collect();
+        let mut expected_names = vec![
+            "Bash",
+            "Edit",
+            "ExitPlanMode",
+            "Glob",
+            "Read",
+            "TodoWrite",
+            "WebFetch",
+            "Write",
+        ];
+        #[cfg(feature = "grep-tool")]
+        expected_names.push("Grep");
+        expected_names.sort_unstable();
+        assert_eq!(
+            advertised, expected_names,
+            "the advertised tool set drifted; a new tool needs a captured description in the \
+             fixture, and a removed one must be removed here too"
+        );
+
+        for name in advertised {
+            let capture = observed.get(name).unwrap_or_else(|| {
+                panic!("`{name}` is advertised but the capture has no description for it")
+            });
+            let tool = set.get(name).expect("a name from this set resolves");
+            assert_eq!(
+                tool.description(),
+                apply_voice_substitutions(capture),
+                "`{name}` drifted from the captured description"
+            );
+        }
+    }
+
     #[test]
     fn the_dedicated_block_carries_every_captured_row() {
         let block = dedicated_tools_block(&Dedicated::all());

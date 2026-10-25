@@ -189,6 +189,10 @@ def check(fixture_path: Path, desc_dir: Path) -> list[str]:
     # implements a subset — a captured tool with no `jack` counterpart is expected,
     # not a failure. What IS a failure is a description file nothing embeds: it would
     # pass this gate while no model ever reads it.
+    # The reverse direction — a tool the crate ADVERTISES with no captured source (an
+    # inline copy, or a vanished file) — is pinned on the Rust side, where the registry
+    # is reachable: `description::tests::every_advertised_tool_description_matches_the_capture`
+    # (crates/jack-tools/src/description.rs).
     embedded = embedded_descriptions(desc_dir.parent)
     for path in shipped_files:
         if path.name not in embedded:
