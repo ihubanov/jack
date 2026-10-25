@@ -338,3 +338,80 @@ async fn a_reordered_cue_fires_its_own_mid_turn_recall() {
     );
     eprintln!("WITNESS #201 cue-key reordered-cues=2 recall-queries={newfile_queries}");
 }
+
+/// #201 P3 (note 16164 finding 2, converse direction): the key **normalises** whitespace, so a cue
+/// that only reshapes its layout — one extra space, a line break — is the same subject and must
+/// NOT fire a second recall. A layout edit that minted a new key would be a thrash in an
+/// alternating loop: every re-wrap would re-query the store, the opposite failure from the reorder
+/// bug above.
+///
+/// The third cue keeps the arm honest: it differs from `LAYOUT` only in where one space falls, and
+/// must fire its own recall. Without that half, a key that stripped whitespace outright (joining
+/// `the archive` into `thearchive`) would pass the collapse assertion while silently skipping real
+/// changes — the same class of silent skip this note fixed.
+#[tokio::test]
+async fn a_whitespace_only_cue_edit_does_not_fire_a_second_recall() {
+    const BASE: &str = "the archive gate rejects the bundle NEWFILE";
+    const LAYOUT: &str = "the  archive gate\nrejects the bundle NEWFILE";
+    const WORD_SPLIT: &str = "thearchive gate rejects the bundle NEWFILE";
+
+    // Non-vacuous: the raw strings differ, so the collapse below is a claim about the key rather
+    // than a comparison of two identical cues. And the word-split pair is identical only with
+    // whitespace stripped, so it reds a key that ignores whitespace entirely.
+    assert_ne!(BASE, LAYOUT);
+    assert_eq!(
+        BASE.split_whitespace().collect::<Vec<_>>(),
+        LAYOUT.split_whitespace().collect::<Vec<_>>(),
+        "LAYOUT must be a whitespace-only reshape of BASE"
+    );
+    assert_ne!(LAYOUT, WORD_SPLIT);
+    assert_eq!(
+        LAYOUT.split_whitespace().collect::<String>(),
+        WORD_SPLIT.split_whitespace().collect::<String>(),
+        "WORD_SPLIT must differ from LAYOUT only in where the whitespace falls"
+    );
+
+    let mut stub = StubProvider::new(Quirks::VANILLA);
+    stub = stub.with_script(tool_turn("c0"));
+    stub = stub.with_script(tool_turn("c1"));
+    stub = stub.with_script(tool_turn("c2"));
+    let provider = SharedStub::new(stub.with_script(text_turn("done")));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            model: "stub-model".into(),
+            max_turns: Some(8),
+            session_id: Some("sess-201-cue-whitespace".into()),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![read_file_tool()],
+        Box::new(PerCallRunner {
+            outputs: vec![BASE.to_string(), LAYOUT.to_string(), WORD_SPLIT.to_string()],
+            next: Mutex::new(0),
+        }),
+    )
+    .with_dynmem(Box::new(CountingRecall {
+        queries: queries.clone(),
+    }));
+
+    let result = agent.run(vec![user(REQUEST)]).await.unwrap();
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let queries = queries.lock().unwrap();
+    let newfile: Vec<&String> = queries.iter().filter(|q| q.contains("NEWFILE")).collect();
+    assert_eq!(
+        newfile.len(),
+        2,
+        "the layout-only edit must collapse to one recall and the word-split cue must still fire \
+         its own: queries={queries:?}"
+    );
+    assert_eq!(newfile[0], BASE, "queries={queries:?}");
+    assert_eq!(newfile[1], WORD_SPLIT, "queries={queries:?}");
+    eprintln!(
+        "WITNESS #201 cue-key whitespace-collapse=1 word-split-fires=1 newfile-queries={}",
+        newfile.len()
+    );
+}
