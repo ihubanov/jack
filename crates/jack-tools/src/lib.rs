@@ -49,7 +49,7 @@ pub type ToolName = String;
 /// Deliberately small: a tool needs to know *where* it may act (the workspace root and the
 /// current directory) and *which* call it is serving. Anything that is policy — what the
 /// tool is allowed to touch — is decided before the call, not passed in here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ToolContext {
     /// Absolute path to the workspace root. Filesystem tools confine themselves here.
     pub workspace_root: PathBuf,
@@ -68,6 +68,32 @@ pub struct ToolContext {
     /// result. `Send + Sync` because a tool may drain its child's pipes on worker threads.
     pub output: Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>,
 }
+
+impl std::fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The output sink is a closure with no useful rendering; show whether one is wired.
+        f.debug_struct("ToolContext")
+            .field("workspace_root", &self.workspace_root)
+            .field("cwd", &self.cwd)
+            .field("call_id", &self.call_id)
+            .field("allowed_roots", &self.allowed_roots)
+            .field("output", &self.output.as_ref().map(|_| "<sink>"))
+            .finish()
+    }
+}
+
+impl PartialEq for ToolContext {
+    /// Equality compares the call's *scope*, not the display sink: two contexts for the same call
+    /// in the same place are equal whether or not a card is drawing.
+    fn eq(&self, other: &Self) -> bool {
+        self.workspace_root == other.workspace_root
+            && self.cwd == other.cwd
+            && self.call_id == other.call_id
+            && self.allowed_roots == other.allowed_roots
+    }
+}
+
+impl Eq for ToolContext {}
 
 impl ToolContext {
     /// The roots this session may READ from: the workspace root plus every `--add-dir` root.
