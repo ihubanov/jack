@@ -3,8 +3,8 @@
 # The DECLARED side of the ledger. It DERIVES from the surface-scope split (docs/surface-scope.md), but
 # its COUNTS are re-measured from the rows below, never asserted — a header that names a count is a
 # CLAIM, and this one had gone stale more than once. Re-count with
-# `grep -cE '^(flag|command|subcommand|subsubcommand)\|'`. Current: 1 flag · 1 command ·
-# 4 subcommand · 4 subsubcommand = 10 declared. Rows LEAVE this file as items land (#164/#165 landed
+# `grep -cE '^(flag|command|subcommand|subsubcommand)\|'`. Current: 14 flag (1 core-planned +
+# 13 hidden, #312) · 1 command · 4 subcommand · 4 subsubcommand = 23 declared. Rows LEAVE this file as items land (#164/#165 landed
 # the tools + debug flags on main; #155 buckets A+D landed ten flags and four commands; #169 landed
 # `agents` + `--agent`/`--agents`; #170 landed the `mcp` command and 7 of its 8 subcommands; !489 landed
 # the 7 `mcp/*` level-3 twins that outlived that landing; #172 landed the `plugin` command, its 8
@@ -28,6 +28,10 @@
 #           sub-subcommand (e.g. plugin/marketplace/add)
 #   status  core-planned  -> requires an issue ref in the fourth field
 #           non-goal      -> requires a one-line reason in the fourth field
+#           hidden        -> a FLAG the binary accepts but deliberately keeps out of --help
+#                            (#312); requires a one-line reason; demonstrated by execution —
+#                            the gate probes the flag and REDs if it stopped parsing, and also
+#                            REDs if the flag is back in --help (the declaration then lies)
 #
 # CORE 25 — must exist (docs/surface-scope.md; CORE items). Tracked under #155.
 # #165 landed `--debug` / `--debug-file`; #166 landed `--include-hook-events` /
@@ -41,6 +45,26 @@ flag|--tools|core-planned|#155
 # deleted here (a declaration that outlives implementation goes STALE and REDs the gate). The reason
 # each is safe to ignore now lives on its flag in crates/jack-cli/src/main.rs:
 #   --chrome --no-chrome --ide --tmux --from-pr --max-budget-usd --betas --file --bare --mcp-debug
+#
+# HIDDEN from --help (#312, operator requirement 2026-10-25): the accept-and-ignore flags below
+# still PARSE and still do nothing, but they are no longer advertised — a printed list of no-op
+# compatibility flags reads as "this is a clone of another tool". They are therefore MISSING from
+# Jack's --help by design, which is exactly what the `hidden` status declares; the gate probes each
+# one and REDs if it stops being accepted. `--agent` / `--agents` landed by #169 and `--worktree`
+# by #167 S5; hiding them changes no behaviour, only the advertisement.
+flag|--chrome|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--no-chrome|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--ide|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--tmux|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--from-pr|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--max-budget-usd|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--betas|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--file|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--bare|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--mcp-debug|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--agent|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--agents|hidden|accepted no-op, hidden from --help by operator requirement (#312)
+flag|--worktree|hidden|accepted no-op, hidden from --help by operator requirement (#312)
 #
 # LANDED as REFUSED subcommands (#155 bucket D): install, update, doctor, setup-token exist by name
 # and refuse with a named reason, so the gate counts them present as commands. Their declarations

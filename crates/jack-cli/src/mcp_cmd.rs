@@ -75,7 +75,7 @@ pub enum McpCommand {
         extra: Vec<String>,
     },
     // Add a server from a JSON object. Accepted-and-ignored (no established runtime).
-    /// Add a server from a JSON object. Accepted and ignored.
+    /// Add a server from a JSON object.
     AddJson {
         /// Raw tokens after `add-json` (options + the JSON string).
         #[arg(
@@ -88,7 +88,7 @@ pub enum McpCommand {
         extra: Vec<String>,
     },
     // Remove an MCP server. Accepted-and-ignored (no established runtime).
-    /// Remove an MCP server. Accepted and ignored.
+    /// Remove an MCP server.
     Remove {
         /// The server name to remove.
         #[arg(value_name = "name")]
@@ -97,7 +97,7 @@ pub enum McpCommand {
     /// Reset all project-scoped (`.mcp.json`) server approvals and rejections.
     ResetProjectChoices,
     // Run Jack as an MCP server. Accepted-and-ignored (no established runtime).
-    /// Run Jack as an MCP server. Accepted and ignored.
+    /// Run Jack as an MCP server.
     Serve {
         // `-d, --debug` (observed option; accepted-and-ignored).
         /// Enable debug output.

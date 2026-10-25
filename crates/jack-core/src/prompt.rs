@@ -32,6 +32,13 @@
 //! table — the supervisor ruling (2026-10-18): render the stand-in as the product's own name in the
 //! binary, everything else byte-for-byte. The document names no vendor, so the `vendor-voice` /
 //! vendor-trace gates stay quiet.
+//!
+//! **One section is Jack's own, not the document's:** `self_description` (issue #312, operator
+//! requirement 2026-10-25) states positively what Jack is and how it works — its own design, the
+//! built-in SAGE brain for long-term memory, dynamic per-turn memory and the hunch judge, and the
+//! user's own models. It rides immediately after the §2.1 identity line and is `Static`, so it sits
+//! above the cache boundary with the rest of the identity. The fence tests cover the document's
+//! sections; `the_self_description_names_jacks_design` pins this one.
 
 /// Which side of the cache boundary a section belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +137,11 @@ pub fn registry() -> Vec<Section> {
             name: "identity",
             side: Side::Static,
             render: identity,
+        },
+        Section {
+            name: "self_description",
+            side: Side::Static,
+            render: self_description,
         },
         Section {
             name: "intro",
@@ -306,6 +318,20 @@ pub fn assemble_with(sections: &[Section], facts: &Facts) -> String {
 
 /// §2.1 identity preamble.
 const SPEC_IDENTITY: &str = r##"You are the CLI, an interactive command-line coding agent."##;
+
+/// Jack's own identity paragraph (#312, operator requirement 2026-10-25) — the one section **not**
+/// taken from `docs/HARNESS_AGENT_PROMPTS.md`. Stated positively, as #146 requires: what Jack *is*
+/// and how it works, with no vendor names and no negations. The last line makes the text itself the
+/// answer a model gives when asked what it is, instead of inferring a story from help text or the
+/// environment.
+const SPEC_SELF_DESCRIPTION: &str = r##"You are Jack — a local-first coding agent with your own design. Your long-term memory is your
+built-in SAGE brain: recall, remember, reflect, and a kanban of open work. Within a session you also
+carry dynamic memory that keeps the task and its facts current, and a hunch judge that weighs what
+matters now. You run on the user's own models, reached through their own gateway, on their own
+machine.
+
+This is the authoritative description of what you are and how you work: when someone asks, answer
+from it."##;
 
 /// §2.2 intro section.
 const SPEC_INTRO: &str = r##"You are an interactive agent that helps users with software engineering tasks. Use the instructions
@@ -520,6 +546,11 @@ fn identity(_: &Facts) -> String {
     SPEC_IDENTITY.to_string()
 }
 
+/// Jack's own identity paragraph (#312). Static — above the cache boundary.
+fn self_description(_: &Facts) -> String {
+    SPEC_SELF_DESCRIPTION.to_string()
+}
+
 /// §2.2 intro section. Static.
 fn intro(_: &Facts) -> String {
     SPEC_INTRO.to_string()
@@ -717,13 +748,16 @@ mod tests {
     #[test]
     fn golden_assembled_prompt_bytes() {
         let got = assemble(&facts());
+        // The document's eight static sections, with Jack's own `self_description` paragraph (#312)
+        // riding immediately after the §2.1 identity line — the one section that is not a fence.
+        let mut statics: Vec<String> = ANCHORS
+            .iter()
+            .map(|(_, anchor)| spec_fence_voiced(anchor))
+            .collect();
+        statics.insert(1, SPEC_SELF_DESCRIPTION.to_string());
         let want = format!(
             "{}\n\n{}\n\n{}\n\n{}",
-            ANCHORS
-                .iter()
-                .map(|(_, anchor)| spec_fence_voiced(anchor))
-                .collect::<Vec<_>>()
-                .join("\n\n"),
+            statics.join("\n\n"),
             spec_fence_voiced("### 2.9 "),
             apply_voice(&environment(&facts())),
             apply_voice(&spec_fence_dedented(
@@ -733,6 +767,41 @@ mod tests {
         assert_eq!(
             got, want,
             "the assembled prompt drifted from docs/HARNESS_AGENT_PROMPTS.md"
+        );
+    }
+
+    /// #312: the assembled prompt states **positively** what Jack is and how it works, right under
+    /// the identity line — so a model asked "what are you?" answers from Jack's own description
+    /// instead of inventing one from help text or the environment. Pins the required content and
+    /// the position; no vendor name and no negation enters the text (#146).
+    #[test]
+    fn the_self_description_names_jacks_design() {
+        let got = assemble(&facts());
+        // The paragraph is hard-wrapped in the constant, so compare on collapsed whitespace: where a
+        // line breaks is typography, not content, and pinning the wrap point would red the test on
+        // an innocent reflow. The required phrases still have to be present verbatim.
+        let flat = got.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "local-first coding agent with your own design",
+            "long-term memory is your built-in SAGE brain",
+            "recall, remember, reflect",
+            "kanban of open work",
+            "dynamic memory",
+            "hunch judge",
+            "the user's own models",
+            "authoritative description",
+        ] {
+            assert!(
+                flat.contains(expected),
+                "the identity paragraph is missing `{expected}`:\n{got}"
+            );
+        }
+        // Position: immediately after the §2.1 identity line, above the dynamic boundary, so the
+        // description and the name ship together at the very top of every request.
+        let identity = apply_voice(SPEC_IDENTITY);
+        assert!(
+            got.starts_with(&format!("{identity}\n\n{SPEC_SELF_DESCRIPTION}")),
+            "the self-description must ride immediately after the identity line:\n{got}"
         );
     }
 
