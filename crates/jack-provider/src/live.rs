@@ -105,6 +105,28 @@ fn model_stalled_midstream(deadline: Duration, produced: usize) -> String {
     )
 }
 
+/// An error with its whole `source()` chain, joined by `: `.
+///
+/// `reqwest`'s own `Display` stops at the outer layer ("error sending request for url (…)") and
+/// drops the cause underneath — "connection closed before message completed", "connection reset
+/// by peer", "Connection refused". The retry classifier in jack-core decides transient vs.
+/// deterministic from those words, so without the chain a pooled connection the gateway had
+/// already closed was treated as a permanent failure and never retried. Each layer is added once,
+/// and a layer whose text is already contained in the message is skipped.
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = cause.source();
+    }
+    out
+}
+
 /// #292: log a request that never reached a response (connect failure or the never-started
 /// deadline). No status exists, so the line names that instead of inventing one.
 fn log_no_response(attempt: Option<u32>) {
@@ -140,7 +162,11 @@ impl ReqwestTransport {
     ///
     /// [`ProviderError::Transport`] if the client cannot be constructed.
     pub fn with_timeouts(timeouts: RequestTimeouts) -> Result<Self, ProviderError> {
+        // A short idle lifetime for pooled connections: the gateway closes idle keep-alive
+        // sockets on its own schedule, and a request written onto one it already closed fails
+        // at send. Dropping idle sockets early makes that race rare; the retry covers the rest.
         let client = reqwest::Client::builder()
+            .pool_idle_timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| ProviderError::Transport(format!("reqwest client: {e}")))?;
         Ok(Self { client, timeouts })
@@ -206,7 +232,7 @@ impl ReqwestTransport {
                     Ok(Ok(resp)) => resp,
                     Ok(Err(e)) => {
                         log_no_response(attempt);
-                        let _ = ready_tx.send(Err(ProviderError::Transport(e.to_string())));
+                        let _ = ready_tx.send(Err(ProviderError::Transport(error_chain(&e))));
                         return;
                     }
                     Err(_elapsed) => {
@@ -257,7 +283,7 @@ impl ReqwestTransport {
                         return;
                     }
                     Ok(Err(e)) => {
-                        let _ = ready_tx.send(Err(ProviderError::Transport(e.to_string())));
+                        let _ = ready_tx.send(Err(ProviderError::Transport(error_chain(&e))));
                         return;
                     }
                     Err(_elapsed) => {
@@ -396,6 +422,45 @@ impl BufRead for ChannelReader {
 
 #[cfg(test)]
 mod tests {
+    /// A stand-in for reqwest's layered error: an outer message whose cause sits in `source()`.
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+    impl std::fmt::Display for Layer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for Layer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|l| l as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn a_transport_error_carries_its_cause_chain() {
+        let err = Layer(
+            "error sending request for url (http://gw:9510/v1/messages)",
+            Some(Box::new(Layer(
+                "client error (SendRequest)",
+                Some(Box::new(Layer("connection closed before message completed", None))),
+            ))),
+        );
+        assert_eq!(
+            error_chain(&err),
+            "error sending request for url (http://gw:9510/v1/messages): client error \
+             (SendRequest): connection closed before message completed"
+        );
+    }
+
+    #[test]
+    fn a_repeated_cause_is_not_appended_twice() {
+        let err = Layer(
+            "error sending request: connection refused",
+            Some(Box::new(Layer("connection refused", None))),
+        );
+        assert_eq!(error_chain(&err), "error sending request: connection refused");
+    }
+
     use super::*;
     use crate::wire::AnthropicWire;
     use crate::{ContentBlock, Provider, Request, StopReason, TurnAssembler};
