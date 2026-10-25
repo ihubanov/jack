@@ -3127,7 +3127,11 @@ mod tests {
             "a blank answer line must be empty, not whitespace-only: {:#?}",
             transcript
                 .iter()
-                .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<Vec<_>>())
+                .map(|l| l
+                    .spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         );
     }
