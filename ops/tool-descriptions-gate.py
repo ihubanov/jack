@@ -38,13 +38,16 @@ DESCRIPTIONS = Path("crates/jack-tools/src/descriptions")
 # the result to equal the capture byte for byte. The generated half is pinned by the Rust tests
 # beside the renderer (`the_dedicated_block_carries_every_captured_row`,
 # `the_vision_bridge_flag_changes_the_image_bullet`, …).
-TEMPLATES = ("Bash", "Read", "Edit")
+TEMPLATES = ("Bash", "Read", "Edit", "WebSearch")
 # The two large conditional blocks live in part files so the renderer and this gate read the SAME
 # bytes instead of each carrying a copy. They are inserted verbatim in the capture environment.
 PARTS = ("Bash.dedicated-tools.txt", "Bash.git.txt")
 # The capture's own environment. Each value is checked against the capture by the byte compare
 # below: a stale value reds here rather than passing silently.
 CAPTURE_ENV: dict[str, str] = {
+    # WebSearch's "current month" line follows the session clock (#316); the capture's own
+    # value pins the byte compare.
+    "current_month_year": "October 2026",
     "profile_shell": "bash or zsh",
     "read_line_limit": "2000",
     "pdf_max_pages": "20",
@@ -311,14 +314,21 @@ def embedded_descriptions(root: Path) -> set[str]:
 def self_test() -> int:
     """Planted controls: a clean copy passes; each drift class fails."""
     # The synthetic capture carries every declared needle verbatim, DERIVED from the declaration:
-    # the self-test must not keep a private copy of the vendor wording that could drift from it.
-    footer, trailer, session, product = (observed for observed, _ in SUBSTITUTIONS)
+    # the self-test must not keep a private copy of the vendor wording that could drift from it,
+    # and it must cover EVERY row — a new row that the control capture omits would make the
+    # staleness arm pass vacuously for that row.
+    needles = [observed for observed, _ in SUBSTITUTIONS]
+    product = next(
+        (observed for observed, shipped in SUBSTITUTIONS if shipped == "Jack"), needles[0]
+    )
+    session = next(
+        (observed for observed, _ in SUBSTITUTIONS if "session" in observed), product
+    )
     capture = (
         "two generated lines:\n"
-        f"{footer}\n"
-        f"{trailer}\n"
-        f"{product} reads images.\n"
-        f"A {session}.\n"
+        + "".join(f"{needle}\n" for needle in needles)
+        + f"A {session} line.\n"
+        + f"{product} reads images.\n"
     )
     clean = apply_substitutions(capture)
     results: list[tuple[str, bool, list[str]]] = []

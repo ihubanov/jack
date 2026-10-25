@@ -57,7 +57,7 @@ impl WebFetch {
 
 /// The host of a URL, lowercased — a pragmatic parse (no `url` crate): strip `scheme://`, then
 /// take up to the first `/`, `?`, `#`, or `:`. Returns `None` for a URL with no scheme+host.
-fn host_of(url: &str) -> Option<String> {
+pub(crate) fn host_of(url: &str) -> Option<String> {
     let after_scheme = url.split_once("://").map(|(_, rest)| rest)?;
     let host = after_scheme
         .split(['/', '?', '#'])

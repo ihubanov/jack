@@ -640,8 +640,11 @@ mod tests {
         selector.end_turn();
 
         // Turn 2 asks for the pooled tool by topic: its full description joins, and the
-        // arithmetic is byte-exact — one definition added, nothing else.
-        let second = selector.begin_turn(2, "confluence markdown").await;
+        // arithmetic is byte-exact — one definition added, nothing else. The request names a
+        // token unique to WebFetch's text (`Confluence`): a second pooled tool exists now
+        // (#316's WebSearch, whose guidance says "markdown"), so a word shared by both would
+        // load two definitions and the "exactly one joins" premise would no longer hold.
+        let second = selector.begin_turn(2, "confluence").await;
         assert!(second.is_loaded("WebFetch"), "{:?}", second.loaded);
         let second_defs: Vec<&ToolDefinition> = catalogue
             .iter()

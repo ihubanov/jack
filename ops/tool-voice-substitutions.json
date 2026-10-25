@@ -20,6 +20,16 @@
       "observed": "Claude Code",
       "shipped": "Jack",
       "why": "the bare product name wherever the captures use it in prose"
+    },
+    {
+      "observed": "Web search is only available in the US",
+      "shipped": "Search runs against the configured SearXNG instance (JACK_SEARCH_URL, default http://localhost:8484)\n  - Follow up with WebFetch on the best results to read the page and answer from it",
+      "why": "#316: Jack searches a SearXNG instance it is configured with, not a US-only service — this line states the setting and carries the follow-up-with-WebFetch guidance the description owes the model"
+    },
+    {
+      "observed": "Claude",
+      "shipped": "Jack",
+      "why": "#316: the WebSearch capture's prose names the vendor; this pair is LAST, so every longer row above has already rewritten its own occurrence"
     }
   ]
 }

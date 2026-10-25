@@ -279,6 +279,7 @@ mod read;
 mod runtime;
 mod todo;
 mod webfetch;
+mod websearch;
 mod write;
 
 pub use bash::Bash;
@@ -301,6 +302,7 @@ pub use read::Read;
 pub use runtime::ToolRuntime;
 pub use todo::TodoWrite;
 pub use webfetch::WebFetch;
+pub use websearch::WebSearch;
 pub use write::Write;
 
 /// The default built-in tool set: the M1 walking-skeleton [`Bash`] tool plus the M2 filesystem
@@ -349,6 +351,7 @@ pub fn default_set_with_history_in(
     set.register(Arc::new(Grep::new()));
     set.register(Arc::new(TodoWrite::new()));
     set.register(Arc::new(WebFetch::new()));
+    set.register(Arc::new(WebSearch::with_env(env)));
     // The plan-approval producer (#263 / T-43): `jack-cli`'s `ModeEngine` keys the plan latch on
     // this registered identity, so the registration is the half that makes the path reachable.
     set.register(Arc::new(ExitPlanMode::new()));
