@@ -254,12 +254,14 @@ impl MemoryCapture {
     /// harness reads — not to the SAGE kanban RPC. **Fail-soft**: a sink error is never a turn
     /// failure (same contract as [`Self::write`]); returns whether this call stored a record.
     pub fn record_objective(&self, objective: &str, topic: &str, source_id: &str) -> bool {
-        if !self
-            .recorded_objectives
-            .lock()
-            .expect("objective ledger poisoned")
-            .insert(source_id.to_string())
-        {
+        let first_write = {
+            let mut recorded = self
+                .recorded_objectives
+                .lock()
+                .expect("objective ledger poisoned");
+            recorded.insert(source_id.to_string())
+        };
+        if !first_write {
             return false;
         }
         let record = MemoryRecord {

@@ -3443,9 +3443,7 @@ mod tests {
                 !text.contains(" z]"),
                 "an inert `related` edge renders no badge on <{tag}>: {text}"
             );
-            witness(&format!(
-                "WITNESS #303-M1 tag={tag} badge=contradicts header=trusted"
-            ));
+            witness(&format!("WITNESS #303-M1 tag={tag} badge=contradicts header=trusted"));
         }
 
         let plain = jack_dynmem::RecalledItem {
