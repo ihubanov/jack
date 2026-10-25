@@ -83,14 +83,20 @@ pub struct TaskEntry {
 }
 
 impl TaskEntry {
-    /// The short label a status line shows: the model-supplied description, else the agent type,
-    /// else the brief (trimmed for display).
+    /// The short label a status line shows: the model-supplied description, else the brief
+    /// (trimmed for display), else the agent type.
+    ///
+    /// The brief outranks the agent type because the status line renders the type as its own
+    /// field — letting the type win here printed the same word twice and hid what the child was
+    /// actually asked to do.
     #[must_use]
     pub fn label(&self) -> &str {
+        let brief = self.brief.trim();
         self.description
             .as_deref()
+            .or_else(|| (!brief.is_empty()).then_some(brief))
             .or(self.agent_type.as_deref())
-            .unwrap_or(self.brief.as_str())
+            .unwrap_or(brief)
     }
 
     /// Seconds since the spawn, when the entry carries a start time.

@@ -119,7 +119,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             let progress = job.tasks.as_ref().map(|tasks| {
                 jack_core::TaskProgress::new(Arc::clone(tasks), job.handle.id.clone())
             });
-            let outcome = match progress.as_deref() {
+            let outcome = match progress.as_ref() {
                 Some(observer) => {
                     child
                         .run_with(messages, Some(observer as &dyn jack_core::TurnObserver))
