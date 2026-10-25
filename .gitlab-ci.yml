@@ -685,6 +685,28 @@ clean-room-guard-selftest:
       fi
       echo "ok: every jack-dev hook script is mode 100755 in git"
 
+# bundle-install-gate (#269/#271) self-test, incl. the #82 fail-clean arm. The LIVE gate consumes
+# a built artifact and is hand-run against one; CI EXECUTES `--self-test`, which drives every
+# class on fixtures AND the #82 fail-clean arms against the SHIPPED install.sh: an
+# unverifiable/incomplete bundle must be refused with an EMPTY install target, an
+# install-then-refuse mutant must be CAUGHT, and a complete bundle must pass the preflight and
+# write. No compilation, no artifact, no network — the `changes:` list is the gate, both shipped
+# checkers, and the two files whose order/preflight the arm asserts.
+bundle-install-gate-selftest:
+  cache: { key: "bundle-install-gate-selftest", paths: [] }
+  image: rust:1-bookworm
+  stage: lint
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - changes:
+        - "ops/bundle-install-gate.sh"
+        - "ops/bundle-pin-check.sh"
+        - "ops/bundle-health-check.sh"
+        - "install.sh"
+        - "bundle.lock"
+  script:
+    - bash ops/bundle-install-gate.sh --self-test
+
 # M8 clean-container install gate runner self-test (#97). The LIVE gate needs a container engine,
 # the #99 release artifact and the local gateway, so it is run by the architect out-of-band; CI
 # EXECUTES `--self-test`, which exercises the ELF reader (static x86-64 accepted, PT_INTERP /

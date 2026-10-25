@@ -79,6 +79,22 @@
 # self-test cannot detect drift between the fixture and the shipped checker; the shipped checker
 # is exercised only by the real-run arm, on a real artifact, which is why that arm is required.
 #
+# #82 fail-clean arm (self-test cases 10-13). #82's defect was the ORDER of install.sh's own
+# sections: the bundle preflight ran AFTER the jack/sage-gui/hunch installs, so a refusal left a
+# partial prefix behind. A fixture installer mirroring the FIXED order would prove nothing, so
+# these arms run the SHIPPED install.sh from SELF_ROOT against a bundle that cannot verify. The
+# assertions stay on SHAPE — non-zero exit and an install target with ZERO entries — never on
+# install.sh's die prose, which is core's and may be reworded. Two cases keep that from passing
+# vacuously:
+#   - case 12 is a PLANTED mutant that writes the prefix FIRST and only then refuses (the pre-#82
+#     order); the arm must CATCH it.
+#   - case 13 is the DIFFERENTIAL: the same builder with NOTHING omitted, plus a pin-check stub
+#     that fails, must reach the installs and leave a POPULATED prefix. That is what makes the
+#     empty prefix in 10/11 evidence of the PREFLIGHT refusing, not of install.sh being unable to
+#     run at all in this fixture.
+# Case 13 stops at install.sh's 2d pin check by construction (the pin check runs before health),
+# so no judge, no embedding endpoint and no network is contacted; the arm sets no JACK_* variable.
+#
 # Usage:
 #   ops/bundle-install-gate.sh <artifact-root|tarball> [--work DIR]
 #   ops/bundle-install-gate.sh --self-test
@@ -87,6 +103,12 @@
 # 2 = usage error.
 
 set -uo pipefail
+
+# The tree this gate lives in — the repo root on a branch, the artifact root when this gate is
+# unpacked inside an artifact. The #82 fail-clean arms run the SHIPPED install.sh from here,
+# never a fixture that mirrors it: the defect was install.sh's own ORDER, so a fixture would
+# prove only that the fixture is ordered correctly.
+SELF_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 
 say() { printf '%s\n' "$*"; }
 
@@ -259,6 +281,65 @@ CHK
         fi
     }
 
+    # --- #82 fail-clean helpers (see the header). ---
+    # make_shipped_artifact <dir> [omit] — an artifact root built from the SHIPPED install.sh and
+    # its two shipped checkers, with non-empty member stubs and an executable `jack` (install.sh
+    # requires -x on it). `omit` removes exactly ONE shipped piece, so a refusal is attributable
+    # to that omission rather than to a broken fixture.
+    make_shipped_artifact() {
+        local d="$1" omit="${2:-}" m
+        mkdir -p "$d/ops"
+        cp "$SELF_ROOT/install.sh" "$d/install.sh"
+        cp "$SELF_ROOT/bundle.lock" "$d/bundle.lock"
+        cp "$SELF_ROOT/ops/bundle-pin-check.sh" "$d/ops/bundle-pin-check.sh"
+        cp "$SELF_ROOT/ops/bundle-health-check.sh" "$d/ops/bundle-health-check.sh"
+        for m in jack sage-gui hunch.pyz; do printf 'fixture-member\n' > "$d/$m"; done
+        chmod +x "$d/jack" "$d/sage-gui"
+        [ -n "$omit" ] && rm -f "$d/$omit"
+        return 0
+    }
+
+    # shr_install <artifact> <prefix> — run the SHIPPED install.sh; return 0 only when the refusal
+    # was FAIL-CLEAN (non-zero exit AND zero entries under the install target). Sets SHR_WHY.
+    shr_install() {
+        local art="$1" prefix="$2" rc=0 out n
+        SHR_WHY=""
+        out="$(PREFIX="$prefix" sh "$art/install.sh" 2>&1)" || rc=$?
+        [ "$rc" -ne 0 ] || { SHR_WHY="installer exited 0 on a bundle it cannot verify"; return 1; }
+        n="$(find "$prefix" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
+        [ "${n:-0}" -eq 0 ] ||
+            { SHR_WHY="refused AFTER writing $n path(s) under the install target (not fail-clean)"; return 1; }
+        return 0
+    }
+
+    # expect_refuse <desc> <clean|caught|populated> <artifact> <prefix>
+    #   clean     — the shipped installer must refuse with ZERO entries written
+    #   caught    — the artifact is an install-then-refuse MUTANT; shr_install must REJECT it
+    #   populated — the differential: the install must proceed and write, proving the empty
+    #               prefix in `clean` came from the preflight rather than from a broken fixture
+    expect_refuse() {
+        local desc="$1" want="$2" art="$3" prefix="$4" rc=0 n
+        case "$want" in
+        clean)
+            if shr_install "$art" "$prefix"; then echo "  ok:   $desc"
+            else echo "  FAIL: $desc -> $SHR_WHY"; fails=$((fails+1)); fi ;;
+        caught)
+            if shr_install "$art" "$prefix"; then
+                echo "  FAIL: $desc -> the arm accepted an install-then-refuse mutant (vacuous)"
+                fails=$((fails+1))
+            else echo "  ok:   $desc (caught: $SHR_WHY)"; fi ;;
+        populated)
+            PREFIX="$prefix" sh "$art/install.sh" >/dev/null 2>&1 || rc=$?
+            n="$(find "$prefix" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')"
+            if [ "$rc" -ne 0 ] && [ "${n:-0}" -gt 0 ]; then
+                echo "  ok:   $desc (rc=$rc, $n path(s) written)"
+            else
+                echo "  FAIL: $desc -> rc=$rc entries=$n (did not reach the installs)"
+                fails=$((fails+1))
+            fi ;;
+        esac
+    }
+
     # 1. POSITIVE: installer writes a matching hunch AND verifies it; gate green.
     make_artifact "$tmp/good" good 1 compose
     expect "installer writes and verifies a matching hunch -> 0" 0 - "$tmp/good"
@@ -317,11 +398,49 @@ CHK
     expect "installer self-verifies and dies on drift -> install" 1 install \
         "$tmp/self-verify-fail" "FAIL: hunch reports '"
 
+    # 10. PLANTED (#82 fail-clean): the SHIPPED install.sh, handed a bundle whose own lock
+    #     demands a checker that was not shipped, must refuse BEFORE it writes anything.
+    make_shipped_artifact "$tmp/fc-unverifiable" ops/bundle-health-check.sh
+    expect_refuse "shipped install.sh refuses an unverifiable bundle with an EMPTY prefix" clean \
+        "$tmp/fc-unverifiable" "$tmp/fc-unverifiable.prefix"
+
+    # 11. PLANTED (#82 fail-clean): a required member is missing — same requirement.
+    make_shipped_artifact "$tmp/fc-incomplete" sage-gui
+    expect_refuse "shipped install.sh refuses an incomplete bundle with an EMPTY prefix" clean \
+        "$tmp/fc-incomplete" "$tmp/fc-incomplete.prefix"
+
+    # 12. PLANTED CONTROL — the pre-#82 order. This mutant writes the prefix FIRST and refuses
+    #     only afterwards; shr_install must CATCH it, or 10/11 would pass vacuously.
+    make_shipped_artifact "$tmp/fc-mutant" sage-gui
+    cat > "$tmp/fc-mutant/install.sh" <<'MUT'
+#!/bin/sh
+set -eu
+PREFIX="${PREFIX:?}"
+SRCDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+mkdir -p "$PREFIX/bin"
+install -m 0755 "$SRCDIR/jack" "$PREFIX/bin/jack"
+echo "refusing an incomplete bundle" >&2
+exit 1
+MUT
+    expect_refuse "install-then-refuse mutant is CAUGHT (the fail-clean arm can fail)" caught \
+        "$tmp/fc-mutant" "$tmp/fc-mutant.prefix"
+
+    # 13. DIFFERENTIAL: the same builder with NOTHING omitted, plus a pin-check stub that fails at
+    #     install.sh's 2d block, must reach the installs and leave a POPULATED prefix. That is what
+    #     makes 10/11's empty prefix evidence of the PREFLIGHT refusing rather than of install.sh
+    #     being unable to run in this fixture at all. Stops before health/judge by construction.
+    make_shipped_artifact "$tmp/fc-passes-preflight"
+    printf '#!/usr/bin/env bash\necho "stub pin check: deliberate 2d failure" >&2\nexit 1\n' \
+        > "$tmp/fc-passes-preflight/ops/bundle-pin-check.sh"
+    chmod +x "$tmp/fc-passes-preflight/ops/bundle-pin-check.sh"
+    expect_refuse "complete bundle passes the preflight and installs (stub 2d pin check fails)" populated \
+        "$tmp/fc-passes-preflight" "$tmp/fc-passes-preflight.prefix"
+
     if [ "$fails" -ne 0 ]; then
         echo "SELF-TEST FAIL: $fails case(s)"
         return 1
     fi
-    echo "SELF-TEST PASS: positive green; planted negatives each name their class (check x2, coverage, compose, artifact x2, install x2)"
+    echo "SELF-TEST PASS: positive green; planted negatives each name their class (check x2, coverage, compose, artifact x2, install x2); #82 fail-clean: unverifiable + incomplete refuse with an EMPTY prefix, an install-then-refuse mutant is CAUGHT, and a complete bundle passes the preflight and writes"
     return 0
 }
 
