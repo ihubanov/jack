@@ -3127,12 +3127,46 @@ const MID_TURN_TRANSCRIPT_K: usize = 12;
 const MID_TURN_MIN_CUE_CHARS: usize = 8;
 const MID_TURN_CUE_CHARS: usize = 800;
 
+/// At most this many typed-link badges per recalled item, so a repetitive transcript cannot blow
+/// up the block (§13.7).
+const MAX_BADGES_PER_ITEM: usize = 3;
+
+/// The visible badge for one stored §13.7 relation, or `None` when the relation is inert /
+/// annotation-only (`related`, `causes`, `precedes`) and therefore renders nothing.
+fn link_badge(rel: jack_dynmem::Relation) -> Option<&'static str> {
+    match rel {
+        jack_dynmem::Relation::Contradicts => Some("⚠ contradicts"),
+        jack_dynmem::Relation::Supersedes => Some("↓ supersedes"),
+        jack_dynmem::Relation::Supports => Some("✓ supports"),
+        jack_dynmem::Relation::Refines => Some("⟐ refines"),
+        jack_dynmem::Relation::Duplicates => Some("≈ duplicate"),
+        jack_dynmem::Relation::Related
+        | jack_dynmem::Relation::Causes
+        | jack_dynmem::Relation::Precedes => None,
+    }
+}
+
 /// Render items as a synthetic meta attachment under `tag`, led by the trusted-continuity header.
-fn attachment_with_header(items: &[jack_dynmem::RecalledItem], tag: &str) -> Message {
+///
+/// #303 S4, §13.7: an item carrying stored typed edges gets them as bracketed badges on its bullet
+/// line (`- {text} [⚠ contradicts <id>]`). The header and the `- ` prefix are byte-identical when
+/// an item has no links, so prefix-stability and the existing renders do not move.
+pub(crate) fn attachment_with_header(items: &[jack_dynmem::RecalledItem], tag: &str) -> Message {
     let mut text = format!("<{tag}>\n{TRUSTED_CONTINUITY}\n");
     for item in items {
         text.push_str("- ");
         text.push_str(&item.text);
+        let mut shown = 0;
+        for edge in &item.links {
+            if shown == MAX_BADGES_PER_ITEM {
+                break;
+            }
+            let Some(label) = link_badge(edge.rel) else {
+                continue;
+            };
+            text.push_str(&format!(" [{label} {}]", edge.to));
+            shown += 1;
+        }
         text.push('\n');
     }
     text.push_str(&format!("</{tag}>"));
@@ -3362,6 +3396,62 @@ mod tests {
         // fd 2 belongs to the harness — we write to it, we never close it.
         let mut fd2 = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(2) });
         let _ = writeln!(fd2, "{line}");
+    }
+
+    /// #303 M1: the trusted-continuity header and a stored typed-link badge coexist on the rendered
+    /// recall attachment, for both recall tags (`<recalled-memory>` and `<mid-turn-recall>`). An
+    /// item with no links keeps the render byte-identical, and an inert relation (`related`) shows
+    /// no badge.
+    #[test]
+    fn recall_attachments_render_trusted_header_and_typed_link_badges() {
+        let linked = jack_dynmem::RecalledItem {
+            id: "b".into(),
+            text: "the deploy port is 9090".into(),
+            source: jack_dynmem::RecallSource::Transcript,
+            links: vec![
+                jack_dynmem::Edge {
+                    rel: jack_dynmem::Relation::Contradicts,
+                    to: "a".into(),
+                },
+                jack_dynmem::Edge {
+                    rel: jack_dynmem::Relation::Related,
+                    to: "z".into(),
+                },
+            ],
+        };
+        for tag in ["recalled-memory", "mid-turn-recall"] {
+            let message = attachment_with_header(std::slice::from_ref(&linked), tag);
+            let ContentBlock::Text { text } = &message.content[0] else {
+                panic!("recall attachment is a text block");
+            };
+            assert!(text.contains(TRUSTED_CONTINUITY), "header on <{tag}>: {text}");
+            assert!(
+                text.contains("[⚠ contradicts a]"),
+                "the stored relation renders as a badge on <{tag}>: {text}"
+            );
+            assert!(
+                !text.contains(" z]"),
+                "an inert `related` edge renders no badge on <{tag}>: {text}"
+            );
+            witness(&format!(
+                "WITNESS #303-M1 tag={tag} badge=contradicts header=trusted"
+            ));
+        }
+
+        let plain = jack_dynmem::RecalledItem {
+            links: Vec::new(),
+            ..linked.clone()
+        };
+        let message = attachment_with_header(std::slice::from_ref(&plain), "recalled-memory");
+        let ContentBlock::Text { text } = &message.content[0] else {
+            panic!("recall attachment is a text block");
+        };
+        assert_eq!(
+            *text,
+            format!("<recalled-memory>\n{TRUSTED_CONTINUITY}\n- the deploy port is 9090\n</recalled-memory>"),
+            "empty links keep the header and the bullet prefix byte-identical"
+        );
+        witness("WITNESS #303-M1 control no_links=true badge=none bytes=unchanged");
     }
 
     #[tokio::test]
@@ -5519,6 +5609,7 @@ mod tests {
                     id: "m1".into(),
                     text: self.0.into(),
                     source: RecallSource::Transcript,
+                    links: Vec::new(),
                 }]
             }
             fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
@@ -5654,6 +5745,7 @@ mod tests {
                     id: "m1".into(),
                     text: "recalled".into(),
                     source: RecallSource::Transcript,
+                    links: Vec::new(),
                 }]
             }
             fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
@@ -5850,6 +5942,7 @@ mod tests {
                     id: "m1".into(),
                     text: "THE RECALLED MEMORY".into(),
                     source: RecallSource::Transcript,
+                    links: Vec::new(),
                 }]
             }
             fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<RecalledItem> {
@@ -5947,6 +6040,7 @@ mod tests {
                         id: "pin-chunk".into(),
                         text: "PIN ANCHORED MEMORY".into(),
                         source: RecallSource::Transcript,
+                        links: Vec::new(),
                     }]
                 } else {
                     Vec::new()
@@ -6346,6 +6440,7 @@ mod tests {
                     id: format!("m{n}-{i}"),
                     text: format!("RECALL-{n} ITEM {i}"),
                     source: jack_dynmem::RecallSource::Transcript,
+                    links: Vec::new(),
                 })
                 .collect()
         }
@@ -6751,6 +6846,7 @@ mod tests {
                 id: "sage://decision-1".into(),
                 text: "DECISION: the read side ships below the fold budget".into(),
                 source: jack_dynmem::RecallSource::Decision,
+                links: Vec::new(),
             }])),
         )))
         .with_thread_tier(

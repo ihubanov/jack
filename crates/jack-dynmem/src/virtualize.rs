@@ -104,6 +104,9 @@ pub struct RecalledItem {
     pub text: String,
     /// Which tier produced it.
     pub source: RecallSource,
+    /// Typed relations this item's stored chunk carries (#303 S4, §13.7); empty when the chunk has
+    /// none. Only edges whose **both** endpoints were recalled are populated by the reader.
+    pub links: Vec<crate::edges::Edge>,
 }
 
 /// Virtualize only once the history is big enough to be worth it, so short sessions stay
@@ -931,6 +934,7 @@ mod tests {
             id: id.into(),
             text: format!("text-{id}"),
             source: src,
+            links: Vec::new(),
         }
     }
 

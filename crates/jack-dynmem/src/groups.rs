@@ -210,6 +210,7 @@ pub fn render_groups(
             id: "thread://handles".to_string(),
             text: format!("{GROUP_HANDLES_HEADER}\n{}", handles.join("\n")),
             source: RecallSource::Pin,
+            links: Vec::new(),
         });
     }
     Some(out)

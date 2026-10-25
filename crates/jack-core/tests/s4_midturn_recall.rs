@@ -86,6 +86,7 @@ impl RecallDeps for CountingRecall {
                 id: format!("r{i}"),
                 text: format!("RECALLED ITEM {i}"),
                 source: RecallSource::Transcript,
+                links: Vec::new(),
             })
             .collect()
     }

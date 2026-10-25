@@ -720,6 +720,7 @@ impl jack_dynmem::RecallDeps for SageDecisionRecall {
                 id: record.memory_id.clone(),
                 text: record.content.clone(),
                 source: jack_dynmem::RecallSource::Decision,
+                links: Vec::new(),
             })
             .collect()
     }
