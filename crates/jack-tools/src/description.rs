@@ -301,7 +301,7 @@ mod tests {
     /// drives the publish export, and a change to either reader's copy would silently turn this
     /// drift check into a licence. The observed side names the vendor, so it lives in `ops/`
     /// (pruned from the publish export) rather than in this shipped source — a vendor literal here
-    /// reds `ops/publish-voice-gate.sh` and `ops/anthropic-trace-gate.sh`, cfg(test) or not.
+    /// reds `ops/publish-voice-gate.sh` and the trace gate, cfg(test) or not.
     fn voice_substitutions() -> Vec<(String, String)> {
         // `include_str!`, not `fs::read`: the declaration is a build input, so a missing or moved
         // file is a compile error, never an empty table that would make this comparison vacuous.
@@ -321,7 +321,10 @@ mod tests {
                         .as_str()
                         .expect("observed is a string")
                         .to_string(),
-                    row["shipped"].as_str().expect("shipped is a string").to_string(),
+                    row["shipped"]
+                        .as_str()
+                        .expect("shipped is a string")
+                        .to_string(),
                 )
             })
             .collect()
