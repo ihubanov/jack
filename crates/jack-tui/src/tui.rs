@@ -1415,7 +1415,10 @@ impl<B: Backend> TuiUi<B> {
             let used = text.chars().count();
             let mut spans = vec![Span::styled(text, style)];
             if used < w {
-                spans.push(Span::styled(" ".repeat(w - used), with_bg(Style::default())));
+                spans.push(Span::styled(
+                    " ".repeat(w - used),
+                    with_bg(Style::default()),
+                ));
             }
             Line::from(spans)
         };
@@ -1447,7 +1450,11 @@ impl<B: Backend> TuiUi<B> {
             if all_done {
                 let ok = agents.iter().filter(|a| a.finished == Some(true)).count();
                 let tools: usize = agents.iter().map(|a| a.tools).sum();
-                let mark = if ok == agents.len() { "\u{2714}" } else { "\u{2718}" };
+                let mark = if ok == agents.len() {
+                    "\u{2714}"
+                } else {
+                    "\u{2718}"
+                };
                 out.push(Line::from(Span::styled(
                     format!(
                         "\u{21e2} agents: {}/{} ok \u{b7} {tools} tools",
@@ -1461,8 +1468,9 @@ impl<B: Backend> TuiUi<B> {
                     let (mark, style) = match agent.finished {
                         None => (
                             format!(
-                                "\u{2596} {:.0}s",
-                                agent.started.elapsed().as_secs_f64()
+                                "\u{2596} {:.0}s \u{b7} {} tools",
+                                agent.started.elapsed().as_secs_f64(),
+                                agent.tools
                             ),
                             plain,
                         ),
@@ -1586,9 +1594,10 @@ impl<B: Backend> TuiUi<B> {
             // the transcript pager) so the full output can be read without moving a single chat row;
             // the scroll keys are routed to it while it is open.
             if let Some(card) = self.card_pager.lock().unwrap().clone() {
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!("{} \u{b7} output \u{b7} ctrl+g to close", card.title));
+                let block = Block::default().borders(Borders::ALL).title(format!(
+                    "{} \u{b7} output \u{b7} ctrl+g to close",
+                    card.title
+                ));
                 let body = Paragraph::new(
                     card.lines
                         .iter()
@@ -2764,7 +2773,9 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
                 let mut agents = self.agent_rows.lock().unwrap();
                 if let Some(agent) = agents.iter_mut().find(|a| a.agent_id == agent_id) {
                     agent.tools += 1;
-                    agent.children.push(tool_render::card_summary(&name, &input));
+                    agent
+                        .children
+                        .push(tool_render::card_summary(&name, &input));
                     // Keep the tree's child list short; the count figure still tells the whole
                     // story and the tree is a liveness cue, not a log.
                     let excess = agent.children.len().saturating_sub(2);
