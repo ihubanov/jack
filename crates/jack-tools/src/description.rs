@@ -1,0 +1,409 @@
+//! **Environment-built tool descriptions** (#304).
+//!
+//! The reference does not advertise fixed description strings for `Bash`, `Read` and `Edit`:
+//! each is **built once at session start from the environment** and then kept for the whole
+//! session, so the tool-schema prompt cache never breaks mid-session (issue #304, note 15352).
+//! The captured text (`conformance/fixtures/tools/tools.json`) is therefore a **scaffold**: the
+//! static prose is pinned verbatim by each module's byte test, and the environment-specific
+//! parts are generated here from facts the session actually runs on.
+//!
+//! ## What is generated, and from what
+//!
+//! | tool | generated part | source of the value |
+//! |---|---|---|
+//! | `Bash` | the profile-shell phrase in "initialized from the user's profile (…)" | `$SHELL`, default `/bin/bash` (the same [`profile_shell`](crate::bash) the tool runs commands with) |
+//! | `Bash` | the dedicated-tools block ("Use Glob (NOT find or ls)", …) | the registered tool set: a missing tool drops its row and its shell command from the avoid-list |
+//! | `Bash` | the git commit / pull-request guide | whether the session's cwd is a git repository (`<cwd>/.git` exists) |
+//! | `Read` | "reads up to N lines" | [`DEFAULT_LIMIT`](crate::read) — the same cap the reader enforces |
+//! | `Read` | the PDF page cap | [`PDF_MAX_PAGES`](crate::read) — the same cap the schema states |
+//! | `Read` | the image bullet | the vision bridge flag ([`jack_bridge::vision_bridge_off`]) |
+//! | `Edit` | the line-prefix guidance | [`LINE_PREFIX`](crate::read) — whether `Read` numbers its output |
+//!
+//! The static scaffold lives in `descriptions/{Bash,Read,Edit}.txt` with `{{slot}}` markers; the
+//! two large conditional blocks live in `descriptions/parts/` so this module and the Python gate
+//! (`ops/tool-descriptions-gate.py`) read the **same** bytes instead of carrying a copy each.
+//!
+//! ## Stability
+//!
+//! [`DescriptionEnv`] is resolved once, when the session's [`ToolSet`](crate::ToolSet) is built,
+//! and each tool stores its rendered description. A turn never re-renders, so a change in the
+//! environment (a new git checkout, a different `$SHELL`) cannot rewrite a schema mid-session.
+
+use std::path::Path;
+
+/// Which dedicated-search/read/edit tools are registered in this session.
+///
+/// The `Bash` scaffold tells the model to prefer Jack's own tools over shell equivalents; a row
+/// is only truthful when that tool is actually advertised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dedicated {
+    /// `Glob` is registered.
+    pub glob: bool,
+    /// `Grep` is registered (behind the `grep-tool` feature).
+    pub grep: bool,
+    /// `Read` is registered.
+    pub read: bool,
+    /// `Edit` is registered.
+    pub edit: bool,
+    /// `Write` is registered.
+    pub write: bool,
+}
+
+impl Dedicated {
+    /// Every dedicated tool — the capture machine's set, and the set a stock session exposes.
+    #[must_use]
+    pub fn all() -> Self {
+        Self {
+            glob: true,
+            grep: true,
+            read: true,
+            edit: true,
+            write: true,
+        }
+    }
+
+    fn none_registered(&self) -> bool {
+        !(self.glob || self.grep || self.read || self.edit || self.write)
+    }
+}
+
+/// The environment a session builds its `Bash`/`Read`/`Edit` descriptions from.
+///
+/// Construct once per session ([`Self::from_process`], or [`Self::captured`] for the pinned
+/// reference environment) and pass it to the tools' `with_env` constructors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescriptionEnv {
+    /// The user's profile shell (`$SHELL`); empty when unset.
+    pub shell: String,
+    /// Whether the session's working directory is a git repository.
+    pub git: bool,
+    /// The dedicated tools this session advertises.
+    pub dedicated: Dedicated,
+    /// Whether the vision bridge is **on** (a caption service is configured).
+    pub vision: bool,
+    /// `Read`'s default line cap.
+    pub read_lines: usize,
+    /// `Read`'s maximum PDF pages per request.
+    pub pdf_pages: usize,
+    /// Whether `Read` prefixes its output with `cat -n` line numbers.
+    pub line_prefix: bool,
+}
+
+impl DescriptionEnv {
+    /// The environment the reference capture was taken in.
+    ///
+    /// Renders the captured bytes exactly; the per-tool `description_is_the_verbatim_reference_bytes`
+    /// tests and the Python gate both rely on this being byte-identical to the capture.
+    #[must_use]
+    pub fn captured() -> Self {
+        Self {
+            shell: "/bin/bash".to_string(),
+            git: true,
+            dedicated: Dedicated::all(),
+            vision: true,
+            read_lines: crate::read::DEFAULT_LIMIT,
+            pdf_pages: crate::read::PDF_MAX_PAGES,
+            line_prefix: crate::read::LINE_PREFIX,
+        }
+    }
+
+    /// Resolve the environment from the running process and the session working directory.
+    ///
+    /// `cwd` is the same value the session passes as [`ToolContext::cwd`](crate::ToolContext) —
+    /// Jack's session runs from the workspace root, so this is the directory the guidance applies
+    /// to.
+    #[must_use]
+    pub fn from_process(cwd: &Path) -> Self {
+        Self {
+            shell: std::env::var("SHELL").unwrap_or_default(),
+            git: cwd.join(".git").exists(),
+            dedicated: Dedicated {
+                glob: true,
+                grep: cfg!(feature = "grep-tool"),
+                read: true,
+                edit: true,
+                write: true,
+            },
+            vision: !jack_bridge::vision_bridge_off(),
+            read_lines: crate::read::DEFAULT_LIMIT,
+            pdf_pages: crate::read::PDF_MAX_PAGES,
+            line_prefix: crate::read::LINE_PREFIX,
+        }
+    }
+}
+
+/// The static `Bash` scaffold, with `{{slot}}` markers.
+pub(crate) const BASH_TEMPLATE: &str = include_str!("descriptions/Bash.txt");
+/// The captured "use the dedicated tool instead" block (rows filtered per session).
+pub(crate) const BASH_DEDICATED: &str = include_str!("descriptions/parts/Bash.dedicated-tools.txt");
+/// The captured git commit / pull-request guide (present only in a git repository).
+pub(crate) const BASH_GIT: &str = include_str!("descriptions/parts/Bash.git.txt");
+/// The static `Read` scaffold, with `{{slot}}` markers.
+pub(crate) const READ_TEMPLATE: &str = include_str!("descriptions/Read.txt");
+/// The static `Edit` scaffold, with `{{slot}}` markers.
+pub(crate) const EDIT_TEMPLATE: &str = include_str!("descriptions/Edit.txt");
+
+/// The command list in the captured dedicated-tools block (rebuilt when a tool is absent).
+const CAPTURED_COMMAND_LIST: &str =
+    "`find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo`";
+
+/// The captured image bullet's text (vision bridge on).
+const CAPTURED_IMAGE_GUIDANCE: &str = "This tool allows Jack to read images (eg PNG, JPG, etc). \
+When reading an image file the contents are presented visually as Jack is a multimodal LLM.";
+
+/// The image bullet when the vision bridge is off (Jack's default): the file is forwarded as an
+/// as-is base64 `image` block, so a text-only model cannot see its pixels.
+const VISION_OFF_IMAGE_GUIDANCE: &str = "This tool can read image files (eg PNG, JPG, etc). With the \
+vision bridge off, the file is returned as a base64 `image` content block forwarded as-is; a model \
+without vision cannot see its pixels.";
+
+/// The captured line-prefix guidance (Read numbers its output).
+const CAPTURED_LINE_PREFIX_GUIDANCE: &str = "When editing text from Read tool output, ensure you \
+preserve the exact indentation (tabs/spaces) as it appears AFTER the line number prefix. The line \
+number prefix format is: line number + tab. Everything after that is the actual file content to \
+match. Never include any part of the line number prefix in the old_string or new_string.";
+
+/// The line-prefix guidance when `Read` returns raw text.
+const RAW_LINE_GUIDANCE: &str = "When editing text from Read tool output, match the file's raw text \
+exactly: Read returns the file without a line-number prefix, so `old_string` and `new_string` carry \
+no gutter.";
+
+/// The `Bash` description for `env`.
+#[must_use]
+pub fn bash(env: &DescriptionEnv) -> String {
+    BASH_TEMPLATE
+        .replace("{{profile_shell}}", &shell_phrase(&env.shell))
+        .replace("{{dedicated_tools_block}}", &dedicated_tools_block(&env.dedicated))
+        .replace(
+            "{{git_sections}}",
+            if env.git { BASH_GIT } else { "\n\n" },
+        )
+}
+
+/// The `Read` description for `env`.
+#[must_use]
+pub fn read(env: &DescriptionEnv) -> String {
+    READ_TEMPLATE
+        .replace("{{read_line_limit}}", &env.read_lines.to_string())
+        .replace("{{pdf_max_pages}}", &env.pdf_pages.to_string())
+        .replace(
+            "{{image_guidance}}",
+            if env.vision {
+                CAPTURED_IMAGE_GUIDANCE
+            } else {
+                VISION_OFF_IMAGE_GUIDANCE
+            },
+        )
+}
+
+/// The `Edit` description for `env`.
+#[must_use]
+pub fn edit(env: &DescriptionEnv) -> String {
+    EDIT_TEMPLATE.replace(
+        "{{line_prefix_guidance}}",
+        if env.line_prefix {
+            CAPTURED_LINE_PREFIX_GUIDANCE
+        } else {
+            RAW_LINE_GUIDANCE
+        },
+    )
+}
+
+/// The name of the profile shell as the guidance states it.
+///
+/// The capture was taken with a bash/zsh login shell and the reference phrases both the same way;
+/// any other shell is named as itself, because the guidance is about *this* session's profile.
+fn shell_phrase(shell: &str) -> String {
+    let base = Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(shell);
+    match base {
+        "" | "bash" | "zsh" => "bash or zsh".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The "prefer the dedicated tool" block, with rows and shell commands for absent tools removed.
+fn dedicated_tools_block(tools: &Dedicated) -> String {
+    if tools.none_registered() {
+        return String::new();
+    }
+    if *tools == Dedicated::all() {
+        return BASH_DEDICATED.to_string();
+    }
+    let mut commands: Vec<&str> = Vec::new();
+    if tools.glob {
+        commands.push("find");
+    }
+    if tools.grep {
+        commands.push("grep");
+    }
+    if tools.read {
+        commands.extend(["cat", "head", "tail"]);
+    }
+    if tools.edit {
+        commands.extend(["sed", "awk"]);
+    }
+    if tools.write {
+        commands.push("echo");
+    }
+    let mut out = BASH_DEDICATED.replace(CAPTURED_COMMAND_LIST, &join_or(&commands));
+    for (present, marker) in [
+        (tools.glob, " - File search:"),
+        (tools.grep, " - Content search:"),
+        (tools.read, " - Read files:"),
+        (tools.edit, " - Edit files:"),
+        (tools.write, " - Write files:"),
+    ] {
+        if !present {
+            out = out
+                .split('\n')
+                .filter(|line| !line.starts_with(marker))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    out
+}
+
+/// `` `a`, `b`, …, or `z` `` — the captured list's join shape.
+fn join_or(items: &[&str]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("`{item}`")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} or {b}"),
+        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env() -> DescriptionEnv {
+        DescriptionEnv::captured()
+    }
+
+    #[test]
+    fn the_captured_environment_leaves_no_unexpanded_slot() {
+        for text in [bash(&env()), read(&env()), edit(&env())] {
+            assert!(!text.contains("{{"), "a slot survived: {text}");
+        }
+    }
+
+    #[test]
+    fn the_dedicated_block_carries_every_captured_row() {
+        let block = dedicated_tools_block(&Dedicated::all());
+        assert_eq!(block, BASH_DEDICATED);
+        for row in [
+            " - File search: Use Glob (NOT find or ls)",
+            " - Content search: Use Grep (NOT grep or rg)",
+            " - Read files: Use Read (NOT cat/head/tail)",
+            " - Edit files: Use Edit (NOT sed/awk)",
+            " - Write files: Use Write (NOT echo >/cat <<EOF)",
+            " - Communication: Output text directly (NOT echo/printf)",
+        ] {
+            assert!(block.contains(row), "missing row {row:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_tool_drops_its_row_and_its_shell_commands() {
+        let without_grep = Dedicated {
+            grep: false,
+            ..Dedicated::all()
+        };
+        let block = dedicated_tools_block(&without_grep);
+        assert!(!block.contains("Use Grep (NOT grep or rg)"));
+        assert!(!block.contains("`grep`"));
+        assert!(block.contains("`find`, `cat`"));
+        // The remaining rows and the always-on communication row are untouched.
+        assert!(block.contains(" - Read files: Use Read (NOT cat/head/tail)"));
+        assert!(block.contains(" - Communication: Output text directly"));
+        assert!(block.contains("can do similar things"));
+    }
+
+    #[test]
+    fn no_dedicated_tool_removes_the_whole_block() {
+        let none = Dedicated {
+            glob: false,
+            grep: false,
+            read: false,
+            edit: false,
+            write: false,
+        };
+        assert_eq!(dedicated_tools_block(&none), "");
+        let text = bash(&DescriptionEnv {
+            dedicated: none,
+            ..env()
+        });
+        assert!(!text.contains("IMPORTANT: Avoid using this tool"));
+        assert!(text.contains("# Instructions"));
+    }
+
+    #[test]
+    fn a_non_git_workspace_drops_the_commit_and_pr_guide() {
+        let text = bash(&DescriptionEnv {
+            git: false,
+            ..env()
+        });
+        assert!(!text.contains("# Committing changes with git"));
+        assert!(!text.contains("# Creating pull requests"));
+        assert!(text.contains("# Other common operations"));
+        // The sleep guidance ends the instruction block; the next heading follows one blank line.
+        assert!(text.contains("keep it under 2 seconds.\n\n# Other common operations"));
+    }
+
+    #[test]
+    fn another_shell_is_named_as_itself() {
+        let text = bash(&DescriptionEnv {
+            shell: "/usr/bin/fish".to_string(),
+            ..env()
+        });
+        assert!(text.contains("(fish)."));
+        assert!(!text.contains("(bash or zsh)."));
+    }
+
+    #[test]
+    fn read_limits_come_from_the_values_the_reader_enforces() {
+        let text = read(&DescriptionEnv {
+            read_lines: 500,
+            pdf_pages: 5,
+            ..env()
+        });
+        assert!(text.contains("up to 500 lines"));
+        assert!(text.contains("Maximum 5 pages per request."));
+    }
+
+    #[test]
+    fn the_vision_bridge_flag_changes_the_image_bullet() {
+        let on = read(&DescriptionEnv {
+            vision: true,
+            ..env()
+        });
+        let off = read(&DescriptionEnv {
+            vision: false,
+            ..env()
+        });
+        assert!(on.contains("presented visually"));
+        assert!(!off.contains("presented visually"));
+        assert!(off.contains("base64 `image` content block"));
+    }
+
+    #[test]
+    fn the_line_prefix_flag_changes_the_edit_guidance() {
+        let prefixed = edit(&DescriptionEnv {
+            line_prefix: true,
+            ..env()
+        });
+        let raw = edit(&DescriptionEnv {
+            line_prefix: false,
+            ..env()
+        });
+        assert!(prefixed.contains("as it appears AFTER the line number prefix"));
+        assert!(!raw.contains("line number prefix"));
+        assert!(raw.contains("without a line-number prefix"));
+    }
+}

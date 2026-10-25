@@ -43,18 +43,38 @@ const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// Maximum command timeout accepted.
 const MAX_TIMEOUT_MS: u64 = 600_000;
 
-/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
-const DESCRIPTION: &str = include_str!("descriptions/Bash.txt");
-
 /// The `Bash` tool: executes one shell command and returns its output.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Bash;
+///
+/// The description is **built** from the session environment (#304) — the profile shell, the
+/// dedicated tools this session advertises, and whether the working directory is a git repository
+/// — and then kept for the whole session (see [`crate::description`]).
+#[derive(Debug, Clone)]
+pub struct Bash {
+    description: String,
+}
 
 impl Bash {
-    /// A new `Bash` tool (stateless).
+    /// A `Bash` tool described for the captured reference environment.
+    ///
+    /// Session code builds the tool with [`Self::with_env`] so the guidance matches the tools it
+    /// actually advertises.
     #[must_use]
     pub fn new() -> Self {
-        Bash
+        Self::with_env(&crate::description::DescriptionEnv::captured())
+    }
+
+    /// A `Bash` tool whose description is rendered for `env`.
+    #[must_use]
+    pub fn with_env(env: &crate::description::DescriptionEnv) -> Self {
+        Self {
+            description: crate::description::bash(env),
+        }
+    }
+}
+
+impl Default for Bash {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -65,7 +85,7 @@ impl Tool for Bash {
     }
 
     fn description(&self) -> &str {
-        DESCRIPTION
+        &self.description
     }
 
     fn schema(&self) -> Value {
@@ -335,5 +355,28 @@ mod tests {
         assert!(Bash::new()
             .description()
             .starts_with("Executes a given bash command and returns its output."));
+    }
+
+    #[test]
+    fn description_is_rendered_from_the_session_environment() {
+        // #304: the description is BUILT per session. The captured environment renders the
+        // pinned reference bytes; a session outside a git repository must not be told to
+        // commit, and a session with no `Grep` must not be told to prefer it.
+        let captured = crate::description::DescriptionEnv::captured();
+        let reference = Bash::with_env(&captured);
+        assert!(reference.description().contains("# Committing changes with git"));
+
+        let no_git = crate::description::DescriptionEnv {
+            git: false,
+            ..crate::description::DescriptionEnv::captured()
+        };
+        let rendered = Bash::with_env(&no_git);
+        assert!(!rendered
+            .description()
+            .contains("# Committing changes with git"));
+        assert!(rendered
+            .description()
+            .contains("# Other common operations"));
+        assert!(!rendered.description().contains("{{"));
     }
 }

@@ -30,6 +30,36 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = Path("conformance/fixtures/tools/tools.json")
 DESCRIPTIONS = Path("crates/jack-tools/src/descriptions")
+
+# `Bash`, `Read` and `Edit` are NOT shipped as frozen strings: the reference builds each
+# description once per session from the environment (#304, note 15352). Their `.txt` files are
+# scaffolds with `{{slot}}` markers, and `crates/jack-tools/src/description.rs` renders the slots.
+# This gate checks the SCAFFOLD half: expand with the capture environment's values and require
+# the result to equal the capture byte for byte. The generated half is pinned by the Rust tests
+# beside the renderer (`the_dedicated_block_carries_every_captured_row`,
+# `the_vision_bridge_flag_changes_the_image_bullet`, …).
+TEMPLATES = ("Bash", "Read", "Edit")
+# The two large conditional blocks live in part files so the renderer and this gate read the SAME
+# bytes instead of each carrying a copy. They are inserted verbatim in the capture environment.
+PARTS = ("Bash.dedicated-tools.txt", "Bash.git.txt")
+# The capture's own environment. Each value is checked against the capture by the byte compare
+# below: a stale value reds here rather than passing silently.
+CAPTURE_ENV: dict[str, str] = {
+    "profile_shell": "bash or zsh",
+    "read_line_limit": "2000",
+    "pdf_max_pages": "20",
+    "image_guidance": (
+        "This tool allows Jack to read images (eg PNG, JPG, etc). When reading an image file"
+        " the contents are presented visually as Jack is a multimodal LLM."
+    ),
+    "line_prefix_guidance": (
+        "When editing text from Read tool output, ensure you preserve the exact indentation"
+        " (tabs/spaces) as it appears AFTER the line number prefix. The line number prefix"
+        " format is: line number + tab. Everything after that is the actual file content to"
+        " match. Never include any part of the line number prefix in the old_string or"
+        " new_string."
+    ),
+}
 # `Agent` lives in jack-core, not jack-tools, and is a *generated* description: the capture's
 # per-machine agent-type list is replaced by a static pointer, and the list itself travels in a
 # session-start system reminder (#304). The transform below is the declared divergence; everything
@@ -79,10 +109,45 @@ def load_fixture(path: Path) -> dict[str, str]:
     return observed
 
 
+def template_env(desc_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """The capture environment's slot values; the large blocks come from their part files."""
+    env = dict(CAPTURE_ENV)
+    for filename, slot in (
+        ("Bash.dedicated-tools.txt", "dedicated_tools_block"),
+        ("Bash.git.txt", "git_sections"),
+    ):
+        path = desc_dir / "parts" / filename
+        # A missing part leaves its slot unexpanded, which `expand_template` reports against the
+        # template that uses it — a part no template references is not a failure here.
+        if path.exists():
+            env[slot] = path.read_text(encoding="utf-8")
+    return env
+
+
+def expand_template(name: str, text: str, env: dict[str, str]) -> tuple[str, list[str]]:
+    """Render a scaffold for the capture environment; leftovers are failures, not passes."""
+    failures: list[str] = []
+    if "{{" not in text:
+        failures.append(
+            f"{name}.txt: no `{{{{slot}}}}` — the description is frozen, not environment-built (#304)"
+        )
+    out = text
+    for slot, value in env.items():
+        out = out.replace("{{" + slot + "}}", value)
+    if "{{" in out:
+        offset = out.index("{{")
+        failures.append(
+            f"{name}.txt: unexpanded slot {out[offset:offset + 40]!r} — the scaffold and the"
+            " renderer disagree"
+        )
+    return out, failures
+
+
 def check(fixture_path: Path, desc_dir: Path) -> list[str]:
     """Return the human-readable failures; empty means PASS."""
     observed = load_fixture(fixture_path)
     failures: list[str] = []
+    env = template_env(desc_dir)
 
     # The substitution table is a declaration, not a licence: a pair that no longer
     # matches the capture is stale (the fixture moved) and must be re-read, not
@@ -104,6 +169,9 @@ def check(fixture_path: Path, desc_dir: Path) -> list[str]:
             continue
         expected = apply_substitutions(observed[name])
         shipped = path.read_text(encoding="utf-8")
+        if name in TEMPLATES:
+            shipped, slot_failures = expand_template(name, shipped, env)
+            failures.extend(slot_failures)
         if shipped != expected:
             # Point at the first differing byte — a paraphrase usually diverges early.
             limit = min(len(shipped), len(expected))
@@ -125,6 +193,13 @@ def check(fixture_path: Path, desc_dir: Path) -> list[str]:
     for path in shipped_files:
         if path.name not in embedded:
             failures.append(f"{path.name}: no `include_str!` of it under {desc_dir.parent}")
+    # The part files are inserted into the scaffold at render time, so an un-embedded part would
+    # be a block no model ever reads — the same failure class as an un-embedded description.
+    for filename in PARTS:
+        if (desc_dir / "parts" / filename).exists() and f"parts/{filename}" not in embedded:
+            failures.append(
+                f"parts/{filename}: no `include_str!` of it under {desc_dir.parent}"
+            )
 
     return failures
 
@@ -384,6 +459,95 @@ def self_test() -> int:
             embed=False,
         )
 
+    # The environment-built scaffold arm (#304). Both directions are exercised: a
+    # capture-environment expansion passes; a drifted static char, an unexpanded slot, a frozen
+    # (slot-free) scaffold, a capture from a DIFFERENT environment and an un-embedded part block
+    # each go red.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        desc = tmpdir / "descriptions"
+        (desc / "parts").mkdir(parents=True)
+        (desc / "parts" / "Bash.dedicated-tools.txt").write_text("TOOLS", encoding="utf-8")
+        (desc / "parts" / "Bash.git.txt").write_text("GIT", encoding="utf-8")
+        fixture = tmpdir / "tools.json"
+
+        # `check` also asserts the voice-substitution table matches the capture; carry every
+        # needle in a second entry so this arm tests only the scaffold half.
+        voice_capture = (
+            "🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
+            "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\n"
+            "Local Claude session's socket\nClaude Code\n"
+        )
+        (desc / "Voice.txt").write_text(
+            apply_substitutions(voice_capture), encoding="utf-8"
+        )
+
+        def embed(parts: bool = True) -> None:
+            text = (
+                'const A: &str = include_str!("descriptions/Bash.txt");\n'
+                'const V: &str = include_str!("descriptions/Voice.txt");\n'
+            )
+            if parts:
+                text += (
+                    'const B: &str = include_str!("descriptions/parts/Bash.dedicated-tools.txt");\n'
+                    'const C: &str = include_str!("descriptions/parts/Bash.git.txt");\n'
+                )
+            (tmpdir / "demo.rs").write_text(text, encoding="utf-8")
+
+        def case_template(
+            label: str, expected_failures: int, template: str, capture: str
+        ) -> None:
+            fixture.write_text(
+                json.dumps(
+                    [
+                        {"name": "Bash", "description": capture},
+                        {"name": "Voice", "description": voice_capture},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            (desc / "Bash.txt").write_text(template, encoding="utf-8")
+            failures = check(fixture, desc)
+            results.append((label, len(failures) == expected_failures, failures))
+
+        clean_capture = "shell: bash or zsh\n2000 lines\n"
+        clean_template = "shell: {{profile_shell}}\n{{read_line_limit}} lines\n"
+        embed()
+        case_template(
+            "capture-environment scaffold expansion passes", 0, clean_template, clean_capture
+        )
+        case_template(
+            "a drifted scaffold line fails",
+            1,
+            clean_template.replace("shell:", "Shell:"),
+            clean_capture,
+        )
+        case_template(
+            "an unexpanded slot fails",
+            1,
+            clean_template + "loose {{nope}}\n",
+            clean_capture + "loose {{nope}}\n",
+        )
+        case_template(
+            "a frozen (slot-free) scaffold fails",
+            1,
+            clean_capture,
+            clean_capture,
+        )
+        case_template(
+            "a capture from a different environment fails",
+            1,
+            clean_template,
+            "shell: zsh\n2000 lines\n",
+        )
+        embed(parts=False)
+        case_template(
+            "a part block nothing embeds fails",
+            2,
+            clean_template,
+            clean_capture,
+        )
+
     failed = False
     for label, ok, failures in results:
         print(f"  {'ok:  ' if ok else 'FAIL:'} {label}")
@@ -418,8 +582,10 @@ def main(argv: list[str]) -> int:
     print(
         "TOOL-DESCRIPTIONS: PASS — every shipped description is the captured text"
         " after the declared voice substitutions (including the `jack-core` verbatim"
-        " SendMessage description), and the generated Agent description is the capture with"
-        " the per-machine agent list replaced by the declared pointer."
+        " SendMessage description); the generated Agent description is the capture with"
+        " the per-machine agent list replaced by the declared pointer; and the"
+        " environment-built Bash/Read/Edit scaffolds expand, in the capture environment, to"
+        " the captured bytes with every slot resolved."
     )
     return 0
 

@@ -23,24 +23,35 @@ use crate::{Outcome, Tool, ToolContext};
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
 
-/// The pinned description, verbatim from `conformance/fixtures/tools/tools.json` (#304).
-const DESCRIPTION: &str = include_str!("descriptions/Edit.txt");
-
 /// The `Edit` tool.
+///
+/// The description's line-prefix guidance is **built** from the same flag that decides whether
+/// `Read` numbers its output (#304), so the two tools' guidance cannot disagree.
 pub struct Edit {
     ledger: ReadLedger,
     /// The session's file-edit history, if this tool set is wired to one. When present, the file's
     /// pre-edit bytes are captured before the write so `/rewind` can restore it (#232).
     history: Option<Arc<SessionHistory>>,
+    description: String,
 }
 
 impl Edit {
-    /// A new `Edit` tool sharing the session read-ledger.
+    /// An `Edit` tool described for the captured reference environment.
+    ///
+    /// Session code builds the tool with [`Self::with_env`] so the description follows the
+    /// session's `Read` mode.
     #[must_use]
     pub fn new(ledger: ReadLedger) -> Self {
+        Self::with_env(ledger, &crate::description::DescriptionEnv::captured())
+    }
+
+    /// An `Edit` tool whose description is rendered for `env`.
+    #[must_use]
+    pub fn with_env(ledger: ReadLedger, env: &crate::description::DescriptionEnv) -> Self {
         Self {
             ledger,
             history: None,
+            description: crate::description::edit(env),
         }
     }
 
@@ -59,7 +70,7 @@ impl Tool for Edit {
     }
 
     fn description(&self) -> &str {
-        DESCRIPTION
+        &self.description
     }
 
     fn schema(&self) -> Value {
@@ -278,5 +289,26 @@ mod tests {
         assert!(Edit::new(new_ledger())
             .description()
             .starts_with("Performs exact string replacements in files."));
+    }
+
+    #[test]
+    fn description_is_rendered_from_the_session_environment() {
+        // #304: the line-prefix guidance follows the flag that decides whether `Read` numbers
+        // its output, so the two tools cannot disagree.
+        let raw = crate::description::DescriptionEnv {
+            line_prefix: false,
+            ..crate::description::DescriptionEnv::captured()
+        };
+        let rendered = Edit::with_env(new_ledger(), &raw);
+        assert!(rendered
+            .description()
+            .contains("without a line-number prefix"));
+        assert!(!rendered
+            .description()
+            .contains("AFTER the line number prefix"));
+        assert!(!rendered.description().contains("{{"));
+        assert!(Edit::new(new_ledger())
+            .description()
+            .contains("AFTER the line number prefix"));
     }
 }
