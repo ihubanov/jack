@@ -1,28 +1,32 @@
 # #303 S4 — mid-turn read side (design)
 
+**Notation:** the `#2NN` numbers in this document are **operator item numbers under issue #303**,
+not GitLab iids; GitLab iids in that range (`#201`, `#202`, `#203`) are unrelated issues.
+
 Scope authority: issue #303 note **15730** (ihubanov, 2026-10-24T15:46:30Z), which **replaces** the
 "Required" list of note 15726. Gap 1 from 15726 (inject memory below the fold budget) is **withdrawn**
 as already-correct behaviour: below the budget the history is verbatim and the pins' source turns are
 present, so a block would duplicate them; fail-open keeps the full history when there is nothing to
 inject.
 
-Base: `af574f41` (!712's merge commit, main tip 2026-10-24T15:47:35Z). Line cites re-anchored there.
+Base: `4440b8c4` (!735's merge commit, main tip 2026-10-25T18:00:17Z). Line cites re-anchored there
+and re-verified unchanged at `013247b7` (!733's merge, the rebase tip).
 
-## 1. Seam map (measured at `af574f41`)
+## 1. Seam map (measured at `4440b8c4`)
 
 | fact | site |
 |---|---|
-| one `request_messages` per model call | `crates/jack-core/src/agent.rs:1471` |
-| fold gate / cue / first-fold-only prefix | `agent.rs:1573-1575` / `:1579` / `:1586-1588` |
-| stable prefix + per-thread caches | `crates/jack-dynmem/src/virtualize.rs:409-501` (`FoldCache`) |
-| fold core, tail split/trim | `virtualize.rs:680-726`, `:701-704` |
-| tool batch appended as ONE user message | `agent.rs:1294-1298`; next request at loop top `:1222` |
-| pin write (fire-and-forget OS thread) | `agent.rs:1743-1785`, called at `:1266` (before the batch) |
-| pin read | `Arc<Mutex<ThreadState>>` `agent.rs:704`; `pins()` `thread.rs:515` |
-| attachment render (`<recalled-memory>`) | `agent.rs:2387-2401` |
-| `--debug` sink | `jack_provider::debug::log` (`crates/jack-provider/src/debug.rs:41-73`) |
+| one `request_messages` per model call | `crates/jack-core/src/agent.rs:1785` (the call) / `:1885` (definition) |
+| fold gate / cue / first-fold-only prefix | `agent.rs:1919` / `:1891-1894` / `:1927-1931`, `:1945` |
+| stable prefix + per-thread caches | `crates/jack-dynmem/src/virtualize.rs:479-554` (`FoldCache`) |
+| fold core, tail split/trim | `virtualize.rs:825-871` (`fold_history`), `:651` / `:704` |
+| tool batch appended as ONE user message | `agent.rs:1524-1529`; next request at loop top `:1380` (loop), `:1421-1422` (model call) |
+| pin write (fire-and-forget OS thread) | `agent.rs:2377-2429` (`record_tier`), spawn at `:2412`; called at `:1486` (before the batch) |
+| pin read | `Arc<Mutex<ThreadState>>` `agent.rs:761`; `pins()` `thread.rs:516` |
+| attachment render (`<recalled-memory>`) | `agent.rs:3141-3143` (`attachment_message`) |
+| `--debug` sink | `jack_provider::debug::log` (`crates/jack-provider/src/debug.rs:48-73`) |
 
-`run_with` (`agent.rs:1078`) calls `run_with_inner` (`:1140`) once per user turn; the inner loop
+`run_with` (`agent.rs:1228`) calls `run_with_inner` (`:1302`) once per user turn; the inner loop
 iterates model call + tool batch. "Once per turn" therefore means one qualifying attempt per
 `run_with_inner` invocation.
 
@@ -31,7 +35,7 @@ iterates model call + tool batch. "Once per turn" therefore means one qualifying
 ### 2.1 Fold recall re-runs on verbatim-tail token-cap overflow — the sole trigger
 
 `fold_history` reuses a cached prefix verbatim and only adopts a passed prefix when none is cached
-(`virtualize.rs:708-719`). Add `jack_dynmem::tail_overflows(history, limits, estimate) -> bool` that
+(`virtualize.rs:853-858`). Add `jack_dynmem::tail_overflows(history, limits, estimate) -> bool` that
 runs the **same** `split_tail_safe` + `trim_tail_to_cap` internals and reports whether the token trim
 dropped anything. In `request_messages`, when a cached prefix exists **and** `tail_overflows` is true,
 re-run recall (cue = the live resolved cue) and `set_stable_prefix` the fresh attachment before
@@ -42,8 +46,10 @@ that did **not** re-fold; the test is named accordingly.
 
 ### 2.2 Mid-turn associative recall — once per turn, after a tool batch
 
-New call `self.mid_turn_recall(&messages)` at `agent.rs:1309` (after the single tool-result user
-message is pushed, before `continue`).
+`request_messages` calls `self.mid_turn_recall(messages, &cue)` at `agent.rs:1899` — after
+`shape_request` (`:1898`) and before `append_memory_blocks` (`:1900`), i.e. on every request
+assembly, including the first request of a turn (the tool batch's tail cue, with the live ask as
+fallback, at `:2268`). The once-per-turn latch is the key comparison at `:2278`.
 
 - main thread only, and **below the fold budget too** — the read side is not a fold privilege
   (revised by #201; the earlier `should_virtualize` gate left a short session with no read side).
@@ -135,39 +141,44 @@ producer into the armed recall (`NoRecall` as the base when no store is armed), 
 The blocking wire call runs on a helper thread with a **1500 ms** deadline, because the client's own
 socket timeout is 60 s and a dead node must never stall the turn path.
 
-**Typed-link badges remain absent** (acceptance item 2): no `RecalledItem` metadata and no edge
-producer exist; deferred, not stubbed. See §3.
+**Typed-link badges** (acceptance item 2): the local producer and renderer have landed (split A);
+the badge-on-both-sides and `↓` ranked-last parts remain open. See §3.
 
-## 3. BLOCKED — typed-link badges (acceptance item 2) have no producer
+## 3. Typed-link badges (acceptance item 2) — producer landed; two parts remain open
 
-Acceptance item 2 needs stored contradiction / supersession relations at recall. No recall item in
-the tree carries them:
+Ruled split A has landed (`0779a2a7`, !719), so the badges are fed by stored memory, not a fixture.
+At `4440b8c4`:
 
-- `RecalledItem { id, text, source }` — `crates/jack-dynmem/src/virtualize.rs:99-107`; no domain,
-  stars, agents or edges.
-- The warm store is `Chunk { id, text, vec, meta: Option<Value> }`
-  (`crates/jack-dynmem/src/vector.rs:21-32`); the only production write,
-  `DynmemStore::record` (`crates/jack-core/src/dynmem.rs:275+`), sets `meta = {"sessionId": ...}`.
-  No edges.
-- `StoreRecall::recall_decisions` is empty by contract — "the first-class decisions tier … does not
-  exist yet" (`dynmem.rs:221-225`).
-- `jack-sage` has `MemoryRecord.corroboration_count` (`crates/jack-sage/src/response.rs:41`) but no
-  edge retrieval (no `get_links`), and there is **no** SAGE `RecallDeps` impl — only `StoreRecall`
-  (`dynmem.rs:195`) and test doubles.
-- The ontology that would produce edges (`docs/AGENTIC_HARNESS_SPEC.md` §13.7) is unbuilt.
+- `RecalledItem { id, text, source, links }` — `crates/jack-dynmem/src/virtualize.rs:100-110`;
+  `links` holds the typed relations the item's stored chunk carries.
+- The producer is `crates/jack-dynmem/src/edges.rs` (`classify_edges`, exported at `lib.rs:82`): at
+  capture time `DynmemStore::record` (`crates/jack-core/src/dynmem.rs:303+`) compares a new chunk
+  with its top recall candidates and writes the determinable relations into `meta.edges`.
+- The read-path filter is `dynmem.rs:162-172`, called at `:229-238`: an edge survives only when
+  **both** endpoints are in the returned set — the §13.7 rule, and the access-control rule that
+  keeps an edge from naming a chunk this reader may not see.
+- The renderer is `agent.rs:3163-3174` (`link_badge`) inside `:3181-3206`
+  (`attachment_with_header`): `Contradicts` renders as `⚠ contradicts <id>`, `Supersedes` as
+  `↓ supersedes <id>`; inert relations render nothing, and an item with no links is byte-identical
+  to the pre-badge render.
 
-A ⚠/↓ badge in an acceptance row would therefore be fed by a test fixture, not by stored memory — a
-mock witness. I am not writing a renderer against no producer (speculative dead code).
+Two parts of acceptance item 2 remain open, stated so they are not mistaken for done:
 
-Proposed split, for a ruling:
+1. **"⚠ on both"** — one edge is stored on the **newer** chunk and points at the older one, and the
+   badge is rendered on the item that carries it. A recalled pair therefore shows ⚠ on one side,
+   not both; the older side has no reverse edge to render.
+2. **"`↓` superseded, ranked last"** — `classify_edges` never mints `supersedes` (§13.7 reserves it
+   for a supersede judge: a wrong supersede drops a correct answer, a wrong contradicts only
+   over-warns). The `↓` badge is render-ready if a stored row exists, but no producer writes one
+   and no read-path rule ranks a superseded item last.
 
-- **A (local, recommended):** add a typed-edge channel to the warm store — capture-side classification
-  (§13.7) writes `meta.edges` when a memory is recorded; S4's read-path reasoner annotates the pool.
-  That is a write-side slice.
-- **B (substrate):** add `get_links` to `jack-sage` plus a link-bearing `RecallDeps`; network-backed,
-  so it also breaks "warm store only".
+The SAGE substrate half (split B — `get_links` plus a link-bearing `RecallDeps`) is **not** needed
+for either remaining part: both are warm-store read/write gaps. Network-backed edge retrieval stays
+unbuilt and outside "warm store only"; `jack-sage` still exposes `MemoryRecord.corroboration_count`
+(`crates/jack-sage/src/response.rs:41`) without `get_links`, and `StoreRecall::recall_decisions`
+remains empty by contract (`dynmem.rs:243-247`).
 
-Until one lands, S4 can claim acceptance 1 and 3, not 2.
+Until those two parts land, S4 can claim acceptance 1 and 3, not 2.
 
 ## 4. Witness lines (`--debug`)
 
@@ -183,7 +194,7 @@ There is no separate `latch fired` line: latch consumption is witnessed positive
 negatively by `skipped reason=already-fired` on the next batch.
 
 `crates/jack-core/tests/s4_midturn_recall.rs` drives the real loop against the installed debug sink
-(existing pattern, `agent.rs:3781-3793`) and asserts the on-disk `built`, `appended` and `re-recall`
+(existing pattern, `agent.rs:4679-4690`) and asserts the on-disk `built`, `appended` and `re-recall`
 lines — not exit status. The `pin-delta` line is witnessed at the request seam by the unit test
 `a_mid_turn_pin_rides_the_tail_with_the_prefix_bytes_unchanged` (a real tier write, the
 `<pin-delta>` attachment, and prefix byte equality); that test asserts the attachment rather than the
@@ -197,7 +208,8 @@ trace line.
    asserts the header and the after-the-tool-result position. The once-per-turn latch has its own
    unit row (`mid_turn_recall_fires_once_and_rides_after_the_tool_results`, a second batch sees no
    second query); `skipped reason=already-fired` is emitted on that path.
-2. **⚠ / ↓ rendering** — BLOCKED per §3.
+2. **⚠ / ↓ rendering** — producer and renderer landed (split A); the ⚠-on-both-sides and `↓`
+   ranked-last parts remain open per §3.
 3. **Mid-turn pin visible in the next same-turn request, prefix bytes unchanged** — write the pin
    through the real tier path (`ThreadState::observe_turn` with the scripted judge) after the first
    request, then assert the pin text in the next folded request's appended `<pin-delta>` and the
