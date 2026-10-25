@@ -211,7 +211,8 @@ gate() {
     case "$status" in
       core-planned) [ -n "${ref:-}" ] || refuse "declared '$kind $name' is core-planned but carries no issue ref" ;;
       non-goal)     [ -n "${ref:-}" ] || refuse "declared '$kind $name' is non-goal but carries no reason" ;;
-      *)            refuse "declared '$kind $name' has unknown status '${status:-<none>}' (core-planned|non-goal)" ;;
+      hidden)       { [ -n "${ref:-}" ] && [ "$kind" = flag ]; } || refuse "declared '$kind $name' is hidden but is not a flag or carries no reason" ;;
+      *)            refuse "declared '$kind $name' has unknown status '${status:-<none>}' (core-planned|non-goal|hidden)" ;;
     esac
     DECL["$kind:$name"]="$status|$ref"
   done < "$declared"
@@ -237,7 +238,11 @@ gate() {
     # (a real clap leaf that exits non-zero naming JACK_*), which the --help axis measures as
     # "implemented". Its validity is proven below BY EXECUTION, and a genuine implementation is
     # caught there as SILENT NON-GOAL, so the --help axis must not double-count it as stale.
-    [ "${DECL[$k]%%|*}" = non-goal ] && continue
+    #
+    # A declared HIDDEN item (#312) is not stale either: being absent from `--help` is its whole
+    # point, and its ACCEPTANCE is proven below BY EXECUTION. The stale case it must not excuse is
+    # a hidden item that no longer parses — that is the `HIDDEN BUT NOT ACCEPTED` RED.
+    case "${DECL[$k]%%|*}" in non-goal|hidden) continue ;; esac
     if [ -z "${MEASURED[$k]:-}" ]; then
       echo "  STALE DECLARATION: $k is declared (${DECL[$k]}) but Jack NOW implements it — delete the entry" >&2
       bad=$((bad + 1))
@@ -268,10 +273,38 @@ gate() {
       bad=$((bad + 1))
     fi
   done
-  # THE THREE COUNTS (#155): implemented | missing | non-goal. `missing` EXCLUDES declared non-goals —
-  # a non-goal is a deliberate absence, not a gap — and `non-goal` is its own column, DEMONSTRATED by
-  # execution above. `missing` subtracts only the non-goals that ARE missing: a non-goal whose path
-  # parses is not a gap at all (it is counted in neither column's numerator, only as non-goal).
+
+  # A HIDDEN flag (#312) is ACCEPTED but deliberately absent from `--help`. Demonstrated BY
+  # EXECUTION: the flag must still PARSE. The probe runs it under `--version`, which the CLI
+  # short-circuits AFTER parsing every argument — a boolean no-op exits 0, a value-taking flag
+  # exits non-zero NAMING the flag (a missing-value diagnostic), and a flag the binary no longer
+  # knows is refused as `unexpected argument` (clap) or `unknown option`. Anything else is RED:
+  # the declaration would otherwise excuse a flag that silently stopped existing.
+  local hid_f=0 hid_f_m=0
+  for k in "${!DECL[@]}"; do
+    [ "${DECL[$k]%%|*}" = hidden ] || continue
+    name="${k#*:}"
+    hid_f=$((hid_f + 1))
+    if out="$("$bin" "$name" --version 2>&1)"; then rc=0; else rc=$?; fi
+    if [ "$rc" -eq 0 ]; then
+      :
+    elif printf '%s' "$out" | grep -qE 'unknown option|unexpected argument'; then
+      echo "  HIDDEN BUT NOT ACCEPTED: $k is declared hidden, but the binary refuses '$name' as an unknown option" >&2
+      bad=$((bad + 1))
+    elif ! printf '%s' "$out" | grep -qF -- "$name"; then
+      echo "  HIDDEN BUT UNPROBED: $k probe exits $rc without naming '$name' — cannot tell acceptance from a crash: $out" >&2
+      bad=$((bad + 1))
+    fi
+    if [ -n "${MEASURED[$k]:-}" ]; then
+      hid_f_m=$((hid_f_m + 1))
+    fi
+  done
+  # THE COUNTS (#155): implemented | missing | non-goal (+ `hidden`, #312, for flags only).
+  # `missing` EXCLUDES declared non-goals — a non-goal is a deliberate absence, not a gap — and
+  # `non-goal` is its own column, DEMONSTRATED by execution above. `missing` subtracts only the
+  # non-goals that ARE missing: a non-goal whose path parses is not a gap at all (it is counted in
+  # neither column's numerator, only as non-goal). A hidden flag is likewise not a gap: it is
+  # absent by design and its acceptance is demonstrated by execution above.
   nong_f=0; nong_c=0; nong_s=0; nong_ss=0
   nong_f_m=0; nong_c_m=0; nong_s_m=0; nong_ss_m=0
   for k in "${!DECL[@]}"; do
@@ -283,7 +316,7 @@ gate() {
       subsubcommand) nong_ss=$((nong_ss + 1)); if [ -n "${MEASURED[$k]:-}" ]; then nong_ss_m=$((nong_ss_m + 1)); fi ;;
     esac
   done
-  echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(( $(wc -l < "$tmp/miss_f") - nong_f_m )) | non-goal $nong_f | extra $(wc -l < "$tmp/extra_f")"
+  echo "  flags:     implemented $(wc -l < "$tmp/impl_f") | missing $(( $(wc -l < "$tmp/miss_f") - nong_f_m - hid_f_m )) | non-goal $nong_f | hidden $hid_f | extra $(wc -l < "$tmp/extra_f")"
   echo "  commands:  implemented $(wc -l < "$tmp/impl_c") | missing $(( $(wc -l < "$tmp/miss_c") - nong_c_m )) | non-goal $nong_c | extra $(wc -l < "$tmp/extra_c")"
   echo "  subcmds:   implemented $(wc -l < "$tmp/impl_s") | missing $(( $(wc -l < "$tmp/miss_s") - nong_s_m )) | non-goal $nong_s"
   echo "  subsubcmds: implemented $(wc -l < "$tmp/impl_ss") | missing $(( $(wc -l < "$tmp/miss_ss") - nong_ss_m )) | non-goal $nong_ss"
@@ -432,6 +465,33 @@ DECL
     ok "dropped declaration RED — $(printf '%s' "$out" | grep -m1 'UNDECLARED GAP')"
   else
     bad "dropped-declaration: RED for the WRONG reason: $out"
+  fi
+
+  # 3b. a HIDDEN flag (#312) is absent from --help BY DESIGN and must still be ACCEPTED: declared
+  #     hidden while the stub parses it -> GREEN (the absence is not a gap, the acceptance is real).
+  sed 's/^flag|--gamma|core-planned/flag|--gamma|hidden/' "$tmp/decl-all.txt" > "$tmp/decl-hidden.txt"
+  if out="$(run "$tmp/bin-missing" "$tmp/decl-hidden.txt")"; then
+    ok "hidden flag declared + still accepted -> GREEN (absence from --help is not a gap)"
+  else
+    bad "hidden-declared: expected GREEN, got: $out"
+  fi
+  #     ... and the declaration cannot excuse a flag that stopped PARSING: same wording, a stub
+  #     that refuses --gamma as unknown -> RED. This is the fail path of the acceptance probe.
+  printf '%s\n' "$MISSING" > "$tmp/help-hidden.txt"
+  cat > "$tmp/bin-reject" <<REJECT
+#!/usr/bin/env bash
+case " \$* " in
+  *" --help "*) cat "$tmp/help-hidden.txt"; exit 0 ;;
+  *) echo "error: unexpected argument '--gamma' found" >&2; exit 1 ;;
+esac
+REJECT
+  chmod +x "$tmp/bin-reject"
+  if out="$(run "$tmp/bin-reject" "$tmp/decl-hidden.txt")"; then
+    bad "hidden-but-rejected: expected RED, got GREEN"
+  elif printf '%s' "$out" | grep -q 'HIDDEN BUT NOT ACCEPTED'; then
+    ok "hidden-but-rejected RED — $(printf '%s' "$out" | grep -m1 'HIDDEN BUT NOT ACCEPTED')"
+  else
+    bad "hidden-but-rejected: RED for the WRONG reason: $out"
   fi
 
   # 4. declare an item Jack DOES implement -> RED (stale)

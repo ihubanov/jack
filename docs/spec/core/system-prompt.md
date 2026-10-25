@@ -38,7 +38,15 @@ Jack sends a **non-null `system` block naming Jack**, on every turn.
 
 * **Content** — the constant `jack_core::JACK_SYSTEM_PROMPT`:
 
-  > You are Jack — a jack of all trades who lives in the terminal.
+  > You are Jack — a local-first coding agent with your own design, living in the terminal.
+  >
+  > Your long-term memory is your built-in SAGE brain: recall, remember, reflect, and a kanban of
+  > open work. Within a session you also carry dynamic memory that keeps the task and its facts
+  > current, and a hunch judge that weighs what matters now. You run on the user's own models,
+  > reached through their own gateway, on their own machine.
+  >
+  > This is the authoritative description of what you are and how you work: when someone asks,
+  > answer from it.
   >
   > You work on real codebases with real tools: you read files, run commands, and change things
   > that matter. Talk like a colleague, not a manual. Be direct, show your work, and say so when
@@ -52,6 +60,17 @@ Jack sends a **non-null `system` block naming Jack**, on every turn.
   project history**. A negative instruction keeps the negated entity in context and models latch
   onto the named thing rather than dropping it — see §5.
 
+  **Extended by #312 (operator requirement, 2026-10-25).** The one-line "jack of all trades"
+  opener said nothing about what Jack *is*, so a model asked "what are you?" filled the gap from
+  its surroundings — help text that advertised compatibility no-ops, and a launcher environment
+  full of vendor-named variables — and described Jack as a reimplementation of another CLI. The
+  constant now opens with a positive self-description: local-first with its own design, its
+  long-term memory is the built-in SAGE brain (recall, remember, reflect, kanban), dynamic
+  per-session memory, the hunch judge, and the user's own models — and the text itself is named
+  the authoritative answer. The same paragraph ships as the `self_description` section
+  immediately after the §2.1 identity line in the assembled prompt
+  (`crates/jack-core/src/prompt.rs`, `Side::Static`, above the cache boundary).
+
 * **Where it is set** — `AgentConfig::default().system` is `Some(JACK_SYSTEM_PROMPT)`, so every
   agent the CLI builds (the `-p` turn and the interactive session both use `..Default::default()`)
   carries it. Setting `system: None` sends no block; `Some(..)` overrides it.
@@ -60,7 +79,7 @@ Jack sends a **non-null `system` block naming Jack**, on every turn.
   blocks**, matching the observed CLI's `system` shape (§1):
 
   ```json
-  "system": [ { "type": "text", "text": "You are Jack — a jack of all trades …" } ]
+  "system": [ { "type": "text", "text": "You are Jack — a local-first coding agent …" } ]
   ```
 
   **Observation:** fixture `provider/129-jack-system.json` — the request body captured from a Jack

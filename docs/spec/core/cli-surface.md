@@ -66,6 +66,15 @@ records what the help text states about each flag.
 > CLI surface only — wire formats, protocol shapes and tool-output contracts stay parity-bound, and
 > generic flag names (`--name`, `--add-dir`, `--model`, `--verbose`) are NOT renamed.
 
+> **Hidden compatibility flags (operator requirement, #312 B, 2026-10-25).** Thirteen
+> accept-and-ignore flags (`--chrome`, `--no-chrome`, `--ide`, `--tmux`, `--from-pr`,
+> `--max-budget-usd`, `--betas`, `--file`, `--bare`, `--mcp-debug`, `--agent`, `--agents`,
+> `--worktree`) remain **accepted** and keep the dispositions below, but they no longer appear in
+> any `--help` surface. The Help-text column is the observed CLI's wording, kept here as
+> provenance; it is not what Jack prints for these flags any more. The surface ledger
+> (`conformance/surface-gaps.txt`) declares them `hidden`, and `ops/surface-coverage-gate.sh`
+> proves by execution that each still parses.
+
 | Flag (aliases) | Argument | Help-text semantics | Disposition | Grounding |
 |---|---|---|---|---|
 | `--add-dir` | `<directories...>` | Additional directories to allow tool access to | implemented | `main.rs:410` |

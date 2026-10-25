@@ -306,14 +306,14 @@ struct Cli {
     // ignored:** an unknown agent name is NOT an error — the observed contract is that the name is
     // accepted and a turn still runs (the name is never resolved to a definition).
     /// Agent for the current session. Accepted and ignored.
-    #[arg(long = "agent", value_name = "agent")]
+    #[arg(long = "agent", value_name = "agent", hide = true)]
     agent: Option<String>,
 
     // JSON object defining custom agents, e.g. `'{"reviewer": {"description": "…", "prompt":
     // "…"}}'` (#169). **Accepted and ignored:** a non-JSON value is SILENTLY ignored (the observed
     // contract — a bad value is not refused and a turn still runs); the object is not registered.
     /// JSON object defining custom agents. Accepted and ignored.
-    #[arg(long = "agents", value_name = "json")]
+    #[arg(long = "agents", value_name = "json", hide = true)]
     agents: Option<String>,
 
     // Pre-approve tools for this session (#164, surface parity S2). A **pre-approval list**, NOT a
@@ -396,7 +396,7 @@ struct Cli {
     // §#167), so the flag is accepted here and creation is a declared non-coverage — the worktree's
     // location and branch are unobserved and Jack has no existing convention to reuse.
     /// Create a git worktree for this session. Accepted and ignored.
-    #[arg(short = 'w', long = "worktree", value_name = "name", num_args = 0..=1, default_missing_value = "")]
+    #[arg(short = 'w', long = "worktree", value_name = "name", num_args = 0..=1, default_missing_value = "", hide = true)]
     worktree: Option<String>,
 
     // Provider wire adapter (#206 MR2): `openai-compat`, or Jack's default Messages-API wire.
@@ -692,52 +692,55 @@ struct Cli {
 
     // --- #155 bucket A: ACCEPT-AND-IGNORE flags. Each parses and does NOTHING; ignoring is the
     // correct behaviour for a local-gateway build, and the reason is on each line. They are read
-    // once in `acknowledge_noop_flags` (their entire behaviour) so no dead-code lint hides them. ---
+    // once in `acknowledge_noop_flags` (their entire behaviour) so no dead-code lint hides them.
+    // **Hidden from every help surface (#312):** a list of accepted-but-ignored compatibility
+    // flags reads as "this is a clone of another tool" and taught a model to describe Jack that
+    // way. Acceptance is unchanged — only the advertisement is gone. ---
     // Accepted and ignored: this build ships no browser bridge (#155 A).
     /// Accepted and ignored: no browser bridge.
-    #[arg(long = "chrome", action = ArgAction::SetTrue)]
+    #[arg(long = "chrome", action = ArgAction::SetTrue, hide = true)]
     chrome: bool,
     // Accepted and ignored: the negation of `--chrome`, which Jack never implements (#155 A).
     /// Accepted and ignored: the negation of --chrome.
-    #[arg(long = "no-chrome", action = ArgAction::SetTrue)]
+    #[arg(long = "no-chrome", action = ArgAction::SetTrue, hide = true)]
     no_chrome: bool,
     // Accepted and ignored: Jack ships no vendor IDE extension to auto-connect to (#155 A).
     /// Accepted and ignored: no vendor IDE extension.
-    #[arg(long = "ide", action = ArgAction::SetTrue)]
+    #[arg(long = "ide", action = ArgAction::SetTrue, hide = true)]
     ide: bool,
     // Accepted and ignored: Jack drives no terminal-emulator panes (#155 A).
     /// Accepted and ignored: no terminal-emulator panes.
-    #[arg(long = "tmux", action = ArgAction::SetTrue)]
+    #[arg(long = "tmux", action = ArgAction::SetTrue, hide = true)]
     tmux: bool,
     // Accepted and ignored: PR-linked sessions are a hosted-service feature Jack does not have
     // (#155 A).
     /// Accepted and ignored: no PR-linked sessions.
-    #[arg(long = "from-pr", value_name = "pr", num_args = 0..=1)]
+    #[arg(long = "from-pr", value_name = "pr", num_args = 0..=1, hide = true)]
     from_pr: Option<String>,
     // Accepted and ignored: Jack's endpoints are local, so there is no hosted cost to meter (#155
     // A).
     /// Accepted and ignored: no hosted cost to meter.
-    #[arg(long = "max-budget-usd", value_name = "amount")]
+    #[arg(long = "max-budget-usd", value_name = "amount", hide = true)]
     max_budget_usd: Option<String>,
     // Accepted and ignored: API beta headers are a vendor wire feature the local gateway decides,
     // not the client (#155 A).
     /// Accepted and ignored: beta headers are decided by the gateway.
-    #[arg(long = "betas", value_name = "betas", num_args = 1..)]
+    #[arg(long = "betas", value_name = "betas", num_args = 1.., hide = true)]
     betas: Vec<String>,
     // Accepted and ignored: Jack has no vendor file store to download resources from at startup
     // (#155 A).
     /// Accepted and ignored: no file store to download from.
-    #[arg(long = "file", value_name = "specs", num_args = 1..)]
+    #[arg(long = "file", value_name = "specs", num_args = 1.., hide = true)]
     file: Vec<String>,
     // Accepted and ignored: Jack already runs none of the vendor subsystems `--bare` skips (#155
     // A).
     /// Accepted and ignored: already the default here.
-    #[arg(long = "bare", action = ArgAction::SetTrue)]
+    #[arg(long = "bare", action = ArgAction::SetTrue, hide = true)]
     bare: bool,
     // Accepted and ignored: a deprecated alias (use `--debug`); Jack accepts it and does nothing
     // (#155 A).
     /// Accepted and ignored: deprecated alias for --debug.
-    #[arg(long = "mcp-debug", action = ArgAction::SetTrue)]
+    #[arg(long = "mcp-debug", action = ArgAction::SetTrue, hide = true)]
     mcp_debug: bool,
 }
 

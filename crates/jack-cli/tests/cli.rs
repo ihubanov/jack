@@ -163,6 +163,73 @@ fn the_ten_accept_and_ignore_flags_parse_and_change_nothing() {
 }
 
 #[test]
+fn compatibility_noops_are_hidden_from_help_and_still_parse() {
+    // #312: the accept-and-ignore compatibility flags stay ACCEPTED (behaviour unchanged) but no
+    // help surface advertises them. A printed list of "Accepted and ignored" flags reads as "this
+    // is a clone of another tool" — it is what taught a model to describe Jack that way.
+    let hidden = [
+        "--chrome",
+        "--no-chrome",
+        "--ide",
+        "--tmux",
+        "--from-pr",
+        "--max-budget-usd",
+        "--betas",
+        "--file",
+        "--bare",
+        "--mcp-debug",
+        "--agent",
+        "--agents",
+        "--worktree",
+    ];
+    for args in [&["--help"][..], &["-h"][..]] {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr:?}");
+        assert!(
+            !stdout.contains("Accepted and ignored"),
+            "{args:?} still advertises a no-op: {stdout:?}"
+        );
+        for flag in hidden {
+            assert!(
+                !stdout.contains(flag),
+                "{args:?} still lists `{flag}`: {stdout:?}"
+            );
+        }
+    }
+
+    // Still accepted, still behaviour-free (`--version` short-circuits after parsing).
+    let (vcode, vout, verr) = run(&["--version"]);
+    assert_eq!(vcode, Some(0), "{verr:?}");
+    for extra in [
+        &["--agent", "reviewer"][..],
+        &["--agents", "{}"][..],
+        &["--worktree"][..],
+        &["--worktree", "named"][..],
+    ] {
+        let mut args = vec!["--version"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run(&args);
+        assert_eq!(code, Some(0), "{extra:?} must be accepted: {err:?}");
+        assert_eq!(out, vout, "{extra:?} changed the output");
+        assert_eq!(err, verr, "{extra:?} wrote to stderr: {err:?}");
+    }
+}
+
+/// #312: the `mcp` command's own help surface carries no no-op advertisement either. Gated with
+/// `live-transport` because `mcp` is compiled only with the turn it serves — the same cfg as the
+/// subcommand (`main.rs` `TopSubcommand::Mcp`).
+#[cfg(feature = "live-transport")]
+#[test]
+fn the_mcp_help_surface_does_not_advertise_noops() {
+    let (code, stdout, stderr) = run(&["mcp", "--help"]);
+    assert_eq!(code, Some(0), "{stderr:?}");
+    assert!(
+        !stdout.contains("Accepted and ignored"),
+        "`jack mcp --help` still advertises a no-op: {stdout:?}"
+    );
+}
+
+#[test]
 fn the_four_refused_commands_refuse_by_name() {
     // #155 bucket D. They exist (so the surface gate counts them present) only to refuse, naming
     // what Jack does INSTEAD — never to act.
@@ -1043,8 +1110,13 @@ fn agents_is_a_real_subcommand_in_help() {
 
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, Some(0));
+    // #312: the flags stay accepted but are hidden from every help surface (see
+    // `compatibility_noops_are_hidden_from_help_and_still_parse`); the COMMAND stays advertised.
     for token in ["--agent", "--agents"] {
-        assert!(stdout.contains(token), "help must list {token}: {stdout:?}");
+        assert!(
+            !stdout.contains(token),
+            "help must hide {token} (#312): {stdout:?}"
+        );
     }
     assert!(
         stdout.contains("agents"),

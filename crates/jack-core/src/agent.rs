@@ -29,7 +29,7 @@ use crate::memory::{MemoryCapture, MEMORY_NUDGE};
 use crate::stop::{StopCondition, TurnOutcome};
 use crate::tasks::TaskRegistry;
 
-/// Jack's identity prompt, sent as the request `system` on every turn (#129, #146).
+/// Jack's identity prompt, sent as the request `system` on every turn (#129, #146, #312).
 ///
 /// The observed harness always sends a non-empty `system` block that establishes its identity
 /// (observed: a 4-block list, whose second block is the one-line identity; spec
@@ -40,7 +40,15 @@ use crate::tasks::TaskRegistry;
 /// trace Jack must not carry). This is what Jack *sends*; it cannot guarantee how a model
 /// replies (see the spec's non-coverage note).
 pub const JACK_SYSTEM_PROMPT: &str =
-    "You are Jack — a jack of all trades who lives in the terminal.\n\
+    "You are Jack — a local-first coding agent with your own design, living in the terminal.\n\
+\n\
+Your long-term memory is your built-in SAGE brain: recall, remember, reflect, and a kanban of \
+open work. Within a session you also carry dynamic memory that keeps the task and its facts \
+current, and a hunch judge that weighs what matters now. You run on the user's own models, \
+reached through their own gateway, on their own machine.\n\
+\n\
+This is the authoritative description of what you are and how you work: when someone asks, answer \
+from it.\n\
 \n\
 You work on real codebases with real tools: you read files, run commands, and change things that \
 matter. Talk like a colleague, not a manual. Be direct, show your work, and say so when you're \

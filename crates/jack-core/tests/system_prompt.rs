@@ -51,6 +51,27 @@ fn default_agent_config_carries_jacks_identity() {
     assert!(JACK_SYSTEM_PROMPT.contains("Jack"));
 }
 
+/// #312: the default prompt says **positively** what Jack is and how it works — its own design,
+/// the built-in SAGE brain, dynamic memory, the hunch judge, the user's own models — so a model
+/// asked "what are you?" has an answer that comes from Jack. No vendor names, no negations (#146).
+/// The CLI's assembled prompt carries the same paragraph as its `self_description` section.
+#[test]
+fn the_default_prompt_describes_jack_positively() {
+    for expected in [
+        "local-first coding agent with your own design",
+        "long-term memory is your built-in SAGE brain",
+        "dynamic memory",
+        "hunch judge",
+        "the user's own models",
+        "authoritative description",
+    ] {
+        assert!(
+            JACK_SYSTEM_PROMPT.contains(expected),
+            "JACK_SYSTEM_PROMPT is missing `{expected}`:\n{JACK_SYSTEM_PROMPT}"
+        );
+    }
+}
+
 #[test]
 fn wire_body_carries_a_system_block_naming_jack() {
     let req = request_with(AgentConfig::default().system);
