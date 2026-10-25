@@ -1029,8 +1029,9 @@ impl Session {
     /// pane's borders, with no residue of an overwritten line) — rendered *readably*.
     ///
     /// The pane is top-rule only since #173 (rows are unpadded-left text + trailing blanks) and
-    /// `ASSISTANT_LABEL` carries its own leading pad (#190's right-aligned `▸` gutter), so compare
-    /// against the full label after trimming only the trailing blanks.
+    /// `ASSISTANT_LABEL` is the column-0 `│ ` gutter (#319), so compare against the full label
+    /// after trimming only the trailing blanks. Full-row equality on purpose: a substring check
+    /// would also accept an answer row that merely quoted the marker mid-text.
     fn has_clean_reply(&self) -> bool {
         let want = format!("{ASSISTANT_LABEL}{REPLY}");
         self.grid_text().lines().any(|l| l.trim_end() == want)

@@ -3414,6 +3414,19 @@ mod tests {
             rows[tool].starts_with(TOOL_BULLET),
             "tool activity stays flush at column 0: \n{drawn}"
         );
+        // Negative arm: the two shapes must not be interchangeable. A render that indents BOTH
+        // the answer and the tool row to the gutter would satisfy the presence asserts above
+        // while destroying the separation this test exists to measure — red it in both
+        // directions: the tool row is not gutter-indented, and the answer row is not a
+        // column-0 tool bullet.
+        assert!(
+            !rows[tool].starts_with(JACK_GUTTER),
+            "the tool row must not adopt the answer gutter: \n{drawn}"
+        );
+        assert!(
+            !rows[first].starts_with(TOOL_BULLET),
+            "the answer must not adopt the tool bullet: \n{drawn}"
+        );
         // A blank separator between paragraphs stays EMPTY: an eight-space span would be copied
         // by a drag-select as content.
         let transcript = ui.transcript.lock().unwrap();
