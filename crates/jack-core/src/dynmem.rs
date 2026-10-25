@@ -711,7 +711,10 @@ mod tests {
             .recall_deps(RecallScope::session("sess-badge"))
             .search_transcript(None, "the deploy port is 9090", 1);
         assert_eq!(only_top.len(), 1, "k=1 returns exactly one item");
-        assert_eq!(only_top[0].id, "b", "the newer contradictory chunk ranks first");
+        assert_eq!(
+            only_top[0].id, "b",
+            "the newer contradictory chunk ranks first"
+        );
         assert!(
             only_top[0].links.is_empty(),
             "an edge to an endpoint outside the recalled set is dropped: {:?}",

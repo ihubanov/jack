@@ -331,7 +331,9 @@ fn an_objective_pin_writes_exactly_one_task_ledger_entry() {
     assert_eq!(objectives[0].domain, "project.test");
     assert_eq!(objectives[0].confidence, 0.90);
     assert!(
-        objectives[0].content.contains("Objective: \"ship the release gate\""),
+        objectives[0]
+            .content
+            .contains("Objective: \"ship the release gate\""),
         "the entry names the objective: {}",
         objectives[0].content
     );

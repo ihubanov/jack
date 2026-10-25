@@ -3434,7 +3434,10 @@ mod tests {
             let ContentBlock::Text { text } = &message.content[0] else {
                 panic!("recall attachment is a text block");
             };
-            assert!(text.contains(TRUSTED_CONTINUITY), "header on <{tag}>: {text}");
+            assert!(
+                text.contains(TRUSTED_CONTINUITY),
+                "header on <{tag}>: {text}"
+            );
             assert!(
                 text.contains("[⚠ contradicts a]"),
                 "the stored relation renders as a badge on <{tag}>: {text}"
@@ -3443,7 +3446,9 @@ mod tests {
                 !text.contains(" z]"),
                 "an inert `related` edge renders no badge on <{tag}>: {text}"
             );
-            witness(&format!("WITNESS #303-M1 tag={tag} badge=contradicts header=trusted"));
+            witness(&format!(
+                "WITNESS #303-M1 tag={tag} badge=contradicts header=trusted"
+            ));
         }
 
         let plain = jack_dynmem::RecalledItem {
