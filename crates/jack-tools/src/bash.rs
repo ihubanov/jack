@@ -364,7 +364,9 @@ mod tests {
         // commit, and a session with no `Grep` must not be told to prefer it.
         let captured = crate::description::DescriptionEnv::captured();
         let reference = Bash::with_env(&captured);
-        assert!(reference.description().contains("# Committing changes with git"));
+        assert!(reference
+            .description()
+            .contains("# Committing changes with git"));
 
         let no_git = crate::description::DescriptionEnv {
             git: false,
@@ -374,9 +376,7 @@ mod tests {
         assert!(!rendered
             .description()
             .contains("# Committing changes with git"));
-        assert!(rendered
-            .description()
-            .contains("# Other common operations"));
+        assert!(rendered.description().contains("# Other common operations"));
         assert!(!rendered.description().contains("{{"));
     }
 }

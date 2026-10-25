@@ -1,6 +1,6 @@
 //! **Environment-built tool descriptions** (#304).
 //!
-//! The reference does not advertise fixed description strings for `Bash`, `Read` and `Edit`:
+//! The pinned capture does not advertise fixed description strings for `Bash`, `Read` and `Edit`:
 //! each is **built once at session start from the environment** and then kept for the whole
 //! session, so the tool-schema prompt cache never breaks mid-session (issue #304, note 15352).
 //! The captured text (`conformance/fixtures/tools/tools.json`) is therefore a **scaffold**: the
@@ -90,7 +90,7 @@ pub struct DescriptionEnv {
 }
 
 impl DescriptionEnv {
-    /// The environment the reference capture was taken in.
+    /// The environment the pinned capture was taken in.
     ///
     /// Renders the captured bytes exactly; the per-tool `description_is_the_verbatim_reference_bytes`
     /// tests and the Python gate both rely on this being byte-identical to the capture.
@@ -153,7 +153,8 @@ When reading an image file the contents are presented visually as Jack is a mult
 
 /// The image bullet when the vision bridge is off (Jack's default): the file is forwarded as an
 /// as-is base64 `image` block, so a text-only model cannot see its pixels.
-const VISION_OFF_IMAGE_GUIDANCE: &str = "This tool can read image files (eg PNG, JPG, etc). With the \
+const VISION_OFF_IMAGE_GUIDANCE: &str =
+    "This tool can read image files (eg PNG, JPG, etc). With the \
 vision bridge off, the file is returned as a base64 `image` content block forwarded as-is; a model \
 without vision cannot see its pixels.";
 
@@ -173,11 +174,11 @@ no gutter.";
 pub fn bash(env: &DescriptionEnv) -> String {
     BASH_TEMPLATE
         .replace("{{profile_shell}}", &shell_phrase(&env.shell))
-        .replace("{{dedicated_tools_block}}", &dedicated_tools_block(&env.dedicated))
         .replace(
-            "{{git_sections}}",
-            if env.git { BASH_GIT } else { "\n\n" },
+            "{{dedicated_tools_block}}",
+            &dedicated_tools_block(&env.dedicated),
         )
+        .replace("{{git_sections}}", if env.git { BASH_GIT } else { "\n\n" })
 }
 
 /// The `Read` description for `env`.
@@ -211,7 +212,7 @@ pub fn edit(env: &DescriptionEnv) -> String {
 
 /// The name of the profile shell as the guidance states it.
 ///
-/// The capture was taken with a bash/zsh login shell and the reference phrases both the same way;
+/// The capture was taken with a bash/zsh login shell and both are phrased the same way;
 /// any other shell is named as itself, because the guidance is about *this* session's profile.
 fn shell_phrase(shell: &str) -> String {
     let base = Path::new(shell)

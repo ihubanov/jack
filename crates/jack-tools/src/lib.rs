@@ -266,8 +266,8 @@ impl ToolSet {
 }
 
 mod bash;
-pub mod description;
 mod deferred;
+pub mod description;
 mod edit;
 mod exit_plan;
 mod file_history;
@@ -324,10 +324,7 @@ pub fn default_set() -> ToolSet {
 #[must_use]
 pub fn default_set_with_history(history: Option<Arc<SessionHistory>>) -> ToolSet {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    default_set_with_history_in(
-        history,
-        &description::DescriptionEnv::from_process(&cwd),
-    )
+    default_set_with_history_in(history, &description::DescriptionEnv::from_process(&cwd))
 }
 
 /// The default built-in tool set described for `env` (#304).
