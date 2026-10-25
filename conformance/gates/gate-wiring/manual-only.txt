@@ -10,7 +10,8 @@
 # "unclassified"; five are gone because they were WIRED (four CI jobs over the shipped artifact,
 # and ops/ip-provenance-gate.sh resolved as a thin alias of a target CI already runs), not
 # because the reason got easier to write. `ops/plugin-confinement-gate.sh` (#161) left the list the
-# same way — it is now run by the `plugin-confinement` job over the shipped artifact. The two below
-# name a measured obstacle each.
+# same way — it is now run by the `plugin-confinement` job over the shipped artifact.
+# `ops/bundle-install-gate.sh` (#82) left the list the same way: the `bundle-install-gate-selftest`
+# job now runs its `--self-test`, including the fail-clean arm against the shipped install.sh. The
+# one entry below names a measured obstacle.
 ops/m3-mcp-gate.sh                # needs the LIVE gateway (JACK_BASE_URL + JACK_MODEL) and npx; the shared runner gets 403 from the endpoint (#198). Hand-run for M3 evidence.
-ops/bundle-install-gate.sh        # consumes the `build` artifact; no CI job block exists for it yet, and adding one is a `.gitlab-ci.yml` edit — jack-architect's file by the standing rule. DELETE this line in the commit that wires it — a wired gate needs no declaration.
