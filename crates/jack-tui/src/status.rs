@@ -276,6 +276,19 @@ pub fn spinner_verb(turn: u64) -> &'static str {
     SPINNER_VERBS[(turn as usize) % SPINNER_VERBS.len()]
 }
 
+/// The scanline spinner (#319): four quadrant cells that read as a blink running around the
+/// block. Jack's own mark, not a braille wheel borrowed from another CLI. The frame comes from
+/// the turn's elapsed clock rather than a tick counter: the renderer owns no timer, so the blink
+/// steps on whichever redraw the runner delivers (a streamed delta, a key, a tool event) instead
+/// of pinning a thread to animate a row between events.
+pub const SPINNER_FRAMES: [&str; 4] = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2597}"];
+
+/// The spinner frame for a turn that has been running `elapsed_ms` — one step per 120 ms.
+#[must_use]
+pub fn spinner_frame(elapsed_ms: u64) -> &'static str {
+    SPINNER_FRAMES[((elapsed_ms / 120) % SPINNER_FRAMES.len() as u64) as usize]
+}
+
 // ---------------------------------------------------------------------------------------------
 // T-33 / T-32 — the status row model
 // ---------------------------------------------------------------------------------------------
@@ -355,16 +368,24 @@ impl Row {
                 metrics,
                 interrupt,
             } => {
-                // The verb is ALWAYS the first segment; it turns red (the stall cue) once the turn
-                // has gone silent for `STALL_AFTER_MS`.
-                let mut segs = vec![Segment {
-                    text: format!("{verb}…"),
-                    token: if metrics.is_stalled() {
-                        Token::Error
-                    } else {
-                        Token::Spinner
+                // The row opens in Jack's own voice (#319): the accent-coloured wordmark, then the
+                // scanline frame with the turn's verb. The verb/frame turn red together (the stall
+                // cue) once the turn has gone silent for `STALL_AFTER_MS`.
+                let live = if metrics.is_stalled() {
+                    Token::Error
+                } else {
+                    Token::Spinner
+                };
+                let mut segs = vec![
+                    Segment {
+                        text: "jack \u{25b8} ".to_string(),
+                        token: Token::SpeakerJack,
                     },
-                }];
+                    Segment {
+                        text: format!("{} {verb}…", spinner_frame(metrics.elapsed_ms)),
+                        token: live,
+                    },
+                ];
                 // A short turn's row stays the verb alone; the clock and the token estimate arrive
                 // only after `ELAPSED_REVEAL_MS` (note 14874, U2). The count is the provider's
                 // completion total — never an invented `0` before it is reported.
@@ -588,7 +609,10 @@ mod tests {
         )
         .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
-        assert_eq!(joined, "Working…", "verb-only row under 30 s: {joined}");
+        assert_eq!(
+            joined, "jack \u{25b8} \u{2598} Working…",
+            "verb-only row under 30 s: {joined}"
+        );
     }
 
     /// #295-U2: after 30 s the row adds the elapsed clock, then `↓ N tokens` — the completion
@@ -609,7 +633,7 @@ mod tests {
         .segments();
         let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(
-            joined, "Working… 31.0s · ↓ 26.9k tokens",
+            joined, "jack \u{25b8} \u{259d} Working… 31.0s · ↓ 26.9k tokens",
             "revealed row: {joined}"
         );
         // No completion count reported yet ⇒ no estimate, never a fabricated `↓ 0`.
@@ -625,7 +649,10 @@ mod tests {
         .iter()
         .map(|s| s.text.as_str())
         .collect();
-        assert_eq!(none, "Working… 31.0s", "no invented estimate: {none}");
+        assert_eq!(
+            none, "jack \u{25b8} \u{259d} Working… 31.0s",
+            "no invented estimate: {none}"
+        );
     }
 
     /// #295-U2: the stall cue — after ~3 s with no new token the verb turns red, and one fresh
@@ -643,7 +670,7 @@ mod tests {
                 None,
             )
             .segments()
-            .remove(0)
+            .remove(1)
             .token
         };
         assert_eq!(
@@ -702,7 +729,10 @@ mod tests {
             .iter()
             .map(|s| s.text.as_str())
             .collect();
-        assert_eq!(joined, "Thinking…", "verb only: {joined}");
+        assert_eq!(
+            joined, "jack \u{25b8} \u{2596} Thinking…",
+            "verb only: {joined}"
+        );
         let late: String = Row::working(
             1,
             TurnMetrics {

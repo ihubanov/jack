@@ -26,6 +26,10 @@ serde_json = "1"
 # so we use the same number the widget uses. Same feature set the root reserves; no new dependency.
 ratatui = { version = "0.29", optional = true, features = ["unstable-rendered-line-info"] }
 crossterm = { version = "0.28", optional = true }
+# `localtime_r` for Jack's header clock (#319): the std library exposes UTC only, and spawning
+# `date` per message would make the transcript depend on an external process. libc is already in
+# the workspace's resolved graph (transitively), so this adds an edge, not a new package.
+libc = { version = "0.2", optional = true }
 # Transitive MSRV pin (#124): no code names `instability`; it is here so the bound is in the
 # resolved graph when `tui` is on — ratatui 0.29 -> instability 0.3.11+ -> darling 0.24 needs
 # rustc 1.88, while instability 0.3.10 (rustc 1.64) resolves darling 0.20.x (rustc 1.56)
@@ -48,6 +52,6 @@ default = ["headless"]
 headless = []
 # Placeholder. The ratatui/crossterm implementation lands at M5 and adds its deps here
 # (ratatui + crossterm, optional). Declared now so downstream feature-selection is stable.
-tui = ["dep:ratatui", "dep:crossterm", "dep:instability"]
+tui = ["dep:ratatui", "dep:crossterm", "dep:instability", "dep:libc"]
 # The herdr pane bridge (#88): publish this session's `UiEvent`s as herdr frames (plan §7-M6).
 herdr = ["dep:jack-herdr"]

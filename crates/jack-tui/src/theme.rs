@@ -84,6 +84,9 @@ pub enum Token {
     SpeakerUser,
     /// Jack's turn identity — the `[jack]` label and the full-height gutter (#319).
     SpeakerJack,
+    /// A quiet shade of the accent for the gutter bar and secondary marks (#319): the accent
+    /// marks the speaker, this recedes so the prose stays the loudest thing on the row.
+    SpeakerJackDim,
     /// The faint band behind a user turn (#319). Used as a *background*, never as text.
     UserBand,
     /// A horizontal rule that starts a new exchange (#319).
@@ -113,16 +116,17 @@ impl Token {
             Token::CodeNumber => 10,
             Token::SpeakerUser => 11,
             Token::SpeakerJack => 12,
-            Token::UserBand => 13,
-            Token::Rule => 14,
-            Token::Success => 15,
-            Token::Warning => 16,
+            Token::SpeakerJackDim => 13,
+            Token::UserBand => 14,
+            Token::Rule => 15,
+            Token::Success => 16,
+            Token::Warning => 17,
         }
     }
 
     /// Every token, in a fixed order — so a theme is a total function over the vocabulary and a
     /// missing arm is a compile error, not a silent fall-back.
-    pub const ALL: [Token; 17] = [
+    pub const ALL: [Token; 18] = [
         Token::RoleLabel,
         Token::ToolLine,
         Token::DimDetail,
@@ -136,6 +140,7 @@ impl Token {
         Token::CodeNumber,
         Token::SpeakerUser,
         Token::SpeakerJack,
+        Token::SpeakerJackDim,
         Token::UserBand,
         Token::Rule,
         Token::Success,
@@ -167,8 +172,10 @@ impl Theme {
         table: &[Rgb; Token::ALL.len()],
         overrides: &[(Token, Rgb)],
     ) -> Self {
-        let mut values: BTreeMap<Token, Rgb> =
-            Token::ALL.into_iter().map(|t| (t, table[t.index()])).collect();
+        let mut values: BTreeMap<Token, Rgb> = Token::ALL
+            .into_iter()
+            .map(|t| (t, table[t.index()]))
+            .collect();
         for (t, c) in overrides {
             values.insert(*t, *c);
         }
@@ -302,6 +309,7 @@ const DARK_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0xD1, 0x9A, 0x66), // CodeNumber  — orange
     Rgb::new(0x7F, 0xD7, 0xFF), // SpeakerUser — cool cyan: the operator's voice
     Rgb::new(0x39, 0xFF, 0x88), // SpeakerJack — phosphor green: Jack's one signature accent
+    Rgb::new(0x1F, 0x8A, 0x4C), // SpeakerJackDim — the same accent, receded for the gutter bar
     Rgb::new(0x12, 0x24, 0x1A), // UserBand    — a faint tint, background only
     Rgb::new(0x3A, 0x3A, 0x3A), // Rule        — the exchange divider
     Rgb::new(0x4F, 0xD3, 0x7A), // Success     — `ok`, a done badge
@@ -326,6 +334,7 @@ const LIGHT_TABLE: [Rgb; Token::ALL.len()] = [
     Rgb::new(0x8A, 0x5A, 0x1A), // CodeNumber
     Rgb::new(0x00, 0x5F, 0x87), // SpeakerUser
     Rgb::new(0x0F, 0x7A, 0x3F), // SpeakerJack
+    Rgb::new(0x5B, 0x9A, 0x74), // SpeakerJackDim
     Rgb::new(0xEE, 0xF7, 0xF1), // UserBand
     Rgb::new(0xC8, 0xC8, 0xC8), // Rule
     Rgb::new(0x0F, 0x7A, 0x3F), // Success
@@ -384,11 +393,7 @@ mod tests {
 
     #[test]
     fn no_color_wins_over_every_other_selector() {
-        let t = Theme::from_vars(
-            Some("1".into()),
-            Some("light".into()),
-            Some("15;7".into()),
-        );
+        let t = Theme::from_vars(Some("1".into()), Some("light".into()), Some("15;7".into()));
         assert_eq!(t.name(), "mono");
         for token in Token::ALL {
             assert_eq!(t.get(token), Rgb::DEFAULT_FG);
@@ -399,7 +404,10 @@ mod tests {
     #[test]
     fn an_empty_no_color_does_not_disable_colour() {
         // The convention: presence with a NON-EMPTY value disables colour.
-        assert_eq!(Theme::from_vars(Some(String::new()), None, None).name(), "dark");
+        assert_eq!(
+            Theme::from_vars(Some(String::new()), None, None).name(),
+            "dark"
+        );
     }
 
     #[test]
@@ -416,10 +424,19 @@ mod tests {
 
     #[test]
     fn a_light_terminal_background_selects_the_light_theme() {
-        assert_eq!(Theme::from_vars(None, None, Some("0;15".into())).name(), "light");
-        assert_eq!(Theme::from_vars(None, None, Some("15;0".into())).name(), "dark");
+        assert_eq!(
+            Theme::from_vars(None, None, Some("0;15".into())).name(),
+            "light"
+        );
+        assert_eq!(
+            Theme::from_vars(None, None, Some("15;0".into())).name(),
+            "dark"
+        );
         // Unparseable or absent: the dark default, never a panic.
-        assert_eq!(Theme::from_vars(None, None, Some("garbage".into())).name(), "dark");
+        assert_eq!(
+            Theme::from_vars(None, None, Some("garbage".into())).name(),
+            "dark"
+        );
         assert_eq!(Theme::from_vars(None, None, None).name(), "dark");
     }
 

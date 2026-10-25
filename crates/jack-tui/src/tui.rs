@@ -42,27 +42,31 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
 
-/// Transcript attribution (#145): the label drawn before the user's own turn. Kept apart from the
-/// assistant's so a gate can assert the user's turn *with its own attribution* — a form the model
-/// cannot produce by quoting the prompt back in its reply.
-const USER_PREFIX: &str = "  you \u{25b8} ";
-/// Continuation indent for a **multiline** user turn (T-11) — eight spaces, matching
-/// [`USER_PREFIX`]'s width, so a prompt spanning two lines reads as one attributed block rather than
-/// welding into `line1line2` (ratatui's `Line` eats `\n`, the #186 defect).
-const USER_CONT: &str = "        ";
-/// Transcript attribution (#145): the label drawn before the assistant's reply. **#190:** right-
-/// aligned in a fixed 8-cell gutter with the user's, then a `▸` and the text. The gutter is
-/// SPACES — no `│`/`▎` — so a drag-select copies the text, never a frame glyph.
-const ASSISTANT_PREFIX: &str = " jack \u{25b8} ";
-/// Continuation indent for every line of the answer after the first (#295 U8) — eight spaces,
-/// [`ASSISTANT_PREFIX`]'s width, matching [`USER_CONT`]. The answer therefore reads as ONE
-/// indented block hanging off its gutter, while tool activity stays at column 0 (`● Name(args)` /
-/// `⎿ …`); spaces, never a rule glyph, so a drag-select copies the text (#173).
-const ASSISTANT_CONT: &str = "        ";
+/// The user's turn reads as a typed command (#319): a shell-style prompt wordmark, then the
+/// operator's text. Kept apart from Jack's header so a gate can assert the user's turn *with its
+/// own shape* — a form the model cannot produce by quoting the prompt back in its reply.
+const USER_PROMPT: &str = "operator@jack \u{276f} ";
+/// Continuation indent for a **multiline** user turn (T-11) — spaces matching
+/// [`USER_PROMPT`]'s width, so a prompt spanning two lines reads as one attributed block rather
+/// than welding into `line1line2` (ratatui's `Line` eats `\n`, the #186 defect).
+const USER_CONT: &str = "                 ";
+/// Jack's turn opens with its own header line (`[jack] 23:41:07`) — machine identity plus a dim
+/// clock, replacing the old ` jack ▸ ` label (#319).
+const JACK_LABEL: &str = "[jack]";
+/// The gutter bar down the **full height** of Jack's reply (#319): the reply is a machine's output
+/// block, visibly distinct from the user's typed command. Unlike the old space gutter this IS
+/// copied by a drag-select — the operator's newest look supersedes #173's space-only rule for this
+/// one mark, and only this mark.
+const JACK_GUTTER: &str = "\u{2502} ";
+/// A one-glyph marker for the exchange rule above a user turn; [`decorate_row`] expands it to the
+/// pane width at draw time, so the transcript stores a single-row line rather than a
+/// width-dependent run of glyphs.
+const EXCHANGE_RULE: &str = "\u{2500}";
+>>>>>>> fcfa5d7d (feat(#319): speaker separation — command prompt, [jack] header + gutter)
 
 /// The thinking-block lead-in (`⋯`) — **T-24**. It sits in a 2-space indent, quieter than the
 /// ` jack ▸ ` prose gutter, because reasoning is context, not the answer; no frame glyph, so a
-/// drag-select copies only the text (#173).
+/// drag-select copies only the text (#173). Laid out beside Jack's gutter (#319).
 const THINKING_PREFIX: &str = "  \u{22ef} ";
 
 // The tool-call header bullet, result lead-in and continuation indent live in
@@ -265,6 +269,10 @@ pub struct TuiUi<B: Backend> {
     /// truncates back to here and re-emits, so the message is drawn exactly once and updated in
     /// place as more text arrives.
     assistant_start: Mutex<usize>,
+    /// The header clock of the open assistant message (#319): `HH:MM:SS`, captured when the
+    /// message's first text arrives and cleared with the block. Held apart from the buffer so a
+    /// re-render on each delta draws the same time instead of ticking the header while it streams.
+    assistant_clock: Mutex<Option<String>>,
     /// Buffered reasoning text for the current thinking block (**T-24**). Re-rendered in place as
     /// each delta arrives, exactly like [`TuiUi::assistant_buf`] — but drawn dimmed and, when the
     /// user collapsed it, as one summary row. Empty means no live block.
@@ -342,6 +350,7 @@ impl<B: Backend> TuiUi<B> {
             cwd: Mutex::new(PathBuf::from(".")),
             assistant_buf: Mutex::new(String::new()),
             assistant_start: Mutex::new(0),
+            assistant_clock: Mutex::new(None),
             thinking_buf: Mutex::new(String::new()),
             thinking_start: Mutex::new(0),
             thinking_len: Mutex::new(0),
@@ -933,6 +942,14 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript();
     }
 
+    /// Open a new exchange with a rule above the user's turn (#319). The stored row is one glyph;
+    /// [`decorate_row`] stretches it to the pane width on every draw, so the line never depends on
+    /// a width captured when the turn was typed.
+    fn push_exchange_rule(&self) {
+        let style = Style::default().fg(self.theme.lock().unwrap().resolve(Token::Rule));
+        self.push_styled(vec![Span::styled(EXCHANGE_RULE, style)]);
+    }
+
     /// Invalidate the wrapped-height cache after a transcript edit (T-20/T-22).
     fn bump_transcript(&self) {
         *self.transcript_version.lock().unwrap() += 1;
@@ -965,29 +982,38 @@ impl<B: Backend> TuiUi<B> {
         let start = *self.assistant_start.lock().unwrap();
         // Scope the theme/cache guards so no transcript or draw lock is taken while they are
         // held. The cache persists on `self`, so the next delta reuses these blocks (T-29).
+        let theme = self.theme.lock().unwrap().clone();
         let mut lines = {
-            let theme = self.theme.lock().unwrap();
             let mut cache = self.markdown_cache.lock().unwrap();
             render_markdown_cached(message, &theme, &mut cache)
         };
         if lines.is_empty() {
             return;
         }
-        let first = lines.remove(0);
-        let mut spans: Vec<Span<'static>> = vec![Span::raw(ASSISTANT_PREFIX)];
-        spans.extend(first.spans);
-        // #295 U8: hang every continuation off the same gutter so the answer is one indented
-        // block, visibly distinct from a column-0 tool row — see [`ASSISTANT_CONT`].
+        // #319: Jack's answer is a machine output block — a header row naming the speaker and the
+        // wall-clock time the message opened, then every body row behind the accent gutter. The
+        // clock is captured once per message (not per delta), so a streaming reply does not
+        // rewrite its own header.
+        let clock = self.assistant_clock();
         let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len() + 1);
-        out.push(Line::from(spans));
+        out.push(Line::from(vec![
+            Span::styled(
+                JACK_LABEL,
+                Style::default()
+                    .fg(theme.resolve(Token::SpeakerJack))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {clock}"),
+                Style::default().fg(theme.resolve(Token::DimDetail)),
+            ),
+        ]));
+        let gutter = Style::default().fg(theme.resolve(Token::SpeakerJackDim));
         for line in lines {
-            // A blank separator stays blank: indenting it would leave whitespace-only rows that a
-            // drag-select copies as spaces, and the run of spaces would read as content.
-            if line.spans.iter().all(|s| s.content.trim().is_empty()) {
-                out.push(Line::default());
-                continue;
-            }
-            let mut spans: Vec<Span<'static>> = vec![Span::raw(ASSISTANT_CONT)];
+            // A blank separator keeps the bar: the gutter runs the full height of the reply, so
+            // a paragraph break is a bar with no text after it, not a hole in the mark.
+            let mut spans: Vec<Span<'static>> = vec![Span::styled(JACK_GUTTER, gutter)];
+>>>>>>> fcfa5d7d (feat(#319): speaker separation — command prompt, [jack] header + gutter)
             spans.extend(line.spans);
             out.push(Line::from(spans));
         }
@@ -1000,6 +1026,18 @@ impl<B: Backend> TuiUi<B> {
         self.bump_transcript();
     }
 
+    /// The header clock for the open assistant message: `HH:MM:SS` local time, captured when the
+    /// message starts and kept until [`TuiUi::seal_assistant_block`].
+    fn assistant_clock(&self) -> String {
+        let mut slot = self.assistant_clock.lock().unwrap();
+        if let Some(clock) = slot.as_ref() {
+            return clock.clone();
+        }
+        let clock = clock_hms();
+        *slot = Some(clock.clone());
+        clock
+    }
+
     /// Seal the current assistant message block (#189). Any line that is **not** part of the
     /// message — a tool call/result, a notice, an error, the user's own turn — ends the block, so
     /// the next assistant delta opens a NEW block instead of re-rendering over those lines. Without
@@ -1008,6 +1046,7 @@ impl<B: Backend> TuiUi<B> {
     /// gate12/gate15 catch and the `post_tool_answer_*` unit test caught.
     fn seal_assistant_block(&self) {
         self.assistant_buf.lock().unwrap().clear();
+        *self.assistant_clock.lock().unwrap() = None;
         *self.assistant_start.lock().unwrap() = self.transcript.lock().unwrap().len();
     }
 
@@ -1213,7 +1252,11 @@ impl<B: Backend> TuiUi<B> {
                     .borders(Borders::ALL)
                     .title("transcript \u{b7} ctrl+o to close");
                 let inner = block.inner(f.area());
-                let body = Paragraph::new(transcript.clone()).wrap(Wrap { trim: false });
+                let decorated: Vec<Line<'static>> = transcript
+                    .iter()
+                    .map(|line| decorate_row(line.clone(), inner.width, &theme))
+                    .collect();
+                let body = Paragraph::new(decorated).wrap(Wrap { trim: false });
                 let lines = body.line_count(inner.width.max(1));
                 let tail = lines.saturating_sub(inner.height as usize);
                 let back = *self.scroll_back.lock().unwrap() as usize;
@@ -1231,7 +1274,16 @@ impl<B: Backend> TuiUi<B> {
             // rules, and a status row. The header carries model/cwd/branch so the top row is not a
             // bare word.
             let composer_line_count = composer.split('\n').count().max(1) as u16;
+            // #319: the startup banner stands above the header until the first turn lands, so it
+            // greets the operator and then yields the screen to the conversation. It is skipped on
+            // a frame too short or too narrow to hold it without squeezing the transcript.
+            let banner = if transcript.is_empty() {
+                banner_lines(f.area().width, f.area().height, &theme)
+            } else {
+                Vec::new()
+            };
             let chunks = Layout::vertical([
+                Constraint::Length(banner.len() as u16), // #319 ASCII mark
                 Constraint::Length(1),                   // header (#190)
                 Constraint::Min(1),                      // transcript
                 Constraint::Length(1),                   // rule above the composer (#200)
@@ -1240,6 +1292,9 @@ impl<B: Backend> TuiUi<B> {
                 Constraint::Length(1),                   // status
             ])
             .split(f.area());
+            if !banner.is_empty() {
+                f.render_widget(Paragraph::new(banner), chunks[0]);
+            }
             // The header (#190), dimmed chrome. Empty → a blank row (harmless).
             let header = self.header.lock().unwrap().clone();
             f.render_widget(
@@ -1247,7 +1302,7 @@ impl<B: Backend> TuiUi<B> {
                     header,
                     Style::default().fg(theme.resolve(Token::Hint)),
                 )),
-                chunks[0],
+                chunks[1],
             );
             // The transcript is **frameless** (#173 "never a box", extended by #295/U5). #173 banned
             // the four-sided `Block::bordered()` that flanked every row with `│` cells — a
@@ -1261,7 +1316,7 @@ impl<B: Backend> TuiUi<B> {
             // transcript, one above and one below the input. #173's substantive half — selectable
             // content is never boxed — is untouched; there is no box and now no frame row either.
             // Bordered boxes stay on DIALOGS (`render_dialog_overlay`), which are not drag-selected.
-            let inner = chunks[1];
+            let inner = chunks[2];
             // Auto-scroll to the newest content (#186), measured through the **cached** per-line
             // wrapped heights (T-20/T-22) rather than by re-wrapping the whole history every frame.
             // The pane is a fixed height; a top-anchored paragraph silently *clips* everything past
@@ -1276,9 +1331,12 @@ impl<B: Backend> TuiUi<B> {
             let (start, end, inner_scroll) = viewport_window(&heights, inner.height, back);
             let end = end.min(transcript.len());
             let start = start.min(end);
-            let window: Vec<Line<'static>> = transcript[start..end].to_vec();
+            let window: Vec<Line<'static>> = transcript[start..end]
+                .iter()
+                .map(|line| decorate_row(line.clone(), inner.width, &theme))
+                .collect();
             let body = Paragraph::new(window).wrap(Wrap { trim: false });
-            f.render_widget(body.scroll((inner_scroll, 0)), chunks[1]);
+            f.render_widget(body.scroll((inner_scroll, 0)), chunks[2]);
             // The composer prompt on its OWN row, followed by the live composer text (#132): the
             // user must see what they type. ratatui's draw is a *diff* against the previous buffer
             // and skips blank cells, so a plain ASCII space after `❯` is never emitted (the row
@@ -1290,7 +1348,7 @@ impl<B: Backend> TuiUi<B> {
             // `conformance/fixtures/tui/pty/main-ui.txt`): a visibly bounded input with no side
             // borders, so a drag never grabs a frame glyph and the input no longer looks adrift.
             let rule = "\u{2500}".repeat(f.area().width as usize);
-            f.render_widget(Paragraph::new(rule.clone()), chunks[2]);
+            f.render_widget(Paragraph::new(rule.clone()), chunks[3]);
             // The composer prompt (#132, T-10/T-11): the chevron on the FIRST physical line, a
             // two-cell continuation indent on the rest so a multiline buffer aligns under the text.
             // One `Line` per physical line; ratatui's diff writes only the cells that changed.
@@ -1309,7 +1367,7 @@ impl<B: Backend> TuiUi<B> {
                 };
                 c_spans.push(Line::from(vec![lead, Span::raw(l.to_string())]));
             }
-            f.render_widget(Paragraph::new(c_spans), chunks[3]);
+            f.render_widget(Paragraph::new(c_spans), chunks[4]);
             // T-40: the permission-mode indicator, right-aligned on the composer's FIRST row — the
             // "composer's indicator" the row names. Drawn only when the first composer line leaves
             // it room, so it can never clobber the text the user is typing. The label names the
@@ -1318,10 +1376,10 @@ impl<B: Backend> TuiUi<B> {
             let badge = format!(" {mode} ");
             let first_line = c_lines.first().map_or(0, |l| l.chars().count()) as u16;
             let badge_w = badge.chars().count() as u16;
-            if chunks[3].width > badge_w + first_line + 4 {
+            if chunks[4].width > badge_w + first_line + 4 {
                 let badge_area = Rect {
-                    x: chunks[3].x + chunks[3].width - badge_w,
-                    y: chunks[3].y,
+                    x: chunks[4].x + chunks[4].width - badge_w,
+                    y: chunks[4].y,
                     width: badge_w,
                     height: 1,
                 };
@@ -1333,19 +1391,19 @@ impl<B: Backend> TuiUi<B> {
                     badge_area,
                 );
             }
-            f.render_widget(Paragraph::new(rule), chunks[4]);
+            f.render_widget(Paragraph::new(rule), chunks[5]);
             // #213 (T-53): the completion dropdown, drawn as a small overlay at the bottom of the
             // transcript pane — directly above the composer. A list, not a box: no side borders.
             let matches = self.slash_matches.lock().unwrap().clone();
             if !matches.is_empty() {
                 let sel = *self.slash_sel.lock().unwrap();
                 let h = (matches.len() as u16)
-                    .min(chunks[0].height.saturating_sub(1))
+                    .min(chunks[2].height.saturating_sub(1))
                     .max(1);
                 let area = Rect {
-                    x: chunks[0].x,
-                    y: chunks[0].y + chunks[0].height.saturating_sub(h),
-                    width: chunks[0].width,
+                    x: chunks[2].x,
+                    y: chunks[2].y + chunks[2].height.saturating_sub(h),
+                    width: chunks[2].width,
                     height: h,
                 };
                 let lines: Vec<Line> = matches
@@ -1376,10 +1434,10 @@ impl<B: Backend> TuiUi<B> {
             // row, two cells in (past the `❯ `/continuation lead).
             let caret = *self.composer_cursor.lock().unwrap() as usize;
             let (caret_line, caret_col) = caret_line_col(&composer, caret);
-            let cursor_x = (chunks[3].x + 2 + caret_col as u16)
-                .min(chunks[3].x + chunks[3].width.saturating_sub(1));
-            let cursor_y = (chunks[3].y + caret_line as u16)
-                .min(chunks[3].y + chunks[3].height.saturating_sub(1));
+            let cursor_x = (chunks[4].x + 2 + caret_col as u16)
+                .min(chunks[4].x + chunks[4].width.saturating_sub(1));
+            let cursor_y = (chunks[4].y + caret_line as u16)
+                .min(chunks[4].y + chunks[4].height.saturating_sub(1));
             f.set_cursor_position((cursor_x, cursor_y));
             // Status row (#12, T-09/T-32/T-33). Three states, in precedence order:
             //   1. a set `status` — the app's stop label after a turn, or an error — wins;
@@ -1419,7 +1477,7 @@ impl<B: Backend> TuiUi<B> {
                 };
                 row_spans(&row, &theme)
             };
-            f.render_widget(Paragraph::new(Line::from(spans)), chunks[5]);
+            f.render_widget(Paragraph::new(Line::from(spans)), chunks[6]);
             if let Some(dialog) = &dialog {
                 render_dialog_overlay(f, dialog, selected);
             }
@@ -1653,6 +1711,110 @@ impl MarkdownCache {
     fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+/// #319: expand a stored transcript row into its drawn form.
+///
+/// Two shapes are width-dependent and are therefore stored as markers: the exchange rule (one
+/// glyph, stretched to the pane) and the user band (padded to the pane with the band's
+/// background). The wrapped-height cache measures the STORED row, so both expansions must stay
+/// exactly one row at the same width — the rule is cut to `width` and the band glue never passes
+/// it, which is why neither can be pre-expanded at push time.
+fn decorate_row(line: Line<'static>, width: u16, theme: &Theme) -> Line<'static> {
+    let width = width as usize;
+    let Some(first) = line.spans.first() else {
+        return line;
+    };
+    if line.spans.len() == 1 && first.content == EXCHANGE_RULE {
+        return Line::from(Span::styled(
+            "\u{2500}".repeat(width.max(1)),
+            Style::default().fg(theme.resolve(Token::Rule)),
+        ));
+    }
+    let is_user = first.content.starts_with(USER_PROMPT) || first.content == USER_CONT;
+    // NO_COLOR: the glyphs alone already separate the speakers (the prompt wordmark for the user,
+    // the gutter bar for Jack); a reverse-video wash would fight the terminal's own palette.
+    if !is_user || theme.is_mono() {
+        return line;
+    }
+    let band = theme.resolve(Token::UserBand);
+    let used: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    let mut spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|mut span| {
+            span.style = span.style.bg(band);
+            span
+        })
+        .collect();
+    if used < width {
+        spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(band),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// #319: Jack's startup mark — block letters on a roomy frame, a one-line wordmark on a narrow
+/// one, and nothing when the frame is too short to hold it without squeezing the transcript.
+///
+/// The mark is drawn only while the transcript is empty: it greets the operator at launch and
+/// yields the screen to the conversation at the first turn, so it never competes with content.
+fn banner_lines(width: u16, height: u16, theme: &Theme) -> Vec<Line<'static>> {
+    if width < 40 || height < 24 {
+        return Vec::new();
+    }
+    let style = Style::default().fg(theme.resolve(Token::SpeakerJack));
+    if width < 46 {
+        return vec![Line::from(Span::styled(" \u{2591} JACK \u{2591}", style))];
+    }
+    [
+        " \u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2557}  \u{2588}\u{2588}\u{2557}",
+        " \u{2588}\u{2588}\u{2551} \u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2588}\u{2588}\u{2557}\u{2588}\u{2588}\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}\u{2588}\u{2588}\u{2551} \u{2588}\u{2588}\u{2554}\u{255d}",
+        "\u{2588}\u{2588}\u{2554}\u{255d} \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2551}\u{2588}\u{2588}\u{2551}     \u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2554}\u{255d}",
+    ]
+    .into_iter()
+    .map(|row| Line::from(Span::styled(row, style)))
+    .collect()
+}
+
+/// `HH:MM:SS` in the machine's local time (#319) — the timestamp in Jack's header.
+///
+/// The standard library exposes UTC only, and spawning `date` on every message would make the
+/// transcript depend on an external process; `localtime_r` is the only dependency-free way to
+/// honour the machine's zone. A null return (an out-of-range clock) falls back to UTC seconds
+/// rather than printing a fabricated time.
+#[cfg(unix)]
+fn clock_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    // SAFETY: `tm` is a local this call owns, and `localtime_r` only writes through the pointer
+    // for the duration of the call; a null return is checked before `tm` is read.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        utc_hms(secs as u64)
+    } else {
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    }
+}
+
+/// The UTC fallback for a platform without POSIX time.
+#[cfg(not(unix))]
+fn clock_hms() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    utc_hms(secs)
+}
+
+/// Seconds since the epoch as a wall clock, without a timezone database.
+fn utc_hms(secs: u64) -> String {
+    let day = secs % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3_600, (day / 60) % 60, day % 60)
 }
 
 /// Render assistant text as markdown (#189): **GFM pipe tables → aligned, bordered columns**, ATX
@@ -2124,16 +2286,22 @@ impl<B: Backend + Send> Ui for TuiUi<B> {
             // so the transcript shows who is speaking and the user's message is never invisible.
             UiEvent::UserTurn { text, .. } => {
                 self.seal_thinking_block();
-                // T-11: a multiline prompt renders one row per physical line — the ` you ▸ `
-                // attribution on the first, an 8-space continuation indent on the rest. Pushing the
-                // raw text as a single `Line` would weld the lines (`Line` eats `\n`, the #186
-                // defect), so a two-line prompt must be split here.
+                // #319: the user's turn is a typed command — a rule opens the exchange, then the
+                // shell prompt and the operator's own words. T-11: a multiline prompt renders one
+                // row per physical line (the prompt on the first, `USER_CONT` on the rest);
+                // pushing the raw text as one `Line` would weld the lines (the #186 defect).
+                self.push_exchange_rule();
+                let style =
+                    Style::default().fg(self.theme.lock().unwrap().resolve(Token::SpeakerUser));
                 let mut lines = text.split('\n');
                 if let Some(first) = lines.next() {
-                    self.push_line(format!("{USER_PREFIX}{first}"));
+                    self.push_styled(vec![Span::styled(
+                        format!("{USER_PROMPT}{first}"),
+                        style.add_modifier(Modifier::BOLD),
+                    )]);
                 }
                 for cont in lines {
-                    self.push_line(format!("{USER_CONT}{cont}"));
+                    self.push_styled(vec![Span::styled(format!("{USER_CONT}{cont}"), style)]);
                 }
                 self.seal_assistant_block();
             }
@@ -2645,10 +2813,10 @@ mod tests {
         ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
         let text = frame(&ui);
         let lines: Vec<&str> = text.lines().collect();
-        let user = lines.iter().position(|l| l.contains("you \u{25b8} MARKER"));
-        let reply = lines
+        let user = lines
             .iter()
-            .position(|l| l.contains("jack \u{25b8} MARKER"));
+            .position(|l| l.contains("operator@jack \u{276f} MARKER"));
+        let reply = lines.iter().position(|l| l.contains("\u{2502} MARKER"));
         assert!(
             user.is_some(),
             "the user's turn needs its own attribution: \n{text}"
@@ -2658,6 +2826,137 @@ mod tests {
             user < reply,
             "the user's turn must appear before the reply: \n{text}"
         );
+    }
+
+    /// #319: the user's turn is a **typed command** — a full-width rule opens the exchange, the
+    /// prompt wordmark leads the text, and the band runs from column 0 to the pane edge.
+    #[tokio::test]
+    async fn a_user_turn_is_a_command_on_a_full_width_band() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "fix the failing test".into(),
+        })
+        .await;
+        let screen = frame(&ui);
+        let rows: Vec<&str> = screen.lines().collect();
+        let user = rows
+            .iter()
+            .position(|r| r.starts_with(USER_PROMPT))
+            .unwrap_or_else(|| panic!("the prompt row is missing: \n{screen}"));
+        assert!(
+            rows[user].contains("fix the failing test"),
+            "the operator's words follow the prompt: {screen}"
+        );
+        assert_eq!(
+            rows[user - 1],
+            EXCHANGE_RULE.repeat(60),
+            "a full-width rule opens the exchange: \n{screen}"
+        );
+        let term = ui.terminal.lock().unwrap();
+        let buf = term.backend().buffer();
+        let band = Theme::dark().resolve(Token::UserBand);
+        assert_eq!(
+            buf[(0, user as u16)].bg,
+            band,
+            "the band starts at column 0: \n{screen}"
+        );
+        assert_eq!(
+            buf[(59, user as u16)].bg,
+            band,
+            "the band reaches the pane edge: \n{screen}"
+        );
+    }
+
+    /// #319: Jack's reply is a machine block — a `[jack]` header carrying a dim wall clock, then
+    /// every body row behind the accent gutter, so the two speakers never look alike.
+    #[tokio::test]
+    async fn jacks_reply_opens_with_its_header_and_hangs_on_the_gutter() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "first line\nsecond line".into(),
+        })
+        .await;
+        let screen = frame(&ui);
+        let rows: Vec<&str> = screen.lines().collect();
+        let header = rows
+            .iter()
+            .position(|r| r.starts_with(JACK_LABEL))
+            .unwrap_or_else(|| panic!("the `[jack]` header is missing: \n{screen}"));
+        let clock = &rows[header][JACK_LABEL.len()..];
+        assert_eq!(clock.len(), 9, "` HH:MM:SS` follows the label: {clock:?}");
+        let digits: Vec<char> = clock.chars().skip(1).collect();
+        assert!(
+            digits[0..2].iter().all(char::is_ascii_digit)
+                && digits[2] == ':'
+                && digits[3..5].iter().all(char::is_ascii_digit)
+                && digits[5] == ':'
+                && digits[6..8].iter().all(char::is_ascii_digit),
+            "the header carries a wall clock, not a placeholder: {clock:?}"
+        );
+        let body = rows
+            .iter()
+            .position(|r| r.starts_with(JACK_GUTTER) && r.contains("first line"))
+            .unwrap_or_else(|| panic!("the first body row is not on the gutter: \n{screen}"));
+        assert!(
+            rows[body + 1].starts_with(JACK_GUTTER) && rows[body + 1].contains("second line"),
+            "the gutter runs the full height of the reply: \n{screen}"
+        );
+    }
+
+    /// #319: `NO_COLOR` keeps the shapes (prompt wordmark, rule, gutter) and drops the band — the
+    /// speakers are still separated when no hue is available.
+    #[tokio::test]
+    async fn no_color_keeps_the_shapes_and_drops_the_band() {
+        let ui = TuiUi::new(TestBackend::new(60, 12));
+        ui.set_theme(Theme::mono());
+        ui.emit(UiEvent::UserTurn {
+            turn: 1,
+            text: "mono turn".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "mono reply".into(),
+        })
+        .await;
+        let screen = frame(&ui);
+        let rows: Vec<&str> = screen.lines().collect();
+        let user = rows
+            .iter()
+            .position(|r| r.starts_with(USER_PROMPT))
+            .unwrap_or_else(|| panic!("the prompt survives NO_COLOR: \n{screen}"));
+        assert_eq!(
+            rows[user - 1],
+            EXCHANGE_RULE.repeat(60),
+            "the rule survives NO_COLOR: \n{screen}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with(JACK_GUTTER) && r.contains("mono reply")),
+            "the gutter survives NO_COLOR: \n{screen}"
+        );
+        let term = ui.terminal.lock().unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(
+            buf[(59, user as u16)].bg,
+            Theme::mono().resolve(Token::UserBand),
+            "no band is painted when colour is off: \n{screen}"
+        );
+    }
+
+    /// #319: the startup mark is three rows on a roomy frame, one row on a narrow one, and absent
+    /// when the frame is too short to hold it without squeezing the transcript.
+    #[test]
+    fn the_banner_collapses_and_yields_to_a_small_frame() {
+        let theme = Theme::dark();
+        let roomy = banner_lines(90, 30, &theme);
+        assert_eq!(roomy.len(), 3, "block letters on a roomy frame");
+        assert!(roomy[0].spans[0].content.contains('\u{2588}'));
+        assert_eq!(banner_lines(60, 24, &theme).len(), 1, "one-row wordmark");
+        assert!(banner_lines(39, 30, &theme).is_empty(), "too narrow");
+        assert!(banner_lines(90, 20, &theme).is_empty(), "too short");
     }
 
     /// #145: a normal end of turn draws no footer at all; an abnormal one draws plain English.
@@ -3497,7 +3796,7 @@ mod tests {
             "tool result line missing:\n{text}"
         );
         assert!(
-            text.lines().any(|l| l.contains("jack \u{25b8} AFTER_BBB")),
+            text.lines().any(|l| l.contains("\u{2502} AFTER_BBB")),
             "the post-tool answer was not rendered with its own attribution (#186):\n{text}"
         );
     }
@@ -3739,7 +4038,7 @@ mod tests {
         let text = frame(&ui);
         assert!(
             text.lines()
-                .any(|l| l.contains("you \u{25b8} LINE_ONE_ZZZ")),
+                .any(|l| l.contains("operator@jack \u{276f} LINE_ONE_ZZZ")),
             "the first line lost its attribution (T-11):\n{text}"
         );
         assert!(
