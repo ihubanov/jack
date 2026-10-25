@@ -108,7 +108,7 @@ def main(argv):
         # read once per message, so two `--record` runs a second apart would differ on that row
         # alone and the two-capture determinism arm (`--diff`) could never be IDENTICAL. The
         # harness knows it is recording, so the pin belongs here rather than in the renderer.
-        os.environ.setdefault("JACK_TUI_CLOCK", "00:00:00")
+        os.environ.setdefault("JACK_TUI_CLOCK", "00:00:00Z")
         os.execvp(a.cmd[0], a.cmd)
 
     import fcntl, struct, termios

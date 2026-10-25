@@ -1679,7 +1679,7 @@ def main(argv):
         # #319: Jack's `[jack] HH:MM:SSZ` header reads the wall clock once per message. A compared
         # frame must not depend on WHEN it was captured, so pin it here as well as in the capture
         # harness; the renderer honours the value verbatim.
-        "JACK_TUI_CLOCK": "00:00:00",
+        "JACK_TUI_CLOCK": "00:00:00Z",
     }
 
     # Each side gets its OWN fresh seeded HOME. The reference's startup FRAME is a function of

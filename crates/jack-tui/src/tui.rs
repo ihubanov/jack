@@ -2842,6 +2842,10 @@ mod tests {
     /// behind the accent gutter, so the two speakers never look alike. The clock's SHAPE is
     /// asserted here; its determinism is the capture harness's (it pins [`CLOCK_ENV`]), pinned by
     /// the pin assertion at the end of this test.
+    ///
+    /// The shape arm below renders an UNPINNED header, so it depends on `JACK_TUI_CLOCK` being
+    /// unset in the job that runs it. That holds today; if a job ever exports the pin into
+    /// `test`/`msrv-floor`, this reds for the env, not for a shape regression.
     #[tokio::test]
     async fn jacks_reply_opens_with_its_header_and_hangs_on_the_gutter() {
         let ui = TuiUi::new(TestBackend::new(60, 12));
@@ -2873,7 +2877,7 @@ mod tests {
         );
         // The live clock is the one nondeterministic cell in the grid; the capture harness pins
         // it, so this asserts the pin is honoured verbatim rather than re-formatted.
-        assert_eq!(header_clock(Some("00:00:00")), "00:00:00");
+        assert_eq!(header_clock(Some("00:00:00Z")), "00:00:00Z");
         let body = rows
             .iter()
             .position(|r| r.starts_with(JACK_GUTTER) && r.contains("first line"))
