@@ -777,6 +777,10 @@ mod tests {
     #[test]
     fn the_self_description_names_jacks_design() {
         let got = assemble(&facts());
+        // The paragraph is hard-wrapped in the constant, so compare on collapsed whitespace: where a
+        // line breaks is typography, not content, and pinning the wrap point would red the test on
+        // an innocent reflow. The required phrases still have to be present verbatim.
+        let flat = got.split_whitespace().collect::<Vec<_>>().join(" ");
         for expected in [
             "local-first coding agent with your own design",
             "long-term memory is your built-in SAGE brain",
@@ -788,7 +792,7 @@ mod tests {
             "authoritative description",
         ] {
             assert!(
-                got.contains(expected),
+                flat.contains(expected),
                 "the identity paragraph is missing `{expected}`:\n{got}"
             );
         }
