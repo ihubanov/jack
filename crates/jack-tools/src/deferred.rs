@@ -1450,9 +1450,13 @@ mod tests {
             stub("pdf_split", "Split one document into pages.", &[]),
         ];
         let solo = TokenOverlap.rank("merge", &pool).unwrap();
+        // Exactly one pair, with its score: +3 for the `merge` token (carried by one of two,
+        // so not shared noise) and +100 for the name boost, which fires only because
+        // `pdf_merge` actually carries the needle. `pdf_split` scores nothing — pinning both
+        // halves of the score is what shows the boost cannot leak to a tool without the name.
         assert_eq!(
-            solo.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
-            vec![0],
+            solo,
+            vec![(0, 103)],
             "a token carried by one of two tools still ranks that tool: {solo:?}"
         );
         let shared = TokenOverlap.rank("document", &pool).unwrap();
