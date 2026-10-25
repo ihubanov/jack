@@ -3458,7 +3458,9 @@ mod tests {
         };
         assert_eq!(
             *text,
-            format!("<recalled-memory>\n{TRUSTED_CONTINUITY}\n- the deploy port is 9090\n</recalled-memory>"),
+            format!(
+                "<recalled-memory>\n{TRUSTED_CONTINUITY}\n- the deploy port is 9090\n</recalled-memory>"
+            ),
             "empty links keep the header and the bullet prefix byte-identical"
         );
         witness("WITNESS #303-M1 control no_links=true badge=none bytes=unchanged");
