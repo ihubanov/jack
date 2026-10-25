@@ -58,9 +58,11 @@ message is pushed, before `continue`).
   subject as unchanged and keyed any cue made only of <3-char tokens to `""` (note 16164 finding
   2). All three sites are in `crates/jack-core/src/agent.rs`: the `cue_change_key` definition, the
   fold-side record (`st.last_cue = Some(cue_change_key(cue))`) and the compare in
-  `mid_turn_recall`. The witness is `a_reordered_cue_fires_its_own_mid_turn_recall` in
-  `crates/jack-core/tests/s4_midturn_recall.rs` — same word multiset, different order, two
-  `NEWFILE` queries on the new key and one on the old.
+  `mid_turn_recall`. Both directions are witnessed in `crates/jack-core/tests/s4_midturn_recall.rs`:
+  `a_reordered_cue_fires_its_own_mid_turn_recall` (same word multiset, different order → two
+  `NEWFILE` queries on the new key, one on the old) and
+  `a_whitespace_only_cue_edit_does_not_fire_a_second_recall` (an extra space and a line break → one
+  query, while a cue differing only in where a space falls still fires its own).
 - above the budget, a fold that runs a **fresh** recall records the cue as this key. The first
   request of a turn has no tool results, so the mid-turn cue falls back to the live cue the fold
   just used; without the recorded key the same subject would be queried twice and the second
