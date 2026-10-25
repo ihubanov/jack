@@ -2411,7 +2411,7 @@ mod tests {
     async fn a_foreground_child_report_is_folded_not_forwarded() {
         // #180 lead-voice ruling: this is the report-back path in agents.rs. A long child report
         // must reach the lead as a bounded SUMMARY, not at its original length.
-        let long = (1..=30)
+        let long = (1..=2_000)
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -2436,7 +2436,7 @@ mod tests {
             out.content
         );
         assert!(
-            !out.content.contains("line 30"),
+            !out.content.contains("line 2000"),
             "the child's output must not be forwarded whole"
         );
         assert!(out.content.lines().count() <= ReportFold::default().max_lines + 1);
@@ -2887,6 +2887,7 @@ mod tests {
 mod report_313_tests {
     //! #313: a child that ends without a text report never yields a bare "no report".
     use super::*;
+    use crate::agent::FOLD_MARKER;
     use crate::testing::StubProvider;
     use jack_provider::{Event, Quirks, StopReason};
 
@@ -2988,6 +2989,42 @@ mod report_313_tests {
         assert!(!can_take_nudge(&pending));
         assert!(can_take_nudge(&[user("task"), assistant(vec![])]));
         assert!(!can_take_nudge(&[user("task")]));
+    }
+
+    /// #318: a research child's findings reach the lead WHOLE. The old status-class fold (6 lines /
+    /// 600 chars) cut an Explore report to a stub the lead could not use.
+    #[tokio::test]
+    async fn a_research_size_report_reaches_the_lead_whole() {
+        let findings = (1..=80)
+            .map(|i| format!("crates/jack-core/src/x.rs:{i} finding number {i} with a reason"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let factory = move |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+                    Event::TextDelta {
+                        text: findings.clone(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ])),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = SubagentRunner::new(factory);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "map", "prompt": "map the crate", "subagent_type": "Explore"
+        }))
+        .unwrap();
+        let out = runner.spawn(spec).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("x.rs:80 finding number 80"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains(FOLD_MARKER), "{}", out.content);
     }
 
     #[tokio::test]
