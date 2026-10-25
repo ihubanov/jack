@@ -94,6 +94,7 @@ impl TaskEntry {
         let brief = self.brief.trim();
         self.description
             .as_deref()
+            .filter(|description| !description.trim().is_empty())
             .or_else(|| (!brief.is_empty()).then_some(brief))
             .or(self.agent_type.as_deref())
             .unwrap_or(brief)
@@ -559,6 +560,38 @@ mod tests {
         assert!(registry.cancel("a"));
         assert!(token.load(Ordering::SeqCst));
         assert!(!registry.cancel("missing"));
+    }
+
+    #[test]
+    fn the_label_prefers_description_then_brief_then_type() {
+        let mut task = entry("s", "  watch CI  ", true);
+        task.agent_type = Some("Explore".into());
+        assert_eq!(
+            task.label(),
+            "watch CI",
+            "a whitespace-free brief is trimmed and outranks the type"
+        );
+
+        task.description = Some("survey the parser".into());
+        assert_eq!(
+            task.label(),
+            "survey the parser",
+            "the model's description outranks the brief"
+        );
+
+        task.description = Some("   ".into());
+        assert_eq!(
+            task.label(),
+            "watch CI",
+            "a blank description is not a label — the blank test is on the trimmed value"
+        );
+
+        task.brief = "  ".into();
+        assert_eq!(
+            task.label(),
+            "Explore",
+            "with no usable title the type is the label"
+        );
     }
 
     #[test]
