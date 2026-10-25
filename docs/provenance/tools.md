@@ -95,5 +95,50 @@ counts (`25`, `2`) and the surfacing claim are unchanged.
 
 | 2026-10-24 | **`SendMessage` now carries the captured description, not a hand-written stand-in — the last tool Jack advertises that violated #304's done-when (#307).** `crates/jack-core/src/descriptions/SendMessage.txt` is the captured `description` (1 990 chars / 2 002 B) after the declared voice substitutions, `include_str!`-embedded by `crates/jack-core/src/team.rs`; the model no longer reads the 308 B paraphrase. **One substitution is new to the table:** `Local Claude session's socket` → `Local Jack session's socket` — the capture names the vendor's *session*, which the existing `Claude Code` → `Jack` pair does not match, and the whole word `Claude` is what `ops/anthropic-trace-gate.sh` reds on in an emitted string. Shipped: 1 988 chars / 2 000 B. Everything else in the captured text is true of Jack and ships unchanged: `ListPeers` exists (`crates/jack-peer/src/registry.rs`), and `team.rs` routes both `uds:` and `bridge:` addresses. `Skill` remains OUT of scope (#304 body): Jack advertises no Skill tool. **Gate:** `ops/tool-descriptions-gate.py` gains `check_core_verbatim` — every `*.txt` under `crates/jack-core/src/descriptions/` except the generated `Agent.txt` must equal the capture after the substitutions AND be `include_str!`ed, so a module that reverts to inline prose while leaving the captured file on disk fails rather than passes; three planted controls cover verbatim-pass, paraphrase-fail and nothing-embeds-fail, and the stale-pair control moved from 3 to 4 with the new pair. **Same push, a measurement label only:** `conformance/tools/tui_parity_gate.py` printed `raw {len(raw)} B, normalised {len(norm)} B` over `str` values — they are CHARACTER counts; the numbers are unchanged and the normalised count is now printed without its terminator so the two are comparable. **Declared non-coverage:** the `input_schema` per-property prose is still a concise stand-in; this row pins the tool `description` field only | `/usr/bin/python3.11 ops/tool-descriptions-gate.py --self-test` → 12/12 controls `ok:` and `SELF-TEST PASS` naming the new core arms; the live gate → `TOOL-DESCRIPTIONS: PASS` (every `jack-tools` file, the generated `Agent`, and `SendMessage.txt` equal the capture after the substitutions); shipped length pinned in `crates/jack-core/src/team.rs` (`send_message_description_is_the_captured_text`) as **two named measurements — 2 000 BYTES and 1 988 CHARACTERS**, each assert's failure message naming its unit and stating the other, so an encoding-only change reads as an encoding change rather than an edit (six em dashes at 3 B each = bytes − chars = 12) — plus opening line and substitution present; the token's absence is NOT asserted by a literal — a negative `contains(vendor)` is still an emitted vendor name to `ops/anthropic-trace-gate.sh` rule B (job `lint`, which redded this MR at that line), so the one-occurrence arithmetic 1 990 → 1 988 chars is the absence witness instead | `docs/spec/agents/skills-subagents-teams.md` §3.2; issue #307; #304 done-when ("every tool Jack advertises uses the observed description") | `conformance/fixtures/tools/tools.json` (capture, unchanged) and `crates/jack-core/src/descriptions/SendMessage.txt` (shipped bytes) | `crates/jack-core/src/team.rs`, `ops/tool-descriptions-gate.py`, `conformance/tools/tui_parity_gate.py` |
 
+# #310 — the #305 acceptance remainder: one session, a byte bound, and a reachable load-then-call
+
+**The three gaps.** Issue #305's acceptance set was six items; !729 landed the idle-0 eviction clause
+and the shared stage-2 gate, and its `--debug` witness was two independent single-turn selectors.
+Notes 15342/15350 ask for a scripted session whose advertised set moves turn by turn, a prompt-size
+bound against #304's full descriptions, and a core-harness attempt at the stub → `find_tools` → call
+path that note 15777 recorded unreachable **from the plain CLI surface**. #310 carries the three
+remaining witnesses. No reference surface was probed for them: the session and the bound are
+properties of the jack runtime implied by the spec's §7/§8 selection contract, and the load path is
+the behaviour !729 fixed.
+
+**N3 — the advertised set is a property of the SESSION.** `a_scripted_session_advertises_only_the_relevant_tools_turn_by_turn`
+drives ONE `DeferredSelector` through five scripted turns (edit → web lookup → two neutral sweeps →
+messaging). The eager core is present on every turn; the web tools join only the lookup turn; the
+two neutral turns age them past the 3-turn idle policy, so the messaging turn advertises
+`SendMessage` and neither web tool. The `--debug` sink is shared process-wide
+(`debug::install` is first-wins), so the witness selects its three lines by shape — `stubs=3` for
+the eager-only turn, `stubs=1`+`WebSearch` for the lookup, `stubs=2`+`SendMessage` for the
+messaging — and asserts they appear in session order. The requests are deliberately token-neutral
+(`queue job`, `zzz qqq`): `TokenOverlap` has no stopword list, so a function word would score and
+re-load a tool the sweep is meant to age.
+
+**D3 — the prompt is byte-exactly the eager core plus the loaded tools.** `the_advertised_prompt_is_the_eager_core_plus_only_the_loaded_tools`
+builds the REAL default surface (`default_set_with_history` + `advertised_tool_definitions`, so the
+#304 captured descriptions are in play), arms the selector, and measures the serialized tool array
+for two turns. Before any load, every advertised name is in `EAGER_CORE` and the full catalogue is
+strictly larger (the pooled description is kept out); after a load, exactly one definition joins and
+the byte count equals `eager_bytes + webfetch_bytes + 1` — the element's own bytes plus the ONE
+comma that joins it to the array (the enclosing brackets are unchanged, so they cancel) — measured
+arithmetic, not an assertion by name only. The first draft asserted `- 1`; the hand arithmetic is
+`W + 1`, and the test now pins that.
+
+**D2 — the load-then-call path IS reachable through a real turn.** `a_real_turn_loads_the_stub_and_the_next_turn_calls_it`
+drives `Agent::run_with` with a scripted `StubProvider` and a runner that dispatches through the
+session's own `ToolSet`. Turn 1's request advertises `find_tools` and not `pdf_merge`; the model
+calls the real loader, whose answer advertises the pooled tool; turn 2 of the same session
+advertises `pdf_merge`, the model calls it, and the tool's own `Outcome` ("merged") is recorded by
+the runner. This does not contradict note 15777, which scoped its finding to the plain CLI launch
+surface — the fallback the issue allowed (a recorded unreachability) is therefore not needed.
+
+**Evidence.** The witness for each row is the test's own `WITNESS #310-…` fd-2 line in the CI
+trace (libtest captures the print macros for a passing test, so the writers bypass them). The rows
+are green claims only once the `test` job at this branch's head says so; this fragment records the
+measurement design, not a CI result.
+
 | 2026-10-23 | **`Write`'s NEW-FILE success contract is EXECUTED by the conformance suite, not merely captured (#41, #192 §C.6).** `fixtures/tools/invoke-write-new.meta.json` (active) pins the reference bytes from `tools/edit-write.json` `write.new_file`: content `File created successfully at: <path>` and `toolUseResult {type:"create", filePath, content, structuredPatch:[], originalFile:null}`. To make a MUTATING case honest, `conformance/runner.py` gained a `workspace` seam for `kind:"tool"`: the manifest's `workspace.files` is materialized in a `mkdtemp`, `$WORKSPACE` in `invoke.input` resolves to it, the binary runs with that directory as cwd, and the tree is deleted afterwards. Without it a success Write would write into the invoking tree — passing once, failing on every later run, and dirtying a developer checkout. A `workspace` normaliser maps the scratch root to `<WORKSPACE>` on both sides (including `json_subset`); using the token or the normaliser without a `workspace` block is a validation ERROR, so a typo cannot silently compare a literal `$WORKSPACE`. **The Edit-success half is declared, not faked:** `fixtures/tools/invoke-edit-success.meta.json` is `pending` because `jack --invoke-tool` (`crates/jack-cli/src/main.rs:1622`) builds a fresh `jack_tools::default_set()` per process, so the shared `ReadLedger` is empty and Edit always takes the §1 refusal — the §2.1 success branch is unreachable until a turn-level driver performs `Read → Edit` in one process | Ran the new case through `conformance/runner.py --fixtures-dir <tmp> --jack-bin <shipped jack>`: **1 active passed**. Negative control on the SAME manifest with the workspace pre-seeded at `notes.md` → the case FAILS, and the diff is the §1 gate (`status: expected 'ok', got 'error'`; content `<tool_use_error>File has not been read yet…</tool_use_error>`), proving the pass came from the writable workspace and not from a vacuous expectation. `python3 conformance/runner.py --self-test` now also covers the seam: WITH a workspace the stub case passes and the file lands in the scratch root (never in the runner's cwd), WITHOUT the `workspace` normaliser the same case fails, and `$WORKSPACE` without a `workspace` block is rejected by `validate_meta` | `#41`, `#192`; `docs/spec/tools/edit-write.md` §3.1, §6 | `tools/invoke-write-new.meta.json`, `tools/invoke-edit-success.meta.json`, `conformance/runner.py` |
 
