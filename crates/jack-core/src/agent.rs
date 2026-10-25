@@ -278,11 +278,15 @@ pub const FOLD_MARKER: &str = "\u{2026} folded: full report retained as evidence
 
 impl Default for ReportFold {
     fn default() -> Self {
-        // A status-class fold: a handful of lines, not a report. Chosen so a lead's context (and
-        // thus its reply) can hold the *conclusion* of a teammate without the *write-up*.
+        // #318: a SIZE guard, not a summary. The lead must READ what its child found — a research
+        // child's findings are the work product, and folding them to a status line (the old 6
+        // lines / 600 chars) left the lead re-dispatching children it could not hear. The #180
+        // operator ruling ("clear short and simple in its communication with the user") governs
+        // what the lead SAYS to the user, which is the lead prompt's job — not what it reads.
+        // The cap only stops a runaway child from flooding the lead's context.
         Self {
-            max_lines: 6,
-            max_chars: 600,
+            max_lines: 1_500,
+            max_chars: 24_000,
         }
     }
 }
@@ -5068,7 +5072,7 @@ mod tests {
         // #180 lead-voice ruling: a teammate's report is FOLDED to a summary on the LEAD's side —
         // the child's output must not enter the context at its original length, and the full
         // report must survive as evidence.
-        let long = (1..=40)
+        let long = (1..=2_000)
             .map(|i| format!("detail line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -5122,14 +5126,14 @@ mod tests {
         );
         assert!(injected.contains("folded"), "the fold must be marked");
         assert!(
-            !injected.contains("detail line 40"),
+            !injected.contains("detail line 2000"),
             "the child's output must NOT be forwarded at length"
         );
 
         // Evidence on request: the FULL report is retained and retrievable.
         let full = channel.retained("spawn-9").expect("retained evidence");
         assert_eq!(full.report, long, "the whole report survives as evidence");
-        assert!(full.report.contains("detail line 40"));
+        assert!(full.report.contains("detail line 2000"));
     }
 
     // ---- #223 report-back gate -------------------------------------------------------------
@@ -5502,7 +5506,7 @@ mod tests {
     #[test]
     fn the_fold_contract_caps_lines_and_chars() {
         let fold = ReportFold::default();
-        let long_lines = (1..=100)
+        let long_lines = (1..=2_000)
             .map(|i| format!("l{i}"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -5513,7 +5517,7 @@ mod tests {
         );
         assert!(folded.ends_with(FOLD_MARKER));
         // A single over-long line is char-capped (char-boundary safe).
-        let one_long = "x".repeat(10_000);
+        let one_long = "x".repeat(100_000);
         let folded = fold.fold(&one_long);
         assert!(folded.len() <= fold.max_chars + FOLD_MARKER.len() + 1);
         // A short report is untouched (the fold does not degrade the common case).
