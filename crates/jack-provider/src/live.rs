@@ -432,7 +432,9 @@ mod tests {
     }
     impl std::error::Error for Layer {
         fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-            self.1.as_deref().map(|l| l as &(dyn std::error::Error + 'static))
+            self.1
+                .as_deref()
+                .map(|l| l as &(dyn std::error::Error + 'static))
         }
     }
 
@@ -442,7 +444,10 @@ mod tests {
             "error sending request for url (http://gw:9510/v1/messages)",
             Some(Box::new(Layer(
                 "client error (SendRequest)",
-                Some(Box::new(Layer("connection closed before message completed", None))),
+                Some(Box::new(Layer(
+                    "connection closed before message completed",
+                    None,
+                ))),
             ))),
         );
         assert_eq!(
@@ -458,7 +463,10 @@ mod tests {
             "error sending request: connection refused",
             Some(Box::new(Layer("connection refused", None))),
         );
-        assert_eq!(error_chain(&err), "error sending request: connection refused");
+        assert_eq!(
+            error_chain(&err),
+            "error sending request: connection refused"
+        );
     }
 
     use super::*;
