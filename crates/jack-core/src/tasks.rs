@@ -33,6 +33,19 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+/// Which clock expired for a child reported by [`TaskRegistry::mark_stalled`] (#306 S2).
+///
+/// Two clocks decide, so a bare `(id, idle_secs)` pair cannot tell the two failures apart: one
+/// child never started streaming while the other started and then wedged. The notice emitter
+/// needs that distinction, so the predicate names it here rather than inferring it from the id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallCause {
+    /// The model call was dispatched, no chunk had arrived, and the first-byte budget is spent.
+    NoFirstChunk,
+    /// Chunks had arrived, then the delta clock went idle for at least the stall limit.
+    WedgedMidStream,
+}
+
 impl TaskStatus {
     /// The trace spelling.
     #[must_use]
@@ -268,8 +281,10 @@ impl TaskRegistry {
     }
 
     /// Mark every live child that has stopped making **forward progress** as
-    /// [`TaskStatus::Stalled`] and return the transitions (id, idle seconds) so the caller can
-    /// emit one notice each.
+    /// [`TaskStatus::Stalled`] and return the transitions `(id, idle seconds, cause)` so the
+    /// caller can emit one notice each. `cause` says which clock expired — [`StallCause`] — so a
+    /// notice can distinguish "no first chunk within the first-byte budget" from "wedged after
+    /// deltas" without inspecting the id.
     ///
     /// Two clocks decide, not one (#306 S2): a child whose model call is still in flight and has
     /// not emitted its first chunk yet is *slow to start*, not stalled, until `ttfb` has elapsed
@@ -283,7 +298,7 @@ impl TaskRegistry {
         limit: Duration,
         ttfb: Duration,
         now: Instant,
-    ) -> Vec<(String, u64)> {
+    ) -> Vec<(String, u64, StallCause)> {
         // Snapshot the clocks before taking the entries lock: `register` takes clocks before
         // entries, so the reverse order here would be a lock-order inversion.
         let clocks: HashMap<String, Arc<ProgressClock>> =
@@ -311,8 +326,16 @@ impl TaskRegistry {
             };
             let idle = now.saturating_duration_since(last);
             if idle >= limit {
+                // A delta that exists means text reached us and then stopped; its absence here
+                // means the first-byte budget already expired above. The two are distinct causes,
+                // and the id must never stand in for this fact.
+                let cause = if delta.is_some() {
+                    StallCause::WedgedMidStream
+                } else {
+                    StallCause::NoFirstChunk
+                };
                 entry.status = TaskStatus::Stalled;
-                transitions.push((entry.id.clone(), idle.as_secs()));
+                transitions.push((entry.id.clone(), idle.as_secs(), cause));
             }
         }
         drop(entries);
@@ -689,7 +712,10 @@ mod tests {
             Duration::from_secs(600),
             started + Duration::from_secs(301),
         );
-        assert_eq!(stalled, vec![("slow".to_string(), 301)]);
+        assert_eq!(
+            stalled,
+            vec![("slow".to_string(), 301, StallCause::NoFirstChunk)]
+        );
         assert_eq!(registry.snapshot()[0].status, TaskStatus::Stalled);
         assert_eq!(
             registry.running(),
@@ -707,7 +733,7 @@ mod tests {
         clock_base() + Duration::from_secs(secs)
     }
 
-    fn stall(registry: &TaskRegistry, now: Instant) -> Vec<(String, u64)> {
+    fn stall(registry: &TaskRegistry, now: Instant) -> Vec<(String, u64, StallCause)> {
         registry.mark_stalled(
             Duration::from_secs(DEFAULT_STALL_SECS),
             Duration::from_secs(DEFAULT_TTFB_SECS),
@@ -739,28 +765,36 @@ mod tests {
     #[test]
     fn a_generation_that_streams_then_wedges_is_stalled() {
         let registry = TaskRegistry::new();
-        let id = registry.register(entry("wedged", "long generation", false));
+        // A neutral id: the cause below must come from the code, never from the name.
+        let id = registry.register(entry("child-a", "long generation", false));
         let now = at(1_000);
         registry.entries.lock().unwrap()[0].last_activity_at = Some(at(400));
         registry
             .clock(&id)
             .expect("minted at register")
             .pin(Some(at(200)), Some(at(400)));
-        assert_eq!(stall(&registry, now), vec![("wedged".to_string(), 600)]);
+        assert_eq!(
+            stall(&registry, now),
+            vec![("child-a".to_string(), 600, StallCause::WedgedMidStream)]
+        );
     }
 
     /// Arm 2: dispatched, no chunk ever arrived, and the first-byte budget is spent.
     #[test]
     fn a_call_with_no_first_chunk_past_the_ttfb_budget_is_stalled() {
         let registry = TaskRegistry::new();
-        let id = registry.register(entry("silent", "long prompt", false));
+        // A neutral id: the cause below must come from the code, never from the name.
+        let id = registry.register(entry("child-b", "long prompt", false));
         let now = at(1_000);
         registry.entries.lock().unwrap()[0].last_activity_at = Some(at(100));
         registry
             .clock(&id)
             .expect("minted at register")
             .pin(Some(at(300)), None);
-        assert_eq!(stall(&registry, now), vec![("silent".to_string(), 900)]);
+        assert_eq!(
+            stall(&registry, now),
+            vec![("child-b".to_string(), 900, StallCause::NoFirstChunk)]
+        );
     }
 
     /// Arm 3: a healthy slow start. The coarse clock is older than the stall window, but the
