@@ -54,6 +54,11 @@ const USER_CONT: &str = "        ";
 /// aligned in a fixed 8-cell gutter with the user's, then a `▸` and the text. The gutter is
 /// SPACES — no `│`/`▎` — so a drag-select copies the text, never a frame glyph.
 const ASSISTANT_PREFIX: &str = " jack \u{25b8} ";
+/// Continuation indent for every line of the answer after the first (#295 U8) — eight spaces,
+/// [`ASSISTANT_PREFIX`]'s width, matching [`USER_CONT`]. The answer therefore reads as ONE
+/// indented block hanging off its gutter, while tool activity stays at column 0 (`● Name(args)` /
+/// `⎿ …`); spaces, never a rule glyph, so a drag-select copies the text (#173).
+const ASSISTANT_CONT: &str = "        ";
 
 /// The thinking-block lead-in (`⋯`) — **T-24**. It sits in a 2-space indent, quieter than the
 /// ` jack ▸ ` prose gutter, because reasoning is context, not the answer; no frame glyph, so a
@@ -971,12 +976,26 @@ impl<B: Backend> TuiUi<B> {
         let first = lines.remove(0);
         let mut spans: Vec<Span<'static>> = vec![Span::raw(ASSISTANT_PREFIX)];
         spans.extend(first.spans);
-        lines.insert(0, Line::from(spans));
+        // #295 U8: hang every continuation off the same gutter so the answer is one indented
+        // block, visibly distinct from a column-0 tool row — see [`ASSISTANT_CONT`].
+        let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len() + 1);
+        out.push(Line::from(spans));
+        for line in lines {
+            // A blank separator stays blank: indenting it would leave whitespace-only rows that a
+            // drag-select copies as spaces, and the run of spaces would read as content.
+            if line.spans.iter().all(|s| s.content.trim().is_empty()) {
+                out.push(Line::default());
+                continue;
+            }
+            let mut spans: Vec<Span<'static>> = vec![Span::raw(ASSISTANT_CONT)];
+            spans.extend(line.spans);
+            out.push(Line::from(spans));
+        }
         let mut t = self.transcript.lock().unwrap();
         if start <= t.len() {
             t.truncate(start);
         }
-        t.extend(lines);
+        t.extend(out);
         drop(t);
         self.bump_transcript();
     }
@@ -3040,6 +3059,80 @@ mod tests {
         assert!(
             !text.contains("        The file"),
             "the plain summary should be replaced by the diff: \n{text}"
+        );
+    }
+
+    /// #295 U8: the answer hangs off its ` jack ▸ ` gutter as ONE block, while tool activity keeps
+    /// the column-0 left edge (`● Name(args)` / `  ⎿  …`) — the two are no longer the same weight.
+    /// The continuation indent is spaces, so a drag-select copies the text, not a frame glyph.
+    #[tokio::test]
+    async fn the_answer_hangs_off_its_gutter_while_tool_rows_start_at_column_zero() {
+        let ui = TuiUi::new(TestBackend::new(100, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::AssistantTextDelta {
+            turn: 1,
+            text: "ANSWER_FIRST_AAA\nANSWER_SECOND_BBB\n\nANSWER_THIRD_CCC\n".into(),
+        })
+        .await;
+        ui.emit(UiEvent::AssistantTextDone { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 2,
+            call_id: "u8".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "echo U8_TOOL"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallFinished {
+            call_id: "u8".into(),
+            outcome: crate::ToolOutcome::Ok {
+                content: "U8_RESULT".into(),
+                data: None,
+            },
+        })
+        .await;
+        let rows: Vec<String> = frame(&ui).lines().map(str::to_string).collect();
+        let drawn = rows.join("\n");
+        let first = rows
+            .iter()
+            .position(|l| l.contains("ANSWER_FIRST_AAA"))
+            .unwrap_or_else(|| panic!("first answer row missing: \n{drawn}"));
+        let second = rows
+            .iter()
+            .position(|l| l.contains("ANSWER_SECOND_BBB"))
+            .unwrap_or_else(|| panic!("second answer row missing: \n{drawn}"));
+        assert!(
+            rows[first].starts_with(ASSISTANT_PREFIX),
+            "the first answer row keeps the gutter: \n{drawn}"
+        );
+        assert!(
+            rows[second].starts_with(ASSISTANT_CONT),
+            "every following answer row hangs off the gutter: \n{drawn}"
+        );
+        // Contrast: the tool row is the column-0 form the answer must NOT share.
+        let tool = rows
+            .iter()
+            .position(|l| l.contains("Bash") && l.contains("echo U8_TOOL"))
+            .unwrap_or_else(|| panic!("tool row missing: \n{drawn}"));
+        assert!(
+            rows[tool].starts_with(TOOL_BULLET),
+            "tool activity stays flush at column 0: \n{drawn}"
+        );
+        // A blank separator between paragraphs stays EMPTY: an eight-space span would be copied
+        // by a drag-select as content.
+        let transcript = ui.transcript.lock().unwrap();
+        assert!(
+            !transcript.iter().any(|l| {
+                !l.spans.is_empty() && l.spans.iter().all(|s| s.content.trim().is_empty())
+            }),
+            "a blank answer line must be empty, not whitespace-only: {:#?}",
+            transcript
+                .iter()
+                .map(|l| l
+                    .spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>()
         );
     }
 
