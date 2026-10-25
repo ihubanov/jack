@@ -1499,6 +1499,78 @@ mod tests {
         }
     }
 
+    /// #201 stable-prefix seam — the fail-capable witness that replaced the tautological
+    /// `assert_eq!` in `jack-core`'s `shape_request`. A second fold must return the **cached**
+    /// prefix byte-for-byte and ignore the freshly built attachment; `fold_history` sets the cache
+    /// before returning on the build arm, so an equality check at the caller can never fire.
+    ///
+    /// **Perturbation that makes this red:** in `fold_history`, change the `Some(p) => p` arm to
+    /// prefer the passed `prefix` (a plausible "a re-fold rebuilds the attachment" regression).
+    /// `emitted2` then equals `ATTACHMENT-FRESH` and the first assert fails. No production code
+    /// change is needed to make it red — that is the difference from the assert it replaces.
+    #[test]
+    fn stable_prefix_witness_reds_when_the_fresh_attachment_wins() {
+        let thread = main_thread();
+        let mut cache: FoldCache<TItem> = FoldCache::new();
+        let budget = DEFAULT_BUDGET;
+        let h1 = [
+            TItem::UserText("build the thing"),
+            TItem::AssistantText("ok"),
+            TItem::ToolUse("t1"),
+            TItem::ToolResult("t1"),
+            TItem::AssistantText("more"),
+            TItem::ToolUse("t2"),
+            TItem::ToolResult("t2"),
+        ];
+        let cached = TItem::AssistantText("ATTACHMENT-CACHED");
+        let out1 = fold_history(
+            &thread,
+            &h1,
+            budget + 1,
+            limits(budget, 2),
+            unit_estimate,
+            Some(cached.clone()),
+            &mut cache,
+        );
+        let (emitted1, tail) = match out1 {
+            FoldOutcome::Folded { prefix, tail } => (prefix, tail),
+            other => panic!("first fold should fold, got {other:?}"),
+        };
+        assert_eq!(emitted1, cached);
+
+        // The next request sees [prefix, ...tail] plus new tool traffic (no text-bearing user
+        // turn), and a freshly built attachment is passed in. It must not reach the wire.
+        let mut h2 = vec![emitted1.clone()];
+        h2.extend(tail.iter().cloned());
+        h2.push(TItem::ToolUse("t9"));
+        h2.push(TItem::ToolResult("t9"));
+        let fresh = TItem::AssistantText("ATTACHMENT-FRESH");
+        let out2 = fold_history(
+            &thread,
+            &h2,
+            budget + 1,
+            limits(budget, 2),
+            unit_estimate,
+            Some(fresh.clone()),
+            &mut cache,
+        );
+        let emitted2 = match out2 {
+            FoldOutcome::Folded { prefix, .. } => prefix,
+            other => panic!("second fold must reuse the cached prefix, got {other:?}"),
+        };
+        assert_eq!(
+            emitted2, cached,
+            "the cached prefix must be emitted verbatim; a freshly built attachment must never win"
+        );
+        assert_eq!(
+            cache.stable_prefix(&thread),
+            Some(&cached),
+            "the cache still holds its own bytes"
+        );
+        assert_ne!(emitted2, fresh, "sanity: the two attachments are distinct");
+        eprintln!("WITNESS #201 stable-prefix cached-bytes=reused fresh-attachment=ignored");
+    }
+
     #[test]
     fn tail_token_cap_trims_the_oldest_items_and_keeps_the_final_user_turn() {
         // Six one-token items, cap four: the two oldest move into `older` and the newest user turn

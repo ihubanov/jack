@@ -47,21 +47,20 @@ message is pushed, before `continue`).
 
 - main thread only, and **below the fold budget too** — the read side is not a fold privilege
   (revised by #201; the earlier `should_virtualize` gate left a short session with no read side).
-- trigger: the **normalised cue alone**. A pin write is deliberately not a trigger (the pin already
+- trigger: the **change key alone**. A pin write is deliberately not a trigger (the pin already
   rides `<memory>` on the next request), so two model calls on the same batch ask the store exactly
   once. The key is recorded on an empty answer too, so a miss is not re-asked.
-- `normalise_cue` is an **order-insensitive** word set (split on non-alphanumerics, words of ≥3
-  chars, lowercased, sorted, deduped) — the right key for the store query, where "A blocks B" and
-  "B blocks A" are the same search. That much is deliberate.
-- **Known limitation — the same normalisation is also the change-detection key**, so a *genuine*
-  cue change that only reorders words ("add tests" → "tests add") or repeats one collides with the
-  recorded key and does not fire the delta, and two cues made only of <3-char tokens both key to
-  `""`. Sites, all at main `47d75fe7`: definition `crates/jack-core/src/agent.rs:3188-3197`,
-  record `:1978` (`st.last_cue = Some(normalise_cue(cue))`), compare `:2266`. The cure, when
-  carried: change detection compares the cue after **whitespace-only** normalisation (trim,
-  collapse runs) while `normalise_cue` stays solely the store query — and it ships with a test
-  that **reds on today's code** (same word multiset, different order → the delta fires); without
-  that arm the change is a refactor, not a witness.
+- `cue_change_key` is **whitespace-only**: the cue with its ends trimmed and every whitespace run
+  collapsed to one space, deliberately keeping order, case and punctuation. A *genuine* cue change
+  that only reorders or repeats words ("add tests" → "tests add") therefore fires the delta, while
+  layout noise (wrapping, indentation) does not. It replaced an order-insensitive word set (split
+  on non-alphanumerics, ≥3-char words, lowercased, sorted, deduped), which treated a reordered
+  subject as unchanged and keyed any cue made only of <3-char tokens to `""` (note 16164 finding
+  2). All three sites are in `crates/jack-core/src/agent.rs`: the `cue_change_key` definition, the
+  fold-side record (`st.last_cue = Some(cue_change_key(cue))`) and the compare in
+  `mid_turn_recall`. The witness is `a_reordered_cue_fires_its_own_mid_turn_recall` in
+  `crates/jack-core/tests/s4_midturn_recall.rs` — same word multiset, different order, two
+  `NEWFILE` queries on the new key and one on the old.
 - above the budget, a fold that runs a **fresh** recall records the cue as this key. The first
   request of a turn has no tool results, so the mid-turn cue falls back to the live cue the fold
   just used; without the recorded key the same subject would be queried twice and the second

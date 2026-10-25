@@ -1980,7 +1980,7 @@ impl Agent {
             {
                 let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
                 if st.last_cue.is_none() {
-                    st.last_cue = Some(normalise_cue(cue));
+                    st.last_cue = Some(cue_change_key(cue));
                 }
             }
             // #221: the active-thread tier injects the user's pinned objectives FIRST, ahead of
@@ -2055,15 +2055,17 @@ impl Agent {
             &mut cache,
         ) {
             jack_dynmem::FoldOutcome::Folded { prefix, tail } => {
-                // #201 hard assert: the block emitted as the prefix is read back from the SAME
-                // `stable_prefix` seam the per-request delta is filtered against — never a second
-                // copy that could agree with itself. A divergence here is a prompt-cache
-                // regression that no green test would otherwise catch.
-                assert_eq!(
-                    cache.stable_prefix(thread),
-                    Some(&prefix),
-                    "the emitted stable prefix must be the cache's own bytes"
-                );
+                // #201 stable-prefix invariant: the emitted block must be the cache's OWN bytes —
+                // the seam the per-request delta is filtered against — and a fold that reuses a
+                // cached prefix must ignore a freshly built one. An `assert_eq!` here cannot
+                // witness it: `fold_history` sets the cache on the build arm and returns the
+                // cached clone on the reuse arm, so the two values are equal by construction
+                // (`FoldOutcome`/`FoldCache` are private to jack-dynmem; no injection point
+                // exists at this call site). The invariant is witnessed fail-capably at the fold
+                // seam instead, by
+                // `stable_prefix_witness_reds_when_the_fresh_attachment_wins` in
+                // `jack-dynmem/src/virtualize.rs` — perturb `fold_history`'s `Some(p) => p` arm
+                // to prefer the passed `prefix` and that test reds.
                 // #201: record what this prefix carries. `None` means the cached prefix was reused
                 // — the ids recorded when it was built are still the right delta baseline.
                 if let Some(ids) = prefix_ids {
@@ -2268,12 +2270,12 @@ impl Agent {
             self.mid_turn_debug(&thread, "skipped reason=cue-too-short");
             return;
         }
-        let normalised = normalise_cue(&cue);
+        let change_key = cue_change_key(&cue);
         {
             let st = self.mid_turn.lock().expect("mid-turn recall poisoned");
             // #201: the cue alone is the key. A pin write must not cause a second recall — the pin
             // rides `<memory>` on the next request, and only a subject change invalidates the memo.
-            if st.last_cue.as_deref() == Some(normalised.as_str()) {
+            if st.last_cue.as_deref() == Some(change_key.as_str()) {
                 return;
             }
         }
@@ -2311,7 +2313,7 @@ impl Agent {
             .collect();
         {
             let mut st = self.mid_turn.lock().expect("mid-turn recall poisoned");
-            st.last_cue = Some(normalised);
+            st.last_cue = Some(change_key);
         }
         if items.is_empty() {
             // The cue moved and the store has nothing for it: the previous cue's memo must not
@@ -3242,17 +3244,15 @@ fn mid_turn_cue(messages: &[Message]) -> Option<String> {
     })
 }
 
-/// #201: the material-change key for the mid-turn recall. Case-folded words, order-insensitive —
-/// the same ask phrased with a different trailing tool result must not re-ask the store.
-fn normalise_cue(text: &str) -> String {
-    let mut words: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.chars().count() >= 3)
-        .map(|word| word.to_lowercase())
-        .collect();
-    words.sort();
-    words.dedup();
-    words.join(" ")
+/// #201 (note 16164 finding 2): the **material-change key** — the cue with its ends trimmed and
+/// every whitespace run collapsed to one space. Deliberately order-, case- and punctuation-
+/// sensitive: a genuine subject change that only reorders or repeats words ("add tests" → "tests
+/// add") must fire the delta, while layout noise (wrapping, indentation) must not.
+///
+/// This replaced an order-insensitive word set, which keyed any cue made only of <3-char tokens to
+/// `""` and treated a reordered subject as unchanged — so a real change silently skipped recall.
+fn cue_change_key(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The text of one tool result's `content`: a string, or the text blocks of a block array (an

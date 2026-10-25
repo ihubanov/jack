@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
-use jack_core::{Agent, AgentConfig, TurnOutcome};
+use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner, TurnOutcome};
 use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
 use serde_json::json;
@@ -246,4 +246,95 @@ async fn the_debug_trace_witnesses_one_mid_turn_recall_and_the_refold() {
             "the --debug trace must print {line:?}: {logged}"
         );
     }
+}
+
+/// The old order-insensitive key, reproduced only to prove the two cues below are a pure
+/// reordering under it. If this equality ever fails, the test stops witnessing the defect.
+fn word_set(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 3)
+        .map(|word| word.to_lowercase())
+        .collect();
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// A tool runner that returns a different result per call (the stub runner returns one for all).
+struct PerCallRunner {
+    outputs: Vec<String>,
+    next: Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl ToolRunner for PerCallRunner {
+    async fn run(&self, _call_id: &str, _tool: &str, _input: &serde_json::Value) -> ToolOutput {
+        let mut next = self.next.lock().unwrap();
+        let index = (*next).min(self.outputs.len() - 1);
+        *next += 1;
+        ToolOutput {
+            content: self.outputs[index].clone(),
+            blocks: None,
+            transcript: None,
+            is_error: false,
+        }
+    }
+}
+
+/// #201 P3 (note 16164 finding 2): the material-change key is whitespace-only, so a cue that only
+/// **reorders** the same words is a real change and fires its own recall.
+///
+/// Reds on the order-insensitive key this replaced: the second cue has the same word multiset, so
+/// the old key suppressed the delta and the run issued exactly one `NEWFILE` query. The run itself
+/// is the real agent loop; only the tools and the recall store are doubles.
+#[tokio::test]
+async fn a_reordered_cue_fires_its_own_mid_turn_recall() {
+    // Same word multiset, different order — and both carry `NEWFILE`, the token the assertion
+    // counts. A pure reorder is what the old key collapsed; the guard below keeps that true.
+    const FIRST: &str = "the archive gate rejects the bundle NEWFILE alpha";
+    const SECOND: &str = "alpha NEWFILE bundle the rejects gate archive the";
+    assert_ne!(FIRST, SECOND);
+    assert_eq!(
+        word_set(FIRST),
+        word_set(SECOND),
+        "the two cues must be a pure reordering, or this test stops witnessing the defect"
+    );
+
+    let mut stub = StubProvider::new(Quirks::VANILLA);
+    stub = stub.with_script(tool_turn("c0"));
+    stub = stub.with_script(tool_turn("c1"));
+    let provider = SharedStub::new(stub.with_script(text_turn("done")));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(provider.clone()),
+        AgentConfig {
+            model: "stub-model".into(),
+            max_turns: Some(8),
+            session_id: Some("sess-201-cue-key".into()),
+            ..Default::default()
+        },
+    )
+    .with_tools(
+        vec![read_file_tool()],
+        Box::new(PerCallRunner {
+            outputs: vec![FIRST.to_string(), SECOND.to_string()],
+            next: Mutex::new(0),
+        }),
+    )
+    .with_dynmem(Box::new(CountingRecall {
+        queries: queries.clone(),
+    }));
+
+    let result = agent.run(vec![user(REQUEST)]).await.unwrap();
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let queries = queries.lock().unwrap();
+    let newfile_queries = queries.iter().filter(|q| q.contains("NEWFILE")).count();
+    assert_eq!(
+        newfile_queries, 2,
+        "each cue must fire its own recall; the reordered subject was treated as unchanged: \
+         queries={queries:?}"
+    );
+    eprintln!("WITNESS #201 cue-key reordered-cues=2 recall-queries={newfile_queries}");
 }
