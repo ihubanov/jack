@@ -1587,9 +1587,10 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
 
 /// The [`UiEvent::TurnFinished`] a provider failure emits (#295 U3).
 ///
-/// The detail is the same plain-English sentence the `[error]` row draws (the terminal
-/// bounded-retry cause, e.g. `provider: model call failed: HTTP 504 after 3 attempts`), so the
-/// status row says WHY the turn failed rather than falling back to the generic `failed` label.
+/// The detail is the same plain-English sentence the `[error]` row draws — the terminal
+/// bounded-retry cause, e.g. `provider: model call failed: HTTP 504 after N attempts`, where `N`
+/// is the core's retry budget `TRANSIENT_ATTEMPTS` — so the status row says WHY the turn failed
+/// rather than falling back to the generic `failed` label.
 /// A `None` here was exactly that defect.
 fn provider_failure_finished(turn: TurnId, detail: String) -> UiEvent {
     UiEvent::TurnFinished {
