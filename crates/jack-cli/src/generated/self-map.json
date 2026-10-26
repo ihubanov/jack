@@ -105,737 +105,446 @@
       "config_home_dir": ".jack",
       "env_names": [
         {
-          "line": 126,
           "name": "JACK_API_KEY",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
-          "line": 919,
           "name": "JACK_API_KEY",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 3444,
-          "name": "JACK_API_KEY",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 124,
           "name": "JACK_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 118,
           "name": "JACK_AUTODISPATCH",
           "path": "crates/jack-core/src/dispatch.rs"
         },
         {
-          "line": 121,
           "name": "JACK_AUTODISPATCH_GATE",
           "path": "crates/jack-core/src/dispatch.rs"
         },
         {
-          "line": 124,
           "name": "JACK_AUTODISPATCH_WORKERS",
           "path": "crates/jack-core/src/dispatch.rs"
         },
         {
-          "line": 463,
           "name": "JACK_BACKGROUND_WAIT_SECS",
           "path": "crates/jack-cli/src/turn.rs"
         },
         {
-          "line": 377,
           "name": "JACK_BACKGROUND_WAIT_SECS",
           "path": "crates/jack-cli/tests/background_relay_306.rs"
         },
         {
-          "line": 227,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/background_relay_306.rs"
         },
         {
-          "line": 294,
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
-          "line": 374,
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
-          "line": 124,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
-          "line": 83,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/held_session.rs"
         },
         {
-          "line": 65,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/interactive_startup.rs"
         },
         {
-          "line": 106,
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/interactive_startup.rs"
-        },
-        {
-          "line": 115,
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/interactive_startup.rs"
-        },
-        {
-          "line": 162,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/sage_turn.rs"
         },
         {
-          "line": 50,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/slash_dispatch.rs"
         },
         {
-          "line": 917,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 3442,
-          "name": "JACK_BASE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 121,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 108,
           "name": "JACK_BASE_URL",
           "path": "crates/jack-core/tests/provider_wire_turn.rs"
         },
         {
-          "line": 188,
+          "name": "JACK_CMT_P2P_ADDR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_CMT_RPC_ADDR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_CONFIG_DIR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/background_relay_306.rs"
         },
         {
-          "line": 228,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
-          "line": 295,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
-          "line": 375,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/background_relay_306.rs"
-        },
-        {
-          "line": 861,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/cli.rs"
         },
         {
-          "line": 1032,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/cli.rs"
-        },
-        {
-          "line": 1076,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/cli.rs"
-        },
-        {
-          "line": 1272,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/cli.rs"
-        },
-        {
-          "line": 107,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
-          "line": 127,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "line": 50,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/dump.rs"
         },
         {
-          "line": 61,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/held_session.rs"
         },
         {
-          "line": 85,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/held_session.rs"
-        },
-        {
-          "line": 54,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/interactive_startup.rs"
         },
         {
-          "line": 63,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/interactive_startup.rs"
-        },
-        {
-          "line": 26,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/sage_board.rs"
         },
         {
-          "line": 218,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/sage_later_agent.rs"
         },
         {
-          "line": 87,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/sage_node_signal.rs"
         },
         {
-          "line": 117,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/sage_setup.rs"
         },
         {
-          "line": 146,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/sage_turn.rs"
         },
         {
-          "line": 164,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/sage_turn.rs"
-        },
-        {
-          "line": 190,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/sage_wipe_empties.rs"
         },
         {
-          "line": 35,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/slash_dispatch.rs"
         },
         {
-          "line": 48,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/slash_dispatch.rs"
-        },
-        {
-          "line": 887,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 920,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 3445,
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 130,
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 222,
           "name": "JACK_DYNMEM_SCOPE",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 157,
           "name": "JACK_DYN_MEM_DEBUG",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 5693,
           "name": "JACK_DYN_MEM_DEBUG_FILE",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 161,
           "name": "JACK_DYN_MEM_DEBUG_FILE",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 182,
           "name": "JACK_DYN_MEM_QEXPAND",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 190,
           "name": "JACK_DYN_MEM_REPORTBACK",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 5101,
           "name": "JACK_DYN_MEM_THREAD",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 5151,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5239,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5302,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5371,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5439,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5502,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5577,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5692,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5788,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5891,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 6012,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 6120,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 6254,
-          "name": "JACK_DYN_MEM_THREAD",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 167,
           "name": "JACK_DYN_MEM_THREAD",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 175,
           "name": "JACK_DYN_MEM_THREAD_GROUPS",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 30,
           "name": "JACK_EGRESS_OVERRIDE",
           "path": "crates/jack-sandbox/src/egress.rs"
         },
         {
-          "line": 151,
           "name": "JACK_EMBED_MODEL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 20,
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/sage.rs"
         },
         {
-          "line": 20,
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-cli/tests/sage_board.rs"
         },
         {
-          "line": 149,
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 94,
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
-          "line": 284,
           "name": "JACK_EMBED_URL",
           "path": "crates/jack-sage/tests/wire.rs"
         },
         {
-          "line": 39,
           "name": "JACK_FUNCTION_RESULT_CLEARING",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
-          "line": 145,
           "name": "JACK_HUNCH_E2E",
           "path": "crates/jack-dynmem/tests/hunch_e2e.rs"
         },
         {
-          "line": 201,
           "name": "JACK_JUDGE_API_KEY",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 206,
           "name": "JACK_JUDGE_CHILD",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 210,
           "name": "JACK_JUDGE_MANAGED_CONFIG",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 215,
           "name": "JACK_JUDGE_MANIFEST",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 130,
           "name": "JACK_JUDGE_MODE",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
-          "line": 42,
           "name": "JACK_JUDGE_MODE",
           "path": "crates/jack-dynmem/src/judge.rs"
         },
         {
-          "line": 198,
           "name": "JACK_JUDGE_MODEL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 109,
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
-          "line": 129,
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/debug_log_292.rs"
-        },
-        {
-          "line": 5303,
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 5694,
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5789,
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 5892,
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 6013,
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 6121,
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 6255,
-          "name": "JACK_JUDGE_URL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 195,
           "name": "JACK_JUDGE_URL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 41,
           "name": "JACK_KNOWLEDGE_CUTOFF",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
-          "line": 33,
           "name": "JACK_LANGUAGE",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
-          "line": 150,
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/src/main.rs"
         },
         {
-          "line": 1944,
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/src/main.rs"
-        },
-        {
-          "line": 1946,
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/src/main.rs"
-        },
-        {
-          "line": 1951,
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/src/main.rs"
-        },
-        {
-          "line": 125,
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
-          "line": 84,
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/held_session.rs"
         },
         {
-          "line": 163,
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/sage_turn.rs"
         },
         {
-          "line": 51,
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/slash_dispatch.rs"
         },
         {
-          "line": 918,
           "name": "JACK_MODEL",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 3443,
-          "name": "JACK_MODEL",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 127,
           "name": "JACK_MODEL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 42,
           "name": "JACK_MODEL_TIMEOUT_SECS",
           "path": "crates/jack-provider/src/live.rs"
         },
         {
-          "line": 35,
+          "name": "JACK_NODE_ADDR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
           "name": "JACK_OUTPUT_STYLE",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
-          "line": 424,
           "name": "JACK_PERMISSION_MODE",
           "path": "crates/jack-core/src/session.rs"
         },
         {
-          "line": 1665,
           "name": "JACK_PERM_ASK",
           "path": "crates/jack-cli/src/turn.rs"
         },
         {
-          "line": 3696,
           "name": "JACK_PERM_ASK",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 3729,
-          "name": "JACK_PERM_ASK",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 1648,
           "name": "JACK_PERM_DENY",
           "path": "crates/jack-cli/src/turn.rs"
         },
         {
-          "line": 3925,
           "name": "JACK_PERM_DENY",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 3999,
-          "name": "JACK_PERM_DENY",
-          "path": "crates/jack-cli/tests/tui_pty.rs"
-        },
-        {
-          "line": 134,
           "name": "JACK_PROVIDER",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 133,
           "name": "JACK_RETRY_WAIT_CAP_MS",
           "path": "crates/jack-cli/tests/debug_log_292.rs"
         },
         {
-          "line": 925,
           "name": "JACK_RETRY_WAIT_CAP_MS",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 2941,
           "name": "JACK_RETRY_WAIT_CAP_MS",
           "path": "crates/jack-core/src/agent.rs"
         },
         {
-          "line": 24,
+          "name": "JACK_SAGE_BIN",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
           "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/tests/sage_board.rs"
         },
         {
-          "line": 219,
           "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/tests/sage_later_agent.rs"
         },
         {
-          "line": 88,
           "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/tests/sage_node_signal.rs"
         },
         {
-          "line": 118,
           "name": "JACK_SAGE_BIN",
           "path": "crates/jack-cli/tests/sage_setup.rs"
         },
         {
-          "line": 929,
           "name": "JACK_SAGE_DOMAIN",
           "path": "crates/jack-cli/src/sage.rs"
         },
         {
-          "line": 514,
           "name": "JACK_SAGE_DOMAIN",
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
-          "line": 507,
           "name": "JACK_SAGE_EMBEDDING_PROVIDER",
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
-          "line": 328,
           "name": "JACK_SAGE_ROLE",
           "path": "crates/jack-cli/src/sage.rs"
         },
         {
-          "line": 377,
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/src/sage.rs"
         },
         {
-          "line": 395,
-          "name": "JACK_SAGE_URL",
-          "path": "crates/jack-cli/src/sage.rs"
-        },
-        {
-          "line": 18,
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/sage.rs"
         },
         {
-          "line": 18,
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-cli/tests/sage_board.rs"
         },
         {
-          "line": 144,
           "name": "JACK_SAGE_URL",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
-          "line": 108,
           "name": "JACK_SAGE_VERIFY_WRITE",
           "path": "crates/jack-sage/src/wire.rs"
         },
         {
-          "line": 100,
           "name": "JACK_SAGE_VISION_OFF",
           "path": "crates/jack-bridge/src/lib.rs"
         },
         {
-          "line": 37,
           "name": "JACK_SCRATCHPAD_DIR",
           "path": "crates/jack-cli/src/session_facts.rs"
         },
         {
-          "line": 27,
           "name": "JACK_SEARCH_URL",
           "path": "crates/jack-tools/src/websearch.rs"
         },
         {
-          "line": 5577,
           "name": "JACK_STALL_SECS",
           "path": "crates/jack-cli/tests/tui_pty.rs"
         },
         {
-          "line": 411,
           "name": "JACK_STALL_SECS",
           "path": "crates/jack-core/src/tasks.rs"
         },
         {
-          "line": 106,
+          "name": "JACK_THEME",
+          "path": "crates/jack-tui/src/theme.rs"
+        },
+        {
+          "name": "JACK_TLS_ADDR",
+          "path": "crates/jack-cli/src/sage_node.rs"
+        },
+        {
+          "name": "JACK_TTFB_SECS",
+          "path": "crates/jack-core/src/tasks.rs"
+        },
+        {
+          "name": "JACK_TUI_CLOCK",
+          "path": "crates/jack-tui/src/tui.rs"
+        },
+        {
+          "name": "JACK_TUI_ELAPSED_MS",
+          "path": "crates/jack-tui/src/tui.rs"
+        },
+        {
           "name": "JACK_VERIFY_CONFIRM",
           "path": "crates/jack-core/src/verify.rs"
         },
         {
-          "line": 103,
           "name": "JACK_VERIFY_GATE",
           "path": "crates/jack-core/src/verify.rs"
         },
         {
-          "line": 109,
           "name": "JACK_VERIFY_PREGATE_TOOLS",
           "path": "crates/jack-core/src/verify.rs"
         }
