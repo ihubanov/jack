@@ -2591,7 +2591,11 @@ fn gate21_a_hung_turn_is_interruptible_and_the_composer_keeps_accepting_input() 
     // it, records the prompt, spawns the turn thread, and only THEN sets `turn_active`
     // (`crates/jack-cli/src/interactive.rs:1275`). An Esc delivered in that window is
     // deliberately an idle-composer key (`handle_esc` calls that distinction §9.5), so ONE Esc
-    // can be swallowed — measured on p6695: the turn hung and the marker never appeared. Re-drive
+    // can be swallowed — measured on p6695: the turn hung and the marker never appeared.
+    // Re-delivery is safe by construction: `handle_esc` forwards `Interrupt` only while
+    // `turn_active` is set, and the abort clears it when the turn ends (`interactive.rs:2099`,
+    // `:1335`), so an Esc arriving after the cancellation is an idle-composer key — at most one
+    // interrupt is ever in flight, and no extra Esc can exit (asserted below). Re-drive
     // Esc until the driver has consumed an interrupt. The MARKER remains the assertion (and the
     // prompt/accepted-input/exited checks below are untouched), so an Esc that never interrupts
     // still reds at the same deadline; nothing is skipped or widened.
