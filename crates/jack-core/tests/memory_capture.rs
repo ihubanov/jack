@@ -75,6 +75,23 @@ impl MemorySink for DownSink {
     }
 }
 
+/// A sink that reports what the SAGE bridge reports at a verified turn end: two staged facts
+/// landed. It stages nothing itself — the count is the seam's contract (#303 §13.8).
+struct StagingSink;
+
+impl MemorySink for StagingSink {
+    fn write(&self, _record: &MemoryRecord) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn finish_turn(&self, verified: bool) -> Result<TurnCommit, String> {
+        Ok(TurnCommit {
+            committed: if verified { 2 } else { 0 },
+            dropped: 0,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Notices {
     notices: Mutex<Vec<String>>,
@@ -143,6 +160,32 @@ async fn a_scripted_turn_writes_one_observation_with_domain_and_type() {
     assert!(
         system.contains("Institutional memory is available for this session"),
         "the boot nudge points the session at memory: {system}"
+    );
+}
+
+/// #322: a verified turn must report whether the staged facts were stored. Before this, only the
+/// DROP path was observable, so a successful commit and "nothing was staged" were indistinguishable
+/// from the session.
+#[tokio::test]
+async fn a_verified_commit_reports_how_many_staged_facts_were_stored() {
+    let stub = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA).with_script(text_turn("checked: two rules moved")),
+    );
+    let notices = Notices::default();
+    let agent = agent_with(MemoryCapture::new(Arc::new(StagingSink), "project.test"), stub);
+
+    let result = agent
+        .run_with(vec![user(REQUEST)], Some(&notices))
+        .await
+        .expect("turn");
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+
+    let notices = notices.notices.lock().unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("stored 2 staged fact(s)")),
+        "a verified commit must say what landed, got {notices:?}"
     );
 }
 

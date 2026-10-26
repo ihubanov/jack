@@ -1289,6 +1289,19 @@ impl Agent {
                     // zero, never an omitted field) — the commit predicate itself is unchanged.
                     if !verified {
                         log_memory_drop(commit);
+                    } else {
+                        // #322: a verified turn must say whether the staged facts landed. Before
+                        // this, only the DROP path was observable, so "stored" and "nothing was
+                        // staged" looked identical from the session.
+                        log_memory_commit(commit);
+                        if commit.committed > 0 {
+                            if let Some(observer) = observer {
+                                observer.notice(&format!(
+                                    "memory: stored {} staged fact(s) in SAGE",
+                                    commit.committed
+                                ));
+                            }
+                        }
                     }
                     if verified {
                         capture.record_turn(
@@ -2788,6 +2801,15 @@ impl Agent {
 fn log_memory_drop(commit: crate::memory::TurnCommit) {
     jack_provider::debug::log(&format!(
         "jack-memory: blocked verified=false committed={} staged_dropped={}",
+        commit.committed, commit.dropped
+    ));
+}
+
+/// #322: the verified half of the same seam. A committed count > 0 proves the staged facts were
+/// written; an honest zero is still reported, so "nothing staged" is not mistaken for failure.
+fn log_memory_commit(commit: crate::memory::TurnCommit) {
+    jack_provider::debug::log(&format!(
+        "jack-memory: verified=true committed={} staged_dropped={}",
         commit.committed, commit.dropped
     ));
 }

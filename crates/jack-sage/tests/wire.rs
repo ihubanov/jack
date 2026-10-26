@@ -88,7 +88,10 @@ fn config(endpoint: String) -> HttpSageConfig {
     HttpSageConfig {
         endpoint: endpoint.clone(),
         embed_endpoint: endpoint,
-        embedder_configured: true,
+        embed_model: "test-embed-model".into(),
+        // The default mock speaks the observed node path (`/v1/embed`); the dedicated OpenAI
+        // path is opted into explicitly by `with_embedder(_, true)`.
+        embedder_configured: false,
         agent_seed: vec![7u8; 32],
         embedding_provider: "openai-compatible:test:3".into(),
         min_confidence: 0.7,
@@ -229,18 +232,32 @@ fn withheld_is_data_not_empty_and_gets_a_synthesised_filter_note() {
 fn no_configured_embedder_is_reported_as_keyword_only() {
     // A config whose embedder-configured flag is the only difference between the two runs.
     fn with_embedder(endpoint: String, configured: bool) -> HttpSageConfig {
-        let mut c = config(endpoint);
+        let mut c = config(endpoint.clone());
         c.embedder_configured = configured;
+        if configured {
+            // A dedicated embedder is the full OpenAI endpoint, not the node's `/v1/embed`.
+            c.embed_endpoint = format!("{endpoint}/v1/embeddings");
+            c.embed_model = "gte-Qwen2-1.5B-instruct".into();
+        }
         c
     }
     // A node that answers both steps, so the recall completes and we observe the *mode* fields.
-    fn node() -> String {
-        spawn_mock(vec![
+    fn node(configured: bool) -> String {
+        let embed = if configured {
+            Route {
+                path: "/v1/embeddings",
+                status: 200,
+                body: r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#,
+            }
+        } else {
             Route {
                 path: "/v1/embed",
                 status: 200,
                 body: EMBED_OK,
-            },
+            }
+        };
+        spawn_mock(vec![
+            embed,
             Route {
                 path: "/v1/memory/query",
                 status: 200,
@@ -249,7 +266,8 @@ fn no_configured_embedder_is_reported_as_keyword_only() {
         ])
     }
     let envelope_for = |configured: bool| -> jack_sage::RecallEnvelope {
-        let transport = HttpSageTransport::new(with_embedder(node(), configured)).unwrap();
+        let transport =
+            HttpSageTransport::new(with_embedder(node(configured), configured)).unwrap();
         serde_json::from_value(call(&transport, "q").unwrap()).unwrap()
     };
 

@@ -220,11 +220,21 @@ pub struct StagedRecord {
     pub grounding: String,
     /// The model-facing note.
     pub note: String,
+    /// Whether the node has already stored the record. Absent in the offline/observed staging
+    /// capture (nothing was committed there); present and `false` on the live staging path, so
+    /// the model can tell "staged, not yet stored" from "stored" (#322).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<bool>,
 }
 
 impl StagedRecord {
     /// The observed model-facing staging text for an **ungrounded** fact (spec §2/§3.2).
     pub const UNGROUNDED_NOTE: &str = "Staged (grounding: none). It is committed at the end of this turn if the turn verifies, and dropped if it does not. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Establish it from a real source (read the file, run the check) and it will rank.";
+
+    /// The live staging text (#322): the observed note, plus the one fact the capture could not
+    /// state — the record is **not stored yet**. It is written only at the verified end of the
+    /// turn, and a later recall is how the model confirms it persisted.
+    pub const NOT_YET_STORED_NOTE: &str = "Staged, NOT YET STORED (grounding: none). It is written to SAGE only at the verified end of this turn, and dropped if the turn does not verify. Its specifics were not found in anything this turn actually read or ran, so it will be stored WITHOUT corroboration: recallable, but it will not outrank checked knowledge. Recall it in a later turn to confirm it persisted.";
 
     /// Build the observed `{staged:true, grounding:"none", note}` shape.
     #[must_use]
@@ -233,6 +243,18 @@ impl StagedRecord {
             staged: true,
             grounding: "none".into(),
             note: Self::UNGROUNDED_NOTE.into(),
+            stored: None,
+        }
+    }
+
+    /// Build the live staging shape: staged, explicitly **not stored yet** (#322).
+    #[must_use]
+    pub fn not_yet_stored() -> Self {
+        Self {
+            staged: true,
+            grounding: "none".into(),
+            note: Self::NOT_YET_STORED_NOTE.into(),
+            stored: Some(false),
         }
     }
 }

@@ -240,6 +240,22 @@ pub struct EmbedResponse {
     pub len: Option<u64>,
 }
 
+/// A dedicated OpenAI-compatible `POST /v1/embeddings` response (#322).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+struct OpenAiEmbedResponse {
+    /// One entry per input text; the wire sends exactly one.
+    #[serde(default)]
+    data: Vec<OpenAiEmbedding>,
+}
+
+/// One `data[]` element of an OpenAI-compatible embeddings response.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+struct OpenAiEmbedding {
+    /// The vector.
+    #[serde(default)]
+    embedding: Vec<f64>,
+}
+
 /// The observed `POST /v1/memory/query` request body (wire keys, **not** §2.1).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct MemoryQueryRequest {
@@ -426,8 +442,14 @@ impl WireMemoryRecord {
 pub struct HttpSageConfig {
     /// The SAGE node base URL (`JACK_SAGE_URL`, Jack's own name — #207).
     pub endpoint: String,
-    /// The embed-endpoint base (`JACK_EMBED_URL`, defaulting to [`Self::endpoint`]).
+    /// The **full** OpenAI-compatible embeddings endpoint (`JACK_EMBED_URL`), defaulting to
+    /// [`Self::endpoint`]. When [`Self::embedder_configured`] is true this URL is called verbatim
+    /// with the OpenAI `{model, input}` shape; when false the node's own `/v1/embed` is used
+    /// (the observed wire).
     pub embed_endpoint: String,
+    /// The model sent to a dedicated embedder (`JACK_EMBED_MODEL`), mirroring `jack-dynmem`'s
+    /// contract for the same knob.
+    pub embed_model: String,
     /// Whether a **dedicated embedding endpoint** is configured (`JACK_EMBED_URL` set non-empty).
     ///
     /// This is the honesty signal for [`WireQueryResponse::into_envelope`] (#226): a fresh install
@@ -495,14 +517,26 @@ impl HttpSageConfig {
                 .map(|m| m.url.trim().to_string())
                 .filter(|u| !u.is_empty())
         });
+        // #322: `JACK_EMBED_URL` shares `jack-dynmem`'s contract — a **full** OpenAI-compatible
+        // `/v1/embeddings` endpoint (the operator's live wiring names exactly that). Normalise a
+        // base or `/v1` form rather than appending `/v1/embed`, which turned the live endpoint
+        // into `…/v1/embeddings/v1/embed` (HTTP 404) and made the decisions tier silently empty.
         let embed_endpoint = embed_url
             .as_deref()
-            .map(|s| s.trim_end_matches('/').to_string())
+            .map(normalise_embed_endpoint)
             .unwrap_or_else(|| endpoint.clone());
         // A dedicated embedder is "configured" when the URL came from the env OR the install
         // record — not inferred from `embed_endpoint != endpoint`, so an embedder at the node's
         // own URL still counts as configured (see the field docs, #226).
         let embedder_configured = embed_url.is_some();
+        let embed_model = jack_config::env_first_set(jack_config::EMBED_MODEL_KEYS)
+            .or_else(|| {
+                managed
+                    .as_ref()
+                    .map(|m| m.model.trim().to_string())
+                    .filter(|m| !m.is_empty())
+            })
+            .unwrap_or_else(observed_embed_model);
         let agent_seed = read_agent_seed()?;
         let embedding_provider = std::env::var("JACK_SAGE_EMBEDDING_PROVIDER")
             .ok()
@@ -517,6 +551,7 @@ impl HttpSageConfig {
         Ok(Some(Self {
             endpoint,
             embed_endpoint,
+            embed_model,
             embedder_configured,
             agent_seed,
             embedding_provider,
@@ -547,6 +582,33 @@ impl HttpSageConfig {
     pub fn semantic_degraded(&self) -> bool {
         !self.embedder_configured
     }
+}
+
+/// Normalise an embedder URL to the **full** OpenAI-compatible `/v1/embeddings` endpoint.
+///
+/// The same `JACK_EMBED_URL` knob is read by `jack-dynmem`, whose documented shape is the full
+/// endpoint (`http://host:9501/v1/embeddings`). The install record, by contrast, stores a base.
+/// Accept both rather than appending `/v1/embed` to whatever the caller supplied: that produced
+/// `…/v1/embeddings/v1/embed` (404) on the live wiring, and an empty decisions tier hid it.
+fn normalise_embed_endpoint(raw: &str) -> String {
+    let url = raw.trim().trim_end_matches('/');
+    if url.ends_with("/v1/embeddings") {
+        url.to_string()
+    } else if let Some(base) = url.strip_suffix("/v1") {
+        format!("{base}/v1/embeddings")
+    } else {
+        format!("{url}/v1/embeddings")
+    }
+}
+
+/// The model name to send when `JACK_EMBED_MODEL` and the install record are both absent: the
+/// model half of the observed `embedding_provider` triple.
+fn observed_embed_model() -> String {
+    OBSERVED_EMBEDDING_PROVIDER
+        .split(':')
+        .nth(1)
+        .unwrap_or("text-embedding-ada-002")
+        .to_string()
 }
 
 /// The install-written embedder record (#226), relative to the executable's directory — the same
@@ -803,6 +865,12 @@ impl HttpSageTransport {
     }
 
     fn embed(&self, query: &str) -> Result<Vec<f64>, SageError> {
+        // #322: a dedicated embedder speaks the OpenAI `/v1/embeddings` contract (`jack-dynmem`
+        // reads the same knobs). Only the node's own embed step uses the observed `/v1/embed`
+        // `{text}` shape.
+        if self.config.embedder_configured {
+            return self.embed_openai(query);
+        }
         let body = serde_json::to_vec(&EmbedRequest {
             text: query.to_string(),
         })
@@ -811,27 +879,18 @@ impl HttpSageTransport {
             detail: format!("serialize embed request: {e}"),
         })?;
         let headers = self.auth_headers("POST", EMBED_PATH, &body)?;
-        let url = format!("{}{EMBED_PATH}", self.config.embed_endpoint);
+        let url = format!("{}{EMBED_PATH}", self.config.endpoint);
         self.ensure_egress(&url)?;
         let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
-            // A transport failure against the *embed* endpoint is the embedding dependency.
-            if self.config.embed_endpoint != self.config.endpoint {
-                SageError::EmbeddingUnavailable {
-                    endpoint: self.config.embed_endpoint.clone(),
-                    env: EMBED_URL_ENV.to_string(),
-                    detail: e,
-                }
-            } else {
-                SageError::Transport(format!(
-                    "SAGE node unreachable at {}: {e}",
-                    self.config.endpoint
-                ))
-            }
+            SageError::Transport(format!(
+                "SAGE node unreachable at {}: {e}",
+                self.config.endpoint
+            ))
         })?;
         if response.status != 200 {
             // The node answered: the embedding *service* it fronts is the failing dependency.
             return Err(SageError::EmbeddingUnavailable {
-                endpoint: format!("{}{EMBED_PATH}", self.config.embed_endpoint),
+                endpoint: format!("{}{EMBED_PATH}", self.config.endpoint),
                 env: format!("{EMBEDDING_BASE_ENV}/{EMBED_URL_ENV}"),
                 detail: format!("HTTP {}: {}", response.status, response.body_text()),
             });
@@ -842,6 +901,53 @@ impl HttpSageTransport {
                 detail: format!("parse embed response: {e}"),
             })?;
         Ok(parsed.embedding)
+    }
+
+    /// Vectorise through a dedicated OpenAI-compatible embeddings endpoint (`JACK_EMBED_URL`).
+    ///
+    /// The endpoint is called **verbatim** (it is already the full `/v1/embeddings` URL) with
+    /// `{model, input:[text]}` and parsed as `{data:[{embedding:[…]}]}` — the same contract
+    /// `jack-dynmem` uses for this knob.
+    fn embed_openai(&self, query: &str) -> Result<Vec<f64>, SageError> {
+        let body = serde_json::to_vec(&json!({
+            "model": self.config.embed_model,
+            "input": [query],
+        }))
+        .map_err(|e| SageError::Malformed {
+            tool: "sage_recall".into(),
+            detail: format!("serialize embeddings request: {e}"),
+        })?;
+        let url = self.config.embed_endpoint.clone();
+        self.ensure_egress(&url)?;
+        let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        let response = crate::http::request(&url, "POST", &headers, &body).map_err(|e| {
+            SageError::EmbeddingUnavailable {
+                endpoint: url.clone(),
+                env: EMBED_URL_ENV.to_string(),
+                detail: e,
+            }
+        })?;
+        if response.status != 200 {
+            return Err(SageError::EmbeddingUnavailable {
+                endpoint: url,
+                env: format!("{EMBEDDING_BASE_ENV}/{EMBED_URL_ENV}"),
+                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+            });
+        }
+        let parsed: OpenAiEmbedResponse =
+            serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+                tool: "sage_recall".into(),
+                detail: format!("parse embeddings response: {e}"),
+            })?;
+        parsed
+            .data
+            .into_iter()
+            .next()
+            .map(|item| item.embedding)
+            .ok_or_else(|| SageError::Malformed {
+                tool: "sage_recall".into(),
+                detail: "embeddings response had no `data[0].embedding`".into(),
+            })
     }
 
     fn query(
@@ -1196,7 +1302,15 @@ impl SageTransport for HttpSageTransport {
                         ),
                     }
                 }
-                serde_json::to_value(StagedRecord::ungrounded()).map_err(|e| SageError::Malformed {
+                // #322: the modern (staging) arm has NOT stored the record yet, and says so
+                // plainly. The legacy call-time arm keeps the captured offline shape because its
+                // submit has already run by this point.
+                let staged = if self.config.commit_on_remember {
+                    StagedRecord::ungrounded()
+                } else {
+                    StagedRecord::not_yet_stored()
+                };
+                serde_json::to_value(staged).map_err(|e| SageError::Malformed {
                     tool: tool.to_string(),
                     detail: e.to_string(),
                 })
@@ -1253,13 +1367,34 @@ impl SageTransport for HttpSageTransport {
 mod egress_tests {
     use super::*;
 
+    /// The **node-embed** path (no dedicated embedder): `/v1/embed` `{text}`.
     fn transport(endpoint: &str) -> HttpSageTransport {
         let config = HttpSageConfig {
             endpoint: endpoint.to_string(),
             embed_endpoint: endpoint.to_string(),
-            embedder_configured: true,
+            embed_model: "test-model".into(),
+            embedder_configured: false,
             agent_seed: vec![0u8; 32],
             embedding_provider: "openai-compatible:test:1536".into(),
+            min_confidence: 0.0,
+            top_k: 5,
+            provider: "test".into(),
+            domain_tag: None,
+            commit_on_remember: false,
+            verify_write: false,
+        };
+        HttpSageTransport::new(config).unwrap()
+    }
+
+    /// The **dedicated-embedder** path (`JACK_EMBED_URL`): the full OpenAI `/v1/embeddings`.
+    fn transport_with_embedder(node: &str, embed_endpoint: &str) -> HttpSageTransport {
+        let config = HttpSageConfig {
+            endpoint: node.to_string(),
+            embed_endpoint: embed_endpoint.to_string(),
+            embed_model: "gte-Qwen2-1.5B-instruct".into(),
+            embedder_configured: true,
+            agent_seed: vec![0u8; 32],
+            embedding_provider: "openai-compatible:tes:1536".into(),
             min_confidence: 0.0,
             top_k: 5,
             provider: "test".into(),
@@ -1362,6 +1497,75 @@ mod egress_tests {
             t.staged.lock().unwrap().len(),
             1,
             "the record is staged client-side, not written"
+        );
+    }
+
+    /// #322: the live staging result says plainly that the record is **not stored yet**. Before
+    /// this change `remember_fact` returned the offline `ungrounded()` shape, which never carried
+    /// a storage answer at all.
+    #[test]
+    fn live_staging_says_the_record_is_not_stored_yet() {
+        let t = transport("http://127.0.0.1:1");
+        let out = t
+            .call("sage_remember", &json!({"content": "a fact"}))
+            .unwrap();
+        assert_eq!(
+            out["stored"].as_bool(),
+            Some(false),
+            "the live staging result must state stored=false: {out}"
+        );
+        let note = out["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("NOT YET STORED"),
+            "the note must say the record is not stored yet: {note}"
+        );
+        assert_eq!(
+            out["grounding"].as_str(),
+            Some("none"),
+            "grounding is unchanged"
+        );
+    }
+
+    /// #322: a dedicated embedder is called **verbatim** as an OpenAI `/v1/embeddings` endpoint
+    /// with `{model, input}` — not as the node's `/v1/embed` with `/v1/embed` appended. The old
+    /// path produced `…/v1/embeddings/v1/embed` (404), which the decisions tier swallowed.
+    #[test]
+    fn a_dedicated_embedder_speaks_the_openai_contract() {
+        let embed = http_response("200 OK", r#"{"data":[{"embedding":[0.1,0.2,0.3]}]}"#);
+        let query = http_response(
+            "200 OK",
+            r#"{"results":[{"memory_id":"m1","content":"a fact","memory_type":"fact",
+                "domain_tag":"d","confidence_score":0.9}],"total_count":1,
+                "filtered":{"confidence_floor":0.7,"hidden_by_confidence_floor":0}}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![embed, query]);
+        let embedder = format!("{endpoint}/v1/embeddings");
+        let t = transport_with_embedder(&endpoint, &embedder);
+        let out = t.call("sage_recall", &json!({"query": "a fact"})).unwrap();
+        assert_eq!(
+            out["memories"][0]["content"].as_str(),
+            Some("a fact"),
+            "a fresh transport recalls the stored fact after a restart: {out}"
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "one embeddings call + one query");
+        let first = &seen[0];
+        assert!(
+            first.starts_with("POST /v1/embeddings "),
+            "the embedder is called at the endpoint as-is: {}",
+            first.lines().next().unwrap_or("")
+        );
+        let body = request_body(first);
+        assert_eq!(
+            body["model"].as_str(),
+            Some("gte-Qwen2-1.5B-instruct"),
+            "the OpenAI shape names the model: {body}"
+        );
+        assert_eq!(
+            body["input"][0].as_str(),
+            Some("a fact"),
+            "the OpenAI shape carries `input`, not `{{text}}`: {body}"
         );
     }
 
