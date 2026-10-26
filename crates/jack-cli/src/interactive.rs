@@ -1509,7 +1509,14 @@ pub async fn run_interactive(
                                 }
                             }
                         }
-                        eprintln!("error: {detail}");
+                        // #325: NO `eprintln!` here. `run_interactive` already owns the alternate
+                        // screen, and ratatui parks the terminal cursor at the composer caret on
+                        // every frame (`jack_tui`'s `set_cursor_position`). A raw stderr write
+                        // therefore lands ON the input row — and because the next frames are
+                        // diffed against ratatui's own buffer, those cells are never repainted,
+                        // so the text stayed over the composer. The same sentence reaches the
+                        // transcript in the `UiEvent::Error` below and the status row through
+                        // `provider_failure_finished`; stderr adds only corruption.
                         ui.emit(UiEvent::Error {
                             message: detail.clone(),
                         })

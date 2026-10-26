@@ -3747,6 +3747,54 @@ fn gate58_a_gateway_504_names_its_reason_in_the_status_row() {
     sess.quit();
 }
 
+/// GATE 59 (#325) — a provider failure is a TRANSCRIPT row, never painted onto the input line.
+///
+/// The provider arm used to `eprintln!` its sentence while the TUI owned the alternate screen.
+/// ratatui parks the cursor at the composer caret every frame, so the raw write landed on the
+/// input row, and the following frames — diffed against ratatui's own buffer — never repainted
+/// those cells, leaving `❯ error: provider: …` over the composer for the rest of the session.
+/// The same 504 the U3 gate uses, so the failure path is the shipped one; the positive half
+/// proves the sentence still reaches the transcript, and the negative half is the defect.
+#[test]
+fn gate59_a_provider_error_is_never_painted_onto_the_input_line() {
+    let _serial = pty_lock();
+    let home = private_home("325");
+    let base = serve_http_status("504 Gateway Timeout", "upstream timed out");
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"hi");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    const SENTENCE: &str = "model call failed: HTTP 504 after 3 attempts";
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(SENTENCE)),
+        "the provider-error row never rendered (#290):\n{}",
+        sess.grid_text()
+    );
+
+    // Positive half: the sentence is a transcript notice.
+    assert!(
+        sess.grid_text().contains("[error] provider:"),
+        "the `[error]` transcript row regressed (#290):\n{}",
+        sess.grid_text()
+    );
+    // The defect: the same text on the composer row. `composer_row` is the row carrying `❯`;
+    // after a submit it is the empty composer, so any error text there came from stderr.
+    let composer = sess.composer_row();
+    assert!(
+        !composer.contains("error:") && !composer.contains("provider:"),
+        "the provider error was painted ONTO the input line (#325): {composer:?}\n\
+         full grid:\n{}",
+        sess.grid_text()
+    );
+    sess.quit();
+}
+
 /// #295 U3: the same direct-fd-2 discipline as [`witness`] (libtest hides a PASSING test's
 /// captured output), with this slice's tag so the CI trace carries the rendered status-row text.
 fn witness_u3(line: &str) {
