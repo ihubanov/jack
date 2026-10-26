@@ -20,6 +20,14 @@ occurrence of the path.
 **Non-vacuity.** `ops/publish-voice-gate.sh --self-test` carries a control asserting that ordinary
 prose `beast` at an unlisted path:line is still RED, so the exemption is proven narrow.
 
+**Fragility of a line pin (measured).** Because the excuse is a line number, any insert *above* an
+allowlisted hit invalidates it without adding a single forbidden word. Observed on p6688 (!766,
+#313): 27 test lines added to `crates/jack-provider/src/wire.rs` below line 579 shifted every
+`wire.rs` pin by exactly +27, and the job REDed with 11 "unlisted vendor/wording hit(s)" — each one
+a pre-existing pin, none new wording. The fix is positional, not allowlist churn: keep new items at
+the end of the module so no allowlisted line moves. Absorbing a shift by editing the allowlist
+would launder a real gate signal into a number.
+
 **Out of scope.** `conformance/fixtures/beast/**` is a path-name hit and is excluded from the export
 by `conformance/` in `ops/publish-exclude.txt` (a path is never allowlistable). The integration test
 `crates/jack-sage/tests/wire.rs` `include_str!`s that fixture and is likewise excluded from the

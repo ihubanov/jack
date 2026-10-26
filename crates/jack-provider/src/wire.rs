@@ -577,10 +577,6 @@ mod tests {
         include_str!("../../../conformance/fixtures/provider/sse-text-turn.sse");
     const TOOL_TURN: &str =
         include_str!("../../../conformance/fixtures/provider/sse-tool-turn.sse");
-    /// #313: a RECORDED response from the same gateway/model where the output cap landed inside
-    /// the thinking block — one `thinking` block, no text, `stop_reason=max_tokens`.
-    const CAP_INSIDE_THINKING: &str =
-        include_str!("../../../conformance/fixtures/provider/sse-cap-inside-thinking.sse");
 
     fn assemble(sse: &str) -> crate::AssistantTurn {
         let mut asm = TurnAssembler::new();
@@ -726,29 +722,6 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::ToolCallDelta { .. })),
             "the thinking frames did not displace the tool call"
-        );
-    }
-
-    #[test]
-    fn a_cap_inside_thinking_is_an_empty_turn_that_counts_its_reasoning() {
-        // #313: this is the live shape byte-for-byte from the trial gateway — the model streamed
-        // only a `thinking` block and the output cap landed inside it (`stop_reason=max_tokens`).
-        // Thinking is display-only, so the folded turn carries ZERO blocks; what it must not do is
-        // carry zero *evidence*, or the loop reports a silent empty turn.
-        let turn = assemble(CAP_INSIDE_THINKING);
-        assert!(
-            turn.blocks.is_empty(),
-            "the cap landed before any text block: nothing to carry, got {:?}",
-            turn.blocks
-        );
-        assert_eq!(turn.stop_reason, Some(StopReason::MaxTokens));
-        assert_eq!(
-            turn.thinking_chars, 910,
-            "the hidden reasoning consumed the budget and its size is the cause we must name"
-        );
-        assert!(
-            turn.usage.is_some_and(|usage| usage.output_tokens > 0),
-            "the capped turn is still billed: the budget went somewhere"
         );
     }
 
@@ -1064,5 +1037,36 @@ mod tests {
             asm.push(&frame.unwrap());
         }
         assert_eq!(asm.finish().stop_reason, Some(StopReason::EndTurn));
+    }
+
+    // #313. Both items live at the END of this module on purpose: `publish-surface`'s
+    // voice gate allowlists the vendor wording above by EXACT `path:line`, so an insert
+    // anywhere earlier renumbers the allowlisted hits and reds the gate.
+    /// A RECORDED response from the same gateway/model where the output cap landed inside
+    /// the thinking block — one `thinking` block, no text, `stop_reason=max_tokens`.
+    const CAP_INSIDE_THINKING: &str =
+        include_str!("../../../conformance/fixtures/provider/sse-cap-inside-thinking.sse");
+
+    #[test]
+    fn a_cap_inside_thinking_is_an_empty_turn_that_counts_its_reasoning() {
+        // #313: this is the live shape byte-for-byte from the trial gateway — the model streamed
+        // only a `thinking` block and the output cap landed inside it (`stop_reason=max_tokens`).
+        // Thinking is display-only, so the folded turn carries ZERO blocks; what it must not do is
+        // carry zero *evidence*, or the loop reports a silent empty turn.
+        let turn = assemble(CAP_INSIDE_THINKING);
+        assert!(
+            turn.blocks.is_empty(),
+            "the cap landed before any text block: nothing to carry, got {:?}",
+            turn.blocks
+        );
+        assert_eq!(turn.stop_reason, Some(StopReason::MaxTokens));
+        assert_eq!(
+            turn.thinking_chars, 910,
+            "the hidden reasoning consumed the budget and its size is the cause we must name"
+        );
+        assert!(
+            turn.usage.is_some_and(|usage| usage.output_tokens > 0),
+            "the capped turn is still billed: the budget went somewhere"
+        );
     }
 }
