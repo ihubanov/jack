@@ -172,9 +172,53 @@ fn longest_common_prefix(ms: &[String]) -> Option<String> {
 /// scrolls in place instead of pushing the conversation off the pane; the rest is one keypress
 /// away in the expand pager.
 const CARD_TAIL: usize = 4;
+/// A running card's total height: a top rule, the call header, [`CARD_TAIL`] tail rows and a
+/// bottom rule. The budget below counts in these whole blocks, so no frame is ever cut open.
+const CARD_HEIGHT: u16 = (CARD_TAIL as u16) + 3;
 /// The most rows the pinned activity pane may take from the transcript (#319). Cards and the
 /// agent tree share it; anything beyond is summarised rather than squeezing the conversation.
 const ACTIVITY_MAX: u16 = 12;
+
+/// The fixed-height tail of a running card (#319): the last [`CARD_TAIL`] *display* rows of the
+/// output, each folded to `inner` columns so the pane's right edge never cuts a line it could
+/// have wrapped. The work is bounded whatever the output size — only the last [`CARD_TAIL`]
+/// logical lines are folded, and one over-long line keeps only its own tail, marked `…` at the
+/// front so the operator can see the row did not begin there. Rows are padded to exactly
+/// [`CARD_TAIL`], so a card's height does not depend on what it has printed.
+fn card_tail(full: &str, inner: usize) -> Vec<String> {
+    let inner = inner.max(8);
+    let logical: Vec<&str> = full.lines().collect();
+    let first = logical.len().saturating_sub(CARD_TAIL);
+    let mut rows: Vec<String> = Vec::new();
+    for line in &logical[first..] {
+        let chars: Vec<char> = line.chars().collect();
+        let over = chars.len() > inner * CARD_TAIL;
+        let kept = if over {
+            chars[chars.len() - (inner - 1) * CARD_TAIL..].to_vec()
+        } else {
+            chars
+        };
+        let fold = if over { inner - 1 } else { inner };
+        let segs: Vec<String> = kept
+            .chunks(fold)
+            .map(|c| c.iter().collect::<String>())
+            .collect();
+        if segs.is_empty() {
+            rows.push(String::new());
+        }
+        for (i, seg) in segs.into_iter().enumerate() {
+            if i == 0 && over {
+                rows.push(format!("\u{2026}{seg}"));
+            } else {
+                rows.push(seg);
+            }
+        }
+    }
+    while rows.len() < CARD_TAIL {
+        rows.push(String::new());
+    }
+    rows.split_off(rows.len() - CARD_TAIL)
+}
 
 /// One running tool call, rendered as its own tinted card in the pinned activity pane (#319).
 #[derive(Debug, Clone)]
@@ -1414,6 +1458,10 @@ impl<B: Backend> TuiUi<B> {
         let success = Style::default().fg(theme.resolve(Token::Success));
         let failure = Style::default().fg(theme.resolve(Token::Error));
         let w = width.max(20) as usize;
+        // Tail rows sit behind the card's `│ ` lead, so they fold at the pane width minus it
+        // (#319). Folding here, rather than letting the pane clip, is what keeps a long output
+        // line readable instead of guillotined at the right edge.
+        let inner = w.saturating_sub(2);
         let row = |text: String, style: Style| -> Line<'static> {
             let used = text.chars().count();
             let mut spans = vec![Span::styled(text, style)];
@@ -1425,13 +1473,17 @@ impl<B: Backend> TuiUi<B> {
             }
             Line::from(spans)
         };
-        let mut out: Vec<Line<'static>> = Vec::new();
+        // Each card is built as one whole block of CARD_HEIGHT rows (a top rule, the header, the
+        // fixed tail, a bottom rule), so the pane budget below can drop a card but never split
+        // one: both frame rules travel with their body.
+        let mut blocks: Vec<Vec<Line<'static>>> = Vec::with_capacity(cards.len());
         for card in &cards {
             let rule = "\u{2500}".repeat(w.saturating_sub(2));
-            out.push(row(format!("\u{256d}{rule}\u{256e}"), dim));
+            let mut block: Vec<Line<'static>> = Vec::with_capacity(CARD_HEIGHT as usize);
+            block.push(row(format!("\u{256d}{rule}\u{256e}"), dim));
             let frames = ["\u{2596}", "\u{2598}", "\u{259d}", "\u{2597}"];
             let step = (card.started.elapsed().as_millis() / 120) as usize % frames.len();
-            out.push(row(
+            block.push(row(
                 format!(
                     "\u{2502} {}   {} {:.0}s",
                     card.summary,
@@ -1440,14 +1492,13 @@ impl<B: Backend> TuiUi<B> {
                 ),
                 accent,
             ));
-            let lines: Vec<&str> = card.full.lines().collect();
-            let start = lines.len().saturating_sub(CARD_TAIL);
-            for i in 0..CARD_TAIL {
-                let text = lines.get(start + i).copied().unwrap_or("");
-                out.push(row(format!("\u{2502} {text}"), body));
+            for text in card_tail(&card.full, inner) {
+                block.push(row(format!("\u{2502} {text}"), body));
             }
-            out.push(row(format!("\u{2570}{rule}\u{256f}"), dim));
+            block.push(row(format!("\u{2570}{rule}\u{256f}"), dim));
+            blocks.push(block);
         }
+        let mut out: Vec<Line<'static>> = Vec::new();
         if !agents.is_empty() {
             let all_done = agents.iter().all(|a| a.finished.is_some());
             if all_done {
@@ -1514,10 +1565,39 @@ impl<B: Backend> TuiUi<B> {
             }
         }
         let cap = ACTIVITY_MAX as usize;
-        if out.len() > cap {
-            out.truncate(cap);
+        let card_h = CARD_HEIGHT as usize;
+        // The pane's total is capped (#319). `out` holds the agent tree at this point and is
+        // pinned above the composer, so it keeps its rows unless it would fill the pane alone.
+        out.truncate(cap);
+        if blocks.is_empty() {
+            return out;
         }
-        out
+        // Rows are spent on whole cards only, newest first: the tool the operator is watching
+        // gets its fixed-height body. An older LIVE card degrades to its one-line call header
+        // rather than to nothing, so a second in-flight call is never invisible. Nothing here
+        // can split a frame, which is how the old flat truncate left a card unclosed.
+        let mut avail = cap - out.len();
+        let mut full = 0;
+        for _ in blocks.iter().rev() {
+            if avail >= card_h {
+                avail -= card_h;
+                full += 1;
+            } else {
+                break;
+            }
+        }
+        let older = blocks.len() - full;
+        let compact = older.min(avail);
+        let mut merged: Vec<Line<'static>> = Vec::new();
+        for (i, block) in blocks.into_iter().enumerate() {
+            if i >= older {
+                merged.extend(block);
+            } else if i >= older - compact {
+                merged.push(block[1].clone());
+            }
+        }
+        merged.extend(out);
+        merged
     }
 
     fn set_status(&self, status: impl Into<String>) {
@@ -3057,6 +3137,99 @@ mod tests {
             text.matches('\u{2570}').count(),
             1,
             "the tail never grows the card: \n{text}"
+        );
+    }
+
+    /// #319: the tail folds at the pane width instead of being clipped by it, and the fold is
+    /// bounded — one over-long line keeps its own tail, marked `…` at the front, inside a frame
+    /// that is still closed.
+    #[tokio::test]
+    async fn a_long_output_line_folds_inside_the_card_frame() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        ui.emit(UiEvent::ToolCallRequested {
+            turn: 1,
+            call_id: "wide".into(),
+            name: "Bash".into(),
+            input: serde_json::json!({"command": "cat wide.txt"}),
+        })
+        .await;
+        ui.emit(UiEvent::ToolCallStarted {
+            call_id: "wide".into(),
+        })
+        .await;
+        ui.emit(UiEvent::ToolOutputDelta {
+            call_id: "wide".into(),
+            chunk: format!("{}\n", "X".repeat(400)),
+        })
+        .await;
+        let text = frame(&ui);
+        assert_eq!(
+            text.matches('\u{256d}').count(),
+            1,
+            "the fold keeps the frame closed: \n{text}"
+        );
+        assert_eq!(
+            text.matches('\u{2570}').count(),
+            1,
+            "the fold keeps the frame closed: \n{text}"
+        );
+        assert!(
+            text.lines().all(|l| l.chars().count() <= 80),
+            "no rendered row may exceed the pane width: \n{text}"
+        );
+        assert!(
+            text.contains('\u{2026}'),
+            "a row cut at the front says so: \n{text}"
+        );
+        assert!(
+            !text.lines().any(|l| l.contains(&"X".repeat(78))),
+            "the tail wraps rather than running off the edge: \n{text}"
+        );
+    }
+
+    /// #319: two calls in flight share a 12-row pane. The newest keeps its fixed-height card;
+    /// the older one degrades to its one-line call header, and no half-frame is ever drawn.
+    #[tokio::test]
+    async fn two_live_cards_never_split_a_frame_or_hide_a_call() {
+        let ui = TuiUi::new(TestBackend::new(80, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        for (call, command) in [("c1", "sleep 30"), ("c2", "make -j2")] {
+            ui.emit(UiEvent::ToolCallRequested {
+                turn: 1,
+                call_id: call.into(),
+                name: "Bash".into(),
+                input: serde_json::json!({"command": command}),
+            })
+            .await;
+            ui.emit(UiEvent::ToolCallStarted {
+                call_id: call.into(),
+            })
+            .await;
+            ui.emit(UiEvent::ToolOutputDelta {
+                call_id: call.into(),
+                chunk: "still running\n".into(),
+            })
+            .await;
+        }
+        let text = frame(&ui);
+        assert!(
+            text.contains("$ sleep 30"),
+            "an older in-flight call keeps its header: \n{text}"
+        );
+        assert!(
+            text.contains("$ make -j2"),
+            "the newest call keeps its card: \n{text}"
+        );
+        assert_eq!(
+            text.matches('\u{256d}').count(),
+            text.matches('\u{2570}').count(),
+            "every frame that opens also closes: \n{text}"
+        );
+        assert_eq!(
+            text.matches('\u{256d}').count(),
+            1,
+            "one fixed-height card fits the capped pane: \n{text}"
         );
     }
 
