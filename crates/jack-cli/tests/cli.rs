@@ -1450,7 +1450,7 @@ fn interactive_announces_each_flag_it_cannot_honour() {
         "ignored: --json-schema is print-only",
         "ignored: --name applies to held sessions only",
         "ignored: --messaging-socket-path applies to held sessions only",
-        "ignored: --fallback-model is print-only",
+        "ignored: --fallback-model applies to print and held sessions only",
     ] {
         assert!(
             stderr.lines().any(|l| l == line),

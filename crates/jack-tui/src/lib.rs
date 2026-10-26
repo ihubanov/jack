@@ -403,10 +403,10 @@ pub enum InputEvent {
     /// A **fatal input failure** (#329): the terminal could not be read, so no further keystroke
     /// can arrive and the session cannot continue. Distinct from [`InputEvent::Quit`], which is
     /// the human asking to leave — a session that ends because its input stream died must not
-    /// report success. `failed` carries the plain-English cause when one is known.
+    /// report success. `reason` carries the plain-English cause.
     Fatal {
-        /// The cause of the failure, when known.
-        failed: Option<String>,
+        /// The cause of the failure.
+        reason: String,
     },
 }
 
@@ -418,7 +418,7 @@ pub enum InputEvent {
 ///
 /// A turn that failed *mid-session* is deliberately NOT folded in here: the session is still
 /// alive and the user can retry, so only a failure that ENDS the session decides the status.
-pub fn interactive_exit_code(failed: Option<&str>) -> i32 {
+pub fn interactive_exit_code(failed: Option<&str>) -> u8 {
     if failed.is_some() {
         1
     } else {
@@ -545,16 +545,18 @@ mod tests {
     }
 
     /// #329: the split is real on the wire too — `Quit` and `Fatal` are distinct tags, and a
-    /// fatal with no recorded cause still round-trips as a fatal (not a quit).
+    /// fatal carrying a cause round-trips as a fatal (not a quit), keeping the text.
     #[test]
     fn fatal_input_event_is_distinct_from_quit() {
         let quit = serde_json::to_value(InputEvent::Quit).unwrap();
-        let fatal = serde_json::to_value(InputEvent::Fatal { failed: None }).unwrap();
+        let fatal =
+            serde_json::to_value(InputEvent::Fatal { reason: "terminal input: EIO".into() })
+                .unwrap();
         assert_eq!(quit["type"], "quit");
         assert_eq!(fatal["type"], "fatal");
         assert_eq!(
             serde_json::from_value::<InputEvent>(fatal).unwrap(),
-            InputEvent::Fatal { failed: None }
+            InputEvent::Fatal { reason: "terminal input: EIO".into() }
         );
     }
 

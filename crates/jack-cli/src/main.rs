@@ -1670,12 +1670,13 @@ fn invalid_setting_source(sources: &str) -> Option<&str> {
         .find(|s| !s.is_empty() && !matches!(*s, "user" | "project" | "local"))
 }
 
-/// #329 item 2: the four flags an interactive launch cannot honour — `--json-schema` and
-/// `--fallback-model` are print-only, `--name` and `--messaging-socket-path` are for held
-/// sessions. Interactive keeps accepting all four (the reference does, so a refusal would break
-/// habit-passers), but it never drops one SILENTLY: each supplied flag earns exactly one stderr
-/// line naming where it does apply. Detection is presence (`Option::is_some`) — an empty value is
-/// still a supplied flag.
+/// #329 item 2: the four flags an interactive launch cannot honour — `--json-schema` is
+/// print-only; `--fallback-model` applies to print and held sessions (the shared `prepare` binds
+/// it on both paths); `--name` and `--messaging-socket-path` are for held sessions. Interactive
+/// keeps accepting all four (the reference does, so a refusal would break habit-passers), but it
+/// never drops one SILENTLY: each supplied flag earns exactly one stderr line naming where it
+/// does apply. Detection is presence (`Option::is_some`) — an empty value is still a supplied
+/// flag.
 fn announce_interactive_ignores(cli: &Cli) {
     if cli.json_schema.is_some() {
         eprintln!("ignored: --json-schema is print-only");
@@ -1687,7 +1688,7 @@ fn announce_interactive_ignores(cli: &Cli) {
         eprintln!("ignored: --messaging-socket-path applies to held sessions only");
     }
     if cli.fallback_model.is_some() {
-        eprintln!("ignored: --fallback-model is print-only");
+        eprintln!("ignored: --fallback-model applies to print and held sessions only");
     }
 }
 

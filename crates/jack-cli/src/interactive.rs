@@ -1569,8 +1569,8 @@ pub async fn run_interactive(
             InputEvent::Quit => break,
             // #329: the input stream died. Record the cause and leave; the status is decided
             // after the loop, so a session that could not read its terminal never reports 0.
-            InputEvent::Fatal { failed: cause } => {
-                failed = Some(cause.unwrap_or_else(|| "terminal input failed".to_string()));
+            InputEvent::Fatal { reason } => {
+                failed = Some(reason);
                 break;
             }
             // #247: the key reader resolved the OPEN /rewind picker. Restore the chosen checkpoint,
@@ -1615,7 +1615,7 @@ pub async fn run_interactive(
     if let Some(capture) = &memory {
         capture.record_session_end("quit", None);
     }
-    ExitCode::from(jack_tui::interactive_exit_code(failed.as_deref()) as u8)
+    ExitCode::from(jack_tui::interactive_exit_code(failed.as_deref()))
 }
 
 /// Map the core's [`TurnOutcome`] onto the renderer's [`StopReason`] for the status line.
@@ -2472,7 +2472,7 @@ fn spawn_key_reader<F, M, S, K, D, O, G, T, R, U, V>(
                 // silent success for a terminal that had died under the session.
                 Err(err) => {
                     let _ = tx.send(InputEvent::Fatal {
-                        failed: Some(format!("terminal input: {err}")),
+                        reason: format!("terminal input: {err}"),
                     });
                     break;
                 }
