@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use jack_provider::{ContentBlock, Message, Role};
 
 use crate::stop::TurnOutcome;
+use crate::MutexExt;
 use crate::TurnObserver;
 
 /// The module's one user-facing line, emitted at most once per session: a bridge that cannot be
@@ -209,10 +210,7 @@ impl MemoryCapture {
     pub fn finish_turn(&self, verified: bool, observer: Option<&dyn TurnObserver>) -> TurnCommit {
         match self.sink.finish_turn(verified) {
             Ok(commit) => {
-                *self
-                    .last_failure
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *self.last_failure.lock_ok() = None;
                 commit
             }
             Err(err) => {
@@ -220,10 +218,7 @@ impl MemoryCapture {
                 // #322: the default `{0,0}` was indistinguishable from "this turn staged
                 // nothing", which made a failed commit look like a quiet one. Keep the reason so
                 // the turn receipt can say plainly that nothing was stored.
-                *self
-                    .last_failure
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
+                *self.last_failure.lock_ok() = Some(err);
                 TurnCommit::default()
             }
         }
@@ -233,10 +228,7 @@ impl MemoryCapture {
     /// commit that succeeds, so a stale cause is never reported for a later turn.
     #[must_use]
     pub fn last_failure(&self) -> Option<String> {
-        self.last_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.last_failure.lock_ok().clone()
     }
 
     /// The session's single "memory could not be recorded" notice.
@@ -329,10 +321,7 @@ impl MemoryCapture {
     /// failure (same contract as [`Self::write`]); returns whether this call stored a record.
     pub fn record_objective(&self, objective: &str, topic: &str, source_id: &str) -> bool {
         let first_write = {
-            let mut recorded = self
-                .recorded_objectives
-                .lock()
-                .expect("objective ledger poisoned");
+            let mut recorded = self.recorded_objectives.lock_ok();
             recorded.insert(source_id.to_string())
         };
         if !first_write {
@@ -416,7 +405,7 @@ mod tests {
             if self.fail {
                 return Err("no SAGE node".to_string());
             }
-            self.records.lock().unwrap().push(record.clone());
+            self.records.lock_ok().push(record.clone());
             Ok(())
         }
     }
@@ -432,7 +421,7 @@ mod tests {
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &serde_json::Value) {}
         fn tool_result(&self, _call_id: &str, _content: &serde_json::Value, _is_error: bool) {}
         fn notice(&self, text: &str) {
-            self.notices.lock().unwrap().push(text.to_string());
+            self.notices.lock_ok().push(text.to_string());
         }
     }
 
@@ -476,7 +465,7 @@ mod tests {
             None,
         );
         assert_eq!(stored, 1);
-        let records = sink.records.lock().unwrap();
+        let records = sink.records.lock_ok();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].kind, MemoryKind::Observation);
         assert_eq!(records[0].kind.as_str(), "observation");
@@ -501,7 +490,7 @@ mod tests {
             None,
         );
         assert_eq!(stored, 2);
-        let records = sink.records.lock().unwrap();
+        let records = sink.records.lock_ok();
         let kinds: Vec<_> = records.iter().map(|record| record.kind).collect();
         assert_eq!(kinds, vec![MemoryKind::Observation, MemoryKind::Task]);
         assert_eq!(records[1].domain, "project.deadbeef");
@@ -530,7 +519,7 @@ mod tests {
                 0
             );
         }
-        let notices = observer.notices.lock().unwrap();
+        let notices = observer.notices.lock_ok();
         assert_eq!(notices.len(), 1, "one warning per session, got {notices:?}");
         assert!(notices[0].contains("could not be recorded"));
     }
@@ -543,7 +532,7 @@ mod tests {
         });
         let capture = armed_capture(sink.clone());
         assert!(capture.record_session_end("eof", None));
-        let records = sink.records.lock().unwrap();
+        let records = sink.records.lock_ok();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].kind, MemoryKind::Observation);
         assert!(records[0].content.contains("Session ended (eof)"));
@@ -573,7 +562,7 @@ mod tests {
             None,
             None,
         );
-        let records = sink.records.lock().unwrap();
+        let records = sink.records.lock_ok();
         assert!(records[0].content.contains("the real ask"));
         assert!(!records[0].content.contains("folded teammate report"));
     }

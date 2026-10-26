@@ -1717,6 +1717,7 @@ mod tests {
     use super::*;
     use crate::agent::CompletionNotification;
     use crate::testing::{SharedStub, StubProvider};
+    use crate::MutexExt;
     use jack_provider::{Event, EventStream, Provider, Quirks, Request, StopReason};
 
     /// The operator's document — the single source every sub-agent prompt is pinned to (#230).
@@ -1949,10 +1950,7 @@ mod tests {
 
     impl crate::hooks::HookEmitter for RecordingEmitter {
         fn emit(&self, event: &str, payload: &Value) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((event.to_owned(), payload.clone()));
+            self.0.lock_ok().push((event.to_owned(), payload.clone()));
         }
     }
 
@@ -1960,7 +1958,7 @@ mod tests {
     async fn subagent_pair_fires_at_the_child_seam_with_the_observed_shape() {
         let child_scripts = std::sync::Mutex::new(Some(text_turn("SUBOK")));
         let factory = move |_spec: &SubagentSpec| {
-            let events = child_scripts.lock().unwrap().take().unwrap();
+            let events = child_scripts.lock_ok().take().unwrap();
             Agent::new(
                 Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
                 crate::AgentConfig::default(),
@@ -1984,7 +1982,7 @@ mod tests {
 
         let _ = runner.spawn(spec).await;
 
-        let fired = sink.0.lock().unwrap().clone();
+        let fired = sink.0.lock_ok().clone();
         assert_eq!(fired.len(), 2, "exactly the pair fires: {fired:?}");
         let (event, start) = &fired[0];
         let (stop_event, stop) = &fired[1];
@@ -2024,7 +2022,7 @@ mod tests {
         // Child: a scripted provider that answers the task with a report.
         let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
         let factory = move |_spec: &SubagentSpec| {
-            let events = child_scripts.lock().unwrap().take().unwrap();
+            let events = child_scripts.lock_ok().take().unwrap();
             Agent::new(
                 Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
                 crate::AgentConfig::default(),
@@ -2072,31 +2070,25 @@ mod tests {
 
     impl TreeLog {
         fn rows(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
+            self.0.lock_ok().clone()
         }
     }
 
     impl TurnObserver for TreeLog {
         fn text_delta(&self, text: &str) {
-            self.0.lock().unwrap().push(format!("text:{text}"));
+            self.0.lock_ok().push(format!("text:{text}"));
         }
         fn text_done(&self) {}
         fn tool_call(&self, _call_id: &str, _name: &str, _input: &Value) {}
         fn tool_result(&self, _call_id: &str, _content: &Value, _is_error: bool) {}
         fn subagent_started(&self, id: &str, label: &str, kind: &str) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("start:{id}:{label}:{kind}"));
+            self.0.lock_ok().push(format!("start:{id}:{label}:{kind}"));
         }
         fn subagent_tool(&self, id: &str, call_id: &str, name: &str, _input: &Value) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(format!("tool:{id}:{call_id}:{name}"));
+            self.0.lock_ok().push(format!("tool:{id}:{call_id}:{name}"));
         }
         fn subagent_finished(&self, id: &str, ok: bool) {
-            self.0.lock().unwrap().push(format!("finish:{id}:{ok}"));
+            self.0.lock_ok().push(format!("finish:{id}:{ok}"));
         }
     }
 
@@ -2107,7 +2099,7 @@ mod tests {
     async fn a_spawn_reaches_the_observer_at_the_child_boundary() {
         let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
         let factory = move |_spec: &SubagentSpec| {
-            let events = child_scripts.lock().unwrap().take().unwrap();
+            let events = child_scripts.lock_ok().take().unwrap();
             Agent::new(
                 Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
                 crate::AgentConfig::default(),
@@ -2166,7 +2158,7 @@ mod tests {
     async fn a_spawn_is_recorded_in_the_lead_task_registry() {
         let child_scripts = std::sync::Mutex::new(Some(text_turn("done")));
         let factory = move |_spec: &SubagentSpec| {
-            let events = child_scripts.lock().unwrap().take().unwrap();
+            let events = child_scripts.lock_ok().take().unwrap();
             Agent::new(
                 Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
                 crate::AgentConfig::default(),
@@ -2234,12 +2226,11 @@ mod tests {
 
     impl StubDispatcher {
         fn dispatched(&self) -> usize {
-            self.jobs.lock().unwrap().len()
+            self.jobs.lock_ok().len()
         }
         fn take_job(&self) -> BackgroundJob {
             self.jobs
-                .lock()
-                .unwrap()
+                .lock_ok()
                 .pop()
                 .expect("a background job was dispatched")
         }
@@ -2247,7 +2238,7 @@ mod tests {
 
     impl BackgroundDispatcher for StubDispatcher {
         fn dispatch(&self, job: BackgroundJob) {
-            self.jobs.lock().unwrap().push(job);
+            self.jobs.lock_ok().push(job);
         }
     }
 
@@ -2297,7 +2288,7 @@ mod tests {
         let channel = NotificationChannel::new();
         let child_scripts = std::sync::Mutex::new(Some(text_turn("the bug is on line 7")));
         let factory = move |_spec: &SubagentSpec| {
-            let events = child_scripts.lock().unwrap().take().unwrap();
+            let events = child_scripts.lock_ok().take().unwrap();
             Agent::new(
                 Box::new(StubProvider::new(Quirks::VANILLA).with_script(events)),
                 crate::AgentConfig::default(),
@@ -2383,7 +2374,7 @@ mod tests {
 
     impl BackgroundDispatcher for ThreadDispatcher {
         fn dispatch(&self, job: BackgroundJob) {
-            let done = self.done.lock().unwrap().clone();
+            let done = self.done.lock_ok().clone();
             std::thread::spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .build()
@@ -2443,7 +2434,7 @@ mod tests {
 
         fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
             let (lock, cvar) = &*self.gate;
-            let mut released = lock.lock().unwrap();
+            let mut released = lock.lock_ok();
             while !*released {
                 released = cvar.wait(released).unwrap();
             }
@@ -2534,7 +2525,7 @@ mod tests {
         // Release: the child reaches a terminal state and its report is deposited.
         {
             let (lock, cvar) = &*release;
-            *lock.lock().unwrap() = true;
+            *lock.lock_ok() = true;
             cvar.notify_all();
         }
         let report = done_rx

@@ -343,6 +343,7 @@ fn truthy(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MutexExt;
 
     struct FakeJudge {
         answers: Option<BTreeMap<String, f64>>,
@@ -373,7 +374,7 @@ mod tests {
             effort: Option<Effort>,
             _timeout_ms: u64,
         ) -> Option<BTreeMap<String, f64>> {
-            self.effort.lock().unwrap().push(effort);
+            self.effort.lock_ok().push(effort);
             self.answers.as_ref().map(|answers| {
                 checks
                     .keys()
@@ -411,7 +412,7 @@ mod tests {
         assert_eq!(verdict.axis, AXIS_VERIFICATION);
         assert!(verdict.reason.starts_with("(A)"));
         assert_eq!(
-            judge.effort.lock().unwrap().as_slice(),
+            judge.effort.lock_ok().as_slice(),
             &[Some(Effort::High)],
             "the axes run at the default gate effort"
         );
@@ -480,7 +481,7 @@ mod tests {
         let overturn = FakeJudge::answering(&[(CONFIRM_CHECK, 0.15)]);
         assert!(!confirm_block(&overturn, &json!({}), &verdict));
         assert_eq!(
-            overturn.effort.lock().unwrap().as_slice(),
+            overturn.effort.lock_ok().as_slice(),
             &[Some(Effort::Max)],
             "the confirm pass runs at max effort"
         );

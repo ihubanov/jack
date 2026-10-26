@@ -56,6 +56,8 @@ use jack_dynmem::{
 };
 use jack_provider::Message;
 
+use crate::MutexExt;
+
 /// The **recall scope** a reader may draw candidates from (#220 slice 4; ledger #228 row 21, the
 /// read-scoping half). Two sessions sharing one cwd and one store must never recall each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -252,7 +254,7 @@ impl RecallDeps for StoreRecall {
         query_text: &str,
         k: usize,
     ) -> Vec<RecalledItem> {
-        let store = self.store.lock().expect("dynmem store poisoned");
+        let store = self.store.lock_ok();
         let scope = &self.scope;
         // Scoped ranking: only this session's chunks (plus live ids) are candidates, while the BM25
         // corpus statistics stay store-wide (see the module doc / #220 slice 4).
@@ -342,7 +344,7 @@ impl DynmemStore {
         let Some((id, text)) = chunk_candidate(id, text) else {
             return;
         };
-        let mut store = self.store.lock().expect("dynmem store poisoned");
+        let mut store = self.store.lock_ok();
         // Re-recording is the transcript loop's normal case (every request replays the history).
         // A chunk keeps its original edges; reclassifying later would let a newer turn rewrite an
         // older turn's relations.
@@ -378,11 +380,7 @@ impl DynmemStore {
     /// Number of chunks currently in the store (diagnostics / tests).
     #[must_use]
     pub fn size(&self) -> usize {
-        self.store
-            .lock()
-            .expect("dynmem store poisoned")
-            .chunks
-            .len()
+        self.store.lock_ok().chunks.len()
     }
 }
 

@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::MutexExt;
+
 /// The lifecycle state of one dispatched child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -172,11 +174,7 @@ pub struct TaskRegistry {
 
 impl std::fmt::Debug for TaskRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let entries = self
-            .entries
-            .lock()
-            .map(|entries| entries.len())
-            .unwrap_or(0);
+        let entries = self.entries.lock_ok().len();
         f.debug_struct("TaskRegistry")
             .field("entries", &entries)
             .finish_non_exhaustive()
@@ -200,14 +198,14 @@ impl TaskRegistry {
     /// **changing** thread, so it must be cheap and must not block on the session's executor — the
     /// drivers' callbacks only call `Notify::notify_one`. A later call replaces the previous one.
     pub fn on_change(&self, waker: impl Fn() + Send + Sync + 'static) {
-        *self.waker.lock().expect("task waker poisoned") = Some(Arc::new(waker));
+        *self.waker.lock_ok() = Some(Arc::new(waker));
     }
 
     /// Fire the installed wake callback, if any. Clone the callback out and release the lock
     /// BEFORE calling it, so a waker that (however indirectly) reaches back into the registry can
     /// never deadlock the changing thread.
     fn wake(&self) {
-        let waker = self.waker.lock().expect("task waker poisoned").clone();
+        let waker = self.waker.lock_ok().clone();
         if let Some(waker) = waker {
             waker();
         }
@@ -230,16 +228,12 @@ impl TaskRegistry {
         }
         let id = entry.id.clone();
         self.cancels
-            .lock()
-            .expect("task cancels poisoned")
+            .lock_ok()
             .insert(id.clone(), Arc::new(AtomicBool::new(false)));
         // Mint the progress clock before the entry exists, so an observer built the instant
         // `register` returns always finds its own clock.
-        self.clocks
-            .lock()
-            .expect("task clocks poisoned")
-            .insert(id.clone(), Arc::default());
-        self.entries.lock().unwrap().push(entry);
+        self.clocks.lock_ok().insert(id.clone(), Arc::default());
+        self.entries.lock_ok().push(entry);
         self.wake();
         id
     }
@@ -248,8 +242,7 @@ impl TaskRegistry {
     pub fn finish(&self, id: &str, status: TaskStatus) {
         if let Some(entry) = self
             .entries
-            .lock()
-            .unwrap()
+            .lock_ok()
             .iter_mut()
             .find(|entry| entry.id == id)
         {
@@ -262,7 +255,7 @@ impl TaskRegistry {
     /// `last_activity_at`, so the stall window restarts, and un-stalls a [`TaskStatus::Stalled`]
     /// child — a child that moved again is running again. Terminal entries are left alone.
     pub fn note_activity(&self, id: &str, activity: impl Into<String>) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock_ok();
         if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
             if !entry.status.is_live() {
                 return;
@@ -279,7 +272,7 @@ impl TaskRegistry {
     /// tool call). Same un-stall rule as [`Self::note_activity`]: a child that moved again is
     /// Running again. Terminal entries are left alone.
     pub fn touch(&self, id: &str) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock_ok();
         if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
             if !entry.status.is_live() {
                 return;
@@ -294,7 +287,7 @@ impl TaskRegistry {
     /// Accumulate a model call's token usage for `id` and treat it as activity (a served call is
     /// progress even when it produces no tool round). Terminal entries are left alone.
     pub fn add_usage(&self, id: &str, input: u64, output: u64) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock_ok();
         if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
             if !entry.status.is_live() {
                 return;
@@ -329,10 +322,9 @@ impl TaskRegistry {
     ) -> Vec<(String, u64, StallCause)> {
         // Snapshot the clocks before taking the entries lock: `register` takes clocks before
         // entries, so the reverse order here would be a lock-order inversion.
-        let clocks: HashMap<String, Arc<ProgressClock>> =
-            self.clocks.lock().expect("task clocks poisoned").clone();
+        let clocks: HashMap<String, Arc<ProgressClock>> = self.clocks.lock_ok().clone();
         let mut transitions = Vec::new();
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock_ok();
         for entry in entries.iter_mut() {
             if entry.status != TaskStatus::Running {
                 continue;
@@ -377,7 +369,7 @@ impl TaskRegistry {
     /// next model/tool boundary and the dispatcher finishes the entry as
     /// [`TaskStatus::Cancelled`]. Returns `false` for an unknown or already-terminal child.
     pub fn cancel(&self, id: &str) -> bool {
-        let cancels = self.cancels.lock().expect("task cancels poisoned");
+        let cancels = self.cancels.lock_ok();
         match cancels.get(id) {
             Some(flag) => {
                 flag.store(true, Ordering::SeqCst);
@@ -393,27 +385,19 @@ impl TaskRegistry {
     /// the observer then writes it lock-free and the stall check reads it.
     #[must_use]
     pub fn clock(&self, id: &str) -> Option<Arc<ProgressClock>> {
-        self.clocks
-            .lock()
-            .expect("task clocks poisoned")
-            .get(id)
-            .cloned()
+        self.clocks.lock_ok().get(id).cloned()
     }
 
     /// The cancellation token for `id`, for an [`crate::Agent`] to poll at its loop boundaries.
     #[must_use]
     pub fn cancellation(&self, id: &str) -> Option<Arc<AtomicBool>> {
-        self.cancels
-            .lock()
-            .expect("task cancels poisoned")
-            .get(id)
-            .cloned()
+        self.cancels.lock_ok().get(id).cloned()
     }
 
     /// Everything registered, in spawn order.
     #[must_use]
     pub fn snapshot(&self) -> Vec<TaskEntry> {
-        self.entries.lock().unwrap().clone()
+        self.entries.lock_ok().clone()
     }
 
     /// The live-teammate block for the lead's system prompt (#306 S2, note 15459): rendered while
@@ -421,7 +405,7 @@ impl TaskRegistry {
     /// when no child is live, so an idle session carries no extra prompt text.
     #[must_use]
     pub fn teammates_block(&self, now: Instant) -> Option<String> {
-        let entries = self.entries.lock().unwrap();
+        let entries = self.entries.lock_ok();
         let mut block = String::new();
         for entry in entries.iter().filter(|entry| entry.status.is_live()) {
             let mut parts: Vec<String> = Vec::new();
@@ -462,8 +446,7 @@ impl TaskRegistry {
     #[must_use]
     pub fn running(&self) -> usize {
         self.entries
-            .lock()
-            .unwrap()
+            .lock_ok()
             .iter()
             .filter(|entry| entry.status.is_live())
             .count()
@@ -472,7 +455,7 @@ impl TaskRegistry {
     /// How many children were ever registered.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        self.entries.lock_ok().len()
     }
 
     /// Whether the registry has no entries.
@@ -726,6 +709,35 @@ mod tests {
         assert_eq!(registry.snapshot()[1].status, TaskStatus::Running);
     }
 
+    /// #326: a panic while the shared registry lock is held poisons it, and the registry must keep
+    /// answering through the one recovery policy (`MutexExt::lock_ok`) instead of killing the
+    /// session on the next acquisition.
+    #[test]
+    fn registry_recovers_from_a_poisoned_shared_lock() {
+        let registry = TaskRegistry::shared();
+        registry.register(entry("child-1", "audit the gate", false));
+
+        // (a) Panic inside the locked section, on another thread.
+        let poisoner = Arc::clone(&registry);
+        let poison_thread = std::thread::spawn(move || {
+            let _guard = poisoner.entries.lock_ok();
+            panic!("holder panics while the registry lock is held");
+        });
+        let outcome = poison_thread.join();
+
+        // (b) Non-vacuous: the holder really panicked AND the mutex is really poisoned.
+        assert!(outcome.is_err(), "the lock holder must have panicked");
+        assert!(
+            registry.entries.is_poisoned(),
+            "the registry lock must be poisoned, not merely contended"
+        );
+
+        // (c) The real recovery path: ordinary registry calls go through `lock_ok` and carry on.
+        assert_eq!(registry.len(), 1);
+        assert!(!registry.is_empty());
+        assert_eq!(registry.snapshot()[0].id, "child-1");
+    }
+
     #[test]
     fn a_stalled_child_still_counts_as_live_and_resumes_on_activity() {
         let registry = TaskRegistry::new();
@@ -776,7 +788,7 @@ mod tests {
         let id = registry.register(entry("streamer", "long generation", true));
         let now = at(1_000);
         // What `text_done`-only activity looks like: the coarse clock is older than the window.
-        registry.entries.lock().unwrap()[0].last_activity_at =
+        registry.entries.lock_ok()[0].last_activity_at =
             Some(at(1_000 - (DEFAULT_STALL_SECS + 60)));
         // The child is visibly streaming: the last chunk landed five seconds ago.
         registry
@@ -796,7 +808,7 @@ mod tests {
         // A neutral id: the cause below must come from the code, never from the name.
         let id = registry.register(entry("child-a", "long generation", false));
         let now = at(1_000);
-        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(400));
+        registry.entries.lock_ok()[0].last_activity_at = Some(at(400));
         registry
             .clock(&id)
             .expect("minted at register")
@@ -821,7 +833,7 @@ mod tests {
         let id = registry.register(entry("child-c", "long generation", false));
         let now = at(1_260);
         // The coarse clock is stale by itself; the delta clock is the one that decides here.
-        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(400));
+        registry.entries.lock_ok()[0].last_activity_at = Some(at(400));
         registry
             .clock(&id)
             .expect("minted at register")
@@ -839,7 +851,7 @@ mod tests {
         // A neutral id: the cause below must come from the code, never from the name.
         let id = registry.register(entry("child-b", "long prompt", false));
         let now = at(1_000);
-        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(100));
+        registry.entries.lock_ok()[0].last_activity_at = Some(at(100));
         registry
             .clock(&id)
             .expect("minted at register")
@@ -857,7 +869,7 @@ mod tests {
         let registry = TaskRegistry::new();
         let id = registry.register(entry("slow-start", "long prompt", false));
         let now = at(1_000);
-        registry.entries.lock().unwrap()[0].last_activity_at = Some(at(600));
+        registry.entries.lock_ok()[0].last_activity_at = Some(at(600));
         registry
             .clock(&id)
             .expect("minted at register")

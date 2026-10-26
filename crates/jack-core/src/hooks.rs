@@ -37,6 +37,7 @@ use jack_hooks::{
 use serde_json::Value;
 
 use crate::agent::TurnObserver;
+use crate::MutexExt;
 
 /// Where a fired lifecycle event goes.
 ///
@@ -377,20 +378,14 @@ impl TurnObserver for HookTurnObserver {
 
     fn tool_call(&self, call_id: &str, name: &str, input: &Value) {
         self.calls
-            .lock()
-            .expect("hook call map poisoned")
+            .lock_ok()
             .insert(call_id.to_owned(), (name.to_owned(), input.clone()));
         self.seam
             .pre_tool_use(self.permission_mode.as_deref(), name, input, call_id);
     }
 
     fn tool_result(&self, call_id: &str, content: &Value, _is_error: bool) {
-        let Some((name, input)) = self
-            .calls
-            .lock()
-            .expect("hook call map poisoned")
-            .remove(call_id)
-        else {
+        let Some((name, input)) = self.calls.lock_ok().remove(call_id) else {
             // `tool_result` for a call this observer never saw as `tool_call` — do not invent a
             // name/input pair for a payload whose observed shape requires them.
             return;
