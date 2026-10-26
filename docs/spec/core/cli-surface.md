@@ -166,6 +166,29 @@ shared vocabulary, not borrowed branding — but a *short alias* is an addition,
 Jack's `--add-dir` is a **scope** gate independent of the permission bypass (§3): it widens what a
 read may reach, and `--dangerously-skip-permissions` does not widen it.
 
+**Interactive-mode flag honouring — behaviour pinned at `c05ab967`.** The `file:line` cites in this
+note were read at `c05ab967` and are relative to that commit, not to this page's own anchor; all
+paths are under `crates/jack-cli/src/`. The interactive launch — no positional prompt and not the
+held session — forwards neither flag below (`main.rs:1515-1532`).
+
+- **`--fallback-model` — stated contract, followed; no divergence.** Its help text says
+  `(only with --print)` (`conformance/fixtures/core/cli-help.txt:26`; §3 row above), and the
+  interactive path builds its `AgentConfig` without it (`interactive.rs:592-596`); only the `-p`
+  turn sets it (`turn.rs:946`). Code and contract agree.
+- **`--json-schema` — the contract is silent, so the page is amended here.** The flag's help text
+  carries **no** `--print` qualifier (`cli-help.txt:35`), so nothing in the capture says what an
+  interactive session does with it. What the CLI does today: the value is parsed and JSON-validated
+  at startup in *every* mode, before the mode branch (`main.rs:1199-1208`; an invalid value prints a
+  named error and exits 1), then the interactive launch does not forward it (`main.rs:1515-1532`),
+  `interactive.rs` contains no `json_schema` reference, and the only validating consumer is the
+  `-p` turn (`turn.rs:371-375`); a held session ignores it (`turn.rs:75-77`). Today, therefore:
+  **accepted and validated in every mode, enforced on `-p` turns only.**
+
+The second bullet records today's behaviour; it is not a recommendation. **Changing** it —
+forwarding the schema into interactive turns so each turn is constrained — is a product
+preference, **AWAITING OPERATOR** (§9). Flag honouring only: interactive UI behaviour remains the
+TUI spec's job (§9).
+
 ### 3.1 `--version` aliases `-v` **and** `-V`
 
 Help documents only `-v, --version`. Executing `-V` **also** prints the version.
@@ -371,14 +394,12 @@ fixtures captured before this date need re-capture.
 - **Runtime (non-parser) exit codes** — not reproduced; see §5 note.
 - **Interactive-mode behaviour with no args** (TUI) — observed only that it *starts* an
   interactive session; its behaviour is the TUI spec's job.
-- **`--json-schema` in an interactive session.** The observed help text does **not** qualify it
-  with `--print` (unlike `--fallback-model`, whose own help text says `(only with --print)`), and
-  no observation establishes whether the
-  reference constrains interactive turns. Jack's interactive call site forwards none of it today
-  — `crates/jack-cli/src/main.rs:1515-1532` at `c05ab967` passes 16 arguments, none of them a
-  schema, and `interactive.rs` at the same sha has no `json_schema` reference — but that is
-  current code, not a stated contract. Whether Jack **should** apply a structured-output schema
-  to interactive turns is a **product decision — AWAITING OPERATOR**; this page rules neither
-  option. (a) An interactive session ignores `--json-schema`; structured-output validation
-  applies to `--print` turns only. (b) `--json-schema` applies to every turn, including an
-  interactive session.
+- **`--json-schema` in an interactive session — whether to *change* today's behaviour.** The
+  observed help text does **not** qualify the flag with `--print` (unlike `--fallback-model`), so
+  the contract is silent on interactive mode; the §3 note at `c05ab967` therefore *records* what
+  the CLI does today (validated at startup in every mode, enforced on `-p` turns only). Whether
+  Jack **should** also constrain interactive turns is a **product preference — AWAITING
+  OPERATOR**: (a) an interactive session ignores `--json-schema`, and structured-output validation
+  applies to `--print` turns only — today's behaviour; (b) `--json-schema` applies to every turn,
+  including an interactive session — a behaviour change, which would require the §3 note to be
+  amended in turn.
